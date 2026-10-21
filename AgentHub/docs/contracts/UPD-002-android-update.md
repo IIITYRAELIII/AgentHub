@@ -31,10 +31,19 @@ It does not independently launch an Activity or infer an outcome from a toast.
   unknown-source settings and callback delivery reuse the same operation ID.
   UI actions carry the displayed operation ID; a stale dialog cannot install or
   request permission for a newer operation that has replaced its receipt.
+  Repeated explicit permission continuation preserves that ID and normal/external
+  mode, can reopen settings after denial/recreation, and dispatches only after
+  the source permission is actually granted.
 - A commit exception, missing session, Activity closure or timeout cannot prove
   failure. UNKNOWN blocks a second installer; no automatic session re-commit,
   automatic external fallback or retry loop exists. After process replacement,
   the actual installed own-package version can establish success.
+- Rejected execution or an install execution token returned unstarted by the
+  Activity executor can positively establish pre-dispatch cancellation. The
+  token atomically excludes later execution; only its exact unchanged durable
+  admission may be settled as never started. Active/finished work is excluded.
+  Activity closure or session=-1 alone never provides this authority. Accepted
+  queued work cannot disappear at teardown without this owner's receipt handling.
 - Before commit, a failed preparation can abandon its owned staging session.
   Explicit cancellation of a possibly committed session waits for its original
   callback; absence from the session list is not a terminal receipt. The app

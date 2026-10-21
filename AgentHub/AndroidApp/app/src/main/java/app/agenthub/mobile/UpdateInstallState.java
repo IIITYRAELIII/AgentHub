@@ -36,12 +36,19 @@ final class UpdateInstallState {
 
     UpdateInstallState permission(String expectedId, boolean external) {
         if (!id.equals(expectedId)) throw new IllegalStateException("Stale update action");
-        if (!(stage == Stage.READY || (stage == Stage.FAILED && external))) throw new IllegalStateException("Install already dispatched");
+        if (stage == Stage.PERMISSION) {
+            if (this.external != external) throw new IllegalStateException("Permission continuation mode changed");
+            return this;
+        }
+        if (!((stage == Stage.READY && !external) || (stage == Stage.FAILED && external)))
+            throw new IllegalStateException("Install already dispatched");
         return copy(Stage.PERMISSION, session, status, legacyStatus, "SOURCE_PERMISSION", external);
     }
 
     UpdateInstallState begin(String expectedId, boolean external) {
         if (!id.equals(expectedId)) throw new IllegalStateException("Stale update action");
+        if (stage == Stage.PERMISSION && this.external != external)
+            throw new IllegalStateException("Permission continuation mode changed");
         if (!(stage == Stage.READY || stage == Stage.PERMISSION || (stage == Stage.FAILED && external)))
             throw new IllegalStateException("Install already dispatched");
         if (external && !(stage == Stage.FAILED || (stage == Stage.PERMISSION && this.external)))
@@ -76,6 +83,14 @@ final class UpdateInstallState {
     UpdateInstallState confirmationOpened() {
         if (stage != Stage.USER_ACTION) throw new IllegalStateException("No confirmation");
         return copy(stage, session, status, legacyStatus, "USER_ACTION_OPENED", false);
+    }
+
+    /** Requires the execution token's positive never-started callback, never session-absence inference. */
+    UpdateInstallState cancelledBeforeStart(UpdateInstallState admitted) {
+        if (admitted == null || admitted.session != -1
+            || !(admitted.stage == Stage.WRITING || admitted.stage == Stage.EXTERNAL)
+            || !encode().equals(admitted.encode())) return this;
+        return localFailure("CANCELLED_BEFORE_START", false);
     }
 
     UpdateInstallState artifactRestored() {

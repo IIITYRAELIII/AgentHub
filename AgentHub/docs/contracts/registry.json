@@ -1054,6 +1054,7 @@
       "paths": [
         "AndroidApp/**",
         "tests/public/android-install-behavior.test.mjs",
+        "tests/public/android-install-recovery.test.mjs",
         "tests/public/android-update.test.mjs"
       ]
     }

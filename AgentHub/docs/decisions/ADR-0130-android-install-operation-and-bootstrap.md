@@ -43,6 +43,13 @@ deletion or a protection bypass.
 
 ## Consequences
 
+Activity teardown settles only install execution tokens positively returned
+unstarted by its executor, against their exact unchanged admission receipts.
+Atomic execution/cancellation excludes active or possibly committed work; a
+missing session is not cancellation authority. Rejected submission uses the
+same never-started boundary. Repeated explicit source-permission continuation
+reopens settings with the same UUID and unchanged normal/external mode.
+
 Structured operation/session/API/stage/status diagnostics replace raw OEM toasts.
 The old callback remains historical; no fabricated binding is made for it.
 JVM tests cover receipt and artifact policy, not actual Android/OEM lifecycle.

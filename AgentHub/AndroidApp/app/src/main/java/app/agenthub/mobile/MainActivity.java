@@ -113,6 +113,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        UpdateInstaller.pause(this);
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
@@ -125,7 +126,7 @@ public final class MainActivity extends Activity {
             pendingFileChooser = null;
         }
         pendingResourceBytes = null;
-        worker.shutdownNow();
+        UpdateInstallWork.cancelReturned(worker.shutdownNow());
         super.onDestroy();
     }
 

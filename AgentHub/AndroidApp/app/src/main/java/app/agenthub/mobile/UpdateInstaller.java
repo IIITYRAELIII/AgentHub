@@ -104,19 +104,23 @@ final class UpdateInstaller {
                     Uri.parse("package:" + BuildConfig.APPLICATION_ID)), SOURCE_PERMISSION);
                 return;
             }
-            if (Build.VERSION.SDK_INT >= 33
-                && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                // Optional: denial never grants install permission or causes an automatic retry.
-                activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
-            }
             // Persist admission before asynchronous verification, session creation or external dispatch.
             state = state.begin(expectedId, external);
             save(activity, state);
             UpdateInstallState admitted = state;
-            try { activity.runUpdateWorker(() -> dispatch(activity, admitted)); }
+            Context context = activity.getApplicationContext();
+            UpdateInstallWork work = new UpdateInstallWork(() -> dispatch(activity, admitted),
+                () -> neverStarted(context, admitted));
+            try {
+                if (Build.VERSION.SDK_INT >= 33
+                    && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    // Optional presentation cannot strand admitted work or authorize installation.
+                    activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+                }
+            } catch (Exception error) { diagnostic("NOTIFICATION_PERMISSION_UNAVAILABLE"); }
+            try { activity.runUpdateWorker(work); }
             catch (java.util.concurrent.RejectedExecutionException error) {
-                save(activity, require(activity, admitted.id).localFailure("WORKER_NOT_STARTED", false));
-                changed(activity);
+                work.cancelBeforeStart();
             }
         } catch (Exception error) {
             diagnostic("INSTALL_NOT_STARTED");
@@ -129,6 +133,17 @@ final class UpdateInstaller {
         if (state == null || state.stage != UpdateInstallState.Stage.PERMISSION) return;
         if (activity.getPackageManager().canRequestPackageInstalls()) request(activity, state.id, state.external);
         else Toast.makeText(activity, "Разреши установку из Agent Hub в системных настройках, затем нажми «Продолжить».", Toast.LENGTH_LONG).show();
+    }
+
+    private static synchronized void neverStarted(Context context, UpdateInstallState admitted) {
+        try {
+            UpdateInstallState current = require(context, admitted.id);
+            UpdateInstallState cancelled = current.cancelledBeforeStart(admitted);
+            if (cancelled != current) {
+                save(context, cancelled);
+                changed(context);
+            }
+        } catch (Exception error) { diagnostic("NEVER_STARTED_RECEIPT_UNAVAILABLE"); }
     }
 
     static synchronized void artifactRestored(Context context, UpdateInstallState expected) {

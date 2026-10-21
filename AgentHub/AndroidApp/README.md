@@ -152,8 +152,14 @@ URL, токены, enrollment и содержимое чата не копиру
 
 ### Проверки Android updater
 
+Повторное «Продолжить» после отказа разрешения вновь открывает настройки для
+той же операции, сохраняя выбранный способ установки. При уничтожении Activity
+установка, которую её executor положительно вернул как ещё не начавшуюся,
+получает результат отмены до запуска. Уже начатая/неопределённая установка этим
+не отменяется и не повторяется; отсутствие session само по себе ничего не решает.
+
 ```powershell
-node --test tests/public/android-install-behavior.test.mjs tests/public/android-update.test.mjs
+node --test tests/public/android-install-behavior.test.mjs tests/public/android-install-recovery.test.mjs tests/public/android-update.test.mjs
 # Из AndroidApp (JDK 17, SDK 36, Gradle 8.13):
 gradle :app:assembleDebug --offline -PagentHubVersionCode=<newer-code>
 ```
