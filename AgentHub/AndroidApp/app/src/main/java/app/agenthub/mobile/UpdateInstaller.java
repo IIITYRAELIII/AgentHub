@@ -31,7 +31,6 @@ import java.util.Arrays;
 final class UpdateInstaller {
     static final int SOURCE_PERMISSION = 1201;
     static final int NOTIFICATION_PERMISSION = 1204;
-    static final int EXTERNAL_INSTALL = 1205;
     private static final String PREFS = "agent-hub-update";
     private static final String KEY = "current";
     private static final String CHANNEL = "agent-hub-update";
@@ -48,7 +47,10 @@ final class UpdateInstaller {
     }
 
     private static void save(Context context, UpdateInstallState state) {
-        if (!context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, state.encode()).commit())
+        android.content.SharedPreferences.Editor editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY, state.encode());
+        if (state.stage == UpdateInstallState.Stage.EXTERNAL) editor.remove("external-request").remove("external-operation");
+        if (!editor.commit())
             throw new IllegalStateException("INSTALL_RECEIPT_WRITE");
         Log.i("AgentHubUpdate", state.diagnostic(Build.VERSION.SDK_INT));
     }
@@ -92,13 +94,12 @@ final class UpdateInstaller {
         if (foreground.get() == activity) foreground.clear();
     }
 
-    static synchronized void request(MainActivity activity, boolean external) {
+    static synchronized void request(MainActivity activity, String expectedId, boolean external) {
         if (foreground.get() != activity || activity.isFinishing() || activity.isDestroyed()) return;
         try {
-            UpdateInstallState state = read(activity);
-            if (state == null) return;
+            UpdateInstallState state = require(activity, expectedId);
             if (!activity.getPackageManager().canRequestPackageInstalls()) {
-                save(activity, state.permission(external));
+                save(activity, state.permission(expectedId, external));
                 activity.startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + BuildConfig.APPLICATION_ID)), SOURCE_PERMISSION);
                 return;
@@ -109,7 +110,7 @@ final class UpdateInstaller {
                 activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
             }
             // Persist admission before asynchronous verification, session creation or external dispatch.
-            state = state.begin(external);
+            state = state.begin(expectedId, external);
             save(activity, state);
             UpdateInstallState admitted = state;
             try { activity.runUpdateWorker(() -> dispatch(activity, admitted)); }
@@ -126,7 +127,7 @@ final class UpdateInstaller {
     static synchronized void sourcePermissionResult(MainActivity activity) {
         UpdateInstallState state = read(activity);
         if (state == null || state.stage != UpdateInstallState.Stage.PERMISSION) return;
-        if (activity.getPackageManager().canRequestPackageInstalls()) request(activity, state.external);
+        if (activity.getPackageManager().canRequestPackageInstalls()) request(activity, state.id, state.external);
         else Toast.makeText(activity, "Разреши установку из Agent Hub в системных настройках, затем нажми «Продолжить».", Toast.LENGTH_LONG).show();
     }
 
@@ -207,7 +208,12 @@ final class UpdateInstaller {
             Intent install = new Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(uri, "application/vnd.android.package-archive")
                 .putExtra(Intent.EXTRA_RETURN_RESULT, true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             install.setClipData(ClipData.newRawUri("Agent Hub update", uri));
-            activity.startActivityForResult(install, EXTERNAL_INSTALL);
+            android.content.SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            int request = UpdateInstallState.nextExternalRequest(prefs.getInt("external-sequence", 4095));
+            if (!prefs.edit().putInt("external-sequence", request).putInt("external-request", request)
+                .putString("external-operation", current.id).commit()) throw new IllegalStateException("INSTALL_RECEIPT_WRITE");
+            Log.i("AgentHubUpdate", "update=" + current.id + " externalRequest=" + request + " stage=EXTERNAL_DISPATCH");
+            activity.startActivityForResult(install, request);
         } catch (Exception error) {
             // An Activity launch can be ambiguous too. Only actual installed-version evidence clears EXTERNAL.
             save(activity, require(activity, admitted.id).localFailure(reason(error), true));
@@ -215,10 +221,13 @@ final class UpdateInstaller {
         }
     }
 
-    static synchronized void externalResult(MainActivity activity, int result) {
+    static synchronized void externalResult(MainActivity activity, int request, int result) {
         try {
             UpdateInstallState state = read(activity);
-            if (state == null || state.stage != UpdateInstallState.Stage.EXTERNAL) return;
+            android.content.SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            if (state == null || !state.acceptsExternalResult(prefs.getString("external-operation", ""),
+                prefs.getInt("external-request", -1), request)) return;
+            Log.i("AgentHubUpdate", "update=" + state.id + " externalRequest=" + request + " result=" + result + " stage=EXTERNAL_RESULT");
             PackageInfo installed = activity.getPackageManager().getPackageInfo(BuildConfig.APPLICATION_ID, 0);
             long version = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
             if (version >= state.version) save(activity, state.installed(state.version));
@@ -256,10 +265,10 @@ final class UpdateInstaller {
         changed(context);
     }
 
-    static synchronized void openConfirmation(MainActivity activity) {
+    static synchronized void openConfirmation(MainActivity activity, String expectedId) {
         try {
-            UpdateInstallState state = read(activity);
-            if (state == null || state.stage != UpdateInstallState.Stage.USER_ACTION || foreground.get() != activity) return;
+            UpdateInstallState state = require(activity, expectedId);
+            if (state.stage != UpdateInstallState.Stage.USER_ACTION || foreground.get() != activity) return;
             PendingIntent action = confirmationId.equals(state.id) ? confirmation : null;
             if (action == null) {
                 // NotificationManager retains our scoped PendingIntent across ordinary process recreation.

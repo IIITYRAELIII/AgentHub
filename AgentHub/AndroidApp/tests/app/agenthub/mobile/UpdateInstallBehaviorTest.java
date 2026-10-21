@@ -19,17 +19,27 @@ public final class UpdateInstallBehaviorTest {
         check(refused);
     }
     private static UpdateInstallState commit() {
-        return UpdateInstallState.ready(20, 100, HASH).begin(false).session(44).committing();
+        UpdateInstallState state = UpdateInstallState.ready(20, 100, HASH);
+        return state.begin(state.id, false).session(44).committing();
     }
     public static void main(String[] args) throws Exception {
         switch (args[0]) {
             case "permission": {
                 UpdateInstallState original = UpdateInstallState.ready(20, 100, HASH);
-                UpdateInstallState resumed = UpdateInstallState.decode(original.permission(false).encode());
+                UpdateInstallState resumed = UpdateInstallState.decode(original.permission(original.id, false).encode());
                 check(resumed.id.equals(original.id));
                 check(resumed.stage == UpdateInstallState.Stage.PERMISSION);
-                check(resumed.begin(false).stage == UpdateInstallState.Stage.WRITING);
-                refuses(() -> original.begin(true));
+                check(resumed.begin(resumed.id, false).stage == UpdateInstallState.Stage.WRITING);
+                refuses(() -> original.begin(original.id, true));
+                break;
+            }
+            case "stale-ui": {
+                UpdateInstallState old = UpdateInstallState.ready(20, 100, HASH);
+                UpdateInstallState current = UpdateInstallState.ready(21, 100, HASH);
+                refuses(() -> current.permission(old.id, false));
+                refuses(() -> current.begin(old.id, false));
+                refuses(() -> current.begin(old.id, true));
+                check(current.begin(current.id, false).stage == UpdateInstallState.Stage.WRITING);
                 break;
             }
             case "binding": {
@@ -47,26 +57,34 @@ public final class UpdateInstallBehaviorTest {
                 check(reopened.status == 3 && reopened.legacyStatus == -115 && reopened.terminal());
                 check(reopened.callback(reopened.id, 44, -1, 0, "LATE") == reopened);
                 check(reopened.callback(reopened.id, 44, 0, 1, "LATE") == reopened);
-                refuses(() -> reopened.begin(false));
-                UpdateInstallState explicit = reopened.begin(true);
+                refuses(() -> reopened.begin(reopened.id, false));
+                UpdateInstallState explicit = reopened.begin(reopened.id, true);
                 check(explicit.id.equals(state.id) && explicit.stage == UpdateInstallState.Stage.EXTERNAL);
                 check(explicit.callback(state.id, 44, 3, -115, "LATE") == explicit);
-                refuses(() -> explicit.begin(true));
+                refuses(() -> explicit.begin(explicit.id, true));
                 UpdateInstallState restored = reopened.artifactRestored();
                 check(restored.id.equals(reopened.id) && restored.status == reopened.status && restored.terminal());
-                check(restored.begin(true).stage == UpdateInstallState.Stage.EXTERNAL);
+                check(restored.begin(restored.id, true).stage == UpdateInstallState.Stage.EXTERNAL);
                 refuses(() -> explicit.artifactRestored());
+                int first = UpdateInstallState.nextExternalRequest(4095);
+                int second = UpdateInstallState.nextExternalRequest(first);
+                check(!explicit.acceptsExternalResult(explicit.id, second, first));
+                check(!explicit.acceptsExternalResult("foreign", second, second));
+                check(explicit.acceptsExternalResult(explicit.id, second, second));
+                check(explicit.localFailure("IO_EXCEPTION", true).acceptsExternalResult(explicit.id, second, second));
+                refuses(() -> UpdateInstallState.nextExternalRequest(65535));
+                refuses(() -> UpdateInstallState.nextExternalRequest(Integer.MAX_VALUE));
                 break;
             }
             case "unknown": {
                 UpdateInstallState current = commit();
                 UpdateInstallState unknown = UpdateInstallState.decode(current.localFailure("IO_EXCEPTION", true).encode());
                 check(unknown.stage == UpdateInstallState.Stage.UNKNOWN && unknown.busy());
-                refuses(() -> unknown.begin(false));
-                refuses(() -> unknown.begin(true));
+                refuses(() -> unknown.begin(unknown.id, false));
+                refuses(() -> unknown.begin(unknown.id, true));
                 check(unknown.callback(current.id, 44, 0, 1, "OK").stage == UpdateInstallState.Stage.SUCCESS);
-                UpdateInstallState abandoned = UpdateInstallState.ready(20, 100, HASH).begin(false)
-                    .localFailure("IO_EXCEPTION", false);
+                UpdateInstallState preparing = UpdateInstallState.ready(20, 100, HASH);
+                UpdateInstallState abandoned = preparing.begin(preparing.id, false).localFailure("IO_EXCEPTION", false);
                 check(abandoned.stage == UpdateInstallState.Stage.FAILED);
                 break;
             }
@@ -75,7 +93,7 @@ public final class UpdateInstallBehaviorTest {
                 UpdateInstallState pending = UpdateInstallState.decode(state.callback(state.id, 44, -1, 0, "IGNORED").encode());
                 check(pending.stage == UpdateInstallState.Stage.USER_ACTION && pending.busy());
                 check(pending.confirmationOpened().code.equals("USER_ACTION_OPENED"));
-                refuses(() -> pending.begin(true));
+                refuses(() -> pending.begin(pending.id, true));
                 check(pending.callback(state.id, 44, 3, -115, "INSTALL_FAILED_ABORTED").stage == UpdateInstallState.Stage.FAILED);
                 break;
             }

@@ -160,7 +160,7 @@ public final class MainActivity extends Activity {
             try { UpdateInstaller.sourcePermissionResult(this); }
             catch (Exception error) { UpdateInstaller.diagnostic("SOURCE_PERMISSION_RESULT_UNAVAILABLE"); }
         }
-        if (requestCode == UpdateInstaller.EXTERNAL_INSTALL) UpdateInstaller.externalResult(this, resultCode);
+        if (requestCode >= 4096) UpdateInstaller.externalResult(this, requestCode, resultCode);
     }
 
     @Override
@@ -660,7 +660,7 @@ public final class MainActivity extends Activity {
         if (state.stage == UpdateInstallState.Stage.SUCCESS) return;
         if (state.stage == UpdateInstallState.Stage.READY && Build.VERSION.SDK_INT >= 31
             && getPackageManager().canRequestPackageInstalls()) {
-            UpdateInstaller.request(this, false);
+            UpdateInstaller.request(this, state.id, false);
             return;
         }
         AlertDialog.Builder dialog = new AlertDialog.Builder(this)
@@ -674,20 +674,20 @@ public final class MainActivity extends Activity {
         switch (state.stage) {
             case READY:
                 dialog.setMessage("Новая версия загружена. Размер, SHA-256, пакет и подпись проверены. Android может запросить подтверждение.")
-                    .setPositiveButton("Установить", (item, which) -> UpdateInstaller.request(this, false));
+                    .setPositiveButton("Установить", (item, which) -> UpdateInstaller.request(this, state.id, false));
                 break;
             case PERMISSION:
                 dialog.setMessage("Разреши установку из Agent Hub в системных настройках. Данные приложения сохраняются.")
-                    .setPositiveButton("Продолжить", (item, which) -> UpdateInstaller.request(this, state.external));
+                    .setPositiveButton("Продолжить", (item, which) -> UpdateInstaller.request(this, state.id, state.external));
                 break;
             case USER_ACTION:
                 dialog.setMessage("Android ожидает подтверждение в системном установщике. Если приложение было закрыто, открой уведомление обновления.")
-                    .setPositiveButton("Подтвердить", (item, which) -> UpdateInstaller.openConfirmation(this));
+                    .setPositiveButton("Подтвердить", (item, which) -> UpdateInstaller.openConfirmation(this, state.id));
                 break;
             case FAILED:
                 dialog.setMessage((state.status > 0 ? "Android отказал в обновлении. " : "Не удалось подготовить обновление. ")
                     + "Можно открыть проверенный APK в системном установщике. Если отказ повторится, скопируй диагностику. Удалять Agent Hub не нужно.")
-                    .setPositiveButton("Открыть APK", (item, which) -> UpdateInstaller.request(this, true));
+                    .setPositiveButton("Открыть APK", (item, which) -> UpdateInstaller.request(this, state.id, true));
                 if (state.code.matches("APK_(PATH|SIZE|HASH|PARSE)")) {
                     dialog.setPositiveButton("Загрузить APK", (item, which) -> restoreUpdateArtifact(state));
                 }

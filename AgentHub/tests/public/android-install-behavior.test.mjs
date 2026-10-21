@@ -19,7 +19,7 @@ test("Android install receipt and artifact gates execute on the JDK", async (t) 
       path.join(production, "UpdateInstallState.java"), path.join(production, "UpdateArtifact.java"),
       path.join(root, "AndroidApp/tests/app/agenthub/mobile/UpdateInstallBehaviorTest.java")]);
     assert.equal(compiled.stderr, "");
-    for (const scenario of ["permission", "binding", "terminal", "unknown", "user-action", "installed", "identity", "bytes"]) {
+    for (const scenario of ["permission", "stale-ui", "binding", "terminal", "unknown", "user-action", "installed", "identity", "bytes"]) {
       await t.test(scenario, async () => {
         const result = await exec(binary("java"), ["-cp", directory, "app.agenthub.mobile.UpdateInstallBehaviorTest", scenario]);
         assert.equal(result.stderr, "");

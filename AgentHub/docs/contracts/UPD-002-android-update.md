@@ -29,6 +29,8 @@ It does not independently launch an Activity or infer an outcome from a toast.
 - Terminal success/failure absorbs late pending/duplicate callbacks. Foreign
   operation/session callbacks cannot alter the receipt. Activity recreation,
   unknown-source settings and callback delivery reuse the same operation ID.
+  UI actions carry the displayed operation ID; a stale dialog cannot install or
+  request permission for a newer operation that has replaced its receipt.
 - A commit exception, missing session, Activity closure or timeout cannot prove
   failure. UNKNOWN blocks a second installer; no automatic session re-commit,
   automatic external fallback or retry loop exists. After process replacement,

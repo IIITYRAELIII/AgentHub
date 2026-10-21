@@ -34,12 +34,14 @@ final class UpdateInstallState {
     boolean terminal() { return stage == Stage.SUCCESS || stage == Stage.FAILED; }
     boolean busy() { return !terminal() && stage != Stage.READY && stage != Stage.PERMISSION; }
 
-    UpdateInstallState permission(boolean external) {
+    UpdateInstallState permission(String expectedId, boolean external) {
+        if (!id.equals(expectedId)) throw new IllegalStateException("Stale update action");
         if (!(stage == Stage.READY || (stage == Stage.FAILED && external))) throw new IllegalStateException("Install already dispatched");
         return copy(Stage.PERMISSION, session, status, legacyStatus, "SOURCE_PERMISSION", external);
     }
 
-    UpdateInstallState begin(boolean external) {
+    UpdateInstallState begin(String expectedId, boolean external) {
+        if (!id.equals(expectedId)) throw new IllegalStateException("Stale update action");
         if (!(stage == Stage.READY || stage == Stage.PERMISSION || (stage == Stage.FAILED && external)))
             throw new IllegalStateException("Install already dispatched");
         if (external && !(stage == Stage.FAILED || (stage == Stage.PERMISSION && this.external)))
@@ -79,6 +81,16 @@ final class UpdateInstallState {
     UpdateInstallState artifactRestored() {
         if (stage != Stage.FAILED) throw new IllegalStateException("Install still active");
         return copy(stage, session, status, legacyStatus, "APK_RESTORED", external);
+    }
+
+    static int nextExternalRequest(int previous) {
+        if (previous < 4095 || previous >= 65535) throw new IllegalStateException("External request counter exhausted");
+        return previous + 1;
+    }
+
+    boolean acceptsExternalResult(String operation, int expectedRequest, int actualRequest) {
+        return (stage == Stage.EXTERNAL || (stage == Stage.UNKNOWN && external))
+            && id.equals(operation) && expectedRequest >= 4096 && expectedRequest <= 65535 && expectedRequest == actualRequest;
     }
 
     UpdateInstallState installed(int installedVersion) {
