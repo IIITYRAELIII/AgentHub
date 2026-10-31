@@ -12,7 +12,7 @@ async function fixture(t, prepare, record) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const forbidden = () => assert.fail("No publication, provider, lifecycle or cleanup effect");
   const services = createReleaseOperationServices({ dataDir: root, runtimeRoot: root,
-    workspaceCatalog: { workspace: forbidden, hierarchy: forbidden }, taskBoard: { task: forbidden },
+    workspaceCatalog: { workspace: forbidden, hierarchy: forbidden }, taskBoard: { task: forbidden, releaseTasks: forbidden },
     taskGitWorkspaces: new TaskGitWorkspaceService({ dataDir: root, recordTiming: record }),
     releasePreflight: { prepareOperationGeneration: prepare,
       validateOperationGeneration: forbidden, operationSelection: forbidden,
