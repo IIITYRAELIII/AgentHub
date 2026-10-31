@@ -1,5 +1,15 @@
 # Native storage retention
 
+An explicitly authorized operational consumer can call the SAME service's
+`runApproved` with at most three exact previously reviewed owner previews. Each
+binding is checked again by its artifact owner before admission. This path uses
+the existing storage lease, maintenance parent/pending children and owner prune/
+reconcile; it performs no discovery and does not advance the automatic cursor or
+reconcile unrelated pending artifacts. Readiness, busy, isolation, stopping and
+admission budgets remain effective. A changed binding for an admitted UNKNOWN
+cannot replace its original authority or start another effect. No public tool,
+alternate cleanup database or generic pathname-delete API is added.
+
 Normal installed Hub startup schedules policy v3 after readiness and periodically
 every six hours. The installer does not start the application to run cleanup.
 No per-user external scheduled task or Codex automation is required. Test Contour,
@@ -31,6 +41,14 @@ connected and free of borrowed objects. The bundle's advertised heads are retain
 in the original maintenance intent. Repositories, refs, merge journals, WIP,
 attachments and historical results are preserved. An open, dirty, unpublished,
 unknown, changed, oversized or unsupported artifact is retained with a reason.
+
+The publication preview resolves the exact repository entry in a multi-repository
+publication. If origin/main later advances, the recorded publication must remain
+its ancestor. The later tip does not grant cleanup authority to later Task work:
+the result, branch and worktree are checked against the durable published commit.
+An unmatched repository cannot borrow the record's top-level revision. This
+corrects false retention after repository separation without expanding which
+artifact kinds the owners may delete (ADR-HUB-385).
 
 Each pass has at most three units and a cooperative 20-second admission budget.
 Hashing/deleting one admitted transport may finish later; shutdown drains the
@@ -123,3 +141,10 @@ Native API references: [GetFileInformationByHandleEx](https://learn.microsoft.co
 [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle).
 Git's [rev-list --quiet](https://git-scm.com/docs/git-rev-list) tests object
 connectivity without printing a full object inventory.
+
+Canonical maintenance writes use the existing bounded asynchronous SQLite
+mutation queue. Only one exact SQL create/transition/settlement is retried on
+SQLite contention, with its original ID/CAS and current lease; artifact effects
+are never inside that queue. Ready/release/stop state is rechecked after queued
+admission. A failed write or ambiguous artifact outcome preserves the existing
+original for ordinary reconciliation rather than creating a replacement effect.
