@@ -15,6 +15,7 @@ import { readAgentHubVersion } from "../../../src/infrastructure/filesystem/agen
 import { nextRuntimeReleaseVersion } from "../../../src/infrastructure/filesystem/runtime-release-version.mjs";
 import { runtimeHostSourceHash } from "../../../src/infrastructure/process/runtime-host-builder.mjs";
 import { ReleasePreparationRejectedError } from "../../../src/domain/release-preparation.mjs";
+import { withTaskOperationTiming, measureTaskOperation } from "../../../src/infrastructure/process/task-operation-timing.mjs";
 
 const run = promisify(execFile);
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -429,6 +430,45 @@ test("installed local source rejects substituted pins, selection, source and act
   await assert.rejects(f.verify(), /origin differs/);
   assert.equal(await git(f.primary, ["rev-parse", "main"]), f.main);
   assert.equal(await git(f.primary, ["status", "--porcelain=v1"]), "");
+});
+
+test("native baseline timing retains real command classes and direct proof failures after suppression", async t => {
+  const f = await fixture(t);
+  const service = new ReleaseGitWorkspaceService({ dataDir: path.join(f.root, "data"), environment: f.environment });
+  const request = { projectRoot: f.primary, workspaceId: "workspace", planRevision: f.p.planRevision,
+    frozenTasks: f.tasks, approvedBaseCommit: f.source, baseProvenance: f.p };
+  const events = [];
+  const traced = (operationId, operation) => withTaskOperationTiming({ operationId, generation: 3,
+    record: event => events.push(event) }, async () => {
+    for (let index = 0; index < 512; index += 1) {
+      await measureTaskOperation("git-child", () => index, { detail: true, command: "status" });
+    }
+    return operation();
+  });
+  const candidate = await traced("real-baseline-success", () => service.prepareCandidate(request));
+  const success = events.filter(event => event.operationId === "real-baseline-success");
+  assert.equal(success.filter(event => event.stage === "release:git-command").length, 0);
+  const summary = success.find(event => event.stage === "trace-summary");
+  for (const command of ["ls-remote", "rev-list", "status", "cat-file"]) {
+    const group = summary.stageAggregates.find(group => group.stage === "release:git-command" && group.command === command);
+    assert.ok(group?.count > 0, `missing real suppressed command class ${command}`);
+    assert.equal(group.suppressedCount, group.count);
+  }
+  assert.ok(success.some(event => event.stage === "release:local-source-validate" && event.phase === "end" && event.outcome === "ok"));
+  const checkpoint = await readFile(path.join(path.dirname(candidate.releaseRoot), "checkpoint.json"));
+  await assert.rejects(traced("real-baseline-refusal", () => service.prepareCandidate({ ...request,
+    validateBeforeCommit: () => save(f.runtimeRoot, "current.json", JSON.stringify({ current: "raced-release" })) })),
+    /installed release changed/u);
+  assert.deepEqual(await readFile(path.join(path.dirname(candidate.releaseRoot), "checkpoint.json")), checkpoint);
+  const rejected = events.filter(event => event.operationId === "real-baseline-refusal");
+  assert.ok(rejected.some(event => event.stage === "release:local-source-validate" && event.phase === "end" && event.outcome === "error"));
+  assert.equal(rejected.find(event => event.stage === "trace-summary").stageAggregates
+    .find(group => group.stage === "release:local-source-validate").errorCount, 1);
+  assert.equal(await git(f.primary, ["rev-parse", "HEAD"]), f.main);
+  assert.equal(await git(f.primary, ["status", "--porcelain=v1"]), "");
+  assert.deepEqual(await readFile(path.join(f.release, "server.mjs")), f.physical);
+  assert.ok(!JSON.stringify(events).includes(f.root));
+  assert.ok(!JSON.stringify(events).includes("raced-release"));
 });
 
 test("native candidate retains installed local source and selected result through reuse, generation and freeze", async t => {

@@ -1153,6 +1153,9 @@ publication/main/primary validation, prepared-source checks, promotion and freez
 admission/owned-callback boundaries remain advisory observations of their existing
 owners. They neither skip validation nor establish a historical bottleneck or
 claim an improvement before an addressed deployed measurement and verification.
+Release Git command classes are fixed, payload-free and retained in these
+aggregates after suppression; direct installed-source validation has its own
+fixed span. Neither observation changes the command, proof or authority checks.
 
 ## Task preparation and definitive validation refusal
 

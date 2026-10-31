@@ -36,7 +36,7 @@ import { selectedCompositionFields, selectedCompositionIdentity } from "../../do
 import { canonicalPath } from "./config.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { withPublicationLock } from "../process/publication-lock.mjs";
-import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
+import { measureTaskOperation, recordTaskOperationTiming, taskOperationGitCommandClass } from "../process/task-operation-timing.mjs";
 import { publicationCheckpointFile, readPublicationCheckpoint } from "../persistence/publication-checkpoint.mjs";
 import {
   failedFrozenPublicationEvidence,
@@ -97,7 +97,8 @@ async function assertNativeRuntimeImportClosure(gitAt, composition) {
 }
 
 function runGit(args, options = {}) {
-  return measureTaskOperation("release:git-command", () => runGitUnmeasured(args, options), { detail: true });
+  return measureTaskOperation("release:git-command", () => runGitUnmeasured(args, options),
+    { detail: true, command: taskOperationGitCommandClass(args) });
 }
 
 function runGitUnmeasured(args, { cwd, timeoutMs = null, rawOutput = false, acceptableExitCodes = [], input = null, stdoutFd = null } = {}) {
@@ -2159,7 +2160,7 @@ export class ReleaseGitWorkspaceService {
           await git(["fetch", workspace, commit]);
         }
       }
-      const validateLocalSource = async () => {
+      const validateLocalSource = async () => measureTaskOperation("release:local-source-validate", async () => {
         if (localSource) await assertInstalledLocalSourceBaseline({ provenance: localSource, git,
           readOwnGitPublication: input => readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, ...input }),
           originalAuthority: this.#historicalChangelogOriginal(localSource),
@@ -2169,7 +2170,7 @@ export class ReleaseGitWorkspaceService {
           publishedRevision: await durablePublishedRevision(this.#environment, initial.root),
           planRevision: revision, tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }),
         });
-      };
+      });
       await validateLocalSource();
       const historyRequest = { projectRoot: initial.root, provenance, planRevision: revision, tasks };
       let historyAuthority = await this.#nativeHistoryAuthority(historyRequest);
