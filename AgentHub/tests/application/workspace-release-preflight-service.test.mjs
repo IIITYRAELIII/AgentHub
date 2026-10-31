@@ -13,6 +13,32 @@ import { createRepositoryProductionValidationAdapter } from "../../src/infrastru
 import { preparationEnvelope } from "../helpers/release-preparation-envelope.mjs";
 import { preparationHash } from "../../src/application/release-preparation-admission.mjs";
 import { localSourceSelectionHash } from "../../src/domain/release-base-provenance.mjs";
+import { measureTaskOperation, withTaskOperationTiming } from "../../src/infrastructure/process/task-operation-timing.mjs";
+
+test("generation preflight emits fixed validation timings and preserves planner rejection", async () => {
+  const f = localSourceFixture(), events = [];
+  f.service.measureOperation = measureTaskOperation;
+  f.service.releaseGitWorkspaces.prepareGeneration = async request => {
+    await request.validateBeforeCommit();
+    return f.candidate;
+  };
+  const original = { workspaceId: "workspace-1", operationId: "timed-release", generation: 4,
+    taskIds: ["task-current"] };
+  const result = await withTaskOperationTiming({ operationId: original.operationId, generation: 4,
+    record: event => events.push(event) }, () => f.service.prepareOperationGeneration(original));
+  assert.equal(result.releaseCandidates[0].baseCommit, f.p.sourceBaseCommit);
+  for (const stage of ["release:planner", "release:publication", "release:primary-validation"]) {
+    assert.ok(events.some(e => e.stage === stage && e.phase === "end" && e.outcome === "ok"), stage);
+  }
+  const refusal = new Error("private exact planner rejection");
+  f.service.releasePlanner.plan = async () => { throw refusal; };
+  await assert.rejects(withTaskOperationTiming({ operationId: original.operationId, generation: 5,
+    record: event => events.push(event) }, () => f.service.prepareOperationGeneration({ ...original, generation: 5 })),
+  error => error === refusal);
+  assert.equal(events.find(e => e.generation === 5 && e.stage === "release:planner" && e.phase === "end").outcome, "error");
+  assert.ok(!JSON.stringify(events).includes(refusal.message));
+  assert.equal(events.filter(e => e.stage === "trace-summary").length, 2);
+});
 
 const execFileAsync = promisify(execFile);
 

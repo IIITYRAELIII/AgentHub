@@ -320,9 +320,9 @@ export class WorkspaceReleasePreflightService {
   }
 
   async initialNativeTestState({ workspaceId, projectRoot } = {}) {
-    const plan = await this.releasePlanner.plan(workspaceId);
+    const plan = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId));
     if (plan.blocked?.length) throw new Error("Initial native Test current release plan is blocked");
-    const publication = await this.readPublicationState();
+    const publication = await this.measureOperation("release:publication", () => this.readPublicationState());
     publicationBaselineFor({ projectRoot }, publication);
     const candidate = await this.releaseGitWorkspaces.initialNativeTestCandidate(projectRoot);
     return { planRevision: plan.revision, publicationHash: taskGitIdentityHash(publication),
@@ -337,7 +337,7 @@ export class WorkspaceReleasePreflightService {
     requiredMethod(this.taskGitWorkspaces, "withTaskRepositoryRecoveryLock");
     const verify = async () => {
       await validate();
-      const plan = await this.releasePlanner.plan(workspaceId);
+      const plan = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId));
       const expected = envelope.tasks.map(({ taskId, taskRevision, resultCommit, projectRoot }) => (
         { taskId, taskRevision, resultCommit, projectRoot: canonicalRoot(projectRoot) }
       )).sort((a, b) => a.taskId.localeCompare(b.taskId));
@@ -348,7 +348,7 @@ export class WorkspaceReleasePreflightService {
       if (plan.revision !== envelope.planRevision || plan.blocked.length
           || JSON.stringify(expected) !== JSON.stringify(actual)
           || JSON.stringify(roots) !== JSON.stringify(envelope.repositories.map((item) => canonicalRoot(item.projectRoot)).sort())
-          || preparationHash(await this.readPublicationState()) !== envelope.publicationHash) {
+          || preparationHash(await this.measureOperation("release:publication", () => this.readPublicationState())) !== envelope.publicationHash) {
         throw new ReleasePreparationRejectedError("Preparation plan, full selection or publication changed");
       }
     };
@@ -387,7 +387,7 @@ export class WorkspaceReleasePreflightService {
   }
 
   async validateAwaitAcceptance({ workspaceId, acceptingTask, projectRoot, lease = null } = {}) {
-    const plan = await this.releasePlanner.plan(workspaceId, { acceptingTask });
+    const plan = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId, { acceptingTask }));
     const root = path.resolve(String(projectRoot ?? "").trim());
     const matches = readyRepositories(plan.ready).flatMap((repository) => (
       canonicalRoot(repository.projectRoot) === canonicalRoot(root)
@@ -504,7 +504,7 @@ export class WorkspaceReleasePreflightService {
   }
 
   async operationSelection({ workspaceId, taskIds } = {}) {
-    const plan = await this.releasePlanner.plan(workspaceId, { selectedTaskIds: taskIds });
+    const plan = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId, { selectedTaskIds: taskIds }));
     return readyRepositories(plan.ready).flatMap((repository) => (
       repository.frozenTasks.map((task) => ({
         taskId: task.taskId,
@@ -519,8 +519,8 @@ export class WorkspaceReleasePreflightService {
     requiredFunction(commit, "reviewed-main recovery commit");
     return this.withAwaitTransition(workspaceId, async () => {
       const verifyMain = async ({ repository, approval, publishedRevision }) => {
-        const audit = await this.releaseGitWorkspaces.inspectMainChanges({ projectRoot: repository.projectRoot, publishedRevision,
-          approvedLocalMainCommit: approval.approvedLocalMainCommit, approvedOriginMainCommit: approval.approvedOriginMainCommit });
+        const audit = await this.measureOperation("release:main-validation", () => this.releaseGitWorkspaces.inspectMainChanges({ projectRoot: repository.projectRoot, publishedRevision,
+          approvedLocalMainCommit: approval.approvedLocalMainCommit, approvedOriginMainCommit: approval.approvedOriginMainCommit }));
         if (!audit.approved || audit.approvalRequired || canonicalRoot(audit.projectRoot) !== canonicalRoot(repository.projectRoot)
             || audit.publishedRevision !== publishedRevision || audit.localMain !== approval.approvedLocalMainCommit
             || audit.originMain !== approval.approvedOriginMainCommit) {
@@ -528,19 +528,19 @@ export class WorkspaceReleasePreflightService {
         }
       };
       const capture = async () => {
-        const plan = await this.releasePlanner.plan(workspaceId, { selectedTaskIds: taskIds });
+        const plan = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId, { selectedTaskIds: taskIds }));
         if (plan.blocked?.length) throw new Error("Reviewed-main recovery selected plan is blocked");
         const repositories = readyRepositories(plan.ready);
         const selectedIds = [...new Set(repositories.flatMap(repository => repository.frozenTasks.map(task => task.taskId)))].sort();
         if (JSON.stringify(selectedIds) !== JSON.stringify([...taskIds].sort())) throw new Error("Reviewed-main recovery selected membership changed");
         const approvals = approvedRepositoryEntries(approvedRepositories);
         if (approvals.size !== repositories.length) throw new Error("Reviewed-main recovery repository membership changed");
-        const publication = await this.readPublicationState();
+        const publication = await this.measureOperation("release:publication", () => this.readPublicationState());
         const preparedCandidates = [], selectedResults = [], mainChecks = [];
         for (const repository of repositories) {
           const approval = approvals.get(canonicalRoot(repository.projectRoot));
           if (!approval) throw new Error("Reviewed-main recovery repository approval is missing");
-          await this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, { phase: "reviewed-main recovery" });
+          await this.measureOperation("release:primary-validation", () => this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, { phase: "reviewed-main recovery" }));
           const publishedRevision = publicationBaselineFor(repository, publication).publishedRevision;
           const evidence = await this.taskGitWorkspaces.releaseIntegrationEvidence({ projectRoot: repository.projectRoot, tasks: repository.frozenTasks });
           const base = await this.taskGitWorkspaces.releaseBaseEvidence({ projectRoot: repository.projectRoot, publishedBaseCommit: publishedRevision, tasks: repository.frozenTasks });
@@ -656,17 +656,17 @@ export class WorkspaceReleasePreflightService {
       throw new Error("Prospective Await preparation requires its lifecycle commit");
     }
     const planOptions = selectedTaskIds ? { selectedTaskIds } : {};
-    const baseline = await this.releasePlanner.plan(workspaceId, planOptions);
+    const baseline = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId, planOptions));
     const plan = acceptingTask
-      ? await this.releasePlanner.plan(workspaceId, { ...planOptions, acceptingTask })
+      ? await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId, { ...planOptions, acceptingTask }))
       : baseline;
     const validatePlan = async () => {
-      const current = await this.releasePlanner.plan(workspaceId, planOptions);
+      const current = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId, planOptions));
       if (current.revision !== baseline.revision) {
         throw new Error("release plan revision changed during PreRelease rebuild");
       }
       if (acceptingTask) {
-        const prospective = await this.releasePlanner.plan(workspaceId, { ...planOptions, acceptingTask });
+        const prospective = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId, { ...planOptions, acceptingTask }));
         if (prospective.revision !== plan.revision) throw new Error("Task changed during PreRelease acceptance preparation");
       }
     };
@@ -679,9 +679,9 @@ export class WorkspaceReleasePreflightService {
     const fallbackRepositories = [];
     const checkedPrimaries = new Set();
     for (const projectRoot of fallbackProjectRoots) {
-      const primary = await this.releaseGitWorkspaces.assertPrimaryInvariant(projectRoot, {
+      const primary = await this.measureOperation("release:primary-validation", () => this.releaseGitWorkspaces.assertPrimaryInvariant(projectRoot, {
         phase: "Await PreRelease rebuild",
-      });
+      }));
       fallbackRepositories.push(primary.projectRoot);
       checkedPrimaries.add(canonicalRoot(primary.projectRoot));
     }
@@ -692,7 +692,7 @@ export class WorkspaceReleasePreflightService {
     }
     const releaseCandidates = [];
     requiredMethod(this.taskGitWorkspaces, "releaseBaseEvidence");
-    const publication = await this.readPublicationState();
+    const publication = await this.measureOperation("release:publication", () => this.readPublicationState());
     const explicitApprovals = reviewedMainApprovals == null ? null : new Map(selectedRepositories.map((repository) => {
       const approval = approvalForRepository(repository, selectedRepositories, reviewedMainApprovals);
       if (!approval.approvedLocalMainCommit || !approval.approvedOriginMainCommit) {
@@ -703,7 +703,7 @@ export class WorkspaceReleasePreflightService {
     const baseChecks = [];
     const localSourceChecks = [];
     const validateBases = async () => {
-      const currentPublication = await this.readPublicationState();
+      const currentPublication = await this.measureOperation("release:publication", () => this.readPublicationState());
       for (const { repository, base, reviewed } of baseChecks) {
         const currentBaseline = publicationBaselineFor(repository, currentPublication);
         const current = await this.taskGitWorkspaces.releaseBaseEvidence({
@@ -746,9 +746,9 @@ export class WorkspaceReleasePreflightService {
       }
       const repository = selectedRepositories[index];
       if (!checkedPrimaries.has(canonicalRoot(repository.projectRoot))) {
-        await this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
+        await this.measureOperation("release:primary-validation", () => this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
           phase: "Await PreRelease rebuild",
-        });
+        }));
       }
       const base = await this.taskGitWorkspaces.releaseBaseEvidence({
         projectRoot: repository.projectRoot,
@@ -762,13 +762,13 @@ export class WorkspaceReleasePreflightService {
         const provenance = reviewedBaseProvenance({
           repository, publishedRevision: baseline.publishedRevision, approval,
         });
-        const audit = await this.releaseGitWorkspaces[preparation?.forwardPreparation?.readIsolation?.()
+        const audit = await this.measureOperation("release:main-validation", () => this.releaseGitWorkspaces[preparation?.forwardPreparation?.readIsolation?.()
           ? "inspectIsolationMainPins" : "inspectMainChanges"]({
           projectRoot: repository.projectRoot,
           publishedRevision: baseline.publishedRevision,
           approvedLocalMainCommit: provenance.approvedLocalMainCommit,
           approvedOriginMainCommit: provenance.approvedOriginMainCommit,
-        });
+        }));
         if (audit.approvalRequired || !audit.approved
             || canonicalRoot(audit.projectRoot) !== canonicalRoot(repository.projectRoot)
             || audit.publishedRevision !== provenance.publishedBaseCommit
@@ -932,7 +932,7 @@ export class WorkspaceReleasePreflightService {
       originalRequestId,
       expectedArgumentsHash: originalReceipt?.expectedArgumentsHash,
     });
-    const plan = await this.releasePlanner.plan(workspaceId);
+    const plan = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId));
     const requestedPlanRevision = requiredPlanRevision(expectedPlanRevision);
     if (plan.revision !== requestedPlanRevision) {
       throw new Error("release plan revision changed; preflight outcome remains unknown");
@@ -972,7 +972,7 @@ export class WorkspaceReleasePreflightService {
       }
       releaseCandidates.push(candidate);
     }
-    const current = await this.releasePlanner.plan(workspaceId);
+    const current = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId));
     if (current.revision !== plan.revision) {
       throw new Error("release plan revision changed during preflight readback; outcome remains unknown");
     }
@@ -998,7 +998,7 @@ export class WorkspaceReleasePreflightService {
     workspaceId, expectedPlanRevision, conflictsResolved,
     approvedLocalMainCommit, approvedOriginMainCommit, approvedRepositories, requestId,
   }) {
-    const plan = await this.releasePlanner.plan(workspaceId);
+    const plan = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId));
     const requestedPlanRevision = requiredPlanRevision(expectedPlanRevision);
     if (plan.revision !== requestedPlanRevision) {
       throw new Error("release plan revision changed; read and verify the current release plan again");
@@ -1007,7 +1007,7 @@ export class WorkspaceReleasePreflightService {
     if (plan.blocked.length) throw new Error("release has blocked changes");
 
     const selectedRepositories = readyRepositories(plan.ready);
-    const publication = await this.readPublicationState();
+    const publication = await this.measureOperation("release:publication", () => this.readPublicationState());
     if (!publication) throw new Error("release preflight has no last published revision");
     const mainAudits = [];
     const mainAuthorities = [];
@@ -1018,12 +1018,12 @@ export class WorkspaceReleasePreflightService {
         approvedOriginMainCommit,
         approvedRepositories,
       });
-      const audit = await this.releaseGitWorkspaces.inspectMainChanges({
+      const audit = await this.measureOperation("release:main-validation", () => this.releaseGitWorkspaces.inspectMainChanges({
         projectRoot: repository.projectRoot,
         publishedRevision: baseline.publishedRevision,
         approvedLocalMainCommit: approval.approvedLocalMainCommit,
         approvedOriginMainCommit: approval.approvedOriginMainCommit,
-      });
+      }));
       mainAudits.push(audit);
       mainAuthorities.push({ repository, baseline, approval, audit });
     }
@@ -1038,9 +1038,9 @@ export class WorkspaceReleasePreflightService {
     }
     const primaryRepositories = [];
     for (const repository of selectedRepositories) {
-      const primary = await this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
+      const primary = await this.measureOperation("release:primary-validation", () => this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
         phase: "release preflight",
-      });
+      }));
       const audit = mainAudits.find((entry) => canonicalRoot(entry.projectRoot) === canonicalRoot(repository.projectRoot));
       if (primary.headCommit !== audit.localMain) {
         throw new Error(`reviewed local main changed before candidate verification for ${repository.projectRoot}`);
@@ -1176,9 +1176,9 @@ export class WorkspaceReleasePreflightService {
       });
     }
     for (const [index, repository] of repositories.entries()) {
-      const afterPrimary = await this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
+      const afterPrimary = await this.measureOperation("release:primary-validation", () => this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
         phase: "release preflight completion",
-      });
+      }));
       const beforePrimary = primaryRepositories[index];
       if (afterPrimary.headCommit !== beforePrimary.headCommit
           || afterPrimary.indexFingerprint !== beforePrimary.indexFingerprint
@@ -1192,7 +1192,7 @@ export class WorkspaceReleasePreflightService {
         throw new Error(`prepared release candidate changed during preflight for ${repository.projectRoot}`);
       }
     }
-    const current = await this.releasePlanner.plan(workspaceId);
+    const current = await this.measureOperation("release:planner", () => this.releasePlanner.plan(workspaceId));
     if (current.revision !== plan.revision) {
       throw new Error("release plan revision changed during release preflight");
     }
