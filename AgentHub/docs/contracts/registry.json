@@ -477,7 +477,12 @@
         "src/infrastructure/filesystem/runtime-package-target.mjs",
         "tests/domain/runtime-package-identity.test.mjs",
         "tests/runtime/runtime-package-handoff.test.mjs",
-        "docs/decisions/ADR-HUB-376-public-package-handoff.md"
+        "docs/decisions/ADR-HUB-376-public-package-handoff.md",
+        "src/infrastructure/process/task-operation-timing.mjs",
+        "tests/infrastructure/task-operation-timing.test.mjs",
+        "tests/composition/release-compose-timing.test.mjs",
+        "tests/application/workspace-release-preflight-service.test.mjs",
+        "tests/infrastructure/filesystem/release-native-git.test.mjs"
       ]
     },
     {

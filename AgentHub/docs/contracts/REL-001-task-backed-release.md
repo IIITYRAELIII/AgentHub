@@ -1129,6 +1129,15 @@ Git arguments, stdout/stderr, source content, credentials and lock tokens are
 not diagnostic fields. These measurements do not assert that historical slow
 operations had the same cause as an isolated reproduction.
 
+Release composition establishes this same context through the existing Task Git
+timing port, keyed by the original release operation and positive generation.
+The existing bounded batch sink flushes success/error summaries and inclusive,
+non-additive fixed-stage aggregates even after child-detail suppression. Planner,
+publication/main/primary validation, prepared-source checks, promotion and freeze
+admission/owned-callback boundaries remain advisory observations of their existing
+owners. They neither skip validation nor establish a historical bottleneck or
+claim an improvement before an addressed deployed measurement and verification.
+
 ## Task preparation and definitive validation refusal
 
 Test delegates preparation to the snapshot owner instead of preparing the same
