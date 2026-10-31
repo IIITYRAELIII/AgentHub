@@ -411,7 +411,8 @@
         "tests/infrastructure/task-operation-timing.test.mjs",
         "tests/composition/release-compose-timing.test.mjs",
         "tests/application/workspace-release-preflight-service.test.mjs",
-        "tests/infrastructure/filesystem/release-native-git.test.mjs"
+        "tests/infrastructure/filesystem/release-native-git.test.mjs",
+        "tests/infrastructure/filesystem/local-source-baseline.test.mjs"
       ]
     },
     {

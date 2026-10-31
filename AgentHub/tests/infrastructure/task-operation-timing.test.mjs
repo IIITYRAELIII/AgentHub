@@ -8,8 +8,64 @@ import { createTaskOperationTimingBatchRecorder, measureTaskOperation, measureTa
   withTaskOperationTiming } from "../../src/infrastructure/process/task-operation-timing.mjs";
 import { TaskGitWorkspaceService, runTaskGitCommand } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { createTaskOperationTimingLogRecorder } from "../../src/infrastructure/persistence/task-operation-timing-log.mjs";
+import * as timing from "../../src/infrastructure/process/task-operation-timing.mjs";
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+
+test("release Git command aggregates retain classes and errors beyond the detail cap", async () => {
+  const events = [], failure = new Error("PRIVATE command failure");
+  await assert.rejects(withTaskOperationTiming({ operationId: "release-classes", generation: 7,
+    record: event => events.push(event) }, async () => {
+    for (let index = 0; index < 512; index += 1) {
+      await measureTaskOperation("release:git-command", () => index, { detail: true, command: "status" });
+    }
+    await measureTaskOperation("release:local-source-validate", async () => {
+      await measureTaskOperation("release:git-command", () => 1, { detail: true, command: "ls-remote" });
+      await measureTaskOperation("release:git-command", () => 2, { detail: true, command: "rev-list" });
+      await measureTaskOperation("release:git-command", () => { throw failure; },
+        { detail: true, command: "ls-remote" });
+    });
+  }), error => error === failure);
+  const summary = events.find(event => event.stage === "trace-summary");
+  const groups = summary.stageAggregates.filter(group => group.stage === "release:git-command");
+  assert.equal(summary.suppressedDetailSpans, 3);
+  assert.equal(events.filter(event => event.stage === "release:git-command" && event.phase === "start").length, 512);
+  assert.deepEqual(groups.map(({ command, count, errorCount, suppressedCount }) =>
+    ({ command, count, errorCount, suppressedCount })), [
+    { command: "status", count: 512, errorCount: 0, suppressedCount: 0 },
+    { command: "ls-remote", count: 2, errorCount: 1, suppressedCount: 2 },
+    { command: "rev-list", count: 1, errorCount: 0, suppressedCount: 1 },
+  ]);
+  assert.ok(groups.every(group => group.inclusiveMs >= 0 && group.maxMs >= 0));
+  const baseline = events.find(event => event.stage === "release:local-source-validate" && event.phase === "end");
+  assert.equal(baseline.outcome, "error");
+  assert.equal(summary.stageAggregates.find(group => group.stage === baseline.stage).errorCount, 1);
+  assert.ok(events.every(event => event.generation === 7));
+  assert.ok(!JSON.stringify(events).includes(failure.message));
+});
+
+test("release Git command classification skips known global options without logging private operands", () => {
+  const classify = timing.taskOperationGitCommandClass;
+  const cases = [
+    [["ls-remote", "https://PRIVATE.invalid/repository", "refs/heads/PRIVATE"], "ls-remote"],
+    [["-C", "status", "-c", "private.value=diff", "rev-list", "PRIVATE"], "rev-list"],
+    [["--no-optional-locks", "--literal-pathspecs", "--no-lazy-fetch", "status"], "status"],
+    [["--git-dir=PRIVATE", "--work-tree", "PRIVATE", "diff", "PRIVATE"], "diff"],
+    [["-cprivate.value=PRIVATE", "cat-file", "--batch"], "cat-file"],
+    [["merge", "--abort"], "merge-abort"],
+    [["PRIVATE", "status"], "other"],
+    [["--PRIVATE", "status"], "other"],
+    [["-C"], "other"],
+    [["-c", "PRIVATE"], "other"],
+    [[42, "status"], "other"],
+    [null, "other"],
+  ];
+  for (const [args, expected] of cases) {
+    const before = structuredClone(args);
+    assert.equal(classify(args), expected);
+    assert.deepEqual(args, before);
+  }
+});
 
 test("concurrent operations retain identity, original errors and bounded diagnostics", async () => {
   const events = [], gate = deferred(), started = deferred();
