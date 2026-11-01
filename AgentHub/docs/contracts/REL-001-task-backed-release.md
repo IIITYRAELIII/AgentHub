@@ -258,6 +258,11 @@ one invocation-local revision query. Missing main stays distinct from missing
 HEAD; detached, unborn and non-primary holders still refuse. Dirty-path reads,
 physical-byte hashes, exact index entries and worktree-holder checks retain
 their existing independent semantics and run again at the same boundaries.
+One fresh tagged `ls-files` read may supply both untracked names and complete
+stage-index entries, preserving each original NUL-framed stream's order and text
+conversion. Both diff reads retain Git's existing rename/copy/config policy;
+porcelain status does not replace them. No Git configuration or primary index
+is changed and no observation is cached across snapshots.
 Installed-source verification reads selected Git blobs in one invocation-local
 OID batch, checking each object's type, length and content hash. The current
 runtime pointer, manifest digest and every physical file are still read and
