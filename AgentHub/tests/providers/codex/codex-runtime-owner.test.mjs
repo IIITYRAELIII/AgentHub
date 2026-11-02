@@ -65,6 +65,17 @@ test("Restart Manager preserves errors deadline and session cleanup during negot
   }
 });
 
+test("Restart Manager retains query and thrown or returned cleanup causes exactly once", { skip: process.platform !== "win32" }, async () => {
+  const root = path.resolve(import.meta.dirname, "../../..");
+  const { stdout, stderr } = await promisify(execFile)(path.join(process.env.SystemRoot,
+    "System32/WindowsPowerShell/v1.0/powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive",
+    "-ExecutionPolicy", "Bypass", "-File", path.join(root, "tests/fixtures/restart-manager-enumeration.ps1"),
+    "-SourcePath", path.join(root, "codex-rollout-processes.ps1"), "-Case", "cleanup-causes"],
+  { windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024 });
+  assert.equal(stderr, "");
+  assert.deepEqual(JSON.parse(stdout), { reviewerOracle: "passed", cleanupEdges: 6, acquiredSessionsEndedOnce: true });
+});
+
 test("Restart Manager corrected private script is callable through the unchanged Windows probe port", {
   skip: process.platform !== "win32",
 }, async t => {

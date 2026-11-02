@@ -156,12 +156,15 @@ public static class AgentHubRestartManager
         }
         finally
         {
-            var endResult = api.End(handle);
-            if (endResult != 0)
+            try
             {
-                var cleanupFailure = new InvalidOperationException("RmEndSession failed: " + endResult);
+                var endResult = api.End(handle);
+                if (endResult != 0) throw new InvalidOperationException("RmEndSession failed: " + endResult);
+            }
+            catch (Exception cleanupFailure)
+            {
                 if (queryFailure != null) throw new AggregateException(queryFailure, cleanupFailure);
-                throw cleanupFailure;
+                throw;
             }
         }
     }

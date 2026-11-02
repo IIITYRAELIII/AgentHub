@@ -49,7 +49,59 @@ public sealed class RestartManagerFixture : AgentHubRestartManager.IRestartManag
     }
 }
 '@
-Add-Type -TypeDefinition ($definition + [Environment]::NewLine + $fixture)
+$cleanupFixture = @'
+public sealed class ReviewerEndThrow : AgentHubRestartManager.IRestartManagerApi {
+ public int Ends;
+ public int Start(out uint handle){handle=7;return 0;}
+ public int Register(uint h,string f){return 0;}
+ public int GetList(uint h,out uint needed,ref uint count,AgentHubRestartManager.ProcessInfo[] info,ref uint reasons){needed=0;return 5;}
+ public int End(uint h){Ends++;throw new System.IO.IOException("reviewer-cleanup-failure");}
+}
+public static class ReviewerOracle {
+ public static void Check() {
+  var api=new ReviewerEndThrow();System.Exception failure=null;
+  try {AgentHubRestartManager.ProcessesUsing("controlled",api,()=>0);}catch(System.Exception e){failure=e;}
+  if(api.Ends!=1)throw new System.Exception("cleanup count != 1");
+  var aggregate=failure as System.AggregateException;
+  if(aggregate==null || aggregate.InnerExceptions.Count!=2 || !aggregate.InnerExceptions[0].Message.Contains("RmGetList failed: 5") || !aggregate.InnerExceptions[1].Message.Contains("reviewer-cleanup-failure"))
+   throw new System.Exception("Both query and cleanup causes must survive; actual="+failure.GetType().Name+":"+failure.Message);
+ }
+}
+
+public sealed class CleanupEdge : AgentHubRestartManager.IRestartManagerApi {
+ public bool QueryFails; public int CleanupMode; public int Ends;
+ public int Start(out uint handle){handle=7;return 0;}
+ public int Register(uint h,string f){return 0;}
+ public int GetList(uint h,out uint needed,ref uint count,AgentHubRestartManager.ProcessInfo[] info,ref uint reasons){needed=0;count=0;return QueryFails?5:0;}
+ public int End(uint h){Ends++;if(CleanupMode==2)throw new System.IO.IOException("cleanup-only-failure");return CleanupMode==1?6:0;}
+}
+public static class CleanupEdgeOracle {
+ public static void Check() {
+  foreach(bool query in new[]{false,true})foreach(int cleanup in new[]{0,1,2}) {
+   var api=new CleanupEdge{QueryFails=query,CleanupMode=cleanup};System.Exception failure=null;
+   try {var ids=AgentHubRestartManager.ProcessesUsing("controlled",api,()=>0);if(ids.Length!=0)throw new System.Exception("unexpected process IDs");}catch(System.Exception e){failure=e;}
+   if(api.Ends!=1)throw new System.Exception("cleanup count != 1");
+   if(query && cleanup!=0) {
+    var aggregate=failure as System.AggregateException;
+    if(aggregate==null || aggregate.InnerExceptions.Count!=2 || !aggregate.InnerExceptions[0].Message.Contains("RmGetList failed: 5") || !(cleanup==1?aggregate.InnerExceptions[1].Message.Contains("RmEndSession failed: 6"):aggregate.InnerExceptions[1] is System.IO.IOException))throw new System.Exception("combined causes lost");
+   } else if(query) {
+    if(!(failure is System.InvalidOperationException) || !failure.Message.Contains("RmGetList failed: 5"))throw new System.Exception("query cause lost");
+   } else if(cleanup==1) {
+    if(!(failure is System.InvalidOperationException) || !failure.Message.Contains("RmEndSession failed: 6"))throw new System.Exception("returned cleanup cause lost");
+   } else if(cleanup==2) {
+    if(!(failure is System.IO.IOException) || failure.Message!="cleanup-only-failure")throw new System.Exception("thrown cleanup cause lost");
+   } else if(failure!=null)throw new System.Exception("unexpected failure",failure);
+  }
+ }
+}
+'@
+Add-Type -TypeDefinition ($definition + [Environment]::NewLine + $fixture + [Environment]::NewLine + $cleanupFixture)
+if ($Case -eq 'cleanup-causes') {
+    [ReviewerOracle]::Check()
+    [CleanupEdgeOracle]::Check()
+    [ordered]@{ reviewerOracle = 'passed'; cleanupEdges = 6; acquiredSessionsEndedOnce = $true } | ConvertTo-Json -Compress
+    return
+}
 $cases = if ($Case -eq 'all') {
     @('growing', 'shrink', 'disappear', 'empty', 'first-error', 'second-error',
       'start-error', 'register-error', 'end-error', 'exception', 'invalid-growth',
