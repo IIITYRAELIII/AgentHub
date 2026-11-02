@@ -231,7 +231,9 @@
     // A hidden WebView cannot paint. Never leave per-event frame callbacks
     // accumulating while it is suspended; the immediate stage remains recorded.
     if (pendingPaints.size >= BATCH_SIZE) { droppedCount += 1; return false; }
-    const contextKeys = new Set();
+    // begin() captures view independently of the optional reader. Clear that
+    // implicit dynamic field too when even the initial read is unavailable.
+    const contextKeys = new Set(["view"]);
     const captureContext = (phase) => {
       if (typeof context !== "function") return {};
       const cleared = Object.fromEntries([...contextKeys].map((key) => [key, undefined]));

@@ -524,3 +524,30 @@ test("shipped queue cancellation and rejected message keep end-to-end handler ev
     });
   } finally { await browser.close(); }
 });
+
+test('reviewer unavailable initial and terminal context does not inherit implicit initial view', async () => {
+  const { trace, hide } = fixture();
+  const events = [];
+  let observations = 0;
+  trace.bindReporter(async batch => events.push(...batch.events));
+  trace.afterPaint('ui-render', 'read-marker-clear', 10, 'exact-original',
+    { provider: 'codex', threadId: 'thread-b', turnId: 'final-1', terminalRevision: 1 },
+    () => { observations++; return { metadata: { render: 'cleared' } }; },
+    null,
+    () => { throw new Error('PRIVATE unavailable context'); });
+  hide();
+  await trace.flush();
+  const [started, terminal] = clientPerformanceTraceSpans({events});
+  console.log('REVIEWER_CONTEXT', JSON.stringify({events, started, terminal}));
+  assert.equal(terminal.outcome, 'cancelled');
+  assert.equal(terminal.metadata.failureKind, 'hidden');
+  assert.equal(terminal.metadata.contextPhase, 'unavailable');
+  assert.equal(terminal.commandId, 'exact-original');
+  assert.equal(terminal.metadata.turnId, 'final-1');
+  assert.equal(terminal.metadata.operationSpanId, started.metadata.operationSpanId);
+  assert.equal(observations, 0);
+  assert.equal(terminal.metadata.render, undefined);
+  assert.equal(terminal.metadata.view, undefined,
+    'Unavailable terminal context must not inherit the implicit view captured by begin');
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE/u);
+});
