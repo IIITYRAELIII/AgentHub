@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 
 import {
   classifyCodexHookProcess,
@@ -12,6 +16,7 @@ import {
   detectCodexHookExecutionOwner,
   resolveCodexTaskActivity,
   resolveCodexObservedExecutionOwner,
+  readWindowsRolloutProcesses,
 } from "../../../src/providers/codex/codex-runtime-owner.mjs";
 import { TASK_EXECUTION_OWNERS } from "../../../src/domain/task-execution-owner.mjs";
 
@@ -32,6 +37,81 @@ test("Restart Manager negotiates a growing native process buffer", { skip: proce
   assert.deepEqual(result.pids, [101, 102]);
   assert.deepEqual(result.capacities, [0, 1, 3]);
   assert.equal(result.ends, 1);
+});
+
+test("Restart Manager preserves errors deadline and session cleanup during negotiation", { skip: process.platform !== "win32" }, async () => {
+  const root = path.resolve(import.meta.dirname, "../../..");
+  const { stdout, stderr } = await promisify(execFile)(path.join(process.env.SystemRoot,
+    "System32/WindowsPowerShell/v1.0/powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive",
+    "-ExecutionPolicy", "Bypass", "-File", path.join(root, "tests/fixtures/restart-manager-enumeration.ps1"),
+    "-SourcePath", path.join(root, "codex-rollout-processes.ps1")],
+  { windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024 });
+  assert.equal(stderr, "");
+  const results = JSON.parse(stdout);
+  assert.equal(results.length, 14);
+  for (const result of results) {
+    assert.equal(result.ends, result.case === "start-error" ? 0 : 1, result.case);
+    if (["growing", "shrink", "disappear", "empty"].includes(result.case)) {
+      assert.equal(result.failure, null, result.case);
+      assert.deepEqual(result.pids, result.case === "growing" ? [101, 102] : result.case === "shrink" ? [101] : [], result.case);
+    } else {
+      assert.ok(result.failure, result.case);
+      if (["deadline", "late-success"].includes(result.case)) {
+        assert.match(result.failure, /timed out/u);
+        assert.equal(result.calls, 1);
+      }
+      if (result.case === "end-error") assert.match(result.failure, /RmEndSession failed: 6/u);
+    }
+  }
+});
+
+test("Restart Manager corrected private script is callable through the unchanged Windows probe port", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const root = path.resolve(import.meta.dirname, "../../..");
+  const directory = await mkdtemp(path.join(tmpdir(), "hub397-rm-readonly-"));
+  let file;
+  t.after(async () => {
+    await file?.close();
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(tmpdir()));
+    assert.match(path.basename(directory), /^hub397-rm-readonly-/u);
+    await rm(directory, { recursive: true, force: true });
+  });
+  const resource = path.join(directory, "controlled-resource.txt");
+  await writeFile(resource, "controlled readonly Restart Manager resource\n");
+  file = await open(resource, "r");
+  let starts = 0;
+  const start = performance.now();
+  const result = await readWindowsRolloutProcesses(resource, {
+    spawnImpl: (command, args, options) => {
+      starts++;
+      const argv = [...args];
+      const index = argv.indexOf("-File");
+      assert.ok(index >= 0);
+      argv[index + 1] = path.join(root, "codex-rollout-processes.ps1");
+      assert.equal(options.windowsHide, true);
+      return spawn(command, argv, options);
+    },
+  });
+  assert.equal(starts, 1);
+  assert.ok(result.rootProcessIds.includes(process.pid), "Real Win32 must identify this fixture's held resource");
+  assert.ok(result.processes.some(item => item.processId === process.pid));
+  t.diagnostic(JSON.stringify({ boundary: "real-win32-owned-readonly-resource", elapsedMs: performance.now() - start,
+    foundFixtureHolder: true, providerCalls: 0, operationalMutations: 0 }));
+});
+
+test("Restart Manager probe errors and outer deadline never become native absence", async () => {
+  const fake = callback => () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.kill = () => { queueMicrotask(() => child.emit("close", 1)); return true; };
+    queueMicrotask(() => callback(child)); return child;
+  };
+  await assert.rejects(readWindowsRolloutProcesses("controlled", { spawnImpl: fake(child => {
+    child.stderr.end("RmGetList failed: 5"); child.emit("close", 1);
+  }) }), /RmGetList failed: 5/u);
+  await assert.rejects(readWindowsRolloutProcesses("controlled", { timeoutMs: 10,
+    spawnImpl: fake(() => {}) }), /probe timed out/u);
 });
 
 test("rollout process ancestry distinguishes VSC, Desktop and CLI", () => {

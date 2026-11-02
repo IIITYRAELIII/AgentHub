@@ -22,6 +22,18 @@ terminal.
 
 ## Invariants
 
+- Windows rollout-holder discovery treats Restart Manager `ERROR_MORE_DATA`
+  as buffer negotiation: resize to the actual required count and query the same
+  session again, without sleeping or retrying a provider operation. Partial arrays
+  are never absence evidence. The existing five-second outer process-probe deadline
+  remains unchanged; the native loop checks one monotonic five-second script budget
+  before/after calls, never restarting it on growth. Native errors, invalid count
+  replies and elapsed deadlines refuse. Every acquired session executes its
+  `RmEndSession` finally path on managed success/error/timeout; cleanup errors refuse.
+  A killed/crashed process cannot execute a managed finally, and no stronger
+  termination guarantee or native-absence inference is claimed. Fresh activity,
+  identity/UNKNOWN, cancellation and boot guards are unchanged (ADR-HUB-397).
+
 - New terminal payloads with a captured provider-start observation retain its
   exact acceptance timestamp separately from the original accounting/admission
   start. Command reconciliation after restart uses that captured value, including
