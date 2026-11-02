@@ -227,11 +227,27 @@
     } catch (error) { return failed(error); }
   }
 
-  function afterPaint(stage, action, started, commandId, metadata = {}, observe = null, isCurrent = null) {
+  function afterPaint(stage, action, started, commandId, metadata = {}, observe = null, isCurrent = null, context = null) {
     // A hidden WebView cannot paint. Never leave per-event frame callbacks
     // accumulating while it is suspended; the immediate stage remains recorded.
     if (pendingPaints.size >= BATCH_SIZE) { droppedCount += 1; return false; }
-    const finish = begin(stage, action, commandId, started, metadata);
+    const contextKeys = new Set();
+    const captureContext = (phase) => {
+      if (typeof context !== "function") return {};
+      const cleared = Object.fromEntries([...contextKeys].map((key) => [key, undefined]));
+      try {
+        const facts = context();
+        if (!facts || typeof facts !== "object" || Array.isArray(facts)) return { ...cleared, contextPhase: "unavailable" };
+        for (const key of Object.keys(facts)) contextKeys.add(key);
+        return { ...cleared, ...facts, contextPhase: phase };
+      } catch {
+        return { ...cleared, contextPhase: "unavailable" };
+      }
+    };
+    const finishSpan = begin(stage, action, commandId, started, { ...metadata, ...captureContext("initial") });
+    // Context is separate from the paint observer: cancellation can describe
+    // current visibility/selection without observing or claiming a new paint.
+    const finish = (outcome, details = {}) => finishSpan(outcome, { ...details, ...captureContext("terminal") });
     if (global.document?.hidden) { finish("cancelled", { failureKind: "hidden" }); return false; }
     const entry = { frame: null, finish };
     pendingPaints.add(entry);

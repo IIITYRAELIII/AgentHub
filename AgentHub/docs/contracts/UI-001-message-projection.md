@@ -757,6 +757,10 @@ Task/provider/Thread, pane binding, snapshot version, document visibility and
 focus permit cross-document attribution. Receipt/clear observations describe
 their own later selection and must not replace the admission observation.
 Focus is diagnostic only; the selected-visible-chat rule above is unchanged.
+Paint-start context is labelled initial. Every terminal path, including hidden,
+superseded or failed paint, refreshes context separately from the paint observer.
+If context cannot be observed it is labelled unavailable and old context fields
+are omitted; cancellation never invokes the paint observer or claims a paint.
 Missing historical fields cannot be reconstructed from an ACK or another
 document's selected chat, nor used to infer human attention.
 The persisted cursor is monotonic even when an older request finishes last.

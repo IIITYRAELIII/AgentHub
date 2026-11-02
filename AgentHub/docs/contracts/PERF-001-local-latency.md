@@ -225,6 +225,10 @@ bounded identifiers and fixed visibility/focus values for these observations.
 They add no event stream, timer, read gate or persistent cursor authority. A
 server-confirmed ACK establishes a canonical read, not user attention; unrelated
 documents and later receipt/clear selection cannot supply its admission context.
+Paint context is captured independently on each terminal path, labelled terminal
+or unavailable rather than inherited from the initial observation. Context
+failure omits stale context fields without changing the measured outcome;
+hidden/superseded cancellation does not run a successful-paint observer.
 
 A blocking operation records a started marker before awaiting and a terminal
 measurement with the same `operationSpanId`. Missing terminal measurements are

@@ -313,6 +313,65 @@ test("paint completion rechecks its owner and a throwing diagnostic guard fails 
   }
 });
 
+test("paint terminal context stays fresh on hidden, superseded and failed paths without claiming paint", async () => {
+  for (const mode of ["hidden", "already-hidden", "superseded", "observer-error", "context-error", "current"]) {
+    const { trace, frames, hide } = fixture();
+    const events = [];
+    let observations = 0;
+    let unavailable = false;
+    let context = { visibilityState: "visible", selectedTaskId: "stream-b", selectedThreadId: "thread-b",
+      paneTaskId: "stream-b", snapshotVersion: "before", documentFocus: "focused" };
+    trace.bindReporter(async batch => events.push(...batch.events));
+    if (mode === "already-hidden") hide();
+    trace.afterPaint("ui-render", "read-marker-clear", 10, "original-read", {
+      provider: "codex", threadId: "thread-b", turnId: "final-1", terminalRevision: 1,
+    }, () => {
+      observations += 1;
+      if (mode === "observer-error") throw new Error("PRIVATE observer failure");
+      return { metadata: { render: "cleared" } };
+    }, () => mode !== "superseded", () => {
+      if (unavailable) throw new Error("PRIVATE context failure");
+      return { ...context };
+    });
+    if (mode !== "already-hidden") {
+      context = { visibilityState: mode === "hidden" ? "hidden" : "visible", selectedTaskId: "stream-a",
+        selectedThreadId: "thread-a", paneTaskId: "stream-a", snapshotVersion: "after", documentFocus: "unfocused" };
+      if (mode === "hidden") hide();
+      else {
+        unavailable = mode === "context-error";
+        frames.shift()(); frames.shift()();
+      }
+    }
+    await trace.flush();
+    const [started, terminal] = clientPerformanceTraceSpans({ events });
+    assert.equal(events.length, 2);
+    assert.equal(started.metadata.contextPhase, "initial");
+    assert.equal(started.metadata.selectedThreadId, "thread-b");
+    assert.equal(terminal.commandId, "original-read");
+    assert.equal(terminal.metadata.operationSpanId, started.metadata.operationSpanId);
+    assert.equal(terminal.metadata.turnId, "final-1");
+    assert.equal(terminal.metadata.contextPhase, unavailable ? "unavailable" : "terminal");
+    assert.equal(terminal.metadata.selectedThreadId, unavailable ? undefined : mode === "already-hidden" ? "thread-b" : "thread-a");
+    assert.equal(terminal.metadata.snapshotVersion, unavailable ? undefined : mode === "already-hidden" ? "before" : "after");
+    if (["hidden", "already-hidden", "superseded"].includes(mode)) {
+      assert.equal(terminal.outcome, "cancelled");
+      assert.equal(terminal.metadata.failureKind, mode === "superseded" ? "superseded" : "hidden");
+      assert.equal(terminal.metadata.render, undefined);
+      assert.equal(observations, 0);
+    } else if (mode === "observer-error") {
+      assert.equal(terminal.outcome, "failed");
+      assert.equal(terminal.metadata.failureKind, "error");
+      assert.equal(terminal.metadata.render, undefined);
+      assert.equal(observations, 1);
+    } else {
+      assert.equal(terminal.outcome, "succeeded");
+      assert.equal(terminal.metadata.render, "cleared");
+    }
+    assert.equal(trace.diagnostics().paintPending, 0);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE/u);
+  }
+});
+
 test("completed shipped keepalive reports release capacity for later diagnostic batches", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();

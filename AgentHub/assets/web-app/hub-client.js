@@ -3286,22 +3286,29 @@ function applyOpened(result, {
   updateHistoryCatchUp(id, history, task);
 }
 
-function readMarkerMetadata(id, final) {
+function readMarkerContext() {
   const selected = snapshotTask(lastSnapshot, selectedTaskId);
   let documentFocus = "unknown";
   try {
     if (typeof document.hasFocus === "function") documentFocus = document.hasFocus() ? "focused" : "unfocused";
   } catch { /* Optional diagnostics cannot change acknowledgement admission. */ }
-  return { streamId: id, provider: final.provider, threadId: final.threadId,
-    turnId: final.turnId, terminalRevision: Number(final.revision),
-    codeMarker: READ_MARKER_CODE, documentId: readMarkerDocumentId,
-    documentInstanceId, visibilityState: document.visibilityState, documentFocus,
+  return { documentInstanceId, visibilityState: document.visibilityState, documentFocus,
     selectedTaskId: boundedTraceIdentifier(selectedTaskId),
     selectedProvider: selected?.provider, selectedThreadId: boundedTraceIdentifier(selected?.threadId),
     paneTaskId: boundedTraceIdentifier(document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId),
-    snapshotVersion: boundedTraceIdentifier(lastSnapshot?.version),
+    snapshotVersion: boundedTraceIdentifier(lastSnapshot?.version) };
+}
+
+function readMarkerIdentityMetadata(id, final) {
+  return { streamId: id, provider: final.provider, threadId: final.threadId,
+    turnId: final.turnId, terminalRevision: Number(final.revision),
+    codeMarker: READ_MARKER_CODE, documentId: readMarkerDocumentId,
     instanceId: lastSnapshot?.server?.process?.instanceId,
     releaseId: lastSnapshot?.server?.process?.releaseId };
+}
+
+function readMarkerMetadata(id, final) {
+  return { ...readMarkerIdentityMetadata(id, final), ...readMarkerContext() };
 }
 
 function displayedReadCard(id, final) {
@@ -3327,7 +3334,7 @@ function projectReadReceipt(id, entry) {
   const model = modelTask(current, lastSnapshot, selectedTaskId, selectedTaskId);
   agentHub.patchTask(id, { unread: model.unread, status: model.status, statusLabel: model.statusLabel });
   commandTrace.afterPaint("ui-render", "read-marker-clear", entry.viewedAt, entry.commandId,
-    readMarkerMetadata(id, entry.final), () => {
+    readMarkerIdentityMetadata(id, entry.final), () => {
       if (readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal) !== entry.identity) {
         return { outcome: "cancelled", metadata: { render: "superseded" } };
       }
@@ -3336,9 +3343,9 @@ function projectReadReceipt(id, entry) {
       const tabReady = tabs.some((node) => node.hasAttribute("data-answer-ready"));
       const cardReady = cards.some((node) => node.hasAttribute("data-answer-ready"));
       return { outcome: !tabReady && !cardReady && tabs.length ? "succeeded" : "cancelled",
-        metadata: { ...readMarkerMetadata(id, entry.final), render: !tabReady && !cardReady ? "cleared" : "pending",
+        metadata: { render: !tabReady && !cardReady ? "cleared" : "pending",
           tabReady, cardReady, tabPresent: tabs.length > 0, cardPresent: cards.length > 0 } };
-    });
+    }, null, readMarkerContext);
 }
 
 function considerDisplayedFinal(id) {

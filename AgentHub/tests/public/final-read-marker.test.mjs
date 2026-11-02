@@ -536,3 +536,67 @@ for (const pending of [false, true]) {
     } finally { await page.close(); await browser.close(); }
   });
 }
+
+test('reviewer read-clear cancellation reports actual hidden context after a committed receipt', { timeout: 20000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const diagnostics = await readFixture(page);
+    await page.evaluate(() => {
+      window.__readMode = 'hold';
+      window.__reviewVisible = true;
+      Object.defineProperty(document, 'visibilityState', { configurable: true,
+        get: () => window.__reviewVisible ? 'visible' : 'hidden' });
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => !window.__reviewVisible });
+      document.hasFocus = () => false;
+    });
+    await selectReady(page);
+    const result = await page.evaluate(async () => {
+      const request = window.__readRequests[0], final = request.params.final;
+      const nativeRaf = window.requestAnimationFrame;
+      const nativeCancel = window.cancelAnimationFrame;
+      const held = new Map(); let next = 1000000;
+      window.requestAnimationFrame = callback => { const id = next++; held.set(id, callback); return id; };
+      window.cancelAnimationFrame = id => { held.delete(id); };
+      const originalPatch = window.AgentHub.patchTask;
+      const projected = new Promise(resolve => {
+        window.AgentHub.patchTask = (...args) => {
+          const value = originalPatch(...args);
+          queueMicrotask(resolve);
+          return value;
+        };
+      });
+      window.dispatchEvent(new MessageEvent('message', { data: {
+        type: 'agenthub:control-result', id: request.id, ok: true,
+        result: { marked: true, final, cursor: { answerAtMs: Date.parse(final.completedAt),
+          answerTurnId: final.turnId, answerRevision: final.revision } },
+      } }));
+      await projected;
+      window.AgentHub.patchTask = originalPatch;
+      window.__reviewVisible = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.requestAnimationFrame = nativeRaf;
+      window.cancelAnimationFrame = nativeCancel;
+      for (let index = 0; index < 12; index += 1) {
+        await window.AgentHubCommandTrace.flush();
+        await Promise.resolve();
+        const d = window.AgentHubCommandTrace.diagnostics();
+        if (!d.pending && !d.flushing) break;
+      }
+      const rows = window.__readTrace.filter(event => event.commandId === request.params.clientTraceId
+        && event.metadata?.action === 'read-marker-clear');
+      return { rows, visibility: document.visibilityState, requests: window.__readRequests.length };
+    });
+    console.log(JSON.stringify({ scope: 'actual client read-clear hidden cancellation', ...result }));
+    assert.equal(result.requests, 1);
+    assert.equal(result.visibility, 'hidden');
+    const started = result.rows.find(event => event.outcome === 'started');
+    const cancelled = result.rows.find(event => event.outcome === 'cancelled');
+    assert.ok(started && cancelled);
+    assert.equal(started.metadata.visibilityState, 'visible');
+    assert.equal(cancelled.metadata.failureKind, 'hidden');
+    assert.equal(cancelled.metadata.visibilityState, 'hidden',
+      'The terminal event must not label hidden cancellation with the earlier visible context');
+    assert.deepEqual(diagnostics, []);
+  } finally { await page.close(); await browser.close(); }
+});

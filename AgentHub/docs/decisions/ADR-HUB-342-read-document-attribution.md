@@ -25,6 +25,13 @@ it is not a new gate. The server account cursor remains authoritative. A later
 receipt or clear may occur after navigation and reports that later selection
 without rewriting the original admission observation.
 
+The existing paint owner accepts an optional context reader separately from its
+paint observer. Started context is labelled initial; every terminal branch
+re-reads it, including hidden/superseded cancellation and observer failure.
+Unavailable context clears the earlier context fields and is explicitly labelled.
+The static original read identity and measured outcome stay intact. Cancellation
+does not invoke the paint observer or classify hidden DOM as successful paint.
+
 ## Evidence and limits
 
 Focused behavioral coverage uses two isolated documents and actual client

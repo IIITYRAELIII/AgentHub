@@ -55,6 +55,7 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if (key === "selectedProvider" && ["codex", "claude"].includes(value)) metadata[key] = value;
         if (key === "visibilityState" && ["visible", "hidden", "prerender"].includes(value)) metadata[key] = value;
         if (key === "documentFocus" && ["focused", "unfocused", "unknown"].includes(value)) metadata[key] = value;
+        if (key === "contextPhase" && ["initial", "terminal", "unavailable"].includes(value)) metadata[key] = value;
         if (key === "terminalRevision" && Number.isSafeInteger(value) && value > 0) metadata[key] = value;
         if (READ_FLAGS.has(key) && typeof value === "boolean") metadata[key] = value;
         if (key === "codeMarker" && typeof value === "string" && TOKEN.test(value)) metadata[key] = value;
