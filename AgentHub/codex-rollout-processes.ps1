@@ -73,25 +73,56 @@ public static class AgentHubRestartManager
     [DllImport("rstrtmgr.dll")]
     private static extern int RmEndSession(uint handle);
 
+    public interface IRestartManagerApi
+    {
+        int Start(out uint handle);
+        int Register(uint handle, string fileName);
+        int GetList(uint handle, out uint needed, ref uint count, ProcessInfo[] info, ref uint reasons);
+        int End(uint handle);
+    }
+
+    private sealed class NativeApi : IRestartManagerApi
+    {
+        public int Start(out uint handle)
+        {
+            return RmStartSession(out handle, 0, Guid.NewGuid().ToString("N"));
+        }
+        public int Register(uint handle, string fileName)
+        {
+            return RmRegisterResources(handle, 1, new[] { fileName }, 0, null, 0, null);
+        }
+        public int GetList(uint handle, out uint needed, ref uint count, ProcessInfo[] info, ref uint reasons)
+        {
+            return RmGetList(handle, out needed, ref count, info, ref reasons);
+        }
+        public int End(uint handle) { return RmEndSession(handle); }
+    }
+
     public static int[] ProcessesUsing(string fileName)
     {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        return ProcessesUsing(fileName, new NativeApi(), () => clock.ElapsedMilliseconds);
+    }
+
+    // The same native owner is executable with controlled ports; no second algorithm.
+    public static int[] ProcessesUsing(string fileName, IRestartManagerApi api, Func<long> elapsedMilliseconds)
+    {
         uint handle;
-        var key = Guid.NewGuid().ToString("N").Substring(0, 32);
-        var result = RmStartSession(out handle, 0, key);
+        var result = api.Start(out handle);
         if (result != 0) throw new InvalidOperationException("RmStartSession failed: " + result);
         try
         {
-            result = RmRegisterResources(handle, 1, new[] { fileName }, 0, null, 0, null);
+            result = api.Register(handle, fileName);
             if (result != 0) throw new InvalidOperationException("RmRegisterResources failed: " + result);
             uint needed = 0;
             uint count = 0;
             uint reasons = 0;
-            result = RmGetList(handle, out needed, ref count, null, ref reasons);
+            result = api.GetList(handle, out needed, ref count, null, ref reasons);
             if (result == 0) return new int[0];
             if (result != MoreData) throw new InvalidOperationException("RmGetList failed: " + result);
             var info = new ProcessInfo[needed];
             count = needed;
-            result = RmGetList(handle, out needed, ref count, info, ref reasons);
+            result = api.GetList(handle, out needed, ref count, info, ref reasons);
             if (result != 0) throw new InvalidOperationException("RmGetList failed: " + result);
             var processIds = new int[count];
             for (var index = 0; index < count; index++) processIds[index] = info[index].Process.ProcessId;
@@ -99,7 +130,7 @@ public static class AgentHubRestartManager
         }
         finally
         {
-            RmEndSession(handle);
+            api.End(handle);
         }
     }
 }

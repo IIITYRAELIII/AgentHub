@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import path from "node:path";
 
 import {
   classifyCodexHookProcess,
@@ -15,6 +18,21 @@ import { TASK_EXECUTION_OWNERS } from "../../../src/domain/task-execution-owner.
 function snapshot(rootProcessIds, processes) {
   return { rootProcessIds, processes };
 }
+
+test("Restart Manager negotiates a growing native process buffer", { skip: process.platform !== "win32" }, async () => {
+  const root = path.resolve(import.meta.dirname, "../../..");
+  const { stdout, stderr } = await promisify(execFile)(path.join(process.env.SystemRoot,
+    "System32/WindowsPowerShell/v1.0/powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive",
+    "-ExecutionPolicy", "Bypass", "-File", path.join(root, "tests/fixtures/restart-manager-enumeration.ps1"),
+    "-SourcePath", path.join(root, "codex-rollout-processes.ps1"), "-Case", "growing"],
+  { windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024 });
+  assert.equal(stderr, "");
+  const [result] = JSON.parse(stdout);
+  assert.equal(result.failure, null);
+  assert.deepEqual(result.pids, [101, 102]);
+  assert.deepEqual(result.capacities, [0, 1, 3]);
+  assert.equal(result.ends, 1);
+});
 
 test("rollout process ancestry distinguishes VSC, Desktop and CLI", () => {
   assert.equal(classifyCodexRolloutProcesses(snapshot([20], [
