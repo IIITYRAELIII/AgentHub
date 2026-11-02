@@ -83,6 +83,90 @@ async function markerState(page) {
   }));
 }
 
+test('read diagnostics join the acknowledging document and event-time selection across documents', { timeout: 20000 }, async () => {
+  const browser = await launchBrowser();
+  const observing = await browser.newPage();
+  const acknowledging = await browser.newPage();
+  try {
+    const diagnostics = [await readFixture(observing), await readFixture(acknowledging)];
+    await acknowledging.evaluate(() => {
+      window.__readMode = 'hold';
+      window.__fixtureVisible = false;
+      Object.defineProperty(document, 'visibilityState', { configurable: true,
+        get: () => window.__fixtureVisible ? 'visible' : 'hidden' });
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => !window.__fixtureVisible });
+      // Focus is measured, not a new read gate. A visible, unfocused window
+      // retains the accepted selected-visible-chat criterion.
+      document.hasFocus = () => false;
+    });
+    await acknowledging.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+    await acknowledging.getByText('Exact final revision 1', { exact: true }).waitFor();
+    await acknowledging.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await acknowledging.evaluate(() => window.__readRequests.length), 0);
+    assert.equal(await observing.evaluate(() => window.__readRequests.length), 0);
+    assert.deepEqual(await markerState(observing), { tab: true, card: true });
+    await acknowledging.evaluate(() => {
+      window.__fixtureVisible = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await acknowledging.waitForFunction(() => window.__readRequests.length === 1);
+    await acknowledging.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    await acknowledging.waitForFunction(() => document.querySelector('[data-chat-pane]')?.dataset.streamChatTaskId === 'stream-a');
+    const original = await acknowledging.evaluate(() => {
+      const request = window.__readRequests[0];
+      const final = request.params.final;
+      const result = { marked: true, final, cursor: { answerAtMs: Date.parse(final.completedAt),
+        answerTurnId: final.turnId, answerRevision: final.revision } };
+      window.dispatchEvent(new MessageEvent('message', { data: {
+        type: 'agenthub:control-result', id: request.id, ok: true, result,
+      } }));
+      return { commandId: request.params.clientTraceId, result };
+    });
+    await acknowledging.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute('data-answer-ready'));
+    await acknowledging.evaluate(async () => {
+      for (let index = 0; index < 12 && window.AgentHubCommandTrace.diagnostics().pending; index += 1) await window.AgentHubCommandTrace.flush();
+    });
+    const events = await acknowledging.evaluate(() => window.__readTrace);
+    const viewed = events.find((event) => event.commandId === original.commandId
+      && event.metadata?.action === 'read-marker-view' && event.metadata.render === 'viewed');
+    const receipt = events.find((event) => event.commandId === original.commandId
+      && event.metadata?.action === 'read-marker-receipt');
+    assert.ok(viewed && receipt);
+    const documentId = await acknowledging.evaluate(() => sessionStorage.getItem('agent-hub-client-document-id'));
+    const observerDocumentId = await observing.evaluate(() => sessionStorage.getItem('agent-hub-client-document-id'));
+    assert.notEqual(documentId, observerDocumentId);
+    assert.equal(viewed.metadata.documentInstanceId, documentId);
+    assert.equal(receipt.metadata.documentInstanceId, documentId);
+    assert.equal(viewed.metadata.documentId, receipt.metadata.documentId);
+    assert.equal(viewed.metadata.selectedTaskId, 'stream-b');
+    assert.equal(viewed.metadata.selectedProvider, 'codex');
+    assert.equal(viewed.metadata.selectedThreadId, 'thread-b');
+    assert.equal(viewed.metadata.paneTaskId, 'stream-b');
+    assert.equal(viewed.metadata.visibilityState, 'visible');
+    assert.equal(viewed.metadata.documentFocus, 'unfocused');
+    assert.equal(viewed.metadata.snapshotVersion, readySnapshot().version);
+    // Receipt-time selection differs from the original admission; do not
+    // retroactively label the ACK as originating from this later chat.
+    assert.equal(receipt.metadata.selectedTaskId, 'stream-a');
+    assert.equal(receipt.metadata.selectedThreadId, 'thread-a');
+    assert.equal(receipt.metadata.paneTaskId, 'stream-a');
+    const committed = readySnapshot();
+    committed.version = 'other-document-canonical-read';
+    committed.tasks = committed.tasks.map((task) => task.streamId === 'stream-b'
+      ? { ...task, unread: false, readCursor: original.result.cursor } : task);
+    await applyFixtureSnapshot(observing, committed);
+    await observing.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute('data-answer-ready'));
+    assert.equal(await observing.evaluate(() => window.__readRequests.length), 0);
+    assert.deepEqual(diagnostics, [[], []]);
+    assert.equal(new URL(observing.url()).hostname, 'agent-hub.test');
+    assert.equal(await observing.title(), 'Agent Hub');
+    if (process.env.AGENT_HUB_UI_EVIDENCE_DIR) {
+      await mkdir(process.env.AGENT_HUB_UI_EVIDENCE_DIR, { recursive: true });
+      await observing.screenshot({ path: path.join(process.env.AGENT_HUB_UI_EVIDENCE_DIR, 'other-document-read-projection.png') });
+    }
+  } finally { await observing.close(); await acknowledging.close(); await browser.close(); }
+});
+
 test('confirmed exact read cannot be resurrected by a late unread snapshot on either surface', { timeout: 20000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();

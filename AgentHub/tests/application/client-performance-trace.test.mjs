@@ -37,6 +37,24 @@ test("client ACK shares existing monotonic measurement conversion", () => {
   assert.equal(span.stage, "client-ack"); assert.equal(span.monotonicDurationMs, 300);
 });
 
+test("read diagnostics retain bounded document-selection facts without accepting content or authority", () => {
+  const metadata = { action: "read-marker-view", documentId: "read-document", documentInstanceId: "client-document",
+    selectedTaskId: "stream-b", selectedProvider: "codex", selectedThreadId: "thread-b", paneTaskId: "stream-b",
+    snapshotVersion: "snapshot-1", visibilityState: "visible", documentFocus: "unfocused" };
+  const event = { commandId: "read-1", stage: "ui-render", outcome: "succeeded",
+    observedAtMs: 1000, monotonicDurationMs: 12, metadata: {
+      ...metadata, text: "private", selectedTitle: "private", href: "https://private", cursorAuthority: true,
+    } };
+  assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 1000 })[0].metadata, metadata);
+  event.metadata = { action: "read-marker-view", selectedTaskId: "private path/", selectedThreadId: "x".repeat(201),
+    selectedProvider: "foreign", paneTaskId: "private text", visibilityState: "invented", documentFocus: "true" };
+  assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 1000 })[0].metadata,
+    { action: "read-marker-view" });
+  event.metadata = { action: "messages", selectedTaskId: "stream-b", selectedProvider: "codex",
+    selectedThreadId: "thread-b", paneTaskId: "stream-b", visibilityState: "visible", documentFocus: "focused" };
+  assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 1000 })[0].metadata, { action: "messages" });
+});
+
 test("client pairing and cancellation accept only bounded diagnostic identity, time and failure class", () => {
   const event = { commandId: "command-1", stage: "ui-control", outcome: "cancelled",
     observedAtMs: 2000, monotonicDurationMs: 1000, metadata: {

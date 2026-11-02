@@ -12,7 +12,8 @@ const IDENTIFIERS = new Set(["documentInstanceId", "previousDocumentInstanceId",
 const NUMBERS = new Set(["count", "longTaskCount", "maxLongTaskMs", "totalLongTaskMs", "droppedEvents", "droppedCount", "queueDepth",
   "chunkIndex", "serverAuthMs", "serverBodyMs", "serverStorageMs", "serverOwnerMs"]);
 const FAILURE_KINDS = new Set(["aborted", "timeout", "error", "hidden", "superseded"]);
-const READ_IDS = new Set(["streamId", "threadId", "turnId", "instanceId", "releaseId", "documentId"]);
+const READ_IDS = new Set(["streamId", "threadId", "turnId", "instanceId", "releaseId", "documentId",
+  "selectedTaskId", "selectedThreadId", "paneTaskId"]);
 const READ_FLAGS = new Set(["viewport", "tabReady", "cardReady", "tabPresent", "cardPresent"]);
 
 // Client diagnostics are measurements, never command or lifecycle authority.
@@ -51,6 +52,9 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
       if (String(event.metadata?.action ?? "").startsWith("read-marker-")) {
         if (READ_IDS.has(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
         if (key === "provider" && ["codex", "claude"].includes(value)) metadata[key] = value;
+        if (key === "selectedProvider" && ["codex", "claude"].includes(value)) metadata[key] = value;
+        if (key === "visibilityState" && ["visible", "hidden", "prerender"].includes(value)) metadata[key] = value;
+        if (key === "documentFocus" && ["focused", "unfocused", "unknown"].includes(value)) metadata[key] = value;
         if (key === "terminalRevision" && Number.isSafeInteger(value) && value > 0) metadata[key] = value;
         if (READ_FLAGS.has(key) && typeof value === "boolean") metadata[key] = value;
         if (key === "codeMarker" && typeof value === "string" && TOKEN.test(value)) metadata[key] = value;

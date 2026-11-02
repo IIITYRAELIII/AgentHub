@@ -751,6 +751,14 @@ The original acknowledgement ID correlates render/paint, control transport,
 final resolution, cursor queue wait/write/contention, confirmed receipt and
 after-paint marker state on tabs/cards. These bounded content-free observations
 are diagnostic, not additional read authority.
+Read-marker observations carry the same document-instance ID as snapshot
+diagnostics, alongside their original read-document ID. Event-time selected
+Task/provider/Thread, pane binding, snapshot version, document visibility and
+focus permit cross-document attribution. Receipt/clear observations describe
+their own later selection and must not replace the admission observation.
+Focus is diagnostic only; the selected-visible-chat rule above is unchanged.
+Missing historical fields cannot be reconstructed from an ACK or another
+document's selected chat, nor used to infer human attention.
 The persisted cursor is monotonic even when an older request finishes last.
 Within the exact provider/Thread/turn identity, revision orders reads before
 completion timestamps: enrichment of the timestamp cannot resurrect the same

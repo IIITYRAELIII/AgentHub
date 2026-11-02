@@ -218,6 +218,13 @@ absent. A code marker identifies a loaded client path only when release evidence
 maps it to one reviewed immutable asset digest; a server release ID alone is
 not evidence of client bytes. A missing trace can mean a page close, failed
 transport or diagnostic backpressure, not an idle provider.
+Existing read-marker events join that same document-instance identity with the
+read-document ID, exact selected Task/provider/Thread, pane Task, snapshot version,
+visibility and focus at each event. The authenticated trace intake accepts only
+bounded identifiers and fixed visibility/focus values for these observations.
+They add no event stream, timer, read gate or persistent cursor authority. A
+server-confirmed ACK establishes a canonical read, not user attention; unrelated
+documents and later receipt/clear selection cannot supply its admission context.
 
 A blocking operation records a started marker before awaiting and a terminal
 measurement with the same `operationSpanId`. Missing terminal measurements are

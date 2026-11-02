@@ -3287,9 +3287,19 @@ function applyOpened(result, {
 }
 
 function readMarkerMetadata(id, final) {
+  const selected = snapshotTask(lastSnapshot, selectedTaskId);
+  let documentFocus = "unknown";
+  try {
+    if (typeof document.hasFocus === "function") documentFocus = document.hasFocus() ? "focused" : "unfocused";
+  } catch { /* Optional diagnostics cannot change acknowledgement admission. */ }
   return { streamId: id, provider: final.provider, threadId: final.threadId,
     turnId: final.turnId, terminalRevision: Number(final.revision),
     codeMarker: READ_MARKER_CODE, documentId: readMarkerDocumentId,
+    documentInstanceId, visibilityState: document.visibilityState, documentFocus,
+    selectedTaskId: boundedTraceIdentifier(selectedTaskId),
+    selectedProvider: selected?.provider, selectedThreadId: boundedTraceIdentifier(selected?.threadId),
+    paneTaskId: boundedTraceIdentifier(document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId),
+    snapshotVersion: boundedTraceIdentifier(lastSnapshot?.version),
     instanceId: lastSnapshot?.server?.process?.instanceId,
     releaseId: lastSnapshot?.server?.process?.releaseId };
 }
@@ -3326,7 +3336,7 @@ function projectReadReceipt(id, entry) {
       const tabReady = tabs.some((node) => node.hasAttribute("data-answer-ready"));
       const cardReady = cards.some((node) => node.hasAttribute("data-answer-ready"));
       return { outcome: !tabReady && !cardReady && tabs.length ? "succeeded" : "cancelled",
-        metadata: { render: !tabReady && !cardReady ? "cleared" : "pending",
+        metadata: { ...readMarkerMetadata(id, entry.final), render: !tabReady && !cardReady ? "cleared" : "pending",
           tabReady, cardReady, tabPresent: tabs.length > 0, cardPresent: cards.length > 0 } };
     });
 }
