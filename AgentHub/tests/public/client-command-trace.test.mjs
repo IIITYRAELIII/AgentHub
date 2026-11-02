@@ -319,10 +319,10 @@ test("paint terminal context stays fresh on hidden, superseded and failed paths 
     const events = [];
     let observations = 0;
     let unavailable = false;
-    let context = { visibilityState: "visible", selectedTaskId: "stream-b", selectedThreadId: "thread-b",
+    let context = { view: "chat", visibilityState: "visible", selectedTaskId: "stream-b", selectedThreadId: "thread-b",
       paneTaskId: "stream-b", snapshotVersion: "before", documentFocus: "focused" };
     trace.bindReporter(async batch => events.push(...batch.events));
-    if (mode === "already-hidden") hide();
+    if (mode === "already-hidden") { context.visibilityState = "hidden"; hide(); }
     trace.afterPaint("ui-render", "read-marker-clear", 10, "original-read", {
       provider: "codex", threadId: "thread-b", turnId: "final-1", terminalRevision: 1,
     }, () => {
@@ -334,7 +334,7 @@ test("paint terminal context stays fresh on hidden, superseded and failed paths 
       return { ...context };
     });
     if (mode !== "already-hidden") {
-      context = { visibilityState: mode === "hidden" ? "hidden" : "visible", selectedTaskId: "stream-a",
+      context = { view: "dashboard", visibilityState: mode === "hidden" ? "hidden" : "visible", selectedTaskId: "stream-a",
         selectedThreadId: "thread-a", paneTaskId: "stream-a", snapshotVersion: "after", documentFocus: "unfocused" };
       if (mode === "hidden") hide();
       else {
@@ -351,8 +351,11 @@ test("paint terminal context stays fresh on hidden, superseded and failed paths 
     assert.equal(terminal.metadata.operationSpanId, started.metadata.operationSpanId);
     assert.equal(terminal.metadata.turnId, "final-1");
     assert.equal(terminal.metadata.contextPhase, unavailable ? "unavailable" : "terminal");
+    assert.equal(terminal.metadata.view, unavailable ? undefined : mode === "already-hidden" ? "chat" : "dashboard");
     assert.equal(terminal.metadata.selectedThreadId, unavailable ? undefined : mode === "already-hidden" ? "thread-b" : "thread-a");
     assert.equal(terminal.metadata.snapshotVersion, unavailable ? undefined : mode === "already-hidden" ? "before" : "after");
+    if (unavailable) for (const key of Object.keys(context)) assert.equal(terminal.metadata[key], undefined);
+    if (["hidden", "already-hidden"].includes(mode)) assert.equal(terminal.metadata.visibilityState, "hidden");
     if (["hidden", "already-hidden", "superseded"].includes(mode)) {
       assert.equal(terminal.outcome, "cancelled");
       assert.equal(terminal.metadata.failureKind, mode === "superseded" ? "superseded" : "hidden");

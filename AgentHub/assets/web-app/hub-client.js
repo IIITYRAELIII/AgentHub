@@ -3292,7 +3292,8 @@ function readMarkerContext() {
   try {
     if (typeof document.hasFocus === "function") documentFocus = document.hasFocus() ? "focused" : "unfocused";
   } catch { /* Optional diagnostics cannot change acknowledgement admission. */ }
-  return { documentInstanceId, visibilityState: document.visibilityState, documentFocus,
+  return { documentInstanceId, view: document.documentElement.dataset.view,
+    visibilityState: document.visibilityState, documentFocus,
     selectedTaskId: boundedTraceIdentifier(selectedTaskId),
     selectedProvider: selected?.provider, selectedThreadId: boundedTraceIdentifier(selected?.threadId),
     paneTaskId: boundedTraceIdentifier(document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId),
