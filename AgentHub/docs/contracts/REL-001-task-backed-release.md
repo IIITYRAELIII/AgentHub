@@ -456,13 +456,79 @@ digest: an old alias-bearing receipt can require a corrected later generation.
 
 ## Native transport retirement (ADR-0126)
 
-New native merge transport contains exact selected base/result ancestry through
+Legacy native merge transport contains exact selected base/result ancestry through
 private advertised bundle tips, including dangling accepted inputs, without
 copying all unrelated source refs or mutating source configuration/refs. Git
 streams its complete pack into an already-owned output descriptor; no bare pool
 or recursive temporary-directory deletion is used. A failed/partial output and
 any plain/reparse replacement are preserved. The consuming clone has no
 alternates and remains independent.
+
+New Task-native integration intents use ADR-HUB-385-owned-native-objects. They
+bind an explicit owned-immutable-git-objects-v1 descriptor without rewriting the
+shape/hash of a legacy intent. One maintenance-owned bare object store imports
+only missing exact objects. Independent captures hardlink immutable object files;
+HEAD/index/config/refs/workfiles stay private, with no alternates or source ref
+mutation. Pool GC/unlink cannot remove another consumer's physical object link.
+Available cached objects confer no selection, history, review or dev-CAS authority.
+Release candidates and published-dev-sync retain their existing standalone
+provisioning; this is not permission to use linked release worktrees.
+
+The same native-merge-transport owner also exposes a distinct :repository
+resource. Only a completed, durably published Task, known terminal original,
+completed native capture and fresh Task/process/installation custody can admit
+it. All local Git objects, including dangling commits/tags/trees/blobs, plus raw
+Git metadata and exact clean working bytes are verified and anchored in the
+owned store BEFORE the first deletion. The original merge journal, integration
+intent, Task results/branches, receipts and reviews stay at their original
+identities. A raw pack's encoding may retire only after preserving its complete
+object identities/content; it is not substituted for publication authority.
+Ignored/untracked/dirty data, missing/UNKNOWN originals, ambiguous or changed
+source custody and active/current/rollback/prepared source/alternate ODB pins
+remain retained. Legacy source.bundle must retire through its existing owner
+first; this repository resource does not silently broaden a bundle grant.
+
+Several original intake records may name the same immutable native capture.
+Retirement still requires exactly one completed record bound to the capture's
+head/tree/staging identity. Earlier prepared/failed records without any target,
+tree or stage root are retained with their exact raw hashes, only after each
+has genuine canonical terminal Task custody. A missing/UNKNOWN original, changed
+prior record, incomplete target tuple or multiple completed records refuses.
+No earlier failure is rewritten or interpreted as no effect; all original
+records remain outside the retired repository (ADR-HUB-385-prior-native-intakes).
+
+Archive intake and pruning intent live in the existing maintenance original.
+If an admitted original has no confirmed archive or archive intent, recovery
+may continue that SAME deterministic intake only after the complete live source
+passes its original full inventory/binding and all current custody checks.
+Missing intent does not establish no effect. Changed or incomplete source stays
+UNKNOWN; recovery never replaces the child, invents a new binding or deletes
+before its verified archive and original pruning intent. A lost durable intent
+reply is recovered from that same canonical row.
+Partial deletion and lost reply reconcile only that child and exact archive;
+there is no replacement ID, guessed no-effect, forced process stop or SQL/ref
+repair. The handle-bound allowlist refuses changed files, foreign links,
+reparse/ADS and late data. Intentional immutable object hardlinks are unlinked
+without clearing shared attributes. Historical evidence uses the SAME pure
+native graph/content verifier and existing separate history authority; a retired
+capture cannot resume a live Test effect. Invocation-only mathematical scratch
+may borrow the archive ODB while its pool lease is held and is cleaned through
+the sealed boundary; it never writes proof objects into the immutable archive.
+Exact selected-root allocation is measured with FileStandardInfo and file-ID
+deduplication, including newly allocated pool data; volume free-space deltas and
+cumulative scheduler counters are not reclaimed-byte proof.
+
+For transport retention only, an exact immutable superseded generation may use
+its SAME original's completed successor proof. Every canonical generation on
+the strictly decreasing supersedes chain must verify its original identity,
+and the current final generation still needs its full validated/published/
+finalization evidence. The retention receipt keeps the OLD candidate, tree,
+manifest and generation pins, with a separate completed-successor identity;
+it does not claim that the old generation published or substitute latest bytes.
+Missing/changed/foreign/skipped chain, nonterminal/UNKNOWN finalization or a
+changed clone remains retained. Repository/worktree/evidence retirement is not
+broadened by this redundant-transport proof. See
+ADR-HUB-385-superseded-generation-transport.
 
 New permanent release-generation transport likewise streams only exact local
 main, approved base and selected result ancestry. Its advertised main alias is
@@ -502,6 +568,16 @@ an accepted retirement proof. Current/running/rollback/prepared runtime/source
 roots, release generations, legacy archives and persistent evidence receive no
 new deletion authority from the storage scheduler.
 
+For a wide advertised-root list, the same transport maintenance child may hold
+the complete canonical JSON list as gzip-json-v1 plus its count and SHA-256.
+The 4096-root count, 32 KiB encoded proof and 4 MiB decoded ceiling are bounded;
+no root is truncated. Legacy small-array bindings keep their exact shape. Fresh
+preview equality, full object verification and the existing sealed-file custody
+still precede deletion. Newly admitted wide native lists additionally require
+original commit/tag roots anchored in retained refs/HEAD without borrowed,
+rewritten or ambient object history, rechecked before effect. This is not
+repository/WIP/dependency retirement. See ADR-HUB-385-wide-transport-proof.
+
 Cleanup publication evidence is repository-specific. For a multi-repository
 record, only the matching canonical repository entry supplies its published
 revision; another repository's top-level revision is not a fallback. A later
@@ -521,6 +597,23 @@ pinned before each native batch. The existing maintenance child is recorded in
 that retired binding before effects, and known partial work resumes only that
 original operation/root/manifest. Unknown data or custody stays retained; no
 recursive directory-removal fallback or Task-publication effect is granted.
+
+For historical Whisper runtimes only, the same owner may retire one undeclared
+`__pycache__/whisper_runtime.cpython-<version>.pyc` after the configured existing
+Python compiler reproduces its ENTIRE bytes from manifest-bound
+`whisper_runtime.py`, without importing/executing that source. The proof binds
+the original physical cache and root/manifest, is rechecked by the native sink,
+and grants no directory-wide exclusion. Cache retires first while a verified
+source handle is held, within the existing batch bounds. Before that unlink,
+the existing original pruning record persists the exact cache-directory and
+compile proof. Native deletion removes that directory before other assets.
+A lost reply between cache/directory unlink may consume only that original
+directory identity with the exact manifest/source rechecked, never a new empty
+directory by name. Lost reply resumes the SAME original; changed cache/source,
+unknown interpreter, extra WIP/links/streams
+or missing source refuses. Immutable manifests are never amended. New voice
+transcription invokes Python with `-B` to avoid generating further bytecode.
+See ADR-HUB-385-generated-runtime-cache.
 
 Policy v3 may retire only a redundant generation source.bundle after the original
 ReleaseOperation proves its exact current generation done, applied validate/finalize

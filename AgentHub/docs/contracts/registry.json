@@ -215,6 +215,8 @@
         "agent-hub-main.mjs",
         "src/composition/contour-selection-recovery.mjs",
         "src/infrastructure/persistence/maintenance-operation-store.mjs",
+        "src/infrastructure/persistence/native-capture-retirement-evidence.mjs",
+        "docs/decisions/ADR-HUB-385-owned-native-objects.md",
         "assets/web-app/startup-screen-model.js",
         "assets/web-app/connection-banner.js",
         "src/application/restart-failure-notice.mjs",
@@ -334,7 +336,20 @@
         "tests/infrastructure/persistence/runtime-update-backup-retention.test.mjs",
         "docs/decisions/ADR-HUB-383-update-backup-retention.md",
         "src/application/runtime-worker-memory.mjs",
-        "tests/application/runtime-worker-memory.test.mjs"
+        "tests/application/runtime-worker-memory.test.mjs",
+        "src/infrastructure/filesystem/retained-bundle-heads.mjs",
+        "src/infrastructure/filesystem/release-generation-transport-retention.mjs",
+        "tests/infrastructure/filesystem/retained-bundle-heads.test.mjs",
+        "tests/infrastructure/filesystem/native-merge-transport-retention.test.mjs",
+        "tests/infrastructure/filesystem/release-generation-transport-retention.test.mjs",
+        "docs/decisions/ADR-HUB-385-wide-transport-proof.md",
+        "src/infrastructure/filesystem/owned-native-object-store.mjs",
+        "src/infrastructure/filesystem/native-capture-*.mjs",
+        "src/infrastructure/filesystem/sealed-native-capture.*",
+        "src/infrastructure/persistence/native-capture-retirement-evidence.mjs",
+        "tests/infrastructure/filesystem/owned-native-object-store.test.mjs",
+        "tests/infrastructure/filesystem/native-capture-*.test.mjs",
+        "docs/decisions/ADR-HUB-385-owned-native-objects.md"
       ]
     },
     {
@@ -517,7 +532,20 @@
         "tests/composition/release-compose-timing.test.mjs",
         "tests/application/workspace-release-preflight-service.test.mjs",
         "tests/infrastructure/filesystem/release-native-git.test.mjs",
-        "tests/infrastructure/filesystem/local-source-baseline.test.mjs"
+        "tests/infrastructure/filesystem/local-source-baseline.test.mjs",
+        "src/infrastructure/filesystem/retained-bundle-heads.mjs",
+        "src/infrastructure/filesystem/release-generation-transport-retention.mjs",
+        "tests/infrastructure/filesystem/retained-bundle-heads.test.mjs",
+        "tests/infrastructure/filesystem/native-merge-transport-retention.test.mjs",
+        "tests/infrastructure/filesystem/release-generation-transport-retention.test.mjs",
+        "docs/decisions/ADR-HUB-385-wide-transport-proof.md",
+        "src/infrastructure/filesystem/owned-native-object-store.mjs",
+        "src/infrastructure/filesystem/native-capture-*.mjs",
+        "src/infrastructure/filesystem/sealed-native-capture.*",
+        "src/infrastructure/persistence/native-capture-retirement-evidence.mjs",
+        "tests/infrastructure/filesystem/owned-native-object-store.test.mjs",
+        "tests/infrastructure/filesystem/native-capture-*.test.mjs",
+        "docs/decisions/ADR-HUB-385-owned-native-objects.md"
       ]
     },
     {

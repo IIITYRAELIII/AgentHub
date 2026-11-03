@@ -95,8 +95,15 @@ cleanup owners. Active user work defers admission. Storage maintenance reuses th
 existing maintenance-operation store in its own runtime scope; it is neither a
 user turn, a dispatch reservation nor a restart UI marker.
 
-Bounded owner discovery and previews precede durable artifact admission. A lost
-reply remains with the SAME original child and is reconciled, never replayed as a
+Bounded owner discovery and previews precede durable artifact admission. An
+eligible preview whose pass budget is spent may persist on the SAME canonical
+unadmitted child and bounded parent pending list. It is reusable only for the
+same runtime release, exact candidate and approved binding. It never replaces
+the artifact owner's fresh prune validation or grants authority after the
+cooperative admission budget. Restart recovers that child through the existing
+store; release drift requires a new preview on that SAME unadmitted identity.
+An admitted or uncertain effect still follows original-owner reconciliation.
+A lost reply remains with the SAME original child and is reconciled, never replayed as a
 new delete. Unknown resources do not starve every other owner. Shutdown stops new
 admission and drains the actual effect before closing stores or releasing the
 instance lock; a timeout does not prove the child stopped. Policy v1 owns
@@ -109,7 +116,15 @@ current/rollback custody. Explicit invalid sourceRoot values, changed bindings
 and unselected/prepared source-free bodies remain unknown and block retirement.
 No whole-body rehash is added before each batch; installed custody, bounded
 manifest reads and the existing native per-batch content guards remain owners.
-See ADR-HUB-363-source-free-runtime-pins. The reviewed owner-list append
+See ADR-HUB-363-source-free-runtime-pins. The same owner also permits only
+the exact compile-proven historical Whisper cache described
+by REL-001/ADR-HUB-385-generated-runtime-cache. It retires before its manifest
+source in the SAME original batch. The existing pruning record retains exact
+pre-unlink directory custody to reconcile cache/directory reply loss; it grants
+no name-based empty-directory waiver or separate ledger.
+The manifest, pointer custody, UNKNOWN interpretation and native batch bounds
+remain unchanged. Unknown or foreign generated data still refuses.
+The reviewed owner-list append
 preserves v1 pending intents. Partial batches remain
 attached to the same admitted child; unknown outcomes are not replayed as new
 deletion. An older or unknown registry/version defers without clearing state.
@@ -124,6 +139,19 @@ recursive generation deletion or age-based legacy adoption follows from this pol
 Other persistent artifacts
 remain under their existing cleanup contracts and are preserved until those
 owners supply their own verified eligibility/effect adapters.
+
+ADR-HUB-385 extends the existing native-merge-transport owner with a distinct
+native-capture-retirement-v1 :repository resource. Its legacy bundle IDs and
+pending originals retain their meaning. The new resource archives every local
+Git object and raw non-object file in the owned immutable object store before
+admitting handle-bound repository retirement. Exact terminal Task/MCP evidence,
+publication, source/alternate pins and original native composition verification
+remain required. Archive intent and pruning intent precede their effects; partial
+or lost replies retain the SAME child. Historical readers consume its verified
+archive, while live integration refuses to reconstruct a retired capture. New
+native provisioning shares only immutable object files with independent metadata;
+existing release holders remain standalone. No new database, maintenance registry,
+Task closure, UNKNOWN settlement or generic directory scavenger is introduced.
 
 An allocation evidence read may open the existing maintenance store read-only,
 without schema initialization, migration or a writer reservation. It verifies
@@ -195,6 +223,11 @@ A live external/current turn in the same Thread still blocks recovery.
   required companion refuses preparation before current-pointer publication;
   older sources without the owning module do not require it. This does not grant
   authority to rewrite an already installed immutable runtime manifest.
+  The sealed native capture module likewise requires its exact declared C#
+  companion in normal preparation, source selection and import-closure checks.
+  Its producer hashes it into the immutable manifest; missing companion refuses
+  before dependency work. Unrelated C# sources remain excluded. A rejected old
+  artifact stays immutable; the corrected producer creates a new target.
 
 - Native candidate membership and immutable module reads include the same six
   declared release-progress viewer assets as runtime preparation. Their shared
