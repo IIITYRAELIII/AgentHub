@@ -245,6 +245,8 @@
         "docs/decisions/ADR-HUB-363-source-free-runtime-pins.md",
         "src/infrastructure/filesystem/runtime-release-retention*.mjs",
         "src/infrastructure/filesystem/sealed-runtime-release.*",
+      "src/infrastructure/filesystem/sealed-runtime-executor.mjs",
+      "docs/decisions/ADR-HUB-385-runtime-native-executor.md",
         "tests/infrastructure/filesystem/runtime-release-retention*.test.mjs",
         "tests/infrastructure/filesystem/sealed-runtime-release.test.mjs",
         "distribution/install-prepared.mjs",
@@ -323,6 +325,8 @@
         "src/infrastructure/filesystem/runtime-installation-custody.mjs",
         "src/infrastructure/filesystem/runtime-release-retention*.mjs",
         "src/infrastructure/filesystem/sealed-runtime-release.*",
+      "src/infrastructure/filesystem/sealed-runtime-executor.mjs",
+      "docs/decisions/ADR-HUB-385-runtime-native-executor.md",
         "tests/infrastructure/filesystem/runtime-release-retention*.test.mjs",
         "tests/infrastructure/filesystem/sealed-runtime-release.test.mjs",
         "src/application/runtime-performance-sampler.mjs",
@@ -496,10 +500,14 @@
         "src/infrastructure/filesystem/native-merge-transport-retention.mjs",
         "src/infrastructure/filesystem/selected-git-bundle.mjs",
         "src/infrastructure/filesystem/sealed-transport-delete.*",
+    "tests/infrastructure/filesystem/sealed-transport-delete.test.mjs",
+    "docs/decisions/ADR-HUB-385-readonly-literal-transport.md",
         "src/runtime/runtime-manager.mjs",
         "src/infrastructure/filesystem/runtime-installation-custody.mjs",
         "src/infrastructure/filesystem/runtime-release-retention*.mjs",
         "src/infrastructure/filesystem/sealed-runtime-release.*",
+      "src/infrastructure/filesystem/sealed-runtime-executor.mjs",
+      "docs/decisions/ADR-HUB-385-runtime-native-executor.md",
         "tests/infrastructure/filesystem/runtime-release-retention*.test.mjs",
         "tests/infrastructure/filesystem/sealed-runtime-release.test.mjs",
         "distribution/**",
@@ -566,7 +574,9 @@
         "tests/infrastructure/filesystem/owned-native-object-store.test.mjs",
         "tests/infrastructure/filesystem/native-capture-*.test.mjs",
         "docs/decisions/ADR-HUB-385-owned-native-objects.md",
-        "docs/decisions/ADR-HUB-385-retired-generation-source-custody.md"
+        "docs/decisions/ADR-HUB-385-retired-generation-source-custody.md",
+        "docs/decisions/ADR-HUB-385-historical-capture-preservation.md",
+        "tests/fixtures/native-historical-replay-lines.json"
       ]
     },
     {
