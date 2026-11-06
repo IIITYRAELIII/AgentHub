@@ -1173,6 +1173,23 @@ Historical reviewedResolution is Git evidence only; its review text and receipt
 are not execution capabilities. Ordinary resolution and an undelivered final
 amendment use the same issued checkout and existing journal. Delivered history
 cannot be amended. New resolution evidence contains Git bindings, not approvals.
+That exact owned binding also carries compatibility corrections to clean context
+inside a real conflict file. Reopen recomputes this coverage; unrelated extra
+paths do not receive it. Whole-parent substitution, deleted clean code and
+restoration of the other parent's clean context still refuse composition.
+Inline removals from unique clean context require retained context on each
+changed line and a contiguous ordered token span from an incoming
+inline deletion, derived from Git's actual stage-1 blob. A shorthand caller may
+project the declaration's removed parameter without its default value; adjacent
+commas and wrapping at the start/end of a line do not change that span.
+The retained context must include a word token: punctuation-only residue such
+as the semicolon after a completely removed selected call supplies no evidence.
+Retaining a keyword alone also cannot justify removing its complete call; a
+removed call expression needs a retained enclosing parenthesized expression.
+Whole-line deletion, replacement or a combination
+of unrelated removals cannot account for losing a selected addition. Conflict
+additions cannot lend evidence to a mixed hunk that drops unique clean code.
+This structural check does not claim semantic equivalence of replacement code.
 
 After the complete selected set is merged, selected delta replay still checks
 for missing code, deletion and mode changes. Exact automatic context from an

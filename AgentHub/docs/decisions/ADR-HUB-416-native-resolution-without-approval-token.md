@@ -27,6 +27,34 @@ lost mode/deletion, forged automatic prefixes, stale selection, different parent
 dirty/foreign checkout still refuse. This is structural preservation evidence,
 not a claim that Git proves arbitrary code semantically equivalent.
 
+An actual conflict file remains covered by its exact owned resolution binding
+when compatibility corrections also change clean context outside its markers.
+Reopen recomputes that coverage from ordered parents, automatic/result trees and
+the complete diff; unrelated extra paths never acquire conflict coverage.
+Whole-parent substitution, deletion of clean code and restoration of the other
+parent's clean context still refuse composition instead of receiving an
+override. This is a structural loss check, not a semantic approval of arbitrary
+replacement code. No approval token or additional durable state is introduced.
+For unique clean context, a lossy inline deletion retains local context on each
+changed line. Its removed tokens must be a contiguous ordered span of
+one incoming inline deletion from Git's actual stage-1 blob. This also projects
+a removed parameter to a shorthand caller without its declaration's default
+value, allowing its adjacent comma at either edge and a wrapped argument at the
+start/end of a retained line. At least one word token must remain in the local
+context; punctuation alone, such as uniqueCall(); becoming ;, cannot represent
+the selected caller. A retained keyword is also insufficient: return uniqueCall() becoming
+return cannot acquire credit for losing its entire call. A removed call
+expression requires a retained enclosing parenthesized expression, as with a
+nested optional argument. Whole-line loss, novel replacement, permuted words or
+combining unrelated removals cannot supply that proof. This carries an API
+compatibility correction such as uniqueCall(legacy) to uniqueCall(), while
+retaining the selected caller. It is a structural token-span projection, not
+semantic proof of arbitrary changes sharing an identifier.
+The evidence is recomputed, including virtual-base stage-1 content, on reopen.
+Only the composition baseline identifies inherited context. A clean block newly
+added by both selected parents is still selected code and cannot be discarded
+merely because it is common to those two parents.
+
 ## Migration and verification
 
 New public status/release/preparation inputs omit native approval fields.

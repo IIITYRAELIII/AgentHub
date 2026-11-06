@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { ReleaseGitWorkspaceService } from "../../../src/infrastructure/filesystem/release-git-workspace.mjs";
-import { assertNativePreparedComposition, mergeSelectedResults, NATIVE_RELEASE_POLICY }
+import { assertNativeMergedResults, assertNativePreparedComposition, mergeSelectedResults, NATIVE_RELEASE_POLICY }
   from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 
 const gitAt = (cwd, args, options = {}) => runTaskGitCommand(args, { ...options, cwd });
@@ -279,6 +279,141 @@ test("an owned amendment cannot discard unique selected code", async t => {
   await gitAt(value.root, ["add", "."]);
   await gitAt(value.root, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "--amend", "--no-edit"]);
   await assert.rejects(f.compose(f.base, tasks), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+});
+
+test("owned conflict compatibility rejects cross-region removal credit for a selected addition", async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.sourceRoot, ".gitattributes"), "*.txt text eol=lf\n");
+  const gap = name => Array.from({ length: 12 }, (_, i) => `${name} context ${i}\n`).join("");
+  const body = (first, second, tail) => `${first}${gap("first")}${second}${gap("second")}${tail}\n`;
+  await writeFile(path.join(f.sourceRoot, "selection.txt"), body("base clean\n", "implementation selected unique\n", "base shared"));
+  const base = await commit(f.sourceRoot, "cross-region base");
+  const a = await f.create("A", body("unique selected implementation\nbase clean\n", "implementation selected unique\n", "selected A"), base);
+  const b = await f.create("B", body("base clean\n", "", "selected B"), base);
+  const tasks = [{ taskId: "A", baseCommit: base, resultCommit: a }, { taskId: "B", baseCommit: base, resultCommit: b }];
+  let repository;
+  await assert.rejects(f.compose(base, tasks), error => {
+    assert.equal(error.code, "RELEASE_NATIVE_MERGE_CONFLICT"); repository = error.conflictRoot; return true;
+  });
+  const automatic = await readFile(path.join(repository, "selection.txt"), "utf8");
+  assert.ok(automatic.startsWith("unique selected implementation\nbase clean\n"));
+  assert.ok(!automatic.includes("implementation selected unique\n"));
+  assert.ok(automatic.indexOf("unique selected implementation") < automatic.indexOf("<<<<<<< HEAD"));
+  const lost = body("base clean\n", "", "selected A+B");
+  await writeFile(path.join(repository, "selection.txt"), lost);
+  const target = await commit(repository, "incorrectly lose A using unrelated B removals");
+  const stateFile = path.join(f.root, "capture", "merge.json");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const unchanged = await readFile(stateFile);
+    await assert.rejects(f.compose(base, tasks), error => error.code === "RELEASE_SELECTED_CONTENT_MISSING"
+      && error.missingPaths.includes("selection.txt"));
+    assert.deepEqual(await readFile(stateFile), unchanged);
+    assert.equal(await gitAt(repository, ["rev-parse", "HEAD"]), target);
+    assert.equal(await readFile(path.join(repository, "selection.txt"), "utf8"), lost);
+  }
+});
+
+for (const residue of [";", "return ;"]) test(`owned conflict compatibility rejects ${residue} residue after selected caller loss`, async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.sourceRoot, ".gitattributes"), "*.txt text eol=lf\n");
+  const gap = name => Array.from({ length: 12 }, (_, i) => `${name} context ${i}\n`).join("");
+  const body = (first, second, tail) => `${first}${gap("first")}${second}${gap("second")}${tail}\n`;
+  const originalHolder = "function baseHolder() { uniqueCall(); return oldValue; }\n";
+  const changedHolder = "function baseHolder() { ; return oldValue; }\n";
+  const caller = residue === ";" ? "uniqueCall();" : "return uniqueCall();";
+  await writeFile(path.join(f.sourceRoot, "selection.txt"), body(`${residue}\nbase clean\n`, originalHolder, "base shared"));
+  const base = await commit(f.sourceRoot, "statement loss base");
+  const a = await f.create("A", body(`${caller}\nbase clean\n`, originalHolder, "selected A"), base);
+  const b = await f.create("B", body(`${residue}\nbase clean\n`, changedHolder, "selected B"), base);
+  const tasks = [{ taskId: "A", baseCommit: base, resultCommit: a }, { taskId: "B", baseCommit: base, resultCommit: b }];
+  let repository;
+  await assert.rejects(f.compose(base, tasks), error => {
+    assert.equal(error.code, "RELEASE_NATIVE_MERGE_CONFLICT"); repository = error.conflictRoot; return true;
+  });
+  const automatic = await readFile(path.join(repository, "selection.txt"), "utf8");
+  assert.ok(automatic.startsWith(`${caller}\nbase clean\n`));
+  assert.ok(!automatic.includes("baseHolder() { uniqueCall();"));
+  assert.ok(automatic.indexOf("uniqueCall();") < automatic.indexOf("<<<<<<< HEAD"));
+  const lost = body(`${residue}\nbase clean\n`, changedHolder, "selected A+B");
+  assert.ok(!lost.includes("uniqueCall"));
+  await writeFile(path.join(repository, "selection.txt"), lost);
+  const target = await commit(repository, "incorrectly replace selected caller with punctuation");
+  const stateFile = path.join(f.root, "capture", "merge.json");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const unchanged = await readFile(stateFile);
+    await assert.rejects(f.compose(base, tasks), error => error.code === "RELEASE_SELECTED_CONTENT_MISSING"
+      && error.missingPaths.includes("selection.txt"));
+    assert.deepEqual(await readFile(stateFile), unchanged);
+    assert.equal(await gitAt(repository, ["rev-parse", "HEAD"]), target);
+    assert.equal(await readFile(path.join(repository, "selection.txt"), "utf8"), lost);
+  }
+});
+
+test("owned conflict compatibility edits retain their selected-content evidence on reopen", async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.sourceRoot, ".gitattributes"), "*.txt text eol=lf\n");
+  const gap = Array.from({ length: 12 }, (_, i) => `stable context ${i}\n`).join("");
+  const apiGap = Array.from({ length: 12 }, (_, i) => `API context ${i}\n`).join("");
+  const body = (api, clean, shared) => `${api}\n${apiGap}${clean}\n${gap}${shared}\n`;
+  await writeFile(path.join(f.sourceRoot, "selection.txt"), body("function provide(legacy) {}", "base clean", "base shared"));
+  const base = await commit(f.sourceRoot, "compatibility base");
+  const a = await f.create("A", body("function provide(legacy) {}", "uniqueCall(legacy)", "selected A"), base);
+  const b = await f.create("B", body("function provide() {}", "base clean", "selected B"), base);
+  const tasks = [{ taskId: "A", baseCommit: base, resultCommit: a }, { taskId: "B", baseCommit: base, resultCommit: b }];
+  let repository;
+  await assert.rejects(f.compose(base, tasks), error => {
+    assert.equal(error.code, "RELEASE_NATIVE_MERGE_CONFLICT"); repository = error.conflictRoot; return true;
+  });
+  const automatic = await readFile(path.join(repository, "selection.txt"), "utf8");
+  assert.ok(automatic.startsWith("function provide() {}\n"));
+  assert.ok(automatic.indexOf("\nuniqueCall(legacy)\n") > 0);
+  assert.ok(automatic.indexOf("uniqueCall(legacy)") < automatic.indexOf("<<<<<<< HEAD\n"));
+  await writeFile(path.join(repository, "selection.txt"), body("function provide() {}", "uniqueCall()", "selected A+B"));
+  const head = await commit(repository, "combine selected API with its compatibility correction");
+  const value = await f.compose(base, tasks);
+  assert.equal(value.head, head);
+  assert.equal(await gitAt(repository, ["show", "HEAD:selection.txt"]), body("function provide() {}", "uniqueCall()", "selected A+B").trim());
+  assert.ok(value.merges[1].resolution.conflictPaths.includes("selection.txt"));
+  const stateFile = path.join(f.root, "capture", "merge.json"), saved = await readFile(stateFile);
+  assert.equal((await f.compose(base, tasks)).head, head);
+  assert.deepEqual(await readFile(stateFile), saved);
+  const foreignPath = path.join(repository, "foreign.txt");
+  await writeFile(foreignPath, "unowned work must survive\n");
+  await assert.rejects(f.compose(base, tasks), { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  assert.equal(await readFile(foreignPath, "utf8"), "unowned work must survive\n");
+  await rm(foreignPath);
+  const input = { git: (args, options) => gitAt(repository, args, options), baseCommit: base, tasks,
+    merges: value.merges, head, tree: value.tree, identity: { policy: NATIVE_RELEASE_POLICY, baseCommit: base, tasks } };
+  await assertNativeMergedResults(input);
+  const stale = structuredClone(value.merges); stale[1].resolution.binding.diffSha256 = "0".repeat(64);
+  await assert.rejects(assertNativeMergedResults({ ...input, merges: stale }), { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  const foreign = structuredClone(value.merges); foreign[1].commit = a;
+  await assert.rejects(assertNativeMergedResults({ ...input, merges: foreign }), { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  await assert.rejects(assertNativeMergedResults({ ...input, tasks: [tasks[0], { ...tasks[1], resultCommit: a }] }),
+    /Prepared native result evidence changed/u);
+  assert.deepEqual(await readFile(stateFile), saved);
+});
+
+for (const loss of ["delete", "restore-parent", "replace-novel", "shared-delete"]) test(`owned conflict compatibility cannot ${loss} unique clean selected code`, async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.sourceRoot, ".gitattributes"), "*.txt text eol=lf\n");
+  const gap = Array.from({ length: 12 }, (_, i) => `stable context ${i}\n`).join("");
+  const body = (clean, shared) => `${clean}${gap}${shared}\n`;
+  await writeFile(path.join(f.sourceRoot, "selection.txt"), body("base clean\n", "base shared"));
+  const base = await commit(f.sourceRoot, "loss base");
+  const a = await f.create("A", body("unique selected implementation\n", "selected A"), base);
+  const b = await f.create("B", body(loss === "shared-delete" ? "unique selected implementation\n" : "base clean\n", "selected B"), base);
+  const tasks = [{ taskId: "A", baseCommit: base, resultCommit: a }, { taskId: "B", baseCommit: base, resultCommit: b }];
+  let repository;
+  await assert.rejects(f.compose(base, tasks), error => {
+    assert.equal(error.code, "RELEASE_NATIVE_MERGE_CONFLICT"); repository = error.conflictRoot; return true;
+  });
+  assert.match(await readFile(path.join(repository, "selection.txt"), "utf8"), /^unique selected implementation\n/u);
+  const badClean = ["delete", "shared-delete"].includes(loss) ? "" : loss === "restore-parent" ? "base clean\n" : "novel unrelated compatibility code\n";
+  await writeFile(path.join(repository, "selection.txt"), body(badClean, "selected A+B"));
+  await commit(repository, "incorrect clean-context loss beside a real conflict resolution");
+  for (let attempt = 0; attempt < 2; attempt++) await assert.rejects(f.compose(base, tasks),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
 });
 
 test("an ordinary owned resolution may add a compatibility helper without a path approval", async t => {
