@@ -35,6 +35,14 @@ This is not a claim that any historical BITS/Edge holder has been identified.
 
 ## Bounded background storage work
 
+The explicit legacy rollback-loss owner operates only on the signed, finite
+snapshot list. It records content-free guard and native-plus-join durations on
+each existing maintenance original, including unknown outcomes. Hashing and
+SQLite integrity checks are real I/O; no fixed latency or production rollback
+claim follows from a fixture. A destructive native child is joined without
+abandonment. No periodic discovery, full-data copy or automatic migration is
+introduced by this addressed maintenance operation (ADR-HUB-421).
+
 Policy v1 admits at most three artifact units per pass and checks a cooperative
 20-second budget between units, with bounded metadata/head lists/file size and
 persisted discovery progress. It does not abandon an in-flight destructive child
