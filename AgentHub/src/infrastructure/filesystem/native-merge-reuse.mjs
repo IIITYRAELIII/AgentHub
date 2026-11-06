@@ -110,7 +110,7 @@ export async function nativeReuseCandidates({ root, identity, context, readLegac
   });
 }
 
-async function importCommit({ root, repository, candidate, commit, gitAt, beforeTransport }) {
+async function importCommit({ root, repository, candidate, commit, receiverInputs, gitAt, beforeTransport }) {
   if (!await candidate.unchanged()) return false;
   if (candidate.verifyInRepository) commit = candidate.state.head;
   const bundle = path.join(root, `retained-${commit}.bundle`);
@@ -130,6 +130,9 @@ async function importCommit({ root, repository, candidate, commit, gitAt, before
       const receiver = await info(repository);
       if (!plain(receiver) || !receiver.isDirectory()) return false;
       const roots = [...new Set([
+        // Owned consumers are detached. Their newly recomposed HEAD can be
+        // absent from the donor even though both own these sealed input DAGs.
+        ...receiverInputs,
         ...String(await gitAt(repository, ["for-each-ref", "--format=%(objectname)"])).split(/\r?\n/u),
         String(await gitAt(repository, ["rev-parse", "HEAD^{commit}"])),
       ].filter(Boolean))].sort();
@@ -176,7 +179,8 @@ export async function verifiedNativePrefix({ root, repository, candidates, tasks
     let best = null;
     for (const candidate of candidates) {
       if (!candidate.count || candidate.count <= (best?.merges.length ?? 0)) break;
-      if (!await importCommit({ root, repository, candidate, commit: candidate.state.merges[candidate.count - 1].commit, gitAt, beforeTransport })) continue;
+      if (!await importCommit({ root, repository, candidate, commit: candidate.state.merges[candidate.count - 1].commit,
+        receiverInputs: [baseCommit, ...tasks.map(task => task.resultCommit)], gitAt, beforeTransport })) continue;
       let before = baseCommit;
       const merges = [];
       for (let i = 0; i < candidate.count; i++) {
@@ -224,6 +228,31 @@ async function treeEntries(git, tree, recursive = false) {
       const tab = row.indexOf("\t"); return [row.slice(tab + 1), row.slice(0, tab)];
     }));
 }
+async function incompatibleIncomingSide({ candidate, step, before, task, stages, gitAt, git }) {
+  // Only a direct path mapping can prove incompatibility without importing the
+  // old merge. Rename/virtual-side cases fall through to the full stage check.
+  const bases = String(await gitAt(candidate.repository, ["merge-base", "--all", before, step.resultCommit]))
+    .split(/\r?\n/u).filter(Boolean);
+  if (bases.length !== 1) return false;
+  for (const [file, entry] of stages) {
+    if (!entry.endsWith(" 3")) continue;
+    const [mode, oid] = entry.split(" ");
+    const read = (repository, commit) => gitAt(repository,
+      ["--literal-pathspecs", "ls-tree", "-z", commit, "--", file], { rawOutput: true });
+    const expected = `${mode} blob ${oid}\t${file}\0`;
+    const current = String(await git(["--literal-pathspecs", "ls-tree", "-z", task.resultCommit, "--", file],
+      { rawOutput: true }));
+    if (current !== expected) continue;
+    const incoming = String(await read(candidate.repository, step.resultCommit));
+    if (incoming === expected) continue;
+    // An existing regular file in all three old trees cannot be a renamed-in
+    // or virtual-base side. Otherwise retain the full old merge-tree check.
+    const regular = value => /^(100644|100755) blob [a-f0-9]{40}\t[^\0]+\0$/u.test(value);
+    if (regular(incoming) && regular(String(await read(candidate.repository, bases[0])))
+        && regular(String(await read(candidate.repository, before)))) return true;
+  }
+  return false;
+}
 async function replaceConflictEntries(git, tree, replacements) {
   const entries = await treeEntries(git, tree), folders = new Map();
   for (const [file, value] of replacements) {
@@ -255,7 +284,9 @@ export async function retainedNativeConflict({ root, repository, candidates, sta
       for (const [i, step] of candidate.state.merges.entries()) {
         if (!step.resolved || step.taskId !== task.taskId || !await candidate.unchanged()) continue;
         const before = i ? candidate.state.merges[i - 1].commit : candidate.state.identity.baseCommit;
-        if (!await importCommit({ root, repository, candidate, commit: step.commit, gitAt, beforeTransport })) continue;
+        if (await incompatibleIncomingSide({ candidate, step, before, task, stages, gitAt, git })) continue;
+        if (!await importCommit({ root, repository, candidate, commit: step.commit,
+          receiverInputs: [identity.baseCommit, ...identity.tasks.map(task => task.resultCommit)], gitAt, beforeTransport })) continue;
         if (String(await git(["show", "-s", "--format=%P", step.commit])) !== `${before} ${step.resultCommit}`) continue;
         const old = stageRecords(await git(
           ["merge-tree", "--write-tree", "-z", before, step.resultCommit], { rawOutput: true, acceptableExitCodes: [1] }));
