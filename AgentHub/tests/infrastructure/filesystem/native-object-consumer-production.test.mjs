@@ -6,9 +6,54 @@ import path from "node:path";
 import os from "node:os";
 import { OwnedNativeObjectStore } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
 import { runTaskGitCommand } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { preparationGitInvocation, withPreparationGitIsolation } from "../../../src/infrastructure/filesystem/preparation-git-isolation.mjs";
 
 const gitAt = (cwd, args, options = {}) => runTaskGitCommand(args, { ...options, cwd });
 const hash = x => createHash("sha256").update(x).digest("hex");
+
+test("a deep Windows native consumer serves its complete input to a real fetch child", { skip: process.platform !== "win32" }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-long-consumer-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const source = path.join(root, "source"), dataDir = path.join(root, "data");
+  await mkdir(source);
+  await gitAt(source, ["init", "-b", "main"]);
+  await writeFile(path.join(source, "selected.txt"), "one exact native input\n");
+  await gitAt(source, ["add", "."]);
+  await gitAt(source, ["-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-m", "input"]);
+  const selected = await gitAt(source, ["rev-parse", "HEAD"]);
+  let repository = path.join(root, "consumer");
+  while (path.join(repository, ".git", "objects", "ab", "c".repeat(38)).length < 286) {
+    repository = path.join(repository, "deep-native-consumer");
+  }
+  await mkdir(path.dirname(repository), { recursive: true });
+  await withPreparationGitIsolation(dataDir, async () => {
+    // Use the real preparation caller policy, including its clean Git config
+    // environment. An inherited user setting must not repair this fixture.
+    const producerGit = (cwd, args, options = {}) => {
+      const invocation = preparationGitInvocation(args, cwd);
+      return runTaskGitCommand(invocation.args, { ...options, cwd, env: invocation.env });
+    };
+    const objects = new OwnedNativeObjectStore({ dataDir, gitAt: producerGit });
+    const identityHash = hash("deep consumer");
+    const storage = await objects.provision({ sourceRoot: source, repository, inputs: [selected], identityHash });
+    await objects.assertConsumer({ repository, inputs: [selected], identityHash, storage });
+    await assert.rejects(readFile(path.join(repository, ".git", "objects", "info", "alternates")), { code: "ENOENT" });
+    const tree = await producerGit(repository, ["rev-parse", `${selected}^{tree}`]);
+    const output = await producerGit(repository, ["-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
+      "commit-tree", tree, "-p", selected], { input: "owned native output\n" });
+    await producerGit(repository, ["update-ref", "refs/heads/main", output]);
+    await producerGit(repository, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    const receiver = path.join(root, "receiver.git");
+    await producerGit(root, ["init", "--bare", receiver]);
+    // The client -c cannot replace the child server's persistent path policy.
+    await producerGit(receiver, ["fetch", "--no-tags", repository, output]);
+    assert.equal(await producerGit(receiver, ["rev-parse", "FETCH_HEAD"]), output);
+    assert.equal(await producerGit(receiver, ["show", `${output}:selected.txt`]), "one exact native input");
+    await producerGit(receiver, ["merge-base", "--is-ancestor", selected, output]);
+    await producerGit(receiver, ["fsck", "--connectivity-only", "--no-dangling", output]);
+    await objects.assertConsumer({ repository, inputs: [selected], identityHash, storage });
+  });
+});
 
 test("new native consumer links only its input closure, preserving shared pool and original custody", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-object-producer-"));
