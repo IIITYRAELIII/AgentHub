@@ -82,6 +82,18 @@ test("missing/corrupt anchor, hardlinks and redirected snapshot refuse preview",
   await assert.rejects(h.owner.preview(h.input), /directory-redirected/);
 });
 
+test("a legacy snapshot acquired by the canonical receipt owner is not disposed", async t => {
+  let calls = 0; const f = await fixture(t, { deleteEntry: async () => { calls++; } });
+  const preview = await f.owner.preview(f.input), db = new DatabaseSync(f.databaseFile);
+  try {
+    db.exec("CREATE TABLE work_log_account_backup_receipts(directory_name TEXT)");
+    db.prepare("INSERT INTO work_log_account_backup_receipts VALUES(?)").run(path.basename(path.dirname(f.input.targets[0])));
+  } finally { db.close(); }
+  await assert.rejects(f.owner.retire({ ...preview, decisionReceipt: receipt }), /now-has-receipt-owner/);
+  await assert.rejects(f.owner.preview(f.input), /now-has-receipt-owner/);
+  assert.equal(calls, 0); assert.equal(await exists(f.input.targets[0]), true);
+});
+
 test("lost native reply retains SAME intent/unknown, stops following file and never retries deletion", { skip: process.platform !== "win32" }, async t => {
   let calls = 0;
   const f = await fixture(t, { deleteEntry: async (...args) => { calls++; await deleteVerifiedLegacySnapshot(...args); throw Error("lost native reply"); } });

@@ -89,6 +89,18 @@ export class WorkLogAccountLegacyDisposition {
     return { releaseId: state.releaseId, pointerSha256: bytesDigest(pointer), liveDatabase: identity(live) };
   }
 
+  #legacyReceiptsAbsent(files) {
+    const db = new DatabaseSync(this.databaseFile, { readOnly: true });
+    try {
+      db.exec("PRAGMA query_only=ON");
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_log_account_backup_receipts'").get()) return;
+      const names = files.map(file => path.basename(path.dirname(file)));
+      if (db.prepare(`SELECT 1 FROM work_log_account_backup_receipts WHERE directory_name IN (${names.map(() => "?").join(",")}) LIMIT 1`).get(...names)) {
+        throw Error("legacy-snapshot-now-has-receipt-owner");
+      }
+    } finally { db.close(); }
+  }
+
   async #file(file) {
     file = path.resolve(file);
     if (path.basename(file) !== path.basename(this.databaseFile) || key(path.dirname(path.dirname(file))) !== key(this.root)
@@ -110,6 +122,7 @@ export class WorkLogAccountLegacyDisposition {
       throw TypeError("Explicit legacy rollback-loss decision and three kept anchors required");
     }
     if (new Set([...targets, ...keep].map(key)).size !== targets.length + keep.length) throw Error("legacy-duplicate-or-kept-target");
+    this.#legacyReceiptsAbsent([...targets, ...keep]);
     const context = await this.#context(), anchors = [], files = [];
     for (const file of keep) {
       const bound = await this.#file(file), sqlite = await inspectAnchor(file);
@@ -127,6 +140,7 @@ export class WorkLogAccountLegacyDisposition {
 
   async #guard(plan, target) {
     if (!same(plan.context, await this.#context())) throw Error("legacy-context-changed");
+    this.#legacyReceiptsAbsent([...plan.files, ...plan.anchors].map(f => f.path));
     for (const anchor of plan.anchors) {
       const { sqlite, ...bound } = anchor;
       if (!same(bound, await this.#file(anchor.path))) throw Error("legacy-kept-anchor-changed");

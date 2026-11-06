@@ -411,7 +411,8 @@ SQLite anchors; it never infers supersession from age, filenames or a larger
 live journal revision. The existing backup owner records the genuine decision
 and per-file intent on the existing maintenance originals. It does not invent
 historical migration receipts, run backfill, change the automatic keep-three
-policy, or start from scheduled sync. A lost destructive reply remains unknown
+policy, or start from scheduled sync. A selected snapshot that acquires a
+canonical backup receipt is refused by this legacy-only path. A lost destructive reply remains unknown
 on the same original and stops the selected sequence. Native deletion pins all
 retained anchor hashes and verified ancestor/file handles until the exact target
 handle is deleted. Snapshot integrity/ledger-schema readability does not certify
