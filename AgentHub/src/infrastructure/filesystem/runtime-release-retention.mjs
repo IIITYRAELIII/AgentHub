@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lstat, readdir, realpath, statfs } from "node:fs/promises";
 import path from "node:path";
 import { runtimeLayout, runtimeReleaseDirectory } from "./runtime-layout.mjs";
@@ -25,6 +26,7 @@ const inside = (root, child) => {
 // The installation pointer owns retirement custody; the maintenance store owns
 // each original effect. Neither discovery nor directory age adopts old bodies.
 export class RuntimeReleaseRetention {
+  #foreground = new AsyncLocalStorage();
   id = "runtime-release";
 
   constructor({ runtimeRoot, store = null, testContour = false, isStopping = () => false, retire = retireSealedRuntimeRelease } = {}) {
@@ -32,13 +34,40 @@ export class RuntimeReleaseRetention {
     Object.assign(this, { runtimeRoot, store, testContour, isStopping, retire });
   }
 
-  async #withLease(callback) {
+  #withLease(callback) {
+    const held = this.#foreground.getStore();
+    if (held) {
+      if (!held.accepting || held.root !== path.resolve(this.runtimeRoot)) return Promise.reject(new Error("runtime-retirement-series-closed-or-changed"));
+      const work = held.tail.then(async () => {
+        if (!held.accepting || held.failure) throw held.failure ?? new Error("runtime-retirement-series-closed-before-admission");
+        await held.lease.assertOwned();
+        return callback(held.lease);
+      });
+      held.pending.add(work);
+      held.tail = work.then(() => {}, error => { held.failure ??= error; });
+      work.then(() => held.pending.delete(work), () => held.pending.delete(work));
+      return work;
+    }
     if (!this.testContour) return withRuntimeInstallationLease(this.runtimeRoot, callback);
-    await runtimeRootIdentity(this.runtimeRoot); // A preview cannot create a new contour root.
-    return withInterprocessLocks([contourOperationLockTarget(this.runtimeRoot)], contourLease =>
+    return runtimeRootIdentity(this.runtimeRoot).then(() => withInterprocessLocks([contourOperationLockTarget(this.runtimeRoot)], contourLease =>
       withRuntimeInstallationLease(this.runtimeRoot, installLease => callback({ assertOwned: async () => {
         await contourLease.assertOwned(); await installLease.assertOwned();
-      } })));
+      } }))));
+  }
+
+  withLegacyRetirementSeries(operation) {
+    if (!this.testContour || !this.store || typeof operation !== "function" || this.#foreground.getStore()) {
+      return Promise.reject(new Error("One owned contour retirement series required"));
+    }
+    return this.#withLease(async lease => {
+      const state = { root: path.resolve(this.runtimeRoot), lease, accepting: true, pending: new Set(), tail: Promise.resolve(), failure: null };
+      let result, error;
+      try { result = await this.#foreground.run(state, operation); }
+      catch (failure) { error = failure; }
+      finally { state.accepting = false; await Promise.allSettled([...state.pending]); }
+      if (error || state.failure) throw error ?? state.failure;
+      return result;
+    });
   }
 
   async #legacyPlan({ operationId, releaseIds, context, retiredAt = new Date().toISOString(), expectedBindings = null }) {
@@ -221,6 +250,7 @@ export class RuntimeReleaseRetention {
           outcome: positive ? "succeeded" : "unknown", metadata: positive ? { result: observation } : { lastObservation: observation } },
         { expectedRevision: original.revision });
         if (!update.applied) throw new Error("runtime-package-terminal-fenced");
+        if (!positive && observation.status !== "partial") throw new Error(`runtime-package-original-unknown:${observation.reason ?? "owner-outcome"}`);
         return { operation: update.operation, observation };
       } catch (error) {
         try {

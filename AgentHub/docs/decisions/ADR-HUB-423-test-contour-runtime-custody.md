@@ -47,6 +47,13 @@ An intake that never reached the pointer's pruning intent still requires the
 complete first native body; reconciliation does not grant partial-body admission
 before that boundary. Receipt readback and native reconciliation use the same
 installation/contour leases, including absence after pointer completion.
+An explicit finite withLegacyRetirementSeries keeps those actual root leases
+across the addressed invocation: an older installed contour writer must not drop
+new custody between batches. Its private async context reuses only that same
+owner's real leases, serializes its calls, closes new admission on callback exit
+and joins in-flight native work before release. It has no daemon/cache or future
+lease flag. Coding, preview and review do not hold this series; a live invocation
+conflicts only with operations on that actual contour/installation root.
 An admitted legacy binding is not
 eligible until its exact disposition succeeded. Per-batch selection repeats
 current contour/control/root/source pins and the canonical original proof under

@@ -8,6 +8,8 @@ import { RuntimeReleaseRetention } from "../../../src/infrastructure/filesystem/
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { captureRuntimeReleaseBinding, readRuntimePointer, writeRuntimePointer } from "../../../src/infrastructure/filesystem/runtime-installation-custody.mjs";
 import { retireSealedRuntimeRelease } from "../../../src/infrastructure/filesystem/sealed-runtime-release.mjs";
+import { withInterprocessLocks } from "../../../src/infrastructure/process/interprocess-lock.mjs";
+import { contourOperationLockTarget } from "../../../src/infrastructure/filesystem/test-contour-runtime-custody.mjs";
 
 const sha = value => createHash("sha256").update(value).digest("hex");
 async function fixture(t, { files = 1 } = {}) {
@@ -261,4 +263,45 @@ test("additional legacy intake preserves whole existing current/previous and unr
   assert.deepEqual(after.runtimeRetention.current, pointer.runtimeRetention.current);
   assert.deepEqual(after.runtimeRetention.previous, pointer.runtimeRetention.previous);
   assert.deepEqual(after.runtimeRetention.retainedOwnerEvidence, pointer.runtimeRetention.retainedOwnerEvidence);
+});
+
+test("finite foreground series holds real contour custody and joins an active native call before releasing it", async t => {
+  if (process.platform !== "win32") return t.skip("Windows native retirement");
+  const f = await fixture(t), preview = await f.preview(), events = [];
+  let enter, release, child;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  f.owner.retire = async (...args) => {
+    enter(); await gate;
+    const result = await retireSealedRuntimeRelease(...args);
+    events.push("native-close"); return result;
+  };
+  const series = f.owner.withLegacyRetirementSeries(async () => {
+    await f.owner.admitLegacyRetirement({ ...preview, context: f.context });
+    child = f.owner.retireLegacyPackage(addressed(f));
+    await entered;
+    events.push("callback-return");
+    return "callback-did-not-await-native";
+  });
+  await entered;
+  const contender = withInterprocessLocks([contourOperationLockTarget(f.runtimeRoot)], async () => { events.push("other-owner-entered"); });
+  release();
+  assert.equal(await series, "callback-did-not-await-native");
+  await child; await contender;
+  assert.deepEqual(events, ["callback-return", "native-close", "other-owner-entered"]);
+  assert.equal(f.store.get("package-delete-original").status, "succeeded");
+});
+
+test("foreground series preserves the exact effect error and stops further owner admission", async t => {
+  const f = await fixture(t), preview = await f.preview(), failure = new Error("exact native failure");
+  let calls = 0;
+  f.owner.retire = async () => { calls++; throw failure; };
+  await assert.rejects(f.owner.withLegacyRetirementSeries(async () => {
+    await f.owner.admitLegacyRetirement({ ...preview, context: f.context });
+    await assert.rejects(f.owner.retireLegacyPackage(addressed(f)), error => error === failure);
+    await assert.rejects(f.owner.retireLegacyPackage({ ...addressed(f), operationId: "next-should-not-intake" }), error => error === failure);
+  }), error => error === failure);
+  assert.equal(calls, 1);
+  assert.equal(f.store.get("package-delete-original").status, "reconciling");
+  assert.equal(f.store.get("next-should-not-intake"), null);
 });
