@@ -246,3 +246,19 @@ test("lost artifact intake before pointer admission still requires a complete fi
   assert.ok(await readFile(path.join(f.body, "0.txt")), "no file was deleted after incomplete first-body validation");
   assert.equal(f.store.get("package-delete-original").status, "reconciling");
 });
+
+test("additional legacy intake preserves whole existing current/previous and unrelated retention custody", async t => {
+  const f = await fixture(t);
+  const pointer = await readRuntimePointer(f.runtimeRoot);
+  const current = await captureRuntimeReleaseBinding(path.join(f.runtimeRoot, "releases/release-3"), "release-3");
+  const previous = await captureRuntimeReleaseBinding(path.join(f.runtimeRoot, "releases/release-2"), "release-2");
+  pointer.runtimeRetention = { version: 1, current: { ...current, observedBy: "kept-original-current" },
+    previous: { ...previous, observedBy: "kept-original-rollback" }, retired: [], retainedOwnerEvidence: { original: "keep-whole" } };
+  await writeRuntimePointer(f.runtimeRoot, pointer);
+  const preview = await f.preview();
+  await f.owner.admitLegacyRetirement({ ...preview, context: f.context });
+  const after = await readRuntimePointer(f.runtimeRoot);
+  assert.deepEqual(after.runtimeRetention.current, pointer.runtimeRetention.current);
+  assert.deepEqual(after.runtimeRetention.previous, pointer.runtimeRetention.previous);
+  assert.deepEqual(after.runtimeRetention.retainedOwnerEvidence, pointer.runtimeRetention.retainedOwnerEvidence);
+});

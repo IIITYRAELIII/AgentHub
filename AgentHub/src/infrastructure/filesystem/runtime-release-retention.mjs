@@ -115,9 +115,9 @@ export class RuntimeReleaseRetention {
         threadId: `runtime-legacy:${digest({ root: fresh.root, runtimeRoot: fresh.runtimeRoot })}` };
       if (this.store.activeFor(scope)) throw new Error("runtime-disposition-original-pending");
       const pointer = structuredClone(fresh.pointer);
-      pointer.runtimeRetention = { version: 1,
-        current: fresh.protectedBindings.find(item => item.releaseId === pointer.current) ?? null,
-        previous: fresh.protectedBindings.find(item => item.releaseId === pointer.previous) ?? null,
+      pointer.runtimeRetention = { ...(pointer.runtimeRetention ?? {}), version: 1,
+        current: pointer.runtimeRetention?.current ?? fresh.protectedBindings.find(item => item.releaseId === pointer.current) ?? null,
+        previous: pointer.runtimeRetention?.previous ?? fresh.protectedBindings.find(item => item.releaseId === pointer.previous) ?? null,
         retired: [...(pointer.runtimeRetention?.retired ?? []), ...fresh.bindings.map(binding => ({ ...binding,
           retiredAt: fresh.retiredAt, dispositionOperationId: fresh.operationId }))] };
       await lease.assertOwned();
