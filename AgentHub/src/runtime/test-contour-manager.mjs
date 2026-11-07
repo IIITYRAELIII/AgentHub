@@ -20,6 +20,9 @@ import process from "node:process";
 import { DatabaseSync } from "node:sqlite";
 
 import { deployRuntime } from "./runtime-manager.mjs";
+import { captureRuntimeReleaseBinding, withRuntimeInstallationLease, writeRuntimePointer } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
+import { runtimePointerTransition } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { contourOperationLockTarget } from "../infrastructure/filesystem/test-contour-runtime-custody.mjs";
 import { normalizeUsageSyncIdentity } from "../domain/usage-sync-identity.mjs";
 import { resolveCodexExecutable } from "../infrastructure/process/codex-executable.mjs";
 import {
@@ -180,7 +183,7 @@ export async function alignTestContourStreamModel({
 }
 
 export function testContourOperationLockTarget(root = defaultTestContourRoot()) {
-  return `${path.resolve(root)}-operation`;
+  return contourOperationLockTarget(root);
 }
 
 export function withTestContourOperationLock(root, operation, {
@@ -937,15 +940,18 @@ export async function republishTestContourPointer({
   now = new Date(),
 } = {}) {
   const isolatedRoot = assertIsolatedTestContourRoot(root);
-  const layout = runtimeLayout(isolatedRoot);
-  const pointer = await readJson(layout.currentFile);
-  const expectedRelease = String(releaseId ?? "").trim();
-  if (!expectedRelease || String(pointer?.current ?? "").trim() !== expectedRelease) {
-    throw new Error("Test Contour runtime does not match current.json");
-  }
-  const published = { ...pointer, updatedAt: now.toISOString() };
-  await writeTextAtomic(layout.currentFile, `${JSON.stringify(published, null, 2)}\n`);
-  return published;
+  return withRuntimeInstallationLease(isolatedRoot, async lease => {
+    const layout = runtimeLayout(isolatedRoot);
+    const pointer = await readJson(layout.currentFile);
+    const expectedRelease = String(releaseId ?? "").trim();
+    if (!expectedRelease || String(pointer?.current ?? "").trim() !== expectedRelease) {
+      throw new Error("Test Contour runtime does not match current.json");
+    }
+    const published = { ...pointer, updatedAt: now.toISOString() };
+    await lease.assertOwned();
+    await writeRuntimePointer(isolatedRoot, published);
+    return published;
+  });
 }
 
 async function publishPreparedTestContourCandidate({
@@ -955,40 +961,41 @@ async function publishPreparedTestContourCandidate({
   expectedPreviousReleaseId = null,
   now = new Date(),
 } = {}) {
-  await assertTestContourOperationOwner(root, operation);
-  const paths = testContourPaths(root);
-  const layout = runtimeLayout(root);
-  const pointer = await readJson(layout.currentFile, {});
-  const current = String(pointer?.current ?? "").trim() || null;
-  const expectedPrevious = String(expectedPreviousReleaseId ?? "").trim() || null;
-  if (current !== expectedPrevious && current !== candidate.releaseId) {
-    throw new Error(
-      `Test Contour candidate ${candidate.releaseId} was superseded by current release ${current ?? "none"}`,
-    );
-  }
-  const published = {
-    current: candidate.releaseId,
-    previous: current === candidate.releaseId
-      ? pointer.previous ?? expectedPrevious
-      : current,
-    updatedAt: now.toISOString(),
-  };
-  await writeTextAtomic(layout.currentFile, `${JSON.stringify(published, null, 2)}\n`);
-  const source = {
-    kind: candidate.kind,
-    branch: candidate.branch,
-    headCommit: candidate.headCommit,
-    sourceRoot: candidate.sourceRoot,
-    contourId: operation.target.contourId,
-    port: operation.target.port,
-    model: operation.target.model,
-    preparedAt: operation.createdAt,
-    activatedAt: now.toISOString(),
-    operationId: operation.operationId,
-    releaseId: candidate.releaseId,
-  };
-  await writeJson(paths.sourceFile, source);
-  return { pointer: published, source };
+  return withRuntimeInstallationLease(root, async lease => {
+    await assertTestContourOperationOwner(root, operation);
+    const paths = testContourPaths(root);
+    const layout = runtimeLayout(root);
+    const pointer = await readJson(layout.currentFile, {});
+    const current = String(pointer?.current ?? "").trim() || null;
+    const expectedPrevious = String(expectedPreviousReleaseId ?? "").trim() || null;
+    if (current !== expectedPrevious && current !== candidate.releaseId) {
+      throw new Error(
+        `Test Contour candidate ${candidate.releaseId} was superseded by current release ${current ?? "none"}`,
+      );
+    }
+    const installed = await captureRuntimeReleaseBinding(runtimeReleaseDirectory(root, candidate.releaseId), candidate.releaseId);
+    const priorPointer = current === candidate.releaseId && pointer.previous == null
+      ? { ...pointer, previous: expectedPrevious === candidate.releaseId ? null : expectedPrevious } : pointer;
+    const published = runtimePointerTransition({ pointer: priorPointer, installed, now: now.toISOString() }).pointer;
+    await assertTestContourOperationOwner(root, operation);
+    await lease.assertOwned();
+    await writeRuntimePointer(root, published);
+    const source = {
+      kind: candidate.kind,
+      branch: candidate.branch,
+      headCommit: candidate.headCommit,
+      sourceRoot: candidate.sourceRoot,
+      contourId: operation.target.contourId,
+      port: operation.target.port,
+      model: operation.target.model,
+      preparedAt: operation.createdAt,
+      activatedAt: now.toISOString(),
+      operationId: operation.operationId,
+      releaseId: candidate.releaseId,
+    };
+    await writeJson(paths.sourceFile, source);
+    return { pointer: published, source };
+  });
 }
 
 async function waitFor(operation, description, timeoutMs = 120_000) {

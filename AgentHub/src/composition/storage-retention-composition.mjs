@@ -13,7 +13,7 @@ export function createStorageRetentionComposition({ config, store, taskBoard, ta
   if (!storageRetentionEnabled({ environment, recording: Boolean(config.testContourRecording) })) return null;
   const service = new StorageRetentionService({ store, timers, isStopping,
     owners: [taskGitWorkspaces.storageRetentionOwner({ taskBoard, isStopping: () => isStopping() || readBusy() }),
-      new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), isStopping: () => isStopping() || readBusy() }),
+      new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), store, isStopping: () => isStopping() || readBusy() }),
       releaseGitWorkspaces.storageRetentionOwner({
         readGeneration: (id, generation) => releaseOperations.retentionGeneration(id, generation),
         isStopping: () => isStopping() || readBusy(),
