@@ -1222,6 +1222,15 @@ changed committed proof refuses. Shared execution context is a port capability
 observed by both application and process/SQL adapters, with one async-local
 instance; application code does not import a process implementation.
 
+When the same original is waiting with `release_inputs_changed` after an
+explicit amendment, ordinary unamended continue remains readback-only with
+`test-selection-required`. The existing amendment must explicitly supply whole
+`task_ids`, `test_selection` and, when prior effective notes exist,
+`release_metadata`; otherwise it returns `release-inputs-required`. Exact captured
+request replay is resolved first and never resumes the stale-input wait. This
+adds no tool, approval, ledger or automatic coverage policy; all existing idle,
+original readback, membership/source and CAS guards still apply.
+
 ## External release client (ADR-HUB-419)
 
 The independent release CLI calls the existing HTTP MCP service; it does not

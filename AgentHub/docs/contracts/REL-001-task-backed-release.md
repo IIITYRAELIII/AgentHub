@@ -478,6 +478,7 @@ disposition; unsupported/native errors remain errors after the child joins.
 Historical UNKNOWN operations are not retried or relabelled by this capability;
 their existing owner needs a separate supported disposition and fresh exact
 operational binding. See ADR-HUB-385-readonly-literal-transport.
+
 New verified native-prefix transport may exclude exact commit prerequisites
 whose complete history is already owned by the receiving repository. The same
 discovery includes the sealed base and selected results, even when a detached
