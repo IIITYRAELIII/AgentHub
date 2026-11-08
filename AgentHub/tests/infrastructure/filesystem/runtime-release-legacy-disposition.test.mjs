@@ -149,6 +149,127 @@ test("unknown control custody, failed candidate and a prepared-source borrower s
 const addressed = f => ({ dispositionOperationId: "legacy-disposition", releaseId: "release-1",
   operationId: "package-delete-original", context: f.context });
 
+async function loseCustodyOnActivation(f) {
+  const releaseId = "release-4", body = path.join(f.runtimeRoot, "releases", releaseId);
+  await mkdir(body);
+  const sourceFile = path.join(f.runtimeRoot, "test-contour-source.json");
+  const source = JSON.parse(await readFile(sourceFile, "utf8"));
+  await writeFile(path.join(body, "runtime-manifest.json"), JSON.stringify({ releaseId, sourceRoot: source.sourceRoot, files: [] }));
+  const operationFile = path.join(f.runtimeRoot, "test-contour-operation.json");
+  const document = JSON.parse(await readFile(operationFile, "utf8"));
+  document.history.push({ ...document.current, status: "superseded" });
+  Object.assign(document.current, { operationId: "later-refresh", releaseId, previousReleaseId: "release-3", revision: 4 });
+  Object.assign(source, { operationId: "later-refresh", releaseId });
+  await writeFile(sourceFile, JSON.stringify(source));
+  await writeFile(operationFile, JSON.stringify(document));
+  await writeRuntimePointer(f.runtimeRoot, { current: releaseId, previous: "release-3" });
+  f.context = { ready: true, releaseId };
+}
+
+test("lost activation custody recovers only the SAME positively partial child before native continuation", async t => {
+  if (process.platform !== "win32") return t.skip("Windows native retirement");
+  const f = await fixture(t, { files: 65 }), preview = await f.preview();
+  await f.owner.admitLegacyRetirement({ ...preview, context: f.context });
+  const first = await f.owner.retireLegacyPackage(addressed(f));
+  assert.equal(first.observation.status, "partial"); assert.equal(first.observation.files, 64);
+  await loseCustodyOnActivation(f);
+  const input = { dispositionOperationId: "legacy-disposition", operationId: "package-delete-original", context: f.context };
+  const recovery = await f.owner.previewLegacyPackageRecovery(input);
+  const original = f.store.get(input.operationId), pointer = await readFile(path.join(f.runtimeRoot, "current.json"));
+  assert.equal(original.revision, first.operation.revision);
+  assert.equal(original.metadata.custodyRecovery, undefined);
+  await f.owner.recoverLegacyPackageCustody({ ...recovery, context: f.context });
+  assert.equal(f.store.get(input.operationId).outcome, "unknown");
+  const restored = await readRuntimePointer(f.runtimeRoot);
+  assert.equal(restored.current, "release-4"); assert.equal(restored.previous, "release-3");
+  assert.equal(restored.runtimeRetention.retired.length, 1);
+  assert.equal(restored.runtimeRetention.retired[0].operationId, input.operationId);
+  assert.notDeepEqual(await readFile(path.join(f.runtimeRoot, "current.json")), pointer);
+  const result = await f.owner.retireLegacyPackage({ ...addressed(f), reconcile: true });
+  assert.equal(result.observation.status, "removed"); assert.equal(result.observation.files, 1);
+  assert.equal(result.operation.operationId, input.operationId);
+  assert.equal(result.operation.status, "succeeded");
+  await assert.rejects(lstat(f.body), { code: "ENOENT" });
+});
+
+async function partialRecoveryFixture(t) {
+  const f = await fixture(t), preview = await f.preview();
+  await f.owner.admitLegacyRetirement({ ...preview, context: f.context });
+  f.owner.retire = async () => ({ status: "partial", files: 1, logicalBytes: 1 });
+  await f.owner.retireLegacyPackage(addressed(f));
+  await loseCustodyOnActivation(f);
+  f.recoveryInput = { dispositionOperationId: "legacy-disposition", operationId: "package-delete-original", context: f.context };
+  return f;
+}
+
+test("custody recovery refuses stale pointer and replaced package before its durable repair intent", async t => {
+  const f = await partialRecoveryFixture(t), recovery = await f.owner.previewLegacyPackageRecovery(f.recoveryInput);
+  const before = f.store.get("package-delete-original");
+  const pointer = await readRuntimePointer(f.runtimeRoot);
+  await writeRuntimePointer(f.runtimeRoot, { ...pointer, intervening: "activation" });
+  await assert.rejects(f.owner.recoverLegacyPackageCustody({ ...recovery, context: f.context }), /context-changed/u);
+  assert.deepEqual(f.store.get("package-delete-original"), before);
+  await writeRuntimePointer(f.runtimeRoot, pointer);
+  await rename(f.body, f.body + "-keep"); await mkdir(f.body);
+  await writeFile(path.join(f.body, "runtime-manifest.json"), await readFile(path.join(f.body + "-keep", "runtime-manifest.json")));
+  await assert.rejects(f.owner.recoverLegacyPackageCustody({ ...recovery, context: f.context }), /root-changed/u);
+  assert.deepEqual(f.store.get("package-delete-original"), before);
+});
+
+test("custody recovery requires the exact positively partial child and preserves current/previous pins", async t => {
+  const f = await partialRecoveryFixture(t);
+  f.store.create({ operationId: "foreign-child", kind: "storage-retention", streamId: "agent-hub-runtime",
+    threadId: "foreign", status: "reconciling", phase: "partial", outcome: "unknown", metadata: {} });
+  await assert.rejects(f.owner.previewLegacyPackageRecovery({ ...f.recoveryInput, operationId: "foreign-child" }), /unproven/u);
+  await assert.rejects(f.owner.previewLegacyPackageRecovery({ ...f.recoveryInput, operationId: "missing-child" }), /unproven/u);
+  const pointer = await readRuntimePointer(f.runtimeRoot);
+  const sourceFile = path.join(f.runtimeRoot, "test-contour-source.json");
+  const operationFile = path.join(f.runtimeRoot, "test-contour-operation.json");
+  const source = JSON.parse(await readFile(sourceFile, "utf8")), document = JSON.parse(await readFile(operationFile, "utf8"));
+  source.releaseId = "release-1"; document.current.releaseId = "release-1";
+  await writeFile(sourceFile, JSON.stringify(source)); await writeFile(operationFile, JSON.stringify(document));
+  await writeRuntimePointer(f.runtimeRoot, { ...pointer, current: "release-1" });
+  await assert.rejects(f.owner.previewLegacyPackageRecovery({ ...f.recoveryInput, context: { ready: true, releaseId: "release-1" } }), /pinned/u);
+  assert.equal(f.store.get("package-delete-original").metadata.custodyRecovery, undefined);
+});
+
+test("lost custody recovery intake reply stays UNKNOWN without a pointer-write replay", async t => {
+  const f = await partialRecoveryFixture(t), recovery = await f.owner.previewLegacyPackageRecovery(f.recoveryInput);
+  const before = await readFile(path.join(f.runtimeRoot, "current.json"));
+  const transition = f.store.transition.bind(f.store);
+  f.store.transition = (...args) => {
+    const result = transition(...args);
+    if (args[1].phase === "custody-recovery-intent") throw new Error("lost repair intake");
+    return result;
+  };
+  await assert.rejects(f.owner.recoverLegacyPackageCustody({ ...recovery, context: f.context }), /lost repair intake/u);
+  f.store.transition = transition;
+  const original = f.store.get("package-delete-original");
+  assert.equal(original.phase, "custody-recovery-intent"); assert.equal(original.outcome, "unknown");
+  await assert.rejects(f.owner.recoverLegacyPackageCustody({ ...recovery, context: f.context }), /write-UNKNOWN/u);
+  assert.deepEqual(await readFile(path.join(f.runtimeRoot, "current.json")), before);
+  assert.deepEqual(f.store.get(original.operationId), original);
+});
+
+test("lost custody recovery settlement is observed on the SAME child without native or pointer replay", async t => {
+  const f = await partialRecoveryFixture(t), recovery = await f.owner.previewLegacyPackageRecovery(f.recoveryInput);
+  const transition = f.store.transition.bind(f.store);
+  f.store.transition = (...args) => {
+    if (args[1].metadata?.custodyRecovery?.observed) throw new Error("lost repair settlement");
+    return transition(...args);
+  };
+  await assert.rejects(f.owner.recoverLegacyPackageCustody({ ...recovery, context: f.context }), /lost repair settlement/u);
+  f.store.transition = transition;
+  const pointer = await readFile(path.join(f.runtimeRoot, "current.json"));
+  const owner = new RuntimeReleaseRetention({ runtimeRoot: f.runtimeRoot, store: f.store, testContour: true,
+    retire: () => assert.fail("custody recovery cannot delete packages") });
+  const result = await owner.recoverLegacyPackageCustody({ ...recovery, context: f.context });
+  assert.equal(result.operationId, "package-delete-original"); assert.equal(result.status, "reconciling");
+  assert.equal(result.outcome, "unknown"); assert.equal(result.metadata.custodyRecovery.observed, true);
+  assert.deepEqual(await readFile(path.join(f.runtimeRoot, "current.json")), pointer);
+  assert.deepEqual(await owner.recoverLegacyPackageCustody({ ...recovery, context: f.context }), result);
+});
+
 test("legacy disposition reaches the real native owner as 64/1 partial batches on ONE delete original", async t => {
   if (process.platform !== "win32") return t.skip("Windows native retirement");
   const f = await fixture(t, { files: 65 }), preview = await f.preview();

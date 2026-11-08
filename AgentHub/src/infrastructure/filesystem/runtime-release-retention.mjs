@@ -199,6 +199,106 @@ export class RuntimeReleaseRetention {
     });
   }
 
+  async #legacyRecoveryPlan({ dispositionOperationId, operationId, context }) {
+    if (!this.testContour || !this.store || this.isStopping()) throw new Error("Exact contour recovery required");
+    const disposition = this.store.get(dispositionOperationId);
+    this.#disposition(disposition, disposition?.metadata?.planHash);
+    if (disposition.status !== "succeeded" || disposition.phase !== "runtime-custody-recorded"
+        || disposition.outcome !== "succeeded") throw new Error("runtime-disposition-not-confirmed");
+    const original = this.store.get(operationId), metadata = original?.metadata;
+    const binding = disposition.metadata.plan.bindings.find(item => sameRuntimeBinding(item, metadata?.binding));
+    const candidate = binding && { id: key(binding), cursor: key(binding), releaseId: binding.releaseId };
+    if (!binding || original.operationId !== operationId || original.kind !== MAINTENANCE_OPERATION_KINDS.STORAGE_RETENTION
+        || original.streamId !== "agent-hub-runtime"
+        || original.threadId !== `contour-runtime-package:${digest({ root: disposition.metadata.plan.root, candidate })}`
+        || metadata.action !== "contour-runtime-package-v1" || metadata.owner !== this.id || metadata.version !== 1
+        || metadata.admitted !== true || metadata.dispositionOperationId !== dispositionOperationId
+        || digest(metadata.candidate) !== digest(candidate) || original.status !== "reconciling" || original.outcome !== "unknown"
+        || original.phase !== "partial" || metadata.lastObservation?.status !== "partial"
+        || !Number.isSafeInteger(metadata.lastObservation.files) || metadata.lastObservation.files <= 0
+        || metadata.custodyRecovery) throw new Error("runtime-partial-original-unproven");
+    const custody = await this.#legacyPlan({ operationId, releaseIds: [binding.releaseId], context,
+      retiredAt: disposition.metadata.plan.retiredAt, expectedBindings: [binding] });
+    if (digest(custody.root) !== digest(disposition.metadata.plan.root)) throw new Error("runtime-recovery-root-changed");
+    return { version: 1, kind: "test-contour-partial-custody-recovery-v1", operationId, dispositionOperationId,
+      originalRevision: original.revision, originalSha256: digest(original),
+      dispositionSha256: digest(disposition), custody };
+  }
+
+  previewLegacyPackageRecovery(input) {
+    return this.#withLease(async lease => {
+      const plan = await this.#legacyRecoveryPlan(input);
+      await lease.assertOwned();
+      return { plan, planHash: digest(plan) };
+    });
+  }
+
+  // A later legacy activation may drop the pointer's pruning entry. Preserve
+  // its SAME positively partial child, and journal the exact custody repair on
+  // that child before writing a fresh pointer. This method deletes no package.
+  recoverLegacyPackageCustody({ plan, planHash, context }) {
+    return this.#withLease(async lease => {
+      if (!this.testContour || !this.store || this.isStopping() || plan?.version !== 1
+          || plan.kind !== "test-contour-partial-custody-recovery-v1" || digest(plan) !== planHash
+          || plan.custody?.runtimeRoot !== path.resolve(this.runtimeRoot)
+          || plan.custody.operationId !== plan.operationId || plan.custody.bindings?.length !== 1) {
+        throw new Error("Exact contour recovery required");
+      }
+      let original = this.store.get(plan.operationId), recovery = original?.metadata?.custodyRecovery;
+      if (!recovery) {
+        const fresh = await this.#legacyRecoveryPlan({ dispositionOperationId: plan.dispositionOperationId,
+          operationId: plan.operationId, context });
+        if (digest(fresh) !== planHash) throw new Error("runtime-recovery-context-changed");
+        const pointer = structuredClone(fresh.custody.pointer), binding = fresh.custody.bindings[0];
+        pointer.runtimeRetention = { ...(pointer.runtimeRetention ?? {}), version: 1,
+          current: pointer.runtimeRetention?.current ?? fresh.custody.protectedBindings.find(item => item.releaseId === pointer.current) ?? null,
+          previous: pointer.runtimeRetention?.previous ?? fresh.custody.protectedBindings.find(item => item.releaseId === pointer.previous) ?? null,
+          retired: [...(pointer.runtimeRetention?.retired ?? []), { ...binding, retiredAt: fresh.custody.retiredAt,
+            dispositionOperationId: plan.dispositionOperationId, operationId: plan.operationId, phase: "pruning" }] };
+        recovery = { plan, planHash, afterPointerSha256: pointerHash(pointer), observed: false };
+        await lease.assertOwned();
+        const intent = this.store.transition(plan.operationId, { status: "reconciling", phase: "custody-recovery-intent",
+          outcome: "unknown", metadata: { custodyRecovery: recovery } }, { expectedRevision: original.revision });
+        if (!intent.applied) throw new Error("runtime-recovery-intent-fenced");
+        original = intent.operation;
+        await lease.assertOwned();
+        await writeRuntimePointer(this.runtimeRoot, pointer);
+      } else {
+        const binding = plan.custody.bindings[0], metadata = original.metadata;
+        const candidate = { id: key(binding), cursor: key(binding), releaseId: binding.releaseId };
+        const disposition = this.store.get(plan.dispositionOperationId);
+        this.#disposition(disposition, disposition?.metadata?.planHash);
+        if (original.operationId !== plan.operationId || original.kind !== MAINTENANCE_OPERATION_KINDS.STORAGE_RETENTION
+            || original.streamId !== "agent-hub-runtime"
+            || original.threadId !== `contour-runtime-package:${digest({ root: plan.custody.root, candidate })}`
+            || metadata.action !== "contour-runtime-package-v1" || metadata.owner !== this.id || metadata.version !== 1
+            || metadata.admitted !== true || metadata.dispositionOperationId !== plan.dispositionOperationId
+            || digest(metadata.candidate) !== digest(candidate) || !sameRuntimeBinding(metadata.binding, binding)
+            || digest(disposition) !== plan.dispositionSha256
+            || recovery.planHash !== planHash || digest(recovery.plan) !== planHash) {
+          throw new Error("runtime-recovery-original-changed");
+        }
+        if (recovery.observed) return original;
+      }
+      // Lost intake/write/settlement replies authorize only positive readback.
+      // A different or before pointer stays UNKNOWN without another write.
+      const custody = await readContourRetirementCustody(this.runtimeRoot);
+      if (custody.metadataPins["current.json"] !== recovery.afterPointerSha256
+          || digest(custody.identity) !== digest(plan.custody.root)
+          || Object.entries(plan.custody.metadataPins).some(([name, value]) => name !== "current.json"
+            && custody.metadataPins[name] !== value)) throw new Error("runtime-recovery-write-UNKNOWN");
+      for (const binding of [...plan.custody.bindings, ...plan.custody.protectedBindings]) {
+        const current = await captureRuntimeReleaseBinding(runtimeReleaseDirectory(this.runtimeRoot, binding.releaseId), binding.releaseId);
+        if (!sameRuntimeBinding(binding, current)) throw new Error("runtime-recovery-binding-changed");
+      }
+      await lease.assertOwned();
+      const settled = this.store.transition(plan.operationId, { status: "reconciling", phase: "partial", outcome: "unknown",
+        metadata: { custodyRecovery: { ...recovery, observed: true } } }, { expectedRevision: original.revision });
+      if (!settled.applied) throw new Error("runtime-recovery-observation-fenced");
+      return settled.operation;
+    });
+  }
+
   // Explicit maintenance uses this owner's existing native effect. It never
   // schedules an isolated contour through the production background registry.
   retireLegacyPackage({ dispositionOperationId, releaseId, operationId, context, reconcile = false }) {

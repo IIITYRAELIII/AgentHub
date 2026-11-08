@@ -63,6 +63,17 @@ child close remain unchanged. Foreign/unmanifested user files refuse deletion.
 User databases, attachments, credentials, source and histories outside the literal
 package roots are outside this owner entirely.
 
+If a later legacy activation loses an already positively partial child's pruning
+entry, previewLegacyPackageRecovery binds that SAME child and its succeeded
+disposition to fresh contour controls, current/previous packages, source pins and
+the unchanged selected root/manifest. recoverLegacyPackageCustody records an exact
+repair intent in that child's existing maintenance metadata before restoring only
+its pruning entry. The child retains UNKNOWN and its original disposition and
+binding. This custody operation performs no native deletion or intake of siblings.
+A lost repair reply requires exact after-pointer and protected-binding readback.
+A before or different pointer retains the uncertain intent without rewriting it.
+Only the separate original-bound native reconcile may settle the artifact outcome.
+
 ## Evidence and limits
 
 Maintained owning tests cover the parent activation failure, multiple future
