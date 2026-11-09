@@ -1292,6 +1292,12 @@ line-context proof. Ordered parents, full tree/diff bindings, selected-content
 checks, archive/custody leases and SAME-original settlement remain unchanged.
 See ADR-HUB-425-json-conflict-context.
 
+The two JSON boundary metadata reads run sequentially through the owning Task
+Git lease. Each read awaits its child completion and process-guard clear before
+the next admission. A failed first read retains its effect error and settles
+before archive math cleanup. The owning regression observes actual guard files
+and the native cleanup boundary under this same leased archive route.
+
 After native selected composition completes, the existing first-party runtime
 relative-import closure is checked against that exact immutable Git tree before
 PreRelease promotion/checkpoint or Task acceptance. It shares the canonical

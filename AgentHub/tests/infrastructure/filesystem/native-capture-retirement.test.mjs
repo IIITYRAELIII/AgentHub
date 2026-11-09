@@ -8,7 +8,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile, symlink } from
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { OwnedNativeObjectStore } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
 import { NativeCaptureRetirement, nativeCaptureCandidate } from "../../../src/infrastructure/filesystem/native-capture-retirement.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
@@ -29,6 +29,8 @@ import { assertNativeMergedResults } from "../../../src/infrastructure/filesyste
 import historicalReplayLines from "../../fixtures/native-historical-replay-lines.json" with { type: "json" };
 import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { createTaskOperationTimingLogRecorder } from "../../../src/infrastructure/persistence/task-operation-timing-log.mjs";
+import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
+import { readdirSync } from "node:fs";
 
 const hash = b => createHash("sha256").update(b).digest("hex");
 function git(cwd, args, { input = null, stdoutFd = null, rawOutput = false, binaryOutput = false } = {}) {
@@ -39,7 +41,8 @@ function git(cwd, args, { input = null, stdoutFd = null, rawOutput = false, bina
     c.stdin.end(input);
   });
 }
-async function fixture(t, { legacyOriginal = false, historicalReplay = null, selectedFiles = 75, ...options } = {}) {
+async function fixture(t, { legacyOriginal = false, historicalReplay = null, selectedFiles = 75,
+  historicalJsonConflict = false, taskGitOptions = {}, ...options } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-retire-native-")), dataDir = path.join(root, "data"), source = path.join(root, "primary");
   await mkdir(dataDir); await mkdir(source); await mkdir(path.join(root, "releases"));
   await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "fixture-current", previous: null, runtimeRetention: { retired: [] } }));
@@ -50,7 +53,7 @@ async function fixture(t, { legacyOriginal = false, historicalReplay = null, sel
   const workspace = catalog.createWorkspace({ name: "Native retention fixture" });
   board = new TaskBoardStore({ databaseFile: db });
   let task = board.create({ text: "Preserve exact native result", bucket: "workspace", workspaceId: workspace.id, taskPrefix: "T" });
-  const originalId = "fixture-native-test-" + task.id;
+  let originalId = "fixture-native-test-" + task.id;
   const legacyStream = legacyOriginal ? catalog.createStream({ workspaceId: workspace.id, name: "Historical native original" }) : null;
   catalog.beginMcpOperation({ requestId: originalId, workspaceId: workspace.id,
     ...(legacyOriginal ? { actorKind: "provider", streamId: legacyStream.id, provider: "codex", threadId: "fixture-native-thread" }
@@ -61,6 +64,7 @@ async function fixture(t, { legacyOriginal = false, historicalReplay = null, sel
   await git(source, ["init", "-b", "main"]);
   await writeFile(path.join(source, "history.bin"), randomBytes(1024 * 1024));
   await writeFile(path.join(source, "line-endings.txt"), "line one\nline two\n");
+  if (historicalJsonConflict) await writeFile(path.join(source, "selection.json"), '{\n  "a": 1\n}\n');
   if (historicalReplay) await writeFile(path.join(source, "replay.txt"), historicalReplay.base);
   await git(source, ["add", "."]); await git(source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]);
   const historicalAgreedBase = historicalReplay ? await git(source, ["rev-parse", "HEAD"]) : null;
@@ -71,15 +75,36 @@ async function fixture(t, { legacyOriginal = false, historicalReplay = null, sel
   const origin = path.join(root, "origin.git"); await git(root, ["init", "--bare", origin]); await git(source, ["remote", "add", "origin", origin]);
   await git(source, ["push", "origin", "main"]); await git(source, ["fetch", "origin"]);
   let publication = null;
-  const taskGit = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication });
+  const taskGit = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication, ...taskGitOptions });
   const prepared = await taskGit.prepare({ taskId: task.id, taskNumber: task.taskNumber, projectRoot: source });
   for (let i = 0; i < selectedFiles; i++) await writeFile(path.join(prepared.projectRoot, "value-" + i + ".txt"), "selected " + i);
+  if (historicalJsonConflict) await writeFile(path.join(prepared.projectRoot, "selection.json"), '{\n  "a": 1\n  ,"right": true\n}\n');
   const snapshot = await taskGit.snapshot({ taskId: task.id, taskNumber: task.taskNumber, projectRoot: prepared.projectRoot });
   if (historicalReplay) {
     await writeFile(path.join(source, "replay.txt"), historicalReplay.prefix); await git(source, ["add", "."]);
     await git(source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "independent prefix correction"]);
   }
-  const integrated = await taskGit.withTaskLock(task.id, lease => taskGit.mergeIntoDevOwned(snapshot, { lease, operationId: originalId }));
+  if (historicalJsonConflict) {
+    await writeFile(path.join(source, "selection.json"), '{\n  "a": 1\n  ,"left": true\n}\n');
+    await git(source, ["add", "."]);
+    await git(source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "independent JSON context"]);
+  }
+  let integrated = await taskGit.withTaskLock(task.id, lease => taskGit.mergeIntoDevOwned(snapshot, { lease, operationId: originalId }));
+  if (historicalJsonConflict) {
+    assert.equal(integrated.integrated, false);
+    assert.deepEqual(integrated.conflicts, ["selection.json"]);
+    await writeFile(path.join(integrated.nativeConflictRoot, "selection.json"), '{\n  "a": 1\n  ,"left": true\n  ,"right": true\n}\n');
+    await git(integrated.nativeConflictRoot, ["add", "selection.json"]);
+    await git(integrated.nativeConflictRoot, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "resolve JSON conflict"]);
+    catalog.failMcpOperation(originalId, Error("fixture JSON native conflict"));
+    originalId += "-resolved";
+    catalog.beginMcpOperation({ requestId: originalId, workspaceId: workspace.id,
+      actorKind: "authenticated-user", toolName: "hub_task_status_update", argumentsHash: "b".repeat(64),
+      taskExecution: { protocol: "task-operation-interruption-v1", taskId: task.id, taskWorkspaceId: workspace.id,
+        arguments: { task_id: task.id, status: "testing" } } });
+    integrated = await taskGit.withTaskLock(task.id, lease => taskGit.mergeIntoDevOwned(snapshot, { lease, operationId: originalId }));
+    assert.equal(integrated.integrated, true);
+  }
   board.beginLifecycleTransition(task.id, { operationId: originalId, kind: "workflow", targetWorkflowStatus: "testing", expectedRevision: task.revision });
   board.commitWorkflowTransition({ operationId: originalId, gitReferences: [{ projectRoot: source, branch: prepared.branch, resultCommit: snapshot.headCommit }] });
   catalog.completeMcpOperation(originalId, { taskId: task.id, integrated: true });
@@ -907,4 +932,76 @@ test("retirement still refuses a historical target with unreviewed native graph 
   assert.equal(after.metadata.captureArchive, undefined, "Graph refusal cannot become confirmed retirement archive");
   assert.equal((await lstat(repository)).isDirectory(), true);
   assert.deepEqual(await readFile(stateFile), stateBytes); assert.deepEqual(await readFile(recordFile), recordBytes);
+});
+
+for (const failMetadata of [false, true]) test(
+  `archive verification joins guarded JSON reads before math cleanup ${failMetadata ? "after first-read failure" : "and retirement"}`,
+  { skip: process.platform !== "win32" }, async t => {
+  let activeGit = 0, selectedNativeCalls = 0, nativeStarts = 0, metadataCalls = 0, f;
+  const nativeOverlap = [];
+  const childFailure = Error("controlled JSON metadata Git failure");
+  const record = event => {
+    if (!f || event.stage !== "native-retire:native-call" || event.phase !== "start") return;
+    nativeStarts += 1;
+    const guards = readdirSync(path.join(f.dataDir, "task-process-tree-guards", f.task.id));
+    if (activeGit || guards.length) nativeOverlap.push({ activeGit, guards });
+  };
+  f = await fixture(t, { historicalJsonConflict: true, selectedFiles: 1,
+    taskGitOptions: { recordTiming: record, runCommand: async (args, options) => {
+      activeGit += 1;
+      try {
+        if (failMetadata && f && args[0] === "--literal-pathspecs" && args[1] === "ls-tree" && args.at(-1) === "selection.json") {
+          metadataCalls += 1;
+          throw childFailure;
+        }
+        return await runTaskGitCommand(args, options);
+      }
+      finally { activeGit -= 1; }
+    } },
+    retire: async () => {
+      assert.equal(activeGit, 0);
+      selectedNativeCalls += 1;
+      throw Error("controlled stop after archive verification");
+    } });
+  const repository = path.join(f.capture, "repository"), stateFile = path.join(f.capture, "merge.json");
+  const recordFile = path.join(f.dataDir, "task-native-integrations", f.task.id, taskRepositoryKey(f.source), hash(f.originalId) + ".json");
+  const legacy = JSON.parse(await readFile(recordFile, "utf8"));
+  await writeFile(path.join(repository, "selection.json"), '{"a":1,"left":true,"right":true}');
+  await git(repository, ["add", "selection.json"]);
+  const tree = await git(repository, ["write-tree"]);
+  const target = await git(repository, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", tree,
+    "-p", f.state.identity.before, "-p", f.state.identity.resultCommit], { input: "Seed legacy minified JSON resolution\n" });
+  await git(repository, ["reset", "--hard", target]); // Only this disposable fixture capture.
+  f.state.head = target;
+  f.state.merges[0].commit = target;
+  delete f.state.merges[0].resolution;
+  delete f.state.merges[0].reviewedResolution;
+  legacy.target = target;
+  legacy.targetTree = tree;
+  await writeFile(stateFile, JSON.stringify(f.state));
+  await writeFile(recordFile, JSON.stringify(legacy));
+  const stateBytes = await readFile(stateFile), recordBytes = await readFile(recordFile);
+  const preview = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(preview.status, "eligible", JSON.stringify(preview));
+  const approved = [{ ownerId: "native-merge-transport", candidate: f.candidate, binding: preview.binding }];
+  await withTaskOperationTiming({ operationId: "guarded-json-archive", taskId: f.task.id, record },
+    () => f.service.runApproved(approved));
+  const original = f.store.latestStorageArtifactReadonly("native-merge-transport", f.candidate.id);
+  if (failMetadata) {
+    assert.equal(original.metadata.captureArchive, undefined);
+    assert.ok(original.metadata.lastObservation.reason.includes(childFailure.message), JSON.stringify(original.metadata.lastObservation));
+    assert.equal(metadataCalls, 1, "A failed first read cannot admit the second guarded read");
+    assert.equal(selectedNativeCalls, 0, "Failed archive verification cannot enter selected native retirement");
+  } else {
+    assert.ok(original.metadata.captureArchive, JSON.stringify(original.metadata.lastObservation));
+    assert.equal(selectedNativeCalls, 1);
+    assert.ok(original.metadata.lastObservation.reason.includes("controlled stop after archive verification"));
+  }
+  assert.equal(original.outcome, "unknown");
+  assert.ok(nativeStarts > 0, "Real archive math cleanup must emit the observed native boundary");
+  assert.deepEqual(nativeOverlap, []);
+  assert.equal(activeGit, 0);
+  assert.deepEqual(await readdir(path.join(f.dataDir, "task-process-tree-guards", f.task.id)), []);
+  assert.deepEqual(await readFile(stateFile), stateBytes);
+  assert.deepEqual(await readFile(recordFile), recordBytes);
 });
