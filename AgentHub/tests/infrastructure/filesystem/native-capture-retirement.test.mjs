@@ -99,7 +99,8 @@ async function fixture(t, { legacyOriginal = false, historicalReplay = null, sel
   nativeOwner.prune = async x => { try { return await prune(x); } catch (e) { t.diagnostic("Owning prune failure: " + e.stack); throw e; } };
   service = new StorageRetentionService({ store, owners: [nativeOwner], readContext: async () => ({ ready: true, releaseId: "fixture", isolated: false, busy: false }),
     withLease: fn => withInterprocessLocks([path.join(dataDir, "storage-retention")], fn) });
-  return { root, dataDir, source, board, catalog, workspace, taskGit, store, owner, nativeOwner, service, candidate, capture, state, task, originalId, historicalAgreedBase };
+  return { root, dataDir, source, board, catalog, workspace, taskGit, store, owner, nativeOwner, service, candidate, capture, state, task, originalId, historicalAgreedBase,
+    advancePublication: () => { publication = { ...publication, generation: publication.generation + "-next" }; } };
 }
 
 async function admitBeforeArchiveFailure(f) {
@@ -125,6 +126,95 @@ async function admitBeforeArchiveFailure(f) {
   assert.equal(original.metadata.captureArchive, undefined);
   return { approved, original };
 }
+
+async function archiveBeforeConfirmationFailure(f) {
+  const preview = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(preview.status, "eligible", JSON.stringify(preview));
+  const approved = [{ ownerId: "native-merge-transport", candidate: f.candidate, binding: preview.binding }];
+  const transition = f.owner.store.transition.bind(f.owner.store);
+  let refused = false;
+  f.owner.store.transition = (...args) => {
+    if (!refused && args[1].phase === "archive-confirmed") {
+      refused = true;
+      throw Error("controlled failure before archive confirmation");
+    }
+    return transition(...args);
+  };
+  try { await f.service.runApproved(approved); }
+  finally { f.owner.store.transition = transition; }
+  assert.equal(refused, true);
+  const original = f.store.latestStorageArtifactReadonly("native-merge-transport", f.candidate.id);
+  assert.equal(original.outcome, "unknown");
+  assert.ok(original.metadata.captureArchiveIntent);
+  assert.equal(original.metadata.captureArchive, undefined);
+  assert.equal(f.store.getReadonly(original.metadata.captureArchiveIntent.operationId).status, "succeeded");
+  return { approved, original };
+}
+
+test("completed SAME archive intent accepts only publication advance with every captured field unchanged", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t, { selectedFiles: 65 });
+  const { approved, original } = await archiveBeforeConfirmationFailure(f);
+  f.advancePublication();
+  const fresh = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(fresh.status, "eligible");
+  assert.notEqual(fresh.binding.publicationSha256, original.metadata.binding.publicationSha256);
+  assert.deepEqual({ ...fresh.binding, publicationSha256: original.metadata.binding.publicationSha256 }, original.metadata.binding);
+  await f.service.close();
+  await withStorageRetentionLease(f.dataDir, async lease => {
+    const service = new StorageRetentionService({ store: f.store, owners: [f.nativeOwner],
+      readContext: () => ({ ready: true, releaseId: "fixture", isolated: false, busy: false }), withLease: callback => callback(lease) });
+    try {
+      for (let batch = 0; batch < 8; batch++) {
+        await service.runApproved(approved);
+        const row = f.store.getReadonly(original.operationId);
+        assert.deepEqual(row.metadata.binding, original.metadata.binding);
+        assert.deepEqual(row.metadata.captureArchiveIntent, original.metadata.captureArchiveIntent);
+        assert.equal(row.metadata.captureArchive?.operationId, original.metadata.captureArchiveIntent.operationId);
+        if (row.status === "succeeded") break;
+        assert.equal(row.metadata.lastObservation.status, "partial", JSON.stringify(row));
+      }
+    } finally { await service.close(); }
+  });
+  assert.equal(f.store.getReadonly(original.operationId).status, "succeeded");
+  assert.equal(f.store.latestStorageArtifactReadonly("native-merge-transport", f.candidate.id).operationId, original.operationId);
+  await assert.rejects(lstat(path.join(f.capture, "repository")), { code: "ENOENT" });
+  const archive = await new OwnedNativeObjectStore({ dataDir: f.dataDir, gitAt: git }).readArchive(
+    f.store.getReadonly(original.operationId).metadata.captureArchive);
+  assert.deepEqual(archive.manifest.binding.retirement, original.metadata.binding);
+});
+
+test("completed SAME archive intent refuses publication advance with any other captured field changed", { skip: process.platform !== "win32" }, async t => {
+  let nativeCalls = 0;
+  const f = await fixture(t, { selectedFiles: 2, retire: async () => { nativeCalls++; assert.fail("Changed capture cannot retire"); } });
+  const { approved, original } = await archiveBeforeConfirmationFailure(f);
+  f.advancePublication();
+  await writeFile(path.join(f.capture, "merge.json"), JSON.stringify({ ...f.state, foreignCaptureField: true }));
+  const fresh = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(fresh.status, "eligible");
+  assert.notEqual(fresh.binding.stateHash, original.metadata.binding.stateHash);
+  await f.service.runApproved(approved);
+  const row = f.store.getReadonly(original.operationId);
+  assert.equal(row.outcome, "unknown");
+  assert.equal(row.metadata.lastObservation.reason, "native-capture-preview-changed");
+  assert.equal(row.metadata.captureArchive, undefined);
+  assert.deepEqual(row.metadata.binding, original.metadata.binding);
+  assert.equal(nativeCalls, 0);
+});
+
+test("missing SAME archive never accepts publication advance for new deterministic intake", { skip: process.platform !== "win32" }, async t => {
+  let nativeCalls = 0;
+  const f = await fixture(t, { selectedFiles: 2, retire: async () => { nativeCalls++; assert.fail("No completed archive"); } });
+  const { approved, original } = await admitBeforeArchiveFailure(f);
+  f.advancePublication();
+  await f.service.runApproved(approved);
+  const row = f.store.getReadonly(original.operationId);
+  assert.equal(row.outcome, "unknown");
+  assert.equal(row.metadata.lastObservation.reason, "native-capture-preview-changed");
+  assert.equal(row.metadata.captureArchiveIntent, undefined);
+  assert.equal(row.metadata.captureArchive, undefined);
+  assert.deepEqual(row.metadata.binding, original.metadata.binding);
+  assert.equal(nativeCalls, 0);
+});
 
 test("native foreground lease series uses one producer and one leased archive proof per continuation", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t, { selectedFiles: 140 }), producers = [], archiveReads = [], passes = [];
