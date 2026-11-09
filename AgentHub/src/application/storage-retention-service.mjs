@@ -189,18 +189,25 @@ export class StorageRetentionService {
     const ownerIds = this.owners.map(o => o.id);
     const ownerListChanged = JSON.stringify(parent.metadata.ownerIds) !== JSON.stringify(ownerIds);
     const oldOwners = ["native-merge-transport", "runtime-release", "release-generation-transport"];
+    const priorityOwners = ["runtime-update-backup", ...oldOwners];
+    const selectedOwners = [...priorityOwners, "release-selected-repository"];
     const prior = parent.metadata.ownerIds;
-    const knownUpgrade = Array.isArray(prior) && prior.length >= 1 && prior.length <= 3
+    const historicalUpgrade = Array.isArray(prior) && prior.length >= 1 && prior.length <= 3
       && JSON.stringify(prior) === JSON.stringify(oldOwners.slice(0, prior.length))
       && (JSON.stringify(ownerIds) === JSON.stringify(oldOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(["runtime-update-backup", ...oldOwners]));
+        || JSON.stringify(ownerIds) === JSON.stringify(priorityOwners)
+        || JSON.stringify(ownerIds) === JSON.stringify(selectedOwners));
+    const selectedAppend = JSON.stringify(prior) === JSON.stringify(priorityOwners)
+      && JSON.stringify(ownerIds) === JSON.stringify(selectedOwners);
+    const knownUpgrade = historicalUpgrade || selectedAppend;
     if (TERMINAL.has(parent.status) || parent.metadata.version !== STORAGE_RETENTION_VERSION
         || ![undefined, 1, 2, 3, STORAGE_RETENTION_POLICY_VERSION].includes(parent.metadata.policyVersion)
         || (ownerListChanged && !knownUpgrade)) {
       return this.#last = { state: "deferred", reason: "retention-policy-incompatible" };
     }
     let state = bounded(parent.metadata);
-    if (knownUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
+    if (historicalUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
+    else if (selectedAppend) state.ownerIds = ownerIds;
     state.policyVersion = STORAGE_RETENTION_POLICY_VERSION;
     const cycle = `${context.releaseId}:${Math.floor(this.now().getTime() / this.intervalMs)}`;
     if (!approved && state.cycle !== cycle) Object.assign(state, { cycle, ownerIndex: 0, cursor: null, summary: summary() });
@@ -307,7 +314,8 @@ export class StorageRetentionService {
       const record = state.pending.shift(); state.pending.push(record);
       const owner = this.owners.find(o => o.id === record.owner);
       if (!owner) throw new Error("retention-owner-missing");
-      if (!await settle(owner, record.candidate, record)) return this.#last = { state: "deferred", more: true };
+      if (owner.reconcileInBackground !== false
+          && !await settle(owner, record.candidate, record)) return this.#last = { state: "deferred", more: true };
       await save();
     }
     let deferred = false;

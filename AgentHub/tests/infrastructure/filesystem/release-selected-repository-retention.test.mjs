@@ -16,6 +16,8 @@ import { inventoryNativeCapture } from "../../../src/infrastructure/filesystem/n
 import { ReleaseGitWorkspaceService } from "../../../src/infrastructure/filesystem/release-git-workspace.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
+import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
 async function gitAt(cwd, args, options = {}) {
@@ -197,6 +199,48 @@ test("selected repository discovers an omitted managed object borrower", async t
   assert.equal(f.stats().nativeCalls, 0);
 });
 
+test("selected repository discovers an omitted canonical claim custody borrower", async t => {
+  const f = await fixture(t);
+  const claim = path.join(f.dataDir, "task-custody", "custody-epoch", "repository");
+  await mkdir(path.dirname(claim), { recursive: true });
+  await gitAt(f.primary, ["clone", "--no-local", "--template=", f.primary, claim]);
+  await writeFile(path.join(claim, ".git", "objects", "info", "alternates"), path.join(f.repository, ".git", "objects") + "\n");
+  const preview = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(preview.status, "retained", preview.reason);
+  assert.match(preview.reason, /protected object borrower/u);
+  assert.equal(f.stats().nativeCalls, 0);
+  assert.equal(f.stats().fullReads, 0);
+});
+
+test("late claim commondir and recursive borrower stop before the next native batch", { skip: process.platform !== "win32" }, async t => {
+  let f, attached = false;
+  f = await fixture(t, { retire: async (...args) => {
+    const result = await retireSealedNativeCapture(...args);
+    if (!attached) {
+      attached = true;
+      await writeFile(path.join(common, ".git", "objects", "info", "alternates"), bridge + "\n");
+    }
+    return result;
+  } });
+  const common = path.join(f.root, "claim-common"), bridge = path.join(f.root, "recursive-objects");
+  const claim = path.join(f.dataDir, "task-custody", "late-epoch", "repository");
+  await mkdir(path.dirname(claim), { recursive: true });
+  await gitAt(f.primary, ["clone", "--no-local", "--template=", f.primary, common]);
+  await gitAt(common, ["worktree", "add", "--detach", claim, "HEAD"]);
+  await mkdir(path.join(bridge, "info"), { recursive: true });
+  await writeFile(path.join(bridge, "info", "alternates"), path.join(f.repository, ".git", "objects") + "\n");
+  const input = await f.admit(), result = await f.owner.prune(input);
+  assert.equal(result.status, "unknown");
+  assert.match(result.reason, /protected object borrower/u);
+  assert.equal(f.stats().nativeCalls, 1);
+  const row = f.store.getReadonly(input.operationId);
+  assert.equal(row.metadata.selectedBatchSequence, 1);
+  assert.equal(row.metadata.selectedLastResult.status, "partial");
+  assert.ok(row.metadata.selectedArchive);
+  assert.equal(f.stats().leaseActive, false);
+  assert.ok(f.timings.some(event => event.stage === "native-retire:producer-close"));
+});
+
 test("selected source proof reads its original normal generation archive without reconstructing a clone", async t => {
   const f = await fixture(t);
   const archive = path.join(f.dataDir, "release-generation-evidence", path.basename(f.generationRoot));
@@ -345,12 +389,25 @@ test("ReleaseGit factory retires the typed clone under real Task, repository, in
     store: f.store, recordTiming: event => f.timings.push(event) });
   const preview = await owner.preview({ candidate: f.candidate });
   assert.equal(preview.status, "eligible", preview.reason);
-  f.store.create({ operationId: "factory-retire-original", kind: "storage-retention", streamId: "agent-hub-runtime",
-    threadId: "factory-fixture", status: "running",
-    metadata: { owner: owner.id, candidate: f.candidate, admitted: true, binding: preview.binding } });
-  const result = await owner.prune({ candidate: f.candidate, binding: preview.binding, operationId: "factory-retire-original" });
-  assert.equal(result.status, "removed", result.reason);
-  const archived = await owner.withRetainedArchive({ operationId: "factory-retire-original", candidate: f.candidate }, fresh => fresh);
+  const oldOwners = ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport"];
+  f.store.create({ operationId: "storage-retention:v1", kind: "storage-retention", streamId: "agent-hub-runtime",
+    threadId: "storage-retention", metadata: { version: 1, policyVersion: 4, ownerIds: oldOwners,
+      pending: [], summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} } } });
+  const service = new StorageRetentionService({ store: f.store, maxUnits: 1,
+    owners: [...oldOwners.map(id => ({ id, list: async () => ({ items: [], done: true }),
+      preview: async () => { throw Error("unselected owner"); }, prune: async () => { throw Error("unselected owner"); },
+      reconcile: async () => { throw Error("unselected owner"); } })), owner],
+    readContext: async () => ({ ready: true, releaseId: "fixture-current" }),
+    withLease: operation => withStorageRetentionLease(f.dataDir, operation) });
+  let originalId;
+  const prune = owner.prune.bind(owner);
+  owner.prune = input => { originalId = input.operationId; return prune(input); };
+  const result = await service.runApproved([{ ownerId: owner.id, candidate: f.candidate, binding: preview.binding }]);
+  assert.equal(result.removed, 1, result.reason);
+  assert.deepEqual(f.store.getReadonly("storage-retention:v1").metadata.pending, []);
+  const original = f.store.getReadonly(originalId);
+  assert.equal(original.status, "succeeded");
+  const archived = await owner.withRetainedArchive({ operationId: original.operationId, candidate: f.candidate }, fresh => fresh);
   assert.ok(archived.manifest.objects.some(item => item.oid === f.dangling));
   assert.equal(await readFile(unique, "utf8"), "unique retained source WIP\n");
   const guardRoot = path.join(f.dataDir, "task-process-tree-guards");

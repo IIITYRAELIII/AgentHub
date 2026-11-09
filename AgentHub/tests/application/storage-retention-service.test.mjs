@@ -313,6 +313,87 @@ test("v4 backup priority upgrade preserves the exact admitted v3 pending origina
   assert.equal((await f.make({ owners: old }).runOnce()).reason, "retention-policy-incompatible");
 });
 
+test("selected owner appends to the exact v4 registry and preserves unrelated UNKNOWN", async t => {
+  const f = await setup(t, { maxUnits: 1 });
+  f.owner.id = "native-merge-transport";
+  f.owner.prune = async () => ({ status: "unknown", reason: "original-pending" });
+  f.owner.reconcile = async () => { throw Error("unrelated original must not run"); };
+  const empty = id => ({ ...f.owner, id, list: async () => ({ items: [], done: true }) });
+  const old = [empty("runtime-update-backup"), f.owner, empty("runtime-release"), empty("release-generation-transport")];
+  await f.make({ owners: old }).runOnce();
+  const before = f.store.get("storage-retention:v1"), pending = before.metadata.pending[0];
+  const original = f.store.get(pending.operationId);
+  let previews = 0, effects = 0;
+  const selected = { ...empty("release-selected-repository"), reconcileInBackground: false,
+    preview: async ({ candidate }) => { previews++; return { status: "eligible", binding: { id: candidate.id } }; },
+    prune: async input => { effects++; assert.equal(f.store.get(input.operationId).metadata.admitted, true); return { status: "removed" }; } };
+  const approval = { ownerId: selected.id, candidate: { id: "selected", cursor: "selected" }, binding: { id: "selected" } };
+  const upgraded = await f.make({ owners: [...old, selected] }).runApproved([approval]);
+  assert.equal(upgraded.removed, 1, upgraded.reason);
+  assert.equal(previews, 1); assert.equal(effects, 1);
+  const after = f.store.get(before.operationId);
+  assert.deepEqual(after.metadata.ownerIds, [...old.map(owner => owner.id), selected.id]);
+  assert.deepEqual(after.metadata.pending, before.metadata.pending);
+  assert.deepEqual(f.store.get(pending.operationId), original);
+  assert.equal(after.metadata.cycle, before.metadata.cycle);
+  assert.equal(after.metadata.policyVersion, before.metadata.policyVersion);
+  assert.equal(after.metadata.cursor, before.metadata.cursor);
+  assert.equal(after.metadata.ownerIndex, before.metadata.ownerIndex);
+  assert.equal((await f.make({ owners: old }).runOnce()).reason, "retention-policy-incompatible");
+  const stable = f.store.get(before.operationId);
+  const foreign = [selected, ...old];
+  assert.equal((await f.make({ owners: foreign }).runApproved([approval])).reason, "retention-policy-incompatible");
+  assert.deepEqual(f.store.get(before.operationId), stable);
+  f.store.transition(stable.operationId, { metadata: { policyVersion: 99 } }, { expectedRevision: stable.revision });
+  assert.equal((await f.make({ owners: [...old, selected] }).runApproved([approval])).reason, "retention-policy-incompatible");
+  assert.equal(previews, 1); assert.equal(effects, 1);
+});
+
+test("explicit-only pending owner waits for runApproved while background owners progress", async t => {
+  const f = await setup(t, { maxUnits: 1 });
+  let reconciles = 0;
+  const selected = { ...f.owner, id: "release-selected-repository", reconcileInBackground: false,
+    list: async () => ({ items: [], done: true }),
+    prune: async () => ({ status: "unknown", reason: "original-unknown" }),
+    reconcile: async () => { reconciles++; return { status: "removed" }; } };
+  const approval = { ownerId: selected.id, candidate: { id: "selected", cursor: "selected" }, binding: { id: "selected" } };
+  await f.make({ owners: [f.owner, selected] }).runApproved([approval]);
+  const before = f.store.get("storage-retention:v1"), pending = before.metadata.pending[0];
+  const original = f.store.get(pending.operationId);
+  await f.make({ owners: [f.owner, selected] }).runOnce();
+  assert.equal(reconciles, 0);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.store.get(pending.operationId), original);
+  assert.deepEqual(f.store.get(before.operationId).metadata.pending, [pending]);
+  await f.make({ owners: [f.owner, selected] }).runApproved([approval]);
+  assert.equal(reconciles, 1);
+  assert.equal(f.store.get(pending.operationId).status, "succeeded");
+});
+
+test("historical v1 v2 v3 registries can reach the exact selected append without changing old originals", async t => {
+  for (const length of [1, 2, 3]) {
+    const f = await setup(t, { maxUnits: 1 });
+    f.owner.id = "native-merge-transport";
+    f.owner.prune = async () => ({ status: "unknown", reason: "historical-original" });
+    const empty = id => ({ ...f.owner, id, list: async () => ({ items: [], done: true }) });
+    const historical = [f.owner, empty("runtime-release"), empty("release-generation-transport")];
+    await f.make({ owners: historical.slice(0, length) }).runOnce();
+    let before = f.store.get("storage-retention:v1");
+    f.store.transition(before.operationId, { metadata: { policyVersion: length } }, { expectedRevision: before.revision });
+    before = f.store.get(before.operationId);
+    const original = f.store.get(before.metadata.pending[0].operationId);
+    const selected = { ...empty("release-selected-repository"), reconcileInBackground: false,
+      prune: async () => ({ status: "removed" }) };
+    const owners = [empty("runtime-update-backup"), ...historical, selected];
+    const result = await f.make({ owners }).runApproved([{ ownerId: selected.id,
+      candidate: { id: "selected", cursor: "selected" }, binding: { id: "selected" } }]);
+    assert.equal(result.removed, 1, result.reason);
+    assert.deepEqual(f.store.get(original.operationId), original);
+    assert.deepEqual(f.store.get(before.operationId).metadata.pending, before.metadata.pending);
+    assert.deepEqual(f.store.get(before.operationId).metadata.ownerIds, owners.map(owner => owner.id));
+  }
+});
+
 test("crash after artifact effect reconciles SAME operation while other owners progress", async t => {
   const f = await setup(t, { maxUnits: 2 });
   let original;

@@ -45,6 +45,7 @@ async function metadata(file) {
 // generated head nor adopts an existing native-dev retirement original.
 export class ReleaseSelectedRepositoryRetention {
   id = ownerId;
+  reconcileInBackground = false;
 
   constructor({ dataDir, taskBoard, readOriginal, readGeneration, withOwnedRepository,
     assertSourceUnpinned, recordTiming, readTaskEvidence = nativeCaptureRetirementEvidence,
@@ -149,8 +150,10 @@ export class ReleaseSelectedRepositoryRetention {
     const declaredResolved = new Set(await Promise.all(declared.map(async root => (await realpath(root)).toLowerCase())));
     const pending = [...declared, ...managed].map(root => ({ root, ancestors: [] })), visited = new Set(), result = [];
     while (pending.length) {
-      const { root: supplied, ancestors } = pending.shift(), resolved = await realpath(supplied), key = resolved.toLowerCase();
-      if (within(repository, supplied) || within(repository, resolved)) throw Error("Selected repository has a protected object borrower");
+      const { root: supplied, ancestors } = pending.shift();
+      if (within(repository, supplied)) throw Error("Selected repository has a protected object borrower");
+      const resolved = await realpath(supplied), key = resolved.toLowerCase();
+      if (within(repository, resolved)) throw Error("Selected repository has a protected object borrower");
       if (ancestors.includes(key)) throw Error("Protected object-store cycle");
       if (visited.has(key)) continue;
       if (visited.size >= 1024) throw Error("Protected object-store census exceeds bound");
@@ -226,6 +229,9 @@ export class ReleaseSelectedRepositoryRetention {
     }
     for (const capture of await children(path.join(this.dataDir, "task-native-merges"))) {
       await directory(capture); await collect(path.join(capture, "repository"));
+    }
+    for (const epoch of await children(path.join(this.dataDir, "task-custody"))) {
+      await directory(epoch); await collect(path.join(epoch, "repository"));
     }
     for (const owner of await children(path.join(this.dataDir, "release-repositories"))) await releaseOwner(owner);
     for (const kind of ["release-gens", "release-prep"]) {

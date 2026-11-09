@@ -67,6 +67,18 @@ protocol proofs and failed native binding fences remain shared with that enclosi
 scope. The default executor API keeps its existing nested reuse behavior. This
 prevents releasing the archive lease while an idle selected producer still lives.
 
+The existing registry admits only the exact append of this owner after the four
+policy-v4 owners. Their order, policy, pending originals and UNKNOWN rows survive.
+Foreign lists and rollback still refuse. Normal composition registers the empty
+discovery adapter, with the existing Task timing recorder. Its pending children
+are explicit-only. Background cadence preserves them and continues other owners,
+while a new exact `runApproved` input may reconcile the SAME selected original.
+
+The managed borrower census includes canonical independent claim namespaces at
+`task-custody/<epoch>/repository`, including Git markers, common directories and
+recursive alternates. A late borrower ends the series before the next native
+batch while preserving the preceding durable positive result.
+
 ## Evidence and limits
 
 Focused tests use real Git archives, unreachable objects, tags, raw index bytes
