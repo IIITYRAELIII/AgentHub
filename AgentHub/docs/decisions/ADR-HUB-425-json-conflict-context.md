@@ -29,3 +29,21 @@ number extensions, non-JSON whitespace, malformed target input, ordering/mode
 changes and unsupported conflict shapes. The original graph failure is retained
 as parent RED evidence. Operational settlement still needs a fresh reviewed
 input and the release owner's exact effect approval.
+
+## Guarded Git read lifetime
+
+The first actual archive invocation on this proof exposed a shared resource
+boundary. Both metadata reads use the SAME Task/repository process-tree guard.
+Parallel promises let the second admission collide with the first live child.
+Their aggregate rejected before the first child completed, so archive math
+cleanup could begin during that child's lifetime. The retained original stayed
+UNKNOWN after all children and cleanup joined.
+
+The two reads now await sequentially, including child completion and guard
+clear. A first-read failure settles before the archive owner unwinds its math
+scope. Its existing error and cleanup owners continue to record that outcome.
+The maintained regression goes through a real TaskGit archive verification
+with a minified historical JSON capture. It observes real process guards and
+native math cleanup, then injects a first metadata-read failure and verifies
+that subsequent read and selected retirement admissions stay stopped. The
+earlier pure graph tests retain their lexical coverage.

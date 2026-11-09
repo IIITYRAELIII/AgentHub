@@ -228,9 +228,8 @@ function jsonTokens(body) {
 
 async function retainsJsonConflictContext(git, automaticTree, target, file, rawBody, lines, ranges) {
   if (!file.endsWith(".json") || ranges.length !== 1) return false;
-  const [automaticEntry, targetEntry] = await Promise.all([
-    metadataEntry(git, automaticTree, file), metadataEntry(git, target, file),
-  ]);
+  const automaticEntry = await metadataEntry(git, automaticTree, file);
+  const targetEntry = await metadataEntry(git, target, file);
   if (!/^100(?:644|755) /u.test(automaticEntry ?? "")
       || automaticEntry.split(" ")[0] !== targetEntry?.split(" ")[0]) return false;
   const rawTarget = await git(["show", `${target}:${file}`], { rawOutput: true });
