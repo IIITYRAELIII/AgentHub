@@ -85,6 +85,13 @@ async function closeServer(server) {
   await once(server, "close");
 }
 
+async function preparedPackage(root, releaseId, sourceRoot) {
+  const releaseRoot = path.join(root, "releases", releaseId);
+  await mkdir(releaseRoot, { recursive: true });
+  await writeFile(path.join(releaseRoot, "runtime-manifest.json"), JSON.stringify({ releaseId, sourceRoot, files: [] }));
+  return releaseRoot;
+}
+
 async function healthServer() {
   const server = createServer((request, response) => {
     if (request.url === "/health") {
@@ -294,8 +301,7 @@ test("refresh keeps the old browser runtime readable throughout candidate prepar
       prepareCandidate: async () => {
         preparationStarted();
         await gate;
-        const releaseRoot = path.join(root, "releases", "release-new");
-        await mkdir(releaseRoot, { recursive: true });
+        const releaseRoot = await preparedPackage(root, "release-new", sourceRoot);
         return { releaseId: "release-new", releaseRoot, sourceRoot, branch: "dev", headCommit: "head-new" };
       },
       stopRuntime: async () => {
@@ -396,8 +402,7 @@ test("same source on a different custom port prepares and cuts over the requeste
       prepareSource: async () => ({ sourceRoot, branch: "dev", headCommit: "head-same" }),
       prepareCandidate: async () => {
         prepared = true;
-        const releaseRoot = path.join(root, "releases", "release-new-port");
-        await mkdir(releaseRoot, { recursive: true });
+        const releaseRoot = await preparedPackage(root, "release-new-port", sourceRoot);
         return {
           releaseId: "release-new-port",
           releaseRoot,
@@ -473,7 +478,7 @@ test("release preflight fresh-candidate semantics bypass exact-target coalescing
   }
 });
 
-test("ready runtime is finalized after refresh owner crash without a duplicate restart", async () => {
+for (const alreadyPublished of [false, true]) test(`ready runtime is finalized after refresh owner crash without a duplicate restart (${alreadyPublished ? "after" : "before"} pointer write)`, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-contour-recover-ready-"));
   const sourceRoot = await mkdtemp(path.join(os.tmpdir(), "agent-hub-contour-recover-source-"));
   const server = await healthServer();
@@ -500,8 +505,9 @@ test("ready runtime is finalized after refresh owner crash without a duplicate r
     operationId: operation.operationId,
     operationSourceRoot: sourceRoot,
   });
+  await preparedPackage(root, "release-recovered", sourceRoot);
   await writeFile(path.join(root, "current.json"), JSON.stringify({
-    current: "release-old",
+    current: alreadyPublished ? "release-recovered" : "release-old",
     previous: null,
     updatedAt: new Date().toISOString(),
   }), "utf8");
@@ -527,6 +533,9 @@ test("ready runtime is finalized after refresh owner crash without a duplicate r
     assert.equal(document.current.recoveredAfterOwnerCrash, true);
     const pointer = JSON.parse(await readFile(path.join(root, "current.json"), "utf8"));
     assert.equal(pointer.current, "release-recovered");
+    assert.equal(pointer.previous, "release-old");
+    assert.equal(pointer.runtimeRetention.current.releaseId, "release-recovered");
+    assert.deepEqual(pointer.runtimeRetention.retired, []);
   } finally {
     await closeServer(server);
     await Promise.all([
@@ -941,9 +950,10 @@ test("ordinary start replaces a persisted release candidate with the exact curre
       prepareSource: async () => ({ sourceRoot, branch: "dev", headCommit: "dev-head-current" }),
       prepareCandidate: async ({ source }) => {
         preparedSource = source;
+        const preparedRoot = await preparedPackage(root, "release-dev", sourceRoot);
         return {
           releaseId: "release-dev",
-          releaseRoot: path.join(root, "releases", "release-dev"),
+          releaseRoot: preparedRoot,
           kind: source.kind,
           branch: source.branch,
           headCommit: source.headCommit,

@@ -176,6 +176,14 @@ the original admitted partial retirement, but cannot settle, replay or continue
 it. Its existing resource owner and scheduler retain all effect authority; see
 ADR-HUB-363-partial-retirement-allocation and REL-001.
 
+Addressed legacy TestContour packages use the explicit runtime-owner disposition
+in ADR-HUB-423. Its new maintenance original records observed custody, not an old
+installation receipt. Unknown before/after-pointer admission remains on that
+original and cannot start native deletion until positive exact settlement.
+Native deletion then retains its separate existing artifact child, partial-batch
+identity, UNKNOWN semantics and real child join. No automatic isolated-runtime
+maintenance, age-based discovery or new ledger is introduced.
+
 Catalog reads during startup must not indirectly launch optional historical
 pricing backfill. Its existing post-readiness coordinator remains the owner;
 mandatory terminal projection recovery and its durable ACK fences still finish

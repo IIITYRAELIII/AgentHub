@@ -719,6 +719,20 @@ or missing source refuses. Immutable manifests are never amended. New voice
 transcription invokes Python with `-B` to avoid generating further bytecode.
 See ADR-HUB-385-generated-runtime-cache.
 
+Explicit TestContour legacy retirement (ADR-HUB-423) is separate from automatic
+discovery. The existing runtime owner may preview an addressed package set under
+the same contour operation and physical installation leases. A new maintenance
+disposition binds the exact root, raw control/pointer hashes, canonical contour
+original, observed current/previous bindings and selected manifest/root identities.
+It does not fabricate historical installation receipts. Durable intent precedes
+pointer custody mutation; successful exact readback precedes eligibility for the
+existing native cleanup child. Unknown intake is reconciled only on the same
+original from its complete after-write pointer and bindings, never replayed.
+Current/previous/running/failed-preparation/source borrowers and foreign package
+bytes remain protected. Test/recording automatic production retention stays off.
+Ready contour activation and same-version recovery preserve runtimePointerTransition
+custody under the installation lease; preparing a candidate cannot publish it.
+
 Policy v3 may retire only a redundant generation source.bundle after the original
 ReleaseOperation proves its exact current generation done, applied validate/finalize
 inputs and published outcomes for every approved target. The marked full independent

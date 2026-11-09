@@ -134,6 +134,14 @@ effect error or changes authority. Nested durations are inclusive, not additive;
 reduced starts/proof counts alone do not establish a production wall-time gain.
 See ADR-HUB-385-native-capture-executor.
 
+Explicit legacy TestContour custody previews read only the addressed manifests
+and fixed owner metadata, with the existing 128-retired-binding/256-root metadata
+bounds. They do not scan user data, attachments or package payloads. Effect uses
+the unchanged native 64-file/256-MiB/ten-second batches and full metadata/handle
+validation. Contour operation then installation is the shared lock order; coding,
+review and waiting for approval hold neither lease. This is eligibility repair,
+not a wall-time or physical-space saving claim (ADR-HUB-423).
+
 Repeated journal projection may reuse a verified rendering only within the
 existing usage worker lifetime. Its bounded scalar receipt is not source
 authority: the current SQLite journal revision/index, clean dirty set, exact
