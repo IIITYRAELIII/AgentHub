@@ -61,6 +61,12 @@ unknown reply, lost durable progress, changed authority or zero progress ends th
 series. Canonical completion still belongs to StorageRetentionService. Root
 disposition and a new exact effect signature remain operational prerequisites.
 
+The selected series requests a private producer lifetime inside its archive
+lease. The enclosing installation scope must have no unjoined producer. Source
+protocol proofs and failed native binding fences remain shared with that enclosing
+scope. The default executor API keeps its existing nested reuse behavior. This
+prevents releasing the archive lease while an idle selected producer still lives.
+
 ## Evidence and limits
 
 Focused tests use real Git archives, unreachable objects, tags, raw index bytes

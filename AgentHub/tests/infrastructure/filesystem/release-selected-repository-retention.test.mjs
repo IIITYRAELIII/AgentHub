@@ -11,6 +11,8 @@ import { OwnedNativeObjectStore } from "../../../src/infrastructure/filesystem/o
 import { ReleaseSelectedRepositoryRetention } from "../../../src/infrastructure/filesystem/release-selected-repository-retention.mjs";
 import { retireSealedNativeCapture } from "../../../src/infrastructure/filesystem/sealed-native-capture.mjs";
 import { nativeReuseCandidates } from "../../../src/infrastructure/filesystem/native-merge-reuse.mjs";
+import { withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
+import { inventoryNativeCapture } from "../../../src/infrastructure/filesystem/native-capture-inventory.mjs";
 import { ReleaseGitWorkspaceService } from "../../../src/infrastructure/filesystem/release-git-workspace.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
@@ -130,7 +132,14 @@ test("selected technical repository archives all objects and raw index before a 
   const unrelated = path.join(f.dataDir, "task-native-merges", "unrelated", "repository", ".git", "objects");
   await mkdir(unrelated, { recursive: true });
   const index = await readFile(path.join(f.repository, ".git", "index"));
-  const result = await f.owner.prune(input);
+  const withArchiveLease = f.objects.withArchiveLease.bind(f.objects);
+  f.objects.withArchiveLease = (archive, consume) => withArchiveLease(archive, async fresh => {
+    const result = await consume(fresh);
+    assert.ok(f.timings.some(event => event.stage === "native-retire:producer-close"),
+      "the selected producer must join before releasing the archive lease");
+    return result;
+  });
+  const result = await withSealedRuntimeExecutor(() => f.owner.prune(input));
   assert.equal(result.status, "removed", result.reason);
   assert.ok(result.totalFiles > 64);
   assert.equal(await lstat(f.repository).catch(error => error.code === "ENOENT" ? null : Promise.reject(error)), null);
@@ -261,6 +270,42 @@ test("selected repository preserves positive SAME progress before a fresh mutabl
   assert.equal(row.metadata.selectedLastResult.status, "partial");
   assert.ok(row.metadata.selectedArchive);
   assert.equal(f.stats().leaseActive, false);
+});
+
+test("private selected series refuses an enclosing producer that has not joined", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), input = await f.admit();
+  const parentRoot = path.join(f.root, "parent-native");
+  await mkdir(parentRoot); await writeFile(path.join(parentRoot, "value.txt"), "parent value\n");
+  const bytes = Buffer.from(JSON.stringify(await inventoryNativeCapture(parentRoot)));
+  const plan = path.join(f.root, "parent-plan.json"); await writeFile(plan, bytes);
+  await withSealedRuntimeExecutor(async () => {
+    assert.equal((await retireSealedNativeCapture(parentRoot, plan, hash(bytes))).status, "complete");
+    const outcome = await f.owner.prune(input);
+    assert.equal(outcome.status, "unknown");
+    assert.match(outcome.reason, /parent-producer-not-joined/u);
+    assert.equal(f.stats().nativeCalls, 0);
+    assert.ok(f.store.getReadonly(input.operationId).metadata.selectedArchive);
+  });
+  assert.equal(f.stats().leaseActive, false);
+});
+
+test("private scopes retain the enclosing failed native binding fence", { skip: process.platform !== "win32" }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-selected-private-fence-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "target"); await mkdir(target);
+  const file = path.join(target, "value.txt"); await writeFile(file, "original\n");
+  const bytes = Buffer.from(JSON.stringify(await inventoryNativeCapture(target)));
+  const plan = path.join(root, "plan.json"); await writeFile(plan, bytes);
+  await writeFile(file, "changed\n");
+  await withSealedRuntimeExecutor(async () => {
+    let originalError;
+    await assert.rejects(withSealedRuntimeExecutor(() => retireSealedNativeCapture(target, plan, hash(bytes)),
+      { privateScope: true }), error => { originalError = error; return error instanceof Error; });
+    await writeFile(file, "original\n");
+    await assert.rejects(withSealedRuntimeExecutor(() => retireSealedNativeCapture(target, plan, hash(bytes)),
+      { privateScope: true }), error => error === originalError);
+    assert.equal(await readFile(file, "utf8"), "original\n");
+  });
 });
 
 test("ReleaseGit factory retires the typed clone under real Task, repository, installation and archive guards", { skip: process.platform !== "win32" }, async t => {

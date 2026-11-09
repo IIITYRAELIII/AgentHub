@@ -169,9 +169,16 @@ class RuntimeExecutor {
 }
 
 /** Resource lifetime only: callers retain every original, lease and fresh effect guard. */
-export async function withSealedRuntimeExecutor(operation) {
-  if (scopes.getStore()) return operation();
-  const scope = { worker: null, key: null, producers: new Map(), failedKeys: new Map(), busy: false, execution: null, closing: false };
+export async function withSealedRuntimeExecutor(operation, { privateScope = false } = {}) {
+  if (typeof privateScope !== "boolean") throw TypeError("Explicit sealed producer scope required");
+  const parent = scopes.getStore();
+  if (parent && !privateScope) return operation();
+  if (parent && (parent.worker || parent.busy || parent.closing)) {
+    throw Error("sealed-runtime-parent-producer-not-joined");
+  }
+  // A private resource scope joins before its inner archive lease is released.
+  // It shares the enclosing failure fence and cannot restart a failed binding.
+  const scope = { worker: null, key: null, producers: parent?.producers ?? new Map(), failedKeys: parent?.failedKeys ?? new Map(), busy: false, execution: null, closing: false };
   return scopes.run(scope, async () => {
     let failed = false;
     try { return await operation(); }

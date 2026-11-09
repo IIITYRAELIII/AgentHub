@@ -420,7 +420,7 @@ export class ReleaseSelectedRepositoryRetention {
             allowPartial = true;
           }
           throw Error("Selected retirement exceeded its original inventory bound");
-        });
+        }, { privateScope: true });
       });
     });
   }

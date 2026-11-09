@@ -132,6 +132,9 @@ proof runs on entry. Task/original/publication/journal/source/borrower/root and
 lease authority remains fresh for every native batch, whose native limits and
 remaining-tree walk are unchanged. Positive native progress is durable before
 another call. Scope exit joins the producer and releases the archive lease.
+Its private resource scope requires a joined enclosing producer and shares that
+scope's source protocol proofs and failed binding fence. Default nested reuse is
+unchanged.
 This is no cache across admissions and supplies no production speedup or savings
 claim. See ADR-HUB-425-selected-technical-repository-retirement.
 
