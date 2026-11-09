@@ -209,14 +209,54 @@ async function requireUntouchedConflict(git, before, result, conflict) {
   }
 }
 
+function jsonTokens(body) {
+  // Sticky matching consumes every character. Numbers, literals and raw string
+  // spellings are atomic, including at either boundary of a conflict range.
+  const token = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\],:]/uy;
+  const result = [];
+  let offset = 0;
+  while (offset < body.length) {
+    if (/[ \t\r\n]/u.test(body[offset])) { offset += 1; continue; }
+    token.lastIndex = offset;
+    const match = token.exec(body);
+    if (!match) return null;
+    result.push(match[0]);
+    offset = token.lastIndex;
+  }
+  return result;
+}
+
+async function retainsJsonConflictContext(git, automaticTree, target, file, rawBody, lines, ranges) {
+  if (!file.endsWith(".json") || ranges.length !== 1) return false;
+  const [automaticEntry, targetEntry] = await Promise.all([
+    metadataEntry(git, automaticTree, file), metadataEntry(git, target, file),
+  ]);
+  if (!/^100(?:644|755) /u.test(automaticEntry ?? "")
+      || automaticEntry.split(" ")[0] !== targetEntry?.split(" ")[0]) return false;
+  const rawTarget = await git(["show", `${target}:${file}`], { rawOutput: true });
+  const resolved = String(rawTarget);
+  // A replacement character from decoding must not hide distinct Git bytes.
+  if (!Buffer.from(String(rawBody)).equals(Buffer.from(rawBody))
+      || !Buffer.from(resolved).equals(Buffer.from(rawTarget))) return false;
+  try { JSON.parse(resolved); } catch { return false; }
+  const [first, last] = ranges[0];
+  const prefix = jsonTokens(lines.slice(0, first - 1).join("\n"));
+  const suffix = jsonTokens(lines.slice(last).join("\n"));
+  const actual = jsonTokens(resolved);
+  return prefix !== null && suffix !== null && actual !== null
+    && actual.length >= prefix.length + suffix.length
+    && prefix.every((token, index) => actual[index] === token)
+    && suffix.every((token, index) => actual[actual.length - suffix.length + index] === token);
+}
+
 // A conflict belongs to its marker ranges, not to every byte of its file.
 // In particular, replacing that whole file with one parent may discard clean
 // changes made by another selected Task outside the actual conflict.
 async function changesCleanConflictContext(git, automaticTree, target, file, before, result) {
-  let body;
-  try { body = String(await git(["show", `${automaticTree}:${file}`], { rawOutput: true })); }
+  let rawBody;
+  try { rawBody = await git(["show", `${automaticTree}:${file}`], { rawOutput: true }); }
   catch { return true; }
-  const lines = body.split("\n");
+  const lines = String(rawBody).split("\n");
   const start = `<<<<<<< ${before}`, end = `>>>>>>> ${result}`;
   if (!lines.includes(start)) {
     // Binary/type/delete conflicts have no text marker ranges. Existing exact
@@ -249,14 +289,18 @@ async function changesCleanConflictContext(git, automaticTree, target, file, bef
     hunks += 1;
     const first = Number(match[1]), count = match[2] === undefined ? 1 : Number(match[2]);
     if (count === 0) {
-      if (!ranges.some(([a, b]) => first >= a - 1 && first <= b)) return true;
+      if (!ranges.some(([a, b]) => first >= a - 1 && first <= b)) {
+        return !await retainsJsonConflictContext(git, automaticTree, target, file, rawBody, lines, ranges);
+      }
     } else {
       let next = first;
       for (const [a, b] of ranges) {
         if (next >= a && next <= b) next = Math.min(first + count, b + 1);
         if (next === first + count) break;
       }
-      if (next !== first + count) return true;
+      if (next !== first + count) {
+        return !await retainsJsonConflictContext(git, automaticTree, target, file, rawBody, lines, ranges);
+      }
     }
   }
   return hunks === 0;
