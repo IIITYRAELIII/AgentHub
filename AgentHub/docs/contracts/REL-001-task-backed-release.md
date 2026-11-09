@@ -733,6 +733,18 @@ retirement share the existing generation lease. The same native exact-file trans
 custody applies; the repository, refs, generation body, evidence and all ignored WIP
 remain. This is not a new release, Task cleanup, recursive deletion or age policy.
 
+An explicit `release-selected-repository-retirement-v1` disposition may retire a
+completed auxiliary MAIN-SELECTED clone through ReleaseGit's separate maintenance
+adapter. Its successful original preparation, completed selected Tasks and exact
+published source/base/result tuples are required. Current-checkpoint consumers,
+unfinished work, runtime source pins and protected recursive object borrowers
+retain the clone. All local Git objects, tags and distinct raw index/working
+metadata must be preserved and fully verified before unlink. The outer journal
+survives, optional live reuse skips the absent auxiliary repository and historical
+readback uses the SAME typed original's verified archive. This disposition does
+not certify its generated head or transfer an old native-dev original. See
+ADR-HUB-425-selected-technical-repository-retirement.
+
 ## Current corrected candidates and historical release facts (2026-10-14)
 
 A new candidate is admitted from the exact CURRENT normally accepted results.

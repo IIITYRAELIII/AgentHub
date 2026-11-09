@@ -126,6 +126,15 @@ effect error or changes authority. Nested durations are inclusive, not additive;
 reduced starts/proof counts alone do not establish a production wall-time gain.
 See ADR-HUB-385-native-capture-executor.
 
+An explicit completed selected technical clone may use one finite SAME-original
+series under the existing uninterrupted archive lease. Full immutable archive
+proof runs on entry. Task/original/publication/journal/source/borrower/root and
+lease authority remains fresh for every native batch, whose native limits and
+remaining-tree walk are unchanged. Positive native progress is durable before
+another call. Scope exit joins the producer and releases the archive lease.
+This is no cache across admissions and supplies no production speedup or savings
+claim. See ADR-HUB-425-selected-technical-repository-retirement.
+
 Repeated journal projection may reuse a verified rendering only within the
 existing usage worker lifetime. Its bounded scalar receipt is not source
 authority: the current SQLite journal revision/index, clean dirty set, exact

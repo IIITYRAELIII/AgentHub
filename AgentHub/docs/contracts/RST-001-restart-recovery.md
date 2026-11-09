@@ -170,6 +170,17 @@ native provisioning shares only immutable object files with independent metadata
 existing release holders remain standalone. No new database, maintenance registry,
 Task closure, UNKNOWN settlement or generic directory scavenger is introduced.
 
+HUB-425 adds the explicit `release-selected-repository` adapter described in
+ADR-HUB-425-selected-technical-repository-retirement. Its distinct typed original
+binds a literal completed technical clone and published selected source evidence.
+It preserves every local Git object and raw index/refs/config/worktree before
+unlink. Existing Task, repository, release Git, installation and archive leases
+cover the finite series. Each joined native result is persisted on the SAME
+original before the next batch. UNKNOWN, failed progress persistence or changed
+mutable authority stops the series. Historical readers use its exact verified
+archive, while current-checkpoint consumers prevent retirement. Background legacy
+discovery and transfer of a native-dev UNKNOWN original remain unsupported.
+
 An allocation evidence read may open the existing maintenance store read-only,
 without schema initialization, migration or a writer reservation. It verifies
 the original admitted partial retirement, but cannot settle, replay or continue

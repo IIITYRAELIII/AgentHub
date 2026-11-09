@@ -293,7 +293,10 @@
         "distribution/whole-update-transport.py",
         "distribution/prepare-whole-update.mjs",
         "distribution/whole-update-resources.ps1",
-        "docs/decisions/ADR-HUB-385-retired-generation-source-custody.md"
+        "docs/decisions/ADR-HUB-385-retired-generation-source-custody.md",
+        "src/infrastructure/filesystem/release-selected-repository-retention.mjs",
+        "tests/infrastructure/filesystem/release-selected-repository-retention.test.mjs",
+        "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md"
       ]
     },
     {
@@ -388,7 +391,10 @@
         "tests/helpers/fixture-allocation.mjs",
         "tests/infrastructure/filesystem/native-object-consumer-production.test.mjs",
         "tests/infrastructure/filesystem/native-detached-reuse-production.test.mjs",
-        "tests/infrastructure/filesystem/selected-git-bundle.test.mjs"
+        "tests/infrastructure/filesystem/selected-git-bundle.test.mjs",
+        "src/infrastructure/filesystem/release-selected-repository-retention.mjs",
+        "tests/infrastructure/filesystem/release-selected-repository-retention.test.mjs",
+        "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md"
       ]
     },
     {
@@ -623,7 +629,10 @@
         "tests/interfaces/mcp/external-release-client.test.mjs",
         "tests/public/external-release-tool-package.test.mjs",
         "docs/building.md",
-        "docs/decisions/ADR-HUB-419-independent-release-tools.md"
+        "docs/decisions/ADR-HUB-419-independent-release-tools.md",
+        "src/infrastructure/filesystem/release-selected-repository-retention.mjs",
+        "tests/infrastructure/filesystem/release-selected-repository-retention.test.mjs",
+        "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md"
       ]
     },
     {
