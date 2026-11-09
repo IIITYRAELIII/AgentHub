@@ -1010,6 +1010,15 @@ export class HubMcpService {
       }),
       tool("hub_release_continue", "Continue the same original release. Explicit task_scope=all_await uses the existing revision/generation and not-applied amendment owner; original authorization and historical receipts remain immutable.", {
         operation_id: { type: "string" },
+        assets_publication: { type: "object", additionalProperties: false,
+          required: ["target", "inputIdentity", "preparedReceiptSha256", "packageResultSha256", "toolSha256"], properties: {
+            target: { type: "object", additionalProperties: false, required: ["targetId", "kind", "environment", "repositoryRoot"], properties: {
+              targetId: { type: "string", enum: ["agent-hub-github-release"] }, kind: { type: "string", enum: ["agent-hub-publication"] },
+              environment: { type: "string", enum: ["github-release"] }, repositoryRoot: { type: "string" },
+            } },
+            ...Object.fromEntries(["inputIdentity", "preparedReceiptSha256", "packageResultSha256", "toolSha256"]
+              .map(key => [key, { type: "string", pattern: "^[a-f0-9]{64}$" }])),
+          } },
         published_dev_sync: { type: "object", additionalProperties: false,
           description: "Exclusive published-finalization recovery. Prepares/applies only the original native dev synchronization; does not wake release work.",
           required: ["projectRoot", "expectedDevCommit"], properties: {
@@ -2876,6 +2885,9 @@ export class HubMcpService {
       requestId: args.request_id, reviewedMain: args.reviewed_main,
       testSelection: args.test_selection, taskIds: args.task_ids, taskScope: args.task_scope, releaseMetadata: args.release_metadata, expectedRevision: args.expected_revision, expectedGeneration: args.expected_generation,
       ...(args.published_dev_sync != null ? { publishedDevSync: args.published_dev_sync } : {}),
+      ...(args.assets_publication != null ? { assetsPublication: args.assets_publication,
+        assetsPublicationActor: { workspaceId: context.workspaceId, streamId: context.streamId,
+          threadId: context.threadId, provider: context.provider } } : {}),
     });
   }
 
@@ -3388,6 +3400,10 @@ export class HubMcpService {
     const custodyConsume = toolName === "hub_task_claim" && Boolean(args.forward_custody_request_id);
     const custodyStage = toolName === "hub_task_operation_reconcile" && Boolean(args.claim_custody);
     const interruption = toolName === "hub_task_operation_cancel";
+    // This owner resumes only the same addressed assets input. Its canonical
+    // step and GitHub journal recheck authority and reconcile remote intents
+    // before effects. An unknown outer receipt is preserved until it returns.
+    const assetsContinuation = toolName === "hub_release_continue" && args.assets_publication != null;
     if (started.status === "unknown" && toolName === "hub_task_claim" && !custodyConsume) {
       const reconciled = await this.#reconcileClaimAdmissionNoEffect(context, args, started).catch(() => null);
       if (reconciled) {
@@ -3402,7 +3418,7 @@ export class HubMcpService {
         throw terminal;
       }
     }
-    if (started.status === "unknown" && !custodyConsume && !custodyStage && !interruption) {
+    if (started.status === "unknown" && !custodyConsume && !custodyStage && !interruption && !assetsContinuation) {
       throw new Error(`MCP operation outcome is unknown; reconcile authoritatively before retrying request_id ${requestId}`);
     }
     const inFlight = this.#pendingMutations.get(requestId);
@@ -3412,7 +3428,7 @@ export class HubMcpService {
       "hub_task_checklist_update",
       "hub_task_operation_cancel",
     ]);
-    if (started.replayed && !resumable.has(toolName) && !custodyConsume && !custodyStage) {
+    if (started.replayed && !resumable.has(toolName) && !custodyConsume && !custodyStage && !assetsContinuation) {
       const reason = new Error("MCP operation outcome requires authoritative reconciliation; blind replay is forbidden");
       if (toolName !== "hub_release_prepare" || !started.preparationState) {
         await this.workspaceCatalog.markMcpOperationUnknown?.(requestId, reason);
@@ -3453,7 +3469,13 @@ export class HubMcpService {
           if (!durable) throw new Error("Custody stage is not durable");
           return durable.result;
         }
-        if (interruption && started.status === "unknown") {
+        if (assetsContinuation && started.status === "unknown") {
+          const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, { workspaceId: context.workspaceId, toolName,
+            result, reconciliation: { kind: "published-assets-owner-continuation-v1",
+              operationId: args.operation_id, generation: args.expected_generation,
+              targetId: args.assets_publication.target.targetId } });
+          return completed.result;
+        } else if (interruption && started.status === "unknown") {
           await this.workspaceCatalog.completeUnknownMcpOperation(requestId, { workspaceId: context.workspaceId, toolName,
             result, reconciliation: { kind: "task-operation-interruption-v1", originalRequestId: args.operation_request_id } });
         } else if (custodyConsume && started.status === "unknown") {
