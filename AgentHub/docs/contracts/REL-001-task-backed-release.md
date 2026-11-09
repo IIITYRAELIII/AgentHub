@@ -581,6 +581,14 @@ Missing intent does not establish no effect. Changed or incomplete source stays
 UNKNOWN; recovery never replaces the child, invents a new binding or deletes
 before its verified archive and original pruning intent. A lost durable intent
 reply is recovered from that same canonical row.
+If that SAME intent already has a complete matching archive, a later eligible
+publication preview may advance its publication digest while every other
+captured binding field remains exact. The original binding and archive retain
+their historical digest. The current publication/source checks, complete native
+graph verification and fresh full archive proof under its owning lease remain
+mandatory before native retirement. Missing/incomplete/foreign archive, new
+intake or any other binding change keeps the existing refusal. See
+ADR-HUB-425-archived-capture-publication.
 Storage retirement reuses that same admitted original to prove full original
 object/tag/raw preservation and the complete native graph/review. Its canonical
 row, deterministic archive intent, complete binding, raw integration record and
