@@ -405,6 +405,19 @@ an unbounded retention backlog. Bounded content-free backup, commit and prune
 timings and failure kinds go to the existing command trace worker; they carry
 no journal records or account secrets.
 
+An explicit addressed legacy rollback-loss disposition is a separate operator
+action (ADR-HUB-421). It names every old snapshot and three retained, readable
+SQLite anchors; it never infers supersession from age, filenames or a larger
+live journal revision. The existing backup owner records the genuine decision
+and per-file intent on the existing maintenance originals. It does not invent
+historical migration receipts, run backfill, change the automatic keep-three
+policy, or start from scheduled sync. A selected snapshot that acquires a
+canonical backup receipt is refused by this legacy-only path. A lost destructive reply remains unknown
+on the same original and stops the selected sequence. Native deletion pins all
+retained anchor hashes and verified ancestor/file handles until the exact target
+handle is deleted. Snapshot integrity/ledger-schema readability does not certify
+a production rollback or inclusion of current live data.
+
 Scheduled sync reports paired started/terminal child measurements for config,
 state, worker snapshot, push, push cursor, pull, import/projection, summary,
 reconcile and pull cursor under one original sync operation identity. Concurrent
