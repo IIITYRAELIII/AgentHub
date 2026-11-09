@@ -1260,6 +1260,19 @@ or a legitimate resolution is not missing just because an independent message
 was not supplied. No additional approval service, flag or ledger is introduced.
 See ADR-HUB-416 and ADR-HUB-329-selected-content-preservation.
 
+For one exact Git text-marker conflict in a `.json` regular file, the native
+graph verifier may prove clean context by JSON lexical tokens when whitespace
+formatting crosses line-based diff ranges. The target must be valid JSON and
+retain the automatic regular-file mode. Complete ordered prefix and suffix
+tokens must match contiguously without overlap. Only JSON whitespace is ignored;
+raw string/escape spellings, complete numbers and literals remain exact, with
+full input consumption and lossless UTF-8 decoding. Scalar extension across a
+marker boundary, changed clean tokens, mode/type drift and unsupported shapes
+retain the existing refusal. Multiple conflicts and other file types keep the
+line-context proof. Ordered parents, full tree/diff bindings, selected-content
+checks, archive/custody leases and SAME-original settlement remain unchanged.
+See ADR-HUB-425-json-conflict-context.
+
 After native selected composition completes, the existing first-party runtime
 relative-import closure is checked against that exact immutable Git tree before
 PreRelease promotion/checkpoint or Task acceptance. It shares the canonical
