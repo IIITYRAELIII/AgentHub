@@ -27,6 +27,9 @@ import { NativeMergeTransportRetention } from "./native-merge-transport-retentio
 import { OwnedNativeObjectStore, nativeObjectStorageDescriptor } from "./owned-native-object-store.mjs";
 import { MaintenanceOperationStore } from "../persistence/maintenance-operation-store.mjs";
 import { nativeCaptureRetirementEvidence } from "../persistence/native-capture-retirement-evidence.mjs";
+import { TaskGitArtifactRetention } from "./task-git-artifact-retention.mjs";
+import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
+import { withRuntimeInstallationLease } from "./runtime-installation-custody.mjs";
 import { installedNativeHistoryBaseline, assertInstalledLocalSourceBaseline,
   assertInstalledAgreedMainOrigin, assertOwnGitPublicationOrigin, publishedMetadataContext } from "./local-source-baseline.mjs";
 import { readNativeUpstreamAdoptions, assertNativeUpstreamOrigin } from "./native-upstream-adoption.mjs";
@@ -1459,6 +1462,31 @@ export class TaskGitWorkspaceService {
       isStopping, readGeneration, gitAt: (cwd, args, options = {}) => this.#runOwned(args, {
         ...options, cwd, guardRepositoryRoot: cwd, timeoutMs: 60_000,
       }) });
+  }
+
+  artifactRetentionOwner({ taskBoard, isStopping, readGeneration, store } = {}) {
+    this.#assertAvailable("artifactRetentionOwner");
+    const runtimeRoot = path.dirname(this.dataDir);
+    return new TaskGitArtifactRetention({ dataDir: this.dataDir, taskBoard, store, isStopping,
+      recordTiming: this.recordTiming, readClaimCustodyNamespace: id => this.readClaimCustodyNamespace(id),
+      assertSourceUnpinned: repository => assertNativeCaptureNotSourcePinned(runtimeRoot, repository, { readGeneration }),
+      withOwnedArtifact: (candidate, action) => this.withTaskLocks([candidate.taskId], taskLease => {
+        const artifact = path.join(this.taskWorktreesRoot, candidate.taskId, candidate.repositoryKey, ...candidate.relativePath.split("/"));
+        return this.withNativeRepositoryOwner({ sourceRoot: candidate.repositoryRoot, repositoryRoot: artifact }, scope =>
+          withRuntimeInstallationLease(runtimeRoot, installation => {
+            const lease = { ...scope.lease, assertOwned: async () => {
+              await taskLease.assertOwned(); await scope.lease.assertOwned(); await installation.assertOwned();
+            } };
+            return action({ lease, objects: this.createNativeObjectStore({ sourceRoot: candidate.repositoryRoot, lease, store }),
+              assertArtifactQuiescent: () => this.#assertRepositoryProcessTreeClear(artifact),
+              git: (args, options = {}) => scope.gitAt(artifact,
+                ["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args], options),
+              readSourceReference: branch => scope.gitAt(candidate.repositoryRoot,
+                ["--no-optional-locks", "rev-parse", "--verify", `refs/heads/${branch}^{commit}`]),
+            });
+          }));
+      }, { timeoutMs: 250 }),
+    });
   }
 
   async withTaskLocks(taskIds, operation, { guardTaskId = null, ...options } = {}) {

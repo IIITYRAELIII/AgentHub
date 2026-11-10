@@ -138,6 +138,14 @@ unchanged.
 This is no cache across admissions and supplies no production speedup or savings
 claim. See ADR-HUB-425-selected-technical-repository-retirement.
 
+The explicit completed-Task private Git artifact owner uses the same finite
+archive/native lifetime and fresh per-batch mutable custody checks. It reuses
+verified object identity in the existing pool rather than copying each pack or
+history independently. All distinct raw/index/working variants still require
+custody. Object deduplication and fixture timings alone establish neither net
+physical reclaim nor production wall-time gain. See
+ADR-HUB-425-task-git-artifact-retirement.
+
 Repeated journal projection may reuse a verified rendering only within the
 existing usage worker lifetime. Its bounded scalar receipt is not source
 authority: the current SQLite journal revision/index, clean dirty set, exact

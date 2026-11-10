@@ -273,6 +273,13 @@ first prove retirement (ADR-0126). Background storage policy adds no public MCP
 mutation or fresh receipt replay route and cannot close Tasks, publish results,
 or reinterpret UNKNOWN operations as no effect.
 
+An explicitly selected completed-Task private Git child may first be retired by
+the canonical Task artifact owner after full recoverable custody, as described
+by ADR-HUB-425-task-git-artifact-retirement. This uses the existing internal
+retention input and maintenance original, not a new public MCP mutation. The
+archived Task and its source/reference/originals remain untouched. Remaining
+ignored data still blocks ordinary Task cleanup.
+
 `hub_release_run` optionally accepts `release_metadata` with the existing
 `sourcePath`, `byteLength`, `rawSha256` and `canonicalSha256` artifact identity.
 It forwards this unchanged as authorization `releaseMetadata` to the same durable

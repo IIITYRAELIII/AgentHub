@@ -349,6 +349,36 @@ test("selected owner appends to the exact v4 registry and preserves unrelated UN
   assert.equal(previews, 1); assert.equal(effects, 1);
 });
 
+test("Task Git artifact appends to four/five canonical owners without replaying old UNKNOWN", async t => {
+  for (const prefix of [4, 5]) {
+    const f = await setup(t, { maxUnits: 1 });
+    f.owner.id = "native-merge-transport";
+    f.owner.prune = async () => ({ status: "unknown", reason: "old-pending" });
+    f.owner.reconcile = async () => { throw Error("old original must not run"); };
+    const empty = id => ({ ...f.owner, id, list: async () => ({ items: [], done: true }) });
+    const base = [empty("runtime-update-backup"), f.owner, empty("runtime-release"), empty("release-generation-transport"), empty("release-selected-repository")];
+    await f.make({ owners: base.slice(0, prefix) }).runOnce();
+    const before = f.store.getReadonly("storage-retention:v1");
+    const original = f.store.getReadonly(before.metadata.pending[0].operationId);
+    let effects = 0;
+    const artifact = { ...empty("task-git-artifact"), reconcileInBackground: false,
+      prune: async () => { effects++; return { status: "removed" }; } };
+    const owners = [...base, artifact];
+    const approval = { ownerId: artifact.id, candidate: { id: "artifact", cursor: "artifact" }, binding: { id: "artifact" } };
+    const result = await f.make({ owners }).runApproved([approval]);
+    assert.equal(result.removed, 1, result.reason); assert.equal(effects, 1);
+    const after = f.store.getReadonly(before.operationId);
+    assert.deepEqual(after.metadata.ownerIds, owners.map(owner => owner.id));
+    assert.deepEqual(after.metadata.pending, before.metadata.pending);
+    assert.equal(after.metadata.ownerIndex, before.metadata.ownerIndex); assert.equal(after.metadata.cursor, before.metadata.cursor);
+    assert.equal(after.metadata.cycle, before.metadata.cycle); assert.deepEqual(f.store.getReadonly(original.operationId), original);
+    const stable = f.store.getReadonly(before.operationId);
+    assert.equal((await f.make({ owners: base }).runOnce()).reason, "retention-policy-incompatible");
+    assert.equal((await f.make({ owners: [artifact, ...base] }).runApproved([approval])).reason, "retention-policy-incompatible");
+    assert.deepEqual(f.store.getReadonly(before.operationId), stable); assert.equal(effects, 1);
+  }
+});
+
 test("explicit-only pending owner waits for runApproved while background owners progress", async t => {
   const f = await setup(t, { maxUnits: 1 });
   let reconciles = 0;

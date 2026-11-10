@@ -191,14 +191,19 @@ export class StorageRetentionService {
     const oldOwners = ["native-merge-transport", "runtime-release", "release-generation-transport"];
     const priorityOwners = ["runtime-update-backup", ...oldOwners];
     const selectedOwners = [...priorityOwners, "release-selected-repository"];
+    const taskArtifactOwners = [...selectedOwners, "task-git-artifact"];
     const prior = parent.metadata.ownerIds;
     const historicalUpgrade = Array.isArray(prior) && prior.length >= 1 && prior.length <= 3
       && JSON.stringify(prior) === JSON.stringify(oldOwners.slice(0, prior.length))
       && (JSON.stringify(ownerIds) === JSON.stringify(oldOwners)
         || JSON.stringify(ownerIds) === JSON.stringify(priorityOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(selectedOwners));
+        || JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
+        || JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners));
     const selectedAppend = JSON.stringify(prior) === JSON.stringify(priorityOwners)
-      && JSON.stringify(ownerIds) === JSON.stringify(selectedOwners);
+      && (JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
+        || JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners))
+      || JSON.stringify(prior) === JSON.stringify(selectedOwners)
+        && JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners);
     const knownUpgrade = historicalUpgrade || selectedAppend;
     if (TERMINAL.has(parent.status) || parent.metadata.version !== STORAGE_RETENTION_VERSION
         || ![undefined, 1, 2, 3, STORAGE_RETENTION_POLICY_VERSION].includes(parent.metadata.policyVersion)

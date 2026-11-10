@@ -779,6 +779,16 @@ readback uses the SAME typed original's verified archive. This disposition does
 not certify its generated head or transfer an old native-dev original. See
 ADR-HUB-425-selected-technical-repository-retirement.
 
+Completed Task WIP may contain private Git materializations that differ from the
+published result. ADR-HUB-425-task-git-artifact-retirement gives only their exact
+typed auxiliary artifact a canonical Task-owned archive/retirement lifecycle.
+It preserves all object/raw/index/working variants and the original source,
+branch, card and historical outcomes; it does not certify the private head or
+reinterpret retained-unknown effects. The maintenance child and full recoverable
+archive precede handle-bound unlink under fresh Task/source/borrower/installation
+authority. No ordinary Complete/Delete bypass or automatic WIP/transport/package
+discovery follows. Unclassified or unfinished work remains KEEP.
+
 ## Current corrected candidates and historical release facts (2026-10-14)
 
 A new candidate is admitted from the exact CURRENT normally accepted results.
