@@ -6,6 +6,7 @@ import { measureNativeCaptureAllocation, retireSealedNativeCapture } from "./sea
 import { withSealedRuntimeExecutor } from "./sealed-runtime-executor.mjs";
 import { assertDisposalUnreachable, disposalContains, readDisposalLiveSet } from "./technical-disposal-live-set.mjs";
 import { withTaskOperationTiming, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
+import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 
 export const TECHNICAL_DISPOSAL_KIND = "explicit-technical-artifact-disposal-v1";
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -102,12 +103,24 @@ export class TechnicalArtifactDisposal {
         await scope.lease.assertOwned();
         if (this.isStopping()) throw Error("Disposal owner stopping");
         await scope.assertQuiescent();
+        let taskDisposition = null;
+        if (candidate.category === "task-ignored-wip") {
+          const [, taskId, repositoryKey] = path.relative(this.dataDir, target).split(path.sep);
+          const task = this.taskBoard.list({ includeDone: true }).find(item => item.id === taskId);
+          if (!task || task.status !== "done" || task.workflowStatus !== "done" || !task.completedAt) throw Error("WIP disposal requires its completed canonical Task");
+          const refs = (task.gitReferences ?? []).filter(ref => taskRepositoryKey(ref.projectRoot) === repositoryKey
+            && path.resolve(ref.projectRoot).toLowerCase() === path.resolve(candidate.repositoryRoot).toLowerCase());
+          if (refs.length !== 1 || !/^HUB-[0-9]+$/u.test(refs[0].branch ?? "") || !/^[a-f0-9]{40}$/u.test(refs[0].resultCommit ?? "")) {
+            throw Error("WIP disposal source namespace differs from canonical Task");
+          }
+          taskDisposition = { taskId, repositoryKey, completedAt: task.completedAt, sourceReference: refs[0] };
+        }
         const authority = await assertDisposalUnreachable({ target, dataDir: this.dataDir,
           runtimeRoot: this.runtimeRoot, taskBoard: this.taskBoard, liveSet: candidate.liveSet,
           readClaimCustodyNamespace: this.readClaimCustodyNamespace, localUserRoot: this.localUserRoot });
         await this.assertSourceUnpinned(target);
         await scope.lease.assertOwned();
-        return { ...authority, capture: await capture() };
+        return { ...authority, capture: await capture(), ...(taskDisposition ? { taskDisposition } : {}) };
       };
       return action({ target, current, authority: await current() });
     });
