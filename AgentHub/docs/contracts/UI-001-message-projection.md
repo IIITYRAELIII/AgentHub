@@ -1,5 +1,26 @@
 # UI-001 — Canonical message projection
 
+## Addressed queue receipts and deferred Task presentation
+
+The recent receipt window is a bounded projection, not cancellation authority.
+The normal client snapshot includes the exact original client message IDs of
+unresolved outgoing projections. The snapshot owner reads those receipts from
+the canonical ledger in addition to recent receipts. Both local writes and
+external committed ledger changes invalidate its revision cache. Different
+requested identity sets cannot reuse a cached response for another set.
+Explicit canonical cancellation removes the exact queue card and count while
+preserving command history and unknown past provider effects. A known canonical
+queued receipt keeps its public cancellation action when its RAM item is absent.
+Unknown/provider-accepted states do not gain that action. Existing snapshot
+generation fencing still rejects late responses.
+
+Desktop snapshots carry Task titles and revisioned deferred presentation, with
+full raw text and descriptions available through the existing addressed Task
+read. Full Task APIs retain their complete presentation. Until a matching full
+read succeeds, the Task editor cannot save an absent description. This projection
+does not truncate the canonical text or change the Desktop response size bound.
+See ADR-HUB-422-addressed-queue-receipts.
+
 A queued command is waiting even when its conflict kind is `message-intake`.
 The queue's starting count requires actual dispatching/steering state. Hub
 admission or a retained intake reason alone cannot present provider launch.
@@ -916,3 +937,21 @@ otherwise valid trusted-device session. Unknown session/network failures and fil
 not retried as a different file request. Runtime reveal remains first; only its
 explicit unavailable result permits the existing paired File Bridge fallback.
 Server authentication priority, roots/realpath guards and file bytes are unchanged.
+
+## Cold chat read and ordered selection
+
+A cold tab selection starts its exact local history read independently of the
+ordered selection command. The first canonical page may render while selection
+confirmation is pending. Original navigation generation, current Stream/provider/
+Thread identity, runtime/snapshot freshness and exact final revision fence that
+early render. A later selection reply cannot replace a newer navigation.
+
+The selection owner may return `snapshotDeferred=true` when `deferSnapshot=true`
+was requested, after its binding activation succeeds. Its ordinary snapshot read
+then runs through the existing refresh path. Activation failure still fails that
+command. Other callers receive the ordinary selection snapshot.
+
+Canonical history supplies the complete last request and final response. Existing
+history pages, older-page cursors, retained windows and exact navigation provide
+the rest of the conversation. The same rendered-final and durable read-cursor
+owner clears Ready on both tabs and activity cards. See ADR-HUB-427.
