@@ -7,9 +7,15 @@ import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/tas
 import { ReleaseGitWorkspaceService } from "../../src/infrastructure/filesystem/release-git-workspace.mjs";
 import { RuntimeTimerCoordinator } from "../../src/runtime/runtime-timer-coordinator.mjs";
 import { agentHubRuntimeHealth } from "../../src/application/runtime-health.mjs";
+import { RuntimeUpdateBackupRetention } from "../../src/infrastructure/persistence/runtime-update-backup-retention.mjs";
 
 const events = [], owners = [], schedules = [];
 let service;
+const backupList = RuntimeUpdateBackupRetention.prototype.list;
+RuntimeUpdateBackupRetention.prototype.list = async function (...args) {
+  events.push(`list:${this.id}`);
+  return backupList.apply(this, args);
+};
 for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwner"], [TaskGitWorkspaceService, "artifactRetentionOwner"],
   [ReleaseGitWorkspaceService, "storageRetentionOwner"], [ReleaseGitWorkspaceService, "selectedRepositoryRetentionOwner"]]) {
   const original = Factory.prototype[method];
@@ -86,6 +92,7 @@ try {
   assert.equal(service.status().pending, 0);
   assert.deepEqual(service.store.get("storage-retention:v1").metadata.ownerIds,
     ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
+  assert.ok(events.includes("list:runtime-update-backup"));
   assert.ok(events.includes("list:native-merge-transport"));
   assert.ok(events.includes("list:release-generation-transport"));
   assert.equal(schedules.at(-1), 6 * 60 * 60_000);
