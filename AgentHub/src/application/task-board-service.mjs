@@ -104,6 +104,8 @@ export class TaskBoardService {
     return publicTaskCard(this.task(id));
   }
 
+  retentionTasks() { return this.store.retentionTasks(); }
+
   snapshot({ includeDetails = false, compactPresentation = false } = {}) {
     return this.store.list({ includeDetails }).map(task => {
       const card = publicTaskCard(task);

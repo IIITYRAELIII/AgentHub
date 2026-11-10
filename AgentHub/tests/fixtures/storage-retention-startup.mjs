@@ -10,7 +10,7 @@ import { agentHubRuntimeHealth } from "../../src/application/runtime-health.mjs"
 
 const events = [], owners = [], schedules = [];
 let service;
-for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwner"],
+for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwner"], [TaskGitWorkspaceService, "artifactRetentionOwner"],
   [ReleaseGitWorkspaceService, "storageRetentionOwner"], [ReleaseGitWorkspaceService, "selectedRepositoryRetentionOwner"]]) {
   const original = Factory.prototype[method];
   Factory.prototype[method] = function (options) {
@@ -70,9 +70,9 @@ try {
   process.send({ stage: "ready" });
   assert.equal(agentHubRuntimeHealth.snapshot().ready, true);
   assert.ok(service, "production bootstrap must schedule the constructed retention service");
-  assert.deepEqual(owners, ["native-merge-transport", "release-generation-transport", "release-selected-repository"]);
+  assert.deepEqual(owners, ["native-merge-transport", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
   assert.deepEqual(service.owners.map(owner => owner.id),
-    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository"]);
+    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
   assert.deepEqual(schedules, [5000]);
   assert.equal(service.store.get("storage-retention:v1"), null,
     "construction/readiness must not scan storage before the deferred timer");
@@ -85,7 +85,7 @@ try {
   assert.equal(service.status().more, false);
   assert.equal(service.status().pending, 0);
   assert.deepEqual(service.store.get("storage-retention:v1").metadata.ownerIds,
-    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository"]);
+    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
   assert.ok(events.includes("list:native-merge-transport"));
   assert.ok(events.includes("list:release-generation-transport"));
   assert.equal(schedules.at(-1), 6 * 60 * 60_000);

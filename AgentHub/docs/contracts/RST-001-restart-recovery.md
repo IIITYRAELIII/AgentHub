@@ -272,6 +272,19 @@ other owners. Independent claim custody at `task-custody/<epoch>/repository`
 participates in the fresh Git/common-directory/recursive-alternate borrower proof,
 including a borrower attached after an earlier positive batch.
 
+The canonical Task Git owner may explicitly retire a separately typed completed
+Task private Git artifact below its ignored WIP (ADR-HUB-425-task-git-artifact-retirement).
+The source directory, branch, archived card and original lifecycle rows remain.
+A new literal maintenance disposition is not a fabricated historical creation
+receipt. Existing Task execution must be terminal; retained-unknown effects stay
+unchanged. Every private/unreachable object and distinct staged/raw/working
+version is archived before native unlink. Independent claim custody, live or
+unresolved originals, runtime/source pins and recursive borrowers retain the
+artifact. The SAME finite archive-lease/native-progress rules apply. Historical
+readback uses that typed original's full archive. Other ignored files, packages
+and arbitrary non-Git trees remain outside this adapter. Its exact known owner
+append preserves pending/cursor/cycle state and remains explicit-only.
+
 An allocation evidence read may open the existing maintenance store read-only,
 without schema initialization, migration or a writer reservation. It verifies
 the original admitted partial retirement, but cannot settle, replay or continue
@@ -848,3 +861,21 @@ the existing installation custody and exact per-generation lease with bounded
 The existing canonical readGeneration port passes through the same native owner
 registry. No public tool argument, release receipt, publication identity or
 runtime manifest is rewritten. See ADR-HUB-385-retired-generation-source-custody.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.

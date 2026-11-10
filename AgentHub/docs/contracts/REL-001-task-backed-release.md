@@ -828,6 +828,16 @@ readback uses the SAME typed original's verified archive. This disposition does
 not certify its generated head or transfer an old native-dev original. See
 ADR-HUB-425-selected-technical-repository-retirement.
 
+Completed Task WIP may contain private Git materializations that differ from the
+published result. ADR-HUB-425-task-git-artifact-retirement gives only their exact
+typed auxiliary artifact a canonical Task-owned archive/retirement lifecycle.
+It preserves all object/raw/index/working variants and the original source,
+branch, card and historical outcomes; it does not certify the private head or
+reinterpret retained-unknown effects. The maintenance child and full recoverable
+archive precede handle-bound unlink under fresh Task/source/borrower/installation
+authority. No ordinary Complete/Delete bypass or automatic WIP/transport/package
+discovery follows. Unclassified or unfinished work remains KEEP.
+
 ## Current corrected candidates and historical release facts (2026-10-14)
 
 A new candidate is admitted from the exact CURRENT normally accepted results.
@@ -4344,3 +4354,21 @@ copy or alternates. The existing maintenance owner records the restored physical
 custody without rewriting the original archive or consumer receipt. Foreign or
 changed destinations refuse. Frozen verification and complete test inventory
 readback follow restoration, before recovery CAS and publication admission.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.

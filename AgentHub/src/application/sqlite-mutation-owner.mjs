@@ -43,7 +43,7 @@ const TASK_MUTATIONS = new Set([
 const TASK_MANAGED_EFFECTS = new Set(["deliverChecklistEvents"]);
 
 const TASK_READS = new Set([
-  "task", "list", "pendingTriage", "orderedColumnIds", "notesComment", "claimedTaskForTurn",
+  "task", "list", "retentionTasks", "pendingTriage", "orderedColumnIds", "notesComment", "claimedTaskForTurn",
   "claimBindingForOperation",
   "lifecycleTransition", "lifecycleOutcome", "releaseTasks", "captureEnabled", "mutationDiagnostics", "close",
   "selectedCompositionForRelease",

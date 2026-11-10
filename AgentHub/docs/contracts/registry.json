@@ -316,7 +316,17 @@
         "docs/decisions/ADR-HUB-385-retired-generation-source-custody.md",
         "src/infrastructure/filesystem/release-selected-repository-retention.mjs",
         "tests/infrastructure/filesystem/release-selected-repository-retention.test.mjs",
-        "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md"
+        "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md",
+        "src/infrastructure/filesystem/task-git-artifact-retention.mjs",
+        "src/infrastructure/persistence/task-artifact-custody-evidence.mjs",
+        "tests/infrastructure/filesystem/task-git-artifact-retention.test.mjs",
+        "tests/infrastructure/persistence/task-artifact-custody-evidence.test.mjs",
+        "docs/decisions/ADR-HUB-425-task-git-artifact-retirement.md",
+      "docs/decisions/ADR-HUB-425-explicit-consumable-disposal.md",
+      "src/infrastructure/filesystem/technical-artifact-disposal.mjs",
+      "src/infrastructure/filesystem/technical-disposal-live-set.mjs",
+      "src/infrastructure/process/technical-disposal-processes.mjs",
+      "tests/infrastructure/filesystem/technical-artifact-disposal.test.mjs"
       ]
     },
     {
@@ -414,7 +424,17 @@
         "tests/infrastructure/filesystem/selected-git-bundle.test.mjs",
         "src/infrastructure/filesystem/release-selected-repository-retention.mjs",
         "tests/infrastructure/filesystem/release-selected-repository-retention.test.mjs",
-        "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md"
+        "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md",
+        "src/infrastructure/filesystem/task-git-artifact-retention.mjs",
+        "src/infrastructure/persistence/task-artifact-custody-evidence.mjs",
+        "tests/infrastructure/filesystem/task-git-artifact-retention.test.mjs",
+        "tests/infrastructure/persistence/task-artifact-custody-evidence.test.mjs",
+        "docs/decisions/ADR-HUB-425-task-git-artifact-retirement.md",
+      "docs/decisions/ADR-HUB-425-explicit-consumable-disposal.md",
+      "src/infrastructure/filesystem/technical-artifact-disposal.mjs",
+      "src/infrastructure/filesystem/technical-disposal-live-set.mjs",
+      "src/infrastructure/process/technical-disposal-processes.mjs",
+      "tests/infrastructure/filesystem/technical-artifact-disposal.test.mjs"
       ]
     },
     {
@@ -670,7 +690,17 @@
         "tests/infrastructure/filesystem/release-selected-repository-retention.test.mjs",
         "docs/decisions/ADR-HUB-425-selected-technical-repository-retirement.md",
         "src/domain/task-cleanup-confirmation.mjs",
-        "tests/application/hub-mcp-cleanup-confirmation.test.mjs"
+        "tests/application/hub-mcp-cleanup-confirmation.test.mjs",
+        "src/infrastructure/filesystem/task-git-artifact-retention.mjs",
+        "src/infrastructure/persistence/task-artifact-custody-evidence.mjs",
+        "tests/infrastructure/filesystem/task-git-artifact-retention.test.mjs",
+        "tests/infrastructure/persistence/task-artifact-custody-evidence.test.mjs",
+        "docs/decisions/ADR-HUB-425-task-git-artifact-retirement.md",
+      "docs/decisions/ADR-HUB-425-explicit-consumable-disposal.md",
+      "src/infrastructure/filesystem/technical-artifact-disposal.mjs",
+      "src/infrastructure/filesystem/technical-disposal-live-set.mjs",
+      "src/infrastructure/process/technical-disposal-processes.mjs",
+      "tests/infrastructure/filesystem/technical-artifact-disposal.test.mjs"
       ]
     },
     {
@@ -746,7 +776,17 @@
         "src/interfaces/mcp/release-api-host.mjs",
         "tests/interfaces/mcp/external-release-client.test.mjs",
         "src/domain/task-cleanup-confirmation.mjs",
-        "tests/application/hub-mcp-cleanup-confirmation.test.mjs"
+        "tests/application/hub-mcp-cleanup-confirmation.test.mjs",
+        "src/infrastructure/filesystem/task-git-artifact-retention.mjs",
+        "src/infrastructure/persistence/task-artifact-custody-evidence.mjs",
+        "tests/infrastructure/filesystem/task-git-artifact-retention.test.mjs",
+        "tests/infrastructure/persistence/task-artifact-custody-evidence.test.mjs",
+        "docs/decisions/ADR-HUB-425-task-git-artifact-retirement.md",
+      "docs/decisions/ADR-HUB-425-explicit-consumable-disposal.md",
+      "src/infrastructure/filesystem/technical-artifact-disposal.mjs",
+      "src/infrastructure/filesystem/technical-disposal-live-set.mjs",
+      "src/infrastructure/process/technical-disposal-processes.mjs",
+      "tests/infrastructure/filesystem/technical-artifact-disposal.test.mjs"
       ]
     },
     {

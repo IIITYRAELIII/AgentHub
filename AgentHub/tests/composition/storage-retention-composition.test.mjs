@@ -25,7 +25,13 @@ test("every installed user's startup schedules deferred ready work and periodic 
     taskBoard: {}, taskGitWorkspaces: { recordTiming: () => {}, storageRetentionOwner: () => ({ id: "test-owner",
       list: async () => { listed++; return { items: [], done: true }; },
       preview: async () => { throw new Error("no candidate"); }, prune: async () => { throw new Error("no candidate"); },
-      reconcile: async () => { throw new Error("no intent"); } }) },
+      reconcile: async () => { throw new Error("no intent"); } }),
+      artifactRetentionOwner: options => {
+        assert.equal(options.store, store);
+        return { id: "task-git-artifact", reconcileInBackground: false,
+          list: async () => ({ items: [], done: true }), preview: async () => { throw Error("explicit artifact input required"); },
+          prune: async () => { throw Error("explicit artifact input required"); }, reconcile: async () => { throw Error("explicit artifact input required"); } };
+      } },
     releaseGitWorkspaces: { storageRetentionOwner: () => ({ id: "release-generation-transport",
       list: async () => ({ items: [], done: true }), preview: async () => { throw new Error("no candidate"); },
       prune: async () => { throw new Error("no candidate"); }, reconcile: async () => { throw new Error("no intent"); } }),
