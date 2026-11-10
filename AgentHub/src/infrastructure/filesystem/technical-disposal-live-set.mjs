@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
+import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 import { nativePhysicalIdentity } from "./native-capture-inventory.mjs";
 import { readRuntimeManifest, readRuntimePointer } from "./runtime-installation-custody.mjs";
 
@@ -40,6 +41,28 @@ async function plainDirectory(root) {
   const resolved = await realpath(root);
   if (resolved.toLowerCase() !== path.resolve(root).toLowerCase()) throw Error("Live dependency has redirected ancestor");
   return nativePhysicalIdentity(info);
+}
+
+async function preparedCheckpoint(dataDir, projectRoot) {
+  const metadata = path.join(dataDir, "release-repositories", taskRepositoryKey(projectRoot));
+  const file = path.join(metadata, "checkpoint.json"), before = await lstat(file, { bigint: true }).catch(missing);
+  if (!before) return { file, binding: null };
+  if (!before.isFile() || before.isSymbolicLink() || before.size > 1024n * 1024n
+    || (await realpath(file)).toLowerCase() !== path.resolve(file).toLowerCase()) throw Error("Prepared release checkpoint redirected");
+  const raw = await readFile(file), after = await lstat(file, { bigint: true });
+  const keys = ["dev", "ino", "birthtimeNs", "mtimeNs", "ctimeNs", "size", "nlink"];
+  if (keys.some(key => before[key] !== after[key]) || !Buffer.from(raw.toString("utf8")).equals(raw)) {
+    throw Error("Prepared release checkpoint changed");
+  }
+  const value = JSON.parse(raw);
+  if (!["prepared", "frozen"].includes(value.phase)) return { file, binding: null };
+  if (value.schemaVersion !== 2 || value.compositionPolicy !== "main-selected-git-merge-v1"
+    || !/^[a-f0-9]{64}$/u.test(value.manifestHash ?? "")
+    || value.manifestFile != null && !path.isAbsolute(value.manifestFile)) throw Error("Prepared release checkpoint unavailable");
+  return { file, metadata, binding: { checkpointSha256: hash(raw),
+    checkpointIdentity: Object.fromEntries(keys.map(key => [key, String(before[key])])),
+    manifestFile: value.manifestFile ?? path.join(metadata, "evidence", value.manifestHash + ".json"),
+    manifestHash: value.manifestHash } };
 }
 
 // Only canonical roots and their Git metadata/alternates are read. Old audit
@@ -84,6 +107,22 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
       roots.push({ path: resolved, kind: await lstat(path.join(resolved, "current.json")).catch(missing) ? "installation" : "user-data", reason: "local-user-data" });
     }
   }
+  // The current prepared workspace is one live unit, including metadata
+  // siblings. Discover it from already-live canonical sources, never from old
+  // audit payloads or a historical copy's self-declared checkpoint.
+  const prepared = new Map();
+  const addPrepared = async (projectRoot, destination) => {
+    const key = taskRepositoryKey(projectRoot);
+    if (prepared.has(key)) return;
+    const value = await preparedCheckpoint(dataDir, projectRoot); prepared.set(key, { projectRoot, ...value });
+    if (!value.binding) return;
+    for (const [file, kind] of [[path.join(value.metadata, "repository"), "git-source"],
+      [value.file, "directory"], [path.join(value.metadata, "native-preparation.json"), "directory"],
+      [path.join(value.metadata, "evidence"), "directory"], [value.binding.manifestFile, "directory"]]) {
+      destination.push({ path: file, kind, reason: "active-prepared-release", preparedReference: value.binding });
+    }
+  };
+  for (const item of [...roots]) if (item.kind === "git-source") await addPrepared(item.path, roots);
   const visited = new Set(), records = [];
   const check = root => {
     if (disposalContains(target, root) || disposalContains(root, target)) throw Error("Disposal group intersects live dependency: " + root);
@@ -122,6 +161,12 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
     check(item.path);
     const info = await lstat(item.path, { bigint: true }).catch(missing);
     if (!info) {
+      // The live reference remains protected while its canonical owner repairs
+      // a missing derivative; unrelated obsolete groups can still be checked.
+      if (item.preparedReference) {
+        records.push({ path: item.path, absent: true, reason: item.reason, preparedReference: item.preparedReference });
+        continue;
+      }
       // A known not-yet-created open Task remains protected by its path.
       if (["open-task", "canonical-claim-custody", "canonical-dev", "canonical-source", "local-user-data"].includes(item.reason)) continue;
       throw Error("Declared live dependency absent: " + item.path);
@@ -151,9 +196,11 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
         if (!/^[^\r\n]+\r?\n?$/u.test(common)) throw Error("Live Git common marker malformed");
         git = path.resolve(git, common.trim()); await plainDirectory(git); check(git);
       }
+      await addPrepared(cursor, uniqueRoots);
       pending.push(path.join(git, "objects"));
     }
-    records.push({ path: item.path, identity: nativePhysicalIdentity(info), reason: item.reason });
+    records.push({ path: item.path, identity: nativePhysicalIdentity(info), reason: item.reason,
+      ...(item.preparedReference ? { preparedReference: item.preparedReference } : {}) });
   }
   while (pending.length) {
     const root = pending.shift(), resolved = await realpath(root), key = resolved.toLowerCase();
@@ -168,6 +215,10 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
     const raw = info ? await readFile(alternate, "utf8") : null;
     if (raw !== null) for (const line of raw.split(/\r?\n/u).filter(Boolean)) pending.push(path.resolve(root, line));
     records.push({ path: resolved, identity, alternatesSha256: raw === null ? null : hash(raw) });
+  }
+  for (const value of prepared.values()) {
+    const current = await preparedCheckpoint(dataDir, value.projectRoot);
+    if (JSON.stringify(current.binding) !== JSON.stringify(value.binding)) throw Error("Prepared release references changed during disposal proof");
   }
   return { inputSha256: liveSet.sha256, dependenciesSha256: hash(JSON.stringify(records)), liveRoots: records.length,
     ...(includeDependencies ? { dependencies: records } : {}) };
