@@ -240,3 +240,13 @@ test("explicit whole ignored-WIP and nested obsolete-audit groups have only the 
   }
   assert.equal(f.stats().calls, 0);
 });
+
+test("redirected derivative-plan directory refuses before metadata write or native effect", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), input = await f.admit(), outside = path.join(f.root, "outside-proof-owner");
+  await mkdir(outside);
+  await symlink(outside, path.join(f.dataDir, "native-git-objects"), "junction");
+  const result = await f.owner.prune(input);
+  assert.equal(result.status, "unknown"); assert.match(result.reason, /proof directory redirected/u);
+  assert.deepEqual(await readdir(outside), []); assert.equal(f.stats().calls, 0);
+  assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalIntent, undefined);
+});

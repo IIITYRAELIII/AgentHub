@@ -142,7 +142,16 @@ export class TechnicalArtifactDisposal {
     return this.#owned(input.candidate, async owned => {
       if (!equal(owned.authority, input.binding.authority)) throw Error("Technical disposal live proof changed");
       const directory = path.join(this.dataDir, "native-git-objects", "proofs");
+      // Do not even create a derivative proof through an existing redirected
+      // ancestor. This is an owned metadata write, not an arbitrary file sink.
+      for (let cursor = directory;;) {
+        const info = await lstat(cursor).catch(missing);
+        if (info && (!info.isDirectory() || info.isSymbolicLink()
+          || (await realpath(cursor)).toLowerCase() !== path.resolve(cursor).toLowerCase())) throw Error("Disposal proof directory redirected");
+        const parent = path.dirname(cursor); if (parent === cursor) break; cursor = parent;
+      }
       await mkdir(directory, { recursive: true });
+      if ((await realpath(directory)).toLowerCase() !== path.resolve(directory).toLowerCase()) throw Error("Disposal proof directory changed");
       const file = path.join(directory, input.binding.inventorySha256 + ".disposal.json");
       let plan, bytes;
       if (row.metadata.technicalDisposalIntent) {
