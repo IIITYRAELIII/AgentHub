@@ -17,6 +17,8 @@ import { ProviderTaskCatalogBuilder } from "../../../src/providers/provider-task
 import { CodexSparkTaskClassifier } from "../../../src/providers/codex/codex-spark-task-classifier.mjs";
 import {
   isTaskBoardMutationOwner,
+  taskReadMethods,
+  taskMutationMethods,
   isWorkspaceCatalogMutationOwner,
 } from "../../../src/application/sqlite-mutation-owner.mjs";
 import { createPersistenceMutationCapabilities } from "../../../src/composition/persistence-mutation-composition.mjs";
@@ -507,4 +509,32 @@ test("ordinary SQL owner still rejects an asynchronous callback", async (context
     /Task SQL mutation must remain synchronous/u);
   const task = await rawTasks.runMutation(() => rawTasks.create({ text: "Later valid mutation", triageStatus: "disabled" }));
   assert.equal(rawTasks.task(task.id).title, "Later valid mutation");
+});
+
+
+test("retention census crosses the real production Task owner as a read without SQL mutation", async (context) => {
+  const { databaseFile, rawTasks, taskOwner, taskBoard, workspace } = await fixture(context);
+  const task = await taskBoard.create({ text: "Consumable owner census", source: "test", bucket: "workspace", workspaceId: workspace.id });
+  await taskBoard.recordTaskGitReference({ taskId: task.id, projectRoot: path.resolve("D:/repo"), branch: "HUB-425",
+    resultSnapshot: { repoRoot: path.resolve("D:/repo"), tree: "a".repeat(40) } });
+  const observer = new DatabaseSync(databaseFile, { readOnly: true });
+  observer.exec("PRAGMA query_only=ON");
+  try {
+    const version = observer.prepare("PRAGMA data_version").get();
+    const saved = observer.prepare("SELECT * FROM hub_board_tasks ORDER BY id").all();
+    const references = observer.prepare("SELECT * FROM hub_task_git_references ORDER BY task_id,project_root").all();
+    rawTasks.runMutation = () => assert.fail("Retention census must not queue SQL writes");
+    rawTasks.list = () => assert.fail("Retention census must not hydrate full cards/history");
+    assert.equal(isTaskBoardMutationOwner(taskBoard.store), true);
+    const rows = taskBoard.retentionTasks();
+    assert.equal(taskReadMethods.includes("retentionTasks"), true);
+    assert.equal(taskMutationMethods.includes("retentionTasks"), false);
+    assert.deepEqual(rows, [{ id: task.id, status: "open", workflowStatus: "new", completedAt: null,
+      gitReferences: [{ projectRoot: path.resolve("D:/repo"), branch: "HUB-425", resultCommit: "a".repeat(40) }] }]);
+    assert.deepEqual(observer.prepare("PRAGMA data_version").get(), version);
+    assert.deepEqual(observer.prepare("SELECT * FROM hub_board_tasks ORDER BY id").all(), saved);
+    assert.deepEqual(observer.prepare("SELECT * FROM hub_task_git_references ORDER BY task_id,project_root").all(), references);
+    assert.throws(() => taskOwner.databaseFile, /not classified for production access/u);
+    assert.equal(taskOwner.runMutation, undefined);
+  } finally { observer.close(); }
 });
