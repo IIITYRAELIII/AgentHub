@@ -249,6 +249,10 @@ export class TaskGitArtifactRetention {
   }
 
   async preview({ candidate }) {
+    if (candidate?.kind === "explicit-technical-artifact-disposal-v1") {
+      if (!this.disposal) return retained("technical-disposal-owner-unavailable");
+      return this.disposal.preview({ candidate });
+    }
     try { return await this.#owned(candidate, async owned => {
       const preview = await this.#preview(owned);
       return { status: preview.status, binding: preview.binding };
@@ -345,6 +349,10 @@ export class TaskGitArtifactRetention {
   }
 
   async prune(input) {
+    if (input.candidate?.kind === "explicit-technical-artifact-disposal-v1") {
+      if (!this.disposal) return { status: "unknown", reason: "technical-disposal-owner-unavailable" };
+      return this.disposal.prune(input);
+    }
     try {
       const result = await withTaskOperationTiming({ operationId: input.operationId,
         record: this.recordTiming }, () => this.#effect(input));

@@ -30,7 +30,7 @@ const script = [
   "    $reply=@{kind='result';nonce=$init.nonce;sequence=$sequence}",
   "    if ($init.kind -eq 'capture') {",
   "      $b=ConvertFrom-Json ([string]$r.capture);$enteredCapture=$true",
-  "      $reply.native=[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)",
+  "      if ($b.explicitDisposal -eq $true) {$reply.native=[AgentHubSealedNativeCapture]::DisposeConsumable([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)} else {$reply.native=[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)}",
   "      $reply.timings=[AgentHubSealedNativeCapture]::LastRetirementTimings()",
   "    } else {",
   "      $b=ConvertFrom-Json ([string]$r.binding)",
@@ -205,7 +205,7 @@ function executeScopedRetirement(kind, source, executable, environment, validate
   if (scope.closing) return Promise.reject(Error("sealed-runtime-producer-closed"));
   if (scope.busy) return Promise.reject(Error("sealed-runtime-concurrent-batch-refused"));
   const capture = kind === "capture" ? JSON.parse(environment.AGENT_HUB_CAPTURE_INPUT) : null;
-  const key = kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256])
+  const key = kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256, capture.explicitDisposal === true])
     : JSON.stringify([kind, environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, environment.AGENT_HUB_RUNTIME_RETIRE_BINDING]);
   if (scope.failedKeys.has(key)) return Promise.reject(scope.failedKeys.get(key));
   let producer = scope.producers.get(kind);

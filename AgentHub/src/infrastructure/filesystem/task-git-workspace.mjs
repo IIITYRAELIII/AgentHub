@@ -28,6 +28,8 @@ import { OwnedNativeObjectStore, nativeObjectStorageDescriptor } from "./owned-n
 import { MaintenanceOperationStore } from "../persistence/maintenance-operation-store.mjs";
 import { nativeCaptureRetirementEvidence } from "../persistence/native-capture-retirement-evidence.mjs";
 import { TaskGitArtifactRetention } from "./task-git-artifact-retention.mjs";
+import { TechnicalArtifactDisposal } from "./technical-artifact-disposal.mjs";
+import { assertTechnicalGroupProcessQuiescent } from "../process/technical-disposal-processes.mjs";
 import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
 import { withRuntimeInstallationLease } from "./runtime-installation-custody.mjs";
 import { installedNativeHistoryBaseline, assertInstalledLocalSourceBaseline,
@@ -1467,7 +1469,7 @@ export class TaskGitWorkspaceService {
   artifactRetentionOwner({ taskBoard, isStopping, readGeneration, store } = {}) {
     this.#assertAvailable("artifactRetentionOwner");
     const runtimeRoot = path.dirname(this.dataDir);
-    return new TaskGitArtifactRetention({ dataDir: this.dataDir, taskBoard, store, isStopping,
+    const owner = new TaskGitArtifactRetention({ dataDir: this.dataDir, taskBoard, store, isStopping,
       recordTiming: this.recordTiming, readClaimCustodyNamespace: id => this.readClaimCustodyNamespace(id),
       assertSourceUnpinned: repository => assertNativeCaptureNotSourcePinned(runtimeRoot, repository, { readGeneration }),
       withOwnedArtifact: (candidate, action) => this.withTaskLocks([candidate.taskId], taskLease => {
@@ -1487,6 +1489,32 @@ export class TaskGitWorkspaceService {
           }));
       }, { timeoutMs: 250 }),
     });
+    owner.disposal = new TechnicalArtifactDisposal({ dataDir: this.dataDir,
+      taskBoard: { list: () => taskBoard.retentionTasks() }, store: owner.store, isStopping,
+      recordTiming: this.recordTiming, readClaimCustodyNamespace: id => this.readClaimCustodyNamespace(id),
+      assertSourceUnpinned: root => assertNativeCaptureNotSourcePinned(runtimeRoot, root, { readGeneration }),
+      withOwnedGroup: (candidate, target, action) => {
+        const consume = taskLease => this.withNativeRepositoryOwner({ sourceRoot: candidate.repositoryRoot, repositoryRoot: target }, scope =>
+          withRuntimeInstallationLease(runtimeRoot, installation => action({
+            lease: { assertOwned: async () => {
+              await taskLease?.assertOwned(); await scope.lease.assertOwned(); await installation.assertOwned();
+            } },
+            assertQuiescent: async () => {
+              await this.#assertRepositoryProcessTreeClear(target);
+              await assertTechnicalGroupProcessQuiescent(target);
+            },
+            assertOpenCaptureClean: async () => {
+              if (await scope.gitAt(target, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"])) {
+                throw Error("Open Task native copy has uncommitted work");
+              }
+            },
+          })));
+        const relative = path.relative(this.taskWorktreesRoot, target).split(path.sep);
+        return candidate.category === "task-ignored-wip"
+          ? this.withTaskLocks([relative[0]], consume, { timeoutMs: 250 }) : consume(null);
+      },
+    });
+    return owner;
   }
 
   async withTaskLocks(taskIds, operation, { guardTaskId = null, ...options } = {}) {
