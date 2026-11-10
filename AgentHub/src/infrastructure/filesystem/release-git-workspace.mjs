@@ -12,6 +12,9 @@ import { assertPreparationCheckpoint } from "./release-preparation-guard.mjs";
 import { retireSealedNativeCapture } from "./sealed-native-capture.mjs";
 import { inventoryNativeCapture } from "./native-capture-inventory.mjs";
 import { ReleaseGenerationTransportRetention } from "./release-generation-transport-retention.mjs";
+import { ReleaseSelectedRepositoryRetention } from "./release-selected-repository-retention.mjs";
+import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
+import { withRuntimeInstallationLease } from "./runtime-installation-custody.mjs";
 import { createSelectedGitBundle } from "./selected-git-bundle.mjs";
 import { runOwnedGit, TaskGitWorkspaceService } from "./task-git-workspace.mjs";
 import { readOwnGitPublicationOrigin } from "../persistence/release-operation-store.mjs";
@@ -830,6 +833,34 @@ export class ReleaseGitWorkspaceService {
         await lease.assertOwned();
         return result;
       } });
+  }
+
+  selectedRepositoryRetentionOwner({ taskBoard, readGeneration, recordTiming, store, isStopping } = {}) {
+    this.#assertAvailable("selectedRepositoryRetentionOwner");
+    const runtimeRoot = path.dirname(this.dataDir);
+    return new ReleaseSelectedRepositoryRetention({ dataDir: this.dataDir, taskBoard, readGeneration, recordTiming, store, isStopping,
+      readOriginal: id => this.#readPreparationOriginal(id),
+      assertSourceUnpinned: repository => assertNativeCaptureNotSourcePinned(runtimeRoot, repository, { readGeneration }),
+      withOwnedRepository: (candidate, taskIds, action) => this.#repositoryOwner.withTaskLocks(taskIds, taskLease => {
+        const layout = this.#layout(canonicalPath(candidate.repositoryRoot));
+        if (layout.repositoryKey !== candidate.repositoryKey) throw Error("Selected repository owner key changed");
+        return this.#repositoryOwner.withNativeRepositoryOwner({ sourceRoot: candidate.repositoryRoot,
+          repositoryRoot: layout.releaseRoot }, scope => withInterprocessLocks([
+          path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`),
+        ], releaseLease => withRuntimeInstallationLease(runtimeRoot, installation => {
+            const lease = { ...scope.lease, assertOwned: async () => {
+              await taskLease.assertOwned(); await scope.lease.assertOwned();
+              await releaseLease.assertOwned(); await installation.assertOwned();
+            } };
+            const objects = this.#repositoryOwner.createNativeObjectStore({ sourceRoot: candidate.repositoryRoot, lease, store });
+            return withPreparationGitIsolation(this.dataDir, () => action({ lease, objects,
+              git: (args, options = {}) => scope.gitAt(path.join(this.releaseRepositoriesRoot,
+                candidate.repositoryKey, "native-merges", candidate.captureId, "repository"),
+              ["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args], options),
+            }), lease, objects);
+        }), { timeoutMs: 250 }));
+      }, { timeoutMs: 250 }),
+    });
   }
 
   async assertPrimaryInvariant(projectRoot, { phase = "release" } = {}) {

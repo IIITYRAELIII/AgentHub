@@ -31,6 +31,11 @@ export function createStorageRetentionComposition({ config, store, taskBoard, ta
       releaseGitWorkspaces.storageRetentionOwner({
         readGeneration: (id, generation) => releaseOperations.retentionGeneration(id, generation),
         isStopping: () => isStopping() || readBusy(),
+      }),
+      releaseGitWorkspaces.selectedRepositoryRetentionOwner({ taskBoard, store,
+        recordTiming: taskGitWorkspaces.recordTiming,
+        readGeneration: (id, generation) => releaseOperations.retentionGeneration(id, generation),
+        isStopping: () => isStopping() || readBusy(),
       })],
     readContext: () => ({ ready: readReady(), busy: readBusy(), releaseId: environment.AGENT_HUB_RELEASE_ID, isolated: false }),
     withLease: fn => withStorageRetentionLease(config.dataDir, fn),
