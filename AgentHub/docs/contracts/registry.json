@@ -194,6 +194,9 @@
       "title": "Restart and maintenance recovery",
       "document": "RST-001-restart-recovery.md",
       "paths": [
+        "tests/runtime/test-contour-manual-lock.test.mjs",
+        "tests/runtime/owner-runtime-lifecycle-queue.test.mjs",
+        "tests/helpers/owner-runtime-lifecycle.fixture.mjs",
         "src/infrastructure/process/public-runtime-installer.mjs",
         "tests/infrastructure/process/public-runtime-installer-owner.test.mjs",
         "docs/decisions/ADR-HUB-409-startup-journal-work.md",
