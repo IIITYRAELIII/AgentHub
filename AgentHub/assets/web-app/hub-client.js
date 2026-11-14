@@ -4707,10 +4707,28 @@ agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async (
   await control("resolve-approval", { key: id, decision, ...(answers ? { answers } : {}) });
   applySnapshot(await control("snapshot"));
 }));
-agentHub.on("queue:remove", ({ id }) => runAction(async () => {
+agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () => {
   const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
     ?? [...outgoingByTask.values()].flatMap(messages => [...messages.values()])
       .find(item => item.itemId === id || item.id === id);
+  const local = [...(outgoingByTask.get(taskIdValue)?.values() ?? [])].find((message) => (
+    message.id === id || `local:${message.clientUserMessageId}` === id || message.itemId === id
+  ));
+  const cancellationTaskId = deferred
+    ? taskId(deferred.provider, deferred.threadId, deferred.streamId) : taskIdValue;
+  const cancellationClientId = String(deferred?.clientUserMessageId ?? local?.clientUserMessageId ?? "");
+  const messages = outgoingByTask.get(cancellationTaskId);
+  if (messages?.has(cancellationClientId)) {
+    // An old queue projection may outlive its canonical transfer/cancellation.
+    // Let the existing receipt owner settle it before another server command.
+    applyMessageReceipts(lastSnapshot);
+    if (!messages.has(cancellationClientId)) {
+      renderTaskQueue(cancellationTaskId);
+      renderTaskMessages(cancellationTaskId);
+      agentHub.toast("Сообщение уже отменено");
+      return;
+    }
+  }
   const clientUserMessageId = String(deferred?.clientUserMessageId ?? "");
   // Keep this intent's diagnostic UUID through transport/ACK, independently
   // of the addressed message's opaque business idempotency identity.
