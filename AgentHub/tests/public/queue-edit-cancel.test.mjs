@@ -144,6 +144,8 @@ test("edit and accepted resend keep the cancelled original retired on cached rec
       await mkdir(process.env.AGENT_HUB_QUEUE_EDIT_QA_DIR, { recursive: true });
       for (const width of [1366, 390]) {
         await page.setViewportSize({ width, height: 900 });
+        if (width < 600) await page.locator("[data-mobile-button='chat']").click();
+        await page.locator("[data-chat-pane]").waitFor({ state: "visible" });
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QUEUE_EDIT_QA_DIR, `edit-send-${width}.png`) });
       }
     }
