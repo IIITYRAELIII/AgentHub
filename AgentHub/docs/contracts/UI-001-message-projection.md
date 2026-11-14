@@ -102,6 +102,11 @@ navigation. Legacy citations already bound to shortened content are not rewritte
   Unknown receipts and unrelated drafts remain intact. Focused history preserves
   its supplied client ID. Queue retirement tracing contains only those identities,
   never message text, attachment contents or transport secrets.
+- A cancel action first reconciles a retained local queue card through the same
+  exact receipt owner. If that owner proves the original already cancelled,
+  the stale card retires without another cancellation command. An unknown or
+  foreign receipt cannot certify cancellation; ordinary live queue cancellation
+  still crosses the existing server owner.
 - Provider entities use `provider + threadId + turnId`; items additionally use
   `itemId + role`.
 - `clientUserMessageId` is the sole Hub ownership signal for a user message.
