@@ -735,6 +735,16 @@ function nonEmptyAttachmentPatch(values) {
   return attachments.length ? { attachments } : {};
 }
 
+function retireAcceptedOutgoingQueue(message) {
+  if (message?.providerAccepted !== true || !String(message.turnId ?? "").trim()) return;
+  const clientId = String(message.clientUserMessageId ?? "").trim();
+  const optimistic = optimisticDeferredClientUserMessageIds.delete(clientId);
+  const deferred = deferredClientUserMessageIds.delete(clientId);
+  if (optimistic || deferred) commandTrace.record("ui-snapshot", "accepted-queue-retired", 0, clientId, {
+    provider: message.provider, threadId: message.threadId, streamId: message.streamId, turnId: message.turnId,
+  });
+}
+
 function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
   const resolvedTaskId = outgoingTaskId(outgoingByTask, clientUserMessageId, taskIdValue);
   if (!resolvedTaskId) return "";
@@ -745,6 +755,7 @@ function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
   Object.assign(message, patch.projectionState && absorbingProjection
     ? window.AgentHubMessageProjection.reduceProjectionEntity(message, { ...message, ...patch })
     : patch);
+  retireAcceptedOutgoingQueue(message);
   if (patch.projectionAuthority === "canonical" || ["accepted", "rejected"].includes(patch.deliveryState)) {
     queueMicrotask(() => window.AgentHubPruneComposerFiles?.());
   }
@@ -1020,15 +1031,32 @@ function applyMessageReceipts(snapshot) {
     const clientUserMessageId = String(receipt?.clientUserMessageId ?? "").trim();
     const provider = String(receipt?.provider ?? "").trim();
     const threadId = String(receipt?.threadId ?? "").trim();
-    const stableTaskId = exactSnapshotTaskId(receipt, snapshot?.tasks);
+    let stableTaskId = exactSnapshotTaskId(receipt, snapshot?.tasks);
+    const receiptStreamId = String(receipt?.streamId ?? "").trim();
+    if (!stableTaskId && receiptStreamId) {
+      // A rotated source Thread may leave the bounded snapshot. Its receipt
+      // can reconcile an already-owned occurrence, not restore a guessed one.
+      const local = outgoingByTask.get(receiptStreamId)?.get(clientUserMessageId);
+      const streamExists = (snapshot?.tasks ?? []).some((task) => (
+        String(task.streamId ?? "").trim() === receiptStreamId
+      ));
+      if (streamExists && local?.provider === provider && local?.threadId === threadId
+        && (!local.streamId || local.streamId === receiptStreamId)) stableTaskId = receiptStreamId;
+    }
     if (!clientUserMessageId || !stableTaskId) continue;
     const matchedTask = snapshot.tasks.find((task) => (
       conversationTaskId(task, snapshot.tasks) === stableTaskId
       && task.provider === provider && task.threadId === threadId
     ));
-    const streamId = String(matchedTask?.streamId ?? "").trim();
+    const streamId = String(matchedTask?.streamId ?? receiptStreamId).trim();
+    const localTaskId = outgoingTaskId(outgoingByTask, clientUserMessageId, stableTaskId);
+    const local = outgoingByTask.get(localTaskId)?.get(clientUserMessageId);
+    if (local && (localTaskId !== stableTaskId || local.provider !== provider
+      || (local.streamId && local.streamId !== streamId))) continue;
     const projection = queueHistoryReceiptProjection(receipt);
     if (!projection.ownsDeferredQueue) {
+      retireAcceptedOutgoingQueue({ clientUserMessageId, provider, threadId, streamId,
+        providerAccepted: projection.providerAccepted, turnId: receipt.turnId });
       optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
       deferredClientUserMessageIds.delete(clientUserMessageId);
     }
@@ -2504,7 +2532,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       ...observeStreamRotations(previousTasks, snapshot.tasks),
       ...syncActiveMaintenanceMessages(representativeTasks),
     ]);
-    if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts) applyMessageReceipts(snapshot);
+    if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts
+      || snapshot.tasks !== previousSnapshot?.tasks
+      || optimisticDeferredClientUserMessageIds.size) applyMessageReceipts(snapshot);
     const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
       snapshot.deferredInputs,
       snapshot.messageReceipts,
@@ -2515,6 +2545,10 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     );
     activeRunClientUserMessageIds = nextActiveRunClientUserMessageIds;
     for (const clientUserMessageId of optimisticDeferredClientUserMessageIds) {
+      for (const messages of outgoingByTask.values()) {
+        const message = messages.get(clientUserMessageId);
+        if (message) retireAcceptedOutgoingQueue(message);
+      }
       if (
         serverDeferredClientUserMessageIds.has(clientUserMessageId)
         || activeRunClientUserMessageIds.has(clientUserMessageId)
@@ -2843,6 +2877,7 @@ function historyMessages(history, focusedTurn = null) {
         sourceAlias: String(message.sourceAlias ?? ""),
         semanticSlot: String(message.semanticSlot ?? ""),
         pinEligible: message.pinEligible === true,
+        clientUserMessageId: String(message.clientUserMessageId ?? ""),
         role: message.role,
         ...(message.kind ? { kind: message.kind } : {}),
         ...(message.origin ? { origin: message.origin } : {}),

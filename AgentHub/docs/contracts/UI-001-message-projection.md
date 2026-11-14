@@ -93,6 +93,15 @@ navigation. Legacy citations already bound to shortened content are not rewritte
 
 - Optimistic, queued, active and historical forms of one command are one entity
   keyed by `clientUserMessageId`, not separately appendable cards.
+- Exact provider acceptance with its original turn retires that command's local
+  optimistic queue membership, including after a cached receipt, Thread rotation
+  or a late intake response. A bounded snapshot may omit the old Thread: an
+  explicitly Stream-bound receipt may reconcile only an already-owned occurrence
+  with the same provider, source Thread and client ID while that Stream exists.
+  It cannot create an old occurrence or modify another Stream's local command.
+  Unknown receipts and unrelated drafts remain intact. Focused history preserves
+  its supplied client ID. Queue retirement tracing contains only those identities,
+  never message text, attachment contents or transport secrets.
 - Provider entities use `provider + threadId + turnId`; items additionally use
   `itemId + role`.
 - `clientUserMessageId` is the sole Hub ownership signal for a user message.

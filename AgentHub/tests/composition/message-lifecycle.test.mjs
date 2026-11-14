@@ -4130,6 +4130,8 @@ function receiptCardSandbox() {
     ...lifecycle,
     canonicalProjectionState: projection.projectionState,
     Map, Set,
+    outgoingByTask: new Map([["stream-1", outgoing]]),
+    commandTrace: { record() {} },
     optimisticDeferredClientUserMessageIds: new Set(),
     deferredClientUserMessageIds: new Set(),
     exactSnapshotTaskId: () => "stream-1",
@@ -4147,6 +4149,7 @@ function receiptCardSandbox() {
   sandbox.window = sandbox;
   vm.runInContext([
     clientFunctionSource("confirmedCardOrigin", "function restoreImmediateIntakeMessage"),
+    clientFunctionSource("retireAcceptedOutgoingQueue", "function updateOutgoing"),
     clientFunctionSource("applyMessageReceipts", "function rememberSnapshotCompletion"),
   ].join(String.fromCharCode(10)), sandbox);
   return { sandbox, outgoing };
