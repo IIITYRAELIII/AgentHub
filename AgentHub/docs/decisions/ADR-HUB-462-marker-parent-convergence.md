@@ -16,6 +16,11 @@ line endings, order, prefix and suffix. Only whole byte equality supplies proof.
 Whole-parent equality alone, malformed/nested/foreign markers, binary/type/mode
 changes or outside edits gain no credit. Unproved cases use existing hunk,
 compatibility and clean-context checks. Their unconditional parent refusal stays.
+The shortcut is enabled only for an actual owned/bound native resolution, whose
+ordered parents and recorded binding are independently verified. Ordinary
+selected-content replay never enables it: choosing current LEFT there would
+self-certify selected loss. Ordered replay uses the separate additional proof
+below instead.
 Ordered graph, selected content/history, publication and caller identity/CAS
 continue unchanged. No new approval record, writer or release authority exists.
 

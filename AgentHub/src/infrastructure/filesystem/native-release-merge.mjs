@@ -251,11 +251,15 @@ async function markerOnlyParentResult(git, automaticTree, target, file, before, 
   return Buffer.from(parts.join(""), "utf8").equals(rawTarget);
 }
 
-async function changesCleanConflictContext(git, automaticTree, target, file, before, result) {
+async function changesCleanConflictContext(git, automaticTree, target, file, before, result,
+  { boundMarkerResolution = false } = {}) {
   let rawBody;
   try { rawBody = await git(["show", `${automaticTree}:${file}`], { rawOutput: true }); }
   catch { return true; }
-  if (await markerOnlyParentResult(git, automaticTree, target, file, before, result, rawBody)) return false;
+  // A selected-content replay is not an owned conflict resolution. Its current
+  // parent cannot self-certify lost selected code by choosing its own arm.
+  if (boundMarkerResolution
+      && await markerOnlyParentResult(git, automaticTree, target, file, before, result, rawBody)) return false;
   const body = String(rawBody);
   const lines = body.split("\n");
   const start = `<<<<<<< ${before}`, end = `>>>>>>> ${result}`;
@@ -720,7 +724,8 @@ async function verifyMergeStep(git, before, result, target, { storedBinding = nu
   for (const file of new Set([...automatic.keys(), ...resolved.keys()])) {
     if (automatic.get(file) === resolved.get(file)) continue;
     if (!conflicts.has(file)
-        || await changesCleanConflictContext(git, automaticTree, target, file, before, result)) extraPaths.push(file);
+        || await changesCleanConflictContext(git, automaticTree, target, file, before, result,
+          { boundMarkerResolution: ownedResolution || storedBinding != null })) extraPaths.push(file);
   }
   const diff = await git(["diff", "--binary", "--full-index", "--no-renames", automaticTree, tree], { rawOutput: true });
   const binding = { parents: [before, result], commit: target, tree, automaticTree,

@@ -12,6 +12,9 @@ Whole-parent equality alone supplies no proof. Unproved cases continue through
 existing clean-context checks, including the unconditional parent rejection for
 actual off-marker loss. Graph, every selected result, identities and publication
 boundaries remain required; no candidate layout or journal is rewritten.
+The shortcut applies only to actual owned/bound native conflict resolutions
+with independently checked parents and binding. Ordinary selected-content
+replay cannot use its current parent as self-certifying marker authority.
 
 For an ordered replay conflict, structural parent reconstruction alone is
 insufficient. The exact later bound native automatic entry must independently
