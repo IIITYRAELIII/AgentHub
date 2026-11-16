@@ -61,6 +61,18 @@ admission remains immutable and replays that refusal. After authoritative
 terminal readback, an explicitly addressed new continuation may use the same
 release/generation and fresh CAS. This never replaces a pending/UNKNOWN command
 or grants replay authority from a timeout or missing receipt.
+## Generation-zero explicit amendment continuity (ADR-HUB-455)
+
+The existing first-compose continuation also accepts an exact pending/UNKNOWN
+explicit whole-Await test/notes amendment with generation-zero CAS. It must
+retain its original request, full actor, argument hash and RM authority. The
+existing amendment owner requires positive failed first-compose receipts and
+fresh complete prepared/uncaptured-custody proof, repeated inside canonical
+admission. Only its durable same-request amendment completes outer recovery;
+lost replies read that admission without another freeze or replacement request.
+The prior UNKNOWN diagnostic remains retained. Changed, foreign, active,
+partially captured or unproved originals remain refused. Other amendment and
+UNKNOWN families keep their existing requirements.
 
 ## Interrupted first-compose continuation admission
 
