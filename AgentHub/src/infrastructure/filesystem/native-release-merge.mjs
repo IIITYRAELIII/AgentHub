@@ -212,10 +212,51 @@ async function requireUntouchedConflict(git, before, result, conflict) {
 // A conflict belongs to its marker ranges, not to every byte of its file.
 // In particular, replacing that whole file with one parent may discard clean
 // changes made by another selected Task outside the actual conflict.
+// Whole-parent equality is sufficient only after every actual range chooses
+// that parent's complete arm and every automatic outside byte is retained.
+async function markerOnlyParentResult(git, automaticTree, target, file, before, result, rawBody) {
+  if (!/^[a-f0-9]{40}$/u.test(before) || !/^[a-f0-9]{40}$/u.test(result) || before === result
+      || !Buffer.isBuffer(rawBody) || rawBody.includes(0)) return false;
+  const body = rawBody.toString("utf8");
+  if (!Buffer.from(body, "utf8").equals(rawBody)) return false;
+  const [automatic, chosen, left, right] = await Promise.all([automaticTree, target, before, result]
+    .map(commit => metadataEntry(git, commit, file)));
+  const mode = automatic?.split(" ")[0];
+  if (!["100644", "100755"].includes(mode)
+      || [chosen, left, right].some(entry => entry?.split(" ")[0] !== mode)
+      || chosen !== left && chosen !== right) return false;
+  const rawTarget = await git(["show", `${target}:${file}`], { rawOutput: true });
+  if (!Buffer.isBuffer(rawTarget) || rawTarget.includes(0)
+      || !Buffer.from(rawTarget.toString("utf8"), "utf8").equals(rawTarget)) return false;
+  const chooseLeft = chosen === left, parts = [];
+  let offset = 0, outside = 0, armStart = null, separator = null, leftArm = null, ranges = 0;
+  for (const match of body.matchAll(/[^\n]*\n|[^\n]+$/gu)) {
+    const rawLine = match[0], line = rawLine.replace(/\r?\n$/u, ""), after = offset + rawLine.length;
+    if (line === `<<<<<<< ${before}`) {
+      if (armStart !== null) return false;
+      parts.push(body.slice(outside, offset));
+      armStart = after; separator = null; leftArm = null;
+    } else if (line === "=======") {
+      if (armStart === null || separator !== null) return false;
+      leftArm = body.slice(armStart, offset); separator = after;
+    } else if (line === `>>>>>>> ${result}`) {
+      if (armStart === null || separator === null) return false;
+      parts.push(chooseLeft ? leftArm : body.slice(separator, offset));
+      ranges++; outside = after; armStart = null; separator = null;
+    } else if (/^(?:<{7}|={7}|>{7}|\|{7})/u.test(line)) return false;
+    offset = after;
+  }
+  if (armStart !== null || !ranges) return false;
+  parts.push(body.slice(outside));
+  return Buffer.from(parts.join(""), "utf8").equals(rawTarget);
+}
+
 async function changesCleanConflictContext(git, automaticTree, target, file, before, result) {
-  let body;
-  try { body = String(await git(["show", `${automaticTree}:${file}`], { rawOutput: true })); }
+  let rawBody;
+  try { rawBody = await git(["show", `${automaticTree}:${file}`], { rawOutput: true }); }
   catch { return true; }
+  if (await markerOnlyParentResult(git, automaticTree, target, file, before, result, rawBody)) return false;
+  const body = String(rawBody);
   const lines = body.split("\n");
   const start = `<<<<<<< ${before}`, end = `>>>>>>> ${result}`;
   if (!lines.includes(start)) {

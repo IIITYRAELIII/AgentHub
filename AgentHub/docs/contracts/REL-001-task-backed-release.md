@@ -1,5 +1,18 @@
 # REL-001 — Task-backed Workspace release
 
+## Exact marker-only parent convergence (ADR-HUB-462)
+
+Before attributing conflict edits by diff hunks, the native owner may establish
+an exact marker-only result converging to one actual parent. All four entries
+must retain the same regular mode and the automatic/target bytes must be
+NUL-free roundtrip UTF-8. Valid full-OID markers with one separator per complete
+range reconstruct the entire target using that parent's whole arm everywhere;
+all outside bytes, line endings, order, prefix and suffix remain exact.
+Whole-parent equality alone supplies no proof. Unproved cases continue through
+existing clean-context checks, including the unconditional parent rejection for
+actual off-marker loss. Graph, every selected result, identities and publication
+boundaries remain required; no candidate layout or journal is rewritten.
+
 ## Exact retained insertion (ADR-HUB-460)
 
 The existing literal replay proof may also verify one pure insertion independently
