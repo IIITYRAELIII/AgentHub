@@ -9,7 +9,8 @@ import os from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ReleaseOperationPublication } from "../../../src/infrastructure/process/release-operation-publication.mjs";
-import { releaseRecipeModule } from "../../../src/infrastructure/process/release-recipe.mjs";
+import { releaseRecipeModule, verifyCompatibleRecipeExecutor } from "../../../src/infrastructure/process/release-recipe.mjs";
+import { effectiveRecipeExecutor } from "../../../src/domain/release-recipe-authorization.mjs";
 import { ReleaseOperationStore } from "../../../src/infrastructure/persistence/release-operation-store.mjs";
 import { ReleaseOperationService } from "../../../src/application/release-operation-service.mjs";
 import { ReleaseGitWorkspaceService } from "../../../src/infrastructure/filesystem/release-git-workspace.mjs";
@@ -49,17 +50,17 @@ export function createPublicationOwner(options,platform){return{
 };}
 `;
 
-async function fixture(t) {
+async function fixture(t, { body = recipeBody, name = "controlled-project-recipe", version = "1.0.0" } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "ah-recipe-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const toolRoot = path.join(root, "tool"), candidate = path.join(root, "candidate"), executionRoot = path.join(root, "execution");
   for (const directory of [toolRoot, candidate, executionRoot]) await mkdir(directory);
   await writeFile(path.join(candidate, "project.txt"), "controlled game-like project output\n");
   const files = ["package.json", "export-manifest.json", "recipe.mjs"];
-  await writeFile(path.join(toolRoot, "package.json"), JSON.stringify({ name: "controlled-project-recipe", version: "1.0.0", type: "module",
+  await writeFile(path.join(toolRoot, "package.json"), JSON.stringify({ name, version, type: "module",
     releaseRecipe: { apiVersion: 1, module: "recipe.mjs" } }));
   await writeFile(path.join(toolRoot, "export-manifest.json"), JSON.stringify({ apiVersion: 1, files }));
-  await writeFile(path.join(toolRoot, "recipe.mjs"), recipeBody);
+  await writeFile(path.join(toolRoot, "recipe.mjs"), body);
   const rows = [];
   for (const file of [...files].sort()) { const bytes = await readFile(path.join(toolRoot, file)); rows.push({ path: file, bytes: bytes.length, sha256: sha(bytes) }); }
   const pin = sha(JSON.stringify(rows));
@@ -67,6 +68,59 @@ async function fixture(t) {
   const target = { targetId: "project-output", kind: "tiny-project", repositoryRoot: candidate, environment: "controlled-artifact" };
   return { root, toolRoot, candidate, executionRoot, pin, environment, target };
 }
+
+test("compatible executor verification binds package, complete API, recipe policy and immutable old generation", async t => {
+  const original = await fixture(t), replacement = await fixture(t, { version: "1.0.1" });
+  const old = await releaseRecipeModule({ environment: original.environment });
+  const next = await releaseRecipeModule({ environment: replacement.environment });
+  const approvedTargets = [original.target];
+  const operation = { operationId: "same-original", authorization: { approvedTargets,
+    recipe: { ...old.recipe.prepareAuthorization({ approvedTargets }).recipe, executor: old.tool.location } } };
+  const generation = { generation: 1, candidates: [{ manifest: { publication: { releaseVersion: "2.1.7" } } }] };
+  const verified = await verifyCompatibleRecipeExecutor({ operation, generation, executor: next.tool.location });
+  assert.equal(verified.releaseVersion, "2.1.7"); assert.equal(verified.generation, 2);
+  operation.testSelectionAmendments = [{ recipeExecutorUpdate: { ...verified, validate: undefined } }];
+  assert.deepEqual(effectiveRecipeExecutor(operation, 1), old.tool.location);
+  assert.deepEqual(effectiveRecipeExecutor(operation, 2), next.tool.location);
+  assert.deepEqual(effectiveRecipeExecutor(operation, 3), next.tool.location);
+  assert.throws(() => effectiveRecipeExecutor(operation), /Exact recipe generation/u);
+  await verified.validate();
+  const unchanged = structuredClone(operation);
+  for (const options of [
+    { name: "foreign-package" },
+    { body: recipeBody.replace('id:"tiny-project"', 'id:"other-product"') },
+    { body: recipeBody.replace('configuration:{environments:value.approvedTargets.map(target=>target.environment)}', 'configuration:{environments:[]}') },
+    { body: recipeBody.replace('targetOrder:value.approvedTargets.map(target=>target.targetId)', 'targetOrder:[]') },
+    { body: recipeBody.replace('releaseRecipeApiVersion = 1', 'releaseRecipeApiVersion = 2') },
+    { body: recipeBody.replace('export const inspectMetadata', 'const inspectMetadata') },
+  ]) {
+    const bad = await fixture(t, options); const loaded = await import("../../../src/infrastructure/process/release-tool-package.mjs");
+    const tool = await loaded.readReleaseToolPackage({ root: bad.toolRoot, expectedSha256: bad.pin });
+    await assert.rejects(verifyCompatibleRecipeExecutor({ operation, generation, executor: tool.location }));
+    assert.deepEqual(operation, unchanged);
+  }
+  await writeFile(path.join(replacement.toolRoot, "recipe.mjs"), recipeBody + "\n// changed package\n");
+  await assert.rejects(verified.validate(), /pinned version/u);
+  await assert.rejects(verifyCompatibleRecipeExecutor({ operation, generation, executor: next.tool.location }), /pinned version/u);
+  assert.deepEqual(operation, unchanged);
+});
+
+test("restarted publication resolves exact old and amended generations independently of ambient tool", async t => {
+  const old = await fixture(t), fresh = await fixture(t, { version: "1.0.1",
+    body: recipeBody.replace('product:"tiny-project"', 'product:"new-executor"') });
+  const a = await releaseRecipeModule({ environment: old.environment }), b = await releaseRecipeModule({ environment: fresh.environment });
+  const approvedTargets = [old.target], policy = a.recipe.prepareAuthorization({ approvedTargets });
+  const operation = { authorization: { ...policy, recipe: { ...policy.recipe, executor: a.tool.location } },
+    testSelectionAmendments: [{ recipeExecutorUpdate: { generation: 2, executor: b.tool.location } }] };
+  const before = structuredClone(operation);
+  const publication = new ReleaseOperationPublication({ platform: releasePublicationPlatform(), environment: {} });
+  const candidate = executor => ({ commit: "a".repeat(40), manifest: { publication: { recipeExecutor: executor } } });
+  const selection = { mode: "none" };
+  assert.equal((await publication.resolveTestPlans([candidate(b.tool.location)], selection, operation, 2)).product, "new-executor");
+  assert.equal((await publication.resolveTestPlans([candidate(a.tool.location)], selection, operation, 1)).product, "tiny-project");
+  await assert.rejects(publication.resolveTestPlans([candidate(a.tool.location)], selection, operation, 2), /Frozen recipe executor/u);
+  assert.deepEqual(operation, before);
+});
 
 test("one generic publication adapter executes a non-Hub product and refuses changed executor bytes", async t => {
   const f = await fixture(t);
@@ -270,7 +324,7 @@ test("a restarted generic owner resolves only its recorded executor without ambi
   const secondRestart = new ReleaseOperationPublication({ platform: releasePublicationPlatform(), environment: {}, executionRoot: f.executionRoot });
   assert.deepEqual(await secondRestart.readback(input), effect);
   assert.deepEqual(await secondRestart.publish(input), effect);
-  assert.deepEqual(await secondRestart.resolveTestPlans([candidate], { mode: "none" }, input.operation),
+  assert.deepEqual(await secondRestart.resolveTestPlans([candidate], { mode: "none" }, input.operation, input.generation.generation),
     { product: "tiny-project", candidates: [candidate.commit], selection: { mode: "none" } });
   assert.deepEqual(await readFile(path.join(f.executionRoot, "result.json")), receipt);
   assert.deepEqual(input, before);

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
 import { selectedCompositionIdentity } from "../../domain/task-selected-composition.mjs";
 import { normalizedOwnGitPublication } from "../../domain/release-base-provenance.mjs";
+import { effectiveRecipeExecutor } from "../../domain/release-recipe-authorization.mjs";
 
 import {
   retainedGenerationRecovery,
@@ -695,6 +696,18 @@ export class ReleaseOperationStore {
         if (testSelectionAmendment && expectedRevision === current.revision) {
           const raw = JSON.parse(row.operation_json);
           if (raw.authorization?.nativeOwnerCutover || raw.nativeOwnerRecovery) throw new Error("Test selection amendment is source-owner-fenced");
+          const executorUpdate = testSelectionAmendment.recipeExecutorUpdate;
+          if (executorUpdate) {
+            const boundary = failedValidationAmendmentBoundary({ operation: current,
+              receipts: database.prepare("SELECT receipt_json FROM release_step_receipts WHERE operation_id=?")
+                .all(id).map(row => readJson(row.receipt_json)),
+              generations: database.prepare("SELECT generation_json FROM release_candidate_generations WHERE operation_id=?")
+                .all(id).map(row => readJson(row.generation_json)) });
+            if (!boundary || releaseIdentitySha256(boundary) !== releaseIdentitySha256(executorUpdate.boundary)
+                || releaseIdentitySha256(effectiveRecipeExecutor(current, current.currentGeneration)) !== releaseIdentitySha256(executorUpdate.previousExecutor)) {
+              throw new Error("Recipe executor update failed-generation authority changed");
+            }
+          }
           if (testSelectionAmendment.priorGeneration === 0) {
             const proof = testSelectionAmendment.firstComposeRecovery;
             const failed = failedFirstComposeRecovery({ operation: current,

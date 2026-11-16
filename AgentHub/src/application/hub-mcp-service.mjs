@@ -1010,6 +1010,13 @@ export class HubMcpService {
       }),
       tool("hub_release_continue", "Continue the same original release. Explicit task_scope=all_await uses the existing revision/generation and not-applied amendment owner; original authorization and historical receipts remain immutable.", {
         operation_id: { type: "string" },
+        recipe_executor: { type: "object", additionalProperties: false,
+          description: "Explicit compatible executor amendment for a new generation after definite idle validation failure. Original generation and authorization remain unchanged.",
+          required: ["schema", "root", "name", "version", "sha256", "directory"], properties: {
+            schema: { type: "integer", const: 1 }, root: { type: "string", minLength: 1 }, name: { type: "string", minLength: 1 }, version: { type: "string", minLength: 1 },
+            sha256: { type: "string", pattern: "^[a-f0-9]{64}$" }, directory: { type: "object", additionalProperties: false,
+              required: ["dev", "ino"], properties: { dev: { type: "string", pattern: "^[0-9]+$" }, ino: { type: "string", pattern: "^[0-9]+$" } } },
+          } },
         assets_publication: { type: "object", additionalProperties: false,
           required: ["target", "inputIdentity", "preparedReceiptSha256", "packageResultSha256", "toolSha256"], properties: {
             target: { type: "object", additionalProperties: false, required: ["targetId", "kind", "environment", "repositoryRoot"], properties: {
@@ -2874,11 +2881,14 @@ export class HubMcpService {
   }
 
   #continueReleaseOperation(context, args, { reconcileFirstCompose = false, reconcilePublication = false, reconcileTestSelection = false } = {}) {
+    if (args.recipe_executor != null && [args.assets_publication, args.published_dev_sync, args.reviewed_main].some(value => value != null)) {
+      throw new ReleasePreparationRejectedError("Recipe executor update requires the explicit release-input amendment owner");
+    }
     const operationId = requiredText(args.operation_id, "operation id", 200);
     const snapshot = this.#releaseOperation().get(operationId);
     this.#workspace(context, snapshot.operation.workspaceId);
     if (args.published_dev_sync != null) {
-      if (["reviewed_main", "test_selection", "task_ids", "task_scope", "release_metadata"].some(key => args[key] != null)) {
+      if (["reviewed_main", "test_selection", "task_ids", "task_scope", "release_metadata", "recipe_executor"].some(key => args[key] != null)) {
         throw new ReleasePreparationRejectedError("Published dev sync requires exclusive recovery without amendments");
       }
       const input = args.published_dev_sync;
@@ -2901,11 +2911,11 @@ export class HubMcpService {
     });
     if (reconcileTestSelection) return owner.reconcileTestSelectionContinuation(operationId, {
       requestId: args.request_id, testSelection: args.test_selection, taskIds: args.task_ids, taskScope: args.task_scope,
-      releaseMetadata: args.release_metadata, expectedRevision: args.expected_revision, expectedGeneration: args.expected_generation,
+      releaseMetadata: args.release_metadata, recipeExecutor: args.recipe_executor, expectedRevision: args.expected_revision, expectedGeneration: args.expected_generation,
     });
     return owner.continue(operationId, {
       requestId: args.request_id, reviewedMain: args.reviewed_main,
-      testSelection: args.test_selection, taskIds: args.task_ids, taskScope: args.task_scope, releaseMetadata: args.release_metadata, expectedRevision: args.expected_revision, expectedGeneration: args.expected_generation,
+      testSelection: args.test_selection, taskIds: args.task_ids, taskScope: args.task_scope, releaseMetadata: args.release_metadata, recipeExecutor: args.recipe_executor, expectedRevision: args.expected_revision, expectedGeneration: args.expected_generation,
       ...(args.published_dev_sync != null ? { publishedDevSync: args.published_dev_sync } : {}),
       ...(args.assets_publication != null ? { assetsPublication: args.assets_publication,
         assetsPublicationActor: { workspaceId: context.workspaceId, streamId: context.streamId,
@@ -3446,7 +3456,7 @@ export class HubMcpService {
       && Number.isSafeInteger(args.expected_generation) && args.expected_generation > 0 && Number.isSafeInteger(args.expected_revision)
       && args.test_selection != null && Array.isArray(args.task_ids) && args.task_scope === "all_await" && args.release_metadata != null
       && Object.keys(args).every(key => ["context_token", "operation_id", "request_id", "expected_revision", "expected_generation",
-        "test_selection", "task_ids", "task_scope", "release_metadata"].includes(key))
+        "test_selection", "task_ids", "task_scope", "release_metadata", "recipe_executor"].includes(key))
       && typeof this.releaseOperations?.reconcileTestSelectionContinuation === "function";
     const ownerContinuation = firstComposeContinuation || publicationContinuation || testSelectionContinuation;
     if (started.status === "unknown" && toolName === "hub_task_claim" && !custodyConsume) {

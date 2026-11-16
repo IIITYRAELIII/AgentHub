@@ -1,4 +1,5 @@
 import { normalizeTestSelection } from "../domain/test-selection.mjs";
+import { normalizedRecipeExecutor } from "../domain/release-recipe-authorization.mjs";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -211,6 +212,7 @@ export class ReleaseOperationService {
     withRetainedGeneration = null,
     withPublicationRecovery = null,
     loadAuthorizationPolicy = null,
+    verifyRecipeExecutor = null,
   } = {}) {
     for (const name of [
       "create", "get", "snapshot", "transition", "acquire", "heartbeat", "release",
@@ -270,6 +272,7 @@ export class ReleaseOperationService {
     this.withRetainedGeneration = withRetainedGeneration;
     this.withPublicationRecovery = withPublicationRecovery;
     this.loadAuthorizationPolicy = loadAuthorizationPolicy;
+    this.verifyRecipeExecutor = verifyRecipeExecutor;
   }
 
   start(input = {}) {
@@ -385,7 +388,7 @@ export class ReleaseOperationService {
     // A captured amendment remains an amendment even when a replay omits all
     // optional fields. Check its identity before ordinary resume or recovery.
     if (current.testSelectionAmendments?.some(item => item.requestId === options.requestId)
-        || options.testSelection != null || options.taskIds != null || options.taskScope != null || options.releaseMetadata != null) return this.#amendTestSelection(operationId, options);
+        || options.testSelection != null || options.taskIds != null || options.taskScope != null || options.releaseMetadata != null || options.recipeExecutor != null) return this.#amendTestSelection(operationId, options);
     if (options.reviewedMain != null) return this.#recoverReviewedMain(operationId, options);
     const previousPublication = current.publicationRecoveries?.find(item => item.requestId === options.requestId);
     if (previousPublication) {
@@ -619,7 +622,7 @@ export class ReleaseOperationService {
       if (!evidence || typeof validate !== "function") throw new Error("Publication recovery requires owning evidence");
       const notApplied = boundary.kind === "not-applied-publication-recovery-v1";
       if (notApplied && generation.testPlans && (typeof this.resolveTestPlans !== "function"
-        || releaseIdentitySha256(await this.resolveTestPlans(generation.candidates, effectiveTestSelection(current), current))
+        || releaseIdentitySha256(await this.resolveTestPlans(generation.candidates, effectiveTestSelection(current), current, generation.generation))
           !== releaseIdentitySha256(generation.testPlans))) throw new Error("Publication recovery test inventory changed");
       await validate();
       const contents = { requestId, operationId, priorRevision: expectedRevision, generation: expectedGeneration,
@@ -653,7 +656,7 @@ export class ReleaseOperationService {
     const generation = this.store.generation(operationId, expectedGeneration);
     return this.withRetainedGeneration({ operation: current, generation, commit: async (evidence, validate) => {
       if (typeof this.resolveTestPlans !== "function"
-          || releaseIdentitySha256(await this.resolveTestPlans(generation.candidates, effectiveTestSelection(current), current)) !== releaseIdentitySha256(generation.testPlans)) {
+          || releaseIdentitySha256(await this.resolveTestPlans(generation.candidates, effectiveTestSelection(current), current, generation.generation)) !== releaseIdentitySha256(generation.testPlans)) {
         throw new Error("Retained generation test inventory changed");
       }
       const readbacks = [];
@@ -763,7 +766,7 @@ export class ReleaseOperationService {
     return result;
   }
 
-  async #amendTestSelection(operationId, { requestId, testSelection, taskIds, taskScope, releaseMetadata, expectedRevision, expectedGeneration, reviewedMain, reconcileUnknown = false }) {
+  async #amendTestSelection(operationId, { requestId, testSelection, taskIds, taskScope, releaseMetadata, recipeExecutor, expectedRevision, expectedGeneration, reviewedMain, reconcileUnknown = false }) {
     if (reviewedMain != null) throw new Error("Use separate original amendments for reviewed main and test selection");
     const current = this.store.get(requiredText(operationId, "operationId"));
     if (!current) throw new Error("release operation was not found");
@@ -772,6 +775,7 @@ export class ReleaseOperationService {
       ...(taskIds == null ? {} : { taskIds: normalizeReleaseTaskIds(taskIds) }),
       ...(taskScope == null ? {} : { taskScope: normalizeReleaseTaskScope(taskScope) }),
       ...(releaseMetadata == null ? {} : { releaseMetadata: normalizedReleaseMetadata(releaseMetadata) }),
+      ...(recipeExecutor == null ? {} : { recipeExecutor: normalizedRecipeExecutor(recipeExecutor) }),
     };
     requiredText(requestId, "amendment requestId");
     const previous = current.testSelectionAmendments?.find(item => item.requestId === requestId);
@@ -817,6 +821,14 @@ export class ReleaseOperationService {
     }
     const generation = this.store.generation(operationId, current.currentGeneration);
     if (!generation && !firstCompose) throw new Error("Original generation is missing");
+    const executorBoundary = recipeExecutor == null ? null : failedValidationAmendmentBoundary(this.store.snapshot(operationId));
+    if (recipeExecutor != null && (!executorBoundary || this.#running.has(operationId) || this.#scheduled.has(operationId)
+        || typeof this.verifyRecipeExecutor !== "function")) return { accepted: false, reason: "recipe-executor-update-ineligible", operation: current };
+    if (recipeExecutor != null && (taskScope !== "all_await" || taskIds == null || testSelection == null || releaseMetadata == null)) {
+      return { accepted: false, reason: "release-inputs-required", operation: current };
+    }
+    const verifiedExecutor = recipeExecutor == null ? null
+      : await this.verifyRecipeExecutor({ operation: current, generation, executor: requestArguments.recipeExecutor });
     const boundary = reconcileUnknown ? failedValidationAmendmentBoundary(this.store.snapshot(operationId)) : null;
     if (reconcileUnknown && !boundary) throw new Error("Test selection failed-validation proof changed");
     const scope = taskScope == null ? effectiveReleaseTaskScope(current) : requestArguments.taskScope;
@@ -832,7 +844,7 @@ export class ReleaseOperationService {
       readbacks.push({ targetId: target.targetId, generation: current.currentGeneration, evidence });
     }
     await validateBeforeCommit();
-    if (reconcileUnknown) {
+    if (reconcileUnknown || verifiedExecutor) {
       for (const target of releaseApprovedTargets(current)) {
         const fresh = normalizeReadback(await this.readTarget({ operation: current, generation, target }));
         if (releaseIdentitySha256(fresh) !== releaseIdentitySha256(readbacks.find(item => item.targetId === target.targetId).evidence)) {
@@ -840,6 +852,7 @@ export class ReleaseOperationService {
         }
       }
     }
+    if (verifiedExecutor) await verifiedExecutor.validate();
     const firstContents = firstCompose ? { ...firstCompose, requestId, operationId, priorGeneration: 0,
       priorRevision: current.revision, authorizationFingerprint: current.authorization.fingerprint,
       input: releaseCompositionInput(current), candidates,
@@ -847,6 +860,9 @@ export class ReleaseOperationService {
     const composeRecovery = failedCompositionRecovery(this.store.snapshot(operationId));
     const capturedTaskIds = taskSelection ? [...new Set(taskSelection.map(item => item.taskId))].sort() : selectedTaskIds;
     const contents = { requestId, requestArguments, selection, taskIds: capturedTaskIds, taskSelection,
+      ...(verifiedExecutor ? { recipeExecutorUpdate: { executor: verifiedExecutor.executor,
+        previousExecutor: verifiedExecutor.previousExecutor, generation: verifiedExecutor.generation,
+        releaseVersion: verifiedExecutor.releaseVersion, boundary: executorBoundary } } : {}),
       ...(reconcileUnknown ? { admission: { kind: "uncaptured-test-selection-amendment-v1", boundary,
         amendmentsSha256: releaseIdentitySha256(current.testSelectionAmendments ?? []) } } : {}),
       ...(scope == null ? {} : { taskScope: scope }),
@@ -858,7 +874,7 @@ export class ReleaseOperationService {
       priorPublicationEffects: current.publicationEffects, priorWaitReason: current.waitReason, priorResumeState: current.resumeState, readbacks };
     const amendment = { ...contents, identitySha256: releaseIdentitySha256(contents) };
     const result = this.store.transition(operationId, { state: "compose", currentStep: "compose", lastError: null,
-      publicationEffects: {}, nextAction: "compose the original release with explicit test selection" }, {
+      ...(verifiedExecutor ? {} : { publicationEffects: {} }), nextAction: "compose the original release with explicit test selection" }, {
       expectedRevision, testSelectionAmendment: amendment, eventKind: "operation.test-selection-amended",
       event: { operationId, amendment },
     });
@@ -1311,7 +1327,7 @@ export class ReleaseOperationService {
         ...(effectiveReleaseTaskScope(operation) === "all_await"
           ? { authorizedTaskIds: composed.authorizedTaskIds }
           : operation.testSelectionAmendments?.length ? { authorizedTaskIds: effectiveReleaseTaskIds(operation) } : {}),
-        ...(effectiveTestSelection(operation) ? { testPlans: await this.resolveTestPlans(composed.candidates, effectiveTestSelection(operation), operation),
+        ...(effectiveTestSelection(operation) ? { testPlans: await this.resolveTestPlans(composed.candidates, effectiveTestSelection(operation), operation, generationNumber),
           testSelectionAmendmentId: operation.testSelectionAmendments?.at(-1)?.identitySha256 ?? null } : {}),
         operationId: operation.operationId,
         generation: generationNumber,

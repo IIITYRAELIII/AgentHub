@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { readReleaseToolPackage } from "./release-tool-package.mjs";
+import { effectiveRecipeExecutor } from "../../domain/release-recipe-authorization.mjs";
 
 // Product-neutral delegation. SQL admission, original identities, generations
 // and finalization stay in their existing platform owners. The pinned recipe
@@ -13,7 +14,7 @@ export class ReleaseOperationPublication {
     this.environment = options.environment ?? process.env;
   }
   async #recipe(input = null) {
-    const expected = input?.operation?.authorization?.recipe?.executor;
+    const expected = input?.operation ? effectiveRecipeExecutor(input.operation, input.generation.generation) : null;
     const recorded = input?.operation?.authorization?.recipe !== undefined;
     const location = recorded ? { root: expected?.root ?? null, expectedSha256: expected?.sha256 ?? null, expectedLocation: expected }
       : { root: this.environment.AGENT_HUB_RELEASE_TOOLS_ROOT ?? null,
@@ -51,8 +52,8 @@ export class ReleaseOperationPublication {
   async publishPreparedAssets(input) { return (await this.#recipe(input)).owner.publishPreparedAssets(input); }
   async withPublicationRecovery(input) { return (await this.#recipe(input)).owner.withPublicationRecovery(input); }
   async withRetainedGeneration(input) { return (await this.#recipe(input)).owner.withRetainedGeneration(input); }
-  async resolveTestPlans(candidates, selection, operation) {
-    return (await this.#recipe({ operation, generation: { candidates } })).recipe.resolveTestPlans(candidates, selection);
+  async resolveTestPlans(candidates, selection, operation, generation) {
+    return (await this.#recipe({ operation, generation: { generation, candidates } })).recipe.resolveTestPlans(candidates, selection);
   }
   async loadAuthorizationPolicy() {
     const { recipe, tool } = await this.#recipe();

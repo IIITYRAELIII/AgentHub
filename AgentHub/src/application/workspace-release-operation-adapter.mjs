@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { selectedCompositionFields, selectedCompositionIdentity } from "../domain/task-selected-composition.mjs";
 import { canonicalReleaseRepositoryRoot } from "./workspace-release-preflight-service.mjs";
+import { effectiveRecipeExecutor, amendedReleaseVersion } from "../domain/release-recipe-authorization.mjs";
 
 function requiredMethod(value, name) {
   if (typeof value?.[name] !== "function") throw new TypeError(`${name} is required`);
@@ -106,16 +107,15 @@ export class WorkspaceReleaseOperationAdapter {
       workspaceId: operation.workspaceId,
       operationId: operation.operationId,
       generation,
-      expectedRecipeExecutor: operation.authorization.recipe?.executor,
+      expectedRecipeExecutor: effectiveRecipeExecutor(operation, generation),
       ...(effectiveReleaseTaskScope(operation) === "all_await" ? {} : { taskIds: effectiveReleaseTaskIds(operation) }),
       previousSelectedResults: operation.selectedResults,
       ...(frozenVersions?.length ? { frozenVersions } : {}),
       approvedRepositories: approvedRepositories(operation),
-      ...(operation.authorization.releaseVersion !== undefined ? { releaseVersion: operation.authorization.releaseVersion } : {}),
+      ...(amendedReleaseVersion(operation) !== undefined ? { releaseVersion: amendedReleaseVersion(operation) } : {}),
       ...(changelogContent ? { changelogContent } : {}),
-      ...(operation.authorization.releaseVersion !== undefined ? { releaseVersion: operation.authorization.releaseVersion } : {}),
     });
-    return this.#composed(operation, prepared);
+    return this.#composed(operation, prepared, generation);
   }
 
   async inspectFirstCompose({ operation, generation }) {
@@ -123,7 +123,7 @@ export class WorkspaceReleaseOperationAdapter {
       operationId: operation.operationId, generation, taskIds: effectiveReleaseTaskIds(operation),
       approvedRepositories: approvedRepositories(operation), inspectOnly: true,
       changelogContent: await releaseMetadataBytes(effectiveReleaseMetadata(operation)),
-      releaseVersion: operation.authorization.releaseVersion, expectedRecipeExecutor: operation.authorization.recipe?.executor });
+      releaseVersion: amendedReleaseVersion(operation), expectedRecipeExecutor: effectiveRecipeExecutor(operation, generation) });
     return result.releaseCandidates.map(item => item.binding);
   }
 
@@ -132,12 +132,12 @@ export class WorkspaceReleaseOperationAdapter {
       operationId: operation.operationId, generation, taskIds: effectiveReleaseTaskIds(operation),
       approvedRepositories: approvedRepositories(operation), expectedBindings: recovery.candidates,
       changelogContent: await releaseMetadataBytes(effectiveReleaseMetadata(operation)),
-      releaseVersion: operation.authorization.releaseVersion, expectedRecipeExecutor: operation.authorization.recipe?.executor, validateBeforeCommit });
-    return this.#composed(operation, prepared);
+      releaseVersion: amendedReleaseVersion(operation), expectedRecipeExecutor: effectiveRecipeExecutor(operation, generation), validateBeforeCommit });
+    return this.#composed(operation, prepared, generation);
   }
 
-  #composed(operation, prepared) {
-    const executor = operation.authorization.recipe?.executor;
+  #composed(operation, prepared, generation) {
+    const executor = effectiveRecipeExecutor(operation, generation);
     if (executor && prepared.releaseCandidates.some(candidate =>
         JSON.stringify(candidate.manifest?.publication?.recipeExecutor) !== JSON.stringify(executor))) {
       throw new Error("Composed generation recipe executor differs from original authority");
@@ -191,7 +191,7 @@ export class WorkspaceReleaseOperationAdapter {
       this.releasePreflight.firstOperationGeneration({ workspaceId: operation.workspaceId,
         operationId: operation.operationId, generation: 1, taskIds,
         approvedRepositories: approvedRepositories(operation), changelogContent,
-        releaseVersion: operation.authorization.releaseVersion, expectedRecipeExecutor: operation.authorization.recipe?.executor,
+        releaseVersion: amendedReleaseVersion(operation), expectedRecipeExecutor: effectiveRecipeExecutor(operation, 1),
         inspectOnly: true, inspectCommit: captureAndCommit }));
     return this.releasePreflight.withAwaitTransition(operation.workspaceId, () => captureAndCommit());
   }
@@ -235,7 +235,7 @@ export class WorkspaceReleaseOperationAdapter {
     return this.releasePreflight.validateOperationGeneration({
       workspaceId: operation.workspaceId,
       generation,
-      expectedRecipeExecutor: operation.authorization.recipe?.executor,
+      expectedRecipeExecutor: effectiveRecipeExecutor(operation, generation.generation),
     });
   }
 
