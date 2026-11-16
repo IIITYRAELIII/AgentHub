@@ -24,6 +24,8 @@ Outside segments and all earlier bytes stay exact; removal, replacement or
 reordering cannot acquire credit. Remaining ordered steps and all selected
 results continue through the original checks, including loss of an earlier
 unique selected contribution inside a replay conflict.
+If this bound marker-convergent history fails its independent preservation
+proof, it refuses rather than falling through to current-parent replay credit.
 
 ## Exact retained insertion (ADR-HUB-460)
 

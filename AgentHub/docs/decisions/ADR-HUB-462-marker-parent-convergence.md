@@ -34,6 +34,8 @@ credit. All earlier bytes must survive at those exact line/offset relationships.
 Every remaining ordered step and selected Task is still checked. A later clean
 automatic deletion of prior unique selected code refuses even when choosing
 current LEFT would reconstruct the replay's entire target.
+Failure of that independent preservation proof is a refusal at this ordered
+boundary, not permission to fall through to a looser current-parent replay.
 
 Real Git fixtures exercise both parent choices and loss negatives. The retained
 full composition is checked separately through the public source and compatible

@@ -599,9 +599,14 @@ async function retainsOrderedResolution({ git, baseCommit, merges, resolutions, 
         // Structural reconstruction alone is circular: a lost prior selected
         // line could sit in the discarded RIGHT arm. Independently prove the
         // entire actual earlier->later automatic entry only adds bytes.
-        additiveMarkerReplay = await markerOnlyParentResult(git, replayTree, step.commit, file, step.commit, retained, rawReplay)
-          && await retainsAutomaticAdditions(git, retained, step.commit, file);
-        if (!additiveMarkerReplay) return false;
+        if (!await markerOnlyParentResult(git, replayTree, step.commit, file, step.commit, retained, rawReplay)) return false;
+        if (!await retainsAutomaticAdditions(git, retained, step.commit, file)) {
+          // Do not fall through to a looser current-parent replay after this
+          // bound ordered history has failed its independent preservation proof.
+          throw failure("Ordered marker replay does not preserve its earlier bound entry",
+            "RELEASE_SELECTED_CONTENT_MISSING", { missingPaths: [file] });
+        }
+        additiveMarkerReplay = true;
       }
       if (!additiveMarkerReplay && await entry(replayTree) !== after
           && !await repeatsRetainedContent(git, step.commit, replayTree, file)) return false;
