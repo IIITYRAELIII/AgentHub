@@ -13,6 +13,15 @@ existing clean-context checks, including the unconditional parent rejection for
 actual off-marker loss. Graph, every selected result, identities and publication
 boundaries remain required; no candidate layout or journal is rewritten.
 
+For an ordered replay conflict, structural parent reconstruction alone is
+insufficient. The exact later bound native automatic entry must independently
+preserve the entire earlier entry through only complete line insertions or one
+literal insertion per replaced line, at Git's exact ordered patch offsets.
+Outside segments and all earlier bytes stay exact; removal, replacement or
+reordering cannot acquire credit. Remaining ordered steps and all selected
+results continue through the original checks, including loss of an earlier
+unique selected contribution inside a replay conflict.
+
 ## Exact retained insertion (ADR-HUB-460)
 
 The existing literal replay proof may also verify one pure insertion independently

@@ -19,6 +19,17 @@ compatibility and clean-context checks. Their unconditional parent refusal stays
 Ordered graph, selected content/history, publication and caller identity/CAS
 continue unchanged. No new approval record, writer or release authority exists.
 
+The same parser can structurally certify a conflict during ordered replay, but
+choosing the current parent alone would be circular. This case additionally
+requires an independently bound later native automatic entry that only adds
+bytes to the entire earlier entry: exact Git patch offsets preserve all outside
+segments, permit complete line insertions and at most one literal insertion per
+replaced line. Removals, replacements, moves or ambiguous line alignment get no
+credit. All earlier bytes must survive at those exact line/offset relationships.
+Every remaining ordered step and selected Task is still checked. A later clean
+automatic deletion of prior unique selected code refuses even when choosing
+current LEFT would reconstruct the replay's entire target.
+
 Real Git fixtures exercise both parent choices and loss negatives. The retained
 full composition is checked separately through the public source and compatible
 operational owner, with candidate/journal/old receipts held unchanged.

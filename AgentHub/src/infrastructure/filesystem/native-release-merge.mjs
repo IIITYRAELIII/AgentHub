@@ -524,6 +524,42 @@ async function repeatsRetainedContent(git, head, replayTree, file) {
 // A later selected automatic edit can change a file whose earlier owned
 // resolution already proved its combined content. Re-prove that content at
 // every subsequent native step; an ancestor or an old path stamp is not proof.
+// The actual bound automatic step must retain every earlier byte. Permit only
+// whole-line insertions and a single literal insertion in each replaced line,
+// at the exact ordered offsets of Git's real patch. No subsequence/word credit
+// or replay's choice of current LEFT can establish this independently.
+async function retainsAutomaticAdditions(git, before, after, file) {
+  const raw = await Promise.all([before, after].map(commit => git(["show", `${commit}:${file}`], { rawOutput: true })));
+  if (raw.some(value => !Buffer.isBuffer(value) || value.includes(0)
+      || !Buffer.from(value.toString("utf8"), "utf8").equals(value))) return false;
+  const lines = raw.map(value => value.toString("utf8").match(/[^\n]*\n|[^\n]+$/gu) ?? []);
+  const patch = String(await git(["--literal-pathspecs", "-c", "diff.algorithm=myers", "diff",
+    "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--no-indent-heuristic",
+    "--unified=0", "--inter-hunk-context=0", before, after, "--", file], { rawOutput: true }));
+  if (/^(?:old mode|new mode|deleted file|new file|Binary files)/mu.test(patch)) return false;
+  let oldAt = 0, newAt = 0, changed = false;
+  for (const hunk of patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gmu)) {
+    const oldCount = Number(hunk[2] ?? 1), newCount = Number(hunk[4] ?? 1);
+    const oldStart = Number(hunk[1]) - (oldCount ? 1 : 0), newStart = Number(hunk[3]) - (newCount ? 1 : 0);
+    if (oldStart < oldAt || newStart < newAt || oldStart + oldCount > lines[0].length
+        || newStart + newCount > lines[1].length
+        || lines[0].slice(oldAt, oldStart).join("") !== lines[1].slice(newAt, newStart).join("")) return false;
+    if (oldCount && oldCount !== newCount) return false;
+    for (let index = 0; index < oldCount; index++) {
+      const oldLine = lines[0][oldStart + index], newLine = lines[1][newStart + index];
+      if (oldLine === newLine) continue;
+      const added = newLine.length - oldLine.length;
+      if (added <= 0) return false;
+      let prefix = 0;
+      while (prefix < oldLine.length && oldLine[prefix] === newLine[prefix]) prefix++;
+      if (newLine.slice(0, prefix) + newLine.slice(prefix + added) !== oldLine) return false;
+    }
+    if (newCount > 0) changed = true;
+    oldAt = oldStart + oldCount; newAt = newStart + newCount;
+  }
+  return changed && lines[0].slice(oldAt).join("") === lines[1].slice(newAt).join("");
+}
+
 async function retainsOrderedResolution({ git, baseCommit, merges, resolutions, head, file }) {
   const prior = resolutions.findLast(item => item.conflictPaths.includes(file));
   if (!prior) return false;
@@ -553,8 +589,17 @@ async function retainsOrderedResolution({ git, baseCommit, merges, resolutions, 
       const replayTree = replay.shift();
       if (!/^[a-f0-9]{40}$/u.test(replayTree)) return false;
       const boundary = replay.indexOf("");
-      if (replay.slice(0, boundary < 0 ? replay.length : boundary).includes(file)) return false;
-      if (await entry(replayTree) !== after
+      let additiveMarkerReplay = false;
+      if (replay.slice(0, boundary < 0 ? replay.length : boundary).includes(file)) {
+        const rawReplay = await git(["show", `${replayTree}:${file}`], { rawOutput: true });
+        // Structural reconstruction alone is circular: a lost prior selected
+        // line could sit in the discarded RIGHT arm. Independently prove the
+        // entire actual earlier->later automatic entry only adds bytes.
+        additiveMarkerReplay = await markerOnlyParentResult(git, replayTree, step.commit, file, step.commit, retained, rawReplay)
+          && await retainsAutomaticAdditions(git, retained, step.commit, file);
+        if (!additiveMarkerReplay) return false;
+      }
+      if (!additiveMarkerReplay && await entry(replayTree) !== after
           && !await repeatsRetainedContent(git, step.commit, replayTree, file)) return false;
     }
     retained = step.commit;

@@ -60,7 +60,7 @@ async function fixture(t) {
   async function later(value, from = base) {
     const c = await create("C later selected automatic edit", value, from);
     await gitAt(repository, ["fetch", "--no-tags", sourceRoot, c]);
-    await gitAt(repository, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "merge", "--no-edit", c]);
+    await gitAt(repository, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "merge", "--no-ff", "--no-edit", c]);
     const head = await gitAt(repository, ["rev-parse", "HEAD"]);
     const selected = [...tasks, { taskId: "C", baseCommit: base, resultCommit: c }];
     return { git: (args, options) => gitAt(repository, args, options), baseCommit: base, tasks: selected,
@@ -69,8 +69,26 @@ async function fixture(t) {
       identity: { policy: NATIVE_RELEASE_POLICY, baseCommit: base, tasks: selected } };
   }
   const valueBefore = value;
-  return { root, sourceRoot, repository, base, a, aBody, resolved, savedJournal, later };
+  return { root, sourceRoot, repository, base, a, aBody, resolved, savedJournal, later, retainedHead: value.head };
 }
+
+for (const losesSelected of [false, true]) test(`marker-convergent ordered replay ${losesSelected ? "refuses prior selected loss" : "retains exact automatic additions"}`, async t => {
+  const f = await fixture(t);
+  await gitAt(f.sourceRoot, ["fetch", "--no-tags", f.repository, f.retainedHead]);
+  let next = f.resolved.replace("selectionOwner()", "selectionOwner(executor)");
+  if (losesSelected) next = next.replace("uniqueSelected();\n", "");
+  const input = await f.later(next, f.retainedHead);
+  const replay = String(await input.git(["merge-tree", "--write-tree", "--name-only", "-z",
+    `--merge-base=${f.base}`, input.head, f.retainedHead], { rawOutput: true, acceptableExitCodes: [1] })).split("\0");
+  assert.ok(replay.includes("selection.txt"), "this case must reach the ordered replay conflict boundary");
+  const raw = String(await input.git(["show", `${replay[0]}:selection.txt`], { rawOutput: true }));
+  const pattern = new RegExp(`^<<<<<<< ${input.head}\\n([\\s\\S]*?)^=======\\n([\\s\\S]*?)^>>>>>>> ${f.retainedHead}\\n`, "gm");
+  assert.equal(raw.replace(pattern, (_whole, left) => left), next,
+    "choosing current LEFT reconstructs both a valid result and the deliberate loss");
+  if (losesSelected) await assert.rejects(assertNativeMergedResults(input), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+  else await assertNativeMergedResults(input);
+  assert.deepEqual(await readFile(path.join(f.root, "capture", "merge.json")), f.savedJournal);
+});
 
 test("owned resolution is re-proved through a later clean same-file amendment", async t => {
   const f = await fixture(t);
