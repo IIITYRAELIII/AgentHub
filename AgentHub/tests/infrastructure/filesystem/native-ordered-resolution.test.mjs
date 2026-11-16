@@ -75,8 +75,9 @@ async function fixture(t) {
 for (const losesSelected of [false, true]) test(`marker-convergent ordered replay ${losesSelected ? "refuses prior selected loss" : "retains exact automatic additions"}`, async t => {
   const f = await fixture(t);
   await gitAt(f.sourceRoot, ["fetch", "--no-tags", f.repository, f.retainedHead]);
-  let next = f.resolved.replace("selectionOwner()", "selectionOwner(executor)");
-  if (losesSelected) next = next.replace("uniqueSelected();\n", "");
+  const next = f.resolved.replace("selectionOwner()",
+    losesSelected ? "differentOwner(executor)" : "selectionOwner(executor)");
+  if (losesSelected) assert.ok(!next.includes("selectionOwner("), "the prior selected unique call is actually lost");
   const input = await f.later(next, f.retainedHead);
   const replay = String(await input.git(["merge-tree", "--write-tree", "--name-only", "-z",
     `--merge-base=${f.base}`, input.head, f.retainedHead], { rawOutput: true, acceptableExitCodes: [1] })).split("\0");
