@@ -29,3 +29,20 @@ export function normalizedRecipeAuthorization(value, targets) {
   if (!isDeepStrictEqual(configuration, value.configuration)) throw new TypeError("Recipe configuration must be immutable JSON data");
   return { recipe: { apiVersion: 1, id: value.id, configuration, executor: normalizedRecipeExecutor(value.executor), targetOrder: [...value.targetOrder] } };
 }
+
+// A new executor starts only at its recorded successor generation. Reading an
+// old generation never consults the latest configuration or a later amendment.
+export function effectiveRecipeExecutor(operation, generation) {
+  if (!Number.isSafeInteger(generation) || generation < 1) throw new TypeError("Exact recipe generation is required");
+  let executor = operation.authorization.recipe?.executor;
+  for (const amendment of operation.testSelectionAmendments ?? []) {
+    const update = amendment.recipeExecutorUpdate;
+    if (update && update.generation <= generation) executor = update.executor;
+  }
+  return executor;
+}
+
+export function amendedReleaseVersion(operation) {
+  return operation.testSelectionAmendments?.findLast(item => item.recipeExecutorUpdate)?.recipeExecutorUpdate.releaseVersion
+    ?? operation.authorization.releaseVersion;
+}

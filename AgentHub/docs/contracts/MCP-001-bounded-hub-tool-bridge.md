@@ -13,6 +13,18 @@ The prior UNKNOWN diagnostic remains retained. Changed, foreign, active,
 partially captured or unproved originals remain refused. Other amendment and
 UNKNOWN families keep their existing requirements.
 
+## Addressed recipe executor amendment (ADR-HUB-459)
+
+`hub_release_continue` accepts optional `recipe_executor` only as an explicit
+Release Manager whole-Await input amendment. It is the exact verified package
+location and identity, not an environment override or a new run command. Existing
+actor/Workspace/provider/thread, whole argument hash and revision/generation CAS
+guards remain mandatory. Published-dev synchronization, assets-only publication
+and reviewed-main recovery cannot be mixed with this amendment. Lost replies
+retain the same complete request; canonical amendment readback never repeats an
+effect or substitutes a different package. Validation, partial/UNKNOWN effects,
+stale or incompatible inputs retain their existing refusal and evidence.
+
 ## Failed-validation amendment continuation (ADR-HUB-429-amendment)
 
 An exact pending/UNKNOWN whole-Await test-selection and notes amendment may

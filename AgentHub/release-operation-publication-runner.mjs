@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { releasePublicationPlatform } from "./src/composition/release-tooling-composition.mjs";
 import { ReleaseOperationStore } from "./src/infrastructure/persistence/release-operation-store.mjs";
 import { readReleaseToolPackage } from "./src/infrastructure/process/release-tool-package.mjs";
+import { effectiveRecipeExecutor } from "./src/domain/release-recipe-authorization.mjs";
 
 function requiredEnvironment(name) {
   const value = String(process.env[name] ?? "").trim();
@@ -39,7 +40,7 @@ export async function runReleaseRecipe() {
   });
   if (candidates.length !== 1) throw new Error("publication runner checkout does not match its immutable generation");
   const candidate = candidates[0];
-  const expectedExecutor = operation.authorization.recipe?.executor;
+  const expectedExecutor = effectiveRecipeExecutor(operation, generationNumber);
   if (expectedExecutor && (!isDeepStrictEqual(expectedExecutor, tool.location)
       || !isDeepStrictEqual(expectedExecutor, candidate.manifest?.publication?.recipeExecutor))) {
     throw new Error("Publication executor differs from authorized frozen recipe");

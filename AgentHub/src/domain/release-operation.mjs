@@ -4,7 +4,7 @@ import path from "node:path";
 import { selectedCompositionFields } from "./task-selected-composition.mjs";
 import { semanticVersion } from "./agent-hub-version.mjs";
 import { normalizedRuntimeInstallation, PUBLIC_RUNTIME_INSTALLATION } from "./legacy-release-authorization.mjs";
-import { normalizedRecipeAuthorization } from "./release-recipe-authorization.mjs";
+import { normalizedRecipeAuthorization, normalizedRecipeExecutor } from "./release-recipe-authorization.mjs";
 
 
 export const RELEASE_OPERATION_STATES = Object.freeze({
@@ -809,6 +809,22 @@ export function failedValidationAmendmentBoundary({ operation, generations = [],
 
 export function normalizeTestSelectionAmendment(value, operation) {
   const { identitySha256, ...contents } = value ?? {};
+  const update = contents.recipeExecutorUpdate;
+  if (update != null) {
+    if (Object.keys(update).sort().join() !== "boundary,executor,generation,previousExecutor,releaseVersion"
+        || contents.priorGeneration < 1 || update.generation !== contents.priorGeneration + 1
+        || update.boundary?.operationId !== operation.operationId
+        || update.boundary.priorRevision !== contents.priorRevision
+        || update.boundary.generation !== contents.priorGeneration
+        || contents.taskScope !== "all_await" || !contents.requestArguments?.taskIds
+        || !contents.requestArguments?.testSelection || !contents.requestArguments?.releaseMetadata
+        || !/^\d+\.\d+\.\d+$/u.test(update.releaseVersion ?? "")
+        || releaseIdentitySha256(normalizedRecipeExecutor(update.executor)) !== releaseIdentitySha256(contents.requestArguments.recipeExecutor)
+        || normalizedRecipeExecutor(update.previousExecutor).name !== operation.authorization.recipe?.executor?.name
+        || update.executor.name !== update.previousExecutor.name) {
+      throw new Error("Invalid compatible recipe executor amendment");
+    }
+  }
   const first = contents.firstComposeRecovery;
   if (first != null) {
     normalizedFirstComposeRecovery(first, operation);
@@ -888,10 +904,12 @@ function releaseTaskIdsAtBoundary(operation, revision, generation) {
 function validAmendmentRequest(contents) {
   const args = contents.requestArguments;
   return args && typeof args === "object" && !Array.isArray(args)
-    && Object.keys(args).every(key => ["expectedRevision", "expectedGeneration", "testSelection", "taskIds", "taskScope", "releaseMetadata"].includes(key))
+    && Object.keys(args).every(key => ["expectedRevision", "expectedGeneration", "testSelection", "taskIds", "taskScope", "releaseMetadata", "recipeExecutor"].includes(key))
     && args.expectedRevision === contents.priorRevision && args.expectedGeneration === contents.priorGeneration
     && (args.testSelection === undefined || releaseIdentitySha256(normalizeTestSelection(args.testSelection)) === releaseIdentitySha256(contents.selection))
     && (args.taskScope === undefined || normalizeReleaseTaskScope(args.taskScope) === contents.taskScope)
     && (args.taskIds === undefined || releaseIdentitySha256(normalizeReleaseTaskIds(args.taskIds)) === releaseIdentitySha256(contents.taskIds))
-    && (args.releaseMetadata === undefined || releaseIdentitySha256(normalizedReleaseMetadata(args.releaseMetadata)) === releaseIdentitySha256(contents.releaseMetadata));
+    && (args.releaseMetadata === undefined || releaseIdentitySha256(normalizedReleaseMetadata(args.releaseMetadata)) === releaseIdentitySha256(contents.releaseMetadata))
+    && (args.recipeExecutor === undefined ? contents.recipeExecutorUpdate == null
+      : contents.recipeExecutorUpdate != null && releaseIdentitySha256(normalizedRecipeExecutor(args.recipeExecutor)) === releaseIdentitySha256(contents.recipeExecutorUpdate.executor));
 }

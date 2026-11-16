@@ -43,6 +43,26 @@ stay unchanged, including after another pre-capture failure. Captured or partial
 first generations retain their existing frozen recovery path. Later-generation
 amendments keep their candidate and positive target-readback requirements.
 
+## Explicit compatible executor amendment (ADR-HUB-459)
+
+The existing all-Await input amendment may carry a complete verified replacement
+recipe executor after an exact idle validation failure. Revision/generation CAS,
+positive all-target not-applied readback, no live/scheduled worker, immutable
+failed receipts and no future generation remain required. The normal tool reader
+verifies physical location, complete digest and package identity; the recipe must
+derive the same API/id/configuration/target order from the original authorization.
+Those bindings and the canonical failed boundary are checked again before the
+existing SQLite admission, which repeats the receipt/generation proof.
+
+The original authorization, version and old generations/receipts are immutable.
+The addressed amendment records the replacement for its successor generation
+only, with explicit current whole membership, test selection and notes. Capture,
+inventory, validation, publication and recovery select the recorded executor of
+the exact generation, never current environment configuration. A previous failed
+generation remains on its old executor. The original frozen public version is
+retained by normal later capture. No new release identity or publication effect
+is authorized by package verification or amendment alone. See ADR-HUB-459.
+
 ## Await admission before lifecycle intent
 
 The existing lifecycle/outcome owner distinguishes a proven Await-lock admission

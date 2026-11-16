@@ -7,6 +7,7 @@ import { ReleaseOperationStore } from "../infrastructure/persistence/release-ope
 import { ReleaseOperationPublication } from "../infrastructure/process/release-operation-publication.mjs";
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { createReleaseProgressObserver } from "../infrastructure/process/release-progress-monitor.mjs";
+import { verifyCompatibleRecipeExecutor } from "../infrastructure/process/release-recipe.mjs";
 
 // Both normal consumers use the same existing durable owner and publication
 // adapter. Construction does not recover/wake unrelated operations.
@@ -29,11 +30,12 @@ export function createReleaseOperationServices({
   const adapter = new WorkspaceReleaseOperationAdapter({ releasePreflight, publication, finalization, measureOperation: measure });
   const operations = new ReleaseOperationService({
     loadAuthorizationPolicy: () => publication.loadAuthorizationPolicy(),
-    resolveTestPlans: (candidates, selection, operation) => taskGitWorkspaces.withOperationTrace({
+    resolveTestPlans: (candidates, selection, operation, generation) => taskGitWorkspaces.withOperationTrace({
       operationId: operation.testSelectionAmendments?.at(-1)?.requestId ?? operation.requestId ?? operation.operationId,
-      releaseOperationId: operation.operationId, generation: operation.currentGeneration + 1,
+      releaseOperationId: operation.operationId, generation,
       ownerEpoch: operation.owner?.epoch,
-    }, () => measure("release:resolve-test-plans", () => publication.resolveTestPlans(candidates, selection, operation))),
+    }, () => measure("release:resolve-test-plans", () => publication.resolveTestPlans(candidates, selection, operation, generation))),
+    verifyRecipeExecutor: verifyCompatibleRecipeExecutor,
     withTaskSelection: input => taskGitWorkspaces.withOperationTrace({
       operationId: input.requestId ?? input.operation.operationId, releaseOperationId: input.operation.operationId,
       generation: input.operation.currentGeneration + 1,
