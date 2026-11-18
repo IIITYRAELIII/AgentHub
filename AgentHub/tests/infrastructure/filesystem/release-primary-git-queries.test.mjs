@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { ReleaseGitWorkspaceService } from "../../../src/infrastructure/filesystem/release-git-workspace.mjs";
+import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { preparationGitInvocation, withPreparationGitIsolation } from "../../../src/infrastructure/filesystem/preparation-git-isolation.mjs";
 import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
 
@@ -42,7 +42,7 @@ async function fixture(t) {
   const isolation = path.join(root, ".git", "fixture-isolation");
   await mkdir(path.join(isolation, "empty-hooks"), { recursive: true });
   await writeFile(path.join(isolation, "empty-gitconfig"), "");
-  const service = new ReleaseGitWorkspaceService({ dataDir: path.join(root, ".git", "data"),
+  const service = new TaskIntegrationGitService({ dataDir: path.join(root, ".git", "data"),
     environment: { LOCALAPPDATA: path.join(root, ".git", "state") } });
   const snapshot = async () => withPreparationGitIsolation(isolation, async () => {
     const index = await readFile(path.join(root, ".git", "index")), events = [];

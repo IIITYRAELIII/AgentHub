@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { StorageRetentionService } from "../../src/application/storage-retention-service.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { ReleaseGitWorkspaceService } from "../../src/infrastructure/filesystem/release-git-workspace.mjs";
+import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { RuntimeTimerCoordinator } from "../../src/runtime/runtime-timer-coordinator.mjs";
 import { agentHubRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { RuntimeUpdateBackupRetention } from "../../src/infrastructure/persistence/runtime-update-backup-retention.mjs";
@@ -17,14 +17,14 @@ RuntimeUpdateBackupRetention.prototype.list = async function (...args) {
   return backupList.apply(this, args);
 };
 for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwner"], [TaskGitWorkspaceService, "artifactRetentionOwner"],
-  [ReleaseGitWorkspaceService, "storageRetentionOwner"], [ReleaseGitWorkspaceService, "selectedRepositoryRetentionOwner"]]) {
+  [TaskIntegrationGitService, "storageRetentionOwner"], [TaskIntegrationGitService, "selectedRepositoryRetentionOwner"]]) {
   const original = Factory.prototype[method];
   Factory.prototype[method] = function (options) {
     if (Factory === TaskGitWorkspaceService) {
       assert.ok(options.taskBoard, "real Task board must reach the native merge owner");
     } else {
       assert.equal(options.readGeneration("missing-fixture-operation", 1), null,
-        "real ReleaseOperationService must resolve the retention proof");
+        "read-only historical Task owner must resolve the retention proof");
     }
     const owner = original.call(this, options);
     if (method === "selectedRepositoryRetentionOwner") {

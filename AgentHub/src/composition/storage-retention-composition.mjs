@@ -1,3 +1,4 @@
+import { readHistoricalRetentionGeneration } from "../infrastructure/persistence/task-publication-history.mjs";
 import path from "node:path";
 import { StorageRetentionService } from "../application/storage-retention-service.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
@@ -18,33 +19,34 @@ export function storageRetentionEnabled({ environment = process.env, recording =
   return Boolean(environment.AGENT_HUB_RELEASE_ID) && environment.AGENT_HUB_TEST_CONTOUR !== "1" && !recording;
 }
 
-export function createStorageRetentionComposition({ config, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releaseOperations,
-  timers, readReady, readBusy, isStopping, health, environment = process.env } = {}) {
+export function createStorageRetentionComposition({ config, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces,
+  timers, readReady, readBusy, isStopping, health, trace = null, environment = process.env } = {}) {
   if (!storageRetentionEnabled({ environment, recording: Boolean(config.testContourRecording) })) return null;
+  const readGeneration = (operationId, generation) => readHistoricalRetentionGeneration({ dataDir: config.dataDir, operationId, generation });
   const service = new StorageRetentionService({ store, timers, isStopping,
     owners: [new RuntimeUpdateBackupRetention({ runtimeRoot: environment.AGENT_HUB_RUNTIME_ROOT ?? defaultRuntimeRoot({ environment }), store,
-      isStopping: () => isStopping() || readBusy() }),
-      taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration: (id, generation) => releaseOperations.retentionGeneration(id, generation),
+      isStopping: () => isStopping() || readBusy(), trace }),
+      taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration: () => null,
         isStopping: () => isStopping() || readBusy() }),
       new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), pythonExe: config.pythonExe, store,
         isStopping: () => isStopping() || readBusy() }),
       releaseGitWorkspaces.storageRetentionOwner({
-        readGeneration: (id, generation) => releaseOperations.retentionGeneration(id, generation),
+        readGeneration: readGeneration,
         isStopping: () => isStopping() || readBusy(),
       }),
       releaseGitWorkspaces.selectedRepositoryRetentionOwner({ taskBoard, store,
         recordTiming: taskGitWorkspaces.recordTiming,
-        readGeneration: (id, generation) => releaseOperations.retentionGeneration(id, generation),
+        readGeneration: readGeneration,
         isStopping: () => isStopping() || readBusy(),
       }),
       taskGitWorkspaces.artifactRetentionOwner({ taskBoard, store,
-        readGeneration: (id, generation) => releaseOperations.retentionGeneration(id, generation),
+        readGeneration: readGeneration,
         isStopping: () => isStopping() || readBusy(),
       })],
     readContext: () => ({ ready: readReady(), busy: readBusy(), releaseId: environment.AGENT_HUB_RELEASE_ID, isolated: false }),
     withLease: fn => withStorageRetentionLease(config.dataDir, fn),
   });
   // Health reads only cached bounded status, never the maintenance DB or files.
-  health.setDiagnosticSource("storageRetention", () => service.status());
+  health.setDiagnosticSource("storageRetention", () => ({ ...service.status(), busy: readBusy() }));
   return service;
 }

@@ -13,7 +13,7 @@ import { retireSealedNativeCapture } from "../../../src/infrastructure/filesyste
 import { nativeReuseCandidates } from "../../../src/infrastructure/filesystem/native-merge-reuse.mjs";
 import { withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
 import { inventoryNativeCapture } from "../../../src/infrastructure/filesystem/native-capture-inventory.mjs";
-import { ReleaseGitWorkspaceService } from "../../../src/infrastructure/filesystem/release-git-workspace.mjs";
+import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
@@ -352,7 +352,7 @@ test("private scopes retain the enclosing failed native binding fence", { skip: 
   });
 });
 
-test("ReleaseGit factory retires the typed clone under real Task, repository, installation and archive guards", { skip: process.platform !== "win32" }, async t => {
+test("TaskIntegrationGit factory retires the typed clone under real Task, repository, installation and archive guards", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t), databaseFile = path.join(f.dataDir, "journal.sqlite");
   const catalog = await new WorkspaceCatalogStore({ databaseFile }).load();
   const workspace = catalog.createWorkspace({ name: "Selected retirement fixture" });
@@ -384,7 +384,7 @@ test("ReleaseGit factory retires the typed clone under real Task, repository, in
   await writeFile(path.join(runtime, "runtime-manifest.json"), JSON.stringify({ sourceRoot: source,
     publicationRevision: f.publication.candidates[0].commit }));
   await writeFile(path.join(f.root, "current.json"), JSON.stringify({ current: "fixture-current", previous: null }));
-  const releaseGit = new ReleaseGitWorkspaceService({ dataDir: f.dataDir, readPreparationOriginal: id => catalog.mcpOperation(id) });
+  const releaseGit = new TaskIntegrationGitService({ dataDir: f.dataDir, readPreparationOriginal: id => catalog.mcpOperation(id) });
   const owner = releaseGit.selectedRepositoryRetentionOwner({ taskBoard: board, readGeneration: () => f.publication,
     store: f.store, recordTiming: event => f.timings.push(event) });
   const preview = await owner.preview({ candidate: f.candidate });

@@ -9,15 +9,15 @@ import { promisify } from "node:util";
 import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
 import { TaskBoardService } from "../../src/application/task-board-service.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
-import { WorkspaceReleasePreflightService } from "../../src/application/workspace-release-preflight-service.mjs";
+import { TaskIntegrationService } from "../../src/application/task-integration-service.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
-import { ReleaseOperationStore } from "../../src/infrastructure/persistence/release-operation-store.mjs";
+import { releaseIdentitySha256 } from "../../src/domain/legacy-task-publication-proof.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { ReleaseGitWorkspaceService } from "../../src/infrastructure/filesystem/release-git-workspace.mjs";
-import { openReleaseRuntime } from "../../release.mjs";
+import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
+import { openTaskAwaitCutoverRuntime } from "../../task-await-cutover.mjs";
 import { createPersistenceMutationCapabilities } from "../../src/composition/persistence-mutation-composition.mjs";
-import { readAbandonedReleaseServiceGeneration } from "../../src/infrastructure/persistence/release-operation-store.mjs";
+import { readAbandonedReleaseServiceGeneration } from "../../src/infrastructure/persistence/task-publication-history.mjs";
 
 const exec = promisify(execFile);
 const git = async (cwd, ...args) => String((await exec("git", args, { cwd, windowsHide: true })).stdout).trim();
@@ -57,44 +57,56 @@ async function fixture(t, { assignedStream = true, canonicalRuntime = false } = 
   store.updateChecklist({ id: task.id, operation: "link", itemId: added.itemId, linkedTaskId: child.id,
     releaseReference: { taskRevision: store.task(child.id).revision, gitReferences: store.task(child.id).gitReferences },
     expectedRevision: added.task.revision, requestId: "link" });
-  const releases = new ReleaseOperationStore({ dataDir });
-  const operation = releases.create({ operationId: "failed-release", requestId: "original-release", workspaceId: workspace.id,
-    streamId: stream.id, threadId: "rm", runnerVersion: "fixture", authorization: {
-      taskIds: [child.id], approvedTargets: [{ id: "production", kind: "git-runtime" }], validationMode: "full",
-    } }).operation;
-  releases.putGeneration({ operationId: operation.operationId, generation: 1,
+  // Historical rows in disposable SQLite only: no removed release writer/runtime.
+  const historicalFile = path.join(dataDir, "runtime.sqlite");
+  const historical = new DatabaseSync(historicalFile);
+  historical.exec(`CREATE TABLE IF NOT EXISTS release_operations(operation_id TEXT PRIMARY KEY, operation_json TEXT);
+    CREATE TABLE IF NOT EXISTS release_candidate_generations(operation_id TEXT,generation INTEGER,identity_sha256 TEXT,generation_json TEXT,PRIMARY KEY(operation_id,generation));`);
+  const digest = releaseIdentitySha256;
+  const authorization = { taskIds: [child.id], approvedTargets: [{ id: "production", kind: "git-runtime" }], validationMode: "full" };
+  const generationBody = { operationId: "failed-release", generation: 1,
     repositoryBases: [{ repositoryRoot: primary, baseCommit: commit }],
     selectedResults: [{ taskId: child.id, resultCommit: commit, acceptanceRevision: 1 }],
-    candidates: [{ repositoryRoot: primary, releaseRoot: path.join(root, "frozen"), commit, tree, manifestHash: "f".repeat(64) }], runnerVersion: "fixture" });
-  releases.transition(operation.operationId, { state: "compose", currentGeneration: 1,
-    selectedResults: [{ taskId: child.id, resultCommit: commit, acceptanceRevision: 1 }] }, { expectedRevision: operation.revision });
-  releases.transition(operation.operationId, { state: "failed", lastError: { step: "compose", message: "retained failure" } },
-    { expectedRevision: releases.get(operation.operationId).revision });
+    candidates: [{ repositoryRoot: primary, releaseRoot: path.join(root, "frozen"), commit, tree, manifestHash: "f".repeat(64) }], runnerVersion: "fixture" };
+  const operation = { operationId: "failed-release", requestId: "original-release", workspaceId: workspace.id,
+    streamId: stream.id, threadId: "rm", revision: 3, currentGeneration: 1, owner: null,
+    state: "failed", completedAt: "2026-11-18T00:00:00.000Z", lastError: { step: "compose", message: "retained failure" },
+    authorization: { ...authorization, fingerprint: digest(authorization) }, selectedResults: generationBody.selectedResults };
+  historical.prepare("INSERT INTO release_operations VALUES (?,?)").run(operation.operationId, JSON.stringify(operation));
+  historical.prepare("INSERT INTO release_candidate_generations VALUES (?,?,?,?)").run(operation.operationId, 1,
+    digest(generationBody), JSON.stringify({ ...generationBody, identitySha256: digest(generationBody) }));
+  historical.close();
+  const releases = {
+    get(id) { const db = new DatabaseSync(historicalFile, { readOnly: true });
+      try { const row = db.prepare("SELECT operation_json FROM release_operations WHERE operation_id=?").get(id);
+        return row && JSON.parse(row.operation_json); } finally { db.close(); } },
+    snapshot(id) { return this.get(id); },
+  };
   const taskGit = new TaskGitWorkspaceService({ dataDir, prepareDependencies: async () => ({}), recordTiming: () => {} });
-  const releaseGit = new ReleaseGitWorkspaceService({ dataDir });
-  const preflight = new WorkspaceReleasePreflightService({ releasePlanner: { plan: () => assert.fail("no publication selection") },
+  const releaseGit = new TaskIntegrationGitService({ dataDir });
+  const preflight = new TaskIntegrationService({ releasePlanner: { plan: () => assert.fail("no publication selection") },
     taskGitWorkspaces: taskGit, releaseGitWorkspaces: releaseGit,
     resolveReleaseValidationSource: () => assert.fail("no validation source"),
     readPublicationState: () => assert.fail("no publication read"),
     validateProductionCandidate: () => assert.fail("no publication validation") });
   const lifecycle = new TaskLifecycleService({ taskBoard: board, workspaceCatalog: catalog, taskGitWorkspaces: taskGit, releasePreflight: preflight });
-  const execution = { active: false };
-  const hub = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board, taskGitWorkspaces: taskGit, taskLifecycle: lifecycle,
+
+  let hub = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board, taskGitWorkspaces: taskGit, taskLifecycle: lifecycle,
     releasePreflight: preflight, releasePlanner: { plan: () => assert.fail("no selection") },
     releaseCompleter: { completeRelease: () => assert.fail("no publication") },
-    releaseOperations: { setEventDelivery() {}, hasLocalWork: () => execution.active },
     workLog: { threadTurns: () => [] }, attachmentDirectory: root, secret: "fixture", reconcilePendingOnStartup: false });
   if (canonicalRuntime) {
-    const runtime = await openReleaseRuntime({ enablePersistenceTrace: false, openTaskRuntime: async () => ({ service: hub,
-      config: { dataDir }, taskBoard: board, workspaceCatalog: capabilities.workspaceCatalogStore, close() {} }) });
-    t.after(() => runtime.close());
+    const runtime = await openTaskAwaitCutoverRuntime({ config: { dataDir, taskBoard: { autoPlaceConfidence: 0.9 } },
+      openStores: async () => ({ workspaceCatalogStore: catalog, taskBoardStore: store }),
+      taskGitWorkspaces: taskGit, releaseGitWorkspaces: releaseGit, releasePreflight: preflight });
+    hub = runtime.service;
   }
   const token = hub.contextToken({ provider: "codex", threadId: "rm" });
   const call = (name, args) => hub.call(name, { context_token: token, ...args });
   const failed = releases.get(operation.operationId);
   const input = { operationId: failed.operationId, expectedRevision: failed.revision, expectedGeneration: failed.currentGeneration };
   const args = { task_id: task.id, completion_mode: "abandoned_release_service", abandoned_release: input };
-  return { root, primary, dataDir, store, board, catalog, task, child, releases, taskGit, lifecycle, hub, call, args, failed, execution, stream,
+  return { root, primary, dataDir, store, board, catalog, task, child, releases, taskGit, lifecycle, hub, call, args, failed, stream,
     preview: () => call("hub_task_complete", { ...args, request_id: "preview" }),
     confirm: p => call("hub_task_complete", { ...args, request_id: "confirmed", confirm_cleanup: true, expected_cleanup_token: p.cleanupToken }) };
 }
@@ -206,8 +218,14 @@ test("abandoned closure refuses stale/foreign originals and a running worker bef
     await assert.rejects(f.call("hub_task_complete", { ...f.args, request_id: name,
       abandoned_release: { ...f.args.abandoned_release, ...patch } }), /exact idle FAILED/);
   }
-  f.execution.active = true;
+  const db = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+  db.prepare("UPDATE release_operations SET operation_json=? WHERE operation_id=?")
+    .run(JSON.stringify({ ...f.failed, owner: { ownerId: "still-active" } }), f.failed.operationId); db.close();
   await assert.rejects(f.preview(), /active worker/);
+  const restore = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+  assert.deepEqual(JSON.parse(restore.prepare("SELECT operation_json FROM release_operations WHERE operation_id=?").get(f.failed.operationId).operation_json),
+    { ...f.failed, owner: { ownerId: "still-active" } }, "refusal preserves the active original");
+  restore.prepare("UPDATE release_operations SET operation_json=? WHERE operation_id=?").run(JSON.stringify(f.failed), f.failed.operationId); restore.close();
   assert.equal(f.board.task(f.task.id).status, "open");
   assert.deepEqual(f.releases.snapshot(f.failed.operationId), before);
   assert.equal(f.board.lifecycleTransition("confirmed"), null);

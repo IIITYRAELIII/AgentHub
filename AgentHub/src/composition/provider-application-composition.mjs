@@ -177,10 +177,10 @@ export async function createProviderApplicationComposition({
   const maintenanceOperations = new MaintenanceOperationStore({ dataDir: config.dataDir });
   const storageRetention = createStorageRetentionComposition({ config, store: maintenanceOperations,
     taskBoard: infrastructure.taskBoard, taskGitWorkspaces: infrastructure.taskGitWorkspaces,
-    releaseGitWorkspaces: infrastructure.releaseGitWorkspaces, releaseOperations: infrastructure.releaseOperations,
+    releaseGitWorkspaces: infrastructure.releaseGitWorkspaces,
     timers: runtimeTimers, readReady: () => agentHubRuntimeHealth.snapshot().ready,
     readBusy: () => runtimeData.taskRuns.size > 0, isStopping: () => hostState.stopping,
-    health: agentHubRuntimeHealth });
+    health: agentHubRuntimeHealth, trace: commandTraceService });
   agentHubRuntimeHealth.setDiagnosticSource("restart", () => {
     const settled = maintenanceOperations.latestSettledRestart();
     return settled ? { operationId: settled.operationId, status: settled.status,
