@@ -41,7 +41,7 @@ export class TaskBoardService {
     for (const name of [
       "create", "task", "list", "move", "markStarted", "orderedColumnIds", "moveColumn",
       "notesComment", "setNotesComment", "reassignWorkspace", "claim", "claimedTaskForTurn",
-      "recordTaskTurn", "adoptLegacyGitReference", "releaseTasks", "completeRelease",
+      "recordTaskTurn", "adoptLegacyGitReference", "releaseTasks",
     ]) requiredMethod(store, name);
     if (typeof workspaceCatalog?.hierarchy !== "function") throw new TypeError("workspaceCatalog is required");
     this.store = typeof store.runMutation === "function" ? createTaskBoardMutationOwner(store) : store;
@@ -62,6 +62,13 @@ export class TaskBoardService {
 
   close() {
     return this.store.close?.();
+  }
+
+  get snapshotRevision() {
+    const boardRevision = this.store.snapshotRevision ?? this.store.revision;
+    const workspaceRevision = this.workspaceCatalog.snapshotRevision ?? this.workspaceCatalog.revision;
+    if (boardRevision == null || workspaceRevision == null) return "";
+    return `${String(boardRevision)}:${String(workspaceRevision)}`;
   }
 
   #event(type, task, payload = {}, options = {}) {
@@ -104,8 +111,13 @@ export class TaskBoardService {
     return publicTaskCard(this.task(id));
   }
 
-  snapshot({ includeDetails = false } = {}) {
-    return this.store.list({ includeDetails }).map(publicTaskCard);
+  snapshot({ includeDetails = false, compactPresentation = false } = {}) {
+    return this.store.list({ includeDetails }).map(task => {
+      const card = publicTaskCard(task);
+      if (!compactPresentation || includeDetails) return card;
+      const { rawText, correctedText, description, ...summary } = card;
+      return { ...summary, text: card.title, presentationDeferred: true };
+    });
   }
 
   workspaces() {
@@ -378,6 +390,11 @@ export class TaskBoardService {
     return this.store.recordWorkflowAdmissionRefusal(payload);
   }
 
+  recordUnadmittedAwaitRefusal(payload) {
+    requiredMethod(this.store, "recordUnadmittedAwaitRefusal");
+    return this.store.recordUnadmittedAwaitRefusal(payload);
+  }
+
   returnedNativeTestPriorResult(taskId) {
     requiredMethod(this.store, "returnedNativeTestPriorResult");
     return this.store.returnedNativeTestPriorResult(taskId);
@@ -467,22 +484,6 @@ export class TaskBoardService {
   assertSelectedAbsorptionState(payload) {
     requiredMethod(this.store, "assertSelectedAbsorptionState");
     return this.store.assertSelectedAbsorptionState(payload);
-  }
-
-  completeRelease(workspaceId, payload = {}) {
-    return this.store.completeRelease(workspaceId, payload);
-  }
-
-  completeReleaseOperation(workspaceId, payload = {}) {
-    requiredMethod(this.store, "completeReleaseOperation");
-    return this.store.completeReleaseOperation(workspaceId, payload);
-  }
-
-  get snapshotRevision() {
-    const boardRevision = this.store.snapshotRevision ?? this.store.revision;
-    const workspaceRevision = this.workspaceCatalog.snapshotRevision ?? this.workspaceCatalog.revision;
-    if (boardRevision == null || workspaceRevision == null) return "";
-    return `${String(boardRevision)}:${String(workspaceRevision)}`;
   }
 
   prepareStart({ id, workspaceId, streamId, requestId, streamName = null, reassign = false, expectedRevision = null } = {}) {

@@ -5,6 +5,8 @@ const context = new AsyncLocalStorage();
 const MAX_DETAIL_SPANS = 512;
 // Fixed diagnostic classes only; no argv, paths or caller-provided stage labels.
 const AGGREGATE_STAGES = new Set(["git-child", "owned-command", "lease-assert", "process-guard",
+  "native-retire:owned-setup", "native-retire:current", "native-retire:source-pins", "native-retire:archive-read",
+  "native-retire:archive-lease-wait", "native-retire:archive-intake", "native-retire:archive-verification", "native-retire:native-call",
   "repository-guards", "release:git-command", "release:git-input", "release:base-evidence",
   "release:integration-evidence", "native:history-authority", "native:task-histories",
   "native:cutover", "native:promotion-authority", "lock-native-bootstrap", "lock-native-publish",
@@ -37,6 +39,8 @@ function emit(state, event) {
   const started = performance.now();
   try {
     const result = state.record({ component: "task-operation-timing", operationId: state.operationId,
+      ...(state.releaseOperationId ? { releaseOperationId: state.releaseOperationId, processId: process.pid,
+        ...(state.ownerEpoch === undefined ? {} : { ownerEpoch: state.ownerEpoch }) } : {}),
       traceId: state.traceId,
       ...(state.generation === undefined ? {} : { generation: state.generation }),
       taskId: state.taskId, at: new Date().toISOString(), ...event });
@@ -106,6 +110,8 @@ export function createTaskOperationTimingBatchRecorder(writeBatch, { maxEvents =
         // This second, bounded diagnostic write reports the cost of the final
         // summary batch. Its own latency is the one explicitly unmeasured tail.
         writeBatch([{ component: event.component, operationId: event.operationId,
+          ...(event.releaseOperationId ? { releaseOperationId: event.releaseOperationId, processId: event.processId,
+            ...(event.ownerEpoch === undefined ? {} : { ownerEpoch: event.ownerEpoch }) } : {}),
           traceId: event.traceId, taskId: event.taskId,
           ...(event.generation === undefined ? {} : { generation: event.generation }), at: new Date().toISOString(),
           stage: "timing-sink-final", phase: "checkpoint", finalBatchWriteMs,
@@ -151,9 +157,11 @@ export function recordTaskOperationTiming(stage, metadata = {}) {
   emit(context.getStore(), { stage, phase: "checkpoint", ...metadata });
 }
 
-export function withTaskOperationTiming({ operationId, taskId, generation, record }, operation) {
+export function withTaskOperationTiming({ operationId, taskId, generation, releaseOperationId, ownerEpoch, record }, operation) {
   if (!operationId || typeof record !== "function") return operation();
   const state = { operationId: String(operationId).slice(0, 512), taskId: String(taskId ?? "").slice(0, 160),
+    ...(releaseOperationId ? { releaseOperationId: String(releaseOperationId).slice(0, 200),
+      ...(Number.isSafeInteger(ownerEpoch) ? { ownerEpoch } : {}) } : {}),
     ...(Number.isSafeInteger(generation) && generation > 0 ? { generation } : {}),
     traceId: ++nextTraceId,
     record, sequence: 0, details: 0, suppressed: 0, closed: false, aggregates: new Map(),

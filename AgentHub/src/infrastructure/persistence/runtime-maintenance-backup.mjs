@@ -1,8 +1,9 @@
 import { backup, DatabaseSync } from "node:sqlite";
 import { copyFile, lstat, mkdir, open, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
-import { packageFile } from "../filesystem/runtime-package-target.mjs";
+import { packageDirectory, packageFile } from "../filesystem/runtime-package-target.mjs";
 import { protectRuntimeDirectory } from "../filesystem/runtime-security.mjs";
+import { observeInterprocessLockDirectories } from "../process/interprocess-lock.mjs";
 
 // Declared mutable state, not a full-data/disk backup (ADR-HUB-380).
 const scope = "runtime-durable-state-v1";
@@ -27,6 +28,16 @@ async function plain(file, type) {
 // Read-only support inspection, reused for a fresh stopped inventory.
 // No SQLite open/transaction, data copy or retained-tree descent.
 export async function inspectRuntimeBackupScope({ runtimeRoot }) {
+  return inspectScope({ runtimeRoot });
+}
+
+// Admission is open here. Only the actual in-process lock producer can identify
+// its ephemeral directories; no ENOENT/name filter applies to durable state.
+export async function preflightRuntimeBackupScope({ runtimeRoot }) {
+  return observeInterprocessLockDirectories(isOwnedLockDirectory => inspectScope({ runtimeRoot, isOwnedLockDirectory }));
+}
+
+async function inspectScope({ runtimeRoot, isOwnedLockDirectory = async () => false }) {
   const root = path.resolve(runtimeRoot), data = path.join(root, "data");
   if (await realpath(root) !== root) throw new Error("Maintenance runtime root must be physical");
   const directories = [], files = [], retained = [];
@@ -68,6 +79,7 @@ export async function inspectRuntimeBackupScope({ runtimeRoot }) {
         await file(child, childRelative);
         continue;
       }
+      if (await isOwnedLockDirectory(child)) continue;
       const info = await lstat(child, { bigint: true });
       if (info.isSymbolicLink()) throw new Error("Maintenance backup refuses linked state");
       if (info.isDirectory()) {
@@ -129,17 +141,46 @@ export async function assertRuntimeBackupScope(inventory) {
 
 // The native parent holding original empty Job/root gate supplies assertStopped.
 // Earlier support inspection never supplies this authority.
-export async function backupStoppedRuntime({ runtimeRoot, destination, assertStopped }) {
-  await assertStopped();
-  const inventory = await inspectRuntimeBackupScope({ runtimeRoot });
-  const relative = path.relative(inventory.runtimeRoot, path.resolve(destination));
+export async function assertRuntimeExternalDirectory(runtimeRoot, directory) {
+  const runtime = await packageDirectory(runtimeRoot);
+  const parent = await packageDirectory(directory);
+  if (parent.directory !== path.resolve(directory)) {
+    throw new Error("Maintenance backup parent must be physical");
+  }
+  const relative = path.relative(runtime.directory, parent.directory);
   // Windows relative() returns an absolute path for a different volume. That
   // is outside the source too; the ordinary exclusive mkdir guard still applies.
   if (!relative || (!path.isAbsolute(relative) && !relative.startsWith(`..${path.sep}`) && relative !== "..")) {
-    throw new Error("Maintenance backup destination must be outside runtime root");
+    throw Object.assign(new Error("Maintenance backup destination must be outside runtime root"), {
+      code: "MAINTENANCE_BACKUP_INSIDE_RUNTIME",
+    });
   }
+  return { runtime, parent };
+}
+
+export async function preflightRuntimeBackupDestination({ runtimeRoot, destination }) {
+  const proof = await assertRuntimeExternalDirectory(runtimeRoot, path.dirname(path.resolve(destination)));
+  const relative = path.relative(proof.runtime.directory, path.resolve(destination));
+  if (!relative || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`))) {
+    throw Object.assign(new Error("Maintenance backup destination must be outside runtime root"), {
+      code: "MAINTENANCE_BACKUP_INSIDE_RUNTIME",
+    });
+  }
+  await lstat(destination).then(() => {
+    throw Object.assign(new Error("EEXIST: Maintenance backup destination is already occupied"), { code: "EEXIST" });
+  }, error => { if (error.code !== "ENOENT") throw error; });
+  return { ...proof, destination: path.resolve(destination) };
+}
+
+export async function backupStoppedRuntime({ runtimeRoot, destination, assertStopped, onCreated = null }) {
+  await assertStopped();
+  const inventory = await inspectRuntimeBackupScope({ runtimeRoot });
+  await preflightRuntimeBackupDestination({ runtimeRoot, destination });
   await mkdir(destination); // Exclusive: never overwrite a prior backup.
   await protectRuntimeDirectory(destination);
+  // Exclusive destination and planned names are checkpointed before copying.
+  // A caught partial backup can later be sealed without adopting foreign files.
+  await onCreated?.({ directory: destination, files: inventory.files });
   const reservations = [], records = [];
   let failure;
   try {

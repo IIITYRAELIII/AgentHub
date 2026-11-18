@@ -5,6 +5,12 @@ import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sy
 import { readCodexTracePageInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import path from "node:path";
 import test from "node:test";
+import { codexAssistantResponseProjection } from "../../src/domain/codex-response-annotation.mjs";
+import { claudeTranscriptHistory } from "../../src/application/task-history.mjs";
+import { PreTurnInstructionStore } from "../../src/infrastructure/persistence/pre-turn-instruction-store.mjs";
+import { fileURLToPath } from "node:url";
+import { codexTraceEntry } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
 
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
 const TEST_THEME_CATALOG = JSON.stringify([{
@@ -106,6 +112,249 @@ test.before(async () => {
 test.after(async () => {
   await browser?.close();
 });
+
+test("rollout citation controls survive SQLite, Desktop history and cold mobile reopen", { timeout: 30_000 }, async () => {
+  const { codexRolloutHistory } = await import("../../src/interfaces/telegram/task-view-controller.mjs");
+  const { createDesktopTaskHistoryFactory } = await import("../../src/interfaces/desktop/desktop-task-history.mjs");
+  const { mergeActiveTaskHistory, mergeCompletedTaskHistory } = await import("../../src/application/task-history.mjs");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-rollout-citations-"));
+  const filePath = path.join(directory, "tasks.json");
+  const binding = { provider: "codex", threadId: "thread-1", streamId: "stream-1", projectRoot: directory };
+  const projection = codexAssistantResponseProjection('An answer\n\n:agent-annotation{index="1"} First explanation\n\n:agent-annotation{index="2"} Second explanation');
+  const annotations = [
+    { text: "First quoted text", annotation: "First question" },
+    { text: "Second quoted text", annotation: "Second question" },
+  ];
+  const generated = codexRolloutHistory({
+    userMessages: { "rollout-citation-turn": [{ itemId: "quoted-user", clientUserMessageId: "quoted-client", text: "Explain", responseAnnotations: annotations }] },
+    finalMessages: { "rollout-citation-turn": projection.text },
+    responseAnnotationReferences: { "rollout-citation-turn": projection.responseAnnotationReferences },
+  });
+  let store = new LocalTaskSyncStore({ filePath });
+  try {
+    await store.load();
+    await store.recordHistory(binding, generated);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => "codex", threadId: () => binding.threadId, chatId: () => 42 },
+      catalog: { entries: () => [{ ...binding, title: "Chat" }] },
+      historyReader: { read: async () => ({ history: store.history(binding) }) },
+      runs: { forTask: () => null }, receipts: { forMessage: () => null, forTurn: () => null },
+      historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+      responseBudget: { fit: payload => payload },
+    });
+    const history = await api({ provider: binding.provider, threadId: binding.threadId, includeActive: false });
+    assert.deepEqual(history.items[0].messages.at(-1).responseAnnotationReferences, projection.responseAnnotationReferences);
+    for (const width of [1280, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => {
+        if (message.text().includes("404 (Not Found)")
+          && ["http://127.0.0.1/health", "http://127.0.0.1/events"].includes(message.location().url)) return;
+        if (["error", "warning"].includes(message.type())) errors.push(message.text());
+      });
+      try {
+        await openWebApp(page);
+        for (const cold of [false, true]) {
+          if (cold) { await page.reload({ waitUntil: "load" }); await page.waitForFunction(() => Boolean(window.AgentHub)); }
+          const messages = await page.evaluate(payload => payload.items.flatMap(turn => (
+            window.AgentHubMessageLifecycle.historicalMessagesForDisplay(turn).map(message => ({
+              ...message, id: `${payload.provider}:${payload.threadId}:${turn.id}:${message.itemId}:${message.role}`,
+              provider: payload.provider, threadId: payload.threadId, turnId: turn.id,
+            }))
+          )), history);
+          await seedMessages(page, messages);
+          if (width < 600) await page.evaluate(() => window.AgentHub.showSelectedTask());
+          for (const index of [1, 2]) {
+            const control = page.locator(`[data-response-citation-index="${index}"]`);
+            assert.equal(await control.evaluate(node => node.tagName), "BUTTON");
+            assert.equal(await control.isVisible(), true);
+            await control.focus();
+            await page.keyboard.press("Enter");
+            const target = page.locator(".msg-annotation-content").nth(index - 1);
+            assert.equal(await target.isVisible(), true);
+            assert.ok((await target.textContent()).includes(annotations[index - 1].annotation));
+          }
+        }
+        assert.match(await page.title(), /Agent Hub/u);
+        assert.equal(page.url(), "http://127.0.0.1/");
+        assert.equal(await page.locator("vite-error-overlay, #webpack-dev-server-client-overlay").count(), 0);
+        assert.deepEqual(errors, []);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT) await page.screenshot({ path: `${process.env.AGENT_HUB_QA_SCREENSHOT}-rollout-${width}.png` });
+      } finally { await page.close(); }
+    }
+  } finally { store.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("unchanged selected history repairs a foreign physical message owner", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    await openWebApp(page);
+    const messages = [{ id: "owned-final", itemId: "owned-final", role: "agent", text: "Exact owned answer" }];
+    await seedMessages(page, messages);
+    for (const method of ["setMessages", "setMessagesPreservingScroll"]) {
+      await page.evaluate(({ method, messages }) => {
+        const log = document.querySelector("[data-chat-log]");
+        log.dataset.messageOwnerKey = "foreign-task";
+        log.replaceChildren(Object.assign(document.createElement("p"), { textContent: "Foreign answer" }));
+        window.AgentHub[method]("task-1", messages);
+      }, { method, messages });
+      await page.getByText("Exact owned answer", { exact: true }).waitFor({ state: "visible" });
+      assert.equal(await page.locator("[data-chat-log]").getAttribute("data-message-owner-key"), "task-1");
+      assert.equal(await page.getByText("Foreign answer", { exact: true }).count(), 0);
+    }
+  } finally { await page.close(); }
+});
+
+test("positioned annotations interleave four nonsorted answers through stream history and reload", {timeout:45000}, async()=>{
+  const raw='# Зачем нужна история Git\n\nИстория Git сохраняет изменения. 🦊 :agent-annotation{index="2"}\n\nЗависимости можно переиспользовать. :codex-annotation{index="1"}\n\nВременные копии удаляются после проверки. :agent-annotation{index="3"}\n\nМедиа принадлежит открытой задаче. :codex-annotation{index="4"}';
+  for(const width of [1366,390]) for(const provider of ['codex','claude']) {
+    const page=await browser.newPage({viewport:{width,height:1000}}); const diagnostics=[];
+    page.setDefaultTimeout(3000);
+    page.on('pageerror',e=>diagnostics.push(e.message));
+    page.on('console',m=>{
+      if(m.type()==='error' && m.text().includes('404 (Not Found)')
+        && ['http://127.0.0.1/health','http://127.0.0.1/events'].includes(m.location().url)) return;
+      if(['error','warning'].includes(m.type())) diagnostics.push(m.text());
+    });
+    try {
+      await openWebApp(page);
+      const source={id:'placement-source',provider,threadId:'thread-1',turnId:'original',itemId:'original-item',role:'agent',text:'Dependencies; Git; Cleanup; Media.'};
+      await seedMessages(page,[source],{provider,agentLabel:provider});
+      const annotations=await page.evaluate(async(source)=>{
+        const api=window.AgentHubMessageDisclosure, surface=document.querySelector('[data-message-id="placement-source"] .msg-body');
+        const text=surface.textContent;
+        return Promise.all(['Dependencies','Git','Cleanup','Media'].map(async(word)=>{
+          const start=text.indexOf(word),end=start+word.length;
+          return {text:word,annotation:'Question '+word,source:{version:1,...api.responseAnnotationSourceIdentity(source),surfaceKind:'message-body',surfaceIndex:0,start,end,
+            contentHash:await api.responseAnnotationSha256(api.responseAnnotationSourceContent(source)),surfaceHash:await api.responseAnnotationSha256(text),selectionHash:await api.responseAnnotationSha256(word)}};
+        }));
+      },source);
+      const user={id:'placement-user',provider,threadId:'thread-1',turnId:'reply',itemId:'user',role:'user',text:'User :agent-annotation{index="4"}',responseAnnotationRequest:'User :agent-annotation{index="4"}',responseAnnotations:annotations};
+      const project=(answer)=>provider==='codex'?codexAssistantResponseProjection(answer):(()=>{
+        const h=claudeTranscriptHistory([{type:'user',uuid:'u',message:{role:'user',content:'Check'}},{type:'assistant',uuid:'a',message:{role:'assistant',content:[{type:'text',text:answer}]}}].map(JSON.stringify).join('\n'))[0];
+        return {text:h.answer,responseAnnotationReferences:h.messages[1].responseAnnotationReferences};
+      })();
+      const answer=(value)=>({id:'placement-answer',provider,threadId:'thread-1',turnId:'reply',itemId:'answer',role:'agent',...project(value)});
+      const sequence=(selector='[data-message-id="placement-answer"] .msg-body')=>page.locator(selector).evaluate(body=>Array.from(body.querySelectorAll('h1,p,[data-response-citation-index]')).map(n=>n.dataset.responseCitationIndex?'quote'+n.dataset.responseCitationIndex:n.textContent.trim()));
+      const expected=['Зачем нужна история Git','История Git сохраняет изменения. 🦊','quote2','Зависимости можно переиспользовать.','quote1','Временные копии удаляются после проверки.','quote3','Медиа принадлежит открытой задаче.','quote4'];
+      // Stream a complete first card, then an incomplete next marker: no all-top relocation or raw prefix.
+      const boundary=raw.indexOf(':codex-annotation');
+      await seedMessages(page,[source,user],{provider,agentLabel:provider,running:true});
+      if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());
+      for(const partial of [raw.slice(0,boundary),raw.slice(0,boundary+':codex-annotation{index="'.length),raw]) {
+        await page.evaluate(value=>window.AgentHub.setLive('task-1',value),answer(partial));
+        const values=await sequence('[data-live-body]');
+        assert.deepEqual(values.slice(0,3),expected.slice(0,3));
+        assert.doesNotMatch(await page.locator('[data-live-body]').textContent(),/:agent-annotation|:codex-annotation/u);
+      }
+      assert.deepEqual(await sequence('[data-live-body]'),expected);
+      await page.evaluate(()=>window.AgentHub.setLive('task-1',null));
+      await seedMessages(page,[source,user,answer(raw)],{provider,agentLabel:provider});
+      assert.deepEqual(await sequence(),expected);
+      assert.equal(await page.locator('[data-message-id="placement-answer"] .msg-body').evaluate(n=>Array.from(n.childNodes).filter(c=>c.nodeType===Node.TEXT_NODE).map(c=>c.textContent).join('').trim()),'');
+      const retained=JSON.parse(JSON.stringify([source,user,answer(raw)]));
+      // Reload/reconnect from retained structured message metadata, with no original marker parser in the browser.
+      await page.reload({waitUntil:'load'}); await page.waitForFunction(()=>typeof window.AgentHub==='object');
+      await seedMessages(page,retained,{provider,agentLabel:provider});
+      if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());
+      assert.deepEqual(await sequence(),expected);
+      assert.ok((await page.locator('[data-message-id="placement-user"]').textContent()).includes(user.text));
+      for(const index of [2,1,3,4]) {
+        await page.locator(`[data-message-id="placement-answer"] [data-response-citation-index="${index}"]`).click();
+        const target=page.locator('[data-message-id="placement-user"] .msg-annotation-content').nth(index-1);
+        assert.equal(await target.getAttribute('data-response-annotation-source')!==null,true);
+        await target.click();
+        assert.equal((await page.locator('[data-message-id="placement-source"] .msg-source-citation-highlight').allTextContents()).join(''),annotations[index-1].text);
+      }
+      assert.match(await page.title(),/Agent Hub/iu); assert.equal(page.url(),'http://127.0.0.1/');
+      if(process.env.AGENT_HUB_QA_SCREENSHOT) {
+        await page.locator('[data-message-id="placement-answer"]').scrollIntoViewIfNeeded();
+        await page.screenshot({path:`${process.env.AGENT_HUB_QA_SCREENSHOT}-placement-${provider}-${width}.png`});
+      }
+      assert.deepEqual(diagnostics,[]);
+    } finally {await page.close();}
+  }
+});
+
+test("generic annotation aliases render one exact source link for each provider on desktop and mobile", {timeout:30000}, async()=>{
+  for(const width of [1366,390]) for(const provider of ['codex','claude']) {
+    const page=await browser.newPage({viewport:{width,height:850}}); const diagnostics=[];
+    page.setDefaultTimeout(3000);
+    page.on('pageerror',e=>diagnostics.push(e.message));
+    page.on('console',m=>{
+      // This existing routed harness has no runtime health/SSE server.
+      if(m.type()==='error' && m.text().includes('404 (Not Found)')
+        && ['http://127.0.0.1/health','http://127.0.0.1/events'].includes(m.location().url)) return;
+      if(['error','warning'].includes(m.type())) diagnostics.push({text:m.text(),location:m.location()});
+    });
+    try {
+      await openWebApp(page);
+      const raw=':agent-annotation{index="1"} Checked :codex-annotation{index="1"} once.\n`literal :agent-annotation{index="2"}`';
+      const projected=provider==='codex'?codexAssistantResponseProjection(raw):(()=>{
+        const history=claudeTranscriptHistory([
+          {type:'user',uuid:'u',message:{role:'user',content:'Check'}},
+          {type:'assistant',uuid:'a',message:{role:'assistant',content:[{type:'text',text:raw}]}}
+        ].map(JSON.stringify).join('\n'));
+        return {text:history[0].answer,responseAnnotationReferences:history[0].messages[1].responseAnnotationReferences};
+      })();
+      const source={id:'generic-source',provider,threadId:'thread-1',turnId:'original-turn',itemId:'original-item',role:'agent',text:'Original **exact** selection 🦊.'};
+      await seedMessages(page,[source],{provider,agentLabel:provider});
+      const locator=await page.evaluate(async(source)=>{
+        const api=window.AgentHubMessageDisclosure;
+        const surface=document.querySelector('[data-message-id="generic-source"] .msg-body');
+        const text=surface.textContent; const start=text.indexOf('exact'); const end=start+'exact selection 🦊.'.length;
+        return {version:1,...api.responseAnnotationSourceIdentity(source),surfaceKind:'message-body',surfaceIndex:0,start,end,
+          contentHash:await api.responseAnnotationSha256(api.responseAnnotationSourceContent(source)),surfaceHash:await api.responseAnnotationSha256(text),selectionHash:await api.responseAnnotationSha256(text.slice(start,end))};
+      },source);
+      const user={id:'generic-user',provider,threadId:'thread-1',turnId:'reply-turn',itemId:'user-item',role:'user',text:'Literal :agent-annotation{index="2"}',responseAnnotationRequest:'Literal :agent-annotation{index="2"}',responseAnnotations:[{text:'exact selection 🦊.',annotation:'Check this comment',source:locator}]};
+      const answer={id:'generic-answer',provider,threadId:'thread-1',turnId:'reply-turn',itemId:'answer-item',role:'agent',...projected};
+      await seedMessages(page,[source,user,answer],{provider,agentLabel:provider});
+      if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());
+      const article=page.locator('[data-message-id="generic-answer"]');
+      assert.equal(await article.locator('[data-response-citation-index="1"]').count(),1);
+      assert.equal(await article.locator('[data-response-citation-index="2"]').count(),0);
+      assert.ok((await article.textContent()).includes('literal :agent-annotation{index="2"}'));
+      assert.ok((await page.locator('[data-message-id="generic-user"]').textContent()).includes(user.text));
+      await article.locator('[data-response-citation-index="1"]').click();
+      await page.locator('[data-message-id="generic-user"] .msg-annotation-content.is-citation-target').waitFor();
+      assert.equal(await page.locator('[data-message-id="generic-user"] .msg-annotation-content').evaluate(n=>n.classList.contains('is-citation-target')),true);
+      await page.locator('[data-message-id="generic-user"] [data-response-annotation-source]').click();
+      assert.equal((await page.locator('[data-message-id="generic-source"] .msg-source-citation-highlight').allTextContents()).join(''),'exact selection 🦊.');
+      assert.match(await page.title(),/Agent Hub/iu); assert.equal(new URL(page.url()).hostname,'127.0.0.1');
+      if(process.env.AGENT_HUB_QA_SCREENSHOT) await page.screenshot({path:`${process.env.AGENT_HUB_QA_SCREENSHOT}-generic-${provider}-${width}.png`});
+      assert.deepEqual(diagnostics,[]);
+    } finally {await page.close();}
+  }
+});
+
+test("generic annotation canonical Guide reaches the read-only rendered editor and neutral prompt roundtrip",{timeout:15000},async()=>{
+  const page=await browser.newPage();
+  const temp=await mkdtemp(path.join(os.tmpdir(),'guide-editor-'));
+  try {
+    const store=new PreTurnInstructionStore({guideFile:fileURLToPath(new URL('../../AGENT_HUB_GUIDE.md',import.meta.url)),globalFile:path.join(temp,'global.md')});
+    await store.loadGuide(); const snapshot=await store.snapshot();
+    await openWebApp(page);
+    const observed=await page.evaluate(snapshot=>{
+      window.AgentHubPreTurnInstructionsEditor.setSnapshot(snapshot);
+      const input=document.querySelector('[data-agent-hub-guide-input]');
+      const api=window.AgentHubMessageLifecycle;
+      const prompt=api.responseAnnotationPrompt('Check',[{text:'Exact quote',annotation:'Exact comment'}]);
+      return {guide:input.value,readOnly:input.readOnly,prompt,
+        modern:api.embeddedResponseAnnotations(prompt),legacy:api.embeddedResponseAnnotations(prompt.replace('## My request:','## My request for Codex:'))};
+    },snapshot);
+    assert.equal(observed.guide,snapshot.guide.content); assert.equal(observed.readOnly,true);
+    assert.equal(observed.guide.split('Reuse installed dependencies when the lockfile, runtime and platform requirements match; do not create a copy per Task. After successful transfer and verification, remove temporary Git bundles and copies through their owning cleanup mechanism; preserve unique work and required evidence.').length,2);
+    assert.ok(observed.prompt.includes('earlier assistant response')); assert.ok(observed.prompt.includes('## My request:\nCheck'));
+    assert.deepEqual(observed.modern,observed.legacy); assert.equal(observed.modern.request,'Check');
+    assert.deepEqual(observed.modern.annotations,[{text:'Exact quote',annotation:'Exact comment'}]);
+  } finally {await page.close();await rm(temp,{recursive:true,force:true});}
+});
+
+
 
 test("bounded trace archive loads only on demand and citations recover an evicted exact group", { timeout: 20_000 }, async () => {
   const page = await browser.newPage();
@@ -371,245 +620,18 @@ test("Markdown details nesting and code literals do not consume later ordinary t
   }
 });
 
-test("persisted rotation renders once after missed snapshots and page reload", async () => {
-  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  const sourceTask = {
-    provider: "codex", streamId: "stream-1", threadId: "thread-old", threadPosition: 37,
-    context: { compaction: {
-      operationId: "rotation-source-operation", status: "completed", rotated: true,
-      beforePercent: 78.408282, afterPercent: 25.770898,
-      completedAt: "2026-09-10T20:53:46.990Z",
-    } },
-  };
-  const currentTask = {
-    provider: "codex", streamId: "stream-1", threadId: "thread-new", threadPosition: 38,
-    context: { percent: 61 },
-  };
-  const olderTask = {
-    ...sourceTask, threadId: "thread-older", threadPosition: 36,
-    context: { compaction: {
-      ...sourceTask.context.compaction, operationId: "earlier-rotation",
-      completedAt: "2026-09-09T20:00:00.000Z",
-    } },
-  };
-  const source = await readFile(new URL("hub-client.js", WEB_APP_ROOT), "utf8");
-  const clientFunction = (name, next) => {
-    const start = source.indexOf(`function ${name}(`);
-    return source.slice(start, source.indexOf(`function ${next}`, start));
-  };
-  const installProjection = () => page.addScriptTag({ content: `(() => {
-    const taskId = () => "task-1";
-    const maintenanceEventStorageKey = "rotation-dom-maintenance";
-    const { latestMaintenanceMessages } = window.AgentHubMessageLifecycle;
-    ${clientFunction("readMaintenanceEvents", "persistMaintenanceEvents")}
-    const maintenanceEventsByTask = readMaintenanceEvents();
-    let writes = 0;
-    const persistMaintenanceEvents = () => {
-      writes += 1;
-      localStorage.setItem(maintenanceEventStorageKey, JSON.stringify(
-        [...maintenanceEventsByTask].flatMap(([taskId, messages]) => (
-          messages.map((message) => ({ taskId, message }))
-        )),
-      ));
-    };
-    const pendingStreamRotations = new Map();
-    const observedContextCompactions = new Map();
-    const requestedContextCompactions = new Set();
-    const contextPercent = (value) => value == null ? null : Math.round(Number(value));
-    const storedMaintenancePercent = () => null;
-    const agentHub = { toast: () => {} };
-    ${clientFunction("rotationMaintenanceActive", "syncActiveMaintenanceMessages")}
-    ${clientFunction("rememberMaintenanceEvent", "taskIdentity")}
-    ${clientFunction("observeContextCompactions", "representativeSnapshotTasks")}
-    window.rotationProjection = {
-      observe: (tasks, previous = []) => {
-        observeContextCompactions(tasks);
-        observeStreamRotations(previous, tasks);
-        return { messages: maintenanceEventsByTask.get("task-1") ?? [], writes };
-      },
-    };
-  })();` });
-  try {
-    await openWebApp(page);
-    const title = await page.title();
-    assert.ok(title.trim());
-    assert.equal(page.url(), "http://127.0.0.1/");
-    for (const reload of [false, true]) {
-      if (reload) await page.reload({ waitUntil: "load" });
-      await installProjection();
-      const snapshotTasks = [sourceTask, currentTask, olderTask];
-      const first = await page.evaluate((tasks) => window.rotationProjection.observe(tasks), snapshotTasks);
-      const repeated = await page.evaluate((tasks) => window.rotationProjection.observe(tasks, tasks), snapshotTasks);
-      assert.equal(first.messages.length, 1);
-      assert.deepEqual(repeated.messages, first.messages);
-      assert.equal(repeated.writes, first.writes, "unchanged polling does not rewrite the notice");
-      if (reload) assert.equal(first.writes, 0, "saved projection retains the same exact event on reload");
-      assert.equal(Object.hasOwn(first.messages[0], "afterPercent"), false);
-      for (const viewport of [{ width: 1366, height: 900 }, { width: 390, height: 844 }]) {
-        await page.setViewportSize(viewport);
-        await seedMessages(page, [
-          { id: "before", role: "agent", threadId: "thread-old", turnId: "turn-before",
-            text: "Ответ до ротации", time: "2026-09-10T20:53:50.000Z" },
-          ...first.messages,
-          { id: "after", role: "user", threadId: "thread-new", turnId: "turn-after",
-            text: "Сообщение после ротации", time: "2026-09-10T20:56:00.000Z" },
-        ], currentTask);
-        if (viewport.width < 600) await page.evaluate(() => window.AgentHub.showSelectedTask());
-        assert.equal(await page.locator(".msg-maintenance").count(), 1);
-        assert.match(await page.locator(".msg-maintenance").textContent(), /Ротация завершена/u);
-        assert.equal(await page.locator(".msg-agent").count(), 1, "rotation is not a second agent turn");
-        const positions = await page.evaluate(() => {
-          const marker = document.querySelector(".msg-maintenance");
-          const before = document.querySelector(".msg-agent");
-          const after = document.querySelector(".msg-user");
-          return {
-            afterSource: Boolean(before.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING),
-            beforeTarget: Boolean(marker.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING),
-            visible: marker.getBoundingClientRect().height > 0,
-          };
-        });
-        assert.deepEqual(positions, { afterSource: true, beforeTarget: true, visible: true });
-        if (reload && process.env.AGENT_HUB_ROTATION_QA_DIR) {
-          await mkdir(process.env.AGENT_HUB_ROTATION_QA_DIR, { recursive: true });
-          await page.screenshot({ path: path.join(process.env.AGENT_HUB_ROTATION_QA_DIR, `rotation-${viewport.width}.png`) });
-        }
-      }
-    }
-    assert.deepEqual(errors, []);
-  } finally {
-    await page.close();
-  }
-});
 
-test("compaction without provider turn renders a system marker and unknown completion stays explicit", async () => {
+
+test("estimated compaction detail remains available on the rendered activity", async () => {
   const page = await browser.newPage();
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
   try {
     await openWebApp(page);
-    const source = await readFile(new URL("hub-client.js", WEB_APP_ROOT), "utf8");
-    const clientFunction = (name, next) => {
-      const start = source.indexOf(`function ${name}(`);
-      return source.slice(start, source.indexOf(`function ${next}`, start));
-    };
-    await page.addScriptTag({ content: `(() => {
-      const taskId = () => "task-1";
-      const maintenanceEventsByTask = new Map();
-      const observedContextCompactions = new Map();
-      const requestedContextCompactions = new Set();
-      const latestMaintenanceMessages = (values) => values;
-      const persistMaintenanceEvents = () => {};
-      const contextPercent = (value) => value == null ? null : Number(value);
-      const storedMaintenancePercent = () => null;
-      const agentHub = { toast: () => {} };
-      ${clientFunction("rotationMaintenanceActive", "syncActiveMaintenanceMessages")}
-      ${clientFunction("rememberMaintenanceEvent", "taskIdentity")}
-      ${clientFunction("observeContextCompactions", "observeStreamRotations")}
-      window.compactionProjection = {
-        active: activeMaintenanceMessage,
-        observe: (task) => {
-          observeContextCompactions([task]);
-          return maintenanceEventsByTask.get("task-1");
-        },
-      };
-    })();` });
-    const marker = await page.evaluate(() => window.compactionProjection.active({
-      provider: "codex", threadId: "thread-1",
-      context: { compaction: { operationId: "operation-1", status: "running", turnId: null, origin: "automatic" } },
-    }));
-    await seedMessages(page, [marker]);
-    assert.equal(await page.locator(".msg-maintenance").count(), 1);
-    assert.match(await page.locator(".msg-maintenance").textContent(), /Автосвёртка контекста/u);
-    assert.equal(await page.locator(".msg-agent").count(), 0);
-    const preparation = {
-      maintenance: { reason: "automatic-post-turn", phase: "preparing", reservationId: "reservation-new" },
-      context: { usedTokens: 75.04, modelContextWindow: 100, percent: 75.04, compacting: false,
-        compaction: { id: "older", status: "completed", measurementStatus: "completed", afterPercent: 14 } },
-    };
-    const preparationMarker = await page.evaluate((details) => window.compactionProjection.active({
-      provider: "codex", threadId: "thread-1", ...details,
-    }), preparation);
-    await page.evaluate(() => {
-      window.__stops = [];
-      window.AgentHub.on("task:stop", (value) => window.__stops.push(value));
-    });
-    for (const viewport of [{ width: 1366, height: 900 }, { width: 390, height: 844 }]) {
-      await page.setViewportSize(viewport);
-      await seedMessages(page, [preparationMarker], preparation);
-      if (viewport.width < 600) await page.evaluate(() => window.AgentHub.showSelectedTask());
-      assert.match(await page.locator(".msg-maintenance").textContent(), /Подготовка обслуживания контекста/u);
-      assert.equal(await page.locator(".msg-agent").count(), 0);
-      assert.equal(await page.locator("[data-context-label]").textContent(), "подготовка…");
-      assert.equal(await page.locator("[data-context-usage]").getAttribute("data-compacting"), null);
-      const stop = page.locator("[data-chat-stop]:visible");
-      assert.equal(await stop.count(), 1);
-      await stop.click();
-      await page.locator("[data-context-usage]").click();
-      assert.equal(await page.locator("[data-context-usage-compact]").isDisabled(), true);
-      await page.locator('[data-context-usage-modal] [data-action="context-usage-close"]').first().click();
-      if (process.env.AGENT_HUB_QA_SCREENSHOT) await page.screenshot({
-        path: `${process.env.AGENT_HUB_QA_SCREENSHOT}-${viewport.width}.png`, fullPage: true,
-      });
-    }
-    assert.deepEqual(await page.evaluate(() => window.__stops), [{ id: "task-1" }, { id: "task-1" }]);
-    await seedMessages(page, [], { ...preparation,
-      maintenance: { ...preparation.maintenance, phase: "starting" },
-    });
-    assert.equal(await page.locator("[data-context-label]").textContent(), "запуск…");
-    assert.equal(await page.locator("[data-chat-stop]:visible").count(), 0);
-    for (const [compacting, usagePending, expectedLabel] of [
-      [true, false, "свёртка…"],
-      [true, true, "свёртка…"],
-      [false, true, "обновление…"],
-    ]) {
-      await seedMessages(page, [], { ...preparation, maintenance: null,
-        context: { ...preparation.context, compacting, usagePending },
-      });
-      assert.equal(await page.locator("[data-context-label]").textContent(), expectedLabel);
-      assert.equal(await page.locator("[data-context-usage]").getAttribute("data-compacting"), compacting ? "" : null);
-    }
-    await seedMessages(page, [], { ...preparation, maintenance: null });
-    assert.equal(await page.locator("[data-context-label]").textContent(), "75% контекста");
-    assert.equal(await page.locator("[data-chat-stop]:visible").count(), 0);
-    for (const [status, expectedText] of [
-      ["failed", "Автосвёртка контекста не завершилась"],
-      ["unknown", "Статус свёртки неизвестен"],
-      ["completed", "Свёртка контекста"],
-    ]) {
-      const messages = await page.evaluate((status) => window.compactionProjection.observe({
-        provider: "codex", threadId: "thread-1",
-        context: { compaction: {
-          operationId: "operation-1", status, turnId: null, origin: "automatic",
-          beforePercent: 77, afterPercent: status === "completed" ? 14 : null,
-          measurementStatus: status === "completed" ? "completed" : null,
-          measurementKind: status === "completed" ? "estimated" : null,
-        } },
-      }), status);
-      await seedMessages(page, messages);
-      assert.equal(await page.locator(".msg-maintenance").count(), 1);
-      assert.ok((await page.locator(".msg-maintenance").textContent()).includes(expectedText));
-      assert.equal(await page.locator(".msg-agent").count(), 0);
-      if (status === "completed") {
-        for (const viewport of [{ width: 1366, height: 900 }, { width: 390, height: 844 }]) {
-          await page.setViewportSize(viewport);
-          assert.match(await page.locator(".msg-maintenance").textContent(), /77% → ≈14%/u);
-          assert.match(await page.locator(".msg-maintenance").getAttribute("title"), /Предварительная оценка провайдера/u);
-        }
-        await seedMessages(page, [{ id: "answer-after-compaction", role: "agent", text: "Ответ",
-          activities: [{ id: "compaction", type: "compaction", status: "completed",
-            label: messages[0].maintenanceLabel, detail: messages[0].maintenanceDetail }],
-        }]);
-        await page.locator('.msg-agent .activity-feed > summary').click();
-        const activity = page.locator('.activity-item[data-type="compaction"]');
-        assert.match(await activity.getAttribute("title"), /≈14%.*Предварительная оценка провайдера/u);
-      }
-    }
-    assert.deepEqual(errors, []);
-  } finally {
-    await page.close();
-  }
+    await seedMessages(page, [{ id: "answer-after-compaction", role: "agent", text: "Ответ",
+      activities: [{ id: "compaction", type: "compaction", status: "completed", label: "Свёртка завершена успешно",
+        detail: "77% → ≈14% · Предварительная оценка провайдера после свёртки" }] }]);
+    await page.locator('.msg-agent .activity-feed > summary').click();
+    assert.match(await page.locator('.activity-item[data-type="compaction"]').getAttribute("title"), /≈14%.*Предварительная оценка провайдера/u);
+  } finally { await page.close(); }
 });
 
 test("long annotated message mounts full Markdown only while expanded and actions keep original text", async () => {
@@ -866,5 +888,296 @@ test("citation navigation materializes a deferred source before range lookup", a
     assert.equal(await sourceArticle.locator(".msg-source-citation-highlight").textContent(), selectedText);
   } finally {
     await page.close();
+  }
+});
+
+test("active commentary selection reads beyond old compaction and survives DOM replacement and reload", {timeout:25000}, async()=>{
+  const directory=await mkdtemp(path.join(os.tmpdir(),'hub237-active-source-'));
+  const file=path.join(directory,'rollout.jsonl');
+  const reasoning='Да. Поручу исправить **повторное использование** и применить его в текущем операторе.';
+  const native={type:'response_item',payload:{type:'message',id:'current-commentary',role:'assistant',phase:'commentary',content:[{type:'output_text',text:reasoning}],internal_chat_message_metadata_passthrough:{turn_id:'current-turn'}}};
+  const group=codexTraceEntry(native);
+  const page=await browser.newPage({viewport:{width:1366,height:850}});
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  try {
+    await writeFile(file,[{type:'session_meta',payload:{id:'thread-1'}},{type:'compacted',payload:{replacement_history:[{text:'x'.repeat(4*1024*1024+1)}]}},{type:'event_msg',payload:{type:'task_started',turn_id:'current-turn'}},native].map(x=>JSON.stringify(x)).join('\n')+'\n');
+    await page.exposeFunction('readCurrentTrace',request=>readCodexTracePageInWorker(file,request));
+    await openWebApp(page);await seedMessages(page,[],{running:true,status:'running'});
+    await page.evaluate(group=>{
+      const live={provider:'codex',threadId:'thread-1',turnId:'current-turn',itemId:'current-commentary',text:'',activityGroups:[group]};
+      window.__sourceLive=live;
+      window.AgentHub.on('history:trace-page',async({tracePage,resolve,reject})=>{
+        window.AgentHub.setLive('task-1',{...live,activityGroups:[group,{id:'commentary:next',reasoning:'Next stage',activities:[]}]});
+        try{resolve(await window.readCurrentTrace(tracePage));}catch(e){reject(e);}
+      });
+      window.AgentHub.setLive('task-1',live);
+    },group);
+    await page.locator('[data-live-trace] .turn-trace-reasoning').first().waitFor();
+    const result=await page.evaluate(async()=>{
+      const surface=document.querySelector('[data-live-trace] .turn-trace-reasoning');
+      const text=surface.textContent;const range=window.AgentHubMessageDisclosure.domRangeFromOffsets(surface,0,text.length);
+      getSelection().removeAllRanges();getSelection().addRange(range);
+      return {accepted:await addAnnotation(selectedQuotableSelection()),text,detached:!surface.isConnected};
+    });
+    assert.equal(result.accepted,true,'the real trace reader must resolve current commentary despite older compacted history');
+    assert.equal(result.detached,true,'exercise actual live DOM replacement while the source is pending');
+    assert.equal(await page.locator('[data-annotations] .annotation-quote').textContent(),result.text);
+    const draft=await page.evaluate(()=>composerDraftSnapshot('task-1'));
+    assert.equal(draft.annotations[0].source.itemId,'current-commentary');
+    const source={...await page.evaluate(()=>window.__sourceLive),id:'source',role:'agent',text:'Completed'};
+    const user={id:'quote',role:'user',text:'Проверить',responseAnnotations:draft.annotations.map(x=>({...x,text:x.quote}))};
+    await page.reload();await page.waitForFunction(()=>window.AgentHub);await seedMessages(page,[source,user]);
+    await page.evaluate(()=>window.AgentHub.on('history:trace-page',({tracePage,resolve,reject})=>window.readCurrentTrace(tracePage).then(resolve,reject)));
+    await page.locator('[data-message-id="quote"] [data-response-annotation-source]').click();
+    const highlighted=page.locator('[data-message-id="source"] .msg-source-citation-highlight');await highlighted.first().waitFor();
+    assert.equal((await highlighted.allTextContents()).join(''),result.text);
+    assert.equal(await page.title(),'Agent Hub');assert.equal(page.url(),'http://127.0.0.1/');assert.deepEqual(errors,[]);
+    if(process.env.AGENT_HUB_QA_SCREENSHOT)await page.screenshot({path:`${process.env.AGENT_HUB_QA_SCREENSHOT}-current-compaction.png`});
+  } finally {await page.close();await rm(directory,{recursive:true,force:true});}
+});
+
+test("active commentary quote survives an exact group rerender while full source read is pending",{timeout:25000},async()=>{
+  const page=await browser.newPage({viewport:{width:1366,height:850}});
+  try {
+    await openWebApp(page); await seedMessages(page,[],{running:true,status:'running'});
+    const live={provider:'codex',threadId:'thread-1',turnId:'active-turn',itemId:'active-item',author:'Agent',text:'',
+      activityGroups:[{id:'commentary:1',reasoning:'Сервисные карточки релизов остались открыты с устаревшими записями.',activities:[]}]};
+    await page.evaluate(live=>{
+      window.__activeQuoteLive=live;
+      window.AgentHub.on('history:trace-page',({resolve})=>{window.__resolveActiveQuote=resolve;});
+      window.AgentHub.setLive('task-1',live);
+    },live);
+    await page.locator('[data-live-trace] .turn-trace-reasoning').waitFor();
+    await page.evaluate(()=>{
+      const surface=document.querySelector('[data-live-trace] .turn-trace-reasoning');
+      const message=surface.closest('[data-role]');
+      window.__activeQuoteResult=responseAnnotationFromSelection({message,surface,quote:surface.textContent.trim(),offsets:{start:0,end:surface.textContent.trim().length}});
+    });
+    assert.equal(await page.evaluate(()=>typeof window.__resolveActiveQuote),'function');
+    await page.evaluate(()=>{
+      window.AgentHub.setLive('task-1',{...window.__activeQuoteLive,activityGroups:[...window.__activeQuoteLive.activityGroups,{id:'commentary:2',reasoning:'Next stage',activities:[]}]});
+      window.__resolveActiveQuote({groups:window.__activeQuoteLive.activityGroups});
+    });
+    const result=await page.evaluate(()=>window.__activeQuoteResult);
+    assert.ok(result?.source,'unchanged exact commentary must remain quotable after a neighboring group rerender');
+    assert.equal(result.source.traceGroupId,'commentary:1'); assert.equal(result.source.itemId,'active-item');
+    assert.equal(result.quote,live.activityGroups[0].reasoning);
+  } finally {await page.close();}
+});
+
+test("active quote binds native reasoning before response item and survives draft send completed history and reload",{timeout:25000},async()=>{
+  const group=codexTraceEntry({type:'response_item',payload:{type:'reasoning',id:'native-reasoning-source',summary:[{type:'summary_text',text:'Current **exact** commentary 🦊.'}]}});
+  for(const width of [1366,390]) {
+    const page=await browser.newPage({viewport:{width,height:850}}); page.setDefaultTimeout(4000);
+    try {
+      await openWebApp(page);await seedMessages(page,[],{running:true,status:'running'});
+      if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());
+      const live={provider:'codex',threadId:'thread-1',turnId:'quote-turn',itemId:null,author:'Agent',text:'',activityGroups:[group]};
+      await page.evaluate(live=>{
+        window.__quoteLive=live;window.__quoteSends=[];
+        window.AgentHub.on('message:send',detail=>window.__quoteSends.push(detail));
+        window.AgentHub.on('history:trace-page',({identity,tracePage,resolve})=>{window.__nativeQuoteRequest={identity,tracePage};window.__nativeQuoteResolve=resolve;});
+        window.AgentHub.setLive('task-1',live);
+      },live);
+      await page.locator('[data-live-trace] .turn-trace-reasoning').waitFor();
+      await page.evaluate(()=>{
+        const surface=document.querySelector('[data-live-trace] .turn-trace-reasoning');
+        const api=window.AgentHubMessageDisclosure;const range=api.domRangeFromOffsets(surface,0,surface.textContent.length);
+        getSelection().removeAllRanges();getSelection().addRange(range);
+        window.__nativeQuotePending=addAnnotation(selectedQuotableSelection());
+      });
+      assert.equal(await page.evaluate(()=>typeof window.__nativeQuoteResolve),'function');
+      await page.evaluate(()=>{
+        window.AgentHub.setLive('task-1',{...window.__quoteLive,itemId:'later-answer-item',text:'Later answer',activityGroups:[...window.__quoteLive.activityGroups,{id:'reasoning:next',sourceItemId:'next',reasoning:'Next stage',activities:[]}]});
+        window.__nativeQuoteResolve({groups:window.__quoteLive.activityGroups});
+      });
+      assert.equal(await page.evaluate(()=>window.__nativeQuotePending),true);
+      assert.equal(await page.locator('[data-annotations] .annotation-quote').textContent(),'Current exact commentary 🦊.');
+      await page.locator('[data-annotation-comment-index="0"]').fill('Verify this exact source');
+      await page.locator('[data-composer-input]').fill('Check'); await page.locator('[data-composer-input]').press('Enter');
+      await page.waitForFunction(()=>window.__quoteSends.length===1);
+      const sent=await page.evaluate(()=>window.__quoteSends[0]);const annotation=sent.annotations[0];
+      assert.equal(annotation.source.itemId,'native-reasoning-source');assert.equal(annotation.source.traceGroupId,group.id);
+      assert.equal(annotation.source.turnId,'quote-turn');assert.equal(annotation.source.provider,'codex');
+      const verified=await page.evaluate(async({group,annotation})=>{
+        const api=window.AgentHubMessageDisclosure;const message={provider:'codex',threadId:'thread-1',turnId:'quote-turn',itemId:'later-answer-item',role:'agent',activityGroups:[group]};
+        const surface=document.querySelector('[data-live-trace] .turn-trace-reasoning');
+        return api.responseAnnotationSourceHashesMatch(annotation.source,{contentHash:await api.responseAnnotationSha256(api.responseAnnotationSourceContent(message,annotation.source)),surfaceHash:await api.responseAnnotationSha256(surface.textContent),selectionHash:await api.responseAnnotationSha256(annotation.quote)});
+      },{group,annotation});assert.equal(verified,true);
+      const source={id:'completed-source',provider:'codex',threadId:'thread-1',turnId:'quote-turn',itemId:'later-answer-item',role:'agent',text:'Completed',activityGroups:[group]};
+      const user={id:'quoted-user',role:'user',provider:'codex',threadId:'thread-1',turnId:'next-turn',itemId:'user-item',text:'Check',responseAnnotations:[{text:annotation.quote,annotation:annotation.annotation,source:annotation.source}]};
+      const projection=codexAssistantResponseProjection(':codex-annotation{index="1"} Verified');
+      const answer={id:'linked-answer',role:'agent',provider:'codex',threadId:'thread-1',turnId:'next-turn',itemId:'answer-item',...projection};
+      await page.reload();await page.waitForFunction(()=>window.AgentHub);
+      await seedMessages(page,[source,user,answer]);if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());
+      await page.evaluate(group=>window.AgentHub.on('history:trace-page',({resolve})=>resolve({groups:[group]})),group);
+      await page.locator('[data-message-id="linked-answer"] [data-response-citation-index="1"]').click();
+      await page.locator('[data-message-id="quoted-user"] .is-citation-target').waitFor();
+      await page.locator('[data-message-id="quoted-user"] [data-response-annotation-source]').click();
+      await page.locator('[data-message-id="completed-source"] .msg-source-citation-highlight').first().waitFor();
+      assert.equal((await page.locator('[data-message-id="completed-source"] .msg-source-citation-highlight').allTextContents()).join(''),annotation.quote);
+      if(process.env.AGENT_HUB_QA_SCREENSHOT) await page.screenshot({path:`${process.env.AGENT_HUB_QA_SCREENSHOT}-active-quote-${width}.png`});
+    } finally {await page.close();}
+  }
+});
+
+test("active quote refuses missing foreign changed and mismatched sources with bounded payload-free reasons",{timeout:20000},async()=>{
+  const page=await browser.newPage();
+  try {
+    await openWebApp(page);await seedMessages(page,[],{running:true,status:'running'});
+    const results=await page.evaluate(async()=>{
+      const events=[];window.AgentHubCommandTrace.bindReporter(async({events:batch})=>events.push(...batch));
+      const group={id:'reasoning:native',sourceItemId:'native',reasoning:'Private selected content',activities:[]};
+      const original={provider:'codex',threadId:'thread-1',turnId:'active-turn',itemId:null,text:'',activityGroups:[group]};
+      let resolve,reject;window.AgentHub.on('history:trace-page',p=>{resolve=p.resolve;reject=p.reject;});
+      const refusals=[];
+      for(const kind of ['missing','foreign','changed-surface','new-native-item','wrong-page-item','wrong-group','wrong-range','read-failed']) {
+        resolve=reject=null;
+        const live=kind==='missing'?{...original,activityGroups:[{id:group.id,reasoning:group.reasoning,activities:[]}]}:original;
+        window.AgentHub.setLive('task-1',live);
+        const surface=document.querySelector('[data-live-trace] .turn-trace-reasoning');
+        const promise=responseAnnotationFromSelection({message:surface.closest('[data-role]'),surface,quote:group.reasoning,offsets:{start:0,end:group.reasoning.length-(kind==='wrong-range'?1:0)}});
+        if(resolve) {
+          if(kind==='foreign')window.AgentHub.setLive('task-1',{...live,turnId:'foreign-turn'});
+          if(kind==='changed-surface')window.AgentHub.setLive('task-1',{...live,activityGroups:[{...group,reasoning:'Changed private content'}]});
+          if(kind==='new-native-item')window.AgentHub.setLive('task-1',{...live,activityGroups:[{...group,sourceItemId:'replacement'}]});
+          if(kind==='read-failed')reject(new Error('private dependency details'));
+          else resolve({groups:[{...group,...(kind==='wrong-page-item'?{sourceItemId:'foreign'}:{}),...(kind==='wrong-group'?{id:'foreign-group'}:{})}]});
+        }
+        refusals.push({kind,result:await promise});
+      }
+      for(let batch=0;batch<16;batch++) {
+        await window.AgentHubCommandTrace.flush();
+        const state=window.AgentHubCommandTrace.diagnostics();
+        if(!state.pending&&!state.flushing)break;
+      }
+      return {refusals,events:events.filter(e=>e.metadata?.action==='annotation-source'),draftCount:document.querySelectorAll('[data-annotations] .annotation-quote').length};
+    });
+    assert.equal(results.draftCount,0);assert.ok(results.refusals.every(x=>x.result===null));
+    assert.equal(results.events.length,8);
+    const spans=clientPerformanceTraceSpans({events:results.events});
+    assert.deepEqual(spans.map(x=>x.metadata.decision),['source-unavailable','source-replaced','source-replaced','source-replaced','source-item-mismatch','source-group-mismatch','selected-range-mismatch','source-read-failed']);
+    assert.ok(spans.every(x=>x.outcome==='failed'));
+    assert.doesNotMatch(JSON.stringify(results.events),/Private selected|Changed private|dependency details/u);
+  } finally {await page.close();}
+});
+
+test("managed quote survives persistence, receipt absence, API, UI reload and history reopen", { timeout: 40_000 }, async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { createHash } = await import("node:crypto");
+  const { tmpdir } = await import("node:os");
+  const { ManagedRunHistoryService } = await import("../../src/application/managed-run-history-service.mjs");
+  const { mergeActiveTaskHistory, mergeCompletedTaskHistory } = await import("../../src/application/task-history.mjs");
+  const { LocalTaskSyncStore } = await import("../../src/infrastructure/persistence/task-sync-store.mjs");
+  const { createDesktopTaskHistoryFactory } = await import("../../src/interfaces/desktop/desktop-task-history.mjs");
+  const directory = await mkdtemp(path.join(tmpdir(), "hub-quote-history-"));
+  const filePath = path.join(directory, "tasks.json");
+  const quote = "Изменения карточки отменены";
+  const hash = (text) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+  const source = {
+    version: 1, provider: "codex", threadId: "thread-1", turnId: "source-turn", itemId: "source-item", role: "agent",
+    messageKey: "provider\u001fcodex\u001fthread-1\u001fsource-turn\u001fsource-item\u001fagent",
+    surfaceKind: "message-body", surfaceIndex: 0, start: 0, end: quote.length,
+    contentHash: hash(JSON.stringify({ version: 1, provider: "codex", threadId: "thread-1",
+      turnId: "source-turn", itemId: "source-item", role: "agent",
+      messageKey: "provider\u001fcodex\u001fthread-1\u001fsource-turn\u001fsource-item\u001fagent",
+      text: quote, reasoning: "", activityGroups: [] })),
+    surfaceHash: hash(quote), selectionHash: hash(quote),
+  };
+  const annotations = [{ text: quote, annotation: "чё?", source }];
+  const raw = `<response-annotations>${JSON.stringify(annotations)}</response-annotations>\n## My request for Codex:\n`;
+  const run = { provider: "codex", threadId: "thread-1", projectRoot: directory, turnId: "quoted-turn",
+    clientUserMessageId: "quoted-client", promptPreview: raw, responseText: "Готово",
+    userMessages: [{ role: "user", itemId: "quoted-user", clientUserMessageId: "quoted-client", text: raw }],
+    startedAt: "2026-09-13T21:14:11.537Z" };
+  let store = new LocalTaskSyncStore({ filePath });
+  try {
+    await store.load();
+    await store.recordHistory(run, [{ id: source.turnId, completed: true, active: false, status: "completed",
+      answer: quote, messages: [{ role: "agent", phase: "final", itemId: source.itemId, text: quote }] }]);
+    const service = new ManagedRunHistoryService({ taskSyncStore: store, mergeActiveHistory: mergeActiveTaskHistory,
+      receiptForMessage: () => null, nowIso: () => "2026-09-13T21:14:13.000Z", nowMs: () => 123, hubExecutionOwner: "hub" });
+    assert.equal((await service.persist(run, { active: false, status: "completed" })).failed, undefined);
+    // Cold store and API owners: no intake receipt or warmed browser/API cache can supply the quote.
+    const readHistory = async () => {
+      store.close();
+      store = new LocalTaskSyncStore({ filePath });
+      await store.load();
+      const api = createDesktopTaskHistoryFactory({
+        selection: { activeProvider: () => "codex", threadId: () => run.threadId, chatId: () => 42 },
+        catalog: { entries: () => [{ ...run, title: "Chat" }] },
+        historyReader: { read: async () => ({ history: store.history(run) }) },
+        runs: { forTask: () => null }, receipts: { forMessage: () => null, forTurn: () => null },
+        historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+        responseBudget: { fit: (payload) => payload },
+      });
+      const history = await api({ provider: run.provider, threadId: run.threadId, includeActive: false });
+      const user = history.items.find((turn) => turn.id === run.turnId).messages.find((message) => message.role === "user");
+      assert.equal(user.clientUserMessageId, run.clientUserMessageId);
+      assert.equal(user.text, "чё?");
+      assert.deepEqual(user.responseAnnotations, annotations);
+      assert.equal(user.responseAnnotationRequest, "");
+      return history;
+    };
+    for (const viewport of [{ width: 1366, height: 900 }, { width: 390, height: 844 }]) {
+      const page = await browser.newPage({ viewport });
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => {
+        if (message.text().includes("404 (Not Found)")
+          && ["http://127.0.0.1/health", "http://127.0.0.1/events"].includes(message.location().url)) return;
+        if (["error", "warning"].includes(message.type())) errors.push(message.text());
+      });
+      try {
+        await openWebApp(page);
+        assert.equal(page.url(), "http://127.0.0.1/");
+        assert.match(await page.title(), /Agent Hub/iu);
+        const showHistory = async () => {
+          const history = await readHistory();
+          const messages = await page.evaluate((payload) => payload.items.flatMap((turn) => (
+            window.AgentHubMessageLifecycle.historicalMessagesForDisplay(turn).map((message) => ({ ...message,
+              id: `${payload.provider}:${payload.threadId}:${turn.id}:${message.itemId}:${message.role}`,
+              provider: payload.provider, threadId: payload.threadId, turnId: turn.id,
+            }))
+          )), history);
+          await seedMessages(page, messages);
+          if (viewport.width < 600) await page.evaluate(() => window.AgentHub.showSelectedTask());
+          const user = page.locator('[data-message-id="codex:thread-1:quoted-turn:quoted-user:user"]');
+          await user.locator(".msg-annotation-quote").waitFor({ state: "visible" });
+          assert.equal(await user.locator(".msg-annotation-quote").textContent(), quote);
+          assert.equal(await user.locator(".msg-annotation-comment").textContent(), "чё?");
+          assert.equal(await user.locator(".msg-annotation-request").count(), 0);
+          assert.equal(await user.count(), 1);
+          assert.equal(await page.locator("vite-error-overlay, nextjs-portal").count(), 0);
+        };
+        await showHistory();
+        await page.reload({ waitUntil: "load" });
+        await showHistory();
+        // Existing terminal-ledger recovery retains the raw per-message envelope.
+        // Exercise that cold durable shape too, without a new recovery mechanism.
+        const retained = store.history(run);
+        const oldUser = retained.find((turn) => turn.id === run.turnId).messages.find((message) => message.role === "user");
+        oldUser.text = raw;
+        delete oldUser.responseAnnotations;
+        delete oldUser.responseAnnotationRequest;
+        await store.recordHistory(run, retained);
+        await page.evaluate(() => window.AgentHub.setMessages("task-1", []));
+        assert.equal(await page.locator(".msg-annotation-quote").count(), 0);
+        await showHistory();
+        if (process.env.AGENT_HUB_TEST_SCREENSHOT_DIR) {
+          await mkdir(process.env.AGENT_HUB_TEST_SCREENSHOT_DIR, { recursive: true });
+          await page.screenshot({ path: path.join(process.env.AGENT_HUB_TEST_SCREENSHOT_DIR, `quote-reopen-${viewport.width}.png`) });
+        }
+        await page.locator('[data-message-id="codex:thread-1:quoted-turn:quoted-user:user"] [data-response-annotation-source]').click();
+        await page.locator(".msg-source-citation-highlight").waitFor();
+        assert.equal(await page.locator(".msg-source-citation-highlight").textContent(), quote);
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });

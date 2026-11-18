@@ -3,14 +3,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { cleanupConfirmationCapsule, cleanupConfirmationOriginal } from "../../domain/task-cleanup-confirmation.mjs";
+import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
+import { McpAdmissionContentionError } from "../../domain/mcp-admission-contention.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../../domain/claim-forward-custody.mjs";
 import { readClaimCustodyFence, readClaimCustodySuccessor, configureClaimCustodyBindingFences, configureClaimCustodyNamespaceFences,
   claimCustodyNamespaces, claimCustodyTaskSnapshot, assertNoPendingClaimCustodyWriters } from "./claim-custody-fence.mjs";
 import { claimAdmissionNoEffectEvidence } from "../../domain/task-board-task.mjs";
 
 import { normalizeInterstreamOrigin } from "../../domain/interstream-message.mjs";
-import { FORWARD_PREPARATION, preparationLegacyIdentity, preparationLegacyHash } from "../../domain/release-preparation.mjs";
 
 import {
   EXPERIMENTS_SYSTEM_KEY,
@@ -29,12 +30,8 @@ import {
   RELEASE_WORKFLOW_SETTING,
   releaseWorkflowEnabled,
   workspaceSettingsWithReleaseWorkflow,
-} from "../../domain/workspace-release-workflow.mjs";
+} from "../../domain/workspace-task-workflow.mjs";
 import { workspaceSettingsWithTaskPrefix } from "../../domain/task-number.mjs";
-import {
-  withReleaseManagerReleasePrimaryWorkspaceRule,
-  withReleasePrimaryWorkspaceRule,
-} from "../../domain/release-primary-workspace-policy.mjs";
 
 const SCHEMA_VERSION = 15;
 export const DEVELOPER_RULES_MAX_BYTES = 32 * 1024;
@@ -405,6 +402,30 @@ function threadFromRow(row) {
   };
 }
 
+const THREAD_RESOLUTION_COLUMNS = `t.*, s.ordinal AS resolved_ordinal, s.name AS resolved_stream_name,
+  w.id AS resolved_workspace_id, w.name AS resolved_workspace_name,
+  w.kind AS resolved_workspace_kind,
+  CASE WHEN s.name IS NOT NULL AND trim(s.name) <> '' THEN 0 ELSE EXISTS (
+    SELECT 1 FROM hub_streams live
+    WHERE live.workspace_id = s.workspace_id AND live.archived_at_ms IS NULL
+    LIMIT 1 OFFSET 1
+  ) END AS multiple_live_streams`;
+
+function resolvedThreadFromRow(row) {
+  if (!row) return null;
+  const thread = threadFromRow(row);
+  const ordinal = Number(row.resolved_ordinal) || 1;
+  const name = row.resolved_stream_name ? String(row.resolved_stream_name) : null;
+  return {
+    workspaceId: String(row.resolved_workspace_id),
+    workspaceName: String(row.resolved_workspace_name),
+    workspaceKind: String(row.resolved_workspace_kind),
+    streamId: thread.streamId, streamOrdinal: ordinal, streamName: name,
+    streamDisplayName: streamDisplayName({ name, ordinal, streamCount: row.multiple_live_streams ? 2 : 1 }),
+    threadPosition: thread.position, thread,
+  };
+}
+
 function sourceName(value) {
   const source = String(value ?? "discovered").trim().toLowerCase();
   if (!SOURCES.has(source)) throw new Error(`invalid thread binding source: ${value}`);
@@ -495,6 +516,8 @@ function mcpOperationFromRow(row) {
 function compactMcpOperationResult(result, { outcome = "succeeded" } = {}) {
   const serialized = JSON.stringify(result ?? null);
   if (Buffer.byteLength(serialized, "utf8") <= 64 * 1024) return serialized;
+  const confirmation = cleanupConfirmationCapsule(result);
+  if (confirmation) return JSON.stringify(confirmation);
   const taskId = String(result?.task?.id ?? result?.taskId ?? "").trim() || null;
   return JSON.stringify({
     receiptCompacted: true,
@@ -979,7 +1002,12 @@ export class WorkspaceCatalogStore {
     const normalizedThreadId = user ? null : safeIdentifier(threadId, "thread id");
     const tool = safeIdentifier(toolName, "MCP tool name");
     const hash = safeIdentifier(argumentsHash, "MCP arguments hash");
-    this.#database.exec("BEGIN IMMEDIATE");
+    try { this.#database.exec("BEGIN IMMEDIATE"); }
+    catch (error) {
+      if (!sqliteContention(error)) throw error;
+      throw new McpAdmissionContentionError({ requestId: id, workspaceId: workspace, streamId: stream,
+        provider: normalizedProvider, threadId: normalizedThreadId, toolName: tool, argumentsHash: hash, actorKind }, error);
+    }
     try {
     if (taskExecution && ["hub_task_claim", "hub_task_status_update"].includes(tool)) {
       assertNoPendingTaskInterruption(this.#database, taskExecution.taskId);
@@ -1032,7 +1060,10 @@ export class WorkspaceCatalogStore {
   }
 
   runMutation(operation, options = {}) {
-    return this.#mutations.run(operation, options);
+    return this.#mutations.run(operation, { ...options,
+      ...(options.method === "beginMcpOperation"
+        ? { onTiming: options.args?.[0]?.recordAdmissionTiming } : {}),
+    });
   }
 
   mutationDiagnostics() {
@@ -1084,8 +1115,7 @@ export class WorkspaceCatalogStore {
       && INTERSTREAM_MESSAGE_TOOLS.has(operation.toolName)
       && !operation.interstreamContentHash
     ) throw new Error("MCP interstream operation has no admitted content hash");
-    const resultJson = operation?.toolName === "hub_release_prepare"
-      ? JSON.stringify(result ?? null) : compactMcpOperationResult(result);
+    const resultJson = compactMcpOperationResult(result);
     const updated = this.#database.prepare(`
       UPDATE hub_mcp_operations
       SET status = 'succeeded', receipt_state = 'succeeded', result_json = ?, error_text = '', completed_at_ms = ?
@@ -1095,6 +1125,29 @@ export class WorkspaceCatalogStore {
     return mcpOperationFromRow(this.#database.prepare(
       "SELECT * FROM hub_mcp_operations WHERE request_id = ?",
     ).get(id));
+  }
+
+  recoverCompactedCleanupPreview(requestId, { argumentsHash, expectedResult, result, validate } = {}) {
+    return this.#transaction(() => {
+      const row = this.mcpOperation(requestId);
+      if (row?.status === "succeeded" && row.argumentsHash === argumentsHash && cleanupConfirmationOriginal(row, false)
+          && row.result?.previewRecovery?.kind === "fresh-cleanup-preview-from-compacted-original-v1"
+          && JSON.stringify(row.result.previewRecovery.previousReceipt?.result) === JSON.stringify(expectedResult)) return row;
+      if (!row || row.status !== "succeeded" || row.argumentsHash !== argumentsHash
+          || !cleanupConfirmationOriginal(row, false) || row.result?.receiptCompacted !== true
+          || row.result?.cleanupToken || row.result?.taskId !== row.taskExecution.taskId
+          || JSON.stringify(row.result) !== JSON.stringify(expectedResult)
+          || !cleanupConfirmationCapsule(result) || result.task.id !== row.taskExecution.taskId
+          || (result.absorption?.taskId ?? null) !== (row.taskExecution.arguments.absorbed_into_task_id ?? null)) {
+        throw new Error("Compacted cleanup preview original changed");
+      }
+      if (typeof validate !== "function" || validate()?.then) throw new TypeError("Cleanup readback validator must be synchronous");
+      const changed = this.#database.prepare(`UPDATE hub_mcp_operations SET result_json=?
+        WHERE request_id=? AND receipt_state='succeeded' AND arguments_hash=? AND result_json=?`)
+        .run(compactMcpOperationResult(result), requestId, argumentsHash, JSON.stringify(expectedResult));
+      if (Number(changed.changes) !== 1) throw new Error("Compacted cleanup preview CAS changed");
+      return this.mcpOperation(requestId);
+    });
   }
 
   claimCustodyForOriginal(requestId) {
@@ -1309,6 +1362,32 @@ export class WorkspaceCatalogStore {
     ).get(id));
   }
 
+  recordMcpOperationCompletionFailure(requestId, { identity, ownerId, diagnostic } = {}) {
+    return this.#transaction(() => {
+      const row = this.mcpOperation(requestId);
+      if (!row || Object.entries(identity ?? {}).length !== 8 || identity.actorKind !== (row.actorKind ?? "provider")
+          || !["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
+            .every(key => identity[key] === row[key])) throw new Error("Completion diagnostic receipt identity differs");
+      if (["succeeded", "failed"].includes(row.status) || row.taskExecution?.cancellation) return row;
+      if (this.claimCustodyForOriginal(requestId) || row.taskExecution?.protocol !== "task-operation-interruption-v1"
+          || !ownerId || row.taskExecution.ownerId !== ownerId) throw new Error("Completion diagnostic execution owner differs");
+      if (diagnostic?.version !== 1 || diagnostic.kind !== "mcp-completion-failure-v1"
+          || diagnostic.effects !== "retained_unknown" || typeof diagnostic.effectCompleted !== "boolean"
+          || ![diagnostic.originalError, diagnostic.persistenceError].every(error => error
+            && typeof error.name === "string" && error.name.length <= 100
+            && (error.code === null || /^[A-Z0-9_]{1,64}$/u.test(error.code))
+            && typeof error.message === "string" && error.message.length <= 4000)
+          || Buffer.byteLength(JSON.stringify(diagnostic), "utf8") > 32_768) throw new Error("Invalid bounded completion diagnostic");
+      if (row.taskExecution.completionFailure) return row;
+      const completionFailure = { ...diagnostic, ownerId, argumentsHash: row.argumentsHash, observedAtMs: this.#nowMs() };
+      const changed = this.#database.prepare(`UPDATE hub_mcp_operations SET task_execution_json=?
+        WHERE request_id=? AND task_execution_json=? AND receipt_state IN ('pending','reconciling','unknown')`)
+        .run(JSON.stringify({ ...row.taskExecution, completionFailure }), requestId, JSON.stringify(row.taskExecution));
+      if (Number(changed.changes) !== 1) throw new Error("Completion diagnostic owner CAS changed");
+      return this.mcpOperation(requestId);
+    });
+  }
+
   completeUnknownMcpOperation(requestId, {
     workspaceId, toolName, result, reconciliation,
   } = {}) {
@@ -1349,7 +1428,7 @@ export class WorkspaceCatalogStore {
   }
 
   failUnknownMcpOperation(requestId, {
-    workspaceId, toolName, error, reconciliation,
+    workspaceId, toolName, error, reconciliation, beforeSettle = null,
   } = {}) {
     const id = safeIdentifier(requestId, "MCP request id");
     if (this.claimCustodyForOriginal(id)) throw new TaskClaimContinuationWithdrawnError();
@@ -1368,6 +1447,10 @@ export class WorkspaceCatalogStore {
         || operation.receiptState !== "unknown"
       ) {
         throw new Error("Unknown MCP operation identity or receipt state does not match");
+      }
+      if (beforeSettle) {
+        const checked = beforeSettle(operation);
+        if (checked?.then) throw new TypeError("Receipt settlement validation must be synchronous");
       }
       const errorText = String(error?.message ?? error ?? "authoritative reconciliation failed").slice(0, 2_000);
       const resultJson = compactMcpOperationResult(
@@ -1388,47 +1471,6 @@ export class WorkspaceCatalogStore {
     }
   }
 
-  checkpointMcpPreparation(requestId, { identity, expectedRevision, state, resume = false } = {}) {
-    const id = safeIdentifier(requestId, "MCP request id");
-    return this.#transaction(() => {
-      const row = this.#database.prepare("SELECT * FROM hub_mcp_operations WHERE request_id = ?").get(id);
-      const current = mcpOperationFromRow(row);
-      if (!current || current.toolName !== "hub_release_prepare" || current.operationStatus !== "pending"
-          || ["workspaceId", "streamId", "provider", "threadId", "argumentsHash"].some(key => (
-            current[key] !== identity?.[key]
-          )) || (current.preparationState?.revision ?? 0) !== expectedRevision) {
-        throw new Error("Original preparation identity/revision CAS changed");
-      }
-      if (resume ? !["pending", "unknown"].includes(current.receiptState)
-        : !["pending", "reconciling"].includes(current.receiptState)) {
-        throw new Error("Original preparation receipt cannot checkpoint");
-      }
-      if (resume && !["checking", "paused"].includes(current.preparationState?.phase)) {
-        throw new Error("Original preparation has no proven resumable owner stage");
-      }
-      if (state?.schemaVersion !== 1 || state.revision !== expectedRevision + 1
-          || !["checking", "paused", "composing", "terminal-intent"].includes(state.phase)
-          || typeof state.ownerId !== "string" || !state.ownerId) {
-        throw new Error("Invalid preparation owner checkpoint");
-      }
-      const prior = current.preparationState;
-      const allowed = resume ? ["checking"] : prior == null ? ["checking"]
-        : { checking: ["paused", "composing"], composing: ["terminal-intent"] }[prior.phase] ?? [];
-      if (!allowed.includes(state.phase) || prior && !resume && prior.ownerId !== state.ownerId
-          || prior && (JSON.stringify(prior.envelope) !== JSON.stringify(state.envelope)
-            || prior.sourceRoot !== state.sourceRoot || prior.sourceRootIdentity !== state.sourceRootIdentity)) {
-        throw new Error("Preparation checkpoint owner/transition changed");
-      }
-      const updated = this.#database.prepare(`UPDATE hub_mcp_operations
-        SET preparation_state_json = ?, receipt_state = ?
-        WHERE request_id = ? AND arguments_hash = ? AND receipt_state = ?
-          AND preparation_state_json IS ?`).run(JSON.stringify(state), resume ? "reconciling" : current.receiptState,
-        id, identity.argumentsHash, row.receipt_state, row.preparation_state_json);
-      if (Number(updated.changes) !== 1) throw new Error("Original preparation checkpoint CAS failed");
-      return this.mcpOperation(id);
-    });
-  }
-
   preparationIsolationAuthority(projectRoot) {
     const rows = this.#database.prepare(`SELECT request_id, arguments_hash, preparation_state_json FROM hub_mcp_operations
       WHERE json_extract(preparation_state_json, '$.kind') = 'original-preparation-forward-v1'
@@ -1442,74 +1484,6 @@ export class WorkspaceCatalogStore {
 
   // Append only to the EXISTING original's preparation column. In particular,
   // never convert legacy UNKNOWN to reconciling/success or erase its error.
-  checkpointMcpPreparationForward(requestId, { identity, expectedRevision, legacyHash, state,
-    transfer = false, validate = null } = {}) {
-    const id = safeIdentifier(requestId, "MCP request id");
-    return this.#transaction(() => {
-      const row = this.#database.prepare("SELECT * FROM hub_mcp_operations WHERE request_id = ?").get(id);
-      const current = mcpOperationFromRow(row), prior = current?.preparationState;
-      if (!current || current.toolName !== "hub_release_prepare" || current.status !== "unknown"
-          || current.operationStatus !== "pending" || current.receiptState !== "unknown"
-          || ["workspaceId", "streamId", "provider", "threadId", "argumentsHash"].some(key => current[key] !== identity?.[key])
-          || preparationLegacyHash(current) !== legacyHash
-          || (prior?.revision ?? 0) !== expectedRevision) throw new Error("Forward preparation original/revision CAS changed");
-      if (state?.kind !== FORWARD_PREPARATION || state.schemaVersion !== 2
-          || state.revision !== expectedRevision + 1 || !state.ownerId
-          || !Number.isSafeInteger(state.epoch) || state.epoch < 1
-          || !["checking", "composing", "blocked", "completed"].includes(state.phase)
-          || !Array.isArray(state.events)
-          || JSON.stringify(state.legacy) !== JSON.stringify(preparationLegacyIdentity(current))) {
-        throw new Error("Invalid forward preparation checkpoint");
-      }
-      if (prior ? prior.kind !== FORWARD_PREPARATION || prior.phase === "completed"
-          || JSON.stringify(state.events.slice(0, -1)) !== JSON.stringify(prior.events)
-          || state.events.length !== prior.events.length + 1
-          || JSON.stringify(state.originalPreparation) !== JSON.stringify(prior.originalPreparation)
-          || state.sourceRoot !== prior.sourceRoot || state.sourceRootIdentity !== prior.sourceRootIdentity
-          || JSON.stringify(state.isolation ?? null) !== JSON.stringify(prior.isolation ?? null)
-          || (transfer ? state.epoch !== prior.epoch + 1 || state.phase !== "checking"
-            : state.epoch !== prior.epoch || state.ownerId !== prior.ownerId)
-        : !transfer || state.epoch !== 1 || state.phase !== "checking" || state.events.length !== 1) {
-        throw new Error("Forward preparation owner/history transition changed");
-      }
-      if (transfer || state.phase === "completed") {
-        if (typeof validate !== "function") throw new TypeError("Forward terminal row validator is required");
-        const checked = validate();
-        if (checked?.then) throw new TypeError("Forward terminal row validator must be synchronous");
-      }
-      const updated = this.#database.prepare(`UPDATE hub_mcp_operations SET preparation_state_json = ?
-        WHERE request_id = ? AND status = 'pending' AND receipt_state = 'unknown'
-          AND preparation_state_json IS ?`).run(JSON.stringify(state), id, row.preparation_state_json);
-      if (Number(updated.changes) !== 1) throw new Error("Forward preparation checkpoint CAS failed");
-      return this.mcpOperation(id);
-    });
-  }
-
-  settleMcpPreparationFailure(requestId, { identity, ownerId, expectedRevision, error, definite = false } = {}) {
-    const id = safeIdentifier(requestId, "MCP request id");
-    return this.#transaction(() => {
-      const row = this.#database.prepare("SELECT * FROM hub_mcp_operations WHERE request_id = ?").get(id);
-      const current = mcpOperationFromRow(row);
-      if (!current || current.toolName !== "hub_release_prepare" || current.operationStatus !== "pending"
-          || !["pending", "reconciling"].includes(current.receiptState)
-          || typeof ownerId !== "string" || !ownerId || !Number.isSafeInteger(expectedRevision)
-          || current.preparationState?.ownerId !== ownerId || current.preparationState.revision !== expectedRevision
-          || ["workspaceId", "streamId", "provider", "threadId", "argumentsHash"].some(key => (
-            current[key] !== identity?.[key]
-          ))) return current;
-      const receiptState = definite === true ? "failed" : "unknown";
-      const updated = this.#database.prepare(`UPDATE hub_mcp_operations
-        SET status = ?, receipt_state = ?, error_text = ?, completed_at_ms = ?
-        WHERE request_id = ? AND status = 'pending' AND arguments_hash = ?
-          AND receipt_state = ? AND preparation_state_json IS ?`).run(
-        definite === true ? "failed" : "pending", receiptState,
-        String(error?.message ?? error ?? "preparation outcome is unknown").slice(0, 4000), this.#nowMs(),
-        id, identity.argumentsHash, row.receipt_state, row.preparation_state_json);
-      if (Number(updated.changes) !== 1) throw new Error("Original preparation failure owner CAS changed");
-      return this.mcpOperation(id);
-    });
-  }
-
   bindTaskOperationExecution(requestId, binding) {
     assertNoPendingTaskInterruption(this.#database, binding.taskId);
     const row = this.mcpOperation(requestId);
@@ -1779,12 +1753,7 @@ export class WorkspaceCatalogStore {
     if (!stream) return { workspace: null, stream: null };
     const rawStreamRules = this.#developerRules("stream", stream.id);
     const workspace = this.workspace(stream.workspaceId);
-    const streamContent = releaseWorkflowEnabled(workspace?.settings)
-      ? withReleaseManagerReleasePrimaryWorkspaceRule(
-        effectiveStreamDeveloperRules(rawStreamRules?.content ?? "", stream.settings),
-        stream.settings,
-      )
-      : (rawStreamRules?.content ?? "");
+    const streamContent = effectiveStreamDeveloperRules(rawStreamRules?.content ?? "", stream.settings);
     return {
       workspace: this.#effectiveWorkspaceDeveloperRules(stream.workspaceId),
       stream: streamContent ? {
@@ -1800,10 +1769,7 @@ export class WorkspaceCatalogStore {
   #effectiveWorkspaceDeveloperRules(workspaceId) {
     const stored = this.#developerRules("workspace", workspaceId);
     const settings = this.workspace(workspaceId)?.settings;
-    const content = withReleasePrimaryWorkspaceRule(
-      effectiveWorkspaceDeveloperRules(stored?.content ?? "", settings),
-      settings,
-    );
+    const content = effectiveWorkspaceDeveloperRules(stored?.content ?? "", settings);
     if (!content) return stored;
     return {
       scopeType: "workspace",
@@ -2126,34 +2092,35 @@ export class WorkspaceCatalogStore {
     // This point read is used for every distinct journal Thread. Display needs
     // only zero/one versus multiple live Streams, never their complete count.
     const row = this.#database.prepare(`
-      SELECT t.*, s.ordinal AS resolved_ordinal, s.name AS resolved_stream_name,
-        w.id AS resolved_workspace_id, w.name AS resolved_workspace_name,
-        w.kind AS resolved_workspace_kind,
-        CASE WHEN s.name IS NOT NULL AND trim(s.name) <> '' THEN 0 ELSE EXISTS (
-          SELECT 1 FROM hub_streams live
-          WHERE live.workspace_id = s.workspace_id AND live.archived_at_ms IS NULL
-          LIMIT 1 OFFSET 1
-        ) END AS multiple_live_streams
+      SELECT ${THREAD_RESOLUTION_COLUMNS}
       FROM hub_threads t
       JOIN hub_streams s ON s.id = t.stream_id
       JOIN hub_workspaces w ON w.id = s.workspace_id
       WHERE t.provider = ? AND t.provider_thread_id = ?
     `).get(identity.provider, identity.threadId);
-    if (!row) return null;
-    const thread = threadFromRow(row);
-    const ordinal = Number(row.resolved_ordinal) || 1;
-    const name = row.resolved_stream_name ? String(row.resolved_stream_name) : null;
-    return {
-      workspaceId: String(row.resolved_workspace_id),
-      workspaceName: String(row.resolved_workspace_name),
-      workspaceKind: String(row.resolved_workspace_kind),
-      streamId: thread.streamId,
-      streamOrdinal: ordinal,
-      streamName: name,
-      streamDisplayName: streamDisplayName({ name, ordinal, streamCount: row.multiple_live_streams ? 2 : 1 }),
-      threadPosition: thread.position,
-      thread,
-    };
+    return resolvedThreadFromRow(row);
+  }
+
+  // A worker already asks for at most 128 exact references per callback. Read
+  // each such group in one fresh statement, without retaining binding authority
+  // between calls or enumerating unrelated Workspace/Thread history.
+  resolveThreads(values) {
+    if (!Array.isArray(values)) throw new TypeError("Thread references must be an array");
+    const identities = values.map(normalizedThreadIdentity);
+    const resolved = identities.map(() => null);
+    for (let offset = 0; offset < identities.length; offset += 128) {
+      const batch = identities.slice(offset, offset + 128);
+      const rows = this.#database.prepare(`
+        WITH requested(slot, provider, thread_id) AS (VALUES ${batch.map(() => "(?, ?, ?)").join(",")})
+        SELECT requested.slot AS resolution_slot, ${THREAD_RESOLUTION_COLUMNS}
+        FROM requested
+        JOIN hub_threads t ON t.provider = requested.provider AND t.provider_thread_id = requested.thread_id
+        JOIN hub_streams s ON s.id = t.stream_id
+        JOIN hub_workspaces w ON w.id = s.workspace_id
+      `).all(...batch.flatMap((identity, index) => [offset + index, identity.provider, identity.threadId]));
+      for (const row of rows) resolved[row.resolution_slot] = resolvedThreadFromRow(row);
+    }
+    return resolved;
   }
 
   assignUnknownThread(value, { source = "discovered", streamName = null } = {}) {

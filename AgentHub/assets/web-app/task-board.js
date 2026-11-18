@@ -225,10 +225,10 @@
   const TASK_STATUS_PRESENTATION = Object.freeze({
     en: Object.freeze({
       new: Object.freeze({ short: "New", full: "New" }),
-      in_progress: Object.freeze({ short: "InProg", full: "In progress" }),
+      in_progress: Object.freeze({ short: "Progress", full: "In progress" }),
       blocked: Object.freeze({ short: "Blocked", full: "Blocked" }),
-      testing: Object.freeze({ short: "Test", full: "Testing" }),
-      awaiting_implementation: Object.freeze({ short: "Await", full: "Awaiting implementation" }),
+      testing: Object.freeze({ short: "Testing", full: "Testing" }),
+      awaiting_implementation: Object.freeze({ short: "Awaiting", full: "Awaiting implementation" }),
       done: Object.freeze({ short: "Done", full: "Done" }),
     }),
     ru: Object.freeze({
@@ -1678,11 +1678,14 @@
 
   function renderTaskCardSaving(taskId) {
     const saving = state.savingTaskId === taskId;
+    const task = state.tasks.find(item => item.id === taskId);
+    const presentationPending = task?.presentationDeferred
+      && !(openTaskDetails.get(taskId)?.revision === task.detailsRevision && openTaskDetails.get(taskId)?.task);
     const savingStatus = state.savingStatusTaskId === taskId;
     const attaching = state.attachingTaskId === taskId;
     const savingChecklist = state.pendingChecklistActions.has(taskId);
-    if (taskCardTitle) taskCardTitle.disabled = saving;
-    if (taskCardDescription) taskCardDescription.disabled = saving;
+    if (taskCardTitle) taskCardTitle.disabled = saving || presentationPending;
+    if (taskCardDescription) taskCardDescription.disabled = saving || presentationPending;
     if (taskCardStatus) taskCardStatus.disabled = savingStatus;
     if (taskChecklistAddInput) taskChecklistAddInput.disabled = savingChecklist;
     if (taskChecklistAddButton) {
@@ -1690,7 +1693,7 @@
       taskChecklistAddButton.setAttribute("aria-busy", String(savingChecklist));
     }
     if (taskCardSaveButton) {
-      taskCardSaveButton.disabled = saving;
+      taskCardSaveButton.disabled = saving || presentationPending;
       taskCardSaveButton.setAttribute("aria-busy", String(saving));
       taskCardSaveButton.textContent = saving ? "Сохраняю…" : "Сохранить изменения";
     }
@@ -1856,12 +1859,6 @@
       }));
     }
     if (task.status !== "done") actions.push(destinationSelect(task));
-    if (task.status !== "done" && task.triageStatus === "failed") {
-      actions.push(node("button", {
-        type: "button", class: "board-task-quiet", text: "Повторить Spark",
-        onclick: () => emit("retry-triage", { id: task.id }),
-      }));
-    }
     if (task.status !== "done") {
       actions.push(node("button", {
         type: "button", class: "board-task-quiet", text: "Закрыть задачу",
@@ -2726,6 +2723,8 @@
   taskCardEditor?.addEventListener("submit", (event) => {
     event.preventDefault();
     const task = state.tasks.find((item) => item.id === state.openTaskId);
+    if (task?.presentationDeferred
+      && !(openTaskDetails.get(task.id)?.revision === task.detailsRevision && openTaskDetails.get(task.id)?.task)) return;
     const title = taskCardTitle.value.trim();
     if (!task || !title) {
       taskCardTitle.reportValidity?.();

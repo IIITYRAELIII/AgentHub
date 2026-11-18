@@ -5,14 +5,13 @@ const MUTATION_ACTIONS = Object.freeze([
   "select-task", "send-message", "new-task", "rotate-stream", "create-stream",
   "update-setting", "rename-task", "archive-task", "cancel-run",
   "refresh-model-catalog",
-  "resolve-approval", "deferred-input", "restart-server", "restart-package", "retry-startup", "set-autostart",
+  "resolve-approval", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "set-autostart",
   "update-server-configuration", "update-root-agents", "update-global-pre-turn-instructions", "compact-context", "create-device-pairing",
   "revoke-device", "submit-bug-report",
-  "rename-workspace", "update-workspace-settings", "move-workspace-to-folder", "rename-workspace-folder", "update-workspace-rules", "complete-workspace-release", "create-workspace", "archive-workspace", "restore-workspace", "delete-archived-workspace", "create-workspace-from-stream", "merge-workspaces", "rename-stream",
-  "release-operation-run", "release-operation-continue",
+  "rename-workspace", "update-workspace-settings", "move-workspace-to-folder", "rename-workspace-folder", "update-workspace-rules", "create-workspace", "archive-workspace", "restore-workspace", "delete-archived-workspace", "create-workspace-from-stream", "merge-workspaces", "rename-stream",
   "archive-stream", "update-stream-settings", "update-stream-rules", "move-stream",
   "board-task-create", "board-task-ingest", "board-task-update", "board-task-checklist", "board-task-checklist-linked-action", "board-task-attachment-add", "board-task-status", "board-task-move", "board-task-complete", "board-task-remove",
-  "board-task-retry-triage", "board-task-start", "board-task-operation-cancel", "board-column-move", "board-column-comment",
+  "board-task-start", "board-task-operation-cancel", "board-column-move", "board-column-comment",
   "board-workspace-move",
   "usage-sync", "usage-sync-status", "usage-sync-now", "usage-sync-invite", "usage-sync-enroll",
   "usage-sync-device-label",
@@ -20,7 +19,7 @@ const MUTATION_ACTIONS = Object.freeze([
 ]);
 
 const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
-  "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "retry-startup", "board-task-operation-cancel",
+  "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
   "refresh-model-catalog",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
 ]);
@@ -33,6 +32,7 @@ const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
  */
 const LOCAL_ONLY_ACTIONS = Object.freeze([
   "restart-package",
+  "resume-package",
   "attachment-upload",
   "update-server-configuration",
   "start-provider-login",
@@ -69,23 +69,11 @@ export function createDesktopApplicationRouter({
     "readRootAgents", "updateRootAgents", "compactContext", "openAttachment", "browseDirectory",
     "submitBugReport", "reportDiagnostic", "trustedDevices", "createDevicePairing", "revokeDevice",
     "boardTaskCreate", "boardTaskIngest", "boardTaskUpdate", "boardTaskChecklist", "boardTaskChecklistLinkedAction", "boardTaskAttachmentAdd", "boardTaskStatus", "boardTaskMove", "boardTaskComplete", "boardTaskRemove",
-    "boardTaskRetryTriage", "boardTaskStart", "boardColumnMove", "boardColumnComment",
+    "boardTaskStart", "boardColumnMove", "boardColumnComment",
     "boardWorkspaceMove",
     "usageSync", "usageSyncStatus", "usageSyncNow", "usageSyncInvite", "usageSyncEnroll", "usageSyncDeviceLabel",
     "messagePinSet", "messagePinsClear",
   ]) requiredFunction(handlers[name], name);
-
-  const releaseOperationUnavailable = () => {
-    const error = new Error("ReleaseOperation is unavailable in this runtime");
-    error.code = "RELEASE_OPERATION_UNAVAILABLE";
-    throw error;
-  };
-  const releaseOperationRun = typeof handlers.releaseOperationRun === "function"
-    ? handlers.releaseOperationRun : releaseOperationUnavailable;
-  const releaseOperationGet = typeof handlers.releaseOperationGet === "function"
-    ? handlers.releaseOperationGet : releaseOperationUnavailable;
-  const releaseOperationContinue = typeof handlers.releaseOperationContinue === "function"
-    ? handlers.releaseOperationContinue : releaseOperationUnavailable;
 
   const dispatch = (type, params, context, target) => commands.dispatch(
     type,
@@ -129,6 +117,10 @@ export function createDesktopApplicationRouter({
         if (!handlers.restartPackage) throw new Error("Package restart is unavailable in this runtime");
         return handlers.restartPackage(params);
       },
+      "resume-package": (params) => {
+        if (!handlers.resumePackage) throw new Error("Package continuation is unavailable in this runtime");
+        return handlers.resumePackage(params);
+      },
       "set-autostart": handlers.setAutostart,
       "update-server-configuration": handlers.updateServerConfiguration,
       "start-provider-login": (params) => {
@@ -169,11 +161,6 @@ export function createDesktopApplicationRouter({
       "move-workspace-to-folder": (params, context) => dispatch("workspace.folder.move", params, context),
       "rename-workspace-folder": (params, context) => dispatch("workspace.folder.rename", params, context),
       "update-workspace-rules": (params, context) => dispatch("workspace.developer-rules.update", params, context),
-      "read-workspace-release-plan": (params, context) => dispatch("workspace.release-plan.read", params, context),
-      "complete-workspace-release": (params, context) => dispatch("workspace.release.complete", params, context),
-      "release-operation-run": releaseOperationRun,
-      "release-operation-get": releaseOperationGet,
-      "release-operation-continue": releaseOperationContinue,
       "create-workspace": (params, context) => dispatch("workspace.create", params, context),
       "archive-workspace": (params, context) => dispatch("workspace.archive", params, context),
       "restore-workspace": (params, context) => dispatch("workspace.restore", params, context),
@@ -199,7 +186,6 @@ export function createDesktopApplicationRouter({
       "board-task-move": handlers.boardTaskMove,
       "board-task-complete": handlers.boardTaskComplete,
       "board-task-remove": handlers.boardTaskRemove,
-      "board-task-retry-triage": handlers.boardTaskRetryTriage,
       "board-task-start": handlers.boardTaskStart,
       "board-column-move": handlers.boardColumnMove,
       "board-column-comment": handlers.boardColumnComment,

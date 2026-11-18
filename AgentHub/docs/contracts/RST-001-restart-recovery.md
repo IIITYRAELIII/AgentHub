@@ -1,5 +1,197 @@
 # RST-001 — Restart and maintenance recovery
 
+## Application and independent package boundary (ADR-HUB-463)
+
+The application owns status, Ready evidence, maintenance admission, package
+installation and original maintenance receipts. Independent pinned build/ZIP
+and recipient installer tools use the explicit JSON maintenance CLI. They do
+not require a release operation, generation, freeze, recovery or publication
+API. Startup runs no release worker, automatic continuation or finalization.
+Historical records remain unchanged. RuntimeHost/process/pointer, UNKNOWN,
+backup/restore and Ready invariants below remain mandatory. `publication-lock`
+and its Windows native publisher remain installation mutual exclusion.
+
+## New owned replacement Job (ADR-HUB-450)
+
+The native launcher still proves the suspended replacement is outside every
+inherited Job before assigning its fresh per-Host Job. The resumed Host admits
+that Job only through the same launcher's one-use local entry connection: native
+pipe peer PIDs, pinned live launcher image/security identity, original operation,
+exact child PID and actual Job membership must agree. A matching Job name or
+an environment flag alone grants no admission. Foreign/inherited/unknown entry
+refuses before Node. This proof does not forbid later foreign reassignment.
+Existing Ready/commit/abort, whole old-Job refusal, lost-reply UNKNOWN and joined
+cleanup remain unchanged; no second launcher or new execution deadline follows.
+
+The same Host validates at most two manifest members concurrently. Each member
+still receives fresh path, reparse-point, size and complete-byte hash checks.
+Success requires every member; a refusal joins all started validations and
+closes their handles before returning the original first-in-manifest error.
+No Node starts before this join. Later members are not admitted beyond a known
+failed prefix. This is local startup I/O overlap, not cached verification or a
+new global worker policy. Numeric counts distinguish actual open/stream overlap;
+summed member durations can overlap and are not additional wall-clock time.
+
+## Public update initiated by an active Hub agent
+
+A capable runtime admits one exact package maintenance original before stopping.
+Its public installer acknowledgement identifies `yield_current_turn`. The active
+agent finishes its existing response and turn so the restart owner can drain work.
+Readback of the same known pending original carries that handoff after a lost
+reply. UNKNOWN and terminal outcomes never grant another install or stop.
+The existing native continuation must survive retirement of the initiating
+Node/provider Job, then prove that entire old cohort closed before backup,
+installation and one replacement launch. The same original's settlement, exact
+Ready and retained conversation/configuration/data establish completion. The
+non-protocol legacy manual bootstrap keeps its external-operator boundary.
+
+### Bounded owned retirement and incoming continuation (ADR-HUB-429)
+
+Before the initiating turn yields, the incoming verified public package binds
+one independent native continuation to the SAME maintenance original. Its
+manifest, Host, entry, request and original binding are immutable. The old
+protocol1 controller retains ordinary final response/drain and its old native
+attempt. Incoming admission neither replaces that executor nor holds the root
+gate while waiting for it. Kernel handle/birth or positive process absence
+proves old native closure before a separate recovery intent is admitted under
+the existing root gate. The prior row, native attempt and input remain intact.
+Only a positively closed pre-backup attempt qualifies. Installing, launching,
+foreign or unproved effects retain reconciliation and never replay.
+If the ordinary controller settles the same immutable original during incoming
+admission, intake returns that canonical terminal without a yield instruction.
+An unchanged original binding is required before resolving a bridge error this way.
+
+The native owner captures the exact old Host Job and process handles before
+retirement and proves itself outside every Job. After a bounded graceful period
+it may durably authorize forced termination of that exact held Job, then joins
+its writers. A complete Job PID list and signalled process handles establish
+retirement. ActiveProcesses alone and elapsed time do not. Unknown membership
+or foreign/live reused identities refuse. Other installations and processes
+outside that held Job remain outside the termination authority. Historical
+work and UNKNOWN effects are retained across forced closure.
+
+Host manifest verification/admission and Node Ready have separate bounded
+observation phases. Exact Host admission starts the Ready budget. A timeout
+retains UNKNOWN and one launch intent; later startup may settle the SAME
+original. Definitive joined installer failure retains the failed update and
+uses the existing verified previous-current recovery path. It grants no
+second install, data replay or rollback on an ambiguous installer outcome.
+Remove the incoming protocol1 compatibility route when all supported installed
+sources can admit an incoming executor before their ordinary controller arm.
+
+## Explicit package next attempt (ADR-HUB-398)
+
+### External package scratch and closed acceptance disposition (ADR-HUB-422)
+
+New package handoff preparation creates its owned scratch alongside the verified
+external public installer. Ambient TEMP does not choose a backup destination.
+The binding retains the scratch directory's physical identity. Preparation and
+the actual pre-stopping preflight prove an external physical parent and absent
+backup destination. Replaced, linked, internal or occupied destinations refuse
+before stopping. The stopped backup repeats these guards and keeps exclusive
+creation, complete durable scope, SQLite reservations and integrity checks.
+
+A closed isolated acceptance original has one explicit maintenance-owner
+disposition for the exact pre-backup internal-destination refusal. Fresh original
+revision, complete binding and row digest, closed acceptance marker/fence,
+physical runtime/data custody, unchanged old pointer/full payload/stable Host,
+retained selected data and exact public assets must agree. Eligibility requires
+the typed owner proof or the narrowly pinned protocol-v1 revision7 owners in
+ADR-HUB-422. Generic UNKNOWN or historical error text cannot authorize it.
+
+The SAME original stores the entire prior UNKNOWN row and one durable disposition
+intent before native admission. The native owner retains the existing root gate,
+and the existing physical installation lease excludes concurrent pointer writers
+through fresh current/data checks and the canonical disposition write. It
+requires all recorded old/native/launcher processes closed (a reused live PID
+refuses), and verifies any surviving original Job is empty. An unavailable Job
+query refuses. Its fresh handshake is repeated immediately before settlement.
+The closed fence remains in place. Only this qualified original becomes FAILED
+with `retained-stopped-current`, retaining its graceful retirement, native attempt,
+backup refusal, input and history. This disposition invokes neither installation
+nor launch and grants no generic NO_EFFECT, reset, automatic retry or reopen.
+An admitted or lost reply is read on the same request. A mismatch leaves UNKNOWN
+and its original history intact. Normal future automatic updates require a new
+isolated acceptance with the corrected mechanism, independently of this closed
+case. Remove the pinned legacy route after the addressed originals are settled.
+
+Package preparation and the actual controller preflight apply the existing
+installer version/build eligibility to the inspected, digest-bound public
+manifest and exact current manifest before stopping. The installer keeps its
+own stopped checks; early acceptance does not permit a downgrade or cutover.
+
+After a positively joined nonzero installer exit, the same native owner may
+restore only the unchanged admitted current: physical roots, current pointer,
+manifest bytes, complete payload, stable Host and native retirement must still
+verify. It persists one recovery launch intent and uses the existing one-use
+Host admission and exact original/release/PID Ready proof. The update settles
+FAILED, retaining installer error, backup, native and attempt history even when
+the previous runtime is Ready again. No install or launch is replayed. Signal,
+timeout, lost reply, changed/partial current or unknown ownership remains
+reconciling; this is not permission to roll back or reset an original.
+
+A definitively failed package original remains readback-only under ordinary
+intake/bootstrap and generic terminal transitions. Only an explicit existing
+maintenance-owner `resume-package` may admit its next attempt: exact immutable
+business input, failed revision/binding, fresh current release/PID/pointer/
+manifest/instance, identical public assets/selection and physical roots are
+required. Positive controller-owned pre-stopping backup-preflight failure
+evidence, or the bounded protocol-v1 revision proof below, is required;
+historical error text or absent effects is insufficient.
+UNKNOWN, prior native/backup/launch admission, an undrained old invocation,
+stopping and a competing active restart refuse. No old receipt is rewritten.
+
+Every prior failed attempt/result/binding is retained in the same original's
+history. A fresh attempt still uses ordinary work waiting, stopping, native
+retirement, strict stopped backup, installer and one-launch/Ready guards.
+The retained exact continuation request is idempotent before preparation and
+after process reopen; a lost response never grants a second install/spawn.
+Changed input/CAS/current/assets/ownership refuses. No new update identity,
+terminal reset, effect replay, separate ledger or inferred pre-stop authority.
+
+Protocol-v1 compatibility admits only a first untyped failed terminal at revision
+2, with schema1 exact package binding and no earlier attempt/recovery/history or
+native/bootstrap/backup/launch admission. Creation is revision1; every native
+package dispatch first awaits a committed nonterminal package intent, and a later
+failure consumes another revision. This positive topology cannot describe a
+failed revision2 after such dispatch. It establishes eligibility before package
+intent, never retroactive global NO_EFFECT or a fabricated typed pre-stop proof.
+Unknown schema, later revisions or partial/UNKNOWN outcomes retain readback-only
+history. The complete old row and its binding are copied unchanged to attempt
+history; new recovery metadata records the distinct compatibility authority.
+Remove this compatibility route once untyped first-attempt records have received
+their addressed disposition. It has no automatic scheduling or adoption path.
+
+All production entry points, including direct Telegram polling, consult the
+actual controller's in-flight join before continuation preparation and again
+at the existing mutation/CAS boundary. Recovery must finish before that join
+clears. Readback of an already admitted identical request stays idempotent.
+
+An isolated whole-update check uses actual application and native owners with
+separate data, secrets, IPC, ports, current/releases and owned processes. A
+hash-bound root-contained acceptance import may control only external peers
+and deterministic I/O scheduling. Ordinary production and recording startup
+do not inherit that import or ambient NODE_OPTIONS. Local transport and fake
+external providers do not establish public TLS or account acceptance.
+
+After acquiring the existing instance owner, the same MiniAppServer may bind its
+configured listener before infrastructure integrity completes. That starting
+listener opens no journal and exposes only existing static startup assets,
+health and local session handshake; data, events and business intake refuse.
+Its exact host/port and existing auth remain fixed. Configuration after safety
+does not activate intake: the existing ordinary web start owns activation after
+application ports bind. Startup failure drains both listeners before releasing
+instance ownership; an unjoined close refuses that release. Serving this shell
+is neither business availability nor Ready.
+
+Startup's existing SQLite recovery coordinator retains both admission locks and
+the detached DB/WAL copy until its full inspection worker has replied and exited
+and inspection cleanup has completed. Worker transport, I/O or cleanup failure
+cannot certify health or publish Ready. Mapped live SHM is neither copied nor
+modified; corruption, quarantine, intent rollback and replacement keep the same
+owner. No saved healthy flag, size/mtime/TTL shortcut or new recovery ledger is
+introduced. See ADR-HUB-297-startup-inspection-phases.
+
 Installed sync-endpoint migration (ADR-0329) belongs to the existing runtime
 installation owner before stable-file/pointer publication. It does not launch
 or restart Hub, enroll a device or write journal/credential/cursor files. A
@@ -16,8 +208,15 @@ cleanup owners. Active user work defers admission. Storage maintenance reuses th
 existing maintenance-operation store in its own runtime scope; it is neither a
 user turn, a dispatch reservation nor a restart UI marker.
 
-Bounded owner discovery and previews precede durable artifact admission. A lost
-reply remains with the SAME original child and is reconciled, never replayed as a
+Bounded owner discovery and previews precede durable artifact admission. An
+eligible preview whose pass budget is spent may persist on the SAME canonical
+unadmitted child and bounded parent pending list. It is reusable only for the
+same runtime release, exact candidate and approved binding. It never replaces
+the artifact owner's fresh prune validation or grants authority after the
+cooperative admission budget. Restart recovers that child through the existing
+store; release drift requires a new preview on that SAME unadmitted identity.
+An admitted or uncertain effect still follows original-owner reconciliation.
+A lost reply remains with the SAME original child and is reconciled, never replayed as a
 new delete. Unknown resources do not starve every other owner. Shutdown stops new
 admission and drains the actual effect before closing stores or releasing the
 instance lock; a timeout does not prove the child stopped. Policy v1 owns
@@ -30,7 +229,32 @@ current/rollback custody. Explicit invalid sourceRoot values, changed bindings
 and unselected/prepared source-free bodies remain unknown and block retirement.
 No whole-body rehash is added before each batch; installed custody, bounded
 manifest reads and the existing native per-batch content guards remain owners.
-See ADR-HUB-363-source-free-runtime-pins. The reviewed owner-list append
+An active lease may reuse its verified runtime native producer between batches,
+without retaining target handles or target verification. Each reply identifies
+one invocation; it is not a maintenance original, retry or replacement ID.
+Missing/invalid replies remain unknown and join the real child before rejection.
+A failed binding cannot restart within that scope, including after another
+resource runs. Other independently admitted resources retain their existing
+guards. Shutdown closes the bounded producer lifetime before releasing the
+owning lease; no process timeout or abort abandons native work. See
+ADR-HUB-385-runtime-native-executor.
+The same finite producer scope covers native-capture retirement without caching
+target handles or checks. A failed capture binding cannot restart inside that
+scope; producer failure drains/joins before rejection. The existing maintenance
+original preserves its batch sequence/latest bounded timing summary, while the
+existing rotating Task timing recorder flushes failure and final producer-join
+observations under that original. Process reopen creates no retry authority;
+original-owner reconciliation and full fresh leased archive proof still apply.
+See ADR-HUB-385-native-capture-executor.
+See ADR-HUB-363-source-free-runtime-pins. The same owner also permits only
+the exact compile-proven historical Whisper cache described
+by REL-001/ADR-HUB-385-generated-runtime-cache. It retires before its manifest
+source in the SAME original batch. The existing pruning record retains exact
+pre-unlink directory custody to reconcile cache/directory reply loss; it grants
+no name-based empty-directory waiver or separate ledger.
+The manifest, pointer custody, UNKNOWN interpretation and native batch bounds
+remain unchanged. Unknown or foreign generated data still refuses.
+The reviewed owner-list append
 preserves v1 pending intents. Partial batches remain
 attached to the same admitted child; unknown outcomes are not replayed as new
 deletion. An older or unknown registry/version defers without clearing state.
@@ -46,6 +270,19 @@ Other persistent artifacts
 remain under their existing cleanup contracts and are preserved until those
 owners supply their own verified eligibility/effect adapters.
 
+ADR-HUB-385 extends the existing native-merge-transport owner with a distinct
+native-capture-retirement-v1 :repository resource. Its legacy bundle IDs and
+pending originals retain their meaning. The new resource archives every local
+Git object and raw non-object file in the owned immutable object store before
+admitting handle-bound repository retirement. Exact terminal Task/MCP evidence,
+publication, source/alternate pins and original native composition verification
+remain required. Archive intent and pruning intent precede their effects; partial
+or lost replies retain the SAME child. Historical readers consume its verified
+archive, while live integration refuses to reconstruct a retired capture. New
+native provisioning shares only immutable object files with independent metadata;
+existing release holders remain standalone. No new database, maintenance registry,
+Task closure, UNKNOWN settlement or generic directory scavenger is introduced.
+
 An allocation evidence read may open the existing maintenance store read-only,
 without schema initialization, migration or a writer reservation. It verifies
 the original admitted partial retirement, but cannot settle, replay or continue
@@ -59,6 +296,13 @@ before readiness, with the existing replacement deadline unchanged.
 
 ## Identity and owner
 
+Provider sign-in admission pauses with reversible timer cutover and resumes with
+the restored runtime. Pending attempts retain their identity and local state
+through an early failed restart. Before provider transport closes, the existing
+sign-in owner joins cancellation of its own attempts and CLI; it never stops
+provider turns. Permanent disposal belongs to finalization and cannot be undone
+by timer recovery. Requests queued across the pause cannot start after resume.
+
 At actual cutover the existing transfer service fences new background preparation
 and GC, stops its timer and drains already admitted filesystem work before the
 instance lock can be released. Its SQLite remains open until successful replacement
@@ -69,6 +313,11 @@ restart alone does not invoke this fence or block ordinary user communication.
 Restart and compaction are persisted operations with `operationId`, kind, exact
 Stream and Thread, optional provider turn identity, status and revision. They are
 not user turns.
+
+Post-turn automatic maintenance requires a nonempty provider turn identity.
+The progress/admission cleanup of a rejected or unconfirmed launch is not a
+completed provider turn, even when that Thread retains high context usage.
+Repeated cleanup preserves the original input and does not start compaction.
 
 The client may show an explicit compaction boundary with before/after context
 as a system maintenance marker. Codex uses its preliminary provider estimate,
@@ -107,6 +356,31 @@ Ordinary UNKNOWN observation retries that owner's prechecks without a new timer;
 live/unknown evidence does not permanently suppress a later authoritative check.
 An accepted or uncertain interrupt is not repeated, and no ACK releases admission.
 A live external/current turn in the same Thread still blocks recovery.
+For a canonically accepted exact Hub-owned original, recovery reads fresh Thread
+metadata and its exact rollout snapshot without requiring paginated full history.
+An exact UNKNOWN snapshot grants eligibility only; missing/foreign snapshots,
+live/unknown provider or native activity still cannot settle or release the run.
+The existing tracer records the original recovery read start/outcome without payload.
+
+After a trusted later system boot, the existing canonical managed lifecycle has
+a separate local-only disposition (ADR-HUB-392). Only an exact Hub-owned accepted
+original restored from the canonical runtime snapshot, with unchanged run/command/
+Thread/turn and consistent admission/request/acceptance provenance before that
+boot, is eligible. Legacy providerStart without process birth is not repaired
+from a TaskGit guard, numeric PID, time proximity or Thread projection: missing
+canonical provenance refuses retirement. Canonical requested/accepted-start times
+must precede boot independently of display/history `startedAt`; an old display
+date cannot retire postboot ownership. The existing Win32 boot identity owner
+supplies the boot witness; current PID reuse supplies no authority.
+The existing lifecycle store persists exact local retirement before admission is
+released. No provider terminal, command settlement, history rewrite or provider
+interrupt follows. Retained original input and exact turn lookup survive reopen,
+including loss of the following runtime snapshot save. A changed registry/identity,
+same boot, unavailable proof or failed disposition write retains ownership.
+The same recovery entrypoint invokes it; there is no second reconciler or timer.
+Queue wake rechecks fresh external/current authority and cannot send concurrently
+to a live newer desktop writer. Payload-free proof/persistence trace spans reuse
+the original command identity and existing durable trace owner.
 
 ## Invariants
 
@@ -116,6 +390,11 @@ A live external/current turn in the same Thread still blocks recovery.
   required companion refuses preparation before current-pointer publication;
   older sources without the owning module do not require it. This does not grant
   authority to rewrite an already installed immutable runtime manifest.
+  The sealed native capture module likewise requires its exact declared C#
+  companion in normal preparation, source selection and import-closure checks.
+  Its producer hashes it into the immutable manifest; missing companion refuses
+  before dependency work. Unrelated C# sources remain excluded. A rejected old
+  artifact stays immutable; the corrected producer creates a new target.
 
 - Native candidate membership and immutable module reads include the same six
   declared release-progress viewer assets as runtime preparation. Their shared
@@ -171,8 +450,18 @@ A live external/current turn in the same Thread still blocks recovery.
   or pause. User Stop/pause retains its authority (ADR-0127).
 - One durable restart launches one owned RuntimeHost tree. Windows restart never
   submits an escaping WMI start, retries an ownership timeout or adds a fallback
-  launch. The controlled path uses a direct detached host and retains exact
-  cleanup ownership until lock/ready proof. Cold `--spawn-independent` uses
+  launch. The controlled Windows path uses the existing Host's pipe-connected
+  `--spawn-replacement` entry. It creates one suspended child through the same
+  verified external desktop parent, proves that child outside inherited Jobs,
+  and assigns a fresh per-Host Job before resuming. An existing same-name Job
+  refuses without changing that Job. The launcher retains the exact child and
+  Job handles until the original caller proves operation/release/instance Ready
+  and the native owner confirms that Ready Node belongs to the new Job. The
+  caller joins the launcher's commit before returning, leaving no relay in the
+  old cohort. Abort/EOF cleans only that exact new Job and confirms zero before
+  recovery; missing replies or unjoined cleanup remain unknown, without retry.
+  No live old writer is subtracted from historical Job retirement.
+  Cold `--spawn-independent` uses
   synchronous native process creation with the pinned actual desktop shell as
   explicit parent. A suspended child must be outside every Job, have that exact
   parent and the same effective security context before Resume. Missing or
@@ -228,7 +517,9 @@ A live external/current turn in the same Thread still blocks recovery.
 - An exact Codex turn whose rollout has only `task_started` remains unknown
   across reconnect and restart, even after the promptless grace period or an
   App Server `interrupted` projection. The original run and queue lane remain
-  owned; no terminal, interruption or new provider effect is fabricated.
+  owned unless the separately proven local-only reboot disposition above releases
+  old Hub admission. UNKNOWN provider outcome remains; no terminal, interruption
+  or new provider effect is fabricated.
 - Before provider discovery finishes, the initial catalog resolves retained
   Threads against existing visible Workspace/Stream bindings read-only. It does
   not expose an unbound historical Thread as a synthetic Stream. Discovery
@@ -247,6 +538,11 @@ A live external/current turn in the same Thread still blocks recovery.
   same-runtime periodic recovery claims pending rows only and cannot steal an
   active projection. The projection drain has no provider, command or Telegram
   side effects and is disposed with the runtime timers.
+  ADR-HUB-409 reduces repeated accounting payload reads and resolves existing
+  bounded Workspace reference groups through fresh catalog reads. A journal
+  revision changed during callbacks is refused before facts/rendering; final
+  transaction CAS, exact outbox readbacks/ACK fences, startup drain order and
+  the replacement readiness deadline remain unchanged.
 - Restart UI appears only for a real persisted restart phase and cannot hide a
   final response.
   A disconnected health request alone never asserts a restart. While waiting
@@ -420,6 +716,25 @@ lock or start any runtime.
 
 ### Update backup retention (ADR-HUB-383)
 
+ADR-HUB-471 extends this SAME owner to autonomousInstaller/autonomousBackup.
+Autonomous and package backups share the existing five slots. Authenticated
+previous-ready rollback without unresolved retirement permits disposed-artifact
+cleanup; active/UNKNOWN resources stay protected. Before-copy physical namespace
+and planned names bind future partial backups. Whole exact descriptor/hash proof
+binds owned extracted payloads and downloads; borrowed inputs remain excluded.
+Retired creator, physical ancestry and native final-entry deletion are required.
+Original updates/history and compact receipts are preserved.
+
+Historical canonical complete backups can locate only their exact producer
+cache for verified migration into a NEW canonical storage child. A historical
+unrecorded partial requires explicit current delivery-owner custody, an exact
+current identity/hash preview, whole disposed original and a named verified
+successor/current pointer. That addressed route is never automatic adoption of
+unknown directories. It records contemporary custody rather than old creation
+proof. New files/root/current drift refuse. Remove it after those admitted legacy
+roots are retired. These bounded extensions supersede the older exclusions below
+only for positively bound installer artifacts, not arbitrary scratch/archives.
+
 The existing after-ready StorageRetentionService automatically converges to at
 most five confirmed update backups across their original scratch roots. Discovery
 uses bounded read-only pages of canonical restart originals, never a disk scan.
@@ -455,11 +770,24 @@ physical runtime/data roots and current old instance are captured before actual
 stopping. A pending request keeps ordinary work/admission running. Only the
 existing synchronous stopping fence admits the capable-runtime cutover.
 
+DesktopControl passes the exact package business input to that owner: original
+`operationId`, `tag`, `archive`, `descriptor` and `installer`. The router does not
+inject response-budget or snapshot fields into this action. It does not strip
+caller-supplied extra fields either: the same strict package-input owner rejects
+every unknown key. Authentication, local privilege, command fingerprint/replay,
+package preparation, persistence-before-scheduling and active-work/stopping
+fences retain their existing owners. Other actions keep their response policies.
+The package command fingerprint includes every supplied field; the ordinary
+tracing-field exemption cannot turn a changed package request into cached success.
+A historical failed or UNKNOWN receipt is not retried or rewritten by this
+correction; retained originals still require supported canonical disposition.
+See ADR-HUB-396-desktop-package-input.
+
 Package-only closure drains and closes normally preserved resources and
 finalizes all writer stores BEFORE instance release. A native continuation
 holds original process/Job handles and the root gate; old lock release alone is
-never retirement. After original exits, owned Process references are disposed
-before observing same-Job ActiveProcesses zero. Every backup/install/launch
+never retirement. Complete membership and signalled retained process handles
+prove that no writer remains, independently of ActiveProcesses accounting. Every backup/install/launch
 boundary obtains a fresh reply from that holding native parent. Unknown,
 foreign or changed evidence refuses without killing or replaying work.
 
@@ -487,6 +815,19 @@ untraversed retained bodies neither grant authority nor enter the snapshot.
 Read-only support inspection precedes modern/legacy admission and is repeated
 before the modern synchronous stopping fence; work admission is rechecked after
 that inspection. A fresh stopped inventory supplies backup, never the old preflight.
+Live support inspection may exclude only exact ephemeral directories observed
+from this process's existing interprocess lock producer. Physical identity and
+confirmed same-producer publication/removal, not a filename or generic ENOENT,
+authorize exclusion. Replaced, foreign/unobserved and durable entries still refuse
+drift. This read-only call-scoped observation does not acquire a lock or mutate
+state. Stopped inventory never consumes it and retains strict equality. See
+ADR-HUB-398-live-backup-lock-observation. Ordinary intake/bootstrap keeps terminal
+failed originals readback-only. Only the explicit next-attempt boundary above
+can admit a fresh attempt; historical failed rows remain unchanged in history.
+An awaited producer transition requires a fresh path read before excluding
+confirmed absence; a replacement cannot inherit its predecessor's removal proof.
+Observation promise rejection stays joined to the existing release error owner;
+an I/O failure is neither confirmed removal nor an uncaught bookkeeping failure.
 SQLite headers discover databases throughout the selected scope regardless of
 filename suffix. All discovered writer reservations are held together through
 SQLite backup/integrity and regular-file before/after hashes. WAL/SHM companions
@@ -512,3 +853,85 @@ still required. A lost modern request never falls back to legacy stop. Remove
 this compatibility branch when non-protocol public versions cease to be
 supported update sources. Runtime-root/data layout and an interactive same-user
 security context are explicit v1 bounds; other layouts/authority refuse.
+
+## Retained source after completed generation retirement (ADR-HUB-385)
+
+### Autonomous explicitly requested recipient update (ADR-HUB-467)
+
+The standalone recipient installer supersedes the legacy Enter/manual-stop
+window above. The requested update explicitly permits force stopping the
+selected installation and its active work. It first retains its input outside
+the runtime and proves its worker is outside all old Jobs. Installed API/handoff
+availability and stdin are not admission requirements. Other installations and
+unrelated Node processes remain outside its authority.
+
+Native handles, creation time, image and actual selected-tree ownership bind
+termination. The existing maintenance original, stopped backup, verified package
+and installation owners remain authoritative. Actual Ready must bind the new
+Host and Node, not just a successful spawn. A joined failed replacement restores
+verified prior code once and checks previous Ready, preserving current data and
+all prior outcomes. Unproven/failed recovery retains UNKNOWN and backup evidence.
+See ADR-HUB-467 for the layout boundary and compatibility removal condition.
+
+A foreign Node entry requires positive installation layout and manifest/native/
+entry binding. Generic owned MCP server.mjs children are ordinary descendants.
+The explicit published8c09 pre-stop continuation binds the exact old refusal,
+retired worker, unchanged pointer/input and still-live old Host/Ready Node born
+before admission; absence or effectsAdmitted alone is insufficient. The existing
+maintenance CAS preserves the entire prior UNKNOWN before the SAME original
+continues. Backup/install/launch effects and their history are never replayed.
+
+Retirement observes each retained original process handle immediately before
+identity/termination and again after a failing native call. A signalled original
+handle proves exit even when closing its Host's Job ended the child first.
+Access denied on a live original handle remains an error. Capture uses one
+initial and one fresh whole process inventory per batch while native handles
+remain held. Creation/image/command/parent binding remains mandatory. The stop
+budget is checked during capture and before each effect and wait. Payload-free
+operation-bound timing and target capture survive failed retirement.
+
+The explicit d148 partial-stop continuation retains the whole admitted UNKNOWN
+and its previous pre-stop history. Only the exact d148 stopping failure, retired
+workers, unchanged archive/root/prior code, absence of later backup/install/launch
+boundaries and authenticated restored previous Ready can enter the existing
+revision CAS. It can repeat validated selected-process retirement, then perform
+its first backup/install/launch. Existing terminal outcomes remain readback-only.
+Remove this compatibility after the bound d148 originals have been disposed.
+Previous-version recovery uses the same exit-aware retirement and proceeds when
+original handles are signalled.
+
+The pinned a297 revision5 descendant-parent refusal may continue that SAME
+partial-stop original only before its first backup/install/launch. Its complete
+revision3 history, a297 request/script/retired worker, physical inputs and restored
+previous Ready are revalidated before the existing CAS retains the whole row.
+Remove this extension when those addressed originals are disposed.
+An uncaptured child already absent grants no effect authority and requires no
+parent effect binding. Live captured children retain native parent/birth checks.
+Native rundown denial never proves exit: the original handle must signal.
+
+For the autonomous recipient entry, configured local web capability and TCP
+listener ownership must agree with the authenticated Node and launched Host.
+Headless installations keep disabled web semantics. Its existing observer may
+continue while the exact Host is live; elapsed startup time is not a joined
+failure authorizing rollback. Explicit startup capability failure or Host exit
+uses the existing recovery owner; ambiguous startup remains nonterminal.
+
+A runtime/prepared source remains pinned by its declared and physical path and
+by every actual Git/commondir/recursive alternate object store. If the generation
+owner has removed its live identity and Git metadata but left source files,
+absence of Git alone is not custody proof. Only the exact existing generation
+archive, stable plain identity/checkpoint/raw manifest, deterministic original
+generation/repository paths and the SAME canonical completed-generation reader
+may establish that this remainder has no Git object-store borrower. Its exact
+completed candidate must match the runtime publicationRevision and sourceRoot.
+This proof keeps the whole source remainder, WIP, prepared body and original
+archive; it authorizes no source deletion or UNKNOWN settlement.
+
+Missing/changed/nonterminal/foreign/superseded proof, redirected paths and ambient
+Git history/storage inputs refuse. A restored Git marker/alternate borrower or
+late ambient input invalidates the proof at the fresh boundary. Reads retain
+the existing installation custody and exact per-generation lease with bounded
+250ms admission; there is no global reservation, new ledger, cap or deadline.
+The existing canonical readGeneration port passes through the same native owner
+registry. No public tool argument, release receipt, publication identity or
+runtime manifest is rewritten. See ADR-HUB-385-retired-generation-source-custody.

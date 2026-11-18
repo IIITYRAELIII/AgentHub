@@ -40,8 +40,20 @@ const localWorkspaceFilesAvailable = window.AgentHubResourceInteractions.localWo
 });
 function remoteWorkspaceFileBridgeAvailable() {
   return !vscode
-    && !localWorkspaceFilesAvailable
     && window.AgentHubBrowserDevice?.isPaired?.() === true;
+}
+
+async function hasLocalWorkspaceFileAccess() {
+  await localSessionReady;
+  if (vscode) return true;
+  if (!localWorkspaceFilesAvailable) return false;
+  // Loopback is a location, not proof of the browser's authorization. The
+  // existing session owner checks the protected cookie, including after reload.
+  // Its expected 401 is not expiry of the separate trusted-device session.
+  const response = await hubFetch("/api/local-session", { method: "HEAD", cache: "no-store" }, false);
+  if (response.status === 204) return true;
+  if ([401, 403, 404].includes(response.status)) return false;
+  throw new Error(`Не удалось проверить локальный доступ: HTTP ${response.status}`);
 }
 
 async function requestWorkspaceFileTransfer(localPath) {
@@ -154,6 +166,9 @@ const CONNECTION_LATENCY_PROBE_INTERVAL_MS = 5_000;
 const historyByTask = new Map();
 const historyWindowByTask = new Map();
 const historyPageByTask = new Map();
+// Reuse the existing four-column working-set size, without copying windows or
+// making it a limit on conversations. Explicit close still evicts its page.
+const RECENT_HISTORY_PAGE_COUNT = 4;
 const focusedHistoryWindowByTask = new Map();
 const historyCatchUpDeadlines = new Map();
 const historyCatchUpTurnIds = new Map();
@@ -205,7 +220,7 @@ function retainReadMarker(map, key, value) {
   map.delete(key);
   map.set(key, value);
 }
-const { isUserRunningProjection, projectCanonicalMessages, projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
+const { isUserRunningProjection, projectCanonicalMessages, prependOlderHistory, projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
 const {
   activeRunSubmissionTiming,
   activeRunMessageReceipts,
@@ -449,6 +464,12 @@ function readSelectedTaskId() {
 
 function rememberSelectedTaskId(id) {
   selectedTaskId = String(id ?? "").trim();
+  const page = historyPageByTask.get(selectedTaskId);
+  if (page && sameIdentity(page.identity, taskIdentity(selectedTaskId))) {
+    page.reusable = true;
+    historyPageByTask.delete(selectedTaskId);
+    historyPageByTask.set(selectedTaskId, page);
+  }
   releaseClosedTaskHistories();
   try {
     if (selectedTaskId) localStorage.setItem(selectedTaskKey, selectedTaskId);
@@ -890,6 +911,8 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
       uploadState: message.uploadState,
       admissionRetryAvailable: message.deliveryState === "unconfirmed" && Boolean(message.retryRequest),
       remoteCommandId: message.remoteCommandId,
+      cancellationAvailable: message.projectionAuthority === "canonical" && message.projectionState === "queued"
+        && message.providerAccepted !== true && Boolean(message.itemId),
       optimistic: !serverClientIds.has(message.clientUserMessageId),
     }));
 }
@@ -933,7 +956,7 @@ function restoreImmediateIntakeMessage(deferred, messageReceipts = []) {
   const deferredOrigin = confirmedCardOrigin(deferred.origin, projection.clientUserMessageId);
   const existing = messages.get(projection.clientUserMessageId);
   if (existing) {
-    Object.assign(existing, {
+    const patch = {
       projectionAuthority: "canonical",
       projectionState: projection.projectionState,
       providerAccepted: projection.providerAccepted,
@@ -948,7 +971,14 @@ function restoreImmediateIntakeMessage(deferred, messageReceipts = []) {
         ? { submittedAt: projection.submittedAt }
         : {}),
       ...(!existing.time && projection.submittedAt ? { time: projection.submittedAt } : {}),
-    });
+    };
+    const changed = Object.entries(patch).some(([key, value]) => (
+      value && typeof value === "object"
+        ? JSON.stringify(existing[key]) !== JSON.stringify(value)
+        : existing[key] !== value
+    ));
+    Object.assign(existing, patch);
+    if (changed) renderTaskMessages(stableTaskId, { preserveScroll: true });
   } else {
     rememberOutgoing(stableTaskId, {
       id: `local:${projection.clientUserMessageId}`,
@@ -975,6 +1005,7 @@ function restoreImmediateIntakeMessage(deferred, messageReceipts = []) {
       attachments,
       ...deliveryPatch(projection.deliveryState, projection),
     });
+    renderTaskMessages(stableTaskId, { preserveScroll: true });
   }
   return true;
 }
@@ -1036,6 +1067,11 @@ function applyMessageReceipts(snapshot) {
     }
     if (receipt?.cancelled === true) {
       outgoingMessages(stableTaskId).delete(clientUserMessageId);
+      commandTrace.record("ui-snapshot", "canonical-cancellation-applied", 0, clientUserMessageId, {
+        streamId, commandState: receipt.commandState, completedAt: receipt.completedAt,
+      });
+      window.requestAnimationFrame(() => commandTrace.record("ui-render", "canonical-cancellation-painted", 0,
+        clientUserMessageId, { streamId, retained: outgoingMessages(stableTaskId).has(clientUserMessageId) }));
       continue;
     }
     const patch = projection.deliveryState ? deliveryPatch(projection.deliveryState, projection) : null;
@@ -1744,7 +1780,7 @@ async function prepareSnapshotTransport() {
 }
 
 async function httpControl(action, params = {}) {
-  if (action === "snapshot") return readSnapshot(params);
+  if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params);
   await localSessionReady;
   const commandId = crypto.randomUUID();
   const payload = await retryConnectionFailure(async () => {
@@ -1837,7 +1873,7 @@ async function waitTaskOperationResult(admission, params) {
         operationRequestId: original.requestId, argumentsHash: original.argumentsHash,
         clientTraceId: original.requestId });
       receipt = value.operation;
-      if (!receipt || receipt.taskOperation.requestId !== original.requestId
+      if (!receipt?.taskOperation || receipt.taskOperation.requestId !== original.requestId
           || receipt.taskOperation.argumentsHash !== original.argumentsHash) throw new Error("Ответ относится к другой операции задачи");
       if (receipt.taskOperation.terminal || receipt.taskOperation.status === "unknown"
           || receipt.taskOperation.cancellation?.phase === "stopped") break;
@@ -1859,8 +1895,19 @@ async function waitTaskOperationResult(admission, params) {
 }
 
 async function control(action, params = {}) {
+  if (action === "snapshot") {
+    // Resolve the exact unresolved projections even after their receipt ages
+    // out of the recent window. The canonical ledger owns their outcome.
+    params = { ...params, messageReceiptIds: [...new Set([
+      ...(params.messageReceiptIds ?? []),
+      ...[...outgoingByTask.values()].flatMap(messages => [...messages.values()]
+        .filter(message => message.providerAccepted !== true
+          && !["completed", "failed", "cancelled"].includes(message.projectionState))
+        .map(message => message.clientUserMessageId).filter(Boolean)),
+    ])] };
+  }
   const snapshotBaseline = currentSnapshotBaseline();
-  const commandId = params.clientUserMessageId || params.clientTraceId || commandTrace.currentId() || commandTrace.newId();
+  const commandId = params.clientTraceId || params.clientUserMessageId || commandTrace.currentId() || commandTrace.newId();
   const taskOperationId = ["board-task-create", "board-task-update", "board-task-status", "board-task-complete", "board-task-remove"].includes(action)
     ? params.operationId || commandTrace.newId() : null;
   const started = performance.now();
@@ -1889,8 +1936,15 @@ async function control(action, params = {}) {
             await new Promise(resolve => window.setTimeout(resolve, REMOTE_RESULT_FALLBACK_POLL_MS));
           }
         }
-        if (read.operation?.taskOperation.requestId !== taskOperationId) throw error;
+        if (read.operation?.lookup?.status === "not_found") {
+          throw new Error(`Квитанция операции ${taskOperationId} не найдена. Её исход не подтверждён; запрос не повторён.`);
+        }
+        if (read.operation?.taskOperation?.requestId !== taskOperationId) throw error;
         result = read.operation;
+      }
+      if (result?.admission?.status === "not_admitted") {
+        throw Object.assign(new Error(`Не удалось принять запрос: хранилище занято. Проверь исходную операцию ${result.admission.requestId} перед повтором.`),
+          { admission: result.admission });
       }
       reportClientCommandAck(commandId, tracedParams.clientTiming, "succeeded");
       transportAcknowledged = true;
@@ -2168,7 +2222,9 @@ function activeMaintenanceMessage(task) {
   const measurementStatus = String(compaction.measurementStatus ?? "");
   let text = "";
   if (status === "running") {
-    text = compaction.origin === "automatic"
+    text = compaction.dedicatedProviderTurn === true && !String(compaction.turnId ?? "").trim()
+      ? "Запуск обслуживания контекста…"
+      : compaction.origin === "automatic"
       ? "Автосвёртка контекста…"
       : "Свёртка контекста…";
   } else if (status === "completed" && (
@@ -2215,7 +2271,37 @@ function syncActiveMaintenanceMessages(tasks) {
   return changed;
 }
 
-function observeContextCompactions(tasks) {
+function reconcileContextCompactions(tasks) {
+  return (tasks ?? []).map(task => {
+    const incoming = task.context?.compaction;
+    const id = String(incoming?.operationId ?? incoming?.id ?? "");
+    if (!id) return task;
+    const observed = observedContextCompactions.get(id);
+    const sameBinding = observed?.provider === task.provider && observed?.threadId === task.threadId;
+    const previous = sameBinding ? observed.compaction : null;
+    const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
+    const persisted = (maintenanceEventsByTask.get(stableTaskId) ?? []).find(event => (
+      event.id === `maintenance:compaction:${id}` && event.provider === task.provider
+      && event.threadId === task.threadId && event.maintenanceType === "compaction"
+    ));
+    const terminal = value => ["completed", "failed"].includes(value);
+    const priorRevision = Number(previous?.revision) || 0;
+    const incomingRevision = Number(incoming.revision) || 0;
+    let compaction = incoming;
+    if (previous && ((priorRevision > 0 && incomingRevision < priorRevision)
+      || (terminal(previous.status) && (incoming.status === "running"
+        || (priorRevision > 0 && incoming.status !== previous.status))))) {
+      compaction = previous;
+    } else if (persisted && terminal(persisted.maintenanceStatus)
+      && (incoming.status === "running" || (Number(persisted.revision) > incomingRevision))) {
+      compaction = { ...incoming, status: persisted.maintenanceStatus,
+        revision: persisted.revision, completedAt: persisted.time };
+    }
+    return compaction === incoming ? task : { ...task, context: { ...task.context, compaction } };
+  });
+}
+
+function observeContextCompactions(tasks, { notify = true } = {}) {
   const changed = new Set();
   for (const task of tasks ?? []) {
     const context = task.context;
@@ -2233,18 +2319,7 @@ function observeContextCompactions(tasks) {
     const previousStatus = previous.status;
     const status = String(compaction.status ?? "");
     const measurementStatus = String(compaction.measurementStatus ?? "");
-    if (status === "completed" && compaction.rotationStatus === "failed" && task.streamId) {
-      const rotationId = `maintenance:rotation:${task.streamId}:${task.provider}:${task.threadId}:${compactionId}`;
-      const detail = String(compaction.rotationMessage ?? "Новый Thread не подтвердил готовность");
-      if (rememberMaintenanceEvent(stableTaskId, {
-        id: rotationId, itemId: rotationId, provider: task.provider, threadId: task.threadId,
-        streamId: task.streamId, sourceThreadId: task.threadId,
-        maintenanceType: "rotation", maintenanceStatus: "failed",
-        maintenanceLabel: "Ротация не завершена", maintenanceDetail: detail,
-        text: `Ротация не завершена. Исходный Thread сохранён. ${detail}`,
-        time: compaction.completedAt ?? null,
-      })) changed.add(stableTaskId);
-    }
+    const rotationFailed = status === "completed" && compaction.rotationStatus === "failed" && task.streamId;
     const beforePercent = contextPercent(compaction.beforePercent)
       ?? previous.beforePercent
       ?? contextPercent(existingEvent?.beforePercent)
@@ -2257,8 +2332,9 @@ function observeContextCompactions(tasks) {
     const requested = requestedContextCompactions.has(compactionId);
     const eventAtMs = Date.parse(String(compaction.completedAt ?? compaction.startedAt ?? "")) || 0;
     const recent = eventAtMs > 0 && Date.now() - eventAtMs < 90_000;
-    if (status === "running"
-      && previousStatus !== "running"
+    const providerStarted = status === "running" && Boolean(String(compaction.turnId ?? "").trim());
+    if (notify && providerStarted
+      && !previous.started
       && compaction.origin === "automatic"
       && recent) {
       agentHub.toast(`Началась автосвёртка контекста · ${taskDisplayTitle(task)}`);
@@ -2275,6 +2351,8 @@ function observeContextCompactions(tasks) {
       const unknown = status !== "failed";
       if (rememberMaintenanceEvent(stableTaskId, {
         id: eventId,
+        operationId: compactionId,
+        revision: compaction.revision ?? null,
         provider: task.provider,
         threadId: task.threadId,
         itemId: eventId,
@@ -2321,8 +2399,10 @@ function observeContextCompactions(tasks) {
           : beforePercent !== null
             ? `Свёртка завершена; до ${beforePercent}%, оценка после недоступна`
             : "Свёртка завершена; оценка контекста недоступна";
-      if (rememberMaintenanceEvent(stableTaskId, {
+      if (!rotationFailed && rememberMaintenanceEvent(stableTaskId, {
         id: eventId,
+        operationId: compactionId,
+        revision: compaction.revision ?? null,
         provider: task.provider,
         threadId: task.threadId,
         itemId: eventId,
@@ -2338,9 +2418,25 @@ function observeContextCompactions(tasks) {
         time: existingEvent?.time ?? compaction.completedAt ?? new Date().toISOString(),
       })) changed.add(stableTaskId);
     }
+    if (rotationFailed) {
+      const rotationId = `maintenance:rotation:${task.streamId}:${task.provider}:${task.threadId}:${compactionId}`;
+      const detail = String(compaction.rotationMessage ?? "Новый Thread не подтвердил готовность");
+      if (rememberMaintenanceEvent(stableTaskId, {
+        id: rotationId, itemId: rotationId, provider: task.provider, threadId: task.threadId,
+        streamId: task.streamId, sourceThreadId: task.threadId,
+        maintenanceType: "rotation", maintenanceStatus: "failed",
+        maintenanceLabel: "Ротация не завершена", maintenanceDetail: detail,
+        text: `Ротация не завершена. Исходный Thread сохранён. ${detail}`,
+        time: compaction.completedAt ?? null,
+      })) changed.add(stableTaskId);
+    }
     observedContextCompactions.delete(compactionId);
     observedContextCompactions.set(compactionId, {
       status,
+      provider: task.provider,
+      threadId: task.threadId,
+      compaction,
+      started: previous.started || providerStarted || ["completed", "failed"].includes(status),
       measurementStatus,
       beforePercent,
       afterPercent,
@@ -2519,6 +2615,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     }
     lastSnapshot = snapshot;
     const representativeTasks = representativeSnapshotTasks(snapshot.tasks);
+    const maintenanceTasks = reconcileContextCompactions(snapshot.tasks);
     // Pending/retry identities belong to the current canonical final. Capacity
     // pressure must never create a second operation for that same read.
     const currentReadTasks = new Map(representativeTasks.map((task) => [
@@ -2561,9 +2658,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     agentHub.setMessagePins(snapshot.messagePins ?? []);
     agentHub.setArchivedWorkspaces(snapshot.archivedWorkspaces ?? []);
     const maintenanceChanged = new Set([
-      ...observeContextCompactions(snapshot.tasks),
+      ...observeContextCompactions(maintenanceTasks, { notify: Boolean(previousSnapshot) }),
       ...observeStreamRotations(previousTasks, snapshot.tasks),
-      ...syncActiveMaintenanceMessages(representativeTasks),
+      ...syncActiveMaintenanceMessages(representativeSnapshotTasks(maintenanceTasks)),
     ]);
     if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts) applyMessageReceipts(snapshot);
     const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
@@ -2789,196 +2886,17 @@ function recordTransientConnectionFailure() {
 }
 
 function historyMessages(history, focusedTurn = null) {
-  const messages = [];
-  const userSubmittedAt = (message, turn, isRoot) => message.submittedAt ?? message.time
-    ?? (isRoot ? turn.submittedAt ?? turn.startedAt : null) ?? null;
-  const normalizedResponseAnnotationReferences = (references) => {
+  return projectHistoryMessages(history, focusedTurn);
+}
+
+const projectHistoryMessages = window.AgentHubMessageLifecycle.createHistoryMessageProjection({
+  historicalMessagesForDisplay, canonicalProjectionState, conversationMessageAuthor,
+  attachmentViews, focusedTurnTaskThreadId, focusedTurnAlreadyVisible,
+  normalizedResponseAnnotationReferences: (references) => {
     const normalize = globalThis.AgentHubMessageView?.normalizedResponseAnnotationReferences;
     return typeof normalize === "function" ? normalize(references) : [];
-  };
-  const historyStart = Number.isSafeInteger(Number(history?.start))
-    ? Number(history.start)
-    : 0;
-  for (const [itemIndex, item] of (history?.items ?? []).entries()) {
-    const itemProvider = String(item?.provider ?? history.provider ?? "");
-    const itemThreadId = String(item?.threadId ?? history.threadId ?? "");
-    const visible = historicalMessagesForDisplay(item);
-    const rootUserIndex = visible.findIndex((message) => message.role === "user");
-    const traceMessageIndex = visible.findLastIndex((message) => (
-      message?.role === "agent" && message?.kind !== "subagent"
-    ));
-    for (const [messageIndex, message] of visible.entries()) messages.push({
-      id: `${itemProvider}:${itemThreadId}:${item.id}:${message.itemId}:${message.role}`,
-      provider: itemProvider,
-      threadId: itemThreadId,
-      turnId: item.id,
-      itemId: String(message.itemId ?? ""),
-      messageKey: String(message.messageKey ?? ""),
-      sourceAlias: String(message.sourceAlias ?? ""),
-      semanticSlot: String(message.semanticSlot ?? ""),
-      pinEligible: message.pinEligible === true,
-      clientUserMessageId: String(message.clientUserMessageId ?? ""),
-      turnUserSlot: String(message.turnUserSlot ?? ""),
-      role: message.role,
-      operationKind: String(item.operationKind ?? "user-turn"),
-      ...(item.operationKindMigrationGuard
-        ? { operationKindMigrationGuard: String(item.operationKindMigrationGuard) }
-        : {}),
-      projectionAuthority: "canonical",
-      projectionState: canonicalProjectionState({
-        status: item.status,
-        terminalRevision: item.completed === true ? Number(item.terminalRevision) || 1 : 0,
-        running: item.active === true,
-        operationKind: "user-turn",
-      }),
-      terminalRevision: item.completed === true ? Number(item.terminalRevision) || 1 : 0,
-      ...(item.completed === true && !Number(item.terminalRevision)
-        ? { terminalRevisionMigrationGuard: "legacy-terminal-revision" }
-        : {}),
-      ...(message.kind ? { kind: message.kind } : {}),
-      ...(message.origin ? { origin: message.origin } : {}),
-      ...(message.agentThreadId ? { agentThreadId: message.agentThreadId } : {}),
-      ...(message.model ? { model: message.model } : {}),
-      author: conversationMessageAuthor(message, itemProvider),
-      text: message.text,
-      ...(message.role === "user" ? {
-        responseAnnotations: message.responseAnnotations,
-        responseAnnotationRequest: message.responseAnnotationRequest,
-      } : message.role === "agent" ? {
-        responseAnnotationReferences: normalizedResponseAnnotationReferences(
-          message.responseAnnotationReferences,
-        ),
-      } : {}),
-      activities: messageIndex === traceMessageIndex && Array.isArray(item.activities)
-        ? item.activities
-        : [],
-      activityGroups: messageIndex === traceMessageIndex && Array.isArray(item.activityGroups)
-        ? item.activityGroups
-        : [],
-      ...(message.role === "user" ? {
-        submittedAt: userSubmittedAt(message, item, message.turnUserSlot === "root"
-          || (!message.turnUserSlot && messageIndex === rootUserIndex)),
-        startedAt: message.startedAt ?? (message.turnUserSlot === "root" ? item.startedAt ?? null : null),
-      } : {}),
-      time: message.role === "user"
-        ? userSubmittedAt(message, item, message.turnUserSlot === "root"
-          || (!message.turnUserSlot && messageIndex === rootUserIndex))
-        : message.time ?? item.completedAt ?? null,
-      ...(messageIndex === traceMessageIndex ? {
-        turnStartedAt: item.startedAt ?? null,
-        turnCompletedAt: item.completedAt ?? null,
-      } : {}),
-      historyOrder: (historyStart + itemIndex) * 1_000 + messageIndex,
-      attachments: attachmentViews(message.attachments),
-    });
-  }
-  if (focusedTurn && Array.isArray(focusedTurn.messages)) {
-    const focusedThreadId = focusedTurnTaskThreadId(focusedTurn);
-    const focusedTraceItemId = String(focusedTurn.messages.findLast((message) => (
-      message?.role === "agent" && message?.kind !== "subagent"
-    ))?.itemId ?? "");
-    const parentAgentAlreadyVisible = messages.some((message) => (
-      message.provider === focusedTurn.provider
-      && message.threadId === focusedThreadId
-      && message.turnId === focusedTurn.turnId
-      && message.role === "agent"
-      && message.kind !== "subagent"
-    ));
-    for (const [index, message] of focusedTurn.messages.entries()) {
-      const itemId = String(message?.itemId ?? "").trim();
-      if (!itemId || messages.some((candidate) => (
-        candidate.provider === focusedTurn.provider
-        && candidate.threadId === focusedThreadId
-        && candidate.turnId === focusedTurn.turnId
-        && candidate.itemId === itemId
-      )) || (parentAgentAlreadyVisible
-        && message.role === "agent"
-        && message.kind !== "subagent")) continue;
-      messages.push({
-        id: `${focusedTurn.provider}:${focusedThreadId}:${focusedTurn.turnId}:${itemId}:${message.role}`,
-        provider: focusedTurn.provider,
-        threadId: focusedThreadId,
-        turnId: focusedTurn.turnId,
-        itemId,
-        messageKey: String(message.messageKey ?? ""),
-        sourceAlias: String(message.sourceAlias ?? ""),
-        semanticSlot: String(message.semanticSlot ?? ""),
-        pinEligible: message.pinEligible === true,
-        role: message.role,
-        ...(message.kind ? { kind: message.kind } : {}),
-        ...(message.origin ? { origin: message.origin } : {}),
-        ...(message.agentThreadId ? { agentThreadId: message.agentThreadId } : {}),
-        ...(message.model ? { model: message.model } : {}),
-        author: conversationMessageAuthor(message, focusedTurn.provider),
-        text: message.text,
-        ...(message.role === "agent" ? {
-          responseAnnotationReferences: normalizedResponseAnnotationReferences(
-            message.responseAnnotationReferences,
-          ),
-        } : {}),
-        activities: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activities)
-          ? focusedTurn.activities
-          : [],
-        activityGroups: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activityGroups)
-          ? focusedTurn.activityGroups
-          : [],
-        ...(message.role === "user" ? {
-          submittedAt: userSubmittedAt(message, focusedTurn, message.turnUserSlot === "root"
-            || (!message.turnUserSlot && index === focusedTurn.messages.findIndex((entry) => entry.role === "user"))),
-          startedAt: message.startedAt ?? (message.turnUserSlot === "root" ? focusedTurn.startedAt ?? null : null),
-        } : {}),
-        time: message.role === "user"
-          ? userSubmittedAt(message, focusedTurn, message.turnUserSlot === "root"
-            || (!message.turnUserSlot && index === focusedTurn.messages.findIndex((entry) => entry.role === "user")))
-          : message.time ?? focusedTurn.completedAt ?? focusedTurn.startedAt ?? null,
-        ...(itemId === focusedTraceItemId ? {
-          turnStartedAt: focusedTurn.startedAt ?? null,
-          turnCompletedAt: focusedTurn.completedAt ?? null,
-        } : {}),
-        attachments: attachmentViews(message.attachments),
-      });
-    }
-  }
-  if (focusedTurn && !focusedTurnAlreadyVisible(history, messages, focusedTurn)) {
-    const focusedThreadId = focusedTurnTaskThreadId(focusedTurn);
-    if (focusedTurn.prompt) messages.push({
-      id: `${focusedTurn.turnId}:prompt`,
-      provider: focusedTurn.provider,
-      threadId: focusedThreadId,
-      turnId: focusedTurn.turnId,
-      itemId: `${focusedTurn.turnId}:focused:user`,
-      role: "user",
-      turnUserSlot: "root",
-      ...(focusedTurn.promptOrigin ? { kind: "interstream", origin: focusedTurn.promptOrigin } : {}),
-      author: focusedTurn.promptAuthor || "Вы",
-      text: focusedTurn.prompt,
-      responseAnnotations: focusedTurn.promptAnnotations,
-      responseAnnotationRequest: focusedTurn.promptRequest,
-      submittedAt: focusedTurn.submittedAt ?? focusedTurn.startedAt,
-      startedAt: focusedTurn.startedAt,
-      time: focusedTurn.submittedAt ?? focusedTurn.startedAt,
-    });
-    messages.push({
-      id: `${focusedTurn.turnId}:answer`,
-      provider: focusedTurn.provider,
-      threadId: focusedThreadId,
-      turnId: focusedTurn.turnId,
-      itemId: `${focusedTurn.turnId}:focused:agent`,
-      role: "agent",
-      author: focusedTurn.provider === "claude" ? "Claude" : "Codex",
-      text: focusedTurn.answer || focusedTurn.title || "Ход завершён",
-      responseAnnotationReferences: normalizedResponseAnnotationReferences(
-        focusedTurn.responseAnnotationReferences,
-      ),
-      activities: Array.isArray(focusedTurn.activities) ? focusedTurn.activities : [],
-      activityGroups: Array.isArray(focusedTurn.activityGroups) ? focusedTurn.activityGroups : [],
-      time: focusedTurn.completedAt,
-      turnStartedAt: focusedTurn.startedAt ?? null,
-      turnCompletedAt: focusedTurn.completedAt ?? null,
-    });
-  }
-  return messages;
-}
+  },
+});
 
 function mergeNewestHistory(previous, newest) {
   const newestById = new Map(newest.map((message) => [message.id, message]));
@@ -2987,17 +2905,6 @@ function mergeNewestHistory(previous, newest) {
     ...previous.map((message) => newestById.get(message.id) ?? message),
     ...newest.filter((message) => !previousIds.has(message.id)),
   ]);
-}
-
-function prependOlderHistory(previous, older) {
-  const seen = new Set(previous.map((message) => message.id));
-  const uniqueOlder = [];
-  for (const message of older) {
-    if (seen.has(message.id)) continue;
-    seen.add(message.id);
-    uniqueOlder.push(message);
-  }
-  return projectCanonicalMessages([...uniqueOlder, ...previous]);
 }
 
 function focusedHistoryMessages(focusedTurn) {
@@ -3191,12 +3098,13 @@ function applyOpened(result, {
   }
   const retainsPinnedFocus = Boolean(result.focusedTurn && exactNavigation?.pinId);
   const newest = historyMessages(history, retainsPinnedFocus ? null : result.focusedTurn);
-  const previousPage = historyPageByTask.get(id);
+  const existingPage = historyPageByTask.get(id);
+  const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
   const preserveOlder = !result.focusedTurn
     && previousPage
     && Number(previousPage.start) < Number(history.start);
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
-  const previousWindow = historyWindowByTask.get(id);
+  const previousWindow = previousPage ? historyWindowByTask.get(id) : null;
   setHistoryWindow(id, retainsPinnedFocus && previousWindow
     ? previousWindow
     : preserveOlder
@@ -3207,6 +3115,7 @@ function applyOpened(result, {
   if (!retainsPinnedFocus || !previousPage) {
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
+      reusable: previousPage?.reusable === true && sameIdentity(previousPage.identity, history),
       start: preserveOlder ? previousPage.start : history.start,
       end: history.end,
       total: history.total,
@@ -3229,6 +3138,12 @@ function applyOpened(result, {
   if (selectTask) agentHub.selectTask(id);
   syncHistoryPagination(id);
   const renderedMessages = renderTaskMessages(id, { preserveScroll, exactNavigation });
+  const historyTraceId = commandTrace.objectId(result) || commandTrace.objectId(history);
+  if (historyTraceId) commandTrace.record("ui-render", "history-page-apply",
+    commandTrace.now() - historyProjectionStarted, historyTraceId, {
+      streamId: history.streamId, provider: history.provider, threadId: history.threadId,
+      count: newest.length, clientAssetRevision: "hub436.history.1",
+    });
   traceHistoryCard(id, history, {
     liveBefore,
     cleared: liveCleared,
@@ -3505,15 +3420,66 @@ agentHub.on("task:select", ({ id }) => {
   }
   pendingSelectionId = id;
   rememberSelectedTaskId(id);
+  const page = historyPageByTask.get(id);
+  const retained = page && sameIdentity(page.identity, identity)
+    && historyWindowByTask.has(id) && !focusedHistoryWindowByTask.has(id);
+  const traceId = commandTrace.newId();
+  const started = performance.now();
   selectionTail = runNavigation(
     identity,
     async () => {
-      const opened = await control("open-task", taskOpenParams(identity, { limit: 20 }));
-      if (opened?.history) verifiedTaskHistory(opened.history, identity);
-      return opened;
+      if (retained) {
+        replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+        agentHub.selectTask(id);
+        syncHistoryPagination(id);
+        renderTaskMessages(id, { preserveScroll: true });
+        const generation = navigationIntents.capture();
+        commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
+          { ...identity, clientAssetRevision: "hub414.history.1", trigger: "retained-page",
+            count: historyWindowByTask.get(id)?.length ?? 0 }, null,
+          () => navigationIntents.current(generation) && selectedTaskId === id
+            && sameIdentity(taskIdentity(id), identity) && historyPageByTask.get(id) === page
+            && !document.hidden && document.documentElement.dataset.view === "chat");
+        // Selection keeps its ordered mutation; the canonical, versioned
+        // history refresh is independent of that mutation and the first paint.
+        void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
+        const snapshot = await control("select-task", taskOpenParams(identity, { clientTraceId: traceId }));
+        return { retainedHistory: true, snapshot };
+      }
+      const generation = navigationIntents.capture();
+      // A cold local page can paint and acknowledge its exact final while the
+      // independently ordered selection is still waiting for persistence.
+      const [selection, history] = await Promise.allSettled([
+        control("select-task", taskOpenParams(identity, { clientTraceId: traceId, deferSnapshot: true })),
+        control("task-history", { ...identity, limit: 20, clientTraceId: traceId }).then((history) => {
+          verifiedTaskHistory(history, identity);
+          if (navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity)) {
+            const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
+              responseSnapshotBaselines.get(history));
+            applyOpened(opened, { skipSnapshot: true });
+            replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+            const paintedPage = historyPageByTask.get(id);
+            commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
+              { ...identity, clientAssetRevision: "hub427.history.1", trigger: "cold-page",
+                count: historyWindowByTask.get(id)?.length ?? 0 }, null,
+              () => navigationIntents.current(generation) && selectedTaskId === id
+                && historyPageByTask.get(id) === paintedPage && paintedPage?.version === history.version
+                && !document.hidden && document.documentElement.dataset.view === "chat");
+          }
+          return history;
+        }),
+      ]);
+      if (history.status === "rejected") throw history.reason;
+      if (selection.status === "rejected") throw selection.reason;
+      return { retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value };
     },
     (result) => {
-      applyOpened(result);
+      if (result.retainedHistory) {
+        if (result.snapshot?.snapshotDeferred === true) void refresh();
+        else applySnapshot(result.snapshot);
+        if (result.openedEarly) agentHub.selectTask(id);
+      }
+      else applyOpened(result);
       pendingSelectionId = "";
       const route = window.AgentHubNavigationTabs.resolvedChatRoute(result, identity);
       if (route.hash) replaceRoute(route.hash);
@@ -3547,6 +3513,7 @@ function enqueueTaskHistoryLoad(id, identity, {
   refreshSource = false,
   preserveScroll = true,
   onlyWhenSelected = false,
+  traceId = commandTrace.newId(),
 } = {}) {
   let state = historyLoadStates.get(id);
   if (!state) {
@@ -3556,7 +3523,7 @@ function enqueueTaskHistoryLoad(id, identity, {
   state.pending = mergeHistoryLoadRequest(state.pending, {
     identity: stableIdentity(identity),
     generation: historyRequestGenerationByTask.get(id) ?? 0,
-    traceId: commandTrace.newId(),
+    traceId,
     queuedAt: performance.now(),
     refreshSource,
     preserveScroll,
@@ -3642,8 +3609,11 @@ function enqueueTaskHistoryLoad(id, identity, {
 
 function releaseClosedTaskHistories() {
   if (!retainedHistoryTaskIds) return;
+  const recent = new Set([...historyPageByTask]
+    .filter(([id, page]) => page.reusable && sameIdentity(page.identity, taskIdentity(id)))
+    .slice(-RECENT_HISTORY_PAGE_COUNT).map(([id]) => id));
   for (const id of historyWindowByTask.keys()) {
-    if (id === selectedTaskId || retainedHistoryTaskIds.has(id)) continue;
+    if (id === selectedTaskId || retainedHistoryTaskIds.has(id) || recent.has(id)) continue;
     if (!agentHub.releaseTaskHistory(id)) continue;
     // Canonical pages are disposable. Durable history, receipt/read cursors,
     // outgoing sends and active-turn ownership remain with their existing owners.
@@ -3658,14 +3628,17 @@ function releaseClosedTaskHistories() {
   }
 }
 
-async function loadVisibleTaskHistories(taskIds, retainedTaskIds) {
+async function loadVisibleTaskHistories(taskIds, retainedTaskIds = retainedHistoryTaskIds) {
   const ids = [...new Set((Array.isArray(taskIds) ? taskIds : [])
     .map((id) => String(id ?? "").trim())
     .filter(Boolean))];
   visibleStreamTaskIds = new Set(ids);
-  retainedHistoryTaskIds = new Set(retainedTaskIds);
+  retainedHistoryTaskIds = retainedTaskIds == null ? null : new Set(retainedTaskIds);
   releaseClosedTaskHistories();
   if (initialRouteOpening) return;
+  // Layout is published before its synchronous task:select intent. Let that
+  // handler own the cold open instead of starting a duplicate history read.
+  await Promise.resolve();
   await Promise.all(ids.map(async (id) => {
     // История выбранного Thread уже загружается open-task. Остальные колонки
     // подгружаются только после того, как пользователь открыл их Stream.
@@ -3678,6 +3651,12 @@ async function loadVisibleTaskHistories(taskIds, retainedTaskIds) {
 
 agentHub.on("workspace:visible-streams", ({ taskIds, retainedTaskIds }) =>
   void loadVisibleTaskHistories(taskIds, retainedTaskIds));
+
+agentHub.on("history:close", ({ id }) => {
+  const page = historyPageByTask.get(id);
+  if (page) page.reusable = false;
+  releaseClosedTaskHistories();
+});
 
 agentHub.on("devices:refresh", () => void runAction(async () => {
   agentHub.setTrustedDevices({ loading: true });
@@ -4364,7 +4343,6 @@ document.addEventListener("agenthub:board-action", (event) => {
       move: "board-task-move",
       complete: "board-task-complete",
       remove: "board-task-remove",
-      "retry-triage": "board-task-retry-triage",
       start: "board-task-start",
       "move-column": "board-column-move",
       "update-comment": "board-column-comment",
@@ -4756,9 +4734,15 @@ agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async (
   applySnapshot(await control("snapshot"));
 }));
 agentHub.on("queue:remove", ({ id }) => runAction(async () => {
-  const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id);
-  const result = await control("deferred-input", { id, action: "cancel" });
+  const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
+    ?? [...outgoingByTask.values()].flatMap(messages => [...messages.values()])
+      .find(item => item.itemId === id || item.id === id);
   const clientUserMessageId = String(deferred?.clientUserMessageId ?? "");
+  // Keep this intent's diagnostic UUID through transport/ACK, independently
+  // of the addressed message's opaque business idempotency identity.
+  const result = await control("deferred-input", { id: deferred?.itemId ?? deferred?.id ?? id, action: "cancel",
+    clientTraceId: commandTrace.currentId(),
+    ...(clientUserMessageId ? { clientUserMessageId } : {}) });
   if (clientUserMessageId) {
     const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
     outgoingMessages(deferredTaskId).delete(clientUserMessageId);
@@ -5204,7 +5188,7 @@ async function saveLinkResource(resource) {
     return;
   }
   if (String(resource?.localPath ?? "").trim()) {
-    if (!localWorkspaceFilesAvailable) {
+    if (!await hasLocalWorkspaceFileAccess()) {
       if (!remoteWorkspaceFileBridgeAvailable()) {
         throw new Error("Чтобы скачать файл с компьютера Agent Hub, сначала сопряги это устройство");
       }
@@ -5302,9 +5286,12 @@ agentHub.on("resource:copy-object", ({ resource }) => runAction(async () => {
   const localPath = String(resource?.localPath ?? "").trim();
   if (!localPath) throw new Error("Локальный путь не указан");
   if (vscode) await bridgeCall("copy-link-object", { href: localPath });
-  else if (remoteWorkspaceFileBridgeAvailable()) await launchWorkspaceFileBridge("copy", localPath);
-  else if (!localWorkspaceFilesAvailable) {
-    throw new Error("Для удалённого браузера сопряги устройство и установи Windows File Bridge");
+  else if (!await hasLocalWorkspaceFileAccess()) {
+    if (!remoteWorkspaceFileBridgeAvailable()) {
+      throw new Error("Для удалённого браузера сопряги устройство и установи Windows File Bridge");
+    }
+    await launchWorkspaceFileBridge("copy", localPath);
+    return;
   }
   else {
     const response = await hubFetch("/api/workspace-file/copy", {
@@ -5317,7 +5304,7 @@ agentHub.on("resource:copy-object", ({ resource }) => runAction(async () => {
       throw new Error(String(payload.error ?? `Не удалось скопировать файл: HTTP ${response.status}`));
     }
   }
-  if (!remoteWorkspaceFileBridgeAvailable()) agentHub.toast("Файл скопирован в буфер обмена");
+  agentHub.toast("Файл скопирован в буфер обмена");
 }));
 
 window.AgentHubFileTransferOwner?.configure(async (action, body) => {
@@ -5388,6 +5375,13 @@ agentHub.on("server:autostart", ({ enabled }) => runAction(async () => {
   else applySnapshot(await control("snapshot"));
   agentHub.toast(result?.message ?? "Автозапуск Agent Hub обновлён");
 }));
+function applyProviderLoginReply(result) {
+  if (!Array.isArray(result?.accounts)) return;
+  const server = { ...(lastSnapshot?.server ?? {}), accounts: result.accounts };
+  if (lastSnapshot) lastSnapshot = { ...lastSnapshot, server };
+  agentHub.setServerStatus(server);
+}
+
 /* Страница входа провайдера открывается во внешнем браузере Hub-машины: туда
    же возвращается OAuth callback. */
 async function openProviderLoginPage(authUrl) {
@@ -5399,10 +5393,8 @@ async function openProviderLoginPage(authUrl) {
 agentHub.on("server:provider-login", ({ provider }) => runAction(async () => {
   const result = await control("start-provider-login", { provider });
   const login = result?.login;
-  /* Сначала снапшот с новой попыткой, затем её локальная привязка: иначе
-     перерисовка по прежнему снапшоту сбросила бы ссылку и поле кода. */
-  if (result?.snapshot) applySnapshot(result.snapshot);
-  else applySnapshot(await control("snapshot"));
+  /* Сначала состояние новой попытки, затем её локальная привязка. */
+  applyProviderLoginReply(result);
   agentHub.setProviderLoginUrl?.(provider, { attemptId: login?.attemptId ?? null, authUrl: login?.authUrl ?? null });
   /* Claude Code сам открывает браузер со своим callback; его печатная ссылка —
      ручной путь с кодом, поэтому она открывается только кнопкой. */
@@ -5411,15 +5403,13 @@ agentHub.on("server:provider-login", ({ provider }) => runAction(async () => {
 }));
 agentHub.on("server:provider-login-code", ({ provider, attemptId, code }) => runAction(async () => {
   const result = await control("submit-provider-login-code", { provider, attemptId, code });
-  if (result?.snapshot) applySnapshot(result.snapshot);
-  else applySnapshot(await control("snapshot"));
+  applyProviderLoginReply(result);
   agentHub.toast(result?.message ?? "Код передан Claude Code");
 }));
 agentHub.on("server:provider-login-open", ({ authUrl }) => runAction(() => openProviderLoginPage(authUrl)));
 agentHub.on("server:provider-login-cancel", ({ provider }) => runAction(async () => {
   const result = await control("cancel-provider-login", { provider });
-  if (result?.snapshot) applySnapshot(result.snapshot);
-  else applySnapshot(await control("snapshot"));
+  applyProviderLoginReply(result);
   agentHub.toast(result?.message ?? "Вход отменён");
 }));
 agentHub.on("server:config-update", ({ key, value, changes }) => runAction(async () => {

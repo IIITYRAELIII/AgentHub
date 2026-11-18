@@ -5,11 +5,13 @@ import {
   EMPTY_TURN_COMPLETION_TEXT,
   exactTurnReceiptBindings,
   isEmptyTurnCompletionPlaceholder,
+  responseAnnotationDetails,
   userTaskReferencePromptDetails,
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
 import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
+import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
   canonicalizeUserMessages,
   mergedUserMessageSnapshotAuthority,
@@ -223,14 +225,13 @@ function mergeDurableMessages(hydratedMessages, durableMessages, turnId, hydrate
     const author = String(durable?.author ?? "").trim()
       || String(current?.author ?? "").trim();
     const responseAnnotationReferences = Array.isArray(durable?.responseAnnotationReferences)
-      && durable.responseAnnotationReferences.length
       ? durable.responseAnnotationReferences
       : current.responseAnnotationReferences;
     values[index] = {
       ...current,
       ...structuredClone(durable),
       ...(author ? { author } : {}),
-      ...(Array.isArray(responseAnnotationReferences) && responseAnnotationReferences.length
+      ...(Array.isArray(responseAnnotationReferences)
         ? { responseAnnotationReferences: structuredClone(responseAnnotationReferences) }
         : {}),
       time: current.time ?? durable?.time ?? null,
@@ -565,8 +566,9 @@ export function createDesktopTaskHistoryFactory({
       const source = threadBindings.find((thread) => thread.provider === provider
         && thread.threadId === selectedThreadId);
       if (!source) throw new Error("Trace Thread does not belong to the Stream");
+      const tracePage = await historyReader.refresh(source, { tracePage: params.tracePage });
       return { provider, threadId: selectedThreadId,
-        tracePage: await historyReader.refresh(source, { tracePage: params.tracePage }) };
+        tracePage: { ...tracePage, groups: tracePage.groups.map(assistantTraceAnnotationPresentation) } };
     }
     const history = [];
     let sourceRefreshFailed = false;
@@ -860,7 +862,7 @@ export function createDesktopTaskHistoryFactory({
           completedAt: item.completedAt ?? null,
           activities: Array.isArray(item.activities) ? item.activities : [],
           ...(Array.isArray(item.activityGroups) && item.activityGroups.length
-            ? { activityGroups: item.activityGroups }
+            ? { activityGroups: item.activityGroups.map(assistantTraceAnnotationPresentation) }
             : {}),
           messages: (() => {
             const sourceMessages = coalesceInterstreamRootAlias(
@@ -989,6 +991,11 @@ export function createDesktopTaskHistoryFactory({
               )
                 ? (receipt?.result?.responseAnnotations ?? message.responseAnnotations)
                 : [];
+              const embeddedAnnotations = role === "user" && !responseAnnotations.length
+                ? responseAnnotationDetails(interstream?.text ?? sourceText)
+                : null;
+              const projectedAnnotations = responseAnnotations.length
+                ? responseAnnotations : embeddedAnnotations?.items ?? [];
               if (!["user", "agent"].includes(role) || (!text && !attachments.length)) return [];
               const taskReferencesOnly = attachments.length > 0
                 && attachments.every((attachment) => attachment?.kind === "task");
@@ -1021,20 +1028,21 @@ export function createDesktopTaskHistoryFactory({
                 ...(String(message?.model ?? "").trim()
                   ? { model: String(message.model).trim() }
                   : {}),
-                ...(role === "user" && responseAnnotations.length
+                ...(role === "user" && projectedAnnotations.length
                   ? {
-                    responseAnnotations: normalizedResponseAnnotations(responseAnnotations),
+                    responseAnnotations: normalizedResponseAnnotations(projectedAnnotations),
                     responseAnnotationRequest: displayUserPrompt(
-                      receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest,
+                      receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest
+                        ?? embeddedAnnotations?.request,
                     ),
                   }
                   : {}),
                 ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)
                   && message.responseAnnotationReferences.length
                   ? {
-                    responseAnnotationReferences: message.responseAnnotationReferences.map(
-                      (reference) => ({ index: Number(reference?.index) }),
-                    ).filter((reference) => Number.isSafeInteger(reference.index) && reference.index > 0),
+                    responseAnnotationReferences: normalizedCodexResponseAnnotationReferences(
+                      message.responseAnnotationReferences,
+                    ),
                   }
                   : {}),
                 ...(message.phase ? { phase: String(message.phase) } : {}),

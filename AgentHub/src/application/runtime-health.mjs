@@ -1,3 +1,4 @@
+import { runtimeWorkerMemorySnapshot } from "./runtime-worker-memory.mjs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 
 const CAPABILITY_STATES = new Set(["pending", "ready", "degraded", "failed", "disabled"]);
@@ -219,24 +220,28 @@ export class RuntimeHealth {
         diagnostics[name] = { error: String(error?.message ?? error) };
       }
     }
-    if (this.#diagnosticSources.size) {
+    const workerMemory = runtimeWorkerMemorySnapshot();
+    if (this.#diagnosticSources.size || Object.keys(workerMemory).length) {
       const memory = process.memoryUsage();
       diagnostics.process = {
         rssBytes: memory.rss,
         heapUsedBytes: memory.heapUsed,
         heapTotalBytes: memory.heapTotal,
         externalBytes: memory.external,
-        eventLoopDelayP95Ms: Number(this.#eventLoopDelay.percentile(95)) / 1e6,
-        eventLoopDelayMaxMs: Number(this.#eventLoopDelay.max) / 1e6,
+        ...(this.#eventLoopDelay ? {
+          eventLoopDelayP95Ms: Number(this.#eventLoopDelay.percentile(95)) / 1e6,
+          eventLoopDelayMaxMs: Number(this.#eventLoopDelay.max) / 1e6,
+        } : {}),
       };
     }
+    if (Object.keys(workerMemory).length) diagnostics.workerMemory = workerMemory;
     return {
       live: true,
       ready,
       degraded,
       status: ready ? (degraded ? "degraded" : "ready") : (degraded ? "unready" : "starting"),
       capabilities,
-      ...(this.#diagnosticSources.size ? { diagnostics } : {}),
+      ...(this.#diagnosticSources.size || Object.keys(workerMemory).length ? { diagnostics } : {}),
       ...(this.#startup ? {
         startup: {
           startedAtMs: this.#startup.startedAtMs,
