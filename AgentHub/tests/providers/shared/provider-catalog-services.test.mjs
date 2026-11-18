@@ -4,6 +4,46 @@ import {
   ClaudeCatalogProjectionService,
   CodexCatalogProjectionService,
 } from "../../../src/providers/provider-catalog-services.mjs";
+import { codexCatalogEntry, selectExactActiveCodexTurnId } from "../../../src/providers/codex/codex-rollout-activity.mjs";
+
+async function catalogActivity(activity, turns, existingRun = null) {
+  const service = new CodexCatalogProjectionService({
+    readTitleHistories: async () => new Map(), findProject: () => ({ path: "D:/Work", name: "Work" }),
+    rememberRolloutPath() {}, readActivity: async () => activity, runForTask: () => existingRun,
+    selectActiveTurnId: selectExactActiveCodexTurnId, capturedOwner: () => null, runtimeActive: async () => true,
+    agentHubPid: () => 1, resolveOwner: async () => "vscode", catalogEntry: codexCatalogEntry,
+    modelLabel: model => model, threadResponseTitle: () => "", confirmationKey: () => "", expectedTitle: () => "",
+    clearExpectedTitle() {}, preferredTitle: () => "Task", pinnedTitle: () => "", setThreadName: async () => {},
+    reconcilePinnedTitle: (_provider, _threadId, title) => ({ title, changed: false }), savePinnedTitles: async () => {}, saveState: async () => {},
+  });
+  return (await service.project([{ id: "thread-a", cwd: "D:/Work", path: "thread-a.jsonl", turns }]))[0];
+}
+
+test("exact native terminal absorbs a late inProgress catalog turn without hiding unknown activity", async () => {
+  const idle = { running: false, activeTurnIds: [], internalTurnIds: [], startedAtMsByTurnId: {}, lastActivityAtMs: 20 };
+  const turns = [{ id: "compaction-turn", status: "inProgress" }];
+  for (const terminal of ["completed", "failed", "aborted"]) {
+    const entry = await catalogActivity({ ...idle, terminalStatusesByTurnId: { "compaction-turn": terminal } }, turns);
+    assert.equal(entry.running, false); assert.equal(entry.activityUnknown === true, false);
+  }
+  for (const terminalStatusesByTurnId of [{}, { foreign: "completed" }, { "compaction-turn": "unknown" }]) {
+    const entry = await catalogActivity({ ...idle, terminalStatusesByTurnId }, turns);
+    assert.equal(entry.running, false); assert.equal(entry.activityUnknown, true);
+  }
+});
+
+test("an old completed turn cannot hide a newer native live turn or contradictory active evidence", async () => {
+  const live = { running: true, activeTurnIds: ["new-turn"], internalTurnIds: [], startedAtMsByTurnId: { "new-turn": 30 },
+    lastActivityAtMs: 40, terminalStatusesByTurnId: { "old-turn": "completed" } };
+  const entry = await catalogActivity(live, [{ id: "old-turn", status: "inProgress" }, { id: "new-turn", status: "inProgress" }], { turnId: "old-turn" });
+  assert.equal(entry.running, true); assert.equal(entry.turnId, "new-turn");
+  assert.equal(entry.activityUnknown === true, false);
+  const contradictory = await catalogActivity({ ...live, terminalStatusesByTurnId: { "new-turn": "completed" } }, [{ id: "new-turn", status: "inProgress" }]);
+  assert.equal(contradictory.running, true); assert.equal(contradictory.turnId, "new-turn");
+  await assert.rejects(catalogActivity({ ...live, activeTurnIds: ["new-turn", "other-turn"] }, [
+    { id: "new-turn", status: "inProgress" }, { id: "other-turn", status: "inProgress" },
+  ]), /several Codex turns are active/u);
+});
 
 test("Codex local catalog projects titles without admitting optional pricing repair", async () => {
   const titleWrites = [];

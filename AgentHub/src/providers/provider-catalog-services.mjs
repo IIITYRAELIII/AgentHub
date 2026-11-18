@@ -36,9 +36,13 @@ export class CodexCatalogProjectionService {
         const ignoredTurnIds = new Set(
           (activity.internalTurnIds ?? []).map((turnId) => String(turnId ?? "").trim()).filter(Boolean),
         );
-        const selectedTurnId = String(
-          existingRun?.turnId ?? d.selectActiveTurnId(activity) ?? "",
-        ).trim();
+        for (const [turnId, status] of Object.entries(activity.terminalStatusesByTurnId ?? {})) {
+          if (["completed", "failed", "aborted"].includes(status)
+            && !activity.activeTurnIds.includes(turnId)) ignoredTurnIds.add(turnId);
+        }
+        const retainedTurnId = String(existingRun?.turnId ?? "").trim();
+        const selectedTurnId = retainedTurnId && !ignoredTurnIds.has(retainedTurnId)
+          ? retainedTurnId : String(d.selectActiveTurnId(activity) ?? "").trim();
         const activeTurnId = selectedTurnId && !ignoredTurnIds.has(selectedTurnId)
           ? selectedTurnId
           : null;
