@@ -139,12 +139,6 @@ to truncate or infer an annotation source.
 
 ## Invariants
 
-A message, live-answer or queue update in one supplementary visible Stream
-refreshes that column without replacing the other current columns. Their scroll,
-expanded disclosures and the selected composer remain intact. A changed layout,
-selection or missing/foreign rendered binding still uses the canonical full-deck
-rebuild; partial rendering never supplies message, read or lifecycle authority.
-
 - Copying a selected ordered list inside one message preserves its visible
   ordinals in plain text, including a non-one start, selected item values,
   nesting and selected line breaks. Partial selection includes only the selected
@@ -153,6 +147,12 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   whole-message Markdown copy remain unchanged. Editable controls, selections
   outside messages and plain text without ordered items keep native copying;
   this introduces no keyboard shortcut or general clipboard interception.
+
+A message, live-answer or queue update in one supplementary visible Stream
+refreshes that column without replacing the other current columns. Their scroll,
+expanded disclosures and the selected composer remain intact. A changed layout,
+selection or missing/foreign rendered binding still uses the canonical full-deck
+rebuild; partial rendering never supplies message, read or lifecycle authority.
 
 - Local sending is visible before a transport response. The exact durable Hub
   ACK updates that same command immediately, before snapshot/history refresh;
