@@ -47,8 +47,9 @@ export class CodexCatalogProjectionService {
           ? selectedTurnId
           : null;
         if (!activeTurnId) rolloutRunning = false;
+        const existingRunOwnsActiveTurn = Boolean(activeTurnId && retainedTurnId === activeTurnId);
         const capturedOwner = d.capturedOwner(thread.id, activeTurnId);
-        if (rolloutRunning && activity.running && existingRun?.observer !== false) {
+        if (rolloutRunning && activity.running && !(existingRunOwnsActiveTurn && existingRun?.observer === false)) {
           rolloutRunning = await d.runtimeActive(activity, {
             turnId: activeTurnId, rolloutPath: thread.path,
             agentHubPid: d.agentHubPid(), capturedOwner,
@@ -56,7 +57,7 @@ export class CodexCatalogProjectionService {
         }
         const executionOwner = !rolloutRunning
           ? null
-          : existingRun?.observer === false
+          : existingRunOwnsActiveTurn && existingRun?.observer === false
             ? d.hubOwner
             : await d.resolveOwner(activity, {
               turnId: activeTurnId, rolloutPath: thread.path,

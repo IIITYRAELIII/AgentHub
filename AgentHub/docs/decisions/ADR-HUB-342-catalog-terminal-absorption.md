@@ -13,6 +13,11 @@ of an existing run cannot mask a different exact current native turn when the
 old selected run is already terminal. No text, file age, elapsed duration,
 compaction label or final from a different turn supplies terminal proof.
 
+The retained managed run's runtime and execution-owner shortcuts apply only
+to the same selected turn ID. A different native turn uses the existing
+runtime activity and owner resolvers for that exact turn; catalog projection
+does not mutate or retire the retained original run.
+
 This changes no terminal record, managed-run admission, read cursor or unread
 criterion. No timer, cache, provider call, process stop or reconciliation owner
 is added. Missing/foreign evidence, ambiguous live identities and contradictory
