@@ -135,6 +135,14 @@ effects remain under their original owners.
 
 ## Background storage policy (ADR-0126)
 
+The released runtime can use its three retained owners with an exact known v4
+registry that contains additional historical owners (ADR-HUB-425).
+The retained registry and historical child receipts stay in their existing
+store. The first background pass reserves already pending historical receipts
+for addressed reconciliation, and the retained receipts do not consume the
+background admission budget. Fresh eligible artifacts use the normal preview,
+intent, lease, and reconciliation. Unrecognized registry shapes still defer.
+
 Normal installed startup schedules versioned storage maintenance after actual
 ready, then periodically; update installation itself does not launch the runtime.
 Test/recording/acceptance isolation and development do not construct production
