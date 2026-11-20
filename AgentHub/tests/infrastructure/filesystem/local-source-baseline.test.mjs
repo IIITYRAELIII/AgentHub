@@ -91,6 +91,103 @@ async function fixture(t, { conflict = false, retainedSource = false, selectedCo
   return { root, primary, carry, main, published, source, tasks, environment, runtimeRoot, release, physical, manifest, p, verify };
 }
 
+async function portableSourceFixture(t, options = {}) {
+  const f = await fixture(t, { retainedSource: true, ...options });
+  const preparedFile = path.join(f.root, "retained-prepared-manifest.json");
+  const installedFile = path.join(f.release, "runtime-manifest.json");
+  const currentFile = path.join(f.runtimeRoot, "current.json");
+  const { sourceRoot, ...packageIdentity } = JSON.parse(f.manifest);
+  assert.equal(sourceRoot, path.join(f.carry, "AgentHub"));
+  const installed = Buffer.from(JSON.stringify({ ...packageIdentity, distributionSource: {
+    repository: "IIITYRAELIII/AgentHub", commit: f.source, preparedManifestSha256: hash(f.manifest),
+  } }));
+  await writeFile(preparedFile, f.manifest);
+  await writeFile(installedFile, installed);
+  const environment = { ...f.environment, AGENT_HUB_RETAINED_PREPARED_MANIFEST: preparedFile };
+  const service = new TaskIntegrationGitService({ dataDir: path.join(f.root, "candidate-data"), environment });
+  const selection = { projectRoot: f.primary, planRevision: f.p.planRevision, tasks: f.tasks };
+  const input = { git: (args, options) => git(f.primary, args, options), sourceGit: git,
+    repositoryRoot: f.primary, primaryMainCommit: f.main, publishedRevision: f.published,
+    tasks: f.tasks, runtimeRoot: f.runtimeRoot, planRevision: f.p.planRevision, environment };
+  return { ...f, input, service, selection, preparedFile, installedFile, currentFile, installed,
+    derive: () => service.deriveInstalledLocalSourceBaselineForSelection({ ...selection, publishedRevision: f.published }) };
+}
+
+test("portable installation prepares a PUBLIC candidate using the exact retained manifest", async t => {
+  const f = await portableSourceFixture(t, { selectedCount: 2 });
+  const before = await Promise.all([f.currentFile, f.installedFile, f.preparedFile].map(file => readFile(file)));
+  const provenance = await f.derive();
+  assert.equal(provenance.installedManifestSha256, hash(f.installed));
+  assert.equal(provenance.sourceBaseCommit, f.source);
+  assert.equal(provenance.compositionBaseCommit, f.published);
+  const candidate = await f.service.prepareCandidate({ projectRoot: f.primary, workspaceId: "workspace",
+    planRevision: f.selection.planRevision, frozenTasks: f.tasks,
+    approvedBaseCommit: releaseBaseProvenanceApprovedBase(provenance), baseProvenance: provenance });
+  assert.equal(candidate.baseCommit, f.published);
+  assert.deepEqual(candidate.manifest.tasks.map(task => task.resultCommit), f.tasks.map(task => task.resultCommit));
+  assert.equal(await git(candidate.releaseRoot, ["show", candidate.preReleaseHead + ":AgentHub/server.mjs"]),
+    "export const repair = 0;");
+  assert.equal(await git(candidate.releaseRoot, ["show", candidate.preReleaseHead + ":AgentHub/feature.mjs"]),
+    "export const selected = true;");
+  assert.equal(await git(candidate.releaseRoot, ["show", candidate.preReleaseHead + ":AgentHub/feature-1.mjs"]),
+    "export const selected = 1;");
+  await assert.rejects(git(candidate.releaseRoot, ["merge-base", "--is-ancestor", f.source, candidate.preReleaseHead]),
+    { code: 1 });
+  assert.deepEqual(await Promise.all([f.currentFile, f.installedFile, f.preparedFile].map(file => readFile(file))), before);
+  assert.deepEqual(await readFile(path.join(f.release, "server.mjs")), f.physical);
+  assert.equal(await git(f.carry, ["rev-parse", "HEAD"]), f.source);
+  assert.equal(await git(f.primary, ["rev-parse", "HEAD"]), f.main);
+});
+
+test("portable installation refuses absent or substituted prepared evidence, source and physical bytes", async t => {
+  const f = await portableSourceFixture(t);
+  await assert.rejects(installedNativeHistoryBaseline({ ...f.input, environment: {} }), /retained source root is absent/u);
+
+  await writeFile(f.preparedFile, Buffer.concat([f.manifest, Buffer.from(" ")]));
+  await assert.rejects(f.derive(), /prepared manifest does not match installed manifest/u);
+  await writeFile(f.preparedFile, f.manifest);
+  await writeFile(f.installedFile, JSON.stringify({ ...JSON.parse(f.installed), version: "2.0.0" }));
+  await assert.rejects(f.derive(), /prepared manifest does not match installed manifest/u);
+  await writeFile(f.installedFile, f.installed);
+
+  const provenance = await f.derive();
+  await writeFile(f.installedFile, Buffer.concat([f.installed, Buffer.from(" ")]));
+  await assert.rejects(f.service.validateLocalSourceBaseline({ ...f.selection, provenance }), /installed manifest changed/u);
+  await writeFile(f.installedFile, f.installed);
+
+  await save(f.carry, "AgentHub/server.mjs", "dirty retained checkout\n");
+  await assert.rejects(f.derive(), /retained source checkout changed/u);
+  await save(f.carry, "AgentHub/server.mjs", "export const repair = 1;\n");
+  await git(f.carry, ["switch", "--detach", f.published]);
+  await assert.rejects(f.derive(), /retained installed source identity changed/u);
+  await git(f.carry, ["switch", "local-carry"]);
+  await save(f.release, "server.mjs", "changed installed bytes\n");
+  await assert.rejects(f.derive(), /installed bytes changed/u);
+});
+
+test("portable baseline revalidation refuses late changes to either manifest, current pointer or checkout", async t => {
+  const f = await portableSourceFixture(t);
+  const provenance = await f.derive();
+  for (const [file, pattern] of [[f.preparedFile, /prepared manifest changed/u],
+    [f.installedFile, /installed manifest changed/u], [f.currentFile, /installed release changed/u],
+    [path.join(f.carry, "AgentHub", "server.mjs"), /retained source checkout changed/u]]) {
+    const before = await readFile(file);
+    let changed = false;
+    const watchedGit = async (args, options) => {
+      const result = await f.input.git(args, options);
+      if (args[0] === "ls-remote" && !changed) {
+        changed = true;
+        await writeFile(file, Buffer.concat([before, Buffer.from(" ")]));
+      }
+      return result;
+    };
+    await assert.rejects(assertInstalledLocalSourceBaseline({ ...f.input, provenance, git: watchedGit }), pattern);
+    assert.equal(changed, true);
+    await writeFile(file, before);
+  }
+  assert.equal((await f.service.validateLocalSourceBaseline({ ...f.selection, provenance })).runtimeFiles, 1);
+});
+
 async function inheritedRepositoryFixture(t) {
   const f = await fixture(t);
   await save(f.primary, "TEAM_SKILLS/[Ж]/route.py", "accepted main routing\n");
