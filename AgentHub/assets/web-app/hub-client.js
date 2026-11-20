@@ -187,6 +187,7 @@ const liveUserMessagesByTask = new Map();
 const liveCardsByTask = new Map();
 const completionOverlaysByTask = new Map();
 const queueActionsInFlight = new Set();
+const acknowledgedQueueCancels = new Set();
 const optimisticQueueSteerIds = new Set();
 const optimisticDeferredClientUserMessageIds = new Set();
 const requestedContextCompactions = new Set();
@@ -900,6 +901,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
   return [...outgoingMessages(taskIdValue).values()]
     .filter((message) => (
       !acceptedHistoryIds.has(String(message?.clientUserMessageId ?? "").trim())
+      && !acknowledgedQueueCancels.has(String(message.itemId ?? "").trim())
       && (
         optimisticDeferredClientUserMessageIds.has(message.clientUserMessageId)
         || serverClientIds.has(message.clientUserMessageId)
@@ -1919,7 +1921,15 @@ async function waitTaskOperationResult(admission, params) {
   if (operation.status !== "succeeded") throw Object.assign(new Error(
     operation.cancellation?.phase === "stopped" ? "Операция прервана. Незавершённая работа сохранена."
       : operation.error || `Операция ${original.requestId} требует восстановления исходного результата`), { taskOperation: operation });
-  return { ...await control("snapshot"), lifecycleResult: receipt.result };
+  let lifecycleResult = receipt.result;
+  if (lifecycleResult?.confirmationRequired && lifecycleResult.archivePreview && lifecycleResult.previewOmitted) {
+    lifecycleResult = await window.AgentHubTaskCleanupConfirmation.readArchivePreview(lifecycleResult, async (archivePreviewPage) => {
+      const value = await control("board-task-read", { id: operation.taskId,
+        operationRequestId: operation.requestId, argumentsHash: operation.argumentsHash, archivePreviewPage });
+      return value.archivePreviewPage;
+    });
+  }
+  return { ...await control("snapshot"), lifecycleResult };
 }
 
 async function control(action, params = {}) {
@@ -2642,6 +2652,18 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       appliedSnapshotGeneration += 1;
     }
     lastSnapshot = snapshot;
+    if (acknowledgedQueueCancels.size && Array.isArray(snapshot.deferredInputs)) {
+      const currentQueueIds = new Set(snapshot.deferredInputs.map((item) => String(item.id ?? "").trim()));
+      for (const receipt of snapshot.messageReceipts ?? []) {
+        const id = String(receipt?.id ?? "").trim();
+        if (acknowledgedQueueCancels.has(id) && queueHistoryReceiptProjection(receipt).ownsDeferredQueue) {
+          currentQueueIds.add(id);
+        }
+      }
+      for (const id of acknowledgedQueueCancels) {
+        if (!currentQueueIds.has(id)) acknowledgedQueueCancels.delete(id);
+      }
+    }
     const representativeTasks = representativeSnapshotTasks(snapshot.tasks);
     const maintenanceTasks = reconcileContextCompactions(snapshot.tasks);
     // Pending/retry identities belong to the current canonical final. Capacity
@@ -4384,8 +4406,9 @@ document.addEventListener("agenthub:board-action", (event) => {
     if (!action) return;
     const { type: _type, ...params } = detail;
     if (lastSnapshot && ["move", "status"].includes(detail.type)) params.responseView = "task-board";
+    if (detail.type === "complete") params.completionMode = "archive";
     let result = await control(action, params);
-    if (["complete", "remove"].includes(detail.type) && result.lifecycleResult?.confirmationRequired) {
+    while (["complete", "remove"].includes(detail.type) && result.lifecycleResult?.confirmationRequired) {
       const decision = await window.AgentHubTaskCleanupConfirmation.confirm({
         confirmation: result.lifecycleResult,
         action,
@@ -4758,15 +4781,18 @@ agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async (
   applySnapshot(await control("snapshot"));
 }));
 agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () => {
-  const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
-    ?? [...outgoingByTask.values()].flatMap(messages => [...messages.values()])
-      .find(item => item.itemId === id || item.id === id);
-  const local = [...(outgoingByTask.get(taskIdValue)?.values() ?? [])].find((message) => (
-    message.id === id || `local:${message.clientUserMessageId}` === id || message.itemId === id
-  ));
+  const displayId = String(id ?? "");
+  const localAlias = displayId.startsWith("local:");
+  const localMessages = outgoingByTask.get(taskIdValue);
+  const matchesItem = (item) => item.itemId === id || item.id === id;
+  const deferred = localAlias
+    ? localMessages?.get(displayId.slice("local:".length))
+    : (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
+      ?? [...(localMessages?.values() ?? [])].find(matchesItem)
+      ?? [...outgoingByTask.values()].flatMap(messages => [...messages.values()]).find(matchesItem);
   const cancellationTaskId = deferred
     ? taskId(deferred.provider, deferred.threadId, deferred.streamId) : taskIdValue;
-  const cancellationClientId = String(deferred?.clientUserMessageId ?? local?.clientUserMessageId ?? "");
+  const cancellationClientId = String(deferred?.clientUserMessageId ?? "");
   const messages = outgoingByTask.get(cancellationTaskId);
   if (messages?.has(cancellationClientId)) {
     // An old queue projection may outlive its canonical transfer/cancellation.
@@ -4779,19 +4805,35 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
       return;
     }
   }
-  const clientUserMessageId = String(deferred?.clientUserMessageId ?? "");
-  // Keep this intent's diagnostic UUID through transport/ACK, independently
-  // of the addressed message's opaque business idempotency identity.
-  const result = await control("deferred-input", { id: deferred?.itemId ?? deferred?.id ?? id, action: "cancel",
-    clientTraceId: commandTrace.currentId(),
-    ...(clientUserMessageId ? { clientUserMessageId } : {}) });
-  if (clientUserMessageId) {
-    const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
-    outgoingMessages(deferredTaskId).delete(clientUserMessageId);
-    renderTaskMessages(deferredTaskId);
+  // A receipt-only card displays a local alias, which is never an RPC address.
+  const addressedId = localAlias ? deferred?.itemId : deferred?.itemId ?? deferred?.id ?? id;
+  const key = String(addressedId ?? "").trim();
+  if (!key || key.startsWith("local:") || queueActionsInFlight.has(key) || acknowledgedQueueCancels.has(key)) return;
+  queueActionsInFlight.add(key);
+  try {
+    const clientUserMessageId = String(deferred?.clientUserMessageId ?? "");
+    // Keep this intent's diagnostic UUID through transport/ACK, independently
+    // of the addressed message's opaque business idempotency identity.
+    const result = await control("deferred-input", { id: addressedId, action: "cancel",
+      clientTraceId: commandTrace.currentId(),
+      ...(clientUserMessageId ? { clientUserMessageId } : {}) });
+    const cancelled = result?.accepted === true && result?.cancelled === true && result.id === addressedId
+      && (!clientUserMessageId || result.clientUserMessageId === clientUserMessageId);
+    if (cancelled) {
+      // A failed readback does not undo an exact positive acknowledgement.
+      acknowledgedQueueCancels.add(key);
+    }
+    if (clientUserMessageId) {
+      const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
+      outgoingMessages(deferredTaskId).delete(clientUserMessageId);
+      renderTaskMessages(deferredTaskId);
+    }
+    if (cancelled && localAlias) renderTaskQueue(cancellationTaskId);
+    applySnapshot(await control("snapshot"));
+    agentHub.toast(result?.message ?? "Отложенное сообщение удалено");
+  } finally {
+    queueActionsInFlight.delete(key);
   }
-  applySnapshot(await control("snapshot"));
-  agentHub.toast(result?.message ?? "Отложенное сообщение удалено");
 }));
 async function runQueueAction(id, taskIdValue, operation) {
   const key = String(id ?? "").trim();

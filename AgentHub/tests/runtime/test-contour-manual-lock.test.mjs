@@ -9,6 +9,7 @@ import test from "node:test";
 import { ManagedRunLifecycleService } from "../../src/application/managed-run-lifecycle-service.mjs";
 import { createOwnerRuntimeLifecycle } from "../helpers/owner-runtime-lifecycle.fixture.mjs";
 import { persistedLocalExecutionIdentity } from "../../src/domain/task-runs.mjs";
+import { createOwnerRuntimeLifecycle } from "../helpers/owner-runtime-lifecycle.fixture.mjs";
 import { ProviderRunTerminalStore } from "../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
 import {
   ClaudeCompletionService,

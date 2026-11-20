@@ -222,6 +222,9 @@
         "src/application/stream-context-maintenance-service.mjs",
         "tests/application/stream-context-maintenance-service.test.mjs",
         "tests/providers/shared/provider-turn-services.test.mjs",
+        "tests/runtime/test-contour-manual-lock.test.mjs",
+        "tests/runtime/owner-runtime-lifecycle-queue.test.mjs",
+        "tests/helpers/owner-runtime-lifecycle.fixture.mjs",
         "tests/infrastructure/process/public-runtime-installer-owner.test.mjs",
         "docs/decisions/ADR-HUB-409-startup-journal-work.md",
         "docs/decisions/ADR-HUB-427-cold-chat-selection.md",
@@ -469,7 +472,13 @@
         "src/infrastructure/filesystem/technical-artifact-disposal.mjs",
         "src/infrastructure/filesystem/technical-disposal-live-set.mjs",
         "src/infrastructure/process/technical-disposal-processes.mjs",
-        "tests/infrastructure/filesystem/technical-artifact-disposal.test.mjs"
+        "tests/infrastructure/filesystem/technical-artifact-disposal.test.mjs",
+        "src/application/test-contour-journal-sync-service.mjs",
+        "src/application/work-log-usage-store.mjs",
+        "src/composition/runtime-orchestration-composition.mjs",
+        "src/runtime/work-log-usage-sync-worker*.mjs",
+        "tests/perf/test-contour-journal-import.bench.mjs",
+        "tests/runtime/test-contour-journal-import.test.mjs"
       ]
     },
     {

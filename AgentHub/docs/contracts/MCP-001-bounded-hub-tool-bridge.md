@@ -142,6 +142,17 @@ The existing operation-reconcile CLI exposes the same cancel command via
 request waiting for legacy retirement is not silently restarted or published.
 See [Task operation interruption](../decisions/ADR-HUB-368-task-operation-interruption.md).
 
+## Archive the service card of an abandoned attempt
+
+Release Manager-only `hub_task_complete completion_mode=abandoned_release_service`
+requires `abandoned_release` with the exact original operation ID, revision and
+generation. Its preview reads retained facts and binds the same actor, Task,
+custody and original selection for a separate confirmation. It archives the
+service card with its existing workflow status. Original release outcomes,
+member Tasks and any retained source are preserved. Confirmed reconciliation
+requires the same admitted original and lifecycle evidence; unproven historical
+outcomes remain unknown.
+
 ## Historical direct publication cleanup
 
 Release Manager-only `hub_task_complete completion_mode=published_delivery`
@@ -1007,6 +1018,20 @@ establishes business completion. Existing domain, source, actor, CAS, Task/repo
 lease, cleanup and publication guards remain mandatory.
 
 ## Durable cleanup confirmation capsules (ADR-HUB-434)
+
+Task Complete in explicit archive mode uses the same preview and receipt
+protocol. The receipt distinguishes card closure from a confirmation describing
+leftovers after an incomplete cleanup. An exact original reconciles by
+readback and cannot rerun its deletion. The agent result includes the remaining
+artifacts and "УДАЛИ ФАЙЛЫ САМ, ОБЯЗАТЕЛЬНО И ПРЯМО СЕЙЧАС".
+This instruction is projected after receipt lookup and is absent from
+authenticated Desktop results and stored outcomes. If a full archive preview
+or archived artifact list exceeds the receipt cap, the original Task outcome
+keeps it. Desktop Task read or MCP operation get reads bounded pages under the
+same Task, original arguments hash, confirmation token and preview digest.
+Dashboard verifies the complete digest before rendering the confirmation.
+A compacted reconciliation keeps its business outcome and the original
+operation ID and arguments hash for the same page reads.
 
 Successful complete/delete preview compaction preserves action, token, exact
 Task identity/revision and the complete preview digest/length within 64 KiB.
