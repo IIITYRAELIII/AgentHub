@@ -12,7 +12,7 @@ import { publicationStateRepositories } from "../persistence/publication-state.m
 import { canonicalPath } from "./config.mjs";
 import { taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
 import { createSelectedGitBundle } from "./selected-git-bundle.mjs";
-import { verifyRuntimeManifest } from "./runtime-manifest-verifier.mjs";
+import { isRuntimeSourceFile, verifyRuntimeManifest } from "./runtime-manifest-verifier.mjs";
 import { preparedRuntimeVariantMatchesPublic } from "../../domain/runtime-package-identity.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -165,6 +165,48 @@ export async function sourceBlobs(git, entries, paths) {
   }
   if (offset !== raw.length) reject("Git source batch has trailing data");
   return new Map(paths.map(file => [file, requested.get(entries.get(file).oid)]));
+}
+
+async function readAgentHubSourceTree(git, revision) {
+  const entries = String(await git(["ls-tree", "-r", "-z", revision, "--", "AgentHub"])).split("\0").filter(Boolean);
+  return new Map(entries.map(entry => {
+    const split = entry.indexOf("\t"), [mode, type, oid] = entry.slice(0, split).split(" ");
+    return [entry.slice(split + 1), { mode, type, oid }];
+  }));
+}
+
+async function assertCompiledHost({ sources, files, releaseRoot, sourceRoot }) {
+  const expected = files.get("AgentHub.RuntimeHost.source.sha256");
+  const artifact = files.get("AgentHub.RuntimeHost.exe");
+  if (!expected || !artifact || !sourceRoot) reject("compiled Host provenance or artifact manifest is absent");
+  const binary = await regular(path.join(releaseRoot, artifact.path));
+  if (sha(binary) !== artifact.sha256 || binary.length !== artifact.bytes) reject("compiled Host installed bytes changed");
+  const bytes = await regular(path.join(releaseRoot, expected.path));
+  if (sha(bytes) !== expected.sha256 || bytes.length !== expected.bytes
+      || (await runtimeHostSourceHash(sourceRoot)) !== bytes.toString("utf8").trim()) reject("compiled Host source changed");
+  for (const relative of hostInputs) {
+    const source = sources.get("AgentHub/" + relative);
+    if (!source || !sourceMatches(source, await regular(path.join(sourceRoot, relative)), relative)) {
+      reject("Host Git source differs from compiled inputs");
+    }
+  }
+}
+
+async function assertPortableAncestorSource({ git, manifest, files, releaseRoot }) {
+  // The installed ancestor proves the running runtime. Its source inventory
+  // has no influence on the newer published composition or its carry diff.
+  const tree = await readAgentHubSourceTree(git, manifest.publicationRevision);
+  const paths = [...tree.keys()].filter(file => isRuntimeSourceFile(file.slice(9)));
+  const hasCompiledHost = files.has("AgentHub.RuntimeHost.source.sha256") || files.has("AgentHub.RuntimeHost.exe");
+  const sources = await sourceBlobs(git, tree, paths);
+  for (const [file, source] of sources) {
+    const relative = file.slice(9);
+    if (hasCompiledHost && hostInputs.has(relative)) continue;
+    if (!sourceMatches(source, await regular(path.join(manifest.sourceRoot, relative)), relative)) {
+      reject("retained source checkout changed (physical bytes): " + relative);
+    }
+  }
+  if (hasCompiledHost) await assertCompiledHost({ sources, files, releaseRoot, sourceRoot: manifest.sourceRoot });
 }
 
 async function assertInheritedRepositoryFiles({ git, sourceCommit, agreedMainCommit, publishedCommit, tasks,
@@ -358,22 +400,14 @@ export async function assertInstalledLocalSourceBaseline({
         || !/^[a-f0-9]{64}$/u.test(file.sha256) || !Number.isSafeInteger(file.bytes) || file.bytes < 0)) reject("installed identity changed");
   const files = new Map(manifest.files.map(file => [file.path, file]));
   if (files.size !== manifest.files.length) reject("duplicate runtime paths");
+  if (portable && publishedOnly) await assertPortableAncestorSource({ git, manifest, files, releaseRoot });
   const changed = String(await git(["diff", "--name-only", "--no-renames", "-z", publishedRevision, p.sourceBaseCommit]))
     .split("\0").filter(Boolean);
-  const entries = String(await git(["ls-tree", "-r", "-z", p.sourceBaseCommit, "--", "AgentHub"]))
-    .split("\0").filter(Boolean);
-  const modes = new Map(entries.map(entry => {
-    const split = entry.indexOf("\t");
-    return [entry.slice(split + 1), entry.slice(0, 6)];
-  }));
-  const objects = new Map(entries.map(entry => {
-    const split = entry.indexOf("\t"), [mode, type, oid] = entry.slice(0, split).split(" ");
-    return [entry.slice(split + 1), { mode, type, oid }];
-  }));
+  const objects = await readAgentHubSourceTree(git, p.sourceBaseCommit);
   const runtimePaths = changed.filter(file => file.startsWith("AgentHub/") && !metadata(file.slice(9))
     && !file.slice(9).startsWith("RuntimeHost/") && !hostInputs.has(file.slice(9)));
   for (const file of runtimePaths) {
-    if (modes.get(file) !== "100644") reject("carry requires regular non-executable Git source entries");
+    if (objects.get(file)?.mode !== "100644") reject("carry requires regular non-executable Git source entries");
   }
   const needsHost = changed.some(file => file.startsWith("AgentHub/") && hostInputs.has(file.slice(9)));
   const sources = await sourceBlobs(git, objects, [...new Set([...runtimePaths,
@@ -393,7 +427,7 @@ export async function assertInstalledLocalSourceBaseline({
     const relative = file.slice("AgentHub/".length);
     if (relative.startsWith("RuntimeHost/") && !hostInputs.has(relative)) reject(`unsupported Host source: ${relative}`);
     if (metadata(relative)) continue;
-    if (modes.get(file) !== "100644") reject("carry requires regular non-executable Git source entries");
+    if (objects.get(file)?.mode !== "100644") reject("carry requires regular non-executable Git source entries");
     if (hostInputs.has(relative)) { hostChanged = true; continue; }
     const installed = files.get(relative);
     // Non-runtime executable/source changes cannot hide in a carry envelope.
@@ -407,20 +441,7 @@ export async function assertInstalledLocalSourceBaseline({
     }
     runtimeFiles += 1;
   }
-  if (hostChanged) {
-    const expected = files.get("AgentHub.RuntimeHost.source.sha256");
-    const artifact = files.get("AgentHub.RuntimeHost.exe");
-    if (!expected || !artifact || !manifest.sourceRoot) reject("compiled Host provenance or artifact manifest is absent");
-    const binary = await regular(path.join(releaseRoot, artifact.path));
-    if (sha(binary) !== artifact.sha256 || binary.length !== artifact.bytes) reject("compiled Host installed bytes changed");
-    const bytes = await regular(path.join(releaseRoot, expected.path));
-    if (sha(bytes) !== expected.sha256 || bytes.length !== expected.bytes
-        || (await runtimeHostSourceHash(manifest.sourceRoot)) !== bytes.toString("utf8").trim()) reject("compiled Host source changed");
-    for (const relative of hostInputs) {
-      const source = sources.get(`AgentHub/${relative}`);
-      if (!sourceMatches(source, await regular(path.join(manifest.sourceRoot, relative)), relative)) reject("Host Git source differs from compiled inputs");
-    }
-  }
+  if (hostChanged) await assertCompiledHost({ sources, files, releaseRoot, sourceRoot: manifest.sourceRoot });
   const metadataBases = [p.sourceBaseCommit, ...(p.ownGitPublication ? [p.ownGitPublication.commit] : [])];
   // Keep the exact installed source's inherited metadata when an explicitly
   // verified source base has incorporated a later agreed main. This identity

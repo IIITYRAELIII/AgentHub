@@ -13,7 +13,7 @@ import { assertInstalledLocalSourceBaseline, installedNativeHistoryBaseline } fr
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { defaultRuntimeRoot } from "../../../src/infrastructure/filesystem/runtime-layout.mjs";
 import { readAgentHubVersion } from "../../../src/infrastructure/filesystem/agent-hub-package.mjs";
-import { runtimeHostSourceHash } from "../../../src/infrastructure/process/runtime-host-source-identity.mjs";
+import { RUNTIME_HOST_SOURCE_INPUTS, runtimeHostSourceHash } from "../../../src/infrastructure/process/runtime-host-source-identity.mjs";
 
 
 const run = promisify(execFile);
@@ -32,7 +32,7 @@ async function commit(root, message) {
   await git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message]);
   return git(root, ["rev-parse", "HEAD"]);
 }
-async function fixture(t, { conflict = false, retainedSource = false, selectedCount = 1 } = {}) {
+async function fixture(t, { conflict = false, retainedSource = false, selectedCount = 1, compiledHost = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-local-source-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const origin = path.join(root, "origin.git"), primary = path.join(root, "primary"), carry = path.join(root, "carry");
@@ -44,6 +44,9 @@ async function fixture(t, { conflict = false, retainedSource = false, selectedCo
   await save(primary, "AgentHub/package-lock.json", JSON.stringify({ name: "agent-hub", version: "2026.10.12",
     packages: { "": { name: "agent-hub", version: "2026.10.12" } } }) + "\n");
   await save(primary, "AgentHub/server.mjs", "export const repair = 0;\n");
+  if (compiledHost) {
+    for (const file of RUNTIME_HOST_SOURCE_INPUTS) await save(primary, "AgentHub/" + file, "Host input " + file + "\n");
+  }
   const main = await commit(primary, "agreed main");
   await git(primary, ["push", "origin", "main"]);
   await git(primary, ["worktree", "add", "-b", "local-carry", carry, main]);
@@ -73,9 +76,19 @@ async function fixture(t, { conflict = false, retainedSource = false, selectedCo
   const releaseVersion = version + ".1";
   const physical = Buffer.from("export const repair = 1;\r\n");
   await save(release, "server.mjs", physical);
+  const files = [{ path: "server.mjs", bytes: physical.length, sha256: hash(physical) }];
+  if (compiledHost) {
+    for (const [file, text] of [
+      ["AgentHub.RuntimeHost.exe", "compiled fixture"],
+      ["AgentHub.RuntimeHost.source.sha256", await runtimeHostSourceHash(path.join(carry, "AgentHub"))],
+    ]) {
+      const bytes = Buffer.from(text);
+      await save(release, file, bytes);
+      files.push({ path: file, bytes: bytes.length, sha256: hash(bytes) });
+    }
+  }
   const manifest = Buffer.from(JSON.stringify({ releaseId: "installed-repair", version, releaseVersion,
-    ...(retainedSource ? { sourceRoot: path.join(carry, "AgentHub"), publicationRevision: source } : {}),
-    files: [{ path: "server.mjs", bytes: physical.length, sha256: hash(physical) }] }));
+    ...(retainedSource ? { sourceRoot: path.join(carry, "AgentHub"), publicationRevision: source } : {}), files }));
   await save(release, "runtime-manifest.json", manifest);
   await save(runtimeRoot, "current.json", JSON.stringify({ current: "installed-repair" }));
   await save(runtimeRoot, "publication-state.json", JSON.stringify({ repositories: [{ root: primary, revision: published }] }));
@@ -239,8 +252,8 @@ async function inheritedRepositoryFixture(t) {
       provenance: await provenance(), ...extra }) };
 }
 
-async function publishedAfterInstalledFixture(t, relation = "behind") {
-  const f = await fixture(t);
+async function publishedAfterInstalledFixture(t, relation = "behind", options = {}) {
+  const f = await fixture(t, options);
   const packageBytes = await readFile(path.join(f.carry, "AgentHub/package.json"));
   await save(f.release, "package.json", packageBytes);
   const manifest = { ...JSON.parse(f.manifest), publicationRevision: f.source,
@@ -294,7 +307,7 @@ test("newer published ancestor continuation composes from public without install
 });
 
 test("portable installed ancestor prepares from newer PUBLIC and verifies its older runtime", async t => {
-  const f = await publishedAfterInstalledFixture(t);
+  const f = await publishedAfterInstalledFixture(t, "behind", { compiledHost: true });
   const prepared = await readFile(path.join(f.release, "runtime-manifest.json"));
   const portable = await installPortableManifest(f, prepared);
   const service = new TaskIntegrationGitService({ dataDir: path.join(f.root, "portable-candidate-data"),
@@ -315,6 +328,21 @@ test("portable installed ancestor prepares from newer PUBLIC and verifies its ol
     "export const selected = true;");
   assert.deepEqual(await readFile(portable.installedFile), portable.installed);
   assert.deepEqual(await readFile(path.join(f.release, "server.mjs")), f.physical);
+  for (const [relative, message] of [
+    ["server.mjs", /retained source checkout changed \(physical bytes\): server\.mjs/u],
+    ["package-lock.json", /retained source checkout changed \(physical bytes\): package-lock\.json/u],
+    [RUNTIME_HOST_SOURCE_INPUTS[0], /compiled Host source changed/u],
+  ]) {
+    const file = "AgentHub/" + relative;
+    const original = await readFile(path.join(f.carry, file));
+    await git(f.carry, ["update-index", "--assume-unchanged", file]);
+    await save(f.carry, file, "source changed behind the clean index\n");
+    assert.equal(await git(f.carry, ["status", "--porcelain=v1"]), "");
+    assert.equal(await git(f.carry, ["rev-parse", "HEAD"]), f.source);
+    await assert.rejects(service.deriveInstalledLocalSourceBaselineForSelection(selection), message);
+    await save(f.carry, file, original);
+    await git(f.carry, ["update-index", "--no-assume-unchanged", file]);
+  }
   await save(f.release, "server.mjs", "changed older runtime bytes\n");
   await assert.rejects(service.deriveInstalledLocalSourceBaselineForSelection(selection), /hash|size|bytes/u);
 });
