@@ -37,3 +37,21 @@ three selected results: the former candidate contains an unselected repair;
 the corrected candidate retains P and each selected result, excludes that repair,
 and leaves the installation untouched. Substitution, stale selection/publication,
 legacy carry, source and late current-state changes must fail before acceptance.
+
+## Portable installation and retained source
+
+Portable packaging removes the private source path. The installed manifest
+records the exact prepared manifest hash and publication revision. A source
+operator can set AGENT_HUB_RETAINED_PREPARED_MANIFEST to the absolute path of
+that retained file. The existing package identity verifier compares both whole
+manifests before returning any source locator. No Task request can supply the
+path or assert source authority.
+
+Ordinary Test and Await still verify the original Git commit/tree/patch,
+checkout, physical installed and source bytes, compiled Host provenance,
+trusted origin and selection. Revalidation reads both manifests, the current
+pointer, and the retained checkout again. The published or exact OWN proof
+supplies composition and metadata bases. The local installed source remains
+operational provenance; a separately selected result is required to deliver
+its change. The operator environment is unnecessary once the exact installed
+source is already the published baseline.

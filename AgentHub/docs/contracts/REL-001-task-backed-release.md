@@ -99,6 +99,13 @@ SQLite data are not rewritten or deleted by this change.
 
 ## Authority and original identity
 
+Ordinary Test and Await may recover the source locator for an installed
+portable variant from an operator-configured, hash-bound retained prepared
+manifest. The installer, public baseline, both manifests, exact checkout and
+physical source/runtime bytes are validated by the installed-source owner.
+Only the published or exact OWN base grants composition and metadata authority
+(ADR-HUB-403). The source operator route does not replace the running runtime.
+
 Task mutations require their genuine authenticated Workspace/Stream/Thread
 actor, original request ID, complete arguments and exact argument hash. Card
 revision/CAS and accepted Git result are distinct identities. Metadata changes

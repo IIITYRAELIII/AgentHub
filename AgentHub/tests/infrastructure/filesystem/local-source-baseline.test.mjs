@@ -13,8 +13,7 @@ import { assertInstalledLocalSourceBaseline, installedNativeHistoryBaseline } fr
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { defaultRuntimeRoot } from "../../../src/infrastructure/filesystem/runtime-layout.mjs";
 import { readAgentHubVersion } from "../../../src/infrastructure/filesystem/agent-hub-package.mjs";
-import { nextRuntimeReleaseVersion } from "../../helpers/external-release-recipe.fixture.mjs";
-import { runtimeHostSourceHash } from "../../helpers/external-runtime-builder.fixture.mjs";
+import { runtimeHostSourceHash } from "../../../src/infrastructure/process/runtime-host-source-identity.mjs";
 
 
 const run = promisify(execFile);
@@ -71,7 +70,7 @@ async function fixture(t, { conflict = false, retainedSource = false, selectedCo
   const runtimeRoot = defaultRuntimeRoot({ environment });
   const release = path.join(runtimeRoot, "releases", "installed-repair");
   const version = readAgentHubVersion({ packageFile: path.join(carry, "AgentHub", "package.json") });
-  const releaseVersion = await nextRuntimeReleaseVersion({ releasesDir: path.dirname(release), packageVersion: version });
+  const releaseVersion = version + ".1";
   const physical = Buffer.from("export const repair = 1;\r\n");
   await save(release, "server.mjs", physical);
   const manifest = Buffer.from(JSON.stringify({ releaseId: "installed-repair", version, releaseVersion,
@@ -158,6 +157,12 @@ test("portable installation refuses absent or substituted prepared evidence, sou
   await save(f.carry, "AgentHub/server.mjs", "dirty retained checkout\n");
   await assert.rejects(f.derive(), /retained source checkout changed/u);
   await save(f.carry, "AgentHub/server.mjs", "export const repair = 1;\n");
+  await git(f.carry, ["update-index", "--assume-unchanged", "AgentHub/server.mjs"]);
+  await save(f.carry, "AgentHub/server.mjs", "changed behind the clean index\n");
+  assert.equal(await git(f.carry, ["status", "--porcelain=v1"]), "");
+  await assert.rejects(f.derive(), /retained source checkout changed \(physical bytes\)/u);
+  await save(f.carry, "AgentHub/server.mjs", "export const repair = 1;\n");
+  await git(f.carry, ["update-index", "--no-assume-unchanged", "AgentHub/server.mjs"]);
   await git(f.carry, ["switch", "--detach", f.published]);
   await assert.rejects(f.derive(), /retained installed source identity changed/u);
   await git(f.carry, ["switch", "local-carry"]);
@@ -564,4 +569,92 @@ test("installed local source rejects substituted pins, selection, source and act
   await assert.rejects(f.verify(), /origin differs/);
   assert.equal(await git(f.primary, ["rev-parse", "main"]), f.main);
   assert.equal(await git(f.primary, ["status", "--porcelain=v1"]), "");
+});
+
+test("portable source operator admits ordinary Test and Await without composing the installed patch", { timeout: 120_000 }, async t => {
+  const f = await portableSourceFixture(t);
+  const { executeTaskAwaitCutover, inspectTaskAwaitCutoverSource, openTaskAwaitCutoverRuntime } =
+    await import("../../../task-await-cutover.mjs");
+  const { openTaskOperationReconciliationStores } = await import(
+    "../../../src/interfaces/cli/task-operation-reconciliation-runtime.mjs");
+  const { TaskGitWorkspaceService } = await import("../../../src/infrastructure/filesystem/task-git-workspace.mjs");
+  const dataDir = path.join(f.runtimeRoot, "data");
+  const environment = { LOCALAPPDATA: f.environment.LOCALAPPDATA, XDG_STATE_HOME: f.environment.XDG_STATE_HOME,
+    AGENT_HUB_RETAINED_PREPARED_MANIFEST: f.preparedFile };
+  const previous = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]));
+  Object.assign(process.env, environment);
+  try {
+    await mkdir(dataDir, { recursive: true });
+    await save(f.runtimeRoot, "publication-state.json", JSON.stringify({
+      generation: "public-before-portable-fixture", revision: f.published,
+      repositories: [{ root: f.primary, revision: f.published }],
+    }));
+    await git(f.primary, ["config", "user.name", "Test"]);
+    await git(f.primary, ["config", "user.email", "test@example.invalid"]);
+    const raw = await openTaskOperationReconciliationStores({ databaseFile: path.join(dataDir, "journal.sqlite") });
+    let assigned, workspace, stream;
+    try {
+      const catalog = raw.workspaceCatalogStore;
+      workspace = catalog.createWorkspace({ name: "Portable Test", settings: { workingDirectory: f.primary, releaseWorkflowEnabled: true } });
+      stream = catalog.createStream({ workspaceId: workspace.id, name: "Executor", settings: {} });
+      catalog.bindThread({ provider: "codex", threadId: "fixture-thread", streamId: stream.id });
+      const task = raw.taskBoardStore.create({ text: "Selected ordinary Test", bucket: "workspace", workspaceId: workspace.id });
+      raw.taskBoardStore.claim(task.id, { workspaceId: workspace.id, streamId: stream.id,
+        provider: "codex", threadId: "fixture-thread", turnId: "fixture-turn",
+        operationId: "fixture-claim" });
+      assigned = raw.taskBoardStore.task(task.id);
+    } finally {
+      raw.taskBoardStore.close();
+      raw.workspaceCatalogStore.close();
+    }
+    const owner = new TaskGitWorkspaceService({ dataDir, recordTiming: () => {} });
+    const managed = await owner.prepare({ taskId: assigned.id, taskNumber: assigned.taskNumber,
+      projectRoot: f.primary, dependencyMode: "skip" });
+    await save(managed.projectRoot, "AgentHub/selected.mjs", "export const ordinaryTest = true;\n");
+    const selected = await commit(managed.projectRoot, "ordinary Test source");
+    const sourceTree = await git(managed.projectRoot, ["rev-parse", "HEAD^{tree}"]);
+    const outcome = await executeTaskAwaitCutover({
+      ordinaryTest: true, workspaceId: workspace.id, streamId: stream.id, provider: "codex", threadId: "fixture-thread",
+      taskId: assigned.id, requestId: "portable-ordinary-test", repositoryRoot: f.primary,
+      expectedTaskRevision: assigned.revision, expectedSourceCommit: selected,
+      expectedSourceTree: sourceTree, expectedSourceBranch: managed.branch,
+    }, {
+      inspectSource: input => inspectTaskAwaitCutoverSource(input, { sourceRoot: managed.projectRoot }),
+      openRuntime: () => openTaskAwaitCutoverRuntime({ config: { dataDir, taskBoard: { autoPlaceConfidence: 0 } },
+        taskGitWorkspaces: owner }),
+    });
+    assert.equal(outcome.result.workflowStatus, "testing");
+    assert.equal(outcome.result.gitReferences[0].resultCommit, selected);
+    const dev = await git(f.primary, ["rev-parse", "dev^{commit}"]);
+    await git(f.primary, ["merge-base", "--is-ancestor", selected, dev]);
+    await assert.rejects(git(f.primary, ["merge-base", "--is-ancestor", f.source, dev]), { code: 1 });
+    assert.equal(await git(f.primary, ["show", dev + ":AgentHub/server.mjs"]), "export const repair = 0;");
+    const resumed = await openTaskAwaitCutoverRuntime({ config: { dataDir, taskBoard: { autoPlaceConfidence: 0 } },
+      taskGitWorkspaces: owner });
+    try {
+      const context_token = resumed.service.contextToken({ provider: "codex", threadId: "fixture-thread", streamId: stream.id });
+      const tested = resumed.taskBoard.task(assigned.id);
+      const accepted = await resumed.service.call("hub_task_status_update", { context_token,
+        task_id: assigned.id, request_id: "portable-ordinary-await", status: "awaiting_implementation",
+        expected_task_revision: tested.revision, expected_workflow_status: "testing",
+      });
+      assert.equal(accepted.workflowStatus, "awaiting_implementation");
+      assert.equal(accepted.releaseIntegration.resultCommit, selected);
+      const composition = new TaskIntegrationGitService({ dataDir, environment: f.input.environment });
+      const candidate = await composition.frozenCandidate(f.primary);
+      assert.equal(candidate.baseCommit, f.published);
+      assert.deepEqual(candidate.manifest.tasks.map(task => task.resultCommit), [selected]);
+      assert.equal(await git(candidate.releaseRoot, ["show", candidate.preReleaseHead + ":AgentHub/server.mjs"]), "export const repair = 0;");
+      await git(candidate.releaseRoot, ["merge-base", "--is-ancestor", f.published, candidate.preReleaseHead]);
+      await git(candidate.releaseRoot, ["merge-base", "--is-ancestor", selected, candidate.preReleaseHead]);
+      await assert.rejects(git(candidate.releaseRoot, ["merge-base", "--is-ancestor", f.source, candidate.preReleaseHead]), { code: 1 });
+    } finally { resumed.close(); }
+    assert.equal(await git(f.primary, ["rev-parse", "HEAD"]), f.main);
+    assert.deepEqual(await readFile(f.installedFile), f.installed);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

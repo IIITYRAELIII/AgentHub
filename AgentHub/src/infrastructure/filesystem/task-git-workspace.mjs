@@ -4473,10 +4473,10 @@ export class TaskGitWorkspaceService {
     if (expected !== undefined && JSON.stringify(binding) !== JSON.stringify(expected)) {
       throw new Error("Native Test installed source or adoption authority changed");
     }
-    return { binding, bases: [dev.headCommit, ...(baseline ? [baseline.sourceBaseCommit,
-      ...(baseline.ownGitPublication ? [baseline.ownGitPublication.commit] : [])] : [])],
-      metadataBases: [...(baseline ? [baseline.sourceBaseCommit, ...(baseline.ownGitPublication ? [baseline.ownGitPublication.commit] : [])] : []),
-        ...(publishedMetadata ? [publishedMetadata.commit] : [])], adoptions };
+    const baselineBases = baseline ? [...new Set([baseline.compositionBaseCommit ?? baseline.sourceBaseCommit,
+      ...(baseline.ownGitPublication ? [baseline.ownGitPublication.commit] : [])])] : [];
+    return { binding, bases: [dev.headCommit, ...baselineBases],
+      metadataBases: [...baselineBases, ...(publishedMetadata ? [publishedMetadata.commit] : [])], adoptions };
   }
 
   async #mergeIntoDevOwned(snapshot, { lease, operationId = null, nativeAbsorptionInput = null,

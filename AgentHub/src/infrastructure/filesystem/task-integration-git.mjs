@@ -913,7 +913,7 @@ export class TaskIntegrationGitService {
     const provenance = await installedNativeHistoryBaseline({ git,
       sourceGit: (cwd, args, options = {}) => runGit(args, { ...options, cwd, timeoutMs: null }),
       repositoryRoot: initial.root, primaryMainCommit: initial.mainCommit, publishedRevision,
-      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), planRevision, tasks, adoptions: actual,
+      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment, planRevision, tasks, adoptions: actual,
       readOwnGitPublication: input => readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, ...input }) });
     if (!provenance && pins.length) throw new Error("Ordinary adopted Await has no verified installed source baseline");
     return provenance ? { ...provenance, compositionBaseCommit: provenance.ownGitPublication?.commit ?? publishedRevision } : null;
@@ -940,7 +940,7 @@ export class TaskIntegrationGitService {
       repositoryRoot: initial.root,
       primaryMainCommit: initial.mainCommit,
       publishedRevision: await durablePublishedRevision(this.#environment, initial.root),
-      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }),
+      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment,
       git: (args, options = {}) => runGit(args, { ...options, cwd: initial.root, timeoutMs: null }),
     });
   }
@@ -1291,7 +1291,7 @@ export class TaskIntegrationGitService {
             originalAuthority: this.#historicalChangelogOriginal(localSource),
             repositoryRoot: initial.root, adoptionGit: (args, options = {}) => runGit(args, { ...options, cwd: initial.root }),
             primaryMainCommit: current.mainCommit, publishedRevision: published, planRevision: revision,
-            tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }) });
+            tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment });
           await validateBeforeCommit();
           const result = { ...source, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId),
             reused: true, forwardAdoptedOriginal: true };
@@ -1351,7 +1351,7 @@ export class TaskIntegrationGitService {
           adoptionGit: (args, options = {}) => runGit(args, { ...options, cwd: initial.root }),
           primaryMainCommit: (await primarySnapshot(initial.root)).mainCommit,
           publishedRevision: await durablePublishedRevision(this.#environment, initial.root),
-          planRevision: revision, tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }),
+          planRevision: revision, tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment,
         });
       };
       await validateLocalSource();
