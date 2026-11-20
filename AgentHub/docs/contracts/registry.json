@@ -755,7 +755,9 @@
         "tests/infrastructure/filesystem/manual-task-delivery.test.mjs",
         "src/infrastructure/filesystem/task-generation-transport-retention.mjs",
         "tests/infrastructure/filesystem/task-generation-transport-retention.test.mjs",
-        "tests/infrastructure/persistence/task-historical-retention.test.mjs"
+        "tests/infrastructure/persistence/task-historical-retention.test.mjs",
+        "src/domain/native-resolution-input.mjs",
+        "src/infrastructure/persistence/manual-dev-resolution-review.mjs"
       ]
     },
     {

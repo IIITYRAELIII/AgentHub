@@ -701,8 +701,12 @@ export class HubMcpService {
         before_item_id: { type: "string" },
         linked_task_id: { type: "string" },
         release_reference: { type: "object", description: "Release Manager-only membership reference; preserves decomposition ownership.",
-          additionalProperties: false, required: ["taskRevision", "gitReferences"], properties: {
+          additionalProperties: false, required: ["taskRevision"],
+          oneOf: [{ required: ["gitReferences"] }, { required: ["manualDelivery"] }], properties: {
             taskRevision: { type: "integer", minimum: 1 },
+            manualDelivery: { type: "object", additionalProperties: false, required: ["requestId", "argumentsHash"], properties: {
+              requestId: { type: "string", minLength: 1, maxLength: 200 }, argumentsHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            } },
             gitReferences: { type: "array", minItems: 1, items: { type: "object", additionalProperties: false,
               required: ["projectRoot", "branch", "resultCommit"], properties: {
                 projectRoot: { type: "string" }, branch: { type: "string" }, resultCommit: { type: "string" },
@@ -853,7 +857,7 @@ export class HubMcpService {
         expected_cleanup_token: { type: "string" },
         absorbed_into_task_id: { type: "string", description: "Surviving tested Task that contains the source work. The source must already be returned from Test/Await." },
         absorption_mode: { type: "string", enum: ["published_duplicate"], description: "Release Manager-only mode for an open zero-own-delta source whose survivor is already Done and exactly published." },
-        completion_mode: { type: "string", enum: ["published_release_service", "published_delivery", "operational", "manual_delivery", "abandoned_release_service"], description: "Release Manager-only closure. manual_delivery verifies the actual installation and exact main/origin while preserving all Task artifacts." },
+        completion_mode: { type: "string", enum: ["published_release_service", "published_delivery", "operational", "manual_delivery", "abandoned_release_service"], description: "Release Manager-only closure. manual_delivery verifies actual installation/main/origin, previews exact clean published branch/worktree cleanup and preserves history; local or later work blocks cleanup." },
         retained_repositories: { type: "array", description: "Manual mode only: exact managed worktree/head pins for historical repositories no longer represented by the canonical Task result. Retained, not certified delivered or deleted.", items: { type: "object", additionalProperties: false, required: ["project_root", "head_commit"], properties: {
           project_root: { type: "string" }, head_commit: { type: "string", pattern: "^[a-f0-9]{40}$" },
         } } },
@@ -864,7 +868,7 @@ export class HubMcpService {
         abandoned_release: { type: "object", properties: {
           operationId: { type: "string" }, expectedRevision: { type: "integer", minimum: 1 }, expectedGeneration: { type: "integer", minimum: 1 },
         }, required: ["operationId", "expectedRevision", "expectedGeneration"], additionalProperties: false },
-        completed_operation_request_id: { type: "string", description: "Original canonical published-service closure supplying historical repository proof for its already closed zero-own-delta source." },
+        completed_operation_request_id: { type: "string", description: "Original canonical closure for historical cleanup: published-service proof in operational mode, or exact original manually delivered source in manual_delivery mode. The old closure is not replayed." },
         published_delivery: { type: "object", properties: {
           runtimeRoot: { type: "string" }, publicationRunSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
           publicationJournalPath: { type: "string", description: "Explicit retained original journal; its raw hash and original runtime identity remain required." },
@@ -1666,7 +1670,13 @@ export class HubMcpService {
     const payload = this.#taskChecklistPayload(context, {
       taskId, expectedRevision, operation, itemId, text, completed, beforeItemId, linkedTaskId, releaseReference, requestId,
     });
-    return this.#taskChecklistResult(await this.taskBoard.updateChecklist(payload));
+    const mutate = async () => this.#taskChecklistResult(await this.taskBoard.updateChecklist(payload));
+    if (payload.releaseReference?.manualDelivery) {
+      if (typeof this.taskLifecycle.withManualDeliveryReleaseReference !== "function") throw Error("Manual release reference owner is unavailable");
+      return this.taskLifecycle.withManualDeliveryReleaseReference({ taskId: payload.linkedTaskId,
+        reference: payload.releaseReference, operationId: requestId }, mutate);
+    }
+    return mutate();
   }
 
   #taskChecklistPayload(context, {
