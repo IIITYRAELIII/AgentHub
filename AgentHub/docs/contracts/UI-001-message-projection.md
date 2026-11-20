@@ -11,8 +11,14 @@ requested identity sets cannot reuse a cached response for another set.
 Explicit canonical cancellation removes the exact queue card and count while
 preserving command history and unknown past provider effects. A known canonical
 queued receipt keeps its public cancellation action when its RAM item is absent.
-Unknown/provider-accepted states do not gain that action. Existing snapshot
-generation fencing still rejects late responses.
+Unknown/provider-accepted states do not gain that action. One addressed cancel
+holds its queue action slot through the snapshot readback. A receipt-only
+card's local display alias requires a known canonical item in that Task.
+An exact positive cancel acknowledgement removes that local card immediately
+and suppresses another cancel until neither the queue rows nor the queued
+receipts retain the item, even if its first readback fails. An unknown cancel
+result does not create that suppression. Existing snapshot generation fencing
+still rejects late responses.
 
 Desktop snapshots carry Task titles and revisioned deferred presentation, with
 full raw text and descriptions available through the existing addressed Task
@@ -192,6 +198,20 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
 
 - Optimistic, queued, active and historical forms of one command are one entity
   keyed by `clientUserMessageId`, not separately appendable cards.
+- Exact provider acceptance with its original turn retires that command's local
+  optimistic queue membership, including after a cached receipt, Thread rotation
+  or a late intake response. A bounded snapshot may omit the old Thread: an
+  explicitly Stream-bound receipt may reconcile only an already-owned occurrence
+  with the same provider, source Thread and client ID while that Stream exists.
+  It cannot create an old occurrence or modify another Stream's local command.
+  Unknown receipts and unrelated drafts remain intact. Focused history preserves
+  its supplied client ID. Queue retirement tracing contains only those identities,
+  never message text, attachment contents or transport secrets.
+- A cancel action first reconciles a retained local queue card through the same
+  exact receipt owner. If that owner proves the original already cancelled,
+  the stale card retires without another cancellation command. An unknown or
+  foreign receipt cannot certify cancellation; ordinary live queue cancellation
+  still crosses the existing server owner.
 - Provider entities use `provider + threadId + turnId`; items additionally use
   `itemId + role`.
 - `clientUserMessageId` is the sole Hub ownership signal for a user message.

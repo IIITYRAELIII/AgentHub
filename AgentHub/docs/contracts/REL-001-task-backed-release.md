@@ -1,5 +1,14 @@
 # REL-001 — Task Git integration
 
+## Exact retained insertion (ADR-HUB-460)
+
+The existing literal replay proof may also verify one pure insertion independently
+of Git's ambiguous hunk alignment. For unchanged regular-file mode and nonbinary
+UTF-8 bytes, the exact inserted block must already occur in the candidate and its
+reinsertion must reproduce the entire replay byte for byte. No removal,
+replacement, semantic or cyclic equivalence gains this credit. Native graph,
+selection, identity, replay boundaries and the other content proofs remain intact.
+
 ## Task card archive (ADR-HUB-466)
 
 Ordinary card archive does not attest delivery. It can clean exact, clean,
@@ -206,6 +215,15 @@ validation. Its pure legacy decoder is not a store, writer, state machine,
 worker or new publication authority. Missing, ambiguous, foreign or tampered
 facts refuse; reads never create a database or settle historical outcomes.
 Legacy database tables, archived artifacts and retained runtime records remain.
+
+A Release Manager may preview and confirm an archive-only Complete for the
+service card of an explicitly abandoned attempt. The historical owner checks
+the exact original revision, idle FAILED state, immutable generation, actor and
+original selection against the service checklist. The confirmation binds the
+same Task revision and custody. The archive keeps the card's workflow status,
+member Tasks, all source custody and the original failure and effects as
+recorded. It does not produce a release result or delete a worktree. The Task
+lifecycle owns the archive receipt, and the legacy decoder is read-only.
 
 ## Build, installation and manual delivery
 
