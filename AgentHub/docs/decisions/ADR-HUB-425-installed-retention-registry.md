@@ -8,7 +8,8 @@ when the stored owner registry contains that historical suffix.
 
 Use the active prefix only for the known policy v4 registries. Keep the durable
 registry intact. Record the existing pending identities on that same parent
-before discovering new work. Leave those children for addressed readback and
+before discovering new work. Apply the same protection when the installed
+composition still includes that full legacy registry. Leave those children for addressed readback and
 reconciliation, including any historical pending receipt whose owner is still
 installed. Exclude them from the active pending budget and prevent their
 readmission through discovery. Exact approved requests retain the existing

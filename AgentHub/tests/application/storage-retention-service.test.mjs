@@ -590,67 +590,71 @@ test("preview intake recovers child-before-parent reply loss and re-previews rel
 });
 
 test("published retention resumes its known owners while keeping historical pending originals", async t => {
-  const f = await setup(t);
-  const noCandidates = async () => ({ items: [], done: true });
-  const candidate = id => ({ id, cursor: id });
-  const empty = id => ({ ...f.owner, id, list: noCandidates });
-  const backup = empty("runtime-update-backup");
-  const runtime = empty("runtime-release");
-  const native = { ...f.owner, id: "native-merge-transport" };
-  const archive = empty("release-generation-transport");
-  const selected = empty("release-selected-repository");
-  const artifact = empty("task-git-artifact");
-  const active = [backup, native, runtime];
-  const retainedRegistry = [...active, archive, selected, artifact];
-  let oldCalls = 0, activeBatches = [];
-  native.list = async () => ({ items: ["old", "new"].map(candidate), done: true });
-  native.prune = async input => {
-    assert.equal(input.candidate.id, "new");
-    activeBatches.push(input.operationId);
-    return { status: "partial", logicalBytes: 17 };
-  };
-  native.reconcile = async input => {
-    if (input.candidate.id === "old") oldCalls++;
-    else activeBatches.push(input.operationId);
-    return { status: "removed" };
-  };
-  const hash = id => createHash("sha256").update(id).digest("hex");
-  const historical = ["old", "selected-1", "selected-2", "selected-3", "selected-4", "selected-5", "selected-6", "selected-7"]
-    .map((id, index) => {
-      const owner = index === 0 ? native.id : selected.id;
-      const target = candidate(id);
-      const row = f.store.create({ operationId: "original-" + id, kind: "storage-retention",
-        threadId: owner + ":" + hash(id), streamId: "agent-hub-runtime", status: "reconciling",
-        phase: "partial", metadata: { version: 1, owner, candidate: target, binding: { id },
-          admitted: true, previewReleaseId: "older-runtime" } });
-      return { row, pending: { owner, operationId: row.operationId, candidate: target } };
+  for (const installed of [true, false]) {
+    await t.test(installed ? "installed three-owner registry" : "full operational registry", async t => {
+      const f = await setup(t);
+      const noCandidates = async () => ({ items: [], done: true });
+      const candidate = id => ({ id, cursor: id });
+      const empty = id => ({ ...f.owner, id, list: noCandidates });
+      const backup = empty("runtime-update-backup");
+      const runtime = empty("runtime-release");
+      const native = { ...f.owner, id: "native-merge-transport" };
+      const archive = empty("release-generation-transport");
+      const selected = empty("release-selected-repository");
+      const artifact = empty("task-git-artifact");
+      const active = [backup, native, runtime];
+      const retainedRegistry = [...active, archive, selected, artifact];
+      let oldCalls = 0, activeBatches = [];
+      native.list = async () => ({ items: ["old", "new"].map(candidate), done: true });
+      native.prune = async input => {
+        assert.equal(input.candidate.id, "new");
+        activeBatches.push(input.operationId);
+        return { status: "partial", logicalBytes: 17 };
+      };
+      native.reconcile = async input => {
+        if (input.candidate.id === "old") oldCalls++;
+        else activeBatches.push(input.operationId);
+        return { status: "removed" };
+      };
+      const hash = id => createHash("sha256").update(id).digest("hex");
+      const historical = ["old", "selected-1", "selected-2", "selected-3", "selected-4", "selected-5", "selected-6", "selected-7"]
+        .map((id, index) => {
+          const owner = index === 0 ? native.id : selected.id;
+          const target = candidate(id);
+          const row = f.store.create({ operationId: "original-" + id, kind: "storage-retention",
+            threadId: owner + ":" + hash(id), streamId: "agent-hub-runtime", status: "reconciling",
+            phase: "partial", metadata: { version: 1, owner, candidate: target, binding: { id },
+              admitted: true, previewReleaseId: "older-runtime" } });
+          return { row, pending: { owner, operationId: row.operationId, candidate: target } };
+        });
+      const registry = retainedRegistry.map(owner => owner.id);
+      f.store.create({ operationId: "storage-retention:v1", kind: "storage-retention",
+        threadId: "storage-retention", streamId: "agent-hub-runtime", status: "running", metadata: {
+          version: 1, policyVersion: 4, ownerIds: registry, cycle: "older-runtime:1", ownerIndex: 5, cursor: null,
+          pending: historical.map(({ pending }) => pending), summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} },
+        } });
+      const service = f.make({ owners: installed ? active : retainedRegistry });
+      assert.equal((await service.runOnce()).state, "idle");
+      assert.equal(activeBatches.length, 1);
+      assert.equal((await service.runOnce()).removed, 1);
+      assert.equal(activeBatches.length, 2);
+      assert.equal(activeBatches[0], activeBatches[1]);
+      assert.equal(oldCalls, 0);
+      const after = f.store.get("storage-retention:v1");
+      assert.deepEqual(after.metadata.ownerIds, registry);
+      assert.deepEqual(after.metadata.pending, historical.map(({ pending }) => pending));
+      for (const { row } of historical) assert.deepEqual(f.store.get(row.operationId), row);
+      const foreign = f.make({ owners: [native, backup, runtime] });
+      assert.equal((await foreign.runOnce()).reason, "retention-policy-incompatible");
+      assert.deepEqual(f.store.get("storage-retention:v1"), after);
+      const approved = await service.runApproved([{ ownerId: native.id,
+        candidate: historical[0].pending.candidate, binding: historical[0].row.metadata.binding }]);
+      assert.equal(approved.approved, true);
+      assert.equal(oldCalls, 1);
+      assert.equal(f.store.get(historical[0].row.operationId).status, "succeeded");
+      assert.deepEqual(f.store.get("storage-retention:v1").metadata.pending, historical.slice(1).map(({ pending }) => pending));
+      for (const { row } of historical.slice(1)) assert.deepEqual(f.store.get(row.operationId), row);
+      await service.close();
     });
-  const registry = retainedRegistry.map(owner => owner.id);
-  f.store.create({ operationId: "storage-retention:v1", kind: "storage-retention",
-    threadId: "storage-retention", streamId: "agent-hub-runtime", status: "running", metadata: {
-      version: 1, policyVersion: 4, ownerIds: registry, cycle: "older-runtime:1", ownerIndex: 5, cursor: null,
-      pending: historical.map(({ pending }) => pending), summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} },
-    } });
-  const service = f.make({ owners: active });
-  assert.equal((await service.runOnce()).state, "idle");
-  assert.equal(activeBatches.length, 1);
-  assert.equal((await service.runOnce()).removed, 1);
-  assert.equal(activeBatches.length, 2);
-  assert.equal(activeBatches[0], activeBatches[1]);
-  assert.equal(oldCalls, 0);
-  const after = f.store.get("storage-retention:v1");
-  assert.deepEqual(after.metadata.ownerIds, registry);
-  assert.deepEqual(after.metadata.pending, historical.map(({ pending }) => pending));
-  for (const { row } of historical) assert.deepEqual(f.store.get(row.operationId), row);
-  const foreign = f.make({ owners: [native, backup, runtime] });
-  assert.equal((await foreign.runOnce()).reason, "retention-policy-incompatible");
-  assert.deepEqual(f.store.get("storage-retention:v1"), after);
-  const approved = await service.runApproved([{ ownerId: native.id,
-    candidate: historical[0].pending.candidate, binding: historical[0].row.metadata.binding }]);
-  assert.equal(approved.approved, true);
-  assert.equal(oldCalls, 1);
-  assert.equal(f.store.get(historical[0].row.operationId).status, "succeeded");
-  assert.deepEqual(f.store.get("storage-retention:v1").metadata.pending, historical.slice(1).map(({ pending }) => pending));
-  for (const { row } of historical.slice(1)) assert.deepEqual(f.store.get(row.operationId), row);
-  await service.close();
+  }
 });

@@ -188,7 +188,8 @@ export class StorageRetentionService {
     }
     await lease.assertOwned();
     let parent = this.store.get(ROOT_ID) ?? await this.#create(lease, { operationId: ROOT_ID, kind: KIND, ...SCOPE,
-      metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id), pending: [], summary: summary() } });
+      metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id),
+        pending: [], retainedHistoricalPending: [], summary: summary() } });
     const ownerIds = this.owners.map(o => o.id);
     const ownerListChanged = JSON.stringify(parent.metadata.ownerIds) !== JSON.stringify(ownerIds);
     const oldOwners = ["native-merge-transport", "runtime-release", "release-generation-transport"];
@@ -210,9 +211,10 @@ export class StorageRetentionService {
     // The public runtime kept the backup, native merge and runtime body owners
     // after removing legacy release orchestration. Read only that known prefix
     // without rewriting the old registry or adopting its suspended originals.
-    const installedSubset = parent.metadata.policyVersion === STORAGE_RETENTION_POLICY_VERSION
-      && JSON.stringify(ownerIds) === JSON.stringify(priorityOwners.slice(0, 3))
+    const historicalRegistry = parent.metadata.policyVersion === STORAGE_RETENTION_POLICY_VERSION
       && [priorityOwners, selectedOwners, taskArtifactOwners].some(ids => JSON.stringify(prior) === JSON.stringify(ids));
+    const installedSubset = historicalRegistry
+      && JSON.stringify(ownerIds) === JSON.stringify(priorityOwners.slice(0, 3));
     const knownUpgrade = historicalUpgrade || selectedAppend;
     if (TERMINAL.has(parent.status) || parent.metadata.version !== STORAGE_RETENTION_VERSION
         || ![undefined, 1, 2, 3, STORAGE_RETENTION_POLICY_VERSION].includes(parent.metadata.policyVersion)
@@ -222,11 +224,11 @@ export class StorageRetentionService {
     let state = bounded(parent.metadata);
     if (historicalUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
     else if (selectedAppend) state.ownerIds = ownerIds;
-    if (installedSubset && !approved && !state.retainedHistoricalPending) {
+    if (historicalRegistry && (installedSubset || !ownerListChanged) && !approved && state.retainedHistoricalPending === undefined) {
       state.retainedHistoricalPending = state.pending.map(record => record.operationId);
     }
     const retained = new Set(state.retainedHistoricalPending ?? []);
-    const activePending = () => state.pending.filter(record => !retained.has(record.operationId));
+    const canContinue = record => !retained.has(record.operationId) && (!installedSubset || ownerIds.includes(record.owner));
     state.policyVersion = STORAGE_RETENTION_POLICY_VERSION;
     const cycle = `${context.releaseId}:${Math.floor(this.now().getTime() / this.intervalMs)}`;
     if (!approved && state.cycle !== cycle) Object.assign(state, { cycle, ownerIndex: 0, cursor: null, summary: summary() });
@@ -263,7 +265,7 @@ export class StorageRetentionService {
         const admission = await this.readContext();
         if (!admission?.ready || admission.isolated || admission.busy || admission.releaseId !== context.releaseId
             || (this.#closed || this.isStopping())) return false;
-        if (activePending().length >= 8 && !state.pending.some(p => p.operationId === step.child?.operationId)) {
+        if (state.pending.filter(canContinue).length >= 8 && !state.pending.some(p => p.operationId === step.child?.operationId)) {
           account({ status: "retained", reason: "pending-owner-budget" }); return true;
         }
         let child = step.child ?? await this.#create(lease, { kind: KIND, ...SCOPE, threadId: step.prepared.scope,
@@ -333,8 +335,7 @@ export class StorageRetentionService {
     }
     // One uncertain resource cannot starve all other artifact owners. Its SAME
     // original operation is reconciled; it is never submitted as a fresh effect.
-    const nextPending = state.pending.findIndex(record => !retained.has(record.operationId)
-      && (!installedSubset || ownerIds.includes(record.owner)));
+    const nextPending = state.pending.findIndex(canContinue);
     if (nextPending >= 0 && used < this.maxUnits && !(this.#closed || this.isStopping())) {
       const [record] = state.pending.splice(nextPending, 1);
       state.pending.push(record);
