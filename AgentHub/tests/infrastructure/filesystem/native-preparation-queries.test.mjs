@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { assertNativeTaskHistories } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
+import { interstreamAuditContentHash } from "../../../src/domain/interstream-message.mjs";
 import { readNativeUpstreamAdoptions } from "../../../src/infrastructure/filesystem/native-upstream-adoption.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
 import { assertInstalledLocalSourceBaseline } from "../../../src/infrastructure/filesystem/local-source-baseline.mjs";
@@ -101,6 +102,41 @@ test("history uses one metadata diff and retains equal-base object validation an
   const missing = "a".repeat(40);
   await assert.rejects(assertNativeTaskHistories({ git: f.git, baseCommit: missing,
     tasks: [{ taskId: "missing", baseCommit: missing, resultCommit: missing }] }), /main-based result/u);
+});
+
+test("absorbed source excludes only its proven exact public history", async t => {
+  const f = await fixture(t);
+  const tree = await f.git(["rev-parse", `${f.result}^{tree}`]);
+  const commit = (name, ...parents) => f.git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", tree, ...parents.flatMap(parent => ["-p", parent]), "-m", name]);
+  const published = await commit("public merge", f.base, f.result);
+  const source = await commit("saved source", published);
+  const survivor = await commit("surviving Task", published);
+  const foreign = await commit("unselected side", f.base);
+  const unpublished = await commit("unpublished source merge", source, foreign);
+  await f.git(["update-ref", "refs/heads/unpublished", unpublished]);
+
+  const requestId = "saved-source-executor-handoff";
+  const origin = { workspaceId: "workspace", streamId: "source-stream", provider: "codex",
+    sourceThreadId: "source-thread", requestId };
+  const check = async (sourceCommit, historyAuthority) => {
+    const absorptionCommit = await commit("exact absorption", survivor, sourceCommit);
+    const text = JSON.stringify({ version: 1, kind: "task-absorption-handoff-v1", workspaceId: origin.workspaceId,
+      sourceTaskId: "source", sourceTaskRevision: 1, survivorTaskId: "survivor", baseCommit: f.base,
+      sourceCommit, sourceTree: tree, survivorParentCommit: survivor, absorptionCommit, saved: true, stopped: true });
+    const nativeAbsorptionInput = { requestId, text, origin, contentHash: interstreamAuditContentHash(text, { origin }),
+      createdAtMs: 1, sourceTaskNumber: "HUB-source", sourceDescriptionSha256: "a".repeat(64) };
+    await assertNativeTaskHistories({ git: f.git, baseCommit: f.base, historyAuthority, tasks: [{
+      taskId: "survivor", baseCommit: f.base, resultCommit: absorptionCommit, nativeAbsorptionInput,
+    }] });
+  };
+
+  const dev = await commit("dev containing the public merge", published, unpublished);
+  await assert.rejects(check(source, { bases: [dev], metadataBases: [published] }), /explicit historical migration/u);
+  await assert.rejects(check(unpublished, { bases: [dev], publishedHistoryBase: published }), /explicit historical migration/u);
+  await assert.rejects(check(unpublished, { bases: [dev], publishedHistoryBase: "refs/heads/unpublished" }),
+    /published history base is not an exact commit/u);
+  await check(source, { bases: [dev], metadataBases: [published], publishedHistoryBase: published });
 });
 
 for (const directory of ["CHANGELOG.md", "package.json", "package-lock.json"]) {

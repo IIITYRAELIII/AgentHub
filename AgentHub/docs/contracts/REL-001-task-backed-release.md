@@ -174,7 +174,10 @@ multiple-base/publication policy from canceled work is included.
 ## Native content and conflict preservation
 
 Task composition includes only the exact selected results and their supported
-dependency/absorption authority. Foreign/unselected merge sides remain refused.
+dependency/absorption authority. The absorbed source must have linear history
+outside the agreed base and the exact PUBLIC commit verified by the owning
+Test or Await operation. The dev head, local carry and arbitrary refs supply no
+publication authority. Foreign/unselected merge sides remain refused.
 Every actual ordered merge parent, automatic tree, resolution binding and
 selected result is checked. Normal issued resolution continuation stays within
 the original native owner namespace and finite lock ownership; unresolved

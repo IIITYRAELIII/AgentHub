@@ -4476,6 +4476,7 @@ export class TaskGitWorkspaceService {
     const baselineBases = baseline ? [...new Set([baseline.compositionBaseCommit ?? baseline.sourceBaseCommit,
       ...(baseline.ownGitPublication ? [baseline.ownGitPublication.commit] : [])])] : [];
     return { binding, bases: [dev.headCommit, ...baselineBases],
+      publishedHistoryBase: baseline?.publishedBaseCommit ?? publishedMetadata?.commit,
       metadataBases: [...baselineBases, ...(publishedMetadata ? [publishedMetadata.commit] : [])], adoptions };
   }
 

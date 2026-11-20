@@ -193,8 +193,16 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
           || String(await git(["rev-parse", `${d.sourceCommit}^{tree}`])) !== d.sourceTree) {
         throw failure(`Task ${task.taskId} absorbed history differs from its accepted durable proof`);
       }
+      // The owner pins PUBLIC separately from dev and other history exclusions.
+      const publishedHistoryBase = historyAuthority?.publishedHistoryBase;
+      if (publishedHistoryBase != null
+          && (typeof publishedHistoryBase !== "string" || !/^[a-f0-9]{40}$/u.test(publishedHistoryBase))) {
+        throw failure("Absorbed source published history base is not an exact commit");
+      }
+      const publishedBoundary = publishedHistoryBase && publishedHistoryBase !== baseCommit
+        ? [`^${publishedHistoryBase}`] : [];
       const sourceRows = String(await git(["rev-list", "--first-parent", "--parents",
-        d.sourceCommit, `^${baseCommit}`])).split(/\r?\n/u).filter(Boolean).map(row => row.split(" "));
+        d.sourceCommit, `^${baseCommit}`, ...publishedBoundary])).split(/\r?\n/u).filter(Boolean).map(row => row.split(" "));
       if (sourceRows.some(row => row.length !== 2)
           || await maybe(git, ["merge-base", "--is-ancestor", d.baseCommit, d.sourceCommit]) === null) {
         throw failure(`Task ${task.taskId} absorbed source requires explicit historical migration`);

@@ -952,7 +952,7 @@ export class TaskIntegrationGitService {
       const publicBases = [...new Set([verified.provenance.compositionBaseCommit ?? verified.provenance.sourceBaseCommit,
         ...(verified.provenance.compositionBaseCommit ? [verified.provenance.publishedBaseCommit] : []),
         ...(verified.provenance.ownGitPublication ? [verified.provenance.ownGitPublication.commit] : [])])];
-      return { bases: publicBases,
+      return { bases: publicBases, publishedHistoryBase: verified.provenance.publishedBaseCommit,
         metadataBases: verified.provenance.compositionBaseCommit ? publicBases : verified.metadataBases,
         ...(verified.changelogEntries ? { changelogEntries: verified.changelogEntries } : {}),
         adoptions: verified.adoptions ?? [] };
@@ -974,7 +974,8 @@ export class TaskIntegrationGitService {
           && JSON.stringify(publishedMetadata) !== JSON.stringify(expectedPublishedMetadata))) {
       throw new Error("Native candidate published metadata authority changed");
     }
-    return { bases: [publishedMetadata.commit], metadataBases: [publishedMetadata.commit], adoptions: [], publishedMetadata };
+    return { bases: [publishedMetadata.commit], publishedHistoryBase: publishedMetadata.commit,
+      metadataBases: [publishedMetadata.commit], adoptions: [], publishedMetadata };
     });
   }
 
