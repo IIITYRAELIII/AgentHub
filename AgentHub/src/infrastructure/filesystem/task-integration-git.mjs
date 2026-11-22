@@ -100,22 +100,24 @@ function samePath(left, right) {
 }
 
 async function dirtyState(root) {
-  const [unstaged, staged, listed] = await Promise.all([
-    runGit(["diff", "--name-only", "-z", "--"], { cwd: root }),
-    runGit(["diff", "--cached", "--name-only", "-z", "--"], { cwd: root }),
+  const [status, listed] = await Promise.all([
+    runGit(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+      "--ignore-submodules=none", "--no-renames"], { cwd: root }),
     runGit(["--no-optional-locks", "ls-files", "--stage", "--others", "--exclude-standard", "-t", "-z"],
       { cwd: root, rawOutput: true }),
   ]);
-  // Git tags distinguish untracked names from every tracked index stage, even
-  // when a name resembles an index record. Retain each stream's original order
-  // and text conversion; diff's independent rename/config semantics stay Git's.
+  // Retain Git's tagged index/untracked streams and exact fingerprint format.
   const others = [], entries = [];
   for (const record of listed.toString("utf8").split("\0").filter(Boolean)) {
     (record.startsWith("? ") ? others : entries).push(record.slice(2) + "\0");
   }
   const untracked = others.join("").trim(), indexEntries = entries.join("").trim();
-  const paths = [...new Set([unstaged, staged, untracked]
-    .flatMap((value) => value.split("\0").filter(Boolean)))].sort();
+  const changes = status || untracked ? await Promise.all([
+    runGit(["diff", "--name-only", "-z", "--"], { cwd: root }),
+    runGit(["diff", "--cached", "--name-only", "-z", "--"], { cwd: root }),
+  ]) : [];
+  const paths = [...new Set([...changes, untracked]
+    .flatMap(value => value.split("\0").filter(Boolean)))].sort();
   const files = [];
   for (const relativePath of paths) {
     const bytes = await readFile(path.join(root, relativePath)).catch((error) => {
