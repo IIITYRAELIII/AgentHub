@@ -109,6 +109,8 @@ availability. See ADR-0138.
   selection and proves custody is still live immediately before spawn.
   A freshly inspected recorded bundle can transfer that same live custody to
   selection after the complete recorded identity and feature checks succeed.
+  The Windows custody process reads its JSON request as explicit UTF-8 on
+  stdin so canonical paths and file names are independent of the console code page.
   Custody lasts until that exact owned App
   Server's process `close`, including initialize-to-first-tool. Release frees the
   old bundle for the external updater. No files are copied into another bundle,
