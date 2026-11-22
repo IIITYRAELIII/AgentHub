@@ -693,7 +693,8 @@ single-flight retry with capped exponential backoff; a bounded low-frequency
 pass retains eventual recovery after that fast budget or an enumeration failure.
 Startup terminal-recovery spans retain the original terminal command identity
 and include the startup trace ID so their queue and projection time can be joined
-to the pre-Ready stage. A current journal record with retained time or usage is
+to the pre-Ready stage. The legacy migration loop has one separate span under
+that startup ID. A current journal record with retained time or usage is
 not rewritten merely because an older terminal payload omitted those fields.
 Usage-history aggregation and pricing/image-estimate metadata scans also execute
 in that existing worker. After legacy-read readiness is established, statistics

@@ -87,6 +87,43 @@ function normalizeImageGenerationCount(value, { estimatedCredits = 0, estimateKi
   return Math.max(0, Math.round(normalizeEstimatedCredits(estimatedCredits) / IMAGE_GENERATION_ESTIMATE_CREDITS));
 }
 
+function normalizedLedgerAccounting({ usage, usageReported, estimatedCredits, estimateKind, imageGenerationCount }) {
+  const credits = normalizeEstimatedCredits(estimatedCredits);
+  const kind = String(estimateKind ?? "").trim();
+  return {
+    usage: normalizeTokenUsage(usage),
+    usageReported: usageReported === true,
+    estimatedCredits: credits,
+    estimateKind: kind,
+    imageGenerationCount: normalizeImageGenerationCount(imageGenerationCount, {
+      estimatedCredits: credits,
+      estimateKind: kind,
+    }),
+  };
+}
+
+function mergeLedgerAccounting(existing, incoming) {
+  if (incoming.usageReported || !existing.usageReported) {
+    existing.usage = incoming.usage;
+    existing.usageReported = incoming.usageReported;
+  }
+  if (incoming.estimatedCredits > 0) {
+    existing.estimatedCredits = incoming.estimatedCredits;
+    existing.estimateKind = incoming.estimateKind;
+  }
+  if (incoming.imageGenerationCount > 0) existing.imageGenerationCount = incoming.imageGenerationCount;
+  return existing;
+}
+
+export function journalAccountingCoversTerminal(record, completion) {
+  const merged = mergeLedgerAccounting({ ...record }, normalizedLedgerAccounting(completion));
+  return record.usageReported === merged.usageReported
+    && JSON.stringify(normalizeTokenUsage(record.usage)) === JSON.stringify(normalizeTokenUsage(merged.usage))
+    && (Number(record.estimatedCredits) || 0) === (Number(merged.estimatedCredits) || 0)
+    && (record.estimateKind ?? "") === (merged.estimateKind ?? "")
+    && (Number(record.imageGenerationCount) || 0) === (Number(merged.imageGenerationCount) || 0);
+}
+
 function effectiveEstimatedCredits(record) {
   return String(record?.estimateKind ?? "").trim() === "imagegen-default"
     ? 0
@@ -3110,8 +3147,6 @@ export function incomingLedgerRecord({
     accountKey: "", accountLabel: "", accountType: "", accountPlan: "",
     accountAttribution: "unknown",
   } : { account, accountKey, accountAttribution });
-  const normalizedEstimatedCredits = normalizeEstimatedCredits(estimatedCredits);
-  const normalizedEstimateKind = String(estimateKind ?? "").trim();
   const normalizedClientUserMessageId = normalizeInterstreamClientUserMessageId(clientUserMessageId);
   const suppliedMessageOrigin = normalizeInterstreamOrigin(messageOrigin);
   const normalizedMessageOrigin = suppliedMessageOrigin?.requestId
@@ -3121,14 +3156,7 @@ export function incomingLedgerRecord({
   return {
     workLogId,
     projectRoot: normalizeProjectRoot(projectRoot),
-    usage: normalizeTokenUsage(usage),
-    usageReported: usageReported === true,
-    estimatedCredits: normalizedEstimatedCredits,
-    estimateKind: normalizedEstimateKind,
-    imageGenerationCount: normalizeImageGenerationCount(imageGenerationCount, {
-      estimatedCredits: normalizedEstimatedCredits,
-      estimateKind: normalizedEstimateKind,
-    }),
+    ...normalizedLedgerAccounting({ usage, usageReported, estimatedCredits, estimateKind, imageGenerationCount }),
     model: String(model ?? "").trim().toLowerCase(),
     serviceTier: serviceTier == null ? "" : normalizeServiceTier(serviceTier),
     pricingMetadataResolved: Boolean(String(model ?? "").trim() && serviceTier != null),
@@ -3185,15 +3213,7 @@ export function mergeLedgerRecord(existing, incoming) {
   const previousSyncContent = usageSyncContent(existing);
   const previousObservedAt = String(existing.observedAt ?? "");
   if (incoming.workLogId) existing.workLogId = incoming.workLogId;
-  if (incoming.usageReported || !existing.usageReported) {
-    existing.usage = incoming.usage;
-    existing.usageReported = incoming.usageReported;
-  }
-  if (incoming.estimatedCredits > 0) {
-    existing.estimatedCredits = incoming.estimatedCredits;
-    existing.estimateKind = incoming.estimateKind;
-  }
-  if (incoming.imageGenerationCount > 0) existing.imageGenerationCount = incoming.imageGenerationCount;
+  mergeLedgerAccounting(existing, incoming);
   existing.limitSamples = mergeUsageLimitSamples(existing.limitSamples, incoming.limitSamples);
   if (incoming.serviceUsageKind) {
     existing.accountKey = "";

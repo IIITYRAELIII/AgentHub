@@ -216,7 +216,9 @@ terminal.
   An older terminal payload can omit the completion time or carry no reported
   usage. Recovery keeps the valid time already stored for that exact journal turn
   and the journal's independently reported usage. The turn index and usage fact
-  must still match that journal record. Recovery persists the exact terminal
+  must still match that journal record. Explicit image counts and accounting
+  estimates must also be covered according to the same normalization and merge
+  rules used for a journal write. Recovery persists the exact terminal
   history and checks its current revision before saving and acknowledging the
   outbox. Terminal payloads retain their original time and usage evidence.
 - Transient SQLite busy/locked and journal-revision conflicts receive one
