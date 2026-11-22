@@ -213,6 +213,12 @@ terminal.
   An already-complete projection is acknowledged without rewriting richer
   display metadata or account attribution. Projection-only recovery never
   repeats the provider turn, command trace or Telegram delivery.
+  An older terminal payload can omit the completion time or carry no reported
+  usage. Recovery keeps the valid time already stored for that exact journal turn
+  and the journal's independently reported usage. The turn index and usage fact
+  must still match that journal record. Recovery persists the exact terminal
+  history and checks its current revision before saving and acknowledging the
+  outbox. Terminal payloads retain their original time and usage evidence.
 - Transient SQLite busy/locked and journal-revision conflicts receive one
   runtime-scoped, bounded single-flight retry with capped backoff. Conflict
   recovery re-reads the exact projection before another write. A retry of an

@@ -16,19 +16,32 @@ export function transientTurnProjectionFailure(error) {
     || code === "JOURNAL_PROJECTION_CONFLICT";
 }
 
-function projectionRecordMatches(status, completion, body) {
-  const record = status?.record;
-  if (!record || status.current !== true) return false;
+function projectionIdentityMatches(record, completion) {
+  if (!record) return false;
   return String(record.provider ?? "").trim().toLowerCase() === String(completion.provider ?? "").trim().toLowerCase()
     && String(record.threadId ?? "") === String(completion.threadId ?? "")
-    && String(record.turnId ?? "") === String(completion.turnId ?? "")
-    && record.usageReported === (completion.usageReported === true)
-    && JSON.stringify(normalizeTokenUsage(record.usage)) === JSON.stringify(normalizeTokenUsage(completion.usage))
+    && String(record.turnId ?? "") === String(completion.turnId ?? "");
+}
+
+function preservesReportedUsage(record, completion) {
+  return record?.usageReported === true && completion.usageReported !== true;
+}
+
+function projectionRecordMatches(status, completion, body) {
+  const record = status?.record;
+  if (status?.current !== true || !projectionIdentityMatches(record, completion)) return false;
+  // The journal retains independently reported usage over an unreported input.
+  // For a missing terminal timestamp it owns the already indexed completion time.
+  return (preservesReportedUsage(record, completion)
+    || (record.usageReported === (completion.usageReported === true)
+      && JSON.stringify(normalizeTokenUsage(record.usage)) === JSON.stringify(normalizeTokenUsage(completion.usage))))
     && String(record.status ?? "") === String(completion.status ?? "")
     && String(record.model ?? "").trim().toLowerCase() === String(completion.model ?? "").trim().toLowerCase()
     && normalizeServiceTier(record.serviceTier) === normalizeServiceTier(completion.serviceTier)
     && String(record.startedAt ?? "") === String(completion.startedAt ?? "")
-    && String(record.completedAt ?? "") === String(completion.completedAt ?? "")
+    && (completion.completedAt == null
+      ? Number.isFinite(Date.parse(record.completedAt))
+      : String(record.completedAt ?? "") === String(completion.completedAt))
     && String(record.body ?? "").trim() === String(body ?? "").trim();
 }
 
@@ -270,16 +283,18 @@ export class TurnEndDeliveryService {
     return { ...result, delivered: true };
   }
 
-  async deliverOutbox(item, { waitForProjection = null, projectionOnly = false } = {}) {
+  async deliverOutbox(item, { waitForProjection = null, projectionOnly = false, startupTraceId = null } = {}) {
     if (!item || !this.terminalCommits) return false;
     const key = turnEndKey(item);
     const deliveryKey = `${key}\0${item.terminalRevision}`;
     if (this.delivering.has(deliveryKey)) return false;
     this.delivering.add(deliveryKey);
     let claimed = null;
+    const measure = (stage, input, operation) => this.#measure(stage, input, operation,
+      startupTraceId ? { startupTraceId } : {});
     try {
       if ((item.channels?.projection?.state ?? item.state) === "pending") {
-        claimed = await this.#measure("terminal-claim", item, () => this.terminalCommits.claim(item));
+        claimed = await measure("terminal-claim", item, () => this.terminalCommits.claim(item));
         if (claimed) {
           const terminalRevision = claimed.terminalRevision;
           const completion = {
@@ -296,10 +311,13 @@ export class TurnEndDeliveryService {
           const notificationTitle = completion.message?.title
             || conciseTurnTitle(notificationBody, completion.status);
           let projection = this.readTurnProjection
-            ? await this.#measure("terminal-projection-readback", claimed, () => this.readTurnProjection(completion))
+            ? await measure("terminal-projection-readback", claimed, () => this.readTurnProjection(completion))
             : null;
-          if (!projectionRecordMatches(projection, completion, notificationBody)) {
-            await this.#measure("terminal-history-persist", claimed, async () => {
+          let journalCurrent = projectionRecordMatches(projection, completion, notificationBody);
+          // For a sparse terminal the journal proof alone does not cover the exact
+          // history revision, even if its display and accounting are already current.
+          if (!journalCurrent || completion.completedAt == null || preservesReportedUsage(projection?.record, completion)) {
+            await measure("terminal-history-persist", claimed, async () => {
               const historyProjection = await this.persistHistory(history, {
                 answer: notificationBody,
                 status: completion.status,
@@ -316,18 +334,32 @@ export class TurnEndDeliveryService {
             // the global journal index can stall. This is not an outbox ACK:
             // all projection checks below still own acknowledgement/recovery.
             if (typeof this.terminalCommits.get === "function") {
-              const latest = await this.#measure("terminal-revision-read", claimed,
+              const latest = await measure("terminal-revision-read", claimed,
                 () => this.terminalCommits.get(claimed));
               if (latest?.terminalRevision !== terminalRevision) return false;
             }
             this.rememberCompletion(completion, notificationBody);
+            if (journalCurrent) {
+              projection = await measure("terminal-projection-readback", claimed, () => this.readTurnProjection(completion));
+              journalCurrent = projectionRecordMatches(projection, completion, notificationBody);
+            }
+          }
+          if (!journalCurrent) {
             const matchingRecord = existingProjectionRecordMatches(projection, completion, notificationBody);
             const projectedCompletion = claimed.attempts > 1
               ? { ...completion, resolveAccount: false }
               : completion;
             if (!matchingRecord) {
-              await this.#measure("terminal-journal-project", claimed, async () => {
-                const journal = await this.projectTurn(projectedCompletion, {
+              // Reuse only prior journal time for this exact turn, never a value
+              // inferred from the current wall clock on every replay.
+              const record = projection?.record;
+              const journalCompletion = completion.completedAt == null
+                && projectionIdentityMatches(record, completion)
+                && Number.isFinite(Date.parse(record.completedAt))
+                ? { ...projectedCompletion, completedAt: record.completedAt }
+                : projectedCompletion;
+              await measure("terminal-journal-project", claimed, async () => {
+                const journal = await this.projectTurn(journalCompletion, {
                   title: notificationTitle,
                   body: notificationBody,
                   ...(this.flushTurnProjections ? { deferProjection: true } : {}),
@@ -336,22 +368,22 @@ export class TurnEndDeliveryService {
               });
             }
             if (this.ensureTurnUsageFact) {
-              await this.#measure("terminal-usage-fact", claimed,
+              await measure("terminal-usage-fact", claimed,
                 () => this.ensureTurnUsageFact(projectedCompletion));
             }
             let flushFailure = null;
             if (waitForProjection) {
-              const batchResult = await this.#measure("terminal-projection-batch-wait", claimed,
+              const batchResult = await measure("terminal-projection-batch-wait", claimed,
                 () => waitForProjection(projectedCompletion));
               flushFailure = batchResult?.error ?? null;
             } else if (this.flushTurnProjections) {
-              const flushed = await this.#measure("terminal-projection-flush", claimed,
+              const flushed = await measure("terminal-projection-flush", claimed,
                 () => this.flushTurnProjections([projectedCompletion]));
               if (!flushed || (flushed.projected !== true && flushed.reason !== "unchanged")
                 || flushed.projectionError) flushFailure = unconfirmedProjectionError(flushed);
             }
             projection = this.readTurnProjection
-              ? await this.#measure("terminal-projection-readback", claimed, () => this.readTurnProjection(projectedCompletion))
+              ? await measure("terminal-projection-readback", claimed, () => this.readTurnProjection(projectedCompletion))
               : null;
             if (this.readTurnProjection && !projectionRecordMatches(projection, projectedCompletion, notificationBody)) {
               if (flushFailure) throw flushFailure;
@@ -362,13 +394,13 @@ export class TurnEndDeliveryService {
             if (!this.readTurnProjection && flushFailure) throw flushFailure;
           }
           if (typeof this.terminalCommits.get === "function") {
-            const latest = await this.#measure("terminal-revision-read", claimed, () => this.terminalCommits.get(claimed));
+            const latest = await measure("terminal-revision-read", claimed, () => this.terminalCommits.get(claimed));
             if (latest?.terminalRevision !== terminalRevision) return false;
           }
           this.rememberCompletion(completion, notificationBody);
           this.legacy.markProjected(completion);
-          await this.#measure("terminal-state-save", completion, () => this.saveState());
-          const acknowledged = await this.#measure("terminal-outbox-ack", claimed, () => this.terminalCommits.acknowledge(claimed));
+          await measure("terminal-state-save", completion, () => this.saveState());
+          const acknowledged = await measure("terminal-outbox-ack", claimed, () => this.terminalCommits.acknowledge(claimed));
           if (waitForProjection && !acknowledged) return false;
           const commandId = String(history.clientUserMessageId ?? completion.clientUserMessageId ?? "").trim();
           if (!projectionOnly) {
@@ -389,12 +421,12 @@ export class TurnEndDeliveryService {
         }
       }
       const telegram = projectionOnly ? null
-        : await this.#measure("terminal-telegram-intent", claimed ?? item,
+        : await measure("terminal-telegram-intent", claimed ?? item,
           () => this.#materializeTelegramIntent(claimed ?? item));
       return { projection: Boolean(claimed), telegram };
     } catch (error) {
       if (claimed) {
-        await this.#measure("terminal-outbox-retry", claimed, () => this.terminalCommits.retry(claimed, error)).then(() => {
+        await measure("terminal-outbox-retry", claimed, () => this.terminalCommits.retry(claimed, error)).then(() => {
           if (transientTurnProjectionFailure(error)) this.#scheduleProjectionRetry(claimed.attempts);
         }).catch((retryError) => {
           this.logger.error(
@@ -468,9 +500,9 @@ export class TurnEndDeliveryService {
     });
   }
 
-  async retryPendingProjections({ recoverProjecting = false } = {}) {
+  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null } = {}) {
     if (this.#projectionDrain) return this.#projectionDrain;
-    const drain = this.#retryPendingProjections({ recoverProjecting })
+    const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId })
       .finally(() => {
         if (this.#projectionDrain === drain) this.#projectionDrain = null;
         if (this.#projectionRecoveryEnabled) {
@@ -481,9 +513,10 @@ export class TurnEndDeliveryService {
     return drain;
   }
 
-  async #retryPendingProjections({ recoverProjecting }) {
+  async #retryPendingProjections({ recoverProjecting, startupTraceId }) {
+    const trace = startupTraceId ? { startupTraceId } : {};
     if (this.terminalCommits && recoverProjecting && !this.recoveredOutbox) {
-      await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting());
+      await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
       this.recoveredOutbox = true;
     }
     const migratedOutbox = [];
@@ -515,16 +548,16 @@ export class TurnEndDeliveryService {
     const pending = [...new Map([
       ...migratedOutbox,
       ...await this.#measure("terminal-outbox-list", null,
-        () => this.terminalCommits.pendingProjections({ limit: 100 })),
+        () => this.terminalCommits.pendingProjections({ limit: 100 }), trace),
     ].map((item) => [`${turnEndKey(item)}\0${item.terminalRevision}`, item])).values()];
     if (this.flushTurnProjections) {
       for (let offset = 0; offset < pending.length; offset += 16) {
-        await this.#deliverProjectionBatch(pending.slice(offset, offset + 16));
+        await this.#deliverProjectionBatch(pending.slice(offset, offset + 16), startupTraceId);
       }
       return { processed: pending.length };
     }
     for (const item of pending) {
-      await this.deliverOutbox(item, { projectionOnly: true }).catch((error) => {
+      await this.deliverOutbox(item, { projectionOnly: true, startupTraceId }).catch((error) => {
         this.logger.error(
           `Cannot project terminal revision ${item.terminalRevision} for ${item.turnId}:`,
           error.message,
@@ -552,7 +585,7 @@ export class TurnEndDeliveryService {
     return { projection, telegram };
   }
 
-  async #deliverProjectionBatch(items) {
+  async #deliverProjectionBatch(items, startupTraceId) {
     const prepared = [];
     const deliveries = [];
     const staging = [];
@@ -561,6 +594,7 @@ export class TurnEndDeliveryService {
       const staged = new Promise((resolve) => { arrive = resolve; });
       const delivery = this.deliverOutbox(item, {
         projectionOnly: true,
+        startupTraceId,
         waitForProjection: (completion) => new Promise((resolve, reject) => {
           prepared.push({ index, completion, resolve, reject, delivery });
           arrive();
@@ -582,7 +616,8 @@ export class TurnEndDeliveryService {
     if (prepared.length) {
       try {
         const projection = await this.#measure("terminal-projection-batch-flush", prepared[0].completion,
-          () => this.flushTurnProjections(prepared.map((entry) => entry.completion)), { batchSize: prepared.length });
+          () => this.flushTurnProjections(prepared.map((entry) => entry.completion)),
+          { batchSize: prepared.length, ...(startupTraceId ? { startupTraceId } : {}) });
         if (!projection || (projection.projected !== true && projection.reason !== "unchanged")
           || projection.conflict || projection.projectionDeferred || projection.projectionError) {
           throw unconfirmedProjectionError(projection);

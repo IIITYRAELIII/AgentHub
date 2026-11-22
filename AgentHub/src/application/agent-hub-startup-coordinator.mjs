@@ -107,6 +107,7 @@ export class AgentHubStartupCoordinator {
       sqliteRecovery,
       acknowledgeSqliteRecovery,
       captureException,
+      startupTraceId,
       log,
       logError,
     });
@@ -234,7 +235,7 @@ export class AgentHubStartupCoordinator {
     else this.health.setCapability("telegram", { critical: false, state: "disabled" });
     this.health.startOperation("notifications");
     try {
-      await this.retryTerminalProjections();
+      await this.retryTerminalProjections({ startupTraceId: this.startupTraceId });
       if (this.telegramEnabled) await this.retryNotifications();
       this.health.completeOperation("notifications");
     } catch (error) {
@@ -406,7 +407,7 @@ export class AgentHubStartupCoordinator {
       ["provider", this.initializeProvider, "provider"],
       ["provider-metadata", this.backfillProviderMetadata],
       ["notifications", async () => {
-        await this.retryTerminalProjections();
+        await this.retryTerminalProjections({ startupTraceId: this.startupTraceId });
         if (this.telegramEnabled) await this.retryNotifications();
       }],
       ["background-jobs", this.restoreBackgroundJobs, "telegram"],
