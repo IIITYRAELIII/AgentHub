@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
@@ -24,6 +24,73 @@ async function plainRoot(root) {
 async function exclusive(file, bytes) {
   const h = await open(file, "wx");
   try { await h.writeFile(bytes); await h.sync(); } finally { await h.close(); }
+}
+
+function containedBy(root, file) {
+  const relative = path.relative(root, file);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+// Copy an existing installation only when creating its compatible input.
+// Keep the registered checkout writable and independent of the new input.
+export async function snapshotInstalledDependencies({ projectRoot, source, destination, limits, signal }) {
+  const root = await plainRoot(source);
+  const pending = [{ from: source, to: destination, lineage: [] }];
+  let entries = 0;
+  while (pending.length) {
+    signal?.throwIfAborted();
+    const { from, to, lineage, observed } = pending.pop();
+    if (lineage.some(parent => samePath(parent, from))) throw fail("Installed dependency directory contains a cycle");
+    const next = [...lineage, from];
+    const before = await lstat(from);
+    if (!before.isDirectory() || before.isSymbolicLink() || observed && !same(observed, physical(before))) {
+      throw fail("Installed dependency directory changed before reuse");
+    }
+    const names = await readdir(from);
+    if (names.length > limits.maxEntriesPerDirectory) throw fail("Installed dependency directory exceeds existing tree bound");
+    entries += names.length;
+    if (entries > limits.maxTotalDirectoryEntries) throw fail("Installed dependency tree exceeds existing tree bound");
+    await mkdir(to);
+    for (let offset = 0; offset < names.length; offset += FILE_BATCH_SIZE) {
+      signal?.throwIfAborted();
+      const batch = names.slice(offset, offset + FILE_BATCH_SIZE);
+      const outcomes = await Promise.allSettled(batch.map(async name => {
+        if (from === source && [MARKER, ".cache", ".agent-hub-task-dependencies-failure.json"].includes(name)) return;
+        const input = path.join(from, name);
+        const output = path.join(to, name);
+        const entry = await lstat(input);
+        let actual = input;
+        if (entry.isSymbolicLink()) {
+          const target = await readlink(input);
+          actual = await realpath(input);
+          if (!containedBy(projectRoot, actual)) throw fail("Installed dependency link escapes its checkout");
+          if (containedBy(source, actual) && !path.isAbsolute(target)
+              && containedBy(source, path.resolve(from, target))) {
+            await symlink(target, output);
+            return;
+          }
+        }
+        const item = entry.isSymbolicLink() ? await lstat(actual) : entry;
+        if (item.isDirectory()) {
+          pending.push({ from: actual, to: output, lineage: next, observed: physical(item) });
+          return;
+        }
+        if (!item.isFile()) throw fail("Installed dependency tree contains an unsupported file");
+        await copyFile(actual, output);
+        const after = await lstat(actual);
+        if (!same(physical(item), physical(after)) || item.size !== after.size
+            || item.mtimeMs !== after.mtimeMs || item.ctimeMs !== after.ctimeMs) {
+          throw fail("Installed dependency file changed while being reused");
+        }
+      }));
+      for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+    }
+    const after = await lstat(from);
+    if (!same(physical(before), physical(after)) || before.mtimeMs !== after.mtimeMs) {
+      throw fail("Installed dependency directory changed while being reused");
+    }
+  }
+  if (!same(root, await plainRoot(source))) throw fail("Installed dependency root changed while being reused");
 }
 async function inventory(root, limits, payloads = new Map()) {
   return measureTaskOperation("dependency-inventory", () => inventoryOwned(root, limits, payloads), { detail: true });
@@ -118,10 +185,21 @@ export async function attachTaskDependencyDirectories({ packageRoot, modules, fi
   const identity = await plainRoot(modules);
   const target = path.join(packageRoot, "node_modules");
   const sharedStorage = { kind: DIRECTORY_INPUT, modules, identity, fingerprint };
-  const packageDirectories = (await readdir(modules, { withFileTypes: true }))
-    .filter(entry => entry.isDirectory() && entry.name !== ".cache").map(entry => entry.name).sort();
+  const roots = new Map();
+  for (const entry of await readdir(modules, { withFileTypes: true })) {
+    if (entry.name === MARKER || entry.name === ".cache") continue;
+    const source = path.join(modules, entry.name);
+    const resolved = entry.isSymbolicLink() ? await realpath(source) : source;
+    const relative = path.relative(modules, resolved);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw fail("Dependency directory reference escapes its installed input");
+    }
+    const installed = entry.isSymbolicLink() ? await lstat(resolved) : entry;
+    if (!installed.isDirectory() && !installed.isFile()) throw fail("Dependency directory reference is unsupported");
+    roots.set(entry.name, { source: resolved, directory: installed.isDirectory() });
+  }
 
-  if (same(previous?.sharedStorage, sharedStorage) && await usableProjection(target, modules, packageDirectories)) {
+  if (same(previous?.sharedStorage, sharedStorage) && await usableProjection(target, roots)) {
     await assertCurrent();
     if (!same(identity, await plainRoot(modules))) throw fail("Dependency directory source changed");
     return { prepared: false, reused: true, sharedStorage };
@@ -134,9 +212,13 @@ export async function attachTaskDependencyDirectories({ packageRoot, modules, fi
   try {
     // Publish the private root once. npm can unlink these directory entries
     // without traversing a shared node_modules root, and .cache stays local.
-    for (const name of packageDirectories) {
-      const source = path.join(modules, name);
-      await symlink(source, path.join(staging, name), process.platform === "win32" ? "junction" : "dir");
+    for (const [name, { source, directory }] of roots) {
+      const destination = path.join(staging, name);
+      if (directory) {
+        await symlink(source, destination, process.platform === "win32" ? "junction" : "dir");
+      } else {
+        await copyFile(source, destination);
+      }
     }
     await exclusive(path.join(staging, MARKER), JSON.stringify({ lockfileSha256: fingerprint, sharedStorage }));
     if (!same(identity, await plainRoot(modules))) throw fail("Dependency directory source changed");
@@ -149,18 +231,25 @@ export async function attachTaskDependencyDirectories({ packageRoot, modules, fi
   }
 }
 
-async function usableProjection(target, modules, packageDirectories) {
+async function usableProjection(target, roots) {
   const entries = await readdir(target, { withFileTypes: true });
   const aliases = entries.filter(entry => entry.name !== MARKER && entry.name !== ".cache");
-  if (aliases.length !== packageDirectories.length || !aliases.every(entry => entry.isSymbolicLink())) return false;
-  const expected = new Set(packageDirectories);
-  const resolved = await Promise.all(aliases.map(async ({ name }) => {
-    if (!expected.has(name)) return false;
-    const source = await realpath(path.join(target, name)).catch(error => {
-      if (error.code === "ENOENT") return null;
+  if (aliases.length !== roots.size) return false;
+  const resolved = await Promise.all(aliases.map(async entry => {
+    const root = roots.get(entry.name);
+    if (!root) return false;
+    const alias = path.join(target, entry.name);
+    try {
+      if (root.directory) return entry.isSymbolicLink() && samePath(await realpath(alias), root.source);
+      if (!entry.isFile()) return false;
+      const [actual, source] = await Promise.all([lstat(alias), lstat(root.source)]);
+      if (actual.size !== source.size) return false;
+      const [actualBytes, sourceBytes] = await Promise.all([readFile(alias), readFile(root.source)]);
+      return actualBytes.equals(sourceBytes);
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
       throw error;
-    });
-    return samePath(source, path.join(modules, name));
+    }
   }));
   return resolved.every(Boolean);
 }
@@ -181,6 +270,9 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       await assertSourceContext();
       if (!(await readFile(path.join(packageRoot, "package.json"))).equals(manifestContent)
           || !(await readFile(path.join(packageRoot, "package-lock.json"))).equals(lockfileContent)) throw fail("Task dependency inputs changed");
+      await assertOwners();
+      lease?.signal?.throwIfAborted();
+      sharedLease.signal?.throwIfAborted();
     };
     await assertCurrent();
     const parent = path.dirname(root); await mkdir(parent, { recursive: true }); await plainRoot(parent);
@@ -197,9 +289,11 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       // and mutable .cache; package/bin aliases retain their relative layout.
       for (const file of content.files) if (!file.target) await chmod(path.join(modules, file.path), 0o444);
       const marker = await readFile(path.join(modules, MARKER));
-      await exclusive(slotFile, JSON.stringify({ fingerprint, root: await plainRoot(root),
+      const installed = { fingerprint, root: await plainRoot(root),
         modules: await plainRoot(modules), manifestSha256: digest(manifestContent), lockSha256: digest(lockfileContent),
-        markerSha256: digest(marker), content }));
+        markerSha256: digest(marker), content };
+      await assertCurrent();
+      await exclusive(slotFile, JSON.stringify(installed));
     }
     if (await missing(slotFile)) throw fail("Unfinished dependency input requires its original owning recovery; retained");
     const slot = JSON.parse(await readFile(slotFile));

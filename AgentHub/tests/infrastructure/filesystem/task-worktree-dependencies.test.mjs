@@ -5,6 +5,7 @@ import {
   mkdtemp,
   open as fsOpen,
   readFile,
+  readdir,
   realpath,
   rename as fsRename,
   rm,
@@ -1010,7 +1011,7 @@ test("compatible Task dependency inputs install once and own local cache without
     compatibleInstalls: 1, copiedPackageBytes: 0, sharedPayloadLinks: 3, changedInputInstalls: 1 }));
 });
 
-test("ensure uses packages already installed in main with a private npm and cache directory", async context => {
+test("ensure reuses installed main without npm and holds that version after main is replaced", async context => {
   const parent = await mkdtemp(path.join(os.tmpdir(), "hub-main-deps-"));
   context.after(() => rmTree(parent));
   const main = path.join(parent, "main");
@@ -1021,34 +1022,94 @@ test("ensure uses packages already installed in main with a private npm and cach
   };
   await writeNpmProject(main, project);
   await writeNpmProject(task, project);
-  const taskLockPath = path.join(task, "package-lock.json");
-  const taskManifestPath = path.join(task, "package.json");
-  const taskManifest = JSON.parse(await readFile(taskManifestPath, "utf8"));
-  const taskLock = JSON.parse(await readFile(taskLockPath, "utf8"));
-  await writeFile(taskManifestPath, JSON.stringify({ ...taskManifest, version: "2.0.0" }));
-  await writeFile(taskLockPath, JSON.stringify({ ...taskLock, version: "2.0.0",
-    packages: { ...taskLock.packages, "": { ...taskLock.packages[""], version: "2.0.0" } } }));
   await materializeLockedState(main);
   await mkdir(path.join(main, "node_modules/.cache"));
   await writeFile(path.join(main, "node_modules/.cache/keep"), "main cache");
-  await writeFile(path.join(main, "node_modules/tiny/payload.bin"), "from main");
+  await writeFile(path.join(main, "node_modules/tiny/payload.bin"), "1.0.0");
+  const retainedPackage = path.join(main, "retained-packages", "tiny");
+  await mkdir(path.dirname(retainedPackage));
+  await fsRename(path.join(main, "node_modules/tiny"), retainedPackage);
+  await symlink(retainedPackage, path.join(main, "node_modules/tiny"), process.platform === "win32" ? "junction" : "dir");
   const events = [];
-  const inputs = { projectRoot: task, lockfiles: [path.join(task, "package-lock.json")],
-    mainProjectRoot: main, directoryReuse: true, verify: false,
-    runNpm: () => assert.fail("npm started for compatible main"),
-    sharedDependencies: () => assert.fail("shared slot requested for compatible main") };
+  const lease = { async assertOwned() {} };
+  const sharedDependencies = (key, run) => run({ root: path.join(parent, "inputs", key), lease, coveredLease: lease });
+  const inputs = { projectRoot: task, lockfiles: [path.join(task, "package-lock.json")], lease,
+    directoryReuse: true, verify: false, sharedDependencies,
+    resolveMainProjectRoot: async () => main,
+    runNpm: () => assert.fail("npm started despite the compatible installation in main") };
   const ensure = () => withTaskOperationTiming({
     operationId: "main-dependency-reuse", taskId: "task", record: event => events.push(event),
   }, () => prepareTaskWorktreeDependencies(inputs));
-  assert.equal((await ensure())[0].prepared, true);
+  const [first] = await ensure();
+  assert.equal(first.prepared, true);
+  assert.equal(events.filter(event => event.stage === "dependency-reuse-installed-main" && event.phase === "end").length, 1);
+  events.length = 0;
   assert.equal((await ensure())[0].prepared, false);
+  assert.equal(events.filter(event => event.stage === "dependency-reuse-installed-main").length, 0);
   assert.equal(events.filter(event => event.stage === "dependency-inventory").length, 0);
   assert.equal((await lstat(path.join(task, "node_modules"))).isSymbolicLink(), false);
-  assert.equal(await readFile(path.join(task, "node_modules/tiny/payload.bin"), "utf8"), "from main");
+  await fsRename(path.join(main, "node_modules"), path.join(main, "replaced"));
+  await writeNpmProject(main, {
+    dependencies: { tiny: "2.0.0" },
+    packageEntries: { "node_modules/tiny": { version: "2.0.0" } },
+  });
+  await materializeLockedState(main);
+  await writeFile(path.join(main, "node_modules/tiny/payload.bin"), "2.0.0");
+  assert.equal(await readFile(path.join(task, "node_modules/tiny/payload.bin"), "utf8"), "1.0.0");
   await assert.rejects(readFile(path.join(task, "node_modules/.cache/keep")), { code: "ENOENT" });
   await rmTree(path.join(task, "node_modules/tiny"));
-  assert.equal(await readFile(path.join(main, "node_modules/tiny/payload.bin"), "utf8"), "from main");
+  assert.equal(await readFile(path.join(first.sharedStorage.modules, "tiny/payload.bin"), "utf8"), "1.0.0");
   assert.equal((await ensure())[0].prepared, true);
+});
+
+test("shared attachment checks ownership after its last source read", async context => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-late-source-"));
+  context.after(() => rmTree(root));
+  const seed = path.join(root, "seed");
+  const task = path.join(root, "task");
+  const project = { dependencies: { tiny: "1.0.0" },
+    packageEntries: { "node_modules/tiny": { version: "1.0.0" } } };
+  await writeNpmProject(seed, project);
+  await writeNpmProject(task, project);
+  let active = true;
+  const lease = { async assertOwned() { if (!active) throw new Error("owner lost in source read"); } };
+  const withOwner = (key, run) => run({ root: path.join(root, "inputs", key), lease, coveredLease: lease });
+  const [installed] = await prepareTaskWorktreeDependencies({
+    projectRoot: seed, lockfiles: [path.join(seed, "package-lock.json")], lease, sharedDependencies: withOwner,
+    runNpm: async (_, { cwd }) => materializeLockedState(cwd),
+  });
+  await assert.rejects(reuseTaskDependencyInputs({
+    packageRoot: task, fingerprint: installed.fingerprint, lease, withOwner, directoryReuse: true, verify: false,
+    manifestContent: await readFile(path.join(task, "package.json")),
+    lockfileContent: await readFile(path.join(task, "package-lock.json")),
+    prepare: () => assert.fail("compatible input is already installed"),
+    assertSourceContext: async () => {
+      const retained = path.join(task, ".agent-hub-dependency-retained");
+      const entries = await readdir(retained).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      if (entries.some(entry => entry.startsWith("attach-"))) active = false;
+    },
+  }), /owner lost in source read/u);
+  assert.equal(active, false);
+  await assert.rejects(lstat(path.join(task, "node_modules")), { code: "ENOENT" });
+});
+
+test("shared directory references include in-tree package aliases", async context => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), "hub-aliased-package-"));
+  context.after(() => rmTree(parent));
+  const packageRoot = path.join(parent, "task");
+  const modules = path.join(parent, "input", "node_modules");
+  const actual = path.join(modules, "packages", "tiny");
+  await mkdir(actual, { recursive: true });
+  await mkdir(packageRoot);
+  await writeFile(path.join(actual, "package.json"), '{"name":"tiny"}');
+  await symlink(actual, path.join(modules, "tiny"), process.platform === "win32" ? "junction" : "dir");
+  await attachTaskDependencyDirectories({
+    packageRoot, modules, fingerprint: "a".repeat(64), assertCurrent: async () => {},
+  });
+  assert.equal(await readFile(path.join(packageRoot, "node_modules/tiny/package.json"), "utf8"), '{"name":"tiny"}');
 });
 
 test("dependency directory references are never published after owner loss", async context => {
