@@ -1,6 +1,7 @@
 import { turnEndKey } from "./turn-end-notifications.mjs";
 import { conciseTurnTitle } from "./turn-title.mjs";
-import { normalizeServiceTier, normalizeTokenUsage } from "../domain/token-usage.mjs";
+import { normalizeServiceTier } from "../domain/token-usage.mjs";
+import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
 
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
@@ -32,9 +33,7 @@ function projectionRecordMatches(status, completion, body) {
   if (status?.current !== true || !projectionIdentityMatches(record, completion)) return false;
   // The journal retains independently reported usage over an unreported input.
   // For a missing terminal timestamp it owns the already indexed completion time.
-  return (preservesReportedUsage(record, completion)
-    || (record.usageReported === (completion.usageReported === true)
-      && JSON.stringify(normalizeTokenUsage(record.usage)) === JSON.stringify(normalizeTokenUsage(completion.usage))))
+  return journalAccountingCoversTerminal(record, completion)
     && String(record.status ?? "") === String(completion.status ?? "")
     && String(record.model ?? "").trim().toLowerCase() === String(completion.model ?? "").trim().toLowerCase()
     && normalizeServiceTier(record.serviceTier) === normalizeServiceTier(completion.serviceTier)
@@ -513,12 +512,7 @@ export class TurnEndDeliveryService {
     return drain;
   }
 
-  async #retryPendingProjections({ recoverProjecting, startupTraceId }) {
-    const trace = startupTraceId ? { startupTraceId } : {};
-    if (this.terminalCommits && recoverProjecting && !this.recoveredOutbox) {
-      await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
-      this.recoveredOutbox = true;
-    }
+  async #migrateLegacyProjections() {
     const migratedOutbox = [];
     for (const completion of this.legacy.values()) {
       const run = this.taskRuns.forEvent({
@@ -544,6 +538,24 @@ export class TurnEndDeliveryService {
         );
       });
     }
+    return migratedOutbox;
+  }
+
+  async #retryPendingProjections({ recoverProjecting, startupTraceId }) {
+    const trace = startupTraceId ? { startupTraceId } : {};
+    if (this.terminalCommits && recoverProjecting && !this.recoveredOutbox) {
+      await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
+      this.recoveredOutbox = true;
+    }
+    const migrate = () => this.#migrateLegacyProjections();
+    const migratedOutbox = startupTraceId && this.commandTrace?.measureBestEffort
+      ? await this.commandTrace.measureBestEffort({
+        commandId: `startup:${startupTraceId}`,
+        stage: "terminal-legacy-migration",
+        transport: "server-runtime",
+        metadata: trace,
+      }, migrate)
+      : await migrate();
     if (!this.terminalCommits) return { processed: 0 };
     const pending = [...new Map([
       ...migratedOutbox,

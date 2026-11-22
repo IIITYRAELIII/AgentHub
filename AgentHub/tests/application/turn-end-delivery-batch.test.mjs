@@ -407,13 +407,43 @@ test("canonical recovery preserves enriched partial success and does not infer a
   assert.equal((await runJournal.turnProjectionStatus(missing)).current, true);
   assert.equal(telegramDeliveries, 0);
 
+  const correction = await state.terminal.commit({
+    ...enriched,
+    completedAt: null,
+    usage: {},
+    usageReported: false,
+    imageGenerationCount: 2,
+    estimatedCredits: 4.5,
+    estimateKind: "terminal-estimate",
+  });
+  assert.equal(correction.outbox.state, "pending");
+  const prior = await runJournal.turnProjectionStatus(enriched);
+  assert.equal(prior.current, true);
+  assert.equal(Number(prior.record.imageGenerationCount) || 0, 0);
+  const claimedCorrection = await state.terminal.claim(correction.outbox);
+  await state.terminal.retry(claimedCorrection, new Error("Previous startup was interrupted"));
+  await state.service.retryPendingProjections();
+  const corrected = await runJournal.turnProjectionStatus(enriched);
+  assert.equal(corrected.current, true);
+  assert.deepEqual(corrected.record.usage, prior.record.usage);
+  for (const entry of [corrected.record, corrected.usageFact]) {
+    assert.equal(entry.completedAt, prior.record.completedAt);
+    assert.equal(entry.usageReported, true);
+    assert.equal(entry.usage.inputTokens, prior.record.usage.inputTokens);
+    assert.equal(entry.imageGenerationCount, 2);
+    assert.equal(entry.estimatedCredits, 4.5);
+    assert.equal(entry.estimateKind, "terminal-estimate");
+  }
+  assert.deepEqual(await state.terminal.pendingProjections(), []);
+  assert.equal((await state.terminal.get(enriched)).payload.completion.completedAt, null);
+
   const reader = new DatabaseSync(databaseFile, { readOnly: true });
   try {
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM journal_records WHERE thread_id = ?").get(base.threadId).count, 2);
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM usage_sync_events WHERE event_id LIKE 'usage:%'").get().count, 2);
     assert.equal(reader.prepare("SELECT input_tokens FROM usage_sync_events WHERE event_id LIKE 'usage:%' ORDER BY completed_ms LIMIT 1").get().input_tokens, 100);
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM journal_turn_index WHERE thread_id = ?").get(base.threadId).count, 2);
-    assert.equal(state.rows().filter((row) => row.state === "delivered").length, 2);
+    assert.equal(state.rows().filter((row) => row.state === "delivered").length, 3);
   } finally {
     reader.close();
     await usage.close();
@@ -518,6 +548,7 @@ test("cold recovery settles a sparse terminal page without rewriting already-cur
   assert.ok(retainedSpans.every((span) => span.stage !== "terminal-journal-project"));
   const startupSpans = await trace.service.readCommandTimeline(`startup:${startupTraceId}`);
   assert.ok(startupSpans.some((span) => span.stage === "startup-notifications" && span.outcome === "succeeded"));
+  assert.ok(startupSpans.some((span) => span.stage === "terminal-legacy-migration" && span.outcome === "succeeded"));
   const reopened = new TurnEndDeliveryService({
     terminalCommits: new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: state.root }) }),
     taskRuns: state.service.taskRuns, persistHistory: state.service.persistHistory,
