@@ -11,6 +11,7 @@ import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
 import { RunJournalService } from "../../src/application/run-journal-service.mjs";
 import { createWorkLogUsageStore } from "../../src/application/work-log-usage-store.mjs";
+import { createCommandTraceComposition } from "../../src/composition/command-trace-composition.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { WorkLogUsageRepository } from "../../src/infrastructure/persistence/work-log-usage-repository.mjs";
@@ -418,4 +419,109 @@ test("canonical recovery preserves enriched partial success and does not infer a
     await usage.close();
     journal.close();
   }
+});
+
+test("cold recovery settles a sparse terminal page without rewriting already-current journal rows", { timeout: 30_000 }, async (t) => {
+  let usage, database, trace;
+  t.after(async () => { await trace?.close(); await usage?.close(); database?.close(); });
+  const state = await fixture(t, 7);
+  const completions = state.completions.splice(0);
+  const databaseFile = path.join(state.root, "journal.sqlite");
+  database = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "local" });
+  usage = createWorkLogUsageStore({
+    ledgerFile: path.join(state.root, "retired.json"), databaseFile, defaultProjectRoot: state.root,
+    usageSyncStore: worker, usageSyncDeviceId: "local", usageSyncRuntimeHomeIds: { codex: "home" },
+    repositoryFactory: (options) => new WorkLogUsageRepository(options),
+  });
+  const journal = new RunJournalService({
+    usageStore: usage, defaultProjectRoot: state.root, projectionProjectRoots: [state.root],
+    findProject: (root) => ({ path: root }),
+  });
+  const retained = completions.slice(0, 5);
+  for (const entry of retained) {
+    await usage.recordAutomaticAndProject({ ...entry, title: "Retained title", body: entry.finalAnswer,
+      accountKey: "chatgpt:historical", accountAttribution: "exact", deferProjection: true });
+    await journal.ensureTurnUsageFact(entry);
+  }
+  await journal.flushTurnProjections(retained);
+  const before = await Promise.all(retained.map((entry) => journal.turnProjectionStatus(entry)));
+  assert.ok(before.every((entry) => entry.current));
+  const journalsWritten = [], usageChecked = [], historyWritten = [], flushed = [];
+  for (const [index, entry] of completions.entries()) {
+    const completion = index < 6 ? { ...entry, completedAt: null } : entry;
+    if (index === 0) Object.assign(completion, { usage: {}, usageReported: false });
+    const first = await state.terminal.commit({ ...completion, finalAnswer: "Previous partial terminal" });
+    const latest = await state.terminal.commit(completion);
+    assert.equal(latest.outbox.terminalRevision, first.outbox.terminalRevision + 1);
+    assert.ok(await state.terminal.claim(latest.outbox));
+  }
+  state.service.persistHistory = async (entry) => historyWritten.push([entry.turnId, entry.terminalRevision]);
+  state.service.projectTurn = async (entry, options) => {
+    journalsWritten.push(entry.turnId);
+    return journal.projectTurn(entry, options);
+  };
+  state.service.ensureTurnUsageFact = async (entry) => {
+    usageChecked.push(entry.turnId);
+    return journal.ensureTurnUsageFact(entry);
+  };
+  state.service.readTurnProjection = (entry) => journal.turnProjectionStatus(entry);
+  state.service.flushTurnProjections = async (entries) => {
+    flushed.push(entries.map((entry) => entry.turnId));
+    return journal.flushTurnProjections(entries);
+  };
+  const saveGate = gate(), saving = gate();
+  state.service.saveState = async () => { saving.resolve(); await saveGate.promise; };
+  trace = createCommandTraceComposition({ dataDir: state.root });
+  await trace.initialize();
+  state.service.commandTrace = trace.service;
+  const startupTraceId = "fixture-sparse-terminal-startup";
+  const health = createRuntimeHealth(), noop = async () => {};
+  const startup = new AgentHubStartupCoordinator({ telegramEnabled: false, health,
+    startMiniApp: noop, startDesktopControl: noop, startRuntimeCommand: noop, startHubMcp: noop,
+    sanitizeRollouts: noop, initializeProvider: noop, providerIsRunning: () => true,
+    retryTerminalProjections: (options) => state.service.retryPendingProjections({ ...options, recoverProjecting: true }),
+    retryNotifications: noop, restoreBackgroundJobs: noop, registerTelegramCommands: noop,
+    hasPendingRestart: () => true, finalizeRestart: noop, markReady: noop, startTimers: noop,
+    readyMessage: () => "", pollTelegram: noop, waitForever: noop, log() {}, logError() {},
+    startupTraceId, commandTrace: trace.service,
+  });
+  const started = performance.now();
+  const start = startup.start();
+  try {
+    await Promise.race([saving.promise, start.then(() => {
+      throw new Error("startup completed before its terminal persistence fence");
+    })]);
+    assert.equal(health.snapshot().ready, false);
+    assert.equal(state.rows().filter((row) => row.state === "delivered").length, 0);
+  } finally { saveGate.resolve(); await start; await startup.waitForBackgroundWork(); }
+  t.diagnostic(JSON.stringify({ recoveryMs: performance.now() - started,
+    journalWrites: journalsWritten.length, usageChecks: usageChecked.length, flushes: flushed.length,
+    pending: (await state.terminal.pendingProjections()).length }));
+  assert.equal(health.snapshot().ready, true);
+  assert.deepEqual(journalsWritten.sort(), ["turn-5", "turn-6"]);
+  assert.deepEqual(usageChecked.sort(), ["turn-5", "turn-6"]);
+  assert.deepEqual(flushed.flat().sort(), ["turn-5", "turn-6"]);
+  assert.deepEqual(historyWritten.sort(), completions.map((entry) => [entry.turnId, 2]));
+  assert.deepEqual(await state.terminal.pendingProjections(), []);
+  const after = await Promise.all(retained.map((entry) => journal.turnProjectionStatus(entry)));
+  assert.ok(after.every((entry) => entry.current));
+  assert.deepEqual(after.map((entry) => [entry.record, entry.recordRevision]),
+    before.map((entry) => [entry.record, entry.recordRevision]));
+  assert.equal((await state.terminal.get(retained[0])).payload.completion.completedAt, null);
+  assert.equal((await state.terminal.get(retained[0])).payload.completion.usageReported, false);
+  assert.equal((await journal.turnProjectionStatus(completions[5])).current, true);
+  assert.ok((await journal.turnProjectionStatus(completions[6])).current);
+  const retainedSpans = await trace.service.readCommandTimeline("terminal:codex:thread:turn-0");
+  assert.ok(retainedSpans.some((span) => span.stage === "terminal-outbox-ack" && span.outcome === "succeeded"));
+  assert.ok(retainedSpans.every((span) => span.metadata.startupTraceId === startupTraceId));
+  assert.ok(retainedSpans.every((span) => span.stage !== "terminal-journal-project"));
+  const startupSpans = await trace.service.readCommandTimeline(`startup:${startupTraceId}`);
+  assert.ok(startupSpans.some((span) => span.stage === "startup-notifications" && span.outcome === "succeeded"));
+  const reopened = new TurnEndDeliveryService({
+    terminalCommits: new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: state.root }) }),
+    taskRuns: state.service.taskRuns, persistHistory: state.service.persistHistory,
+  });
+  assert.deepEqual(await reopened.retryPendingProjections({ recoverProjecting: true }), { processed: 0 });
+  assert.equal(historyWritten.length, 7);
 });
