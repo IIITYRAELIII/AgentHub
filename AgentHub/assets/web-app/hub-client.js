@@ -3190,6 +3190,20 @@ function mergeNewestHistory(previous, newest) {
   ]);
 }
 
+// Keep the loaded ranges in history order. Pagination walks back from the
+// newest range, so an older retained page cannot hide a gap in front of it.
+function refreshHistoryRanges(previous, history, messages) {
+  const ranges = previous.filter(range => range.start < history.start);
+  const older = ranges.at(-1);
+  if (older && older.end >= history.start) {
+    ranges[ranges.length - 1] = { ...older, end: history.end,
+      messages: mergeNewestHistory(older.messages, messages) };
+  } else {
+    ranges.push({ start: history.start, end: history.end, nextBefore: history.nextBefore, messages });
+  }
+  return ranges;
+}
+
 function focusedHistoryMessages(focusedTurn) {
   if (!focusedTurn) return [];
   return historyMessages({
@@ -3208,8 +3222,10 @@ function displayedHistory(id, base = historyWindowByTask.get(id) ?? []) {
   return focused ? mergeNewestHistory(base, focused.messages) : base;
 }
 
-function setHistoryWindow(id, messages) {
+function displayHistoryRanges(id, ranges) {
+  const messages = ranges.length === 1 ? ranges[0].messages : ranges.flatMap(range => range.messages);
   const base = projectCanonicalMessages(messages);
+  if (ranges.length === 1) ranges[0].messages = base;
   historyWindowByTask.set(id, base);
   historyByTask.set(id, displayedHistory(id, base));
 }
@@ -3390,31 +3406,25 @@ function applyOpened(result, {
   const newest = historyMessages(history, retainsPinnedFocus ? null : result.focusedTurn);
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
-  const preserveOlder = (!result.focusedTurn || exactNavigation?.turnTarget)
-    && previousPage
-    && Number(previousPage.start) < Number(history.start);
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
-  const previousWindow = previousPage ? historyWindowByTask.get(id) : null;
-  setHistoryWindow(id, exactNavigation?.pinId && retainsPinnedFocus && previousWindow
-    ? previousWindow
-    : preserveOlder
-      ? mergeNewestHistory(previousWindow ?? [], newest)
-      : newest);
-  const liveBefore = liveCardsByTask.get(id) ?? null;
-  const liveCleared = clearDurablyCompletedLiveCard(id);
-  if (!retainsPinnedFocus || !previousPage || exactNavigation?.turnTarget) {
+  if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
+    historyByTask.set(id, displayedHistory(id));
+  } else {
+    const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [], history, newest);
+    displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
-      reusable: previousPage?.reusable === true && sameIdentity(previousPage.identity, history),
-      start: preserveOlder ? previousPage.start : history.start,
-      end: history.end,
+      reusable: previousPage?.reusable === true,
+      ranges,
       total: history.total,
       messageTotal: history.messageTotal,
-      nextBefore: preserveOlder ? previousPage.nextBefore : history.nextBefore,
+      nextBefore: ranges.at(-1).nextBefore,
       loading: !settleHistory && history.nextBefore != null,
       version: history.version ?? "",
     });
   }
+  const liveBefore = liveCardsByTask.get(id) ?? null;
+  const liveCleared = clearDurablyCompletedLiveCard(id);
   if (selectTask) rememberSelectedTaskId(id);
   if (!skipSnapshot && result?.snapshot?.notModified !== true) {
     try {
@@ -3796,17 +3806,14 @@ agentHub.on("task:select", ({ id }) => {
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
+      const knownFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
       const [selection, history] = await Promise.allSettled([
         control("select-task", taskOpenParams(identity, { clientTraceId: traceId, deferSnapshot: true })),
-        control("task-history", { ...identity, limit: 2, coldHistory: true, clientTraceId: traceId }).then(async (history) => {
+        control("task-history", { ...identity, limit: 30, coldHistory: true, clientTraceId: traceId,
+          ...(knownFinal && { knownFinal: { provider: knownFinal.provider, threadId: knownFinal.threadId,
+            turnId: knownFinal.turnId, revision: knownFinal.revision } }),
+        }).then((history) => {
           verifiedTaskHistory(history, identity);
-          const current = snapshotTask(lastSnapshot, id);
-          if (stillOpening() && history.nextBefore != null && (history.transportTruncated === true
-            || !historyContainsLatestAnswer(history, current, { expectedTurnId: current?.latestFinal?.turnId }))) {
-            history = verifiedTaskHistory(await control("task-history", {
-              ...identity, limit: 20, coldHistory: true, clientTraceId: traceId,
-            }), identity);
-          }
           if (stillOpening()) {
             const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
               responseSnapshotBaselines.get(history));
@@ -3828,7 +3835,7 @@ agentHub.on("task:select", ({ id }) => {
             const settle = () => {
               if (historyPageByTask.get(id) !== paintedPage || paintedPage?.version !== history.version) return;
               // Automatic older-page loading must not start during the first
-              // paint just because a two-turn viewport is underfilled.
+              // paint just because the initial viewport is underfilled.
               if (paintedPage.loading) {
                 paintedPage.loading = false;
                 syncHistoryPagination(id);
@@ -3951,7 +3958,7 @@ function enqueueTaskHistoryLoad(id, identity, {
             return control("task-history", {
               ...pending.identity,
               clientTraceId: pending.traceId,
-              limit: 20,
+              limit: 30,
               includeActive: true,
               refreshSource: pending.refreshSource,
               knownVersion: historyPageByTask.get(id)?.version ?? "",
@@ -4122,7 +4129,7 @@ agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
     const history = verifiedTaskHistory(await control("task-history", {
       ...identity,
       before: requestedBefore,
-      limit: 20,
+      limit: 30,
     }), identity);
     if (!currentHistoryRequest(request) || !sameIdentity(historyRequestIdentity(id), history)) {
       page.loading = false;
@@ -4148,18 +4155,26 @@ agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
     // A task switch can finish while the remote command was in flight.  Its
     // old result must not alter the pagination and scroll of the new task.
     if (historyPageByTask.get(id) !== page) return;
-    setHistoryWindow(
-      id,
-      prependOlderHistory(historyWindowByTask.get(id) ?? [], historyMessages(history)),
-    );
-    const nextBefore = Number(history.nextBefore);
+    const nextBefore = history.nextBefore;
+    const ranges = refreshHistoryRanges(page.ranges.slice(0, -1), {
+      ...history,
+      nextBefore: Number.isSafeInteger(nextBefore) && nextBefore >= 0 && nextBefore < requestedBefore
+        ? nextBefore : (returnedStart > 0 ? returnedStart : null),
+    }, historyMessages(history));
+    const newest = page.ranges.at(-1);
+    const loaded = ranges.at(-1);
+    if (loaded.end >= newest.start) {
+      loaded.end = newest.end;
+      loaded.messages = prependOlderHistory(newest.messages, loaded.messages);
+    } else if (newest.start < history.total) {
+      throw new Error("Agent Hub вернул не ту страницу истории. Повторите загрузку.");
+    }
+    displayHistoryRanges(id, ranges);
     Object.assign(page, {
-      start: history.start,
+      ranges,
       total: history.total,
       messageTotal: history.messageTotal,
-      nextBefore: Number.isSafeInteger(nextBefore) && nextBefore >= 0 && nextBefore < requestedBefore
-        ? nextBefore
-        : (returnedStart > 0 ? returnedStart : null),
+      nextBefore: loaded.nextBefore,
       loading: false,
     });
     syncHistoryPagination(id);
@@ -4437,7 +4452,7 @@ function sendUserMessage(request, frozenParams = null) {
           provider: result?.provider ?? identity?.provider,
           threadId: result.threadId,
         };
-        const opened = await control("open-task", taskOpenParams(identity, { limit: 20 }));
+        const opened = await control("open-task", taskOpenParams(identity, { limit: 30 }));
         applyOpened(opened);
         const route = window.AgentHubNavigationTabs.resolvedChatRoute(
           { history: identity },
@@ -6183,7 +6198,7 @@ document.addEventListener("click", (event) => {
       ?? openTask.closest("[data-work-log-thread-id]")?.dataset.workLogThreadId;
     void runNavigation(
       { provider, threadId },
-      () => control("open-task", taskOpenParams({ provider, threadId }, { limit: 20 })),
+      () => control("open-task", taskOpenParams({ provider, threadId }, { limit: 30 })),
       (opened) => {
         applyOpened(opened);
         document.querySelector("[data-view-button='chat']")?.click();
@@ -6229,7 +6244,7 @@ function openChatAtReadingPosition(identity, task = null) {
     if (first && first.turnId !== task.latestFinal?.turnId) {
       return { ...await loadPriorityTurn(identity, first), openingAnswer: first };
     }
-    const opened = await control("open-task", taskOpenParams(identity, { limit: 20 }));
+    const opened = await control("open-task", taskOpenParams(identity, { limit: 30 }));
     const id = taskId(identity.provider, identity.threadId, opened.history?.streamId);
     const answer = first ?? priorityOnOpen(snapshotTask(opened.snapshot, id));
     if (answer && opened.history && !answerTarget(historyMessages(opened.history), answer)) {
