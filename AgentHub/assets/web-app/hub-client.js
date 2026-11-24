@@ -1347,7 +1347,18 @@ function renderTaskMessagesNow(taskIdValue, {
 
 function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigation }) {
   const messages = reconciledMessages(taskIdValue);
-  if (exactNavigation) {
+  if (exactNavigation?.turnTarget) {
+    const final = exactNavigation.turnTarget;
+    const target = messages.findLast(message => message.provider === final.provider
+      && message.threadId === final.threadId && message.turnId === final.turnId
+      && message.role === "agent" && message.kind !== "subagent" && (!final.revision || Number(message.terminalRevision) === final.revision)
+      && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+        || (!message.phase && (!final.revision || ["completed", "failed", "cancelled"].includes(message.projectionState)))))
+      ?? (!final.revision && messages.find(message => message.turnId === final.turnId
+        && message.threadId === final.threadId && message.role === "user"));
+    if (target) agentHub.setMessagesForExactNavigation(taskIdValue, messages, { ...exactNavigation, itemId: target.itemId });
+    else agentHub.setMessagesPreservingScroll(taskIdValue, messages);
+  } else if (exactNavigation) {
     agentHub.setMessagesForExactNavigation(taskIdValue, messages, exactNavigation);
   } else if (preserveScroll) agentHub.setMessagesPreservingScroll(taskIdValue, messages);
   else agentHub.setMessages(taskIdValue, messages);
@@ -2029,6 +2040,21 @@ async function controlTransport(action, params = {}) {
 
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
 
+function readyFinal(task) {
+  const priority = task?.priorityFinal;
+  return priority && !readMarker.cursorCovers(priority,
+    confirmedReadCursorByThread.get(readMarker.threadIdentity(priority))) ? priority : task?.latestFinal;
+}
+
+function priorityOnOpen(task) {
+  return task?.unread && task.priorityFinal && readyFinal(task) === task.priorityFinal ? task.priorityFinal : null;
+}
+
+function loadPriorityTurn(identity, final) {
+  return control("open-turn", { ...identity, turnId: final.turnId,
+    turnThreadId: final.threadId, taskThreadId: final.threadId, limit: 20 });
+}
+
 function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
   const id = taskId(task.provider, task.threadId, task.streamId);
   const streamId = String(task.streamId ?? "").trim()
@@ -2094,6 +2120,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     providerStart: task.run?.providerStart ?? null,
     providerTurnTelemetry: task.providerTurnTelemetry ?? null,
     latestFinal: task.latestFinal ?? null,
+    readyFinal: readyFinal(task) ?? null,
     streamSettings: { ...(catalogStream?.settings ?? {}) },
     workspaceSettings: { ...(workspace?.settings ?? {}) },
     streamDeveloperRules: catalogStream?.developerRules ?? null,
@@ -2682,7 +2709,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     ]));
     for (const [id, entry] of acknowledgedFinalByTask) {
       const current = currentReadTasks.get(id);
-      const currentFinal = readMarker.finalIdentity(current?.latestFinal);
+      const currentFinal = readMarker.finalIdentity(readyFinal(current));
       if (current && String(current.provider ?? "").trim().toLowerCase() === String(entry.final.provider).trim().toLowerCase()
         && String(current.threadId ?? "").trim() === String(entry.final.threadId).trim()
         && (!currentFinal || currentFinal === entry.identity)) continue;
@@ -2998,6 +3025,9 @@ function focusedHistoryMessages(focusedTurn) {
 
 function displayedHistory(id, base = historyWindowByTask.get(id) ?? []) {
   const focused = focusedHistoryWindowByTask.get(id);
+  if (focused?.turnTarget && base.some(message => message.threadId === focused.turnTarget.threadId
+    && message.provider === focused.turnTarget.provider && message.turnId === focused.turnId
+    && message.role === "agent" && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision))) return base;
   return focused ? mergeNewestHistory(base, focused.messages) : base;
 }
 
@@ -3016,6 +3046,8 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     turnId: String(exactNavigation.turnId ?? ""),
     itemId: String(exactNavigation.itemId ?? ""),
     role: String(exactNavigation.role ?? ""),
+    ...(exactNavigation.turnTarget ? { turnTarget: exactNavigation.turnTarget } : {}),
+    ...(exactNavigation.priorityFinal ? { priorityFinal: exactNavigation.priorityFinal } : {}),
     messages: focusedHistoryMessages(result.focusedTurn),
   });
 }
@@ -3040,7 +3072,7 @@ function reconcileFocusedHistoryWindows(pins) {
   if (!Array.isArray(pins)) return [];
   const changed = [];
   for (const [id, focused] of focusedHistoryWindowByTask) {
-    if (pins.some((pin) => pinMatchesFocusedHistory(pin, focused))) continue;
+    if (focused.turnTarget || pins.some((pin) => pinMatchesFocusedHistory(pin, focused))) continue;
     if (clearFocusedHistoryWindow(id)) changed.push(id);
   }
   return changed;
@@ -3175,23 +3207,23 @@ function applyOpened(result, {
     if (page) page.version = history.version;
     return;
   }
-  const retainsPinnedFocus = Boolean(result.focusedTurn && exactNavigation?.pinId);
+  const retainsPinnedFocus = Boolean(result.focusedTurn && (exactNavigation?.pinId || exactNavigation?.turnTarget));
   const newest = historyMessages(history, retainsPinnedFocus ? null : result.focusedTurn);
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
-  const preserveOlder = !result.focusedTurn
+  const preserveOlder = (!result.focusedTurn || exactNavigation?.turnTarget)
     && previousPage
     && Number(previousPage.start) < Number(history.start);
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
   const previousWindow = previousPage ? historyWindowByTask.get(id) : null;
-  setHistoryWindow(id, retainsPinnedFocus && previousWindow
+  setHistoryWindow(id, exactNavigation?.pinId && retainsPinnedFocus && previousWindow
     ? previousWindow
     : preserveOlder
       ? mergeNewestHistory(previousWindow ?? [], newest)
       : newest);
   const liveBefore = liveCardsByTask.get(id) ?? null;
   const liveCleared = clearDurablyCompletedLiveCard(id);
-  if (!retainsPinnedFocus || !previousPage) {
+  if (!retainsPinnedFocus || !previousPage || exactNavigation?.turnTarget) {
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
       reusable: previousPage?.reusable === true && sameIdentity(previousPage.identity, history),
@@ -3290,26 +3322,35 @@ function readMarkerMetadata(id, final) {
 
 function displayedReadCard(id, final) {
   if (document.visibilityState !== "visible" || document.documentElement.dataset.view !== "chat"
-    || selectedTaskId !== id || focusedHistoryWindowByTask.has(id)) return null;
-  const current = snapshotTask(lastSnapshot, id)?.latestFinal;
+    || selectedTaskId !== id) return null;
+  const focused = focusedHistoryWindowByTask.get(id);
+  if (focused && !focused.priorityFinal) return null;
+  const selected = snapshotTask(lastSnapshot, id);
+  const current = readyFinal(selected);
   if (readMarker.finalIdentity(current) !== readMarker.finalIdentity(final)) return null;
   // Only canonical opened history proves the exact final, never snapshot arrival.
-  if (!displayedFinalAcknowledgement({ messages: historyWindowByTask.get(id), final,
+  if (!displayedFinalAcknowledgement({ messages: displayedHistory(id), final,
     selectedTaskId, taskId: id })) return null;
   const pane = document.querySelector("[data-chat-pane]");
   if (pane?.dataset.streamChatTaskId !== id || !pane.getClientRects().length) return null;
-  return [...pane.querySelectorAll("[data-role='agent'][data-turn-id]")].find((node) => (
+  const card = [...pane.querySelectorAll("[data-role='agent'][data-turn-id]")].findLast((node) => (
     node.dataset.provider === final.provider && node.dataset.threadId === final.threadId
     && node.dataset.turnId === final.turnId && Number(node.dataset.terminalRevision) === Number(final.revision)
     && node.getClientRects().length
   )) ?? null;
+  if (card && (focused?.priorityFinal || selected?.priorityFinal)) {
+    const viewport = document.querySelector("[data-chat-scroll]")?.getBoundingClientRect();
+    const rect = card.getBoundingClientRect();
+    if (!viewport || rect.top >= viewport.bottom || rect.bottom <= viewport.top) return null;
+  }
+  return card;
 }
 
 function projectReadReceipt(id, entry) {
   const current = snapshotTask(lastSnapshot, id);
   if (!current) return;
   const model = modelTask(current, lastSnapshot, selectedTaskId, selectedTaskId);
-  agentHub.patchTask(id, { unread: model.unread, status: model.status, statusLabel: model.statusLabel });
+  agentHub.patchTask(id, { unread: model.unread, readyFinal: model.readyFinal, status: model.status, statusLabel: model.statusLabel });
   commandTrace.afterPaint("ui-render", "read-marker-clear", entry.viewedAt, entry.commandId,
     readMarkerMetadata(id, entry.final), () => {
       if (readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal) !== entry.identity) {
@@ -3327,7 +3368,8 @@ function projectReadReceipt(id, entry) {
 
 async function acknowledgeTaskFinal(id, entry) {
   const final = entry.final;
-  const result = await control("mark-task-read", { final, streamId: id, clientTraceId: entry.commandId });
+  const result = await control("mark-task-read", { final, streamId: id, clientTraceId: entry.commandId,
+    ...(entry.scope ? { scope: entry.scope } : {}) });
   const confirmed = result?.marked === true
     && readMarker.finalIdentity(result.final) === entry.identity
     && readMarker.cursorCovers(entry.final, result);
@@ -3347,12 +3389,13 @@ async function acknowledgeTaskFinal(id, entry) {
 
 agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () => {
   const targets = (lastSnapshot?.tasks ?? []).filter(task => task.unread && task.latestFinal
-    && (!interstreamOnly || task.latestFinal.interstreamOnly)
+    && (!interstreamOnly || readyFinal(task)?.interstreamOnly)
     && !readMarker.cursorCovers(task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal))));
   const results = await Promise.allSettled(targets.map(task => {
     const final = task.latestFinal;
     return acknowledgeTaskFinal(taskId(task.provider, task.threadId, task.streamId), {
-      final, identity: readMarker.finalIdentity(final), commandId: commandTrace.newId(), viewedAt: commandTrace.now(),
+      final, scope: interstreamOnly ? "interstream" : "all", identity: readMarker.finalIdentity(final),
+      commandId: commandTrace.newId(), viewedAt: commandTrace.now(),
     });
   }));
   const failed = results.find(result => result.status === "rejected");
@@ -3361,7 +3404,7 @@ agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () 
 
 function considerDisplayedFinal(id) {
   const task = snapshotTask(lastSnapshot, id);
-  const final = task?.latestFinal;
+  const final = readyFinal(task);
   const identity = readMarker.finalIdentity(final);
   if (!identity || task.unread !== true || !displayedReadCard(id, final)
     || readMarker.cursorCovers(final, confirmedReadCursorByThread.get(readMarker.threadIdentity(final)))) return;
@@ -3394,6 +3437,10 @@ function considerDisplayedFinal(id) {
     });
   });
 }
+
+document.querySelector("[data-chat-scroll]")?.addEventListener("scroll", () => {
+  if (focusedHistoryWindowByTask.get(selectedTaskId)?.priorityFinal) considerDisplayedFinal(selectedTaskId);
+}, { passive: true });
 
 function cancelReadPaint(id, entry, render) {
   if (entry.paintFrame != null) window.cancelAnimationFrame(entry.paintFrame);
@@ -3501,6 +3548,9 @@ agentHub.on("task:select", ({ id }) => {
   pendingSelectionId = id;
   rememberSelectedTaskId(id);
   const page = historyPageByTask.get(id);
+  const task = snapshotTask(lastSnapshot, id);
+  const priority = priorityOnOpen(task);
+  if (focusedHistoryWindowByTask.get(id)?.turnTarget) clearFocusedHistoryWindow(id);
   const retained = page && sameIdentity(page.identity, identity)
     && historyWindowByTask.has(id) && !focusedHistoryWindowByTask.has(id);
   const traceId = commandTrace.newId();
@@ -3508,6 +3558,7 @@ agentHub.on("task:select", ({ id }) => {
   selectionTail = runNavigation(
     identity,
     async () => {
+      if (priority) return loadPriorityTurn(identity, priority);
       if (retained) {
         replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
         agentHub.selectTask(id);
@@ -3559,7 +3610,9 @@ agentHub.on("task:select", ({ id }) => {
         else applySnapshot(result.snapshot);
         if (result.openedEarly) agentHub.selectTask(id);
       }
-      else applyOpened(result);
+      else if (priority && result.focusedTurn?.turnId === priority.turnId) {
+        presentOpenedTurn(result, priority);
+      } else applyOpened(result);
       pendingSelectionId = "";
       const route = window.AgentHubNavigationTabs.resolvedChatRoute(result, identity);
       if (route.hash) replaceRoute(route.hash);
@@ -5737,17 +5790,27 @@ agentHub.on("context:compact", () => runAction(async () => {
   agentHub.toast(result?.message ?? "Свёртка контекста запущена");
   applySnapshot(await control("snapshot"));
 }));
-agentHub.on("turn:open", (params) => runNavigation(
-  { provider: params.provider, threadId: params.taskThreadId },
-  () => control("open-turn", { ...params, limit: 20 }),
-  (opened) => {
-    applyOpened(opened);
-    document.querySelector("[data-view-button='chat']")?.click();
-    replaceRoute("#/chat/"
-      + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
-      + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
-  },
-));
+function presentOpenedTurn(opened, priorityFinal = null) {
+  const turn = opened.focusedTurn;
+  const turnTarget = priorityFinal ?? { provider: turn.provider, threadId: focusedTurnTaskThreadId(turn), turnId: turn.turnId };
+  agentHub.showSelectedTask();
+  applyOpened(opened, { exactNavigation: { streamId: opened.history.streamId, turnId: turn.turnId,
+    turnTarget, ...(priorityFinal ? { priorityFinal } : {}) } });
+}
+
+function openJournalTurn(params) {
+  return runNavigation(
+    { provider: params.provider, threadId: params.taskThreadId },
+    () => control("open-turn", { ...params, limit: 20 }),
+    (opened) => {
+      presentOpenedTurn(opened);
+      replaceRoute("#/chat/"
+        + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
+        + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
+    },
+  );
+}
+agentHub.on("turn:open", openJournalTurn);
 
 document.addEventListener("click", (event) => {
   const openTask = event.target.closest("[data-open-task]");
@@ -5797,17 +5860,7 @@ document.addEventListener("click", (event) => {
     turnId: entry?.dataset.workLogTurnId,
     limit: 20,
   };
-  void runNavigation(
-    { provider: params.provider, threadId: params.taskThreadId },
-    () => control("open-turn", params),
-    (opened) => {
-      applyOpened(opened);
-      document.querySelector("[data-view-button='chat']")?.click();
-      replaceRoute("#/chat/"
-        + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
-        + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
-    },
-  );
+  void openJournalTurn(params);
 });
 
 async function openRoute() {
@@ -5831,10 +5884,11 @@ async function openRoute() {
         threadId: task.threadId,
         streamId: task.streamId,
       };
+      const priority = priorityOnOpen(task);
       const opened = await runNavigation(
         identity,
-        () => control("open-task", taskOpenParams(identity, { limit: 20 })),
-        applyOpened,
+        () => priority ? loadPriorityTurn(identity, priority) : control("open-task", taskOpenParams(identity, { limit: 20 })),
+        result => priority ? presentOpenedTurn(result, priority) : applyOpened(result),
       );
       return Boolean(opened);
     }
@@ -5865,7 +5919,7 @@ async function openRoute() {
     const opened = await runNavigation(
       { provider: params.provider, threadId: params.taskThreadId },
       () => control("open-turn", params),
-      applyOpened,
+      presentOpenedTurn,
     );
     if (!opened) return false;
   } else {

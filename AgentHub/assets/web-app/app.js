@@ -3721,6 +3721,7 @@ function setView(view, { persist = true, activate = true } = {}) {
 
 function setViewContent(view, { persist = true, activate = true } = {}) {
   const next = navigationTabs.isStandaloneNavigationTab(view) ? view : "chat";
+  const enteringChat = next === "chat" && root.dataset.view !== "chat";
   root.dataset.view = next;
   for (const button of document.querySelectorAll("[data-view-button]")) {
     button.setAttribute("aria-pressed", String(button.dataset.viewButton === next));
@@ -3742,6 +3743,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   syncMobileNav();
   if (activate) activateView(next);
   if (persist) persistNavigationTab();
+  if (enteringChat) chatScrollControllers.get(chatScroll)?.pinNow();
   if (next === "chat") scheduleUnderfilledHistoryLoad();
 }
 
@@ -4156,7 +4158,7 @@ function streamEffectAttributes(tasks) {
   const ready = tasks.filter(task => task?.unread);
   return {
     "data-interstream-run": active.length && active.every(task => task.interstreamRun) ? "" : null,
-    "data-interstream-ready": ready.length && ready.every(task => task.latestFinal?.interstreamOnly) ? "" : null,
+    "data-interstream-ready": ready.length && ready.every(task => (task.readyFinal ?? task.latestFinal)?.interstreamOnly) ? "" : null,
     "data-open-question": tasks.some(task => task?.openQuestion) ? "" : null,
   };
 }
@@ -5766,6 +5768,11 @@ function selectTaskFromUi(id, {
   preservePane = false,
 } = {}) {
   if (!id) return;
+  const target = state.tasks.find(task => task.id === id);
+  if (target?.unread && target.readyFinal && target.readyFinal.turnId !== target.latestFinal?.turnId) {
+    emit("task:select", { id });
+    return;
+  }
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
@@ -5781,6 +5788,7 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
+  chatScrollControllers.get(chatScroll)?.pinNow();
   emit("task:select", { id });
 }
 
@@ -6610,6 +6618,15 @@ function captureChatAnchor() {
   };
 }
 
+function afterCurrentChatLayout(apply) {
+  const owner = chatLog.dataset.messageOwnerKey;
+  const controller = chatScrollControllers.get(chatScroll);
+  const generation = controller?.animationGeneration;
+  window.requestAnimationFrame(() => {
+    if (chatLog.dataset.messageOwnerKey === owner && controller?.animationGeneration === generation) apply();
+  });
+}
+
 function restoreChatAnchor(anchor) {
   if (!anchor) return;
   const message = [...chatLog.querySelectorAll("[data-message-id]")]
@@ -6620,7 +6637,7 @@ function restoreChatAnchor(anchor) {
       chatScroll.scrollTop = anchor.scrollTop + addedHeight;
     };
     applyFallback();
-    window.requestAnimationFrame(applyFallback);
+    afterCurrentChatLayout(applyFallback);
     return;
   }
   const apply = () => {
@@ -6628,7 +6645,7 @@ function restoreChatAnchor(anchor) {
     chatScroll.scrollTop += message.getBoundingClientRect().top - scrollTop - anchor.offset;
   };
   apply();
-  window.requestAnimationFrame(apply);
+  afterCurrentChatLayout(apply);
 }
 
 function restoreRetainedChatScroll(snapshot) {
@@ -6653,10 +6670,11 @@ function restoreRetainedChatScroll(snapshot) {
   window.requestAnimationFrame(apply);
 }
 
-function renderedMessageTarget({ turnId, itemId } = {}) {
+function renderedMessageTarget({ turnId, itemId, turnTarget } = {}) {
   return [...chatLog.querySelectorAll("[data-item-id]")].find((node) => (
     String(node.dataset.turnId ?? "") === String(turnId ?? "")
     && String(node.dataset.itemId ?? "") === String(itemId ?? "")
+    && (!turnTarget || (node.dataset.provider === turnTarget.provider && node.dataset.threadId === turnTarget.threadId))
   )) ?? null;
 }
 
@@ -6671,10 +6689,10 @@ function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   const navigationGeneration = scrollController?.beginExactNavigation();
   target.setAttribute("data-pin-highlight", "");
   target.tabIndex = -1;
-  target.scrollIntoView({ block: "center", behavior });
+  target.scrollIntoView({ block: identity.turnTarget ? "start" : "center", behavior });
   target.focus({ preventScroll: true });
   scrollController?.completeExactNavigation(navigationGeneration);
-  if (messagePinStatus) messagePinStatus.textContent = "Закреплённое сообщение показано";
+  if (!identity.turnTarget && messagePinStatus) messagePinStatus.textContent = "Закреплённое сообщение показано";
   window.setTimeout(() => target.removeAttribute("data-pin-highlight"), 4_000);
   return true;
 }
@@ -6987,7 +7005,7 @@ function renderMessagesContent({
     else if (anchor) restoreChatAnchor(anchor);
     else if (stickToBottom) pinChatToBottom();
     else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-    else window.requestAnimationFrame(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
+    else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
     scheduleUnderfilledHistoryLoad();
     return;
   }
@@ -7043,7 +7061,7 @@ function renderMessagesContent({
   }
   else if (stickToBottom) pinChatToBottom();
   else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-  else window.requestAnimationFrame(() => scrollController?.afterMutation(scrollSnapshot, {
+  else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, {
     preserveDistance: true,
     newItemsCount: newTailMessages,
   }));
@@ -11984,15 +12002,25 @@ const AgentHub = {
   },
   setMessagesForExactNavigation(taskId, messages, exactNavigation) {
     const next = Array.isArray(messages) ? messages.slice() : [];
+    let expanded = false;
+    if (exactNavigation.turnTarget) {
+      const index = next.findIndex(message => message.turnId === exactNavigation.turnId
+        && message.threadId === exactNavigation.turnTarget.threadId && message.itemId === exactNavigation.itemId);
+      const limit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+      if (index >= 0 && next.length - index > limit) {
+        state.messageRenderLimits.set(taskId, next.length - index);
+        expanded = true;
+      }
+    }
     const sameMessages = state.messages.has(taskId) && sameData(state.messages.get(taskId), next);
     const selectedSurfaceOwned = taskId === state.selectedId
       && String(chatLog.dataset.messageOwnerKey ?? "") === String(taskId ?? "");
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
-      if (sameMessages && selectedSurfaceOwned) {
+      if (sameMessages && selectedSurfaceOwned && !expanded) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        focusRenderedMessage(exactNavigation, { behavior: reducedMotion ? "auto" : "smooth" });
+        focusRenderedMessage(exactNavigation, { behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth" });
       } else {
         renderMessages({ exactNavigation });
       }

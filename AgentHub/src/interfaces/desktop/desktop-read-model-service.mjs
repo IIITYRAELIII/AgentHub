@@ -56,8 +56,7 @@ export class DesktopReadModelService {
     });
   }
 
-  latestFinal(entry) {
-    const lastMessage = this.lastTaskMessage(entry);
+  latestFinal(entry, lastMessage = this.lastTaskMessage(entry)) {
     const provider = String(entry?.provider ?? lastMessage?.provider ?? "").trim().toLowerCase();
     const threadId = String(entry?.threadId ?? lastMessage?.threadId ?? "").trim();
     const turnId = String(lastMessage?.turnId ?? "").trim();
@@ -79,7 +78,8 @@ export class DesktopReadModelService {
   }
 
   projectTask(task, accountId = "") {
-    const latestFinal = this.latestFinal(task);
+    const record = this.lastTaskMessage(task);
+    const latestFinal = this.latestFinal(task, record);
     const run = task?.run;
     const operation = this.projectedOperation(run, task?.context);
     const terminalAbsorbsRun = Boolean(
@@ -92,21 +92,21 @@ export class DesktopReadModelService {
     const cursor = latestFinal && typeof this.readStateStore.get === "function"
       ? this.readStateStore.get({ accountId, provider: latestFinal.provider, threadId: latestFinal.threadId })
       : null;
-    const unread = latestFinal ? this.hasUnread({
+    const isUnread = final => final && this.hasUnread({
       accountId,
-      provider: latestFinal.provider,
-      threadId: latestFinal.threadId,
-      answerAt: latestFinal.completedAt,
-      answerTurnId: latestFinal.turnId,
-      answerRevision: latestFinal.revision,
-      migrationGuard: latestFinal.migrationGuard,
-    }, cursor) : false;
+      provider: final.provider, threadId: final.threadId, answerAt: final.completedAt,
+      answerTurnId: final.turnId, answerRevision: final.revision, migrationGuard: final.migrationGuard,
+    }, cursor);
+    const unread = Boolean(isUnread(latestFinal));
+    const direct = unread && latestFinal.interstreamOnly && record.lastDirectFinal
+      ? this.latestFinal(task, record.lastDirectFinal) : null;
     return {
       ...task,
       running: userRunning,
       activityUnknown: task?.activityUnknown === true || (task?.running === true && operation.kind === "unknown"),
       lastAnswerRevision: latestFinal?.revision ?? null,
       latestFinal,
+      ...(isUnread(direct) ? { priorityFinal: direct } : {}),
       readCursor: cursor ? { answerAtMs: cursor.answerAtMs, answerTurnId: cursor.answerTurnId,
         answerRevision: cursor.answerRevision } : null,
       unread,
@@ -158,7 +158,9 @@ export class DesktopReadModelService {
     const task = this.commandTrace?.measureBestEffort
       ? await this.commandTrace.measureBestEffort({ commandId, stage: "read-final-resolve", transport: "server" }, resolve)
       : await resolve();
-    const current = task ? this.latestFinal(task) : null;
+    const projection = task ? this.projectTask(task, accountId) : null;
+    const current = params?.scope === "all" ? projection?.latestFinal
+      : projection?.priorityFinal ?? projection?.latestFinal;
     const recordDecision = (decision) => this.commandTrace?.recordBestEffort?.({
       commandId, stage: "read-final-decision", transport: "server", outcome: "succeeded",
       metadata: { decision, ...(current ? { provider: current.provider, threadId: current.threadId,

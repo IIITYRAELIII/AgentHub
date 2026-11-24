@@ -297,7 +297,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
       node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
       node.scrollTop = Math.floor(node.scrollHeight / 3);
     });
-    const expectedScrollB = await page.locator("[data-chat-scroll]").evaluate(node => node.scrollTop);
+    const expectedScrollB = await page.locator("[data-chat-scroll]").evaluate(node => node.scrollHeight - node.clientHeight);
     await page.evaluate(() => { window.__reuse.hold = true; });
     const evidence = [];
     for (const suffix of ["a", "b"]) {
@@ -319,7 +319,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         JSON.stringify({ url: page.url(), title: await page.title(), viewport: page.viewportSize(), coldRequests, evidence, expectedScrollB, errors }, null, 2));
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
-    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "returning to a loaded page preserves its scroll position");
+    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry shows the tail on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

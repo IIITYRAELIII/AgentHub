@@ -377,6 +377,7 @@ export class DesktopTaskService {
         Math.max(1_000, Math.min(Number(params.maxAnswerChars) || 200_000, 200_000)),
       ),
       status: String(record?.status ?? ""),
+      ...(record?.completedAt ? { terminalRevision: Number(record.terminalRevision) || 1 } : {}),
       startedAt: record?.startedAt ?? null,
       completedAt: record?.completedAt ?? null,
       ...(indexedMessage ? {

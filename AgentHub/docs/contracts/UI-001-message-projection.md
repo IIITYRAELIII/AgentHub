@@ -83,11 +83,11 @@ evicted by that projection policy (ADR-HUB-414).
 A matching provider/Thread/Stream page renders before selection or history I/O.
 The ordinary selection mutation and known-version background history read keep
 their existing owners. A changed binding or exact historical navigation cannot
-reuse another page's authority. Loaded older pages and scroll position survive
-ordinary switching; queued bottom-pinning cannot override another page or newer
-user scroll intent. An unpinned retained page restores its first visible message
-and offset across inactive append/prepend, with its prior top position as the
-fallback if that message disappeared. The anchor contains only scalar identity
+reuse another page's authority. Loaded pages survive switching. Explicit ordinary
+entry shows the bottom on its first visible frame. A turn address, including a
+repeated journal arrow, opens directly on the target. Updates while the reader
+stays in the chat preserve their current position. Queued layout work yields to
+new navigation and user scroll intent. The anchor contains only scalar identity
 and coordinates, has the same bounded lifetime as the page, and cannot cross a
 Workspace/Stream/provider/Thread replacement. Only a previously pinned reader
 follows the new bottom. Only the exact displayed final after paint can admit a read
@@ -925,7 +925,7 @@ provider, Thread or request identity.
 The snapshot exposes the latest final as
 `provider + threadId + turnId + revision`. After rendering that final, the client
 sends `mark-task-read` with the exact identity. The server compares it with the
-current latest final and advances the account cursor only on an exact match;
+current unread target and advances the account cursor only on an exact match;
 stale requests are rejected with the newer identity and retries are idempotent.
 The same canonical projection runs before snapshot versioning for both full
 snapshots and protocol 4 conversation deltas. Final revisions and read-cursor
@@ -1089,3 +1089,8 @@ independently. The static and dynamic modes share their geometry. A verified
 inter-Stream root stays dotted only while every accepted user input in that turn
 has inter-Stream origin. Legacy finals without this evidence use the ordinary
 stroke. See ADR-HUB-420.
+
+An unread direct final takes priority over later inter-Stream-only finals in the
+same Thread. One retained final identity and the account cursor determine the
+stroke and opening target. Mixed unread opens at that exact answer. Explicit
+clear-all targets the observed latest final. See ADR-HUB-534.
