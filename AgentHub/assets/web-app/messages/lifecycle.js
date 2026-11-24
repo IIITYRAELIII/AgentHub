@@ -1961,6 +1961,11 @@ function createHistoryMessageProjection({
       role: "agent",
       author: focusedTurn.provider === "claude" ? "Claude" : "Codex",
       text: focusedTurn.answer || focusedTurn.title || "Ход завершён",
+      ...(focusedTurn.answer && focusedTurn.terminalRevision > 0 ? {
+        terminalRevision: focusedTurn.terminalRevision, semanticSlot: "final", phase: "final",
+        projectionState: canonicalProjectionState({ status: focusedTurn.status,
+          terminalRevision: focusedTurn.terminalRevision, running: false, operationKind: "user-turn" }),
+      } : {}),
       responseAnnotationReferences: normalizedResponseAnnotationReferences(
         focusedTurn.responseAnnotationReferences,
       ),

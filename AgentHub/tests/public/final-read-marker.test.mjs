@@ -70,6 +70,51 @@ async function readFixture(page, next = readySnapshot()) {
   return diagnostics;
 }
 
+test('mixed unread opens at the direct final outside the tail and leaves the later service reply unread', async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const next = readySnapshot();
+    const task = next.tasks.find(entry => entry.streamId === 'stream-b');
+    task.latestFinal.interstreamOnly = true;
+    task.priorityFinal = { ...task.latestFinal, interstreamOnly: false, turnId: 'mine',
+      completedAt: '2026-10-06T06:00:00.000Z' };
+    const diagnostics = await readFixture(page, next);
+    await page.evaluate(() => {
+      const original = window.__agentHubVscode.postMessage;
+      window.__agentHubVscode.postMessage = message => {
+        if (message.action !== 'open-turn') return original(message);
+        const task = window.__agentHubFixture.snapshot.tasks.find(entry => entry.streamId === 'stream-b');
+        window.__openedPriority = message.params;
+        const result = { snapshot: window.__agentHubFixture.snapshot,
+          focusedTurn: { provider: 'codex', taskThreadId: 'thread-b', turnThreadId: 'thread-b', turnId: 'mine',
+            answer: 'Direct answer', completedAt: task.priorityFinal.completedAt, terminalRevision: 1, status: 'completed' },
+          history: { provider: 'codex', threadId: 'thread-b', streamId: 'stream-b', start: 1, end: 3, total: 3,
+            nextBefore: 1, items: [{ id: 'between', completed: true, status: 'completed',
+              answer: Array(100).fill('A later reply').join('\n\n'), completedAt: '2026-10-06T06:30:00Z' },
+              { id: 'final-turn', completed: true, terminalRevision: 1, status: 'completed',
+                answer: 'Service answer', completedAt: task.latestFinal.completedAt }] } };
+        queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+          data: { type: 'agenthub:control-result', id: message.id, ok: true, result } })));
+      };
+    });
+    const card = page.locator('[data-activity-task-id="stream-b"]');
+    assert.equal(await card.getAttribute('data-interstream-ready'), null);
+    await selectReady(page);
+    assert.equal(await page.evaluate(() => window.__openedPriority.turnId), 'mine');
+    assert.deepEqual(await page.evaluate(() => window.__readRequests.map(r => r.params.final.turnId)), ['mine']);
+    await page.waitForFunction(() => document.querySelector('[data-activity-task-id="stream-b"]')?.hasAttribute('data-interstream-ready'));
+    const visible = await page.evaluate(() => {
+      const scroll = document.querySelector('[data-chat-scroll]');
+      const target = scroll.querySelector('[data-role="agent"][data-turn-id="mine"]');
+      const rect = target.getBoundingClientRect(), viewport = scroll.getBoundingClientRect();
+      return rect.bottom > viewport.top && rect.top < viewport.bottom && scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight - 10;
+    });
+    assert.equal(visible, true);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
 async function selectReady(page) {
   await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
   await page.waitForFunction(() => document.querySelector('[data-chat-pane]')?.dataset.streamChatTaskId === 'stream-b');

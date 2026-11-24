@@ -1,3 +1,4 @@
+import { configureReadyAnswers } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { performance } from "node:perf_hooks";
@@ -86,6 +87,7 @@ export function taskHasUnreadAnswer(task, cursor) {
  */
 export class TaskReadStateStore {
   #database;
+  #readyStatement;
   #dataDir;
   #now;
   #revision = 0;
@@ -105,6 +107,7 @@ export class TaskReadStateStore {
       try {
         database.exec("BEGIN IMMEDIATE");
         transaction = true;
+        configureReadyAnswers(database);
         database.exec(`
           CREATE TABLE IF NOT EXISTS task_read_state (
             account_id TEXT NOT NULL,
@@ -145,6 +148,19 @@ export class TaskReadStateStore {
       FROM task_read_state
       WHERE account_id = ? AND provider = ? AND thread_id = ?
     `).get(identity.accountId, identity.provider, identity.threadId));
+  }
+
+  readyAnswers(provider, threadId, cursor) {
+    // Include a corrected revision of the cursor's turn even if its timestamp changed.
+    this.#readyStatement ??= this.#database.prepare(`SELECT turn_id, revision, completed_ms, interstream
+      FROM ready_answer_index WHERE provider=? AND thread_id=? AND completed_ms >= ?
+      UNION ALL SELECT turn_id, revision, completed_ms, interstream FROM ready_answer_index
+      WHERE provider=? AND thread_id=? AND turn_id=? AND completed_ms < ? AND revision > ?
+      ORDER BY completed_ms, turn_id`);
+    const rows = this.#readyStatement.all(provider, threadId, cursor?.answerAtMs ?? 0,
+        provider, threadId, cursor?.answerTurnId ?? "", cursor?.answerAtMs ?? 0, cursor?.answerRevision ?? 0);
+    return rows.map(row => ({ provider, threadId, turnId: row.turn_id, revision: row.revision,
+      completedAt: new Date(row.completed_ms).toISOString(), ...(row.interstream ? { interstreamOnly: true } : {}) }));
   }
 
   get revision() { return this.#revision; }
@@ -250,5 +266,6 @@ export class TaskReadStateStore {
     await this.#mutations.idle();
     this.#database?.close();
     this.#database = null;
+    this.#readyStatement = null;
   }
 }

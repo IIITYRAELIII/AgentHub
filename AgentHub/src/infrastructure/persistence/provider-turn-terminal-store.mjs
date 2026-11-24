@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { configureReadyAnswers, indexReadyAnswer } from "./ready-answer-index.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
@@ -139,6 +140,7 @@ function outboxRow(row) {
 }
 
 function configure(database) {
+  configureReadyAnswers(database);
   database.exec(`
     CREATE TABLE IF NOT EXISTS provider_turn_terminals (
       provider TEXT NOT NULL,
@@ -423,6 +425,7 @@ export class ProviderTurnTerminalStore {
         const commandClientUserMessageId = boundedClientUserMessageId(
           basePayload?.history?.clientUserMessageId ?? basePayload?.completion?.clientUserMessageId,
         );
+        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, basePayload);
         const payloadJson = JSON.stringify(payload);
         database.prepare(`
           INSERT INTO provider_turn_terminals (
