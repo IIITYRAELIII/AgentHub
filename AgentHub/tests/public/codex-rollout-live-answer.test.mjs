@@ -10,7 +10,7 @@ import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
-import { message, observer, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
+import { message, observer, row, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 test("rollout observer through desktop and shipped client renders exact commentary and final owners", async () => {
@@ -316,4 +316,134 @@ test("linked commentary can be quoted again and its exact source reopened after 
     assert.deepEqual(store.history(binding), before);
     assert.equal(group.reasoning, raw);
   } finally { await browser.close(); store.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+
+test("phased Codex output stays ordered through tools, final delivery and interrupted history", { timeout: 45_000 }, async () => {
+  const shared = "Equal text in separate provider items.";
+  const user = row("response_item", {
+    type: "message", role: "user", id: "phase-user",
+    internal_chat_message_metadata_passthrough: { turn_id: turnId },
+    content: [{ type: "input_text", text: "Show your progress." }],
+  });
+  const tool = (id, name) => row("response_item", {
+    type: "function_call", id, call_id: id, name,
+    internal_chat_message_metadata_passthrough: { turn_id: turnId },
+  });
+  const commentary = start() + user + message("phase-comment", "commentary", shared) + tool("phase-tool-a", "first_check");
+  const partial = commentary + message("phase-part-one", "partial_answer", shared)
+    + tool("phase-tool-b", "second_check") + message("phase-part-two", "partial_answer", shared);
+  const final = partial + message("phase-final", "final_answer", "A separate final.");
+  let activity = parseCodexRolloutActivity(commentary);
+  const service = observer(async () => activity);
+  const binding = { provider: "codex", threadId: "thread-a", streamId: "stream-a", turnId,
+    observer: true, exactTurnObserver: true, status: "running", operationKind: "user-turn" };
+  const initial = await service.read(binding);
+  const run = createObservedTaskRun(binding, initial);
+  const { desktopRunSnapshot } = createDesktopSnapshotFactory({
+    runs: { titleFor: () => "Phased turn" },
+    context: { latestUsage: () => null, compactionFor: () => null },
+  });
+  async function project(source, version) {
+    activity = parseCodexRolloutActivity(source);
+    service.applyObserved(run, await service.read(run));
+    const value = snapshot();
+    value.version = version;
+    value.tasks[0].running = true;
+    value.tasks[0].run = { ...desktopRunSnapshot(run, { operationKind: "user-turn" }), projectionState: "active" };
+    return value;
+  }
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-phased-answer-"));
+  let store;
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4_000);
+    const errors = await openFixture(page, { fixtureSnapshot: await project(commentary, "phase-comment"),
+      fixtureHistory: { ...binding, start: 0, end: 1, total: 1, version: "phase-history", items: codexRolloutHistory(activity) } });
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    const card = page.locator("[data-chat-live]");
+    await card.getByText(shared, { exact: true }).waitFor();
+    assert.equal(await card.getByText("По ходу работы", { exact: true }).count(), 1);
+    assert.equal(await card.locator("[data-live-body]").isVisible(), false);
+
+    await applyFixtureSnapshot(page, await project(partial, "phase-partial"));
+    await card.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
+    assert.equal(await card.getByText(shared, { exact: true }).count(), 3);
+    assert.equal(await card.locator("[data-live-body]").isVisible(), false);
+    assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
+    assert.equal(await page.locator("[data-chat-stop]").filter({ visible: true }).count(), 1);
+    const groups = await card.locator(".turn-trace-reasoning").evaluateAll(nodes => nodes.map(node => node.dataset.traceGroupId));
+    assert.deepEqual(groups, ["commentary:phase-comment", "partial_answer:phase-part-one", "partial_answer:phase-part-two"]);
+    const blocks = card.locator(".turn-trace-block");
+    await blocks.nth(1).locator("summary").click();
+    await blocks.nth(1).getByText("second_check", { exact: false }).first().waitFor();
+
+    await applyFixtureSnapshot(page, await project(final, "phase-final"));
+    await card.locator("[data-live-body]").getByText("A separate final.").waitFor();
+    assert.equal(await card.getByText(shared, { exact: true }).count(), 3);
+    assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
+    assert.deepEqual(errors, []);
+    if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+      path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-live.png"),
+    });
+
+    const savedBinding = { ...binding, projectRoot: directory };
+    const complete = row("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "A separate final." });
+    const interrupted = row("event_msg", { type: "turn_aborted", turn_id: turnId });
+    for (const [terminal, expectedFinal, partialCount] of [
+      [final + complete, true, 2], [partial + interrupted, false, 2], [commentary + interrupted, false, 0],
+    ]) {
+      const filePath = path.join(directory, `tasks-${expectedFinal}-${partialCount}.json`);
+      const databaseFile = path.join(directory, `journal-${expectedFinal}-${partialCount}.sqlite`);
+      store?.close();
+      store = new LocalTaskSyncStore({ filePath, databaseFile });
+      await store.load();
+      await store.recordHistory(savedBinding, codexRolloutHistory(parseCodexRolloutActivity(terminal)));
+      store.close();
+      store = new LocalTaskSyncStore({ filePath, databaseFile });
+      await store.load();
+      const api = createDesktopTaskHistoryFactory({
+        selection: { activeProvider: () => "codex", threadId: () => binding.threadId, chatId: () => 42 },
+        catalog: { entries: () => [{ ...savedBinding, title: "Phased history" }] },
+        historyReader: { read: async () => ({ history: store.history(savedBinding) }) },
+        runs: { forTask: () => null }, receipts: { forMessage: () => null, forTurn: () => null },
+        historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+        responseBudget: { fit: value => value },
+      });
+      const history = await api({ provider: "codex", threadId: binding.threadId, includeActive: false });
+      assert.equal(history.items[0].completed, expectedFinal);
+      if (expectedFinal) {
+        await page.evaluate((history) => { window.__agentHubFixture.history = history; }, history);
+        const settled = snapshot();
+        settled.version = "phase-turn-completed";
+        settled.tasks[0].running = false;
+        settled.tasks[0].run = null;
+        await applyFixtureSnapshot(page, settled);
+        await page.locator("[data-chat-stop]").filter({ visible: true }).waitFor({ state: "detached" });
+      }
+      const saved = await browser.newPage({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
+      saved.setDefaultTimeout(4_000);
+      const savedErrors = await openFixture(saved, { fixtureHistory: history });
+      for (const reload of [false, true]) {
+        if (reload) await saved.reload({ waitUntil: "load" });
+        await saved.evaluate(() => window.AgentHub.showSelectedTask());
+        await saved.getByText("По ходу работы", { exact: true }).waitFor();
+        assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
+        assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
+        assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);
+        assert.equal(await saved.title(), "Agent Hub");
+      }
+      assert.deepEqual(savedErrors, []);
+      if (!expectedFinal && partialCount && process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await saved.screenshot({
+        path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-interrupted.png"),
+      });
+      await saved.close();
+    }
+  } finally {
+    await browser?.close();
+    store?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

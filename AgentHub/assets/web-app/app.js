@@ -7764,11 +7764,14 @@ function syncDeferredDisclosure(details) {
   deferredDisclosureControllers.get(details)?.sync();
 }
 
-function activityFeedNode(activities) {
+function activityFeedNode(activities, { groupId = "", open = false } = {}) {
   const values = Array.isArray(activities) ? activities : [];
   if (!values.length) return null;
   const content = el("div", { class: "activity-list", "data-deferred-disclosure-content": "" });
-  const details = el("details", { class: "activity-feed" }, [
+  const details = el("details", {
+    class: "activity-feed",
+    ...(groupId ? { "data-trace-group-id": groupId, open } : {}),
+  }, [
     activityDisclosureSummary({ count: values.length }),
     content,
   ]);
@@ -7822,6 +7825,14 @@ function traceReasoningNode(group, identity = null) {
   return node;
 }
 
+function traceOutputNodes(group, identity) {
+  const label = group.phase === "partial_answer" ? "Промежуточный ответ"
+    : group.phase === "commentary" ? "По ходу работы" : "";
+  const body = traceReasoningNode(group, identity);
+  if (!label) return [body];
+  return [el("div", { class: "turn-trace-phase", "data-phase": group.phase, text: label }), body];
+}
+
 function requestTracePage(identity, tracePage, commandId) {
   const boundIdentity = { ...identity, streamId: identity.streamId || currentTask()?.streamId };
   return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity, tracePage, commandId, resolve, reject }));
@@ -7853,7 +7864,7 @@ function traceArchiveNode(identity) {
       if (direction === "previous") offsets.pop();
       page = result;
       content.replaceChildren(...page.groups.map((group) => el("section", {}, [
-        ...(group.reasoning ? [traceReasoningNode(group, identity)] : []),
+        ...(group.reasoning ? traceOutputNodes(group, identity) : []),
         ...group.activities.map(activityItemNode),
       ])));
       status.textContent = "";
@@ -7882,17 +7893,26 @@ function traceOmissionNode(groups, identity = null) {
     : el("div", { class: "turn-trace-omission", text: "Показаны последние этапы" });
 }
 
-function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = [], identity = null } = {}) {
-  const content = turnTraceContent(values);
-  const blocks = content.reasoningBlocks.map((reasoning, index) => {
-    const section = el("section", {
-      class: "turn-trace-block",
-      "data-trace-index": String(index),
+function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(), identity = null } = {}) {
+  const omission = traceOmissionNode(values, identity);
+  if (values.some(group => group.phase === "partial_answer")) {
+    const blocks = values.map((group, index) => {
+      const output = group.reasoning ? traceOutputNodes(group, identity) : [];
+      const activities = activityFeedNode(group.activities, {
+        groupId: group.id, open: openGroupIds.has(group.id),
+      });
+      return el("section", {
+        class: "turn-trace-block",
+        "data-trace-index": String(index),
+      }, activities ? [...output, activities] : output);
     });
-    const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
-    section.append(reasoningNode);
-    return section;
-  });
+    return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
+  }
+  const content = turnTraceContent(values);
+  const blocks = values.filter(group => String(group.reasoning ?? "").trim()).map((group, index) => el("section", {
+    class: "turn-trace-block",
+    "data-trace-index": String(index),
+  }, traceOutputNodes(group, identity)));
   if (content.activities.length) {
     const activityContent = el("div", {
       class: "activity-list",
@@ -7913,13 +7933,13 @@ function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = [], identi
       target.replaceChildren(...content.activities.map(activityItemNode));
     }));
   }
-  const omission = traceOmissionNode(values, identity);
   return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
 }
 
 function turnTraceNode(groups, identity = null) {
   const values = visibleTurnTraceGroups(groups);
   if (!values.length) return null;
+  if (identity?.traceOnly || values.some(group => group.phase === "partial_answer")) return turnTraceGroupsNode(values, { identity });
   const activityCount = values.reduce((total, group) => total + (group.activities?.length ?? 0), 0);
   const content = turnTraceContent(values);
   const summary = turnTraceSummary({
@@ -7938,12 +7958,11 @@ function turnTraceNode(groups, identity = null) {
   return configureDeferredDisclosure(details, expanded, (target) => {
     const omission = traceOmissionNode(values, identity);
     if (omission) target.append(omission);
-    content.reasoningBlocks.forEach((reasoning, index) => {
-      const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
+    values.filter(group => String(group.reasoning ?? "").trim()).forEach((group, index) => {
       target.append(el("section", {
         class: "turn-trace-block",
         "data-trace-index": String(index),
-      }, [reasoningNode]));
+      }, traceOutputNodes(group, identity)));
     });
     if (content.activities.length) {
       target.append(el("div", { class: "activity-list" }, content.activities.map(activityItemNode)));
@@ -8162,7 +8181,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
   }
-  const actions = readOnly ? null : renderMessageActions(message, role);
+  const actions = readOnly || message.traceOnly ? null : renderMessageActions(message, role);
   if (subagent) {
     if (actions) article.append(actions);
     return article;
