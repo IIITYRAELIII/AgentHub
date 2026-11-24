@@ -102,26 +102,43 @@ export function retainPartialAnswerGroups(previous, groups, { preferRetained = f
       if (preferRetained) next[current] = { ...next[current], reasoning: group.reasoning };
       continue;
     }
-    const ownedActivities = group.activities ?? [];
-    const activities = new Map(ownedActivities.filter(activity => activity.id).map(activity => [activity.id, activity]));
-    // The same tool may have fallen under the preceding text after the
-    // partial disappeared. Move its fresh data back to the retained group.
-    for (const [index, candidate] of next.entries()) {
-      const existing = candidate.activities ?? [];
-      const remaining = existing.filter((activity) => {
-        if (!activities.has(activity.id)) return true;
-        activities.set(activity.id, { ...activities.get(activity.id), ...activity });
-        return false;
-      });
-      if (remaining.length !== existing.length) next[index] = { ...candidate, activities: remaining };
-    }
     const position = previous.indexOf(group);
     const laterIds = new Set(previous.slice(position + 1).map(anchor => anchor.id));
     const precedingIds = new Set(previous.slice(0, position).map(anchor => anchor.id));
     const following = next.findIndex(candidate => laterIds.has(candidate.id));
     const preceding = next.findLastIndex(candidate => precedingIds.has(candidate.id));
-    const restored = { ...group, activities: ownedActivities.map(activity => activities.get(activity.id) ?? activity) };
-    next.splice(following >= 0 ? following : preceding >= 0 ? preceding + 1 : next.length, 0, restored);
+    const owned = group.activities ?? [];
+    const known = new Map(owned.filter(activity => activity.id).map(activity => [activity.id, activity]));
+    // In a thin snapshot the retained tool marks where the partial's activity
+    // list starts. Later tools in the same group follow it until the next group.
+    const owner = next.findIndex((candidate, index) => index >= preceding && (following < 0 || index < following)
+      && candidate.activities?.some(activity => known.has(activity.id)));
+    let activities = [];
+    if (owner >= 0) {
+      const observed = next[owner].activities;
+      const split = observed.findIndex(activity => known.has(activity.id));
+      activities = observed.slice(split);
+      next[owner] = { ...next[owner], activities: observed.slice(0, split) };
+    }
+    // Move exact tracked tools from any remaining group, retaining fresh fields.
+    for (const [index, candidate] of next.entries()) {
+      const existing = candidate.activities ?? [];
+      const remaining = existing.filter((activity) => {
+        if (!known.has(activity.id)) return true;
+        known.set(activity.id, { ...known.get(activity.id), ...activity });
+        return false;
+      });
+      if (remaining.length !== existing.length) next[index] = { ...candidate, activities: remaining };
+    }
+    activities = activities.map(activity => known.has(activity.id) ? { ...known.get(activity.id), ...activity } : activity);
+    let before = activities.length;
+    for (const activity of [...owned].reverse()) {
+      const existing = activity.id ? activities.findIndex(candidate => candidate.id === activity.id) : -1;
+      if (existing >= 0) before = existing;
+      else activities.splice(before, 0, known.get(activity.id) ?? activity);
+    }
+    const index = owner >= 0 ? owner + 1 : following >= 0 ? following : preceding >= 0 ? preceding + 1 : next.length;
+    next.splice(index, 0, { ...group, activities });
   }
   return next;
 }

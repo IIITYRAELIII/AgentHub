@@ -690,7 +690,7 @@ test("App Server partial items retain their identities and finish only on the tu
   assert.equal(terminals[0].responseText, "");
 });
 
-test("omitted partial restores one following native tool in live and persisted history", async () => {
+test("omitted partial retains the native tool boundary and later tools in live and persisted history", async () => {
   const binding = { provider: "codex", threadId: "thread-thin", streamId: "stream-thin" };
   const turn = { id: "turn-thin", status: "interrupted" };
   const user = { id: "prompt", type: "userMessage", content: [{ type: "text", text: "Show progress." }] };
@@ -698,15 +698,30 @@ test("omitted partial restores one following native tool in live and persisted h
   const partial = { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." };
   const first = { id: "tool-a", type: "commandExecution", command: "first", status: "completed" };
   const second = { id: "tool-b", type: "commandExecution", command: "second", status: "completed" };
-  const full = { ...turn, items: [user, commentary, first, partial, second] };
-  const thin = { ...turn, items: [user, commentary, first, second] };
+  const later = { id: "tool-d", type: "commandExecution", command: "later", status: "completed" };
+  const newerSecond = { ...second, command: "updated second", status: "failed" };
+  const nextCommentary = { ...commentary, id: "next-comment", text: "Next stage." };
+  const nextActivity = { ...later, id: "tool-next", command: "next stage" };
+  const full = { ...turn, items: [user, commentary, first, partial, second, nextCommentary, nextActivity] };
+  const thin = { ...turn, items: [user, commentary, first, newerSecond, later, nextCommentary, nextActivity] };
   const allGroups = codexTurnActivityGroups(full);
   const run = { ...binding, turnId: turn.id, activityGroups: structuredClone(allGroups) };
   const identities = groups => groups.map(group => [group.sourceItemId, group.activities.map(activity => activity.id)]);
-  const expected = [["comment", ["item:tool-a"]], ["partial", ["item:tool-b"]]];
+  const expected = [
+    ["comment", ["item:tool-a"]],
+    ["partial", ["item:tool-b", "item:tool-d"]],
+    ["next-comment", ["item:tool-next"]],
+  ];
   const thinGroups = codexTurnActivityGroups(thin);
-  assert.deepEqual(identities(replaceRunActivityGroups(run, thinGroups)), expected);
-  assert.deepEqual(identities(thinGroups), [["comment", ["item:tool-a", "item:tool-b"]]]);
+  const newTool = thinGroups[0].activities[1];
+  const merged = replaceRunActivityGroups(run, thinGroups);
+  assert.deepEqual(identities(merged), expected);
+  assert.equal(merged[1].activities[0].status, newTool.status);
+  assert.equal(merged[1].activities[0].detail, newTool.detail);
+  assert.deepEqual(identities(thinGroups), [
+    ["comment", ["item:tool-a", "item:tool-b", "item:tool-d"]],
+    ["next-comment", ["item:tool-next"]],
+  ]);
 
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-thin-codex-"));
   const filePath = path.join(directory, "tasks.json");
@@ -719,7 +734,10 @@ test("omitted partial restores one following native tool in live and persisted h
     store.close();
     store = new LocalTaskSyncStore({ filePath });
     await store.load();
-    assert.deepEqual(identities(store.history(task)[0].activityGroups), expected);
+    const persisted = store.history(task)[0].activityGroups;
+    assert.deepEqual(identities(persisted), expected);
+    assert.equal(persisted[1].activities[0].status, newTool.status);
+    assert.equal(persisted[1].activities[0].detail, newTool.detail);
   } finally {
     store.close();
     await rm(directory, { recursive: true, force: true });
