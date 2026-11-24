@@ -3650,10 +3650,14 @@ agentHub.on("task:select", ({ id }) => {
           if (navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity)) {
             const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
               responseSnapshotBaselines.get(history));
-            if (priority) agentHub.showSelectedTask();
-            applyOpened(opened, { skipSnapshot: true, ...(priority ? { exactNavigation: {
-              streamId: id, turnId: priority.turnId, turnTarget: priority } } : {}) });
+            applyOpened(opened, { skipSnapshot: true });
             replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+            if (priority && historyPageByTask.has(id)) {
+              agentHub.showSelectedTask();
+              const exact = { streamId: id, turnId: priority.turnId, turnTarget: priority };
+              const target = answerTarget(displayedHistory(id), priority);
+              if (target && !agentHub.focusLoadedAnswer(exact, target.itemId)) renderTaskMessages(id, { exactNavigation: exact });
+            }
             const paintedPage = historyPageByTask.get(id);
             commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
               { ...identity, clientAssetRevision: "hub427.history.1", trigger: "cold-page",

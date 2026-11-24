@@ -6110,8 +6110,8 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     || String(chatLog.dataset.messageOwnerKey ?? "") !== String(task.id ?? "");
   if (taskChanged) {
     rememberChatPosition();
-    chatScrollControllers.get(chatScroll)?.noteUserIntent();
   }
+  if (taskChanged) chatScrollControllers.get(chatScroll)?.noteUserIntent();
 
   renderDialogSettings();
   renderStreamChatHeader(task);
