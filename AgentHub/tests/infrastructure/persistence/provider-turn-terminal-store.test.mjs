@@ -1241,3 +1241,29 @@ test("a silent correction cannot revoke a pending Telegram terminal intent", asy
   assert.equal(corrected.outbox.channels.telegram.state, "intent");
   assert.equal(corrected.outbox.channels.telegram.intent.message, "Corrected final answer");
 });
+
+test("preceding completion time is limited to the same current terminal and chronological bounds", async (context) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-terminal-preceding-date-"));
+  context.after(() => rm(dataDir, { recursive: true, force: true }));
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const first = completion({ startedAt: "2026-08-25T11:59:00.000Z" });
+  await terminal.commit(first);
+  const { outbox } = await terminal.commit({
+    ...first, finalAnswer: "reconciled", completedAt: null,
+  });
+  assert.equal(await terminal.precedingProjectionCompletedAt(outbox), first.completedAt);
+  assert.equal(await terminal.precedingProjectionCompletedAt({ ...outbox, threadId: "foreign" }), null);
+
+  const changedStatus = await terminal.commit({
+    ...first, status: "failed", finalAnswer: "later failure", completedAt: null,
+  });
+  assert.equal(await terminal.precedingProjectionCompletedAt(outbox), null);
+  assert.equal(await terminal.precedingProjectionCompletedAt(changedStatus.outbox), null);
+
+  const lateStartBase = { ...first, turnId: "another-turn" };
+  await terminal.commit(lateStartBase);
+  const lateStart = await terminal.commit({
+    ...lateStartBase, finalAnswer: "reconciled", completedAt: null, startedAt: "2026-08-25T12:01:00.000Z",
+  });
+  assert.equal(await terminal.precedingProjectionCompletedAt(lateStart.outbox), null);
+});

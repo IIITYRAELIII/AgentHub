@@ -424,6 +424,10 @@ export class TerminalTurnCommitService {
     return this.store.claim(identity);
   }
 
+  precedingProjectionCompletedAt(identity) {
+    return this.store.precedingProjectionCompletedAt?.(identity) ?? Promise.resolve(null);
+  }
+
   acknowledge(identity) {
     return this.store.acknowledge(identity);
   }
