@@ -702,7 +702,8 @@ test("omitted partial retains the native tool boundary and later tools in live a
   const newerSecond = { ...second, command: "updated second", status: "failed" };
   const nextCommentary = { ...commentary, id: "next-comment", text: "Next stage." };
   const nextActivity = { ...later, id: "tool-next", command: "next stage" };
-  const full = { ...turn, items: [user, commentary, first, partial, second, nextCommentary, nextActivity] };
+  const full = { ...turn, items: [user, commentary, first, partial, second, nextActivity] };
+  const firstThin = { ...turn, items: [user, commentary, first, second, nextActivity] };
   const thin = { ...turn, items: [user, commentary, first, newerSecond, later, nextCommentary, nextActivity] };
   const allGroups = codexTurnActivityGroups(full);
   const run = { ...binding, turnId: turn.id, activityGroups: structuredClone(allGroups) };
@@ -714,6 +715,7 @@ test("omitted partial retains the native tool boundary and later tools in live a
   ];
   const thinGroups = codexTurnActivityGroups(thin);
   const newTool = thinGroups[0].activities[1];
+  assert.deepEqual(identities(replaceRunActivityGroups(run, codexTurnActivityGroups(firstThin))), identities(allGroups));
   const merged = replaceRunActivityGroups(run, thinGroups);
   assert.deepEqual(identities(merged), expected);
   assert.equal(merged[1].activities[0].status, newTool.status);
@@ -730,6 +732,7 @@ test("omitted partial retains the native tool boundary and later tools in live a
   try {
     await store.load();
     await store.recordHistory(task, codexThreadHistory([full]));
+    await store.recordHistory(task, codexThreadHistory([firstThin]));
     await store.recordHistory(task, codexThreadHistory([thin]));
     store.close();
     store = new LocalTaskSyncStore({ filePath });

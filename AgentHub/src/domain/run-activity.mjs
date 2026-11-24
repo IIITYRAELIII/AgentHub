@@ -112,6 +112,7 @@ export function retainPartialAnswerGroups(previous, groups, { preferRetained = f
     // In a thin snapshot the retained tool marks where the partial's activity
     // list starts. Later tools in the same group follow it until the next group.
     const owner = next.findIndex((candidate, index) => index >= preceding && (following < 0 || index < following)
+      && (index === preceding || (!candidate.sourceItemId && !candidate.reasoning && !candidate.phase))
       && candidate.activities?.some(activity => known.has(activity.id)));
     let activities = [];
     if (owner >= 0) {
@@ -120,22 +121,15 @@ export function retainPartialAnswerGroups(previous, groups, { preferRetained = f
       activities = observed.slice(split);
       next[owner] = { ...next[owner], activities: observed.slice(0, split) };
     }
-    // Move exact tracked tools from any remaining group, retaining fresh fields.
-    for (const [index, candidate] of next.entries()) {
-      const existing = candidate.activities ?? [];
-      const remaining = existing.filter((activity) => {
-        if (!known.has(activity.id)) return true;
-        known.set(activity.id, { ...known.get(activity.id), ...activity });
-        return false;
-      });
-      if (remaining.length !== existing.length) next[index] = { ...candidate, activities: remaining };
-    }
+    // A tool still present in another observed group keeps that fresh
+    // position. Retain the older copy only when it is absent from the snapshot.
+    const observedElsewhere = new Set(next.flatMap(candidate => (candidate.activities ?? []).map(activity => activity.id)));
     activities = activities.map(activity => known.has(activity.id) ? { ...known.get(activity.id), ...activity } : activity);
     let before = activities.length;
     for (const activity of [...owned].reverse()) {
       const existing = activity.id ? activities.findIndex(candidate => candidate.id === activity.id) : -1;
       if (existing >= 0) before = existing;
-      else activities.splice(before, 0, known.get(activity.id) ?? activity);
+      else if (!activity.id || !observedElsewhere.has(activity.id)) activities.splice(before, 0, activity);
     }
     const index = owner >= 0 ? owner + 1 : following >= 0 ? following : preceding >= 0 ? preceding + 1 : next.length;
     next.splice(index, 0, { ...group, activities });
