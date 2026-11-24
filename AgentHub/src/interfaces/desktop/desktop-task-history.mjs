@@ -158,7 +158,7 @@ export function visibleTaskHistoryMessageCount(history) {
     )).length;
     if (!messages.some((message) => message?.role === "user") && displayUserPrompt(item?.prompt)) count += 1;
     if (!visibleAgent && agentResponseVisible && (String(item?.answer ?? "").trim()
-      || phaseGroups.some(group => group.phase === "partial_answer" && group.reasoning))) count += 1;
+      || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) count += 1;
     return total + count;
   }, 0);
 }

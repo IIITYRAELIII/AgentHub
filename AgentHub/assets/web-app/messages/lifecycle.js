@@ -1575,7 +1575,7 @@ function historicalMessagesForDisplay(item) {
     });
   }
   if (!visibleAgent && historicalAgentResponseVisible(item) && (String(item?.answer ?? "").trim()
-    || phaseGroups.some(group => group.phase === "partial_answer" && group.reasoning))) {
+    || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) {
     visible.push({
       itemId: `${item.id}:answer`,
       role: "agent",

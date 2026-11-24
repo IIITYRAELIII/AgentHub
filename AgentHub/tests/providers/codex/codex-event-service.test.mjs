@@ -4,8 +4,8 @@ import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-trac
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
 import { ContextCompactionTracker, isContextCompactionItem } from "../../../src/providers/codex/context-compaction-tracker.mjs";
 import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
-import { codexTraceEntry } from "../../../src/providers/codex/codex-rollout-activity.mjs";
-import { codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
+import { codexTraceEntry, parseCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
+import { codexThreadHistory, codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -688,4 +688,71 @@ test("App Server partial items retain their identities and finish only on the tu
   assert.equal(terminals.length, 1);
   assert.deepEqual(terminals[0].activityGroups.map(group => group.sourceItemId), ["comment", "part-a", "part-b"]);
   assert.equal(terminals[0].responseText, "");
+});
+
+test("omitted partial restores one following native tool in live and persisted history", async () => {
+  const binding = { provider: "codex", threadId: "thread-thin", streamId: "stream-thin" };
+  const turn = { id: "turn-thin", status: "interrupted" };
+  const user = { id: "prompt", type: "userMessage", content: [{ type: "text", text: "Show progress." }] };
+  const commentary = { id: "comment", type: "agentMessage", phase: "commentary", text: "Checking." };
+  const partial = { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." };
+  const first = { id: "tool-a", type: "commandExecution", command: "first", status: "completed" };
+  const second = { id: "tool-b", type: "commandExecution", command: "second", status: "completed" };
+  const full = { ...turn, items: [user, commentary, first, partial, second] };
+  const thin = { ...turn, items: [user, commentary, first, second] };
+  const allGroups = codexTurnActivityGroups(full);
+  const run = { ...binding, turnId: turn.id, activityGroups: structuredClone(allGroups) };
+  const identities = groups => groups.map(group => [group.sourceItemId, group.activities.map(activity => activity.id)]);
+  const expected = [["comment", ["item:tool-a"]], ["partial", ["item:tool-b"]]];
+  const thinGroups = codexTurnActivityGroups(thin);
+  assert.deepEqual(identities(replaceRunActivityGroups(run, thinGroups)), expected);
+  assert.deepEqual(identities(thinGroups), [["comment", ["item:tool-a", "item:tool-b"]]]);
+
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-thin-codex-"));
+  const filePath = path.join(directory, "tasks.json");
+  const task = { ...binding, projectRoot: directory };
+  let store = new LocalTaskSyncStore({ filePath });
+  try {
+    await store.load();
+    await store.recordHistory(task, codexThreadHistory([full]));
+    await store.recordHistory(task, codexThreadHistory([thin]));
+    store.close();
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    assert.deepEqual(identities(store.history(task)[0].activityGroups), expected);
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("first late native partial remains visible without displacing the explicit final", async () => {
+  const run = { provider: "codex", threadId: "thread-late", turnId: "turn-late", status: "running" };
+  const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+  const final = { id: "final", type: "agentMessage", phase: "final_answer", text: "Final answer." };
+  const partial = { id: "later-partial", type: "agentMessage", phase: "partial_answer", text: "Earlier result." };
+  const nativeComplete = item => service.handle({ method: "item/completed", params: {
+    threadId: run.threadId, turnId: run.turnId, item,
+  } });
+  await nativeComplete(final);
+  await nativeComplete(partial);
+  assert.equal(run.status, "running");
+  assert.equal(run.responseText, final.text);
+  assert.equal(run.responseItemId, final.id);
+  assert.deepEqual(run.activityGroups.map(group => [group.sourceItemId, group.phase, group.reasoning]), [
+    [partial.id, partial.phase, partial.text],
+  ]);
+
+  const row = (type, payload) => JSON.stringify({ type, payload });
+  const rawItem = item => row("response_item", {
+    type: "message", role: "assistant", id: item.id, phase: item.phase,
+    internal_chat_message_metadata_passthrough: { turn_id: run.turnId },
+    content: [{ type: "output_text", text: item.text }],
+  });
+  const activity = parseCodexRolloutActivity([
+    row("event_msg", { type: "task_started", turn_id: run.turnId }),
+    rawItem(final), rawItem(partial),
+  ].join("\n"));
+  assert.equal(activity.latestAgentMessages[run.turnId].id, final.id);
+  assert.equal(activity.activityGroups[run.turnId][0].sourceItemId, partial.id);
 });

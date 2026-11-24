@@ -102,9 +102,26 @@ export function retainPartialAnswerGroups(previous, groups, { preferRetained = f
       if (preferRetained) next[current] = { ...next[current], reasoning: group.reasoning };
       continue;
     }
-    const laterIds = new Set(previous.slice(previous.indexOf(group) + 1).map(anchor => anchor.id));
+    const ownedActivities = group.activities ?? [];
+    const activities = new Map(ownedActivities.filter(activity => activity.id).map(activity => [activity.id, activity]));
+    // The same tool may have fallen under the preceding text after the
+    // partial disappeared. Move its fresh data back to the retained group.
+    for (const [index, candidate] of next.entries()) {
+      const existing = candidate.activities ?? [];
+      const remaining = existing.filter((activity) => {
+        if (!activities.has(activity.id)) return true;
+        activities.set(activity.id, { ...activities.get(activity.id), ...activity });
+        return false;
+      });
+      if (remaining.length !== existing.length) next[index] = { ...candidate, activities: remaining };
+    }
+    const position = previous.indexOf(group);
+    const laterIds = new Set(previous.slice(position + 1).map(anchor => anchor.id));
+    const precedingIds = new Set(previous.slice(0, position).map(anchor => anchor.id));
     const following = next.findIndex(candidate => laterIds.has(candidate.id));
-    next.splice(following >= 0 ? following : next.length, 0, group);
+    const preceding = next.findLastIndex(candidate => precedingIds.has(candidate.id));
+    const restored = { ...group, activities: ownedActivities.map(activity => activities.get(activity.id) ?? activity) };
+    next.splice(following >= 0 ? following : preceding >= 0 ? preceding + 1 : next.length, 0, restored);
   }
   return next;
 }

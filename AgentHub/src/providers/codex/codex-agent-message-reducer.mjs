@@ -119,7 +119,15 @@ function selectedAgentMessage(items) {
 }
 
 function synchronizeResponse(run) {
-  const selected = selectedAgentMessage(agentMessages(run));
+  const items = agentMessages(run);
+  const latest = selectedAgentMessage(items);
+  // A late partial belongs to the trace. An already received explicit final
+  // from the same turn keeps its body and citation locator.
+  const selected = latest?.phase === "partial_answer"
+    ? items.findLast(item => item.turnId === latest.turnId && String(item.text ?? "").trim()
+      && !(Array.isArray(item.questions) && item.questions.length)
+      && ["final", "final_answer", "finalAnswer"].includes(item.phase)) ?? latest
+    : latest;
   if (!selected) {
     run.responseItemId = null;
     run.responseText = "";

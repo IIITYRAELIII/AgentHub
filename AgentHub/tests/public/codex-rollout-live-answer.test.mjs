@@ -354,8 +354,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     return value;
   }
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-phased-answer-"));
-  const filePath = path.join(directory, "tasks.json");
-  let store = new LocalTaskSyncStore({ filePath });
+  let store;
   let browser;
   try {
     browser = await launchBrowser();
@@ -390,11 +389,16 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-live.png"),
     });
 
-    await store.load();
     const savedBinding = { ...binding, projectRoot: directory };
     const complete = row("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "A separate final." });
     const interrupted = row("event_msg", { type: "turn_aborted", turn_id: turnId });
-    for (const [terminal, expectedFinal] of [[final + complete, true], [partial + interrupted, false]]) {
+    for (const [terminal, expectedFinal, partialCount] of [
+      [final + complete, true, 2], [partial + interrupted, false, 2], [commentary + interrupted, false, 0],
+    ]) {
+      const filePath = path.join(directory, `tasks-${expectedFinal}-${partialCount}.json`);
+      store?.close();
+      store = new LocalTaskSyncStore({ filePath });
+      await store.load();
       await store.recordHistory(savedBinding, codexRolloutHistory(parseCodexRolloutActivity(terminal)));
       store.close();
       store = new LocalTaskSyncStore({ filePath });
@@ -424,20 +428,21 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       for (const reload of [false, true]) {
         if (reload) await saved.reload({ waitUntil: "load" });
         await saved.evaluate(() => window.AgentHub.showSelectedTask());
-        await saved.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
-        assert.equal(await saved.getByText(shared, { exact: true }).count(), 3);
+        await saved.getByText("По ходу работы", { exact: true }).waitFor();
+        assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
+        assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
         assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);
         assert.equal(await saved.title(), "Agent Hub");
       }
       assert.deepEqual(savedErrors, []);
-      if (!expectedFinal && process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await saved.screenshot({
+      if (!expectedFinal && partialCount && process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await saved.screenshot({
         path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-interrupted.png"),
       });
       await saved.close();
     }
   } finally {
     await browser?.close();
-    store.close();
+    store?.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

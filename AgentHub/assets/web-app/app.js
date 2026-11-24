@@ -7807,7 +7807,7 @@ function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(),
 function turnTraceNode(groups, identity = null) {
   const values = visibleTurnTraceGroups(groups);
   if (!values.length) return null;
-  if (values.some(group => group.phase === "partial_answer")) return turnTraceGroupsNode(values, { identity });
+  if (identity?.traceOnly || values.some(group => group.phase === "partial_answer")) return turnTraceGroupsNode(values, { identity });
   const activityCount = values.reduce((total, group) => total + (group.activities?.length ?? 0), 0);
   const content = turnTraceContent(values);
   const summary = turnTraceSummary({

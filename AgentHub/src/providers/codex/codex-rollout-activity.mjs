@@ -379,6 +379,8 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
   if (item) {
     const phase = String(item.phase ?? "").trim();
     if (phase) {
+      const previous = metadata.latestAgentMessages.get(turnId);
+      if (phase === "partial_answer" && ["final", "final_answer", "finalAnswer"].includes(previous?.phase)) return;
       const rawText = String(message);
       const rawProviderText = rawText.slice(-CODEX_AGENT_MESSAGE_CHARS);
       const nativeProjection = bindResponseAnnotationTarget(codexAssistantResponseProjection(rawProviderText),
