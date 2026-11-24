@@ -396,12 +396,13 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       [final + complete, true, 2], [partial + interrupted, false, 2], [commentary + interrupted, false, 0],
     ]) {
       const filePath = path.join(directory, `tasks-${expectedFinal}-${partialCount}.json`);
+      const databaseFile = path.join(directory, `journal-${expectedFinal}-${partialCount}.sqlite`);
       store?.close();
-      store = new LocalTaskSyncStore({ filePath });
+      store = new LocalTaskSyncStore({ filePath, databaseFile });
       await store.load();
       await store.recordHistory(savedBinding, codexRolloutHistory(parseCodexRolloutActivity(terminal)));
       store.close();
-      store = new LocalTaskSyncStore({ filePath });
+      store = new LocalTaskSyncStore({ filePath, databaseFile });
       await store.load();
       const api = createDesktopTaskHistoryFactory({
         selection: { activeProvider: () => "codex", threadId: () => binding.threadId, chatId: () => 42 },
