@@ -222,9 +222,16 @@ test("recent canonical windows stay bounded and explicit close fences its late r
       };
     }, Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`stream-${i}`, history(String(i))])));
     const click = (id, options) => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${id}"]`).click(options);
+    let firstPosition;
+    const viewport = page.locator("[data-chat-scroll]");
     for (let i = 1; i < 8; i += 1) {
       await click(i);
       await page.getByText(`Loaded answer ${i}/11`, { exact: false }).first().waitFor();
+      if (i === 1) firstPosition = await viewport.evaluate(node => {
+        node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+        node.scrollTop = Math.floor(node.scrollHeight / 3);
+        return node.scrollTop;
+      });
     }
     assert.deepEqual(await page.evaluate(() => [...new Set(window.__bounds.released)].sort()),
       ["stream-0", "stream-1", "stream-2", "stream-3"], "only the existing four-page recent working set survives replacement");
@@ -247,6 +254,14 @@ test("recent canonical windows stay bounded and explicit close fences its late r
     assert.equal(await page.evaluate(() => window.__bounds.held.some(m => m.params.streamId === "stream-4"
       && (m.action === "open-task" || (m.action === "task-history" && m.params.includeActive == null)))), true,
     "an explicitly closed page needs a fresh canonical read before it can reappear");
+    await page.evaluate(() => { window.__bounds.hold = false; });
+    await click(1);
+    await page.getByText("Loaded answer 1/11", { exact: false }).first().waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    assert.ok(firstPosition > 0);
+    assert.ok(Math.abs(await viewport.evaluate(node => node.scrollTop) - firstPosition) <= 2,
+      "pending tail layout must yield to the restored anchor after page eviction");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

@@ -181,7 +181,7 @@ export class DesktopReadModelService {
       : await resolve();
     const projection = task ? this.projectTask(task, accountId) : null;
     const cursorBefore = projection?.readCursor;
-    if (cursorBefore?.answerTurnId === requested?.turnId && cursorBefore.answerRevision === requested?.revision
+    if (cursorBefore && requested && cursorBefore.answerTurnId === requested.turnId && cursorBefore.answerRevision === requested.revision
       && requested.provider === projection.latestFinal?.provider && requested.threadId === projection.latestFinal.threadId
       && !projection.readyAnswers.some(answer => answer.turnId === requested.turnId && answer.revision !== requested.revision)) {
       return { marked: true, final: { provider: requested.provider, threadId: requested.threadId,

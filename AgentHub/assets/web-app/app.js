@@ -6707,6 +6707,7 @@ function restoreChatAnchor(anchor) {
 
 function restoreRetainedChatScroll(snapshot) {
   const controller = chatScrollControllers.get(chatScroll);
+  controller?.noteUserIntent();
   const owner = chatLog.dataset.messageOwnerKey;
   const generation = controller?.animationGeneration;
   const apply = () => {
