@@ -51,6 +51,9 @@ export class ManagedRunHistoryService {
           terminalRevision: committedTerminal.terminalRevision,
         };
       }
+      if (terminalRevision && committedTerminal && terminalRevision < committedTerminal.terminalRevision) {
+        return { absorbed: true, terminalRevision: committedTerminal.terminalRevision };
+      }
       const resolvedTerminalRevision = Number(terminalRevision)
         || Number(committedTerminal?.terminalRevision)
         || null;
@@ -105,6 +108,7 @@ export class ManagedRunHistoryService {
           ? structuredClone(run.activityGroups)
           : [];
         if (!active) current.completedAt = exactCompletion ?? current.completedAt ?? this.nowIso();
+        if (!active && exactCompletion && terminalRevision) current.completedAtRevision = terminalRevision;
         if (resolvedTerminalRevision) current.terminalRevision = resolvedTerminalRevision;
         if (telemetry) current.telemetry = structuredClone(telemetry);
         if (current.answer || responseAttachments.length) {

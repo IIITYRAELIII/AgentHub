@@ -39,6 +39,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
       startDeferred: (item) => events.push(["deferred", item]),
     } },
     deferred: { ports: { bootstrap }, api: {
+      prepareStartupTurnEndProjections: (options) => events.push(["admission", options.startupTraceId]),
       backfillWorkLogPricingMetadata: (threads, options) => events.push(["pricing", threads, options.propagateErrors]),
     } },
   };
@@ -62,4 +63,6 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   assert.equal(events.length, 3, "cancelled optional backfill cannot enter provider discovery");
   await bootstrapInput.backfillProviderMetadata();
   assert.deepEqual(events.slice(-2), [["discover"], ["pricing", ["thread-exact"], true]]);
+  await bootstrapInput.prepareStartupProjections({ startupTraceId: "startup" });
+  assert.deepEqual(events.at(-1), ["admission", "startup"]);
 });

@@ -156,6 +156,8 @@ test("startup preserves control, recovery and readiness order", async () => {
       { id: "provider", state: "completed" },
       { id: "provider-metadata", state: "completed" },
       { id: "notifications", state: "completed" },
+      { id: "terminal-projections", state: "skipped" },
+      { id: "telegram-delivery", state: "skipped" },
       { id: "background-jobs", state: "completed" },
       { id: "timers", state: "completed" },
       { id: "telegram", state: "completed" },
@@ -258,7 +260,7 @@ test("core-only startup restores runs but skips Telegram-only work", async () =>
     health.snapshot().startup.operations
       .filter(({ state }) => state === "skipped")
       .map(({ id }) => id),
-    ["background-jobs", "telegram", "restart", "recovery"],
+    ["terminal-projections", "telegram-delivery", "background-jobs", "telegram", "restart", "recovery"],
   );
 });
 
@@ -360,4 +362,41 @@ test("Ready and existing startup trace do not depend on a never-resolving old-ru
   assert.equal(health.snapshot().ready, true);
   assert.equal(records.some(record => record.stage === "startup-runs"), false);
   assert.ok(records.some(record => record.stage === "startup-readiness" && record.outcome === "succeeded"));
+});
+
+test("Ready waits for admission and stays ready during blocked accounting and retry", async () => {
+  const accounting = Promise.withResolvers();
+  let failed = true;
+  let telegram = 0;
+  const { service, calls, health } = coordinator({
+    prepareStartupProjections: async () => calls.push("admission"),
+    retryTerminalProjections: async () => {
+      assert.equal(health.snapshot().ready, true);
+      await accounting.promise;
+      if (failed) throw new Error("journal busy");
+    },
+    retryNotifications: async () => { telegram++; },
+  });
+  await service.start();
+  assert.ok(calls.indexOf("admission") < calls.indexOf("ready"));
+  assert.equal(health.snapshot().ready, true);
+  accounting.resolve();
+  await service.waitForBackgroundWork();
+  const operation = () => health.snapshot().startup.operations.find(({ id }) => id === "terminal-projections");
+  assert.equal(operation().state, "failed");
+  failed = false;
+  service.requestRetry({ startedAtMs: health.snapshot().startup.startedAtMs });
+  await service.waitForRetry();
+  assert.equal(operation().state, "completed");
+  assert.equal(telegram, 1);
+});
+
+test("failed command admission prevents Ready and background delivery", async () => {
+  const { service, health, calls } = coordinator({
+    prepareStartupProjections: async () => { throw new Error("unresolved command"); },
+  });
+  await assert.rejects(service.start(), /unresolved command/);
+  assert.equal(health.snapshot().ready, false);
+  assert.equal(calls.includes("ready"), false);
+  assert.equal(calls.includes("notifications"), false);
 });

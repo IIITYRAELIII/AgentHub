@@ -251,6 +251,9 @@ function configure(database) {
     }
   }
   database.exec(`
+    CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_admission_idx
+      ON provider_turn_terminal_outbox(provider, thread_id, turn_id, terminal_revision)
+      WHERE state = 'pending' OR command_state = 'intent';
     CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_telegram_idx
       ON provider_turn_terminal_outbox(telegram_state, created_at, provider, thread_id, turn_id, terminal_revision);
   `);
@@ -311,6 +314,13 @@ function indexTerminalReadyAnswer(database, key, payload, lastMessage) {
     : null;
   indexReadyAnswer(database, key,
     completedAt ? { ...lastMessage, updatedAt: completedAt } : lastMessage, payload);
+}
+
+function refreshCurrentReadyAnswer(database, key) {
+  const current = selectTerminal(database, key);
+  if (current?.terminalRevision !== key.terminalRevision) return false;
+  indexTerminalReadyAnswer(database, key, current.payload, current.lastMessage);
+  return true;
 }
 
 export class ProviderTurnTerminalStore {
@@ -563,7 +573,76 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  pending({ limit = 100 } = {}) {
+  currentRevision(value) {
+    const key = identity(value);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        return database.prepare(`
+          SELECT terminal_revision FROM provider_turn_terminals
+          WHERE provider = ? AND thread_id = ? AND turn_id = ?
+        `).get(key.provider, key.threadId, key.turnId)?.terminal_revision;
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  prepareStartupAnswer(item) {
+    const key = { ...identity(item), terminalRevision: item.terminalRevision };
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const current = refreshCurrentReadyAnswer(database, key);
+        database.exec("COMMIT");
+        return current;
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  committedProjectionKeys(values) {
+    if (!values.length) return Promise.resolve([]);
+    const inputs = values.map(identity);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        return database.prepare(`
+          SELECT current.provider, current.thread_id AS threadId, current.turn_id AS turnId
+          FROM json_each(?) AS requested
+          JOIN provider_turn_terminals AS current
+            ON current.provider = json_extract(requested.value, '$.provider')
+            AND current.thread_id = json_extract(requested.value, '$.threadId')
+            AND current.turn_id = json_extract(requested.value, '$.turnId')
+        `).all(JSON.stringify(inputs));
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  startupPendingPage(after = null) {
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        return database.prepare(`
+          SELECT * FROM provider_turn_terminal_outbox
+          WHERE (state = 'pending' OR command_state = 'intent')
+            AND (provider, thread_id, turn_id, terminal_revision) > (?, ?, ?, ?)
+          ORDER BY provider, thread_id, turn_id, terminal_revision
+          LIMIT 100
+        `).all(after?.provider ?? "", after?.threadId ?? "", after?.turnId ?? "", after?.terminalRevision ?? 0).map(outboxRow);
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  pending({ limit = 100, channel = null } = {}) {
+    const filter = channel === "telegram" ? "telegram_state IN ('intent', 'uncertain')"
+        : "state = 'pending' OR command_state = 'intent' OR telegram_state IN ('intent', 'uncertain')";
     return this.#enqueue(() => {
       const database = this.#database();
       try {
@@ -573,7 +652,7 @@ export class ProviderTurnTerminalStore {
             command_last_error, command_updated_at, telegram_state, telegram_intent_json,
             telegram_delivery_id, telegram_last_error, telegram_updated_at, created_at, updated_at
           FROM provider_turn_terminal_outbox
-          WHERE state = 'pending' OR command_state = 'intent' OR telegram_state IN ('intent', 'uncertain')
+          WHERE ${filter}
           ORDER BY created_at, provider, thread_id, turn_id, terminal_revision
           LIMIT ?
         `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
@@ -735,10 +814,7 @@ export class ProviderTurnTerminalStore {
         const outbox = Number(result.changes) === 1 ? selectOutbox(database, key) : null;
         if (state === "delivered") {
           if (outbox?.payload?.completion?.completedAt == null && outbox?.payload?.lastMessage?.text) {
-            const current = selectTerminal(database, key);
-            if (current?.terminalRevision === key.terminalRevision) {
-              indexTerminalReadyAnswer(database, key, current.payload, current.lastMessage);
-            }
+            refreshCurrentReadyAnswer(database, key);
           }
           database.exec("COMMIT");
         }

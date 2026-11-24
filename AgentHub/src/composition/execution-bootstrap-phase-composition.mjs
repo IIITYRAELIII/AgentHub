@@ -366,6 +366,7 @@ export function createExecutionBootstrapPhase({
       signal?.throwIfAborted();
       return measure("startup-pricing-backfill", () => api.backfillWorkLogPricingMetadata(threads, { signal, propagateErrors: true }));
     },
+    prepareStartupProjections: (options) => api.prepareStartupTurnEndProjections(options),
     retryTerminalProjections: ({ startupTraceId } = {}) =>
       api.retryPendingTurnEndProjections({ recoverProjecting: true, startupTraceId }),
     retryNotifications: api.retryPendingTurnEndNotifications,

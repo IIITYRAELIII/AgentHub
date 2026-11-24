@@ -1297,6 +1297,13 @@ test("a sparse terminal updates the ready queue with its proven prior time", asy
     const originalPayloads = readPayloads();
     database.prepare("DELETE FROM ready_answer_index").run();
     assert.deepEqual(ready(), []);
+    const startup = new TurnEndDeliveryService({
+      terminalCommits: terminal, taskRuns: { forEvent: () => null }, rememberLastMessage() {}, rememberSeenTurn() {},
+    });
+    await startup.prepareStartupProjections();
+    assert.deepEqual(ready(priorCursor), [exact]);
+    assert.equal((await terminal.pendingProjections())[0].state, "pending");
+    database.prepare("DELETE FROM ready_answer_index").run();
     const claim = await terminal.claim(sparse.outbox);
     assert.equal((await terminal.acknowledge(claim)).state, "delivered");
     assert.deepEqual(ready(), [exact]);
@@ -1305,8 +1312,38 @@ test("a sparse terminal updates the ready queue with its proven prior time", asy
     const newerAt = "2026-08-25T12:00:01.000Z";
     await terminal.commit({ ...original, completedAt: newerAt, finalAnswer: "New exact final" });
     assert.equal(await terminal.acknowledge(claim), null);
+    assert.equal(await terminal.prepareStartupAnswer(sparse.outbox), false);
     assert.deepEqual(ready(), [{ ...exact, completedAt: newerAt, revision: 3 }]);
   } finally {
     database.close();
   }
+});
+
+test("startup prepares every page of unresolved exact revisions and refuses a failed command", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-startup-pages-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let available = false;
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store, logger: { error() {} },
+    messageCommands: { transitionMessageCommand: async () => {
+      if (!available) throw new Error("ledger unavailable");
+      return { changed: true, record: { state: "completed" } };
+    } },
+  });
+  const saved = [];
+  const owner = new TurnEndDeliveryService({
+    terminalCommits: terminal, taskRuns: { forEvent: () => null },
+    persistHistory: async (history) => saved.push(history.turnId),
+    rememberLastMessage() {}, rememberSeenTurn() {},
+  });
+  for (let i = 0; i < 101; i++) {
+    await terminal.commit(completion({ turnId: String(i).padStart(3, "0"),
+      ...(i === 0 ? { clientUserMessageId: "unresolved" } : {}) }));
+  }
+  await assert.rejects(owner.prepareStartupProjections(), /Cannot reconcile startup command/);
+  assert.deepEqual(saved, []);
+  available = true;
+  assert.equal((await owner.prepareStartupProjections()).prepared, 101);
+  assert.deepEqual(saved, Array.from({ length: 101 }, (_, i) => String(i).padStart(3, "0")));
+  assert.equal((await store.pendingProjections({ limit: 101 })).length, 101);
 });

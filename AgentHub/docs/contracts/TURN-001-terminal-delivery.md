@@ -201,9 +201,12 @@ terminal.
   Shared journal input keeps the original page order. After the flush, individual
   persistence fences are admitted together through the existing state owner so
   it can coalesce snapshots; each ACK still waits for its covered durable save.
-  The next batch starts only after every admitted delivery has settled. Startup
-  awaits that same recovery drain before readiness; it neither skips pending
-  projections nor increases the replacement readiness deadline.
+  The next batch starts only after every admitted delivery has settled.
+  Startup reconciles outstanding command intents and prepares exact chat history
+  before Ready. It then starts journal, usage and Telegram recovery. Preparing
+  chat leaves the outbox pending until its durable readback and ACK. A verified
+  terminal completion date retains its revision in chat history across restart
+  while the journal catches up.
 - The durable terminal outbox is the sole retry owner for terminal projection.
   A projection revision is acknowledged only after canonical readback confirms
   its exact journal record, matching immutable accounting fields in the

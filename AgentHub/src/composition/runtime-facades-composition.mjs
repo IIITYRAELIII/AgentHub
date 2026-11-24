@@ -85,6 +85,9 @@ export function createRuntimeFacadesComposition({
     retryPendingTurnEndNotifications() {
       return turnEndDelivery.retryPendingTelegram();
     },
+    prepareStartupTurnEndProjections(options = {}) {
+      return turnEndDelivery.prepareStartupProjections(options);
+    },
     retryPendingTurnEndProjections(options = {}) {
       return turnEndDelivery.retryPendingProjections(options);
     },
