@@ -227,8 +227,9 @@ function configure(database) {
     if (!columns.has(name)) database.exec(`ALTER TABLE provider_turn_terminal_outbox ADD COLUMN ${name} ${definition};`);
   }
   const legacyCommandRows = database.prepare(`
-    SELECT provider, thread_id, turn_id, terminal_revision, payload_json
-    FROM provider_turn_terminal_outbox
+    SELECT provider, thread_id, turn_id, terminal_revision, outbox.payload_json
+    FROM provider_turn_terminal_outbox AS outbox
+    JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
     WHERE command_state = 'not-required'
   `).all();
   const migrateCommand = database.prepare(`
@@ -630,7 +631,8 @@ export class ProviderTurnTerminalStore {
         database.function("history_prepared", (provider, threadId, turnId, revision) =>
           Number(isPrepared({ provider, threadId, turnId }, revision)));
         const query = database.prepare(`
-          SELECT * FROM provider_turn_terminal_outbox INDEXED BY provider_turn_terminal_outbox_admission_idx
+          SELECT outbox.* FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_admission_idx
+          JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
           WHERE (state = 'pending' OR command_state = 'intent')
             AND (provider, thread_id, turn_id, terminal_revision) > (?, ?, ?, ?)
             AND (command_state = 'intent' OR history_prepared(provider, thread_id, turn_id, terminal_revision) = 0)

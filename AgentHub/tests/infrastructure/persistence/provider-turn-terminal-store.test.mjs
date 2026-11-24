@@ -1319,6 +1319,56 @@ test("a sparse terminal updates the ready queue with its proven prior time", asy
   }
 });
 
+test("startup admits only the current command revision before and after legacy channel migration", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-legacy-command-revisions-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const seed = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const turn = completion({ clientUserMessageId: "legacy-command" });
+  const first = await seed.commit(turn);
+  await seed.acknowledge(await seed.claim(first.outbox));
+  await seed.commit({ ...turn, finalAnswer: "Intermediate" });
+  await seed.commit({ ...turn, finalAnswer: "Current" });
+
+  const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    database.exec(`
+      DROP INDEX provider_turn_terminal_outbox_admission_idx;
+      ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_state;
+      ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_client_user_message_id;
+      ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_last_error;
+      ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_updated_at;
+    `);
+    const store = new ProviderTurnTerminalStore({ dataDir });
+    const page = await store.startupPendingPage(null, () => false);
+    assert.deepEqual(page.map(item => [item.terminalRevision, item.channels.command.state]), [[3, "intent"]]);
+    const oldStates = () => database.prepare(`
+      SELECT state, command_state FROM provider_turn_terminal_outbox WHERE terminal_revision < 3 ORDER BY terminal_revision
+    `).all().map(row => [row.state, row.command_state]);
+    assert.deepEqual(oldStates(), [["delivered", "not-required"], ["superseded", "not-required"]]);
+
+    // Earlier migrations also assigned a command intent to obsolete revisions.
+    database.exec("UPDATE provider_turn_terminal_outbox SET command_state = 'intent' WHERE terminal_revision < 3");
+    const reconciled = [];
+    const terminal = new TerminalTurnCommitService({ store, messageCommands: {
+      transitionMessageCommand(command) {
+        reconciled.push(command.result.terminalRevision);
+        return { changed: true, record: { state: "completed" } };
+      },
+    } });
+    const admitted = await terminal.startupPendingPage(null, () => false);
+    assert.deepEqual(admitted.map(item => item.terminalRevision), [3]);
+    assert.deepEqual(await terminal.startupPendingPage(admitted[0], () => true), []);
+    assert.deepEqual(reconciled, [3]);
+    assert.deepEqual(oldStates(), [["delivered", "intent"], ["superseded", "intent"]]);
+    const [pending] = await store.pendingProjections();
+    assert.equal(pending.terminalRevision, 3);
+    assert.equal(pending.channels.command.state, "acked");
+    assert.equal(pending.state, "pending");
+  } finally {
+    database.close();
+  }
+});
+
 test("startup prepares every page of unresolved exact revisions and refuses a failed command", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-startup-pages-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
