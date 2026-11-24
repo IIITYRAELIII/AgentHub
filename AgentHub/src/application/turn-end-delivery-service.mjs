@@ -32,7 +32,7 @@ function projectionRecordMatches(status, completion, body) {
   const record = status?.record;
   if (status?.current !== true || !projectionIdentityMatches(record, completion)) return false;
   // The journal retains independently reported usage over an unreported input.
-  // For a missing terminal timestamp it owns the already indexed completion time.
+  // A retained journal time can cover sparse input only when no exact terminal time was recovered.
   return journalAccountingCoversTerminal(record, completion)
     && String(record.status ?? "") === String(completion.status ?? "")
     && String(record.model ?? "").trim().toLowerCase() === String(completion.model ?? "").trim().toLowerCase()
@@ -296,8 +296,13 @@ export class TurnEndDeliveryService {
         claimed = await measure("terminal-claim", item, () => this.terminalCommits.claim(item));
         if (claimed) {
           const terminalRevision = claimed.terminalRevision;
+          const rawCompletion = claimed.payload?.completion ?? {};
+          const recoveredCompletedAt = rawCompletion.completedAt == null && terminalRevision > 1
+            ? await this.terminalCommits.precedingProjectionCompletedAt?.(claimed)
+            : null;
           const completion = {
-            ...(claimed.payload?.completion ?? {}),
+            ...rawCompletion,
+            ...(recoveredCompletedAt ? { completedAt: recoveredCompletedAt, resolveAccount: false } : {}),
             terminalRevision,
           };
           const history = {
@@ -315,7 +320,7 @@ export class TurnEndDeliveryService {
           let journalCurrent = projectionRecordMatches(projection, completion, notificationBody);
           // For a sparse terminal the journal proof alone does not cover the exact
           // history revision, even if its display and accounting are already current.
-          if (!journalCurrent || completion.completedAt == null || preservesReportedUsage(projection?.record, completion)) {
+          if (!journalCurrent || rawCompletion.completedAt == null || preservesReportedUsage(projection?.record, completion)) {
             await measure("terminal-history-persist", claimed, async () => {
               const historyProjection = await this.persistHistory(history, {
                 answer: notificationBody,

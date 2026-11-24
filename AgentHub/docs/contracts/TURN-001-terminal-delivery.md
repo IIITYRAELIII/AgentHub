@@ -214,9 +214,12 @@ terminal.
   display metadata or account attribution. Projection-only recovery never
   repeats the provider turn, command trace or Telegram delivery.
   An older terminal payload can omit the completion time or carry no reported
-  usage. Recovery keeps the valid time already stored for that exact journal turn
-  and the journal's independently reported usage. The turn index and usage fact
-  must still match that journal record. Explicit image counts and accounting
+  usage. If the preceding exact terminal revision has a completion time for the
+  same identity and status within the recorded time bounds, recovery uses that
+  time to correct the journal, turn index and usage fact before ACK. Otherwise it
+  can retain the valid time already stored for the exact journal turn. Both
+  paths preserve independently reported journal usage. The index and usage fact
+  must match the journal record. Explicit image counts and accounting
   estimates must also be covered according to the same normalization and merge
   rules used for a journal write. Recovery persists the exact terminal
   history and checks its current revision before saving and acknowledging the

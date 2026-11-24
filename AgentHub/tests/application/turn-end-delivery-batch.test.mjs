@@ -565,3 +565,74 @@ test("cold recovery settles a sparse terminal page without rewriting already-cur
   assert.deepEqual(await reopened.retryPendingProjections({ recoverProjecting: true }), { processed: 0 });
   assert.equal(historyWritten.length, 7);
 });
+
+test("a sparse current revision repairs a historically wrong completion date before ACK", async (t) => {
+  const state = await fixture(t, 1);
+  const [completion] = state.completions.splice(0);
+  const databaseFile = path.join(state.root, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "device-local" });
+  const usage = createWorkLogUsageStore({
+    ledgerFile: path.join(state.root, "retired.json"), databaseFile,
+    defaultProjectRoot: state.root, usageSyncStore: worker,
+    usageSyncDeviceId: "device-local", usageSyncRuntimeHomeIds: { codex: "home-local" },
+    repositoryFactory: (options) => new WorkLogUsageRepository(options),
+  });
+  const runJournal = new RunJournalService({
+    usageStore: usage, defaultProjectRoot: state.root, projectionProjectRoots: [state.root],
+    findProject: (root) => root === state.root ? { path: root } : null,
+  });
+  state.service.projectTurn = (...args) => runJournal.projectTurn(...args);
+  state.service.flushTurnProjections = (...args) => runJournal.flushTurnProjections(...args);
+  state.service.ensureTurnUsageFact = (...args) => runJournal.ensureTurnUsageFact(...args);
+  state.service.readTurnProjection = (...args) => runJournal.turnProjectionStatus(...args);
+  state.service.rememberLastMessage = (...args) => runJournal.rememberLastMessage(...args);
+  let sends = 0;
+  state.service.finalizeRunDelivery = async () => { sends += 1; };
+  const snapshot = () => {
+    const db = new DatabaseSync(path.join(state.root, "runtime.sqlite"), { readOnly: true });
+    try {
+      return db.prepare("SELECT terminal_revision, state, attempt_count, payload_json FROM provider_turn_terminal_outbox ORDER BY terminal_revision").all();
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    const historical = await state.terminal.commit(completion);
+    await state.terminal.acknowledge(await state.terminal.claim(historical.outbox));
+    const current = await state.terminal.commit({
+      ...completion, completedAt: null, finalAnswer: "Reconciled terminal",
+      usage: {}, usageReported: false,
+    });
+    const corrupted = {
+      ...completion, finalAnswer: "Reconciled terminal", completedAt: "2026-11-24T03:25:02.265Z",
+    };
+    await runJournal.projectTurn(corrupted, { body: corrupted.finalAnswer, deferProjection: true });
+    await runJournal.ensureTurnUsageFact(corrupted);
+    await runJournal.flushTurnProjections([corrupted]);
+    const before = snapshot();
+    assert.equal((await runJournal.turnProjectionStatus(corrupted)).current, true);
+    assert.equal((await usage.getTurn(completion)).completedAt, corrupted.completedAt);
+
+    await state.service.retryPendingProjections({ recoverProjecting: true });
+    const after = snapshot();
+    const proof = await runJournal.turnProjectionStatus(current.terminal);
+    assert.equal(proof.record.completedAt, completion.completedAt);
+    assert.equal(proof.index.completedAtMs, Date.parse(completion.completedAt));
+    assert.equal(proof.usageFact.completedAt, completion.completedAt);
+    assert.equal(proof.current, true);
+    assert.equal(proof.record.usageReported, true);
+    assert.equal(proof.record.usage.inputTokens, 100);
+    assert.equal(proof.record.usage.outputTokens, 20);
+    assert.equal(runJournal.lastMessageRecord(completion).updatedAt, completion.completedAt);
+    assert.deepEqual(after[0], before[0]);
+    assert.equal(after[1].payload_json, before[1].payload_json);
+    assert.equal(after[1].state, "delivered");
+    await state.service.retryPendingProjections();
+    assert.deepEqual(snapshot(), after);
+    assert.equal(sends, 0);
+  } finally {
+    await usage.close();
+    journal.close();
+  }
+});
