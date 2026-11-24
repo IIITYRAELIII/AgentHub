@@ -1,3 +1,9 @@
+function sameFinal(requested, final) {
+  return final && String(requested?.provider ?? "").trim().toLowerCase() === final.provider
+    && requested?.threadId === final.threadId && requested.turnId === final.turnId
+    && Number(requested.revision) === final.revision;
+}
+
 export class DesktopReadModelService {
   constructor({
     snapshot,
@@ -97,16 +103,31 @@ export class DesktopReadModelService {
       provider: final.provider, threadId: final.threadId, answerAt: final.completedAt,
       answerTurnId: final.turnId, answerRevision: final.revision, migrationGuard: final.migrationGuard,
     }, cursor);
-    const unread = Boolean(isUnread(latestFinal));
-    const direct = unread && latestFinal.interstreamOnly && record.lastDirectFinal
+    const direct = latestFinal?.interstreamOnly && record.lastDirectFinal
       ? this.latestFinal(task, record.lastDirectFinal) : null;
+    const byTurn = new Map();
+    if (latestFinal) {
+      const latestTime = Date.parse(latestFinal.completedAt);
+      const indexed = this.readStateStore.readyAnswers?.(latestFinal.provider, latestFinal.threadId, cursor) ?? [];
+      for (const final of indexed) {
+        if (Date.parse(final.completedAt) <= latestTime && isUnread(final)) byTurn.set(final.turnId, final);
+      }
+      for (const final of [direct, latestFinal]) {
+        if (isUnread(final) && !byTurn.has(final.turnId)) byTurn.set(final.turnId, final);
+      }
+    }
+    const readyAnswers = [...byTurn.values()].sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt)
+      || (a.turnId < b.turnId ? -1 : a.turnId > b.turnId ? 1 : 0));
+    const unread = readyAnswers.length > 0;
+    const priority = latestFinal?.interstreamOnly && readyAnswers.findLast(answer => !answer.interstreamOnly);
     return {
       ...task,
+      readyAnswers,
       running: userRunning,
       activityUnknown: task?.activityUnknown === true || (task?.running === true && operation.kind === "unknown"),
       lastAnswerRevision: latestFinal?.revision ?? null,
       latestFinal,
-      ...(isUnread(direct) ? { priorityFinal: direct } : {}),
+      ...(priority ? { priorityFinal: priority } : {}),
       readCursor: cursor ? { answerAtMs: cursor.answerAtMs, answerTurnId: cursor.answerTurnId,
         answerRevision: cursor.answerRevision } : null,
       unread,
@@ -159,18 +180,28 @@ export class DesktopReadModelService {
       ? await this.commandTrace.measureBestEffort({ commandId, stage: "read-final-resolve", transport: "server" }, resolve)
       : await resolve();
     const projection = task ? this.projectTask(task, accountId) : null;
-    const current = params?.scope === "all" ? projection?.latestFinal
-      : projection?.priorityFinal ?? projection?.latestFinal;
+    const cursorBefore = projection?.readCursor;
+    if (cursorBefore?.answerTurnId === requested?.turnId && cursorBefore.answerRevision === requested?.revision
+      && requested.provider === projection.latestFinal?.provider && requested.threadId === projection.latestFinal.threadId
+      && !projection.readyAnswers.some(answer => answer.turnId === requested.turnId && answer.revision !== requested.revision)) {
+      return { marked: true, final: { provider: requested.provider, threadId: requested.threadId,
+        turnId: cursorBefore.answerTurnId, revision: cursorBefore.answerRevision,
+        completedAt: new Date(cursorBefore.answerAtMs).toISOString() }, cursor: cursorBefore };
+    }
+    const newest = projection?.readyAnswers.at(-1) ?? projection?.latestFinal;
+    const current = params?.scope === "queue" ? projection?.readyAnswers.find(answer => sameFinal(requested, answer))
+      : params?.scope === "all" ? newest : projection?.priorityFinal ?? newest;
     const recordDecision = (decision) => this.commandTrace?.recordBestEffort?.({
       commandId, stage: "read-final-decision", transport: "server", outcome: "succeeded",
       metadata: { decision, ...(current ? { provider: current.provider, threadId: current.threadId,
         turnId: current.turnId, terminalRevision: current.revision } : {}) },
     });
-    if (!current) { recordDecision("no-final"); return { marked: false, reason: "no-final" }; }
-    const exact = String(requested?.provider ?? "").trim().toLowerCase() === current.provider
-      && String(requested?.threadId ?? "").trim() === current.threadId
-      && String(requested?.turnId ?? "").trim() === current.turnId
-      && Number(requested?.revision) === current.revision;
+    if (!current) {
+      const reason = newest ? "stale-final" : "no-final";
+      recordDecision(reason);
+      return { marked: false, reason, ...(newest ? { latestFinal: newest } : {}) };
+    }
+    const exact = sameFinal(requested, current) && (params?.scope !== "interstream" || current.interstreamOnly);
     if (!exact) { recordDecision("stale-final"); return { marked: false, reason: "stale-final", latestFinal: current }; }
     recordDecision("exact");
     const cursor = await this.readStateStore.markRead({

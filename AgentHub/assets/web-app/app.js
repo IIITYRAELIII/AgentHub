@@ -1558,7 +1558,7 @@ const state = {
   selectedId: null,
   messages: new Map(),   // taskId -> message[]
   messageRenderLimits: new Map(), // taskId -> visible newest-message count
-  messageScrollStates: new Map(), // scalar position, evicted with its canonical page
+  messageScrollStates: new Map(), // session-only scalar anchor per catalog binding
   taskDiffs: new Map(),  // taskId -> { text, open }
   historyPagination: new Map(), // taskId -> { hasOlder, loading }
   live: new Map(),       // taskId -> live | null
@@ -3722,6 +3722,7 @@ function setView(view, { persist = true, activate = true } = {}) {
 function setViewContent(view, { persist = true, activate = true } = {}) {
   const next = navigationTabs.isStandaloneNavigationTab(view) ? view : "chat";
   const enteringChat = next === "chat" && root.dataset.view !== "chat";
+  if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   root.dataset.view = next;
   for (const button of document.querySelectorAll("[data-view-button]")) {
     button.setAttribute("aria-pressed", String(button.dataset.viewButton === next));
@@ -3743,7 +3744,11 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   syncMobileNav();
   if (activate) activateView(next);
   if (persist) persistNavigationTab();
-  if (enteringChat) chatScrollControllers.get(chatScroll)?.pinNow();
+  if (enteringChat && activeChatId) {
+    const saved = savedChatPosition(currentTask());
+    if (saved && !saved.pinned) restoreRetainedChatScroll(saved);
+    else pinChatToBottom();
+  }
   if (next === "chat") scheduleUnderfilledHistoryLoad();
 }
 
@@ -4585,13 +4590,45 @@ function syncChatScrollDownButton(scroll, button) {
   chatScrollControllers.get(scroll)?.sync();
 }
 
-function bindChatScrollDown(scroll, button) {
+const answerQueueLists = new WeakMap();
+
+function renderAnswerQueue(list, task) {
+  if (!list) return;
+  const answers = task?.readyAnswers ?? [];
+  const previous = answerQueueLists.get(list);
+  const same = (answer, other) => answer.turnId === other?.turnId && answer.threadId === other.threadId
+    && answer.provider === other.provider && answer.revision === other.revision
+    && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt;
+  if (previous && previous.id === task?.id && previous.answers.length === answers.length
+    && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
+  answerQueueLists.set(list, { id: task?.id, answers });
+  list.replaceChildren();
+  list.scrollTop = 0;
+  let count = 0;
+  const appendPage = () => {
+    const batch = answers.slice(count, count + 32);
+    count += batch.length;
+    list.append(...batch.map(final => {
+      const label = final.interstreamOnly ? "Межпоточный ответ" : "Ответ готов";
+      const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
+        title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
+        "data-ready-turn": final.turnId });
+      button.addEventListener("click", () => emit("answer:open", { id: task.id, final }));
+      return button;
+    }));
+  };
+  appendPage();
+  list.onscroll = () => {
+    if (count < answers.length && list.scrollHeight - list.clientHeight - list.scrollTop < 64) appendPage();
+  };
+}
+
+function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
-    onReturnBottom: scroll === chatScroll
-      ? () => emit("history:return-bottom", { taskId: state.selectedId })
-      : null,
+    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId,
+      working: button.hasAttribute("data-working") }),
   }));
 }
 
@@ -4614,7 +4651,7 @@ function createChatScrollDownButton(scroll, task = null) {
     el("span", { class: "chat-scroll-label", text: "Вниз" }),
     el("span", { class: "chat-scroll-count", hidden: true, text: "0" }),
   ]);
-  bindChatScrollDown(scroll, button);
+  bindChatScrollDown(scroll, button, task?.id);
   chatScrollControllers.get(scroll)?.setWorking(task?.running === true);
   return button;
 }
@@ -4706,7 +4743,9 @@ function renderStreamChatPreview(task) {
     state.activeMessagePinByStream.set(String(task.streamId), pin.id);
     jumpToMessagePin(pin);
   });
-  preview.append(head, ...(shelf ? [shelf] : []), scroll, scrollDown);
+  const answerList = el("div", { class: "chat-answer-list" });
+  renderAnswerQueue(answerList, task);
+  preview.append(head, ...(shelf ? [shelf] : []), scroll, el("div", { class: "chat-navigation-stack" }, [answerList, scrollDown]));
   window.requestAnimationFrame(() => {
     chatScrollControllers.get(scroll)?.pinNow();
   });
@@ -5769,7 +5808,10 @@ function selectTaskFromUi(id, {
 } = {}) {
   if (!id) return;
   const target = state.tasks.find(task => task.id === id);
-  if (target?.unread && target.readyFinal && target.readyFinal.turnId !== target.latestFinal?.turnId) {
+  const saved = savedChatPosition(target);
+  const hasSavedMessage = saved?.pinned || (saved && state.messages.get(id)?.some(message => message.id === saved.anchor.id));
+  const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
+  if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
     emit("task:select", { id });
     return;
   }
@@ -5788,7 +5830,6 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
-  chatScrollControllers.get(chatScroll)?.pinNow();
   emit("task:select", { id });
 }
 
@@ -6038,7 +6079,8 @@ function renderChat({ preserveStreamTabs = false } = {}) {
 
 function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
-  const historyBinding = JSON.stringify([workspaceKey(task), streamKey(task), task?.provider, task?.threadId]);
+  const historyBinding = chatBinding(task);
+  renderAnswerQueue(document.querySelector("[data-chat-answer-list]"), task);
   const hasTask = Boolean(task);
   if (!hasTask) {
     chatEmpty.hidden = false;
@@ -6066,16 +6108,10 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   const taskChanged = activeChatId !== task.id
     || activeChatHistoryBinding !== historyBinding
     || String(chatLog.dataset.messageOwnerKey ?? "") !== String(task.id ?? "");
-  if (taskChanged && activeChatId && state.messages.has(activeChatId)
-    && String(chatLog.dataset.messageOwnerKey ?? "") === activeChatId) {
-    state.messageScrollStates.set(activeChatId, {
-      binding: activeChatHistoryBinding,
-      anchor: captureChatAnchor(),
-      distance: Math.max(0, chatScroll.scrollHeight - chatScroll.clientHeight - chatScroll.scrollTop),
-      pinned: scrollContainerIsNearBottom(chatScroll),
-    });
+  if (taskChanged) {
+    rememberChatPosition();
+    chatScrollControllers.get(chatScroll)?.noteUserIntent();
   }
-  if (taskChanged) chatScrollControllers.get(chatScroll)?.noteUserIntent();
 
   renderDialogSettings();
   renderStreamChatHeader(task);
@@ -6599,6 +6635,27 @@ document.addEventListener("touchend", (event) => {
 }, { passive: true });
 document.addEventListener("touchcancel", () => { swipeStart = null; }, { passive: true });
 
+function chatBinding(task) {
+  return JSON.stringify([workspaceKey(task), streamKey(task), task?.provider, task?.threadId]);
+}
+
+function savedChatPosition(task) {
+  const saved = state.messageScrollStates.get(task?.id);
+  return saved && saved.binding === chatBinding(task) ? saved : null;
+}
+
+function rememberChatPosition() {
+  if (!activeChatId || !state.messages.has(activeChatId) || chatScroll.clientHeight <= 0
+    || chatLog.dataset.messageOwnerKey !== activeChatId) return;
+  const anchor = captureChatAnchor();
+  if (!anchor.id) return;
+  const message = state.messages.get(activeChatId).find(item => item.id === anchor.id);
+  state.messageScrollStates.set(activeChatId, {
+    binding: activeChatHistoryBinding, anchor,
+    historyOrder: message?.historyOrder, turnId: message?.turnId, pinned: scrollContainerIsNearBottom(chatScroll),
+  });
+}
+
 function captureChatAnchor() {
   const viewportTop = chatScroll.getBoundingClientRect().top;
   const message = [...chatLog.querySelectorAll("[data-message-id]")].find(
@@ -6658,12 +6715,13 @@ function restoreRetainedChatScroll(snapshot) {
     const anchor = snapshot.anchor;
     const message = [...chatLog.querySelectorAll("[data-message-id]")]
       .find((node) => node.dataset.messageId === anchor?.id);
-    // Keep the same visible message across append/prepend. If it disappeared,
-    // retain the old top position instead of following an unrelated new tail.
     if (message) {
       chatScroll.scrollTop += message.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.offset;
-    } else chatScroll.scrollTop = anchor?.scrollTop ?? 0;
+    } else {
+      controller?.pinNow();
+      return;
+    }
     controller?.afterMutation({ pinned: false });
   };
   apply();
@@ -6674,7 +6732,8 @@ function renderedMessageTarget({ turnId, itemId, turnTarget } = {}) {
   return [...chatLog.querySelectorAll("[data-item-id]")].find((node) => (
     String(node.dataset.turnId ?? "") === String(turnId ?? "")
     && String(node.dataset.itemId ?? "") === String(itemId ?? "")
-    && (!turnTarget || (node.dataset.provider === turnTarget.provider && node.dataset.threadId === turnTarget.threadId))
+    && (!turnTarget || (node.dataset.provider === turnTarget.provider && node.dataset.threadId === turnTarget.threadId
+      && (!turnTarget.revision || Number(node.dataset.terminalRevision) === turnTarget.revision)))
   )) ?? null;
 }
 
@@ -11874,7 +11933,10 @@ const AgentHub = {
     );
     const nextTaskIds = new Set(nextTasks.map((task) => String(task?.id ?? "").trim()).filter(Boolean));
     for (const previousTask of previousTasks) {
-      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) removeComposerTask(previousTask.id);
+      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) {
+        removeComposerTask(previousTask.id);
+        state.messageScrollStates.delete(previousTask.id);
+      }
     }
     if (state.workspaceMessageSearch.open && nextSelectedTask
       && state.workspaceMessageSearch.workspaceId !== workspaceKey(nextSelectedTask)) {
@@ -11992,12 +12054,40 @@ const AgentHub = {
       renderStreamChatHeader(currentTask());
     } else refreshSupplementaryStreamChat(taskId);
   },
+  savedChatPosition(id) {
+    return savedChatPosition(state.tasks.find(task => task.id === id));
+  },
+  focusLoadedAnswer(exact, itemId) {
+    return focusRenderedMessage({ ...exact, itemId }, { behavior: "instant" });
+  },
+  hasVisibleAnswer(final) {
+    const view = chatScroll.getBoundingClientRect();
+    return [...chatLog.querySelectorAll('[data-role="agent"][data-turn-id]')].some(node => {
+      if (node.dataset.threadId !== final.threadId || node.dataset.provider !== final.provider
+        || node.dataset.turnId !== final.turnId || Number(node.dataset.terminalRevision) !== final.revision) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.bottom > view.top && rect.top < view.bottom;
+    });
+  },
+  restoreChatPosition(snapshot) {
+    if (snapshot?.binding !== activeChatHistoryBinding) return false;
+    if (snapshot.pinned) pinChatToBottom();
+    else {
+      const messages = state.messages.get(state.selectedId) ?? [];
+      const index = messages.findIndex(message => message.id === snapshot.anchor.id);
+      if (index >= 0 && messages.length - index > (state.messageRenderLimits.get(state.selectedId) ?? INITIAL_MESSAGE_RENDER_LIMIT)) {
+        state.messageRenderLimits.set(state.selectedId, messages.length - index);
+        renderMessages({ restoredScroll: snapshot });
+      } else restoreRetainedChatScroll(snapshot);
+    }
+    return true;
+  },
+  pinChatToBottom,
   releaseTaskHistory(taskId) {
     if (taskId === state.selectedId || state.visibleStreamTaskIds.includes(taskId)) return false;
     state.messages.delete(taskId);
     state.historyPagination.delete(taskId);
     state.messageRenderLimits.delete(taskId);
-    state.messageScrollStates.delete(taskId);
     return true;
   },
   setMessagesForExactNavigation(taskId, messages, exactNavigation) {

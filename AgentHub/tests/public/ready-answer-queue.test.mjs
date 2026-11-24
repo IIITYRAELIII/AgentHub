@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
+import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot } from "./composer-production.fixture.mjs";
+
+test("the oldest queued answer opens without reading; clicked answers and the running turn consume only their observed prefix", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "hub-ready-queue-"));
+  const terminals = new ProviderTurnTerminalStore({ dataDir });
+  const store = new TaskReadStateStore({ dataDir });
+  await store.initialize();
+  const browser = await launchBrowser();
+  t.after(async () => { await browser.close(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const entry = { ...snapshot().tasks[1], running: true, run: { operationKind: "user-turn", turnId: "working",
+    prompt: "in progress", startedAt: "2026-11-24T08:05:00Z", projectionState: "active" } };
+  const turnIds = ["mine", "sub-one", "sub-two"];
+  let last;
+  const items = [];
+  for (const [index, turnId] of turnIds.entries()) {
+    const updatedAt = new Date(Date.parse("2026-11-24T08:00:00Z") + index * 1000).toISOString();
+    const origin = { workspaceId: "w", workspaceName: "W", streamId: "s", streamName: "S", requestId: turnId };
+    const source = index ? { messageOrigin: origin, clientUserMessageId: "mcp:" + turnId } : {};
+    last = { turnId, updatedAt, terminalRevision: 1, interstreamOnly: index > 0 };
+    const answer = turnId + "\n\n" + "Long answer. ".repeat(1800);
+    await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId, status: "completed",
+      finalAnswer: answer, lastMessage: { text: answer, updatedAt }, payload: { history: source } });
+    items.push({ id: turnId, completed: true, terminalRevision: 1, status: "completed", completedAt: updatedAt, answer });
+  }
+  const service = new DesktopReadModelService({ lastTaskMessage: task => task.threadId === entry.threadId ? last : null,
+    resolveReadTask: p => p.threadId === entry.threadId && p.provider === entry.provider ? entry : null,
+    trustedDeviceUserId: () => "local", hasUnread: taskHasUnreadAnswer, readStateStore: store,
+    snapshot: ({ projectTask }) => { const s = snapshot(); s.tasks = [projectTask(s.tasks[0]), projectTask(entry)]; return s; } });
+  const first = await service.snapshot();
+  assert.deepEqual(first.tasks[1].readyAnswers.map(x => [x.turnId, !!x.interstreamOnly]), [
+    ["mine", false], ["sub-one", true], ["sub-two", true]]);
+  const history = { provider: entry.provider, threadId: entry.threadId, streamId: entry.streamId, start: 0,
+    end: 3, total: 3, version: "queued", items };
+  const page = await browser.newPage();
+  const reads = [];
+  await page.exposeFunction("__queueRead", p => { reads.push(p); return service.markTaskRead(p); });
+  const errors = await openFixture(page, {fixtureSnapshot: first});
+  await page.evaluate(history => {
+    const bridge = window.__agentHubVscode, original = bridge.postMessage;
+    bridge.postMessage = m => {
+      const respond = result => window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "agenthub:control-result", id: m.id, ok: true, result } }));
+      if (m.action === "mark-task-read") {
+        void window.__queueRead(m.params).then(result => {
+          if (!window.__loseQueueAck) respond(result);
+          else window.__persistedQueueRead = true;
+        });
+        return;
+      }
+      if (m.action === "open-turn") {
+        const item = history.items.find(x => x.id === m.params.turnId);
+        queueMicrotask(() => respond({history, snapshot: window.__agentHubFixture.snapshot,
+          focusedTurn: {turnId: item.id, provider: history.provider, taskThreadId: history.threadId,
+            turnThreadId: history.threadId, answer: item.answer, status: item.status, terminalRevision: 1, completedAt: item.completedAt} }));
+        return;
+      }
+      if (m.params?.streamId === history.streamId) window.__agentHubFixture.history = history;
+      original(m);
+    };
+  }, history);
+  await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+  const list = page.locator("[data-chat-answer-list]");
+  await list.locator("[data-ready-turn=mine]").waitFor();
+  assert.deepEqual(await list.locator("button").allTextContents(), ["Ответ готов", "Межпоточный ответ", "Межпоточный ответ"]);
+  const visible = id => page.evaluate(id => {
+    const r = document.querySelector('[data-chat-log] [data-role=agent][data-turn-id="' + id + '"]').getBoundingClientRect();
+    const v = document.querySelector("[data-chat-scroll]").getBoundingClientRect();
+    return r.top < v.bottom && r.bottom > v.top;
+  }, id);
+  assert.equal(await visible("mine"), true);
+  assert.equal(reads.length, 0);
+  await page.evaluate(() => { window.__loseQueueAck = true; });
+  await list.locator("[data-ready-turn=sub-one]").click();
+  await page.waitForFunction(() => window.__persistedQueueRead === true);
+  await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "partial-cursor" });
+  await page.evaluate(() => { window.__loseQueueAck = false; });
+  await list.locator("[data-ready-turn=sub-one]").waitFor({state:"detached"});
+  assert.equal(await visible("sub-one"), true);
+  assert.deepEqual(await list.locator("button").allTextContents(), ["Межпоточный ответ"]);
+  assert.equal((await service.markTaskRead(reads[0])).marked, true);
+  assert.equal(store.get({accountId:"local",provider:entry.provider,threadId:entry.threadId}).answerTurnId, "sub-one");
+  const late = {...first, version:"late-before-click"};
+  await applyFixtureSnapshot(page, late);
+  assert.equal(await list.locator("button").count(), 1);
+  const working = page.locator("[data-chat-scroll-down][data-working]");
+  await working.click();
+  await list.locator("button").waitFor({state:"detached"});
+  assert.equal(await working.isVisible(), true);
+  await page.waitForFunction(() => { const p=document.querySelector("[data-chat-scroll]"); return p.scrollHeight-p.clientHeight-p.scrollTop<2; });
+  assert.deepEqual(reads.map(r => r.final.turnId), ["sub-one","sub-two"]);
+  assert.equal((await service.snapshot()).tasks[1].unread,false);
+  assert.deepEqual(errors,[]);
+
+});

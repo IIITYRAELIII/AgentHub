@@ -28,6 +28,11 @@ test("journal arrows open at the chosen answer on the first frame and on repeate
       window.__agentHubVscode.postMessage = message => {
         if (message.action !== "open-turn") return original(message);
         const turnId = message.params.turnId;
+        if (window.__missingTurn) {
+          queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
+            data: { type: "agenthub:control-result", id: message.id, ok: false, error: "Ход не найден в журнале" } })));
+          return;
+        }
         const result = { history, snapshot: window.__agentHubFixture.snapshot,
           focusedTurn: { turnId, provider: "codex", taskThreadId: "thread-b", turnThreadId: "thread-b",
             terminalRevision: 1, status: "completed", completedAt: "2026-07-27T10:00:00Z", answer: "Selected " + turnId } };
@@ -65,7 +70,14 @@ test("journal arrows open at the chosen answer on the first frame and on repeate
       assert.deepEqual(await page.evaluate(() => window.__openingFrames), [true, true, true, true], turnId);
       await page.locator("[data-chat-scroll]").evaluate(pane => { pane.scrollTop = pane.scrollHeight; });
     }
-    // Default, unaddressed entry starts at the tail even after revisiting a chat.
+    await page.evaluate(() => { window.__missingTurn = true; });
+    await page.locator('[data-view-button="journal"]').click();
+    await page.locator("[data-journal-view] [data-open-turn]").first().click();
+    await page.waitForFunction(() => {
+      const pane = document.querySelector("[data-chat-scroll]");
+      return document.documentElement.dataset.view === "chat" && pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1;
+    });
+    // Returning to a chat left at the bottom restores that position.
     await page.locator('[data-view-button="journal"]').click();
     await page.locator("[data-chat-scroll]").evaluate(pane => { pane.scrollTop = 0; });
     const distance = await page.locator('[data-view-button="chat"]').evaluate(button => {

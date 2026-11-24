@@ -150,6 +150,7 @@ for (const scenario of ['first', 'newer-final', 'rotated', 'navigation', 'existi
         await page.waitForFunction(() => window.__firstHistory.opens.length === 1);
         await releaseOpen(0);
         await page.getByText('First canonical final', { exact: true }).waitFor();
+        await page.locator('[data-chat-answer-list] [data-ready-turn]').click();
         await page.waitForFunction(() => window.__firstHistory.results.length === 1);
         // A short page can already have requested viewport filling. Both that
         // request and the explicit button use the same older-page owner.
@@ -208,6 +209,7 @@ for (const scenario of ['first', 'newer-final', 'rotated', 'navigation', 'existi
       stage = 'released';
       if (scenario === 'first') {
         await page.getByText('First canonical final', { exact: true }).waitFor({ timeout: 3000 });
+        await page.locator('[data-chat-answer-list] [data-ready-turn]').click();
         await page.waitForFunction(() => window.__firstHistory.results.some(r => r.marked === true));
         await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute('data-answer-ready'));
         assert.equal(await page.locator('[data-activity-task-id="stream-b"][data-answer-ready]').count(), 0);
