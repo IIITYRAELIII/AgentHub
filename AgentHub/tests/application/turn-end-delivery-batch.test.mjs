@@ -507,11 +507,11 @@ test("cold recovery settles a sparse terminal page without rewriting already-cur
   state.service.commandTrace = trace.service;
   const startupTraceId = "fixture-sparse-terminal-startup";
   const health = createRuntimeHealth(), noop = async () => {};
-  const startup = new AgentHubStartupCoordinator({ telegramEnabled: false, health,
+  const startup = new AgentHubStartupCoordinator({ telegramEnabled: true, health,
     startMiniApp: noop, startDesktopControl: noop, startRuntimeCommand: noop, startHubMcp: noop,
     sanitizeRollouts: noop, initializeProvider: noop, providerIsRunning: () => true,
     retryTerminalProjections: (options) => state.service.retryPendingProjections({ ...options, recoverProjecting: true }),
-    retryNotifications: noop, restoreBackgroundJobs: noop, registerTelegramCommands: noop,
+    retryNotifications: () => state.service.retryPendingTelegram(), restoreBackgroundJobs: noop, registerTelegramCommands: noop,
     hasPendingRestart: () => true, finalizeRestart: noop, markReady: noop, startTimers: noop,
     readyMessage: () => "", pollTelegram: noop, waitForever: noop, log() {}, logError() {},
     startupTraceId, commandTrace: trace.service,
@@ -547,7 +547,16 @@ test("cold recovery settles a sparse terminal page without rewriting already-cur
   assert.ok(retainedSpans.every((span) => span.metadata.startupTraceId === startupTraceId));
   assert.ok(retainedSpans.every((span) => span.stage !== "terminal-journal-project"));
   const startupSpans = await trace.service.readCommandTimeline(`startup:${startupTraceId}`);
-  assert.ok(startupSpans.some((span) => span.stage === "startup-notifications" && span.outcome === "succeeded"));
+  const notifications = startupSpans.filter((span) => span.stage === "startup-notifications");
+  assert.deepEqual(notifications.map((span) => [span.metadata.action, span.outcome]), [
+    ["terminal-projections", "started"], ["terminal-projections", "succeeded"],
+    ["telegram-delivery", "started"], ["telegram-delivery", "succeeded"],
+  ]);
+  assert.ok(notifications.every((span) => span.metadata.startupTraceId === startupTraceId
+    && span.metadata.operationId === "notifications"));
+  assert.equal(notifications[0].metadata.operationSpanId, notifications[1].metadata.operationSpanId);
+  assert.equal(notifications[2].metadata.operationSpanId, notifications[3].metadata.operationSpanId);
+  assert.notEqual(notifications[0].metadata.operationSpanId, notifications[2].metadata.operationSpanId);
   assert.ok(startupSpans.some((span) => span.stage === "terminal-legacy-migration" && span.outcome === "succeeded"));
   const reopened = new TurnEndDeliveryService({
     terminalCommits: new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: state.root }) }),

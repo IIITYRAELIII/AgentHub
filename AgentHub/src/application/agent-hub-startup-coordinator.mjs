@@ -113,12 +113,13 @@ export class AgentHubStartupCoordinator {
     });
     // Wrap the existing awaited ports, keeping their order and failure handling.
     // Recording the start separately makes a never-settled port observable.
-    for (const [name, stage] of [
+    for (const [name, stage, action] of [
       ["startMiniApp", "web"], ["startDesktopControl", "desktop-control"],
       ["startRuntimeCommand", "runtime-command"], ["startHubMcp", "hub-mcp"],
       ["sanitizeRollouts", "history"], ["initializeProvider", "provider"],
       ["backfillProviderMetadata", "provider-metadata"],
-      ["retryTerminalProjections", "notifications"], ["retryNotifications", "notifications"],
+      ["retryTerminalProjections", "notifications", "terminal-projections"],
+      ["retryNotifications", "notifications", "telegram-delivery"],
       ["restoreBackgroundJobs", "background-jobs"],
       ["registerTelegramCommands", "telegram"], ["finalizeRestart", "restart"],
       ["markReady", "readiness"], ["startTimers", "timers"],
@@ -128,7 +129,8 @@ export class AgentHubStartupCoordinator {
       if (commandTrace?.measureBestEffort && typeof operation === "function") {
         this[name] = (...args) => commandTrace.measureBestEffort({
           commandId: `startup:${startupTraceId}`, stage: `startup-${stage}`,
-          transport: "server-runtime", metadata: { startupTraceId, operationId: stage },
+          transport: "server-runtime",
+          metadata: { startupTraceId, operationId: stage, ...(action ? { action } : {}) },
         }, () => operation(...args));
       }
     }
