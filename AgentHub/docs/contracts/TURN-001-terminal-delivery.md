@@ -218,7 +218,9 @@ terminal.
   same identity and status within the recorded time bounds, recovery uses that
   time to correct the journal, turn index and usage fact before ACK. Otherwise it
   can retain the valid time already stored for the exact journal turn. Both
-  paths preserve independently reported journal usage. The index and usage fact
+  paths preserve independently reported journal usage. The managed history and
+  completed answer list use the same proven time without changing retained raw
+  terminal evidence. The index and usage fact
   must match the journal record. Explicit image counts and accounting
   estimates must also be covered according to the same normalization and merge
   rules used for a journal write. Recovery persists the exact terminal

@@ -276,6 +276,43 @@ function selectOutbox(database, key) {
   `).get(key.provider, key.threadId, key.turnId, Number(key.terminalRevision)));
 }
 
+function selectPrecedingProjectionCompletedAt(database, key, revision, startedAt) {
+  const earlier = database.prepare(`
+    SELECT older.payload_json, older.created_at, current.status
+    FROM provider_turn_terminals AS current
+    JOIN provider_turn_terminal_outbox AS older
+      ON older.provider = current.provider AND older.thread_id = current.thread_id
+      AND older.turn_id = current.turn_id AND older.terminal_revision = current.terminal_revision - 1
+    WHERE current.provider = ? AND current.thread_id = ? AND current.turn_id = ?
+      AND current.terminal_revision = ?
+  `).get(key.provider, key.threadId, key.turnId, revision);
+  if (!earlier) return null;
+  const payload = parseJson(earlier.payload_json);
+  const completion = payload?.completion;
+  const ids = payload?.identity;
+  if (ids?.terminalRevision !== revision - 1
+    || ids.provider !== key.provider || ids.threadId !== key.threadId || ids.turnId !== key.turnId
+    || completion?.provider !== key.provider || completion.threadId !== key.threadId
+    || completion.turnId !== key.turnId || completion.status !== earlier.status) return null;
+  const completedAt = completion.completedAt;
+  if (typeof completedAt !== "string") return null;
+  const completed = Date.parse(completedAt);
+  const started = Date.parse(startedAt ?? "");
+  const recorded = Date.parse(earlier.created_at);
+  return Number.isFinite(completed) && Number.isFinite(recorded)
+    && completed <= recorded && (!Number.isFinite(started) || completed >= started)
+    ? completedAt : null;
+}
+
+function indexTerminalReadyAnswer(database, key, payload, lastMessage) {
+  const completion = payload?.completion;
+  const completedAt = completion?.completedAt == null && lastMessage?.text
+    ? selectPrecedingProjectionCompletedAt(database, key, key.terminalRevision, completion?.startedAt)
+    : null;
+  indexReadyAnswer(database, key,
+    completedAt ? { ...lastMessage, updatedAt: completedAt } : lastMessage, payload);
+}
+
 export class ProviderTurnTerminalStore {
   #dataDir;
   #mutations = new AsyncSqliteMutationQueue();
@@ -425,7 +462,6 @@ export class ProviderTurnTerminalStore {
         const commandClientUserMessageId = boundedClientUserMessageId(
           basePayload?.history?.clientUserMessageId ?? basePayload?.completion?.clientUserMessageId,
         );
-        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, basePayload);
         const payloadJson = JSON.stringify(payload);
         database.prepare(`
           INSERT INTO provider_turn_terminals (
@@ -447,6 +483,7 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
+        indexTerminalReadyAnswer(database, revisionIdentity, payload, revisionLastMessage);
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
           SET state = CASE
@@ -519,31 +556,7 @@ export class ProviderTurnTerminalStore {
     return this.#enqueue(() => {
       const database = this.#database();
       try {
-        const earlier = database.prepare(`
-          SELECT older.payload_json, older.created_at, current.status
-          FROM provider_turn_terminals AS current
-          JOIN provider_turn_terminal_outbox AS older
-            ON older.provider = current.provider AND older.thread_id = current.thread_id
-            AND older.turn_id = current.turn_id AND older.terminal_revision = current.terminal_revision - 1
-          WHERE current.provider = ? AND current.thread_id = ? AND current.turn_id = ?
-            AND current.terminal_revision = ?
-        `).get(key.provider, key.threadId, key.turnId, revision);
-        if (!earlier) return null;
-        const payload = parseJson(earlier.payload_json);
-        const completion = payload?.completion;
-        const ids = payload?.identity;
-        if (ids?.terminalRevision !== revision - 1
-          || ids.provider !== key.provider || ids.threadId !== key.threadId || ids.turnId !== key.turnId
-          || completion?.provider !== key.provider || completion.threadId !== key.threadId
-          || completion.turnId !== key.turnId || completion.status !== earlier.status) return null;
-        const completedAt = completion.completedAt;
-        if (typeof completedAt !== "string") return null;
-        const completed = Date.parse(completedAt);
-        const started = Date.parse(value.payload?.completion?.startedAt ?? "");
-        const recorded = Date.parse(earlier.created_at);
-        return Number.isFinite(completed) && Number.isFinite(recorded)
-          && completed <= recorded && (!Number.isFinite(started) || completed >= started)
-          ? completedAt : null;
+        return selectPrecedingProjectionCompletedAt(database, key, revision, value.payload?.completion?.startedAt);
       } finally {
         database.close();
       }
@@ -706,6 +719,7 @@ export class ProviderTurnTerminalStore {
     return this.#enqueue(() => {
       const database = this.#database();
       try {
+        if (state === "delivered") database.exec("BEGIN IMMEDIATE");
         const now = new Date().toISOString();
         const result = database.prepare(`
           UPDATE provider_turn_terminal_outbox
@@ -718,7 +732,24 @@ export class ProviderTurnTerminalStore {
           state, lastError || null, now,
           key.provider, key.threadId, key.turnId, key.terminalRevision,
         );
-        return Number(result.changes) === 1 ? selectOutbox(database, key) : null;
+        const outbox = Number(result.changes) === 1 ? selectOutbox(database, key) : null;
+        if (state === "delivered") {
+          if (outbox?.payload?.completion?.completedAt == null && outbox?.payload?.lastMessage?.text) {
+            const current = selectTerminal(database, key);
+            if (current?.terminalRevision === key.terminalRevision) {
+              indexTerminalReadyAnswer(database, key, current.payload, current.lastMessage);
+            }
+          }
+          database.exec("COMMIT");
+        }
+        return outbox;
+      } catch (error) {
+        if (database.isTransaction) {
+          try { database.exec("ROLLBACK"); } catch (cleanupError) {
+            throw new AggregateError([error, cleanupError], "Terminal acknowledgement rollback failed", { cause: error });
+          }
+        }
+        throw error;
       } finally {
         database.close();
       }

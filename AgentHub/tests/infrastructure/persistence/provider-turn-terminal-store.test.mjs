@@ -11,6 +11,7 @@ import {
   createCodexTerminalAuditScheduler,
 } from "../../../src/composition/provider-runtime-wiring-composition.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { MessageCommandLedgerStore } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { CodexTerminalAudit } from "../../../src/providers/codex/codex-terminal-audit.mjs";
 import { CodexTerminalReconciliationService } from "../../../src/providers/codex/codex-terminal-reconciliation-service.mjs";
@@ -1266,4 +1267,46 @@ test("preceding completion time is limited to the same current terminal and chro
     ...lateStartBase, finalAnswer: "reconciled", completedAt: null, startedAt: "2026-08-25T12:01:00.000Z",
   });
   assert.equal(await terminal.precedingProjectionCompletedAt(lateStart.outbox), null);
+});
+
+test("a sparse terminal updates the ready queue with its proven prior time", async (context) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-ready-answer-sparse-time-"));
+  const reader = new TaskReadStateStore({ dataDir });
+  context.after(async () => {
+    reader.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await reader.initialize();
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const original = completion({ startedAt: "2026-08-25T11:59:00.000Z" });
+  const before = await terminal.commit(original);
+  await terminal.acknowledge(await terminal.claim(before.outbox));
+  const sparse = await terminal.commit({ ...original, finalAnswer: "Recovered", completedAt: null });
+  const ready = (cursor = null) => reader.readyAnswers(original.provider, original.threadId, cursor);
+  const priorCursor = { answerAtMs: Date.parse(original.completedAt), answerTurnId: original.turnId, answerRevision: 1 };
+  const exact = { provider: original.provider, threadId: original.threadId, turnId: original.turnId,
+    revision: 2, completedAt: original.completedAt };
+  assert.deepEqual(ready(priorCursor), [exact]);
+  assert.equal(sparse.terminal.payload.completion.completedAt, null);
+
+  const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    const readPayloads = () => database.prepare(
+      "SELECT payload_json FROM provider_turn_terminal_outbox ORDER BY terminal_revision",
+    ).all();
+    const originalPayloads = readPayloads();
+    database.prepare("DELETE FROM ready_answer_index").run();
+    assert.deepEqual(ready(), []);
+    const claim = await terminal.claim(sparse.outbox);
+    assert.equal((await terminal.acknowledge(claim)).state, "delivered");
+    assert.deepEqual(ready(), [exact]);
+    assert.deepEqual(readPayloads(), originalPayloads);
+
+    const newerAt = "2026-08-25T12:00:01.000Z";
+    await terminal.commit({ ...original, completedAt: newerAt, finalAnswer: "New exact final" });
+    assert.equal(await terminal.acknowledge(claim), null);
+    assert.deepEqual(ready(), [{ ...exact, completedAt: newerAt, revision: 3 }]);
+  } finally {
+    database.close();
+  }
 });

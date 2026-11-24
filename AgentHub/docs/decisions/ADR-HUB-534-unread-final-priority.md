@@ -21,3 +21,9 @@ turn addresses always win. Anchor restoration, journal jumps and fallback openin
 preserve the unread cursor. Re-entry at the same address reapplies placement.
 The legacy automatic-read path can be removed once all supported snapshot producers
 supply the ready-answer collection.
+
+A same-status terminal revision can omit its completion time. The existing
+terminal store supplies the proven time from the immediate preceding revision
+to the ready-answer projection while keeping the current revision, answer,
+and classification. Commit and exact recovery ACK maintain the same index.
+The raw terminal revisions are retained. A late ACK cannot move a newer answer.

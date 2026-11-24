@@ -282,6 +282,20 @@ export class TurnEndDeliveryService {
     return { ...result, delivered: true };
   }
 
+  async #persistTerminalHistory(history, completion, body) {
+    const stored = await this.persistHistory(history, {
+      answer: body,
+      status: completion.status,
+      active: false,
+      turnId: completion.turnId,
+      terminalRevision: completion.terminalRevision,
+      completedAt: completion.completedAt,
+    });
+    if (stored?.failed) {
+      throw new Error(`history projection failed: ${stored.error || "unknown error"}`);
+    }
+  }
+
   async deliverOutbox(item, { waitForProjection = null, projectionOnly = false, startupTraceId = null } = {}) {
     if (!item || !this.terminalCommits) return false;
     const key = turnEndKey(item);
@@ -318,21 +332,13 @@ export class TurnEndDeliveryService {
             ? await measure("terminal-projection-readback", claimed, () => this.readTurnProjection(completion))
             : null;
           let journalCurrent = projectionRecordMatches(projection, completion, notificationBody);
+          const repairHistoryDate = recoveredCompletedAt && projectionIdentityMatches(projection?.record, completion)
+            && projection.record.completedAt !== recoveredCompletedAt;
           // For a sparse terminal the journal proof alone does not cover the exact
           // history revision, even if its display and accounting are already current.
           if (!journalCurrent || rawCompletion.completedAt == null || preservesReportedUsage(projection?.record, completion)) {
-            await measure("terminal-history-persist", claimed, async () => {
-              const historyProjection = await this.persistHistory(history, {
-                answer: notificationBody,
-                status: completion.status,
-                active: false,
-                turnId: completion.turnId,
-                terminalRevision,
-              });
-              if (historyProjection?.failed) {
-                throw new Error(`history projection failed: ${historyProjection.error || "unknown error"}`);
-              }
-            });
+            await measure("terminal-history-persist", claimed,
+              () => this.#persistTerminalHistory(history, completion, notificationBody));
             // The exact final is already durable and readable by task-history.
             // Publish its existing last-message projection before accounting or
             // the global journal index can stall. This is not an outbox ACK:
@@ -400,6 +406,12 @@ export class TurnEndDeliveryService {
           if (typeof this.terminalCommits.get === "function") {
             const latest = await measure("terminal-revision-read", claimed, () => this.terminalCommits.get(claimed));
             if (latest?.terminalRevision !== terminalRevision) return false;
+          }
+          if (repairHistoryDate) {
+            // The history owner merges existing journal records. Publish the corrected date
+            // again after the record and its derived projections have been verified.
+            await measure("terminal-history-persist", claimed,
+              () => this.#persistTerminalHistory(history, completion, notificationBody));
           }
           this.rememberCompletion(completion, notificationBody);
           this.legacy.markProjected(completion);
