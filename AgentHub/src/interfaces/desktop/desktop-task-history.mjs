@@ -10,6 +10,7 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
+import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
 import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
@@ -140,8 +141,10 @@ export function visibleTaskHistoryMessageCount(history) {
         : (role === "user" && Array.isArray(item?.attachments) ? item.attachments : []);
       return Boolean(text || attachments.length);
     });
+    const phaseGroups = Array.isArray(item?.activityGroups) ? item.activityGroups : [];
     const parentAgents = messages.filter((message) => (
       message?.role === "agent" && message?.kind !== "subagent"
+      && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId)
     ));
     const agentResponseVisible = item?.completed === true || item?.active !== true;
     const visibleAgent = agentResponseVisible
@@ -154,7 +157,8 @@ export function visibleTaskHistoryMessageCount(history) {
       || message === visibleAgent
     )).length;
     if (!messages.some((message) => message?.role === "user") && displayUserPrompt(item?.prompt)) count += 1;
-    if (!visibleAgent && agentResponseVisible && String(item?.answer ?? "").trim()) count += 1;
+    if (!visibleAgent && agentResponseVisible && (String(item?.answer ?? "").trim()
+      || phaseGroups.some(group => group.phase === "partial_answer" && group.reasoning))) count += 1;
     return total + count;
   }, 0);
 }
@@ -291,7 +295,7 @@ export function mergeDurableTaskHistory(hydratedHistory, durableHistory) {
         ? structuredClone(durable.activities)
         : current.activities,
       activityGroups: Array.isArray(durable?.activityGroups) && durable.activityGroups.length
-        ? structuredClone(durable.activityGroups)
+        ? retainPartialAnswerGroups(current.activityGroups, structuredClone(durable.activityGroups))
         : current.activityGroups,
     };
     merged.messages = mergeDurableMessages(

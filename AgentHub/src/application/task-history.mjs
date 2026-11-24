@@ -345,7 +345,7 @@ function codexVisibleReasoning(item) {
   }
   if (item?.type !== "agentMessage") return "";
   const phase = String(item.phase ?? "").trim();
-  if (!["analysis", "commentary", "reasoning"].includes(phase)) return "";
+  if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return "";
   return String(item.text ?? "").trim();
 }
 
@@ -371,8 +371,10 @@ export function codexTurnActivityGroups(turn) {
     }
     const reasoning = codexVisibleReasoning(item);
     if (reasoning) {
+      const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
       current = {
-        id: `${item?.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
+        id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
+        ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
         ...(normalizedResponseAnnotationItemId(item.id) ? { sourceItemId: normalizedResponseAnnotationItemId(item.id) } : {}),
         reasoning,
         ...(target ? { responseAnnotationTarget: target } : {}),
@@ -472,7 +474,7 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
           : {}),
       }] : [];
     }
-    if (isCodexAnswerItem(item) && String(item.text ?? "").trim()) {
+    if (isCodexAnswerItem(item) && codexAnswerPhase(item) !== "partial_answer" && String(item.text ?? "").trim()) {
       const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(item.text), target);
       return [{
         itemId: messageItemId(turnId, "agent", item, index),
@@ -606,7 +608,7 @@ export function codexThreadHistory(turns, options = {}) {
     const prompt = userMessage?.text ?? "";
     if (!userMessage) return [];
     const visibleAnswer = messages
-      .filter((item) => item.role === "agent")
+      .filter((item) => item.role === "agent" && !["analysis", "commentary", "reasoning"].includes(item.phase))
       .map((item) => item.text)
       .join("\n\n")
       .trim();

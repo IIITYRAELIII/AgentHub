@@ -16,11 +16,14 @@ import {
   markProviderTurnEvent,
 } from "../../domain/task-runs.mjs";
 
-function upsertCommentaryBlock(dependencies, run, item, sourceItemId) {
+function projectAgentTraceItem(dependencies, run, item, sourceItemId) {
+  const phase = String(item?.phase ?? "");
+  if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return;
   const block = {
     id: item.id,
     sourceItemId,
     kind: "commentary",
+    phase,
     text: codexAgentMessageSourceText(item),
   };
   if (item.responseAnnotationTarget) block.responseAnnotationTarget = item.responseAnnotationTarget;
@@ -300,9 +303,7 @@ export class CodexEventService {
         delta,
         hydrationReplay: params.agentHubHydrationReplay === true,
       });
-      if (["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""))) {
-        upsertCommentaryBlock(d, run, item, params.itemId ?? "");
-      }
+      projectAgentTraceItem(d, run, item, params.itemId ?? "");
       if (delta && params.agentHubHydrationReplay !== true) {
         const reasoning = ["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""));
         markProviderTurnContent(run, {
@@ -346,9 +347,7 @@ export class CodexEventService {
       }
       if (run) {
         const item = startCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        if (["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""))) {
-          upsertCommentaryBlock(d, run, item, params.item?.id ?? "");
-        }
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "");
         d.startLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, false));
         const activity = d.itemActivity(params.item, false);
@@ -368,9 +367,7 @@ export class CodexEventService {
       }
       if (run) {
         const item = completeCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        if (["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""))) {
-          upsertCommentaryBlock(d, run, item, params.item?.id ?? "");
-        }
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "");
         d.completeLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, true));
         const activity = d.itemActivity(params.item, true);

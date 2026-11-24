@@ -3,7 +3,7 @@ import test from "node:test";
 import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-tracker.mjs";
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
 import { ContextCompactionTracker, isContextCompactionItem } from "../../../src/providers/codex/context-compaction-tracker.mjs";
-import { upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
+import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
 import { codexTraceEntry } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -328,7 +328,7 @@ test("Codex event service exposes commentary as a live reasoning block", async (
     method: "item/agentMessage/delta",
     params: { turnId: "t1", itemId: "comment-1", delta: "Проверяю." },
   });
-  assert.deepEqual(blocks.at(-1), { id: "comment-1", sourceItemId: "comment-1", kind: "commentary", text: "Проверяю." });
+  assert.deepEqual(blocks.at(-1), { id: "comment-1", sourceItemId: "comment-1", kind: "commentary", phase: "commentary", text: "Проверяю." });
   assert.equal(run.providerStart.phase, "reasoning");
   assert.equal(Number.isFinite(run.providerStart.firstContentAtMs), true);
 });
@@ -639,4 +639,53 @@ test("concurrent compaction notifications retain the estimate through the owning
   assert.equal(compactions.get(identity.threadId).measurementKind, "estimated");
   assert.equal(compactions.get(identity.threadId).afterPercent, 30);
   assert.equal(usage.latestExactContext(identity.threadId).usedTokens, 600);
+});
+
+test("App Server partial items retain their identities and finish only on the turn event", async () => {
+  const run = { provider: "codex", threadId: "thread-partial", turnId: "turn-partial", status: "running" };
+  const terminals = [];
+  const service = createService(run, {
+    upsertReasoningBlock: upsertRunReasoningBlock,
+    replaceActivityGroups: replaceRunActivityGroups,
+    turnActivityGroups: codexTurnActivityGroups,
+    appendActivity: appendRunActivity,
+    itemActivity: (item, done) => item.type === "commandExecution" ? {
+      id: item.id, type: "command", status: done ? "completed" : "running",
+    } : null,
+    completeManaged: (owner) => { terminals.push(structuredClone(owner)); },
+  });
+  const emit = (method, params) => service.handle({ method, params: {
+    threadId: run.threadId, turnId: run.turnId, ...params,
+  } });
+  const commentary = { id: "comment", type: "agentMessage", phase: "commentary", text: "Shared" };
+  const first = { id: "part-a", type: "agentMessage", phase: "partial_answer" };
+  const second = { id: "part-b", type: "agentMessage", phase: "partial_answer", text: "Shared" };
+  const command = { id: "tool", type: "commandExecution", command: "git status", status: "completed" };
+  await emit("item/completed", { item: commentary });
+  await emit("item/started", { item: first });
+  await emit("item/agentMessage/delta", { itemId: first.id, delta: "Shared" });
+  await emit("item/completed", { item: { ...first, text: "Shared" } });
+  await emit("item/started", { item: command });
+  await emit("item/completed", { item: command });
+  await emit("item/completed", { item: second });
+  assert.equal(run.status, "running");
+  assert.equal(run.responseText, "");
+  assert.equal(run.responseItemId, null);
+  assert.equal(terminals.length, 0);
+  assert.deepEqual(run.activityGroups.map(group => [group.phase, group.sourceItemId, group.reasoning]), [
+    ["commentary", "comment", "Shared"],
+    ["partial_answer", "part-a", "Shared"],
+    ["partial_answer", "part-b", "Shared"],
+  ]);
+  assert.equal(run.activityGroups[1].activities[0].id, "tool");
+
+  const laterTool = { ...command, id: "later-tool" };
+  await emit("item/completed", { item: { ...first, text: "Shared" } });
+  await emit("item/completed", { item: laterTool });
+  assert.equal(run.activityGroups[2].activities[0].id, laterTool.id);
+
+  await emit("turn/completed", { turn: { id: run.turnId, status: "interrupted", items: [commentary, second] } });
+  assert.equal(terminals.length, 1);
+  assert.deepEqual(terminals[0].activityGroups.map(group => group.sourceItemId), ["comment", "part-a", "part-b"]);
+  assert.equal(terminals[0].responseText, "");
 });

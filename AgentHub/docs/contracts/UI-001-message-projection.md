@@ -483,11 +483,16 @@ receipts are independent and are not evicted with history (ADR-HUB-343).
 
 Known phased Codex rollout items retain their native item identity and phase
 through observation and active-history projection. Commentary remains in its
-trace group, while an explicit streaming final keeps its own answer body and
-citations, including when its text equals an earlier commentary item. The
-existing item reducer preserves a later streamed item during an older rollout
-observation. Unphased legacy recovery and exact terminal status/content retain
-their existing owners.
+trace group and is identified as a message during work. A native partial answer
+occupies an individually labelled block in the same ordered trace, with the
+following tool steps attached to that block. The explicit streaming final keeps
+its own answer body and citations even when text repeats across distinct native
+items. Partial answers survive interrupted history and remain addressable by
+their original item identity. Only turn-level evidence controls occupancy,
+read state, and the ready marker. The existing item reducer preserves a later
+streamed item during an older rollout observation. Unphased legacy recovery
+and exact terminal status/content retain their existing owners. See
+[ADR-HUB-535](../decisions/ADR-HUB-535-phased-codex-output.md).
 
 That read captures the reducer's process-local mutation revision before yielding.
 Native start, delta, completion, hydration and accepted observation advance it.

@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
+import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
@@ -121,6 +122,7 @@ function cleanActivityGroups(groups) {
       ...(normalizedResponseAnnotationItemId(group?.sourceItemId) ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
       reasoning,
       activities,
+      ...(group?.phase === "commentary" || group?.phase === "partial_answer" ? { phase: group.phase } : {}),
       ...(Number(group?.omittedGroupsBefore) > 0
         ? { omittedGroupsBefore: Math.min(1_000_000, Math.floor(Number(group.omittedGroupsBefore))) } : {}),
       ...(Number(group?.omittedActivities) > 0
@@ -392,7 +394,8 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       if (itemId) byItemId.set(itemId, message);
     }
     const next = { ...turn };
-    if (Array.isArray(turn.activityGroups)) next.activityGroups = turn.activityGroups.map((group) => {
+    const groups = retainPartialAnswerGroups(existingTurn.activityGroups, turn.activityGroups ?? []);
+    if (groups.length) next.activityGroups = groups.map((group) => {
       const nativeId = normalizedResponseAnnotationItemId(group?.sourceItemId);
       const matches = nativeId ? (existingTurn.activityGroups ?? []).filter(previous => (
         previous.id === group.id && previous.sourceItemId === nativeId

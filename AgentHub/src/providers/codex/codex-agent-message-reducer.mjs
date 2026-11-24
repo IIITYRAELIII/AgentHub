@@ -126,9 +126,10 @@ function synchronizeResponse(run) {
     run.responseAnnotationReferences = [];
     return null;
   }
-  run.responseItemId = selected.id;
-  run.responseText = String(selected.text ?? "");
-  run.responseAnnotationReferences = Array.isArray(selected.responseAnnotationReferences)
+  const answerBody = selected.phase !== "partial_answer";
+  run.responseItemId = answerBody ? selected.id : null;
+  run.responseText = answerBody ? String(selected.text ?? "") : "";
+  run.responseAnnotationReferences = answerBody && Array.isArray(selected.responseAnnotationReferences)
     ? selected.responseAnnotationReferences.map((reference) => ({ ...reference }))
     : [];
   return selected;

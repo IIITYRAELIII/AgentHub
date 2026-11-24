@@ -46,9 +46,12 @@ function currentRunActivityGroup(run) {
   return group;
 }
 
-export function upsertRunReasoningBlock(run, { id, sourceItemId = id, kind = "reasoning", text = "", delta = "", responseAnnotationTarget } = {}) {
+export function upsertRunReasoningBlock(run, {
+  id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "", responseAnnotationTarget,
+} = {}) {
   if (!run) return null;
-  const groupId = `${kind === "commentary" ? "commentary" : "reasoning"}:${boundedTraceId(String(id ?? "current").trim() || "current")}`;
+  const groupKind = phase === "partial_answer" ? phase : kind === "commentary" ? "commentary" : "reasoning";
+  const groupId = `${groupKind}:${boundedTraceId(String(id ?? "current").trim() || "current")}`;
   const groups = runActivityGroups(run);
   let group = groups.find((entry) => entry.id === groupId);
   if (!group) {
@@ -58,11 +61,12 @@ export function upsertRunReasoningBlock(run, { id, sourceItemId = id, kind = "re
     if (target) group.responseAnnotationTarget = target;
     groups.push(group);
   }
+  if (phase === "commentary" || phase === "partial_answer") group.phase = phase;
   if (text) group.reasoning = String(text).trim();
   else if (delta) group.reasoning = `${group.reasoning}${String(delta)}`.slice(-40_000);
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);
   if (nativeItemId) group.sourceItemId = nativeItemId;
-  run.currentActivityGroupId = groupId;
+  if (phase !== "partial_answer" || groups.at(-1) === group) run.currentActivityGroupId = groupId;
   trimRunActivityCollection(run, "activityGroups");
   return group;
 }
@@ -85,15 +89,37 @@ export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
   });
 }
 
+export function retainPartialAnswerGroups(previous, groups, { preferRetained = false } = {}) {
+  if (!Array.isArray(previous)) return groups;
+  const retained = previous.filter(group => group.phase === "partial_answer" && group.sourceItemId && group.reasoning);
+  if (!retained.length) return groups;
+  const next = [...groups];
+  // A bounded or interrupted snapshot may omit an already observed item.
+  // Use retained siblings to place it within the same turn.
+  for (const group of retained) {
+    const current = next.findIndex(candidate => candidate.id === group.id && candidate.sourceItemId === group.sourceItemId);
+    if (current >= 0) {
+      if (preferRetained) next[current] = { ...next[current], reasoning: group.reasoning };
+      continue;
+    }
+    const laterIds = new Set(previous.slice(previous.indexOf(group) + 1).map(anchor => anchor.id));
+    const following = next.findIndex(candidate => laterIds.has(candidate.id));
+    next.splice(following >= 0 ? following : next.length, 0, group);
+  }
+  return next;
+}
+
 export function replaceRunActivityGroups(run, groups) {
   if (!run) return [];
-  run.activityGroups = preserveRunActivityAnnotationTargets(run, groups).map((group, index) => ({
+  const projected = preserveRunActivityAnnotationTargets(run, groups);
+  run.activityGroups = retainPartialAnswerGroups(run.activityGroups, projected).map((group, index) => ({
     id: String(group?.id ?? `group:${index}`),
     ...(normalizedResponseAnnotationTarget(group?.responseAnnotationTarget)
       ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
     ...(normalizedResponseAnnotationItemId(group?.sourceItemId)
       ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
     reasoning: String(group?.reasoning ?? ""),
+    ...(group?.phase === "commentary" || group?.phase === "partial_answer" ? { phase: group.phase } : {}),
     activities: (Array.isArray(group?.activities) ? group.activities : []).map((activity, activityIndex) => (
       normalizedRunActivity(activity, `group:${index}:activity:${activityIndex}`)
     )),

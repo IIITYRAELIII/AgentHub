@@ -10012,6 +10012,17 @@ button.attachment-preparing-label {
   overflow-wrap: anywhere;
 }
 
+.turn-trace-phase {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.turn-trace-phase[data-phase="partial_answer"] + .turn-trace-reasoning {
+  color: inherit;
+  font-size: inherit;
+}
+
 .turn-trace-reasoning > :first-child {
   margin-top: 0;
 }
