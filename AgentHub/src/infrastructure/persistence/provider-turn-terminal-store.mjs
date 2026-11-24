@@ -623,17 +623,27 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  startupPendingPage(after = null) {
+  startupPendingPage(after, isPrepared) {
     return this.#enqueue(() => {
       const database = this.#database();
       try {
-        return database.prepare(`
-          SELECT * FROM provider_turn_terminal_outbox
+        database.function("history_prepared", (provider, threadId, turnId, revision) =>
+          Number(isPrepared({ provider, threadId, turnId }, revision)));
+        const query = database.prepare(`
+          SELECT * FROM provider_turn_terminal_outbox INDEXED BY provider_turn_terminal_outbox_admission_idx
           WHERE (state = 'pending' OR command_state = 'intent')
             AND (provider, thread_id, turn_id, terminal_revision) > (?, ?, ?, ?)
+            AND (command_state = 'intent' OR history_prepared(provider, thread_id, turn_id, terminal_revision) = 0)
           ORDER BY provider, thread_id, turn_id, terminal_revision
           LIMIT 100
-        `).all(after?.provider ?? "", after?.threadId ?? "", after?.turnId ?? "", after?.terminalRevision ?? 0).map(outboxRow);
+        `);
+        if (after) {
+          const page = query.all(after.provider, after.threadId, after.turnId, after.terminalRevision);
+          if (page.length) return page.map(outboxRow);
+        }
+        // An earlier turn can be revised while another page is being persisted.
+        // Only an empty snapshot over the entire pending index finishes admission.
+        return query.all("", "", "", 0).map(outboxRow);
       } finally {
         database.close();
       }

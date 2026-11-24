@@ -1347,3 +1347,32 @@ test("startup prepares every page of unresolved exact revisions and refuses a fa
   assert.deepEqual(saved, Array.from({ length: 101 }, (_, i) => String(i).padStart(3, "0")));
   assert.equal((await store.pendingProjections({ limit: 101 })).length, 101);
 });
+
+test("startup revisits a prepared turn corrected behind the previous page boundary", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-startup-revised-page-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store });
+  const writer = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  for (let i = 0; i <= 100; i++) {
+    await terminal.commit(completion({ turnId: String(i).padStart(3, "0") }));
+  }
+  const writes = [];
+  const owner = new TurnEndDeliveryService({
+    terminalCommits: terminal, taskRuns: { forEvent: () => null },
+    rememberLastMessage() {}, rememberSeenTurn() {},
+    async persistHistory(history, projection) {
+      writes.push([history.turnId, projection.terminalRevision, projection.answer]);
+      if (history.turnId === "100") {
+        await writer.commit(completion({ turnId: "000", finalAnswer: "Corrected on the next page" }));
+        await writer.commit(completion({ turnId: "001-new", finalAnswer: "New turn behind cursor" }));
+      }
+    },
+  });
+  assert.equal((await owner.prepareStartupProjections()).prepared, 102);
+  assert.equal(writes.length, 103);
+  assert.deepEqual(writes.slice(-2), [
+    ["000", 2, "Corrected on the next page"], ["001-new", 1, "New turn behind cursor"],
+  ]);
+  assert.equal((await store.pendingProjections({ limit: 200 })).length, 102);
+});

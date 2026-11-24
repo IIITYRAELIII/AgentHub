@@ -316,9 +316,10 @@ export class TurnEndDeliveryService {
     const legacy = this.legacy.values();
     const committed = new Set((await this.terminalCommits.committedProjectionKeys(legacy)).map(turnEndKey));
     await this.#migrateLegacyProjections(legacy.filter(item => !committed.has(turnEndKey(item))), { required: true });
+    const isPrepared = (identity, revision) => this.startupPublishedProjections.get(turnEndKey(identity)) === revision;
     let after = null;
     for (;;) {
-      const page = await this.terminalCommits.startupPendingPage(after);
+      const page = await this.terminalCommits.startupPendingPage(after, isPrepared);
       if (!page.length) break;
       for (const item of page) {
         if (item.state !== "pending") continue;

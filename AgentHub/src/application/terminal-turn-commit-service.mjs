@@ -407,8 +407,8 @@ export class TerminalTurnCommitService {
     return this.store.committedProjectionKeys(items);
   }
 
-  async startupPendingPage(after) {
-    const page = await this.store.startupPendingPage(after);
+  async startupPendingPage(after, isPrepared) {
+    const page = await this.store.startupPendingPage(after, isPrepared);
     for (const item of page) {
       if (item.channels.command.state !== "intent") continue;
       const current = await this.store.get(item);
