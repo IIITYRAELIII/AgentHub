@@ -34,7 +34,7 @@ with zipfile.ZipFile(a.output, "w") as z:
 // Replace the public installer's deployment effect in this isolated fixture.
 // Its Windows worker dispatch, the Hub processes and the queue are real.
 function installerFixture(outcome) {
-  return `import argparse, importlib.util, json, pathlib, sys
+  return `import argparse, importlib.util, json, pathlib, subprocess, sys
 spec=importlib.util.spec_from_file_location("public_installer", ${JSON.stringify(path.join(APP, "distribution", "install_release.py"))})
 module=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -44,20 +44,44 @@ native_api=module.native_api
 clean_installer_environment=module.clean_installer_environment
 WorkerDispatchError=module.WorkerDispatchError
 if __name__ == "__main__":
-    if ${outcome === "prepare-refused" ? "True" : "False"}:
+    refusal = ${JSON.stringify(outcome)}
+    if refusal in ("scratch-refused", "prepare-refused", "provider-refused"):
         module.__file__ = __file__
+        scratch = pathlib.Path(sys.argv[sys.argv.index("--scratch-root")+1])
+        operation_id = sys.argv[sys.argv.index("--operation-id")+1]
         write_record = module._write_record
-        def deny_request(file, record):
-            if file.name == "request.json":
+        mkdir = pathlib.Path.mkdir
+        def observe():
+            with (scratch.parent/"installer-observed.json").open("x") as observed:
+                json.dump(dict(operation_id=operation_id), observed)
+        def deny_scratch(folder, *args, **kwargs):
+            if folder == scratch:
+                observe()
+                raise PermissionError("fixture cannot create installer scratch")
+            return mkdir(folder, *args, **kwargs)
+        def write_or_refuse(file, record):
+            if refusal == "prepare-refused" and file.name == "request.json":
                 assert file.parent.is_dir()
-                with (file.parent.parent/"observed.json").open("x") as observed:
-                    json.dump(dict(operation_id=record["operationId"]), observed)
+                assert record["operationId"] == operation_id
+                observe()
                 raise PermissionError("fixture cannot save the installer request")
+            if refusal == "provider-refused" and file.name == "worker-dispatch-failure.json":
+                raise PermissionError("fixture cannot save the provider refusal")
             return write_record(file, record)
         def unexpected_dispatch(*args, **kwargs):
             raise AssertionError("installer worker must not launch")
-        module._write_record = deny_request
-        module.independent_worker = unexpected_dispatch
+        def refuse_provider(command, **kwargs):
+            observe()
+            reply = dict(returnValue=2, pid=None)
+            write_record(pathlib.Path(json.loads(kwargs["input"])["result"]), reply)
+            return subprocess.CompletedProcess(command, 0, json.dumps(reply), "")
+        module._write_record = write_or_refuse
+        if refusal == "scratch-refused":
+            pathlib.Path.mkdir = deny_scratch
+        if refusal == "provider-refused":
+            module.subprocess.run = refuse_provider
+        else:
+            module.independent_worker = unexpected_dispatch
         module.autonomous_main()
         raise AssertionError("installer should have exited with its refusal")
     p=argparse.ArgumentParser()
@@ -151,7 +175,8 @@ test("external release worker resumes from owner receipts and rejects tool drift
 }, async (t) => {
   const publisher = await prepareWindowsLockDirectoryPublisher();
   t.after(() => publisher.shutdown());
-  for (const outcome of ["succeeded", "rolled-back", "prepare-refused", "failed", "tool-drift", "build-drift"]) {
+  for (const outcome of ["succeeded", "rolled-back", "scratch-refused", "prepare-refused", "provider-refused",
+    "failed", "tool-drift", "build-drift"]) {
     await t.test(outcome, async (sub) => {
       const base = await mkdtemp(path.join(os.tmpdir(), "hub-release-continuation-"));
       const runtimeRoot = path.join(base, "runtime");
@@ -307,7 +332,7 @@ test("external release worker resumes from owner receipts and rejects tool drift
       if (installation) {
         assert.equal(report.installer.operationId, dispatch.operationId);
         assert.equal(report.installer.entityType, "maintenance-operation");
-      } else if (outcome === "prepare-refused") {
+      } else if (outcome.endsWith("-refused")) {
         assert.equal(report.installer.outcome, "worker-not-resumed");
         assert.equal(report.installer.operationId, dispatch.operationId);
         const diagnostic = await read(path.join(directory, "install-dispatch.stderr"));
@@ -315,13 +340,27 @@ test("external release worker resumes from owner receipts and rejects tool drift
         assert.equal(diagnostic.operationId, dispatch.operationId);
         const installer = await readFile(path.join(directory, "install_release.py"));
         assert.equal(diagnostic.installerSha256, createHash("sha256").update(installer).digest("hex"));
-        assert.equal(diagnostic.stage, "prepare-worker");
+        const stages = { "scratch-refused": "prepare-scratch", "prepare-refused": "prepare-worker",
+          "provider-refused": "wmi-reply" };
+        assert.equal(diagnostic.stage, stages[outcome]);
         assert.equal(diagnostic.resumeAttempted, false);
         assert.equal(diagnostic.failureRecordSaved, false);
-        assert.equal((await read(path.join(scratch, "observed.json"))).operation_id, dispatch.operationId);
-        const caches = (await readdir(scratch)).filter(name => name.startsWith("agenthub-autonomous-"));
-        assert.equal(caches.length, 1);
-        assert.deepEqual(await readdir(path.join(scratch, caches[0])), []);
+        assert.equal((await read(path.join(directory, "installer-observed.json"))).operation_id, dispatch.operationId);
+        if (outcome === "scratch-refused") {
+          await assert.rejects(readdir(scratch), { code: "ENOENT" });
+        } else {
+          const caches = (await readdir(scratch)).filter(name => name.startsWith("agenthub-autonomous-"));
+          assert.equal(caches.length, 1);
+          const files = await readdir(path.join(scratch, caches[0]));
+          if (outcome === "prepare-refused") assert.deepEqual(files, []);
+          else {
+            assert.equal(diagnostic.reason, "wmi-create-refused");
+            assert.equal(diagnostic.providerReturnValue, 2);
+            assert.equal(diagnostic.workerPid, null);
+            assert.deepEqual(files.sort(), ["install_release.py", "request.json", "worker-create-intent.json",
+              "worker-create-result.json"]);
+          }
+        }
       } else {
         const stages = { failed: "checks", "tool-drift": "tool-snapshot", "build-drift": "build" };
         assert.equal(report.stage, stages[outcome]);

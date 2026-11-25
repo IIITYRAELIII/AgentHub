@@ -920,7 +920,7 @@ class WorkerDispatchError(RuntimeError):
 
 
 WORKER_DISPATCH_STAGES = (
-    "prepare-worker", "working-directory", "native-api", "caller-job-check",
+    "prepare-scratch", "prepare-worker", "working-directory", "native-api", "caller-job-check",
     "creation-intent", "wmi-launch", "wmi-reply",
     "worker-identity", "worker-security", "worker-job-check", "worker-thread",
     "record-worker-proof", "resume-thread",
@@ -1041,6 +1041,10 @@ try {$b=[Text.UTF8Encoding]::new($false).GetBytes($v);$f.Write($b,0,$b.Length);$
             checks["reason"] = "wmi-reply-invalid"
             raise ValueError("Invalid Windows process provider return value")
         if return_value != 0:
+            pid = reply.get("pid")
+            if "pid" not in reply or (pid is not None and (type(pid) is not int or pid != 0)):
+                checks["reason"] = "wmi-reply-invalid"
+                raise ValueError("Windows process provider returned conflicting creation evidence")
             checks["reason"] = "wmi-create-refused"
             raise RuntimeError("Windows process provider refused creation: "+str(reply.get("returnValue")))
         if type(reply.get("pid")) is not int or reply["pid"] <= 0:
@@ -2253,8 +2257,6 @@ def autonomous_main():
     mode = choose_install_mode(args.mode)
     if (args.resume_prestop or args.resume_partialstop) and mode != "force":
         parser.error("Historical stop continuation requires explicit --mode force")
-    scratch=args.scratch_root.resolve(); scratch.mkdir(parents=True,exist_ok=True); _plain_chain(scratch)
-    if scratch.is_relative_to(root) or root.is_relative_to(scratch): raise ValueError("Installer scratch must be outside the selected runtime")
     if args.archive and (not args.sha256 or not re.fullmatch('[0-9a-f]{64}',args.sha256)): parser.error("--archive requires exact --sha256")
     selection=dict(runtimeRoot=str(root),runtimeIdentity=_directory_identity(root),release=args.release,
                    archive=str(args.archive.resolve(strict=True)) if args.archive else None,sha256=args.sha256,
@@ -2268,6 +2270,16 @@ def autonomous_main():
         parser.error("Continuation requires one mode, exact original and archive input")
     if (original is not None and not (args.resume_prestop or args.resume_partialstop)) or args.update_status:
         print(json.dumps(original_status(op,original))); return
+    try:
+        scratch = args.scratch_root.resolve()
+        if scratch.is_relative_to(root) or root.is_relative_to(scratch):
+            raise ValueError("Installer scratch must be outside the selected runtime")
+        scratch.mkdir(parents=True, exist_ok=True)
+        _plain_chain(scratch)
+    except (OSError, ValueError, RuntimeError) as error:
+        report_worker_dispatch_failure(selection, dict(
+            stage="prepare-scratch", windowsBuild=sys.getwindowsversion().build,
+            workerIdentityVerified=False, resumeAttempted=False, winerror=getattr(error, "winerror", None)), False)
     cache=scratch/('agenthub-autonomous-'+hashlib.sha256((str(root)+'\0'+op).encode()).hexdigest()[:32])
     if args.resume_prestop or args.resume_partialstop:
         completed_key = "autonomousPartialResume" if args.resume_partialstop else "autonomousResume"

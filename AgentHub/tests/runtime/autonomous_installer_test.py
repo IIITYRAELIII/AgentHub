@@ -1329,11 +1329,12 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
 
     def test_cli_distinguishes_wmi_reply_failures_and_reads_them_back_without_replay(self):
         cases = [
-            ("private unparseable stdout", {"returnValue": 2, "pid": None}, "wmi-reply-invalid"),
-            ('{"returnValue":0,"pid":123}', None, "wmi-result-unreadable"),
-            ('{"returnValue":0,"pid":123}', {"returnValue": 0, "pid": 456}, "wmi-reply-mismatch"),
+            ("private unparseable stdout", {"returnValue": 2, "pid": None}, "wmi-reply-invalid", None),
+            ('{"returnValue":0,"pid":123}', None, "wmi-result-unreadable", None),
+            ('{"returnValue":0,"pid":123}', {"returnValue": 0, "pid": 456}, "wmi-reply-mismatch", None),
+            ('{"returnValue":2,"pid":123}', {"returnValue": 2, "pid": 123}, "wmi-reply-invalid", 2),
         ]
-        for stdout, record, reason in cases:
+        for stdout, record, reason, return_value in cases:
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp:
                 root, args = self.dispatch_cli_args(Path(temp))
 
@@ -1347,7 +1348,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     self.assertEqual(report["stage"], "wmi-reply")
                     self.assertEqual(report["reason"], reason)
                     self.assertEqual(report["providerExitCode"], 0)
-                    self.assertIsNone(report["providerReturnValue"])
+                    self.assertEqual(report["providerReturnValue"], return_value)
                     self.assertIs(report["workerIdentityVerified"], False)
                     self.assertIs(report["resumeAttempted"], False)
                     self.assertEqual(self.read_dispatch_cli_failure(), report)

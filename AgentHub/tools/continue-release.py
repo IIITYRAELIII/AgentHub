@@ -224,22 +224,32 @@ def optional_record(path):
         return None
 
 
+def wmi_creation_refused(evidence):
+    return ((evidence.get("stage"), evidence.get("reason")) == ("wmi-reply", "wmi-create-refused")
+            and type(evidence.get("providerExitCode")) is int and evidence["providerExitCode"] == 0
+            and type(evidence.get("providerReturnValue")) is int and evidence["providerReturnValue"] > 0
+            and evidence.get("workerPid") is None)
+
+
 def installer_prestart_refusal(path, operation_id, installer_sha256):
     try:
         diagnostic = read(path)
     except (OSError, ValueError):
         return None
-    if (isinstance(diagnostic, dict)
+    if not (isinstance(diagnostic, dict)
             and diagnostic.get("kind") == "installer-worker-dispatch-failed"
             and type(diagnostic.get("schema")) is int and diagnostic["schema"] == 1
             and diagnostic.get("operationId") == operation_id
             and diagnostic.get("installerSha256") == installer_sha256
             and diagnostic.get("mechanism") == "Win32_Process.Create"
-            and diagnostic.get("stage") == "prepare-worker"
-            and diagnostic.get("reason") == "prepare-worker-failed"
             and diagnostic.get("failureRecordSaved") is False
             and diagnostic.get("workerIdentityVerified") is False
             and diagnostic.get("resumeAttempted") is False):
+        return None
+    stage, reason = diagnostic.get("stage"), diagnostic.get("reason")
+    if stage in ("prepare-scratch", "prepare-worker") and reason == f"{stage}-failed":
+        return diagnostic
+    if "workerPid" in diagnostic and wmi_creation_refused(diagnostic):
         return diagnostic
     return None
 
@@ -259,8 +269,7 @@ def installer_result(job, directory, installer, archive, pins, run):
         if not Path(dispatch["resultFile"]).parent.is_relative_to(scratch):
             raise RuntimeError("Installer dispatch names a foreign result file")
     except CommandFailed as error:
-        # Only a joined child with the installer's exact exit code can prove a
-        # preparation refusal when the request and its diagnostic file could not be saved.
+        # The joined child's typed refusal can survive a failure to save local evidence.
         if error.returncode == 1:
             prestart_refusal = installer_prestart_refusal(
                 directory / "install-dispatch.stderr", job["operation_id"], installer_sha256)
@@ -275,11 +284,16 @@ def installer_result(job, directory, installer, archive, pins, run):
                 raise RuntimeError("Installer readback names a different operation")
             if original["status"] in ("succeeded", "failed", "cancelled") or original.get("outcome") == "unknown":
                 return original
+        if prestart_refusal and original is None:
+            return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
+                        outcome="worker-not-resumed", workerFailure=prestart_refusal)
 
         # A missing console reply can still have a retained request. The
         # scratch directory belongs only to this original install command.
-        caches = ([Path(dispatch["resultFile"]).parent] if dispatch else
-                  list(scratch.glob("agenthub-autonomous-*")))
+        caches = []
+        if original is None:
+            caches = ([Path(dispatch["resultFile"]).parent] if dispatch else
+                      list(scratch.glob("agenthub-autonomous-*")))
         for cache in caches:
             request = optional_record(cache / "request.json")
             if (not dispatch and (not request or request.get("operationId") != job["operation_id"]
@@ -290,12 +304,11 @@ def installer_result(job, directory, installer, archive, pins, run):
             if failure and failure.get("effectsAdmitted") is False:
                 return dict(operationId=job["operation_id"], status="failed", phase="installer-preflight",
                             outcome="preflight-failed", workerFailure=failure)
-            if refused and refused.get("checks", {}).get("resumeAttempted") is False:
+            checks = refused.get("checks", {}) if refused else {}
+            if (checks.get("resumeAttempted") is False
+                    and (checks.get("stage") not in ("wmi-launch", "wmi-reply") or wmi_creation_refused(checks))):
                 return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
                             outcome="worker-not-resumed", workerFailure=refused)
-        if prestart_refusal and original is None:
-            return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
-                        outcome="worker-not-resumed", workerFailure=prestart_refusal)
         time.sleep(delay)
         delay = min(delay * 2, 15)
 
