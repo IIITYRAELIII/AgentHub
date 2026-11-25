@@ -872,6 +872,8 @@ and snapshot keep origin dispatch, authorization, body read and JSON parsing,
 and actual response write timing under that identity. Snapshot build reports
 bounded existing phase timings even without a selected conversation. A
 controller result and an HTTP write are separate from browser acknowledgement.
+The ordinary GET snapshot uses the same monotonic HTTP entry and retains
+origin dispatch and authorization before measuring snapshot construction.
 The direct browser pairs completed Resource Timing entries only through an
 echoed HTTP request identity on the observed same-origin response. Resource
 queue, time to headers, body delivery and JSON read remain diagnostic evidence

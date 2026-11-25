@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHttpReadTiming } from "../../../src/interfaces/web/http-read-timing.mjs";
 import { MiniAppServer, createJsonResponder } from "../../../src/interfaces/web/mini-app-server.mjs";
 import { createLocalWebviewSession } from "../../../src/interfaces/web/local-webview-session.mjs";
@@ -112,6 +114,67 @@ test("authenticated control names body, snapshot build and actual HTTP delivery 
     assert.equal(Object.hasOwn(build.metadata, "revisionAfterMs"), false);
     assert.doesNotMatch(JSON.stringify(spans), /private body|private diagnostic|fixture-hidden/u);
   } finally { await server.close(); }
+});
+
+test("GET and POST snapshots both retain time in trusted-device authorization", async () => {
+  const spans = [];
+  const authorizations = new Map();
+  const answer = { version: "trusted-fixture", tasks: [] };
+  const server = new MiniAppServer({
+    port: 0, journalDatabase: { subscribe: () => () => {} },
+    recordCommandTrace: span => spans.push(span),
+    deviceStore: { async resolveSession(token) {
+      const started = performance.now();
+      await delay(90);
+      authorizations.set(token, performance.now() - started);
+      return { id: "fixture-account", deviceId: "fixture-device" };
+    } },
+    controlHandler: async ({ action, context }) => {
+      assert.equal(action, "snapshot");
+      assert.equal(context.source, "trusted-device");
+      assert.ok(authorizations.has(context.commandId));
+      return answer;
+    },
+  });
+  try {
+    const { url } = await server.start();
+    for (const method of ["GET", "POST"]) {
+      const id = "trusted-snapshot-" + method.toLowerCase();
+      const post = method === "POST";
+      const resource = post ? "api/control" : `api/snapshot?clientTraceId=${id}&clientHttpRequestId=wire-get`;
+      const response = await fetch(url + resource, {
+        method, headers: { Authorization: "device " + id, "Content-Type": "application/json" },
+        ...(post ? { body: JSON.stringify({ action: "snapshot", params: { clientTraceId: id }, commandId: id }) } : {}),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("x-agent-hub-trace-id"), id);
+      assert.equal(response.headers.get("server-timing"), post ? `hub-control;desc="${id}"` : 'hub-snapshot;desc="wire-get"');
+      const payload = await response.json();
+      assert.deepEqual(post ? payload.result : payload, answer);
+      const stage = post ? "http-control" : "http-read";
+      const [start, finish] = spans.filter(row => row.commandId === id && row.stage === stage);
+      assert.equal(finish.outcome, "succeeded");
+      assert.equal(start.observedAtMs, finish.metadata.startedAtMs);
+      assert.ok(finish.metadata.authorizationMs >= authorizations.get(id) - 2);
+      assert.ok(Number.isFinite(finish.metadata.routeDispatchMs) && finish.metadata.routeDispatchMs >= 0);
+      assert.ok(finish.monotonicDurationMs >= finish.metadata.authorizationMs);
+      assert.equal(spans.filter(row => row.commandId === id && row.stage === "http-response-write"
+        && row.outcome === "succeeded").length, 1);
+    }
+  } finally { await server.close(); }
+});
+
+test("a response closed before authenticated timing attaches records one abort", () => {
+  const rows = [];
+  const response = Object.assign(new EventEmitter(), { destroyed: true, statusCode: 200, writableFinished: false,
+    setHeader() { assert.fail("closed responses must not get another header"); },
+  });
+  const timing = createHttpReadTiming({ commandId: "late-abort", route: "snapshot", response, record: row => rows.push(row) });
+  timing.responseBody({ responseBytes: 8 });
+  response.emit("finish");
+  assert.deepEqual(rows.map(row => [row.stage, row.outcome]), [["http-read", "started"], ["http-read", "failed"]]);
+  assert.equal(rows[1].metadata.failureKind, "aborted");
+  assert.equal(rows[1].metadata.observedAfterClose, true);
 });
 
 test("compression timing preserves async fallback and exactly one terminal record", () => {

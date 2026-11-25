@@ -1022,9 +1022,9 @@ export class MiniAppServer {
       }
     }
     if (await this.#fileTransferRoutes.handlePublic(request, response, method, url)) return;
-    const readTiming = route => createHttpReadTiming({
+    const readTiming = (route, options = {}) => createHttpReadTiming({
       commandId: url.searchParams.get("clientTraceId"), route, response,
-      record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+      record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs, ...options,
     });
     const webviewCors = applyVscodeWebviewCors(
       request,
@@ -1157,9 +1157,16 @@ export class MiniAppServer {
         response.end("Method Not Allowed\n");
         return;
       }
+      const authorizationStartedAt = performance.now();
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
-      const timing = readTiming("snapshot");
+      const timing = readTiming("snapshot", {
+        receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+        requestMetrics: {
+          routeDispatchMs: authorizationStartedAt - transportReceivedAtMonotonicMs,
+          authorizationMs: performance.now() - authorizationStartedAt,
+        },
+      });
       const wireRequestId = url.searchParams.get("clientHttpRequestId");
       const traceHeaders = timing && CONTROL_COMMAND_ID_PATTERN.test(wireRequestId ?? "")
         ? { "Server-Timing": `hub-snapshot;desc="${wireRequestId}"` } : {};
