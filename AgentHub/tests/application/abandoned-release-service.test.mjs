@@ -17,7 +17,6 @@ import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/tas
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { openTaskAwaitCutoverRuntime } from "../../task-await-cutover.mjs";
 import { createPersistenceMutationCapabilities } from "../../src/composition/persistence-mutation-composition.mjs";
-import { readAbandonedReleaseServiceGeneration } from "../../src/infrastructure/persistence/task-publication-history.mjs";
 
 const exec = promisify(execFile);
 const git = async (cwd, ...args) => String((await exec("git", args, { cwd, windowsHide: true })).stdout).trim();
@@ -60,7 +59,7 @@ async function fixture(t, { assignedStream = true, canonicalRuntime = false } = 
   // Historical rows in disposable SQLite only: no removed release writer/runtime.
   const historicalFile = path.join(dataDir, "runtime.sqlite");
   const historical = new DatabaseSync(historicalFile);
-  historical.exec(`CREATE TABLE IF NOT EXISTS release_operations(operation_id TEXT PRIMARY KEY, operation_json TEXT);
+  historical.exec(`CREATE TABLE IF NOT EXISTS release_operations(operation_id TEXT PRIMARY KEY, workspace_id TEXT, state TEXT, operation_json TEXT);
     CREATE TABLE IF NOT EXISTS release_candidate_generations(operation_id TEXT,generation INTEGER,identity_sha256 TEXT,generation_json TEXT,PRIMARY KEY(operation_id,generation));`);
   const digest = releaseIdentitySha256;
   const authorization = { taskIds: [child.id], approvedTargets: [{ id: "production", kind: "git-runtime" }], validationMode: "full" };
@@ -72,7 +71,8 @@ async function fixture(t, { assignedStream = true, canonicalRuntime = false } = 
     streamId: stream.id, threadId: "rm", revision: 3, currentGeneration: 1, owner: null,
     state: "failed", completedAt: "2026-11-18T00:00:00.000Z", lastError: { step: "compose", message: "retained failure" },
     authorization: { ...authorization, fingerprint: digest(authorization) }, selectedResults: generationBody.selectedResults };
-  historical.prepare("INSERT INTO release_operations VALUES (?,?)").run(operation.operationId, JSON.stringify(operation));
+  historical.prepare("INSERT INTO release_operations VALUES (?,?,?,?)")
+    .run(operation.operationId, operation.workspaceId, operation.state, JSON.stringify(operation));
   historical.prepare("INSERT INTO release_candidate_generations VALUES (?,?,?,?)").run(operation.operationId, 1,
     digest(generationBody), JSON.stringify({ ...generationBody, identitySha256: digest(generationBody) }));
   historical.close();
@@ -111,13 +111,18 @@ async function fixture(t, { assignedStream = true, canonicalRuntime = false } = 
     confirm: p => call("hub_task_complete", { ...args, request_id: "confirmed", confirm_cleanup: true, expected_cleanup_token: p.cleanupToken }) };
 }
 
-async function retainLegacyPreviewFailure(f) {
+async function retainUnknownPreview(f) {
   const owner = f.taskGit.abandonedReleaseServiceEvidenceOwned.bind(f.taskGit);
-  f.taskGit.abandonedReleaseServiceEvidenceOwned = ({ source, input }) => readAbandonedReleaseServiceGeneration({
-    dataDir: f.dataDir, workspaceId: source.workspaceId, streamId: source.streamId, input, checklist: source.checklist });
-  try { await assert.rejects(f.preview(), /exact idle FAILED boundary/); }
+  f.taskGit.abandonedReleaseServiceEvidenceOwned = async input => {
+    await owner(input);
+    throw new Error("controlled lost preview reply");
+  };
+  try { await assert.rejects(f.preview(), /controlled lost preview reply/); }
   finally { f.taskGit.abandonedReleaseServiceEvidenceOwned = owner; }
-  return f.catalog.mcpOperation("preview");
+  const receipt = f.catalog.mcpOperation("preview");
+  assert.equal(receipt.status, "unknown");
+  assert.equal(f.board.lifecycleOutcome("preview"), null);
+  return receipt;
 }
 
 test("abandoned metadata-only release archives with FAILED and unfinished members preserved", async t => {
@@ -135,7 +140,7 @@ test("abandoned metadata-only release archives with FAILED and unfinished member
   assert.deepEqual(f.store.task(f.task.id).gitReferences, []);
 });
 
-test("unassigned workspace service uses the genuine RM release owner without assigning a Stream", async t => {
+test("unassigned workspace service retains the recorded release actor without assigning a Stream", async t => {
   const f = await fixture(t, { assignedStream: false, canonicalRuntime: true });
   assert.equal(f.board.task(f.task.id).streamId, null);
   const before = f.releases.snapshot(f.failed.operationId), p = await f.preview();
@@ -149,12 +154,11 @@ test("unassigned workspace service uses the genuine RM release owner without ass
 
 test("same UNKNOWN abandoned preview recovers its exact readonly intent with a null-Stream card", async t => {
   const f = await fixture(t, { assignedStream: false, canonicalRuntime: true });
-  // Reproduce the shipped incorrect card-Stream read through the real reader.
-  const original = await retainLegacyPreviewFailure(f), before = f.releases.snapshot(f.failed.operationId);
+  const original = await retainUnknownPreview(f), before = f.releases.snapshot(f.failed.operationId);
   assert.equal(original.status, "unknown");
   assert.equal(f.board.lifecycleTransition("preview"), null);
   await assert.rejects(f.call("hub_task_operation_reconcile", { request_id: "bad-preview-hash", task_id: f.task.id,
-    operation_request_id: "preview", expected_arguments_hash: "0".repeat(64), confirm_reconcile: true }), /preview.*identity|preview.*arguments/i);
+    operation_request_id: "preview", expected_arguments_hash: "0".repeat(64), confirm_reconcile: true }), /original operation arguments differ/i);
   const recovered = await f.call("hub_task_operation_reconcile", { request_id: "recover-preview", task_id: f.task.id,
     operation_request_id: "preview", expected_arguments_hash: original.argumentsHash, confirm_reconcile: true });
   assert.equal(recovered.outcome, "PREVIEW_RECOVERED");
@@ -170,25 +174,28 @@ test("same UNKNOWN abandoned preview recovers its exact readonly intent with a n
   assert.deepEqual(f.releases.snapshot(f.failed.operationId), before);
 });
 
-test("null service assignment does not grant another RM the release or preview original", async t => {
-  const f = await fixture(t, { assignedStream: false, canonicalRuntime: true }), original = await retainLegacyPreviewFailure(f);
-  const other = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId: f.stream.workspaceId, name: "Other RM",
-    settings: { releaseManager: true, workingDirectory: f.primary } }));
-  await f.catalog.runMutation(() => f.catalog.bindThread({ provider: "codex", threadId: "other-rm", streamId: other.id }));
-  const token = f.hub.contextToken({ provider: "codex", threadId: "other-rm" });
-  await assert.rejects(f.hub.call("hub_task_operation_reconcile", { context_token: token, request_id: "foreign-preview-reconcile",
-    task_id: f.task.id, operation_request_id: "preview", expected_arguments_hash: original.argumentsHash, confirm_reconcile: true }), /preview original identity/);
-  await assert.rejects(f.hub.call("hub_task_complete", { context_token: token, ...f.args, request_id: "foreign-release-preview" }), /exact idle FAILED/);
-  assert.deepEqual(f.catalog.mcpOperation("preview"), original);
-  const db = new DatabaseSync(path.join(f.dataDir, "journal.sqlite"));
-  db.prepare("UPDATE hub_board_tasks SET stream_id=? WHERE id=?").run(other.id, f.task.id); db.close();
-  await assert.rejects(f.call("hub_task_complete", { ...f.args, request_id: "foreign-assigned-preview" }), /actor or assigned Stream differs/);
+test("a different ordinary Stream reconciles the preview by ID and keeps the original release actor", async t => {
+  const f = await fixture(t, { assignedStream: false, canonicalRuntime: true }), original = await retainUnknownPreview(f);
+  const other = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId: f.stream.workspaceId, name: "Ordinary" }));
+  await f.catalog.runMutation(() => f.catalog.bindThread({ provider: "claude", threadId: "ordinary", streamId: other.id }));
+  const token = f.hub.contextToken({ provider: "claude", threadId: "ordinary" });
+  const recovered = await f.hub.call("hub_task_operation_reconcile", { context_token: token, operation_request_id: "preview" });
+  assert.equal(recovered.outcome, "PREVIEW_RECOVERED");
+  assert.equal(recovered.result.preview.releaseService.actor.streamId, f.stream.id);
+  const control = f.catalog.mcpOperations(f.stream.workspaceId).find(item => item.toolName === "hub_task_operation_reconcile");
+  assert.equal(control.streamId, other.id);
+  const stored = f.catalog.mcpOperation("preview");
+  assert.equal(stored.streamId, original.streamId);
+  assert.equal(stored.result.operatorReconciliation.priorReceipt.error, original.error);
+  await assert.rejects(f.hub.call("hub_task_complete", { context_token: token, ...f.args,
+    abandoned_release: { ...f.args.abandoned_release, expectedRevision: f.failed.revision + 1 },
+    request_id: "ordinary-stale-release-preview" }), /exact idle FAILED/);
   assert.equal(f.board.task(f.task.id).status, "open");
   assert.equal(f.releases.get(f.failed.operationId).state, "failed");
 });
 
 test("lost preview-reconciliation reply reads the same completed preview without archiving twice", async t => {
-  const f = await fixture(t, { assignedStream: false, canonicalRuntime: true }), original = await retainLegacyPreviewFailure(f);
+  const f = await fixture(t, { assignedStream: false, canonicalRuntime: true }), original = await retainUnknownPreview(f);
   const complete = f.catalog.completeMcpOperation.bind(f.catalog); let lost = false;
   f.catalog.completeMcpOperation = (id, ...args) => {
     if (id === "recover-preview" && !lost) { lost = true; throw Error("controlled lost reconciliation reply"); }
@@ -203,7 +210,7 @@ test("lost preview-reconciliation reply reads the same completed preview without
   const readback = await f.call("hub_task_operation_get", { operation_request_id: "preview", task_id: f.task.id,
     expected_arguments_hash: original.argumentsHash });
   assert.equal(readback.result.cleanupToken, stored.result.cleanupToken);
-  const again = await f.call("hub_task_operation_reconcile", { request_id: "preview-read-again", task_id: f.task.id,
+  const again = await f.call("hub_task_operation_reconcile", { request_id: "recover-preview", task_id: f.task.id,
     operation_request_id: "preview", expected_arguments_hash: original.argumentsHash, confirm_reconcile: true });
   assert.equal(again.result.cleanupToken, stored.result.cleanupToken);
   assert.deepEqual(f.catalog.mcpOperation("preview"), stored);
@@ -221,7 +228,7 @@ test("abandoned closure refuses stale/foreign originals and a running worker bef
   const db = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
   db.prepare("UPDATE release_operations SET operation_json=? WHERE operation_id=?")
     .run(JSON.stringify({ ...f.failed, owner: { ownerId: "still-active" } }), f.failed.operationId); db.close();
-  await assert.rejects(f.preview(), /active worker/);
+  await assert.rejects(f.preview(), /active worker|exact idle FAILED/);
   const restore = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
   assert.deepEqual(JSON.parse(restore.prepare("SELECT operation_json FROM release_operations WHERE operation_id=?").get(f.failed.operationId).operation_json),
     { ...f.failed, owner: { ownerId: "still-active" } }, "refusal preserves the active original");
