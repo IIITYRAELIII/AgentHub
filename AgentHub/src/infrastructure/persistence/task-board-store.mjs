@@ -47,6 +47,7 @@ import {
   quarantineTaskChecklistEvent,
   taskChecklistProjectionMap,
   taskChecklistRequestOutcome,
+  manualDeliveryReleaseReferenceEvidence,
 } from "./task-checklist-repository.mjs";
 
 const NOTES_COLUMN_ID = "notes";
@@ -1689,6 +1690,10 @@ export class TaskBoardStore {
     });
   }
 
+  manualDeliveryReleaseReference({ taskId, reference }) {
+    return this.#withDatabase(database => manualDeliveryReleaseReferenceEvidence(database, { taskId, reference }));
+  }
+
   updateChecklist({
     id, operation, itemId = null, text = null, completed = null,
     beforeItemId = null, linkedTaskId = null, releaseReference = null, validateReleaseReference = null,
@@ -2494,7 +2499,7 @@ export class TaskBoardStore {
       `).get(String(operationId))) throw new Error("Task claim was durably refused before admission");
       if (readClaimCustodyFence(database, "original", operationId)) throw new TaskClaimContinuationWithdrawnError();
       const reservation = readClaimCustodyFence(database, "task", taskId);
-      if (reservation && (reservation.requestId !== forwardCustodyRequestId
+      if (forwardCustodyRequestId && reservation && (reservation.requestId !== forwardCustodyRequestId
           || reservation.successorClaimRequestId !== operationId)) throw new TaskClaimCustodyRejectedError("Task is reserved by a forward custody fence");
       if (forwardCustodyRequestId) {
         const raw = database.prepare("SELECT * FROM hub_mcp_operations WHERE request_id = ?").get(forwardCustodyRequestId);
@@ -2547,15 +2552,18 @@ export class TaskBoardStore {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(taskId, ...identity, kind, baselineJson, timestamp);
       assertTaskChecklistWorkspaceTransitionAllowed(database, taskId, String(workspaceId));
-      // A new fenced binding advances CAS even for the same assigned Stream.
-      // The ordinary revision trigger skips an explicitly advanced revision.
+      // An ordinary binding may take over before the declared successor. Advance
+      // its existing CAS once so that the old successor cannot assign later,
+      // even if the active Stream and other Task fields are unchanged.
+      const advanceRevision = forwardCustodyRequestId
+        || (reservation && Number(current.row_revision) === reservation.taskRevision);
       database.prepare(`
         UPDATE hub_board_tasks SET bucket = 'workspace', status = 'started', workflow_status = CASE WHEN workflow_status IN ('testing', 'awaiting_implementation', 'blocked') THEN workflow_status ELSE 'in_progress' END,
           workspace_id = ?, stream_id = ?, placement_source = 'manual',
           started_at_ms = COALESCE(started_at_ms, ?), completed_at_ms = NULL, updated_at_ms = ?,
           row_revision = row_revision + ?
         WHERE id = ?
-      `).run(String(workspaceId), String(streamId), timestamp, timestamp, forwardCustodyRequestId ? 1 : 0, taskId);
+      `).run(String(workspaceId), String(streamId), timestamp, timestamp, advanceRevision ? 1 : 0, taskId);
       const result = this.#taskWithRelease(
         database,
         database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(taskId),
@@ -3148,6 +3156,53 @@ export class TaskBoardStore {
     });
   }
 
+  admitInterruptedAwaitPromotion({ operationId, taskId, taskRevision, workspaceId, argumentsHash,
+    manifestHash, head, tree } = {}) {
+    if (!/^[0-9a-f]{64}$/u.test(manifestHash ?? "") || ![head, tree].every(oid => /^[0-9a-f]{40}$/u.test(oid ?? ""))) {
+      throw new Error("Interrupted Await promotion requires its exact manifest and target");
+    }
+    const permit = { manifestHash, head, tree };
+    return this.#withDatabase(database => {
+      // A cancellation can record requested before taking the Task lease.
+      // Both writes serialize in this one existing journal database.
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const receipt = database.prepare(`
+          SELECT tool_name, workspace_id, arguments_hash, status, receipt_state,
+            json_extract(task_execution_json, '$.cancellation.phase') AS cancellation
+          FROM hub_mcp_operations WHERE request_id=?
+        `).get(operationId);
+        if (receipt?.tool_name !== "hub_task_status_update" || receipt.workspace_id !== workspaceId
+            || receipt.arguments_hash !== argumentsHash || receipt.status !== "pending"
+            || receipt.receipt_state !== "unknown" || receipt.cancellation) {
+          throw new Error("Original Await receipt or cancellation changed");
+        }
+        const transition = database.prepare(`
+          SELECT evidence_json FROM hub_task_lifecycle_transitions
+          WHERE operation_id=? AND task_id=? AND expected_task_revision=?
+            AND kind='workflow' AND phase='pending_git' AND target_workflow_status='awaiting_implementation'
+        `).get(operationId, taskId, taskRevision);
+        const task = this.#taskRow(database, taskId);
+        if (!transition || task.workspace_id !== workspaceId || task.workflow_status !== "testing"
+            || Number(task.row_revision) !== taskRevision) throw new Error("Interrupted Await promotion Task CAS changed");
+        assertNoPendingTaskInterruption(database, taskId);
+        const evidence = JSON.parse(transition.evidence_json ?? "{}");
+        if (evidence.awaitPromotion && !Object.keys(permit).every(key => evidence.awaitPromotion[key] === permit[key])) {
+          throw new Error("Interrupted Await promotion permit changed");
+        }
+        if (!evidence.awaitPromotion) {
+          database.prepare("UPDATE hub_task_lifecycle_transitions SET evidence_json=? WHERE operation_id=?")
+            .run(JSON.stringify({ ...evidence, awaitPromotion: permit }), operationId);
+        }
+        database.exec("COMMIT");
+        return permit;
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
   recordWorkflowAdmissionRefusal({ taskId, receipt, projectRoot, targetWorkflowStatus,
     expectedRevision = null, expectedWorkflowStatus = null } = {}) {
     if (receipt?.replayed !== false || receipt.status !== "pending"
@@ -3342,7 +3397,13 @@ export class TaskBoardStore {
         if (Number(current.row_revision) !== Number(expectedRevision)) {
           throw new Error("Task changed while Git evidence was prepared");
         }
-        const initialNativeTest = JSON.parse(transition.evidence_json ?? "{}")?.initialNativeTest;
+        const originalEvidence = JSON.parse(transition.evidence_json ?? "{}");
+        const promotion = evidence?.nativeAwaitRecovery?.preparedPromotion;
+        if (promotion && (!originalEvidence.awaitPromotion
+            || !["manifestHash", "head", "tree"].every(key => originalEvidence.awaitPromotion[key] === promotion[key]))) {
+          throw new Error("Interrupted Await terminal promotion permit changed");
+        }
+        const initialNativeTest = originalEvidence?.initialNativeTest;
         if (initialNativeTest) {
           this.#assertInitialNativeTestContext(database, current, initialNativeTest);
           if (JSON.stringify(evidence?.initialNativeTest) !== JSON.stringify(initialNativeTest)
@@ -3655,7 +3716,19 @@ export class TaskBoardStore {
     });
   }
 
-  finalizeCleanupTransition(operationId, { deleteTask = false, receiptEvidence = null, preserveCompletedTask = false } = {}) {
+  recordArchivePreview(taskId, operationId, result, evidence) {
+    return this.#withDatabase(database => {
+      const recorded = database.prepare(`
+        INSERT INTO hub_task_lifecycle_outcomes (operation_id, task_id, kind, result_json, completed_at_ms)
+        SELECT ?, id, 'complete', ?, ? FROM hub_board_tasks WHERE id = ? AND row_revision = ?
+      `).run(operationId, JSON.stringify({ result, evidence }), this.now(), taskId, result.task.revision);
+      if (!Number(recorded.changes)) throw new Error("Task changed while archiving preview");
+    });
+  }
+
+  finalizeCleanupTransition(operationId, {
+    deleteTask = false, receiptEvidence = null, preserveCompletedTask = false, archiveConfirmation = null,
+  } = {}) {
     const operation = String(operationId ?? "").trim();
     return this.#withDatabase((database) => {
       database.exec("BEGIN IMMEDIATE");
@@ -3680,12 +3753,18 @@ export class TaskBoardStore {
           database.prepare("DELETE FROM hub_board_tasks WHERE id = ? AND row_revision = ?")
             .run(transition.task_id, transition.expected_task_revision);
         } else {
-          const changed = preserveCompletedTask && current.status === "done" ? { changes: 1 } : database.prepare(`
+          const evidence = JSON.parse(transition.evidence_json ?? "{}");
+          if (archiveConfirmation && (transition.kind !== "complete" || evidence.archive !== true
+              || archiveConfirmation.task?.id !== transition.task_id
+              || archiveConfirmation.task?.revision !== Number(transition.expected_task_revision))) {
+            throw new Error("Task archive confirmation does not match the admitted cleanup");
+          }
+          const changed = archiveConfirmation || (preserveCompletedTask && current.status === "done") ? { changes: 1 } : database.prepare(`
             UPDATE hub_board_tasks SET status = 'done', completed_at_ms = ?, updated_at_ms = ?
             WHERE id = ? AND row_revision = ?
           `).run(this.now(), this.now(), transition.task_id, transition.expected_task_revision);
           if (!Number(changed.changes)) throw new Error("Task complete CAS failed");
-          result = this.#taskWithRelease(database, this.#taskRow(database, transition.task_id));
+          result = archiveConfirmation ?? this.#taskWithRelease(database, this.#taskRow(database, transition.task_id));
           database.prepare(`
             INSERT OR REPLACE INTO hub_task_lifecycle_outcomes (
               operation_id, task_id, kind, result_json, completed_at_ms

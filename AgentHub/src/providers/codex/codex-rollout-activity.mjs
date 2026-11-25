@@ -19,6 +19,8 @@ import {
 } from "../../domain/codex-trace-budget.mjs";
 import {
   codexAssistantResponseProjection,
+  bindResponseAnnotationTarget,
+  responseAnnotationTargetForMessages,
   normalizedCodexResponseAnnotationReferences,
   visibleCodexAssistantText,
 } from "../../domain/codex-response-annotation.mjs";
@@ -28,6 +30,7 @@ import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
   readCodexRolloutActivityInWorker,
+  readCodexAdmissionActivityInWorker,
 } from "./codex-rollout-activity-worker-client.mjs";
 
 const CODEX_ACTIVE_FRESHNESS_MS = 10 * 60 * 1000;
@@ -378,7 +381,8 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
     if (phase) {
       const rawText = String(message);
       const rawProviderText = rawText.slice(-CODEX_AGENT_MESSAGE_CHARS);
-      const nativeProjection = codexAssistantResponseProjection(rawProviderText);
+      const nativeProjection = bindResponseAnnotationTarget(codexAssistantResponseProjection(rawProviderText),
+        responseAnnotationTargetForMessages(metadata.userMessages.get(turnId)));
       metadata.latestAgentMessages.set(turnId, {
         id: String(item.id ?? ""), type: "agentMessage", phase,
         rawProviderText, text: nativeProjection.text.replace(/\r\n?/gu, "\n").trim(),
@@ -386,6 +390,7 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
         ...(rolloutRecord ? { rolloutRecord } : {}),
         ...(Array.isArray(item.questions) ? { questions: structuredClone(item.questions) } : {}),
         responseAnnotationReferences: structuredClone(nativeProjection.responseAnnotationReferences),
+        ...(nativeProjection.responseAnnotationTarget ? { responseAnnotationTarget: nativeProjection.responseAnnotationTarget } : {}),
       });
       while (metadata.latestAgentMessages.size > 8) {
         metadata.latestAgentMessages.delete(metadata.latestAgentMessages.keys().next().value);
@@ -864,6 +869,8 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
     }
     else {
       const group = { id, reasoning, activities: [], ...(projected.sourceItemId ? { sourceItemId: projected.sourceItemId } : {}) };
+      const target = responseAnnotationTargetForMessages(metadata.userMessages.get(turnId));
+      if (target) group.responseAnnotationTarget = target;
       groups.push(group);
       index.byId.set(id, group);
     }
@@ -1073,7 +1080,6 @@ function observeCodexEntry(
   ) {
     activeTurnIds.add(turnId);
   }
-  rememberCodexTraceEntry(metadata, turnId, entry);
   const completedUserMessage = codexCompletedUserMessage(entry);
   const completedSourceOccurrenceId = bindCompletedCodexUserProjection(
     metadata,
@@ -1101,6 +1107,7 @@ function observeCodexEntry(
   if ((entry?.type === "turn_context" || entry?.type === "response_item" || lifecycle) && turnId) {
     metadata.latestTurnId = turnId;
   }
+  rememberCodexTraceEntry(metadata, turnId, entry);
   const responseItemMessage = codexResponseItemMessage(entry, "assistant");
   if (turnId && responseItemMessage) {
     // response_item duplicates the neighbouring unscoped agent_message, but it
@@ -1165,7 +1172,8 @@ function observeCodexEntry(
     }
   }
   if (entry?.type === "event_msg" && entry.payload?.type === "task_complete" && turnId) {
-    const projection = codexAssistantResponseProjection(entry.payload?.last_agent_message);
+    const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(entry.payload?.last_agent_message),
+      responseAnnotationTargetForMessages(metadata.userMessages.get(turnId)));
     const message = projection.text.replace(/\r\n?/gu, "\n").trim();
     if (typeof entry.payload?.last_agent_message === "string") {
       // An explicit new final owns both its text and an empty reference map.
@@ -1454,6 +1462,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     reparseTail = false,
     pinCacheState = null,
     exactTerminalTurnId = "",
+    activityOnly = false,
   } = {},
 ) {
   if (String(rolloutPath ?? "").trim()) assertCodexRolloutReadAllowed("readCodexRolloutActivityOnCurrentThread");
@@ -1488,6 +1497,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
   } catch (error) {
     if (error?.code === "ENOENT") {
       return {
+        ...(activityOnly ? { sourceUnavailable: true } : {}),
         running: false,
         activeTurnIds: [],
         activeVscodeTurnIds: [],
@@ -1510,6 +1520,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     }
     throw error;
   }
+  if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
   if (nowMs - info.mtimeMs > freshnessMs) {
     const cached = cachedActivity(normalized, shouldPinCache());
     return ({
@@ -1669,7 +1680,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
   // Cold history projection remains bounded to the configured raw tail. On the
   // first read of a source, older bytes are streamed only for generated-image
   // ownership/path metadata; oversized base64 payloads are sampled, not kept.
-  const scanGeneratedImagesBeforeTail = !appendOnly
+  const scanGeneratedImagesBeforeTail = !activityOnly && !appendOnly
     && !generatedImageCacheReusable
     && observationStart > 0;
   const scanExactTerminalBeforeTail = !appendOnly
@@ -1933,6 +1944,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     suffix: await rolloutSuffix(normalized, info.size),
   }, shouldPinCache());
   return ({
+    ...(activityOnly ? { scanBytes: info.size - inputStart } : {}),
     ...withoutStalePromptlessTurns(
       activity,
       metadata.userMessages,
@@ -1989,6 +2001,11 @@ function codexActivityReadKey(rolloutPath, {
     `reparse:${reparseTail === true}`,
     `terminal:${String(exactTerminalTurnId ?? "").trim()}`,
   ].join("\u0000");
+}
+
+export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineAt) {
+  assertCodexRolloutReadAllowed("readCodexAdmissionActivity");
+  return readCodexAdmissionActivityInWorker(rolloutPath, `${codexActivityReadPathKey(rolloutPath)}\0${threadId}`, threadId, deadlineAt);
 }
 
 export function readCodexRolloutActivity(rolloutPath, options = {}) {

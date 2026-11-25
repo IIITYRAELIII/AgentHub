@@ -32,7 +32,6 @@ export function createExecutionBootstrapPhase({
   const runtime = createRuntimeOrchestrationComposition({
     config,
     constants: {
-      selectedTaskWatchIntervalMs: 2_000,
       terminalAuditIntervalMs: 30_000,
       externalPollIntervalMs: 1_500,
       managedPollIntervalMs: 5_000,
@@ -156,6 +155,7 @@ export function createExecutionBootstrapPhase({
       workLogUsageStore: infrastructure.workLogUsageStore,
       rateLimitHistoryStore: infrastructure.rateLimitHistoryStore,
       providerTurnTelemetryStore: infrastructure.providerTurnTelemetryStore,
+      githubAccount: infrastructure.githubAccount,
       fileTransferService: infrastructure.fileTransferService,
       taskReadStateStore: infrastructure.taskReadStateStore,
       runtimeStateStore: infrastructure.runtimeStateStore,
@@ -366,7 +366,6 @@ export function createExecutionBootstrapPhase({
       signal?.throwIfAborted();
       return measure("startup-pricing-backfill", () => api.backfillWorkLogPricingMetadata(threads, { signal, propagateErrors: true }));
     },
-    recoverRuns: (...args) => runtime.runRecovery.recoverAll(...args),
     retryTerminalProjections: () => api.retryPendingTurnEndProjections({ recoverProjecting: true }),
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
@@ -386,6 +385,7 @@ export function createExecutionBootstrapPhase({
     sqliteRecovery: infrastructure.sqliteRecovery,
     acknowledgeSqliteRecovery: infrastructure.acknowledgeSqliteRecovery,
     commandTrace: infrastructure.commandTraceService,
+    startupTraceId: infrastructure.startupTraceId,
   });
   ports.bootstrap.bind(bootstrap);
 
