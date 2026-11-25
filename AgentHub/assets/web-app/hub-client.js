@@ -1879,6 +1879,7 @@ function recordHttpResource(response, traceId, requestId, surface) {
       resource.serverTiming?.some(metric => metric.name === `hub-${surface}` && metric.description === requestId));
     if (entry?.requestStart > 0 && entry.responseEnd >= entry.responseStart && entry.responseStart >= entry.requestStart) {
       commandTrace.record("ui-control", `http-${surface}-resource`, entry.duration, traceId, {
+        httpRequestId: requestId,
         browserBeforeRequestMs: entry.requestStart - entry.startTime,
         browserRequestToHeadersMs: entry.responseStart - entry.requestStart,
         browserBodyTransferMs: entry.responseEnd - entry.responseStart,
@@ -1912,8 +1913,10 @@ async function httpControl(action, params = {}) {
   await localSessionReady;
   const commandId = crypto.randomUUID();
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
-  const controlTraceId = ["send-message", "runtime-health", "snapshot"].includes(action) ? params.clientTraceId : "";
+  const tracedControl = ["send-message", "runtime-health", "snapshot"].includes(action);
+  const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
+    const wireRequestId = tracedControl || historyTraceId ? crypto.randomUUID() : "";
     const requestParams = params.clientTiming
       ? {
           ...params,
@@ -1931,11 +1934,12 @@ async function httpControl(action, params = {}) {
         ...authorizationHeaders(),
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ action, params: requestParams, commandId }),
+      body: JSON.stringify({ action, params: requestParams, commandId,
+        ...(wireRequestId ? { clientHttpRequestId: wireRequestId } : {}) }),
     }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS, params.clientTraceId);
     const result = await (historyTraceId
-      ? readHistoryHttpResponse(response, historyTraceId, commandId)
-      : controlTraceId ? readTracedHttpJson(response, controlTraceId, commandId, "control")
+      ? readHistoryHttpResponse(response, historyTraceId, wireRequestId)
+      : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control")
       : response.json()).catch(() => ({}));
     if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
     return result;

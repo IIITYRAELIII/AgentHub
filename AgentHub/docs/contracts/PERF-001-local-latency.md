@@ -880,6 +880,9 @@ durable desktop receipt return under the same original message ID as the
 existing deferred wake due time and timer lag. These return timestamps are
 distinct from the intake writer's commit. The echoed per-request wire ID ties
 the attempt-specific controller and receipt spans to its HTTP finish.
+The browser creates a fresh diagnostic wire ID for each HTTP retry while the
+durable command ID and ACK remain tied to the original command. A legacy
+client without a distinct wire identity uses its existing command ID.
 The ordinary GET snapshot uses the same monotonic HTTP entry and retains
 origin dispatch and authorization before measuring snapshot construction.
 The direct browser pairs completed Resource Timing entries only through an

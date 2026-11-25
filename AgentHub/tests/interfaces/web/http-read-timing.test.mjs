@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
@@ -9,6 +9,7 @@ import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import vm from "node:vm";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHttpReadTiming } from "../../../src/interfaces/web/http-read-timing.mjs";
 import { MiniAppServer, createJsonResponder } from "../../../src/interfaces/web/mini-app-server.mjs";
@@ -95,6 +96,7 @@ test("authenticated control names body, snapshot build and actual HTTP delivery 
     ]) {
       const body = JSON.stringify({
         commandId: traceId, action, params: { clientTraceId: traceId, text: "private body" },
+        ...(action === "runtime-health" ? { clientHttpRequestId: "invalid wire token" } : {}),
       });
       const response = await fetch(address.url + "api/control", {
         method: "POST", headers: { "Content-Type": "application/json",
@@ -355,6 +357,92 @@ test("send timeline joins queue wake, controller return, and the durable HTTP re
       && row.metadata.wireRequestId === "wire-second"));
     assert.doesNotMatch(JSON.stringify(spans), /fixture-private-body/u);
   } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("automatic browser retry after gateway 504 keeps one receipt but separates origin attempts", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-http-wire-retry-"));
+  const secret = "gateway-retry".repeat(4);
+  const original = "original-browser-message";
+  const firstEntered = Promise.withResolvers(), release = Promise.withResolvers();
+  const rows = [], requests = [], acknowledgements = [], echoes = [];
+  let effects = 0, firstOrigin;
+  const trace = new CommandTraceService({ store: { appendBestEffort: row => rows.push(row) } });
+  const router = createDesktopControlRouter({ mutationActions: ["send-message"],
+    receiptFile: path.join(directory, "receipts.json"), commandTrace: trace,
+    handlers: { async "send-message"(params) {
+      assert.equal(params.clientUserMessageId, original);
+      effects++;
+      firstEntered.resolve();
+      await release.promise;
+      return { accepted: true, clientUserMessageId: original };
+    } },
+  });
+  const server = new MiniAppServer({ port: 0, localAccessSecret: secret,
+    journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl,
+    recordCommandTrace(row) {
+      trace.recordBestEffort(row);
+      if (row.stage === "http-control" && row.outcome === "started"
+        && rows.filter(entry => entry.stage === "http-control" && entry.outcome === "started").length === 2) release.resolve();
+    },
+  });
+  function section(source, start, end) {
+    const from = source.indexOf(start);
+    const to = source.indexOf(end, from + start.length);
+    assert.ok(from >= 0 && to > from);
+    return source.slice(from, to);
+  }
+  try {
+    const { url } = await server.start();
+    const client = await readFile(new URL("../../../assets/web-app/hub-client.js", import.meta.url), "utf8");
+    const lifecycle = await readFile(new URL("../../../assets/web-app/messages/lifecycle.js", import.meta.url), "utf8");
+    const handlers = [
+      section(lifecycle, "function markConnectionFailure(", "\nasync function settleOptionalRead("),
+      section(lifecycle, "function markCommandRejected(", "\n}") + "\n}",
+      section(client, "function recordHttpResource(", "\nfunction clientTraceSurface("),
+      "httpControl",
+    ];
+    const httpControl = vm.runInNewContext(handlers.join("\n"), {
+      crypto, localSessionReady: Promise.resolve(), performance,
+      LONG_CONTROL_ACTIONS: new Set(), LONG_CONTROL_TIMEOUT_MS: 1000, DEFAULT_CONTROL_TIMEOUT_MS: 1000,
+      HTTP_CONTROL_RETRY_DELAYS_MS: [0], window: { setTimeout, location: { origin: new URL(url).origin } },
+      authorizationHeaders: () => ({ Authorization: "webview " + createLocalWebviewSession(secret).token }),
+      commandTrace: { measure: (_stage, _phase, operation) => operation() },
+      acknowledgeLocalControl: async id => { acknowledgements.push(id); }, console,
+      async hubFetchWithin(target, options) {
+        requests.push(JSON.parse(options.body));
+        const response = fetch(new URL(target, url), options).then(reply => {
+          echoes.push(reply.headers.get("server-timing"));
+          return reply;
+        });
+        if (requests.length !== 1) return response;
+        firstOrigin = response.then(reply => reply.json());
+        void firstOrigin.catch(() => {});
+        await firstEntered.promise;
+        return new Response("{}", { status: 504 });
+      },
+    });
+    const result = await httpControl("send-message", { clientTraceId: original, clientUserMessageId: original, text: "fixture message" });
+    const first = await firstOrigin;
+    assert.equal(effects, 1);
+    assert.equal(result.clientUserMessageId, original);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].commandId, requests[1].commandId);
+    assert.equal(first.receiptId, requests[0].commandId);
+    assert.deepEqual(acknowledgements, [first.receiptId]);
+    const attempts = requests.map(request => request.clientHttpRequestId);
+    assert.equal(new Set(attempts).size, 2);
+    assert.ok(attempts.every(attempt => typeof attempt === "string" && attempt !== first.receiptId));
+    assert.deepEqual(echoes.sort(), attempts.map(id => 'hub-control;desc="' + id + '"').sort());
+    for (const stage of ["desktop-receipt-return", "http-response-write"]) {
+      const finishes = rows.filter(row => row.commandId === original && row.stage === stage && row.outcome === "succeeded");
+      assert.deepEqual(finishes.map(row => row.metadata.wireRequestId).sort(), [...attempts].sort());
+    }
+  } finally {
+    release.resolve();
+    await firstOrigin?.catch(() => {});
     await server.close();
     await rm(directory, { recursive: true, force: true });
   }

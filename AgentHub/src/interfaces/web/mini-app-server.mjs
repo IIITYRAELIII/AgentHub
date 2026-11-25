@@ -1322,9 +1322,12 @@ export class MiniAppServer {
         if (commandId && !CONTROL_COMMAND_ID_PATTERN.test(commandId)) {
           throw new Error("Некорректный идентификатор команды");
         }
+        const wireRequestId = typeof body.clientHttpRequestId === "string"
+          && CONTROL_COMMAND_ID_PATTERN.test(body.clientHttpRequestId) ? body.clientHttpRequestId : commandId;
+        const wireMetrics = wireRequestId ? { wireRequestId } : {};
         timing = action === "task-history" ? createHttpReadTiming({
           commandId: params.clientTraceId, route: action, response,
-          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs, requestMetrics: wireMetrics,
         }) : null;
         if (TRACED_CONTROL_ACTIONS.has(action)) {
           const traceId = [
@@ -1334,12 +1337,12 @@ export class MiniAppServer {
           timing = createHttpReadTiming({
             commandId: traceId, route: "control", response, record: this.#recordCommandTrace,
             receivedAtMs: transportReceivedAtMs, receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
-            requestMetrics: { action, ...requestMetrics, ...(commandId ? { wireRequestId: commandId } : {}) },
+            requestMetrics: { action, ...requestMetrics, ...wireMetrics },
           });
         }
-        if (timing && commandId) {
+        if (timing && wireRequestId) {
           const metric = action === "task-history" ? "hub-history" : "hub-control";
-          traceHeaders = { "Server-Timing": `${metric};desc="${commandId}"` };
+          traceHeaders = { "Server-Timing": `${metric};desc="${wireRequestId}"` };
         }
         const result = await this.#controlHandler({
           action,
@@ -1347,7 +1350,7 @@ export class MiniAppServer {
           context: {
             ...authorization,
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
-            ...(timing && TRACED_CONTROL_ACTIONS.has(action) && commandId ? { traceWireId: commandId } : {}),
+            ...(timing && TRACED_CONTROL_ACTIONS.has(action) && wireRequestId ? { traceWireId: wireRequestId } : {}),
             ...(timing && action === "task-history" ? { historyTiming: timing } : {}),
           },
         });
