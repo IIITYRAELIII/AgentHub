@@ -33,6 +33,12 @@ try {
 '''
 
 
+class CommandFailed(RuntimeError):
+    def __init__(self, returncode):
+        super().__init__(f"Команда завершилась с кодом {returncode}")
+        self.returncode = returncode
+
+
 def read(path):
     return json.loads(path.read_bytes())
 
@@ -218,21 +224,48 @@ def optional_record(path):
         return None
 
 
+def installer_prestart_refusal(path, operation_id, installer_sha256):
+    try:
+        diagnostic = read(path)
+    except (OSError, ValueError):
+        return None
+    if (isinstance(diagnostic, dict)
+            and diagnostic.get("kind") == "installer-worker-dispatch-failed"
+            and type(diagnostic.get("schema")) is int and diagnostic["schema"] == 1
+            and diagnostic.get("operationId") == operation_id
+            and diagnostic.get("installerSha256") == installer_sha256
+            and diagnostic.get("mechanism") == "Win32_Process.Create"
+            and diagnostic.get("stage") == "prepare-worker"
+            and diagnostic.get("reason") == "prepare-worker-failed"
+            and diagnostic.get("failureRecordSaved") is False
+            and diagnostic.get("workerIdentityVerified") is False
+            and diagnostic.get("resumeAttempted") is False):
+        return diagnostic
+    return None
+
+
 def installer_result(job, directory, installer, archive, pins, run):
     root = Path(job["runtime_root"])
     scratch = directory / "installer-scratch"
     command = [sys.executable, "-X", "utf8", "-B", installer, "--archive", archive,
                "--sha256", pins["sha256"], "--runtime-root", root, "--scratch-root", scratch,
                "--operation-id", job["operation_id"], "--mode", "wait"]
-    dispatch, dispatch_error = None, None
+    installer_sha256 = digest(installer)
+    dispatch, prestart_refusal = None, None
     try:
         dispatch = json.loads(run("install-dispatch", command))
         if dispatch["operationId"] != job["operation_id"] or dispatch["status"] != "dispatched":
             raise RuntimeError("Installer did not confirm dispatch of the original operation")
         if not Path(dispatch["resultFile"]).parent.is_relative_to(scratch):
             raise RuntimeError("Installer dispatch names a foreign result file")
-    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        dispatch, dispatch_error = None, str(error)
+    except CommandFailed as error:
+        # Only a joined child with the installer's exact exit code can prove a
+        # preparation refusal when the request and its diagnostic file could not be saved.
+        if error.returncode == 1:
+            prestart_refusal = installer_prestart_refusal(
+                directory / "install-dispatch.stderr", job["operation_id"], installer_sha256)
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        dispatch = None
 
     delay = 2
     while True:
@@ -260,11 +293,9 @@ def installer_result(job, directory, installer, archive, pins, run):
             if refused and refused.get("checks", {}).get("resumeAttempted") is False:
                 return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
                             outcome="worker-not-resumed", workerFailure=refused)
-        if dispatch_error and not caches and original is None:
-            # The joined installer process must retain a request before WMI
-            # can launch its worker. No request means no installer was started.
+        if prestart_refusal and original is None:
             return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
-                        outcome="dispatch-refused", workerFailure={"diagnostic": dispatch_error})
+                        outcome="worker-not-resumed", workerFailure=prestart_refusal)
         time.sleep(delay)
         delay = min(delay * 2, 15)
 
@@ -336,7 +367,7 @@ def worker(directory):
         with (directory / f"{name}.stdout").open("xb") as out, (directory / f"{name}.stderr").open("xb") as err:
             process = subprocess.run([str(item) for item in args], cwd=candidate, env=local_env, stdout=out, stderr=err)
         if process.returncode:
-            raise RuntimeError(f"Команда завершилась с кодом {process.returncode}")
+            raise CommandFailed(process.returncode)
         return (directory / f"{name}.stdout").read_text(encoding="utf-8")
 
     report = {}

@@ -33,7 +33,7 @@ with zipfile.ZipFile(a.output, "w") as z:
 
 // Replace the public installer's deployment effect in this isolated fixture.
 // Its Windows worker dispatch, the Hub processes and the queue are real.
-function installerFixture(lostReply) {
+function installerFixture(outcome) {
   return `import argparse, importlib.util, json, pathlib, sys
 spec=importlib.util.spec_from_file_location("public_installer", ${JSON.stringify(path.join(APP, "distribution", "install_release.py"))})
 module=importlib.util.module_from_spec(spec)
@@ -44,6 +44,22 @@ native_api=module.native_api
 clean_installer_environment=module.clean_installer_environment
 WorkerDispatchError=module.WorkerDispatchError
 if __name__ == "__main__":
+    if ${outcome === "prepare-refused" ? "True" : "False"}:
+        module.__file__ = __file__
+        write_record = module._write_record
+        def deny_request(file, record):
+            if file.name == "request.json":
+                assert file.parent.is_dir()
+                with (file.parent.parent/"observed.json").open("x") as observed:
+                    json.dump(dict(operation_id=record["operationId"]), observed)
+                raise PermissionError("fixture cannot save the installer request")
+            return write_record(file, record)
+        def unexpected_dispatch(*args, **kwargs):
+            raise AssertionError("installer worker must not launch")
+        module._write_record = deny_request
+        module.independent_worker = unexpected_dispatch
+        module.autonomous_main()
+        raise AssertionError("installer should have exited with its refusal")
     p=argparse.ArgumentParser()
     for name in ("archive","sha256","runtime-root","scratch-root","operation-id","mode"):
         p.add_argument("--"+name)
@@ -54,7 +70,7 @@ if __name__ == "__main__":
     result=cache/"result.json"
     (cache/"request.json").write_text(json.dumps(dict(operationId=a.operation_id,sha256=a.sha256)))
     (scratch/"observed.json").write_text(json.dumps(vars(a)))
-    if ${lostReply ? "True" : "False"}:
+    if ${outcome === "succeeded" ? "True" : "False"}:
         sys.exit(19)
     print(json.dumps(dict(operationId=a.operation_id,status="dispatched",resultFile=str(result))))
 `;
@@ -72,7 +88,7 @@ async function stageCandidate(candidate, tools, outcome, files) {
     put(path.join(candidate, "fixture-files.json"), files),
     writeFile(path.join(candidate, "LICENSE"), "test license"),
     writeFile(path.join(app, "THIRD_PARTY_NOTICES.md"), "test notices"),
-    writeFile(path.join(app, "distribution", "install_release.py"), installerFixture(outcome === "succeeded")),
+    writeFile(path.join(app, "distribution", "install_release.py"), installerFixture(outcome)),
     writeFile(path.join(app, "test-suite.mjs"), `
       import { appendFile } from "node:fs/promises";
       import path from "node:path";
@@ -135,7 +151,7 @@ test("external release worker resumes from owner receipts and rejects tool drift
 }, async (t) => {
   const publisher = await prepareWindowsLockDirectoryPublisher();
   t.after(() => publisher.shutdown());
-  for (const outcome of ["succeeded", "rolled-back", "failed", "tool-drift", "build-drift"]) {
+  for (const outcome of ["succeeded", "rolled-back", "prepare-refused", "failed", "tool-drift", "build-drift"]) {
     await t.test(outcome, async (sub) => {
       const base = await mkdtemp(path.join(os.tmpdir(), "hub-release-continuation-"));
       const runtimeRoot = path.join(base, "runtime");
@@ -291,6 +307,21 @@ test("external release worker resumes from owner receipts and rejects tool drift
       if (installation) {
         assert.equal(report.installer.operationId, dispatch.operationId);
         assert.equal(report.installer.entityType, "maintenance-operation");
+      } else if (outcome === "prepare-refused") {
+        assert.equal(report.installer.outcome, "worker-not-resumed");
+        assert.equal(report.installer.operationId, dispatch.operationId);
+        const diagnostic = await read(path.join(directory, "install-dispatch.stderr"));
+        assert.deepEqual(report.installer.workerFailure, diagnostic);
+        assert.equal(diagnostic.operationId, dispatch.operationId);
+        const installer = await readFile(path.join(directory, "install_release.py"));
+        assert.equal(diagnostic.installerSha256, createHash("sha256").update(installer).digest("hex"));
+        assert.equal(diagnostic.stage, "prepare-worker");
+        assert.equal(diagnostic.resumeAttempted, false);
+        assert.equal(diagnostic.failureRecordSaved, false);
+        assert.equal((await read(path.join(scratch, "observed.json"))).operation_id, dispatch.operationId);
+        const caches = (await readdir(scratch)).filter(name => name.startsWith("agenthub-autonomous-"));
+        assert.equal(caches.length, 1);
+        assert.deepEqual(await readdir(path.join(scratch, caches[0])), []);
       } else {
         const stages = { failed: "checks", "tool-drift": "tool-snapshot", "build-drift": "build" };
         assert.equal(report.stage, stages[outcome]);
