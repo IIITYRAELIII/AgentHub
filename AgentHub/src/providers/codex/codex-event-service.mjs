@@ -105,17 +105,27 @@ export class CodexEventService {
   #d;
   #exchangeOrder = new WeakMap();
 
-  #observeExchangeOrder(run, method, params, turnId) {
-    if (!turnId || run.turnId !== turnId || !params.threadId || run.threadId !== params.threadId
-      || params.agentHubHydrationReplay === true) return undefined;
+  #observeExchangeOrder(run, message, turnId) {
+    const { method, params = {} } = message;
+    if (!turnId || run.turnId !== turnId || !params.threadId || run.threadId !== params.threadId) return undefined;
+    let order = this.#exchangeOrder.get(run);
+    const sameOrder = order?.turnId === turnId && order.threadId === params.threadId;
+    if (message.agentHubHydratedNotification && sameOrder) {
+      // Replay can bridge unobserved users. Keep established item bindings,
+      // but require new wire evidence for the next first occurrence.
+      order.latestUser = null;
+    }
     const itemEvent = method === "item/started" || method === "item/completed";
     const user = itemEvent && params.item?.type === "userMessage";
     const agent = (itemEvent && params.item?.type === "agentMessage") || method === "item/agentMessage/delta";
     if (!user && !agent) return undefined;
     const id = String(itemEvent ? params.item.id ?? "" : params.itemId ?? "").trim();
     if (!id) return undefined;
-    let order = this.#exchangeOrder.get(run);
-    if (order?.turnId !== turnId || order.threadId !== params.threadId) {
+    if (message.agentHubHydratedNotification) {
+      return sameOrder && agent ? order.agents.get(id) : undefined;
+    }
+    if (params.agentHubHydrationReplay === true && !message.agentHubLiveDelta) return undefined;
+    if (!sameOrder) {
       order = { turnId, threadId: params.threadId, users: new Map(), agents: new Map(), latestUser: null };
       this.#exchangeOrder.set(run, order);
     }
@@ -167,7 +177,7 @@ export class CodexEventService {
     const d = this.#d;
     const receivedAt = Date.now();
     const { method, params = {}, id } = message;
-    if (params.threadId) d.invalidateThreadRead(params.threadId);
+    if (params.threadId && !message.agentHubOccurrenceOnly) d.invalidateThreadRead(params.threadId);
     if (method === "rawResponseItem/completed") {
       d.rememberRawCompactionItem(params.threadId, {
         turnId: params.turnId,
@@ -194,7 +204,8 @@ export class CodexEventService {
       // A late task_started from a stopped turn cannot adopt a new unbound
       // input by Thread alone. The new RPC receipt/exact command readback can.
     }
-    const exchangeAfterUser = run ? this.#observeExchangeOrder(run, method, params, eventTurnId) : undefined;
+    const exchangeAfterUser = run ? this.#observeExchangeOrder(run, message, eventTurnId) : undefined;
+    if (message.agentHubOccurrenceOnly) return;
     if (run && eventTurnId && eventTurnId === run.turnId && run.status === "running") {
       if (method === "error") {
         // Structured provider retry evidence, never inferred from error text or age.

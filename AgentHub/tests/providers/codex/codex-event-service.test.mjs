@@ -11,6 +11,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { TaskRunRegistry, markProviderTurnRequested } from "../../../src/domain/task-runs.mjs";
+import { EventEmitter, once } from "node:events";
+import { PassThrough } from "node:stream";
+import { CodexAppServerTransport } from "../../../src/providers/codex/codex-app-server-transport.mjs";
 
 test("late old turn callbacks cannot capture the next input before its provider acknowledgement", async () => {
   const registry = new TaskRunRegistry();
@@ -196,6 +199,74 @@ test("live reply keeps unknown placement after an unanchored first occurrence", 
   });
   assert.equal(Object.hasOwn(run.activityGroups[0], "exchangeAfterUser"), false);
   assert.equal(Object.hasOwn(run.activityGroups[1], "exchangeAfterUser"), false);
+});
+
+test("App Server stdout preserves delta ordering across live coalescing without granting it to hydration replay", async (t) => {
+  for (const mode of ["same drain", "separate drains", "hydration replay"]) {
+    await t.test(mode, async (scope) => {
+      const run = { threadId: "thread-wire", turnId: "turn-wire", status: "running", userMessages: [] };
+      const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+      const child = new EventEmitter();
+      child.pid = 321;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      const handled = [];
+      const transport = new CodexAppServerTransport({
+        spawnProcess: async () => child,
+        stopProcessTree: async () => true,
+        onMessage: message => handled.push(service.handle(message)),
+      });
+      await transport.start();
+      scope.after(() => transport.stop());
+      const write = (...messages) => child.stdout.write(messages.map(message => JSON.stringify(message)).join("\n") + "\n");
+      const frame = (method, params) => ({
+        method, params: { threadId: run.threadId, turnId: run.turnId, ...params },
+      });
+      const user = id => frame("item/completed", {
+        item: { id, type: "userMessage", content: [{ type: "text", text: id }] },
+      });
+      const flush = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        await Promise.all(handled.splice(0));
+      };
+      const delta = frame("item/agentMessage/delta", { itemId: "reply", delta: "Early" });
+      const completion = frame("item/completed", {
+        item: { id: "reply", type: "agentMessage", text: "Early reply", phase: "commentary" },
+      });
+      write(user("root"));
+      await flush();
+      if (mode === "hydration replay") {
+        const outgoing = once(child.stdin, "data");
+        const reading = transport.readThread(run.threadId, {
+          fresh: true, includeTurns: false, applySnapshot: async () => {},
+        });
+        const [payload] = await outgoing;
+        const { id } = JSON.parse(String(payload));
+        write(delta, user("steer"), completion, { id, result: { thread: { id: run.threadId } } });
+        await reading;
+      } else if (mode === "separate drains") {
+        write(delta);
+        await flush();
+        write(user("steer"), completion);
+      } else {
+        write(delta, user("steer"), completion);
+      }
+      await flush();
+      assert.equal(run.activityGroups.length, 1);
+      assert.equal(run.activityGroups[0].reasoning, "Early reply");
+      assert.deepEqual(run.activityGroups[0].exchangeAfterUser,
+        mode === "hydration replay" ? undefined : { itemId: "root" });
+      if (mode === "hydration replay") {
+        write(frame("item/agentMessage/delta", { itemId: "after-read", delta: "After read" }),
+          frame("item/completed", {
+            item: { id: "after-read", type: "agentMessage", text: "After read", phase: "commentary" },
+          }));
+        await flush();
+        assert.equal(run.activityGroups[1].exchangeAfterUser, undefined);
+      }
+    });
+  }
 });
 
 test("exact structured retry is persisted and cleared by response or terminal, foreign turn cannot alter it", async () => {
