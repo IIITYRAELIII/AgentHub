@@ -125,6 +125,79 @@ function createService(run, overrides = {}) {
   });
 }
 
+test("live reply placement follows first native occurrences independently of phase and steer acknowledgement", async () => {
+  const threadId = "thread-exchange";
+  const turnId = "turn-exchange";
+  const run = { threadId, turnId, status: "running", userMessages: [] };
+  const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+  const notify = (method, params) => service.handle({ method, params: { threadId, turnId, ...params } });
+  const user = (id, text) => ({ id, type: "userMessage", content: [{ type: "text", text }] });
+  const reply = (id, text, phase) => ({ id, type: "agentMessage", text, phase });
+  const observe = (kind, item) => notify(`item/${kind}`, { item });
+  const root = user("root", "Start");
+  const firstSteer = user("steer-one", "Clarify this");
+  const secondSteer = user("steer-two", "Clarify more");
+  const before = reply("prior", "Prior reply");
+  const after = reply("after", "Reply to clarification", "partial_answer");
+  const known = reply("known", "Reply to acknowledged clarification", "commentary");
+
+  await observe("completed", root);
+  run.userMessages.push({ role: "user", itemId: root.id });
+  await observe("started", before);
+  await notify("item/agentMessage/delta", { itemId: before.id, delta: "Prior reply" });
+  await observe("started", firstSteer);
+  run.userMessages.push({ role: "user", itemId: firstSteer.id });
+  await observe("completed", { ...before, phase: "commentary" });
+  assert.deepEqual(run.activityGroups[0].exchangeAfterUser, { itemId: root.id });
+
+  await observe("completed", secondSteer);
+  await observe("completed", firstSteer);
+  await observe("started", after);
+  assert.deepEqual(run.activityGroups[1].exchangeAfterUser, { itemId: secondSteer.id });
+  run.userMessages.push({ role: "user", itemId: secondSteer.id });
+  await observe("completed", after);
+  await observe("started", known);
+  await observe("completed", known);
+  assert.deepEqual(run.activityGroups[2].exchangeAfterUser, { itemId: secondSteer.id });
+
+  const record = (type, payload) => JSON.stringify({ type, payload });
+  const rolloutItem = (item, role) => record("response_item", {
+    type: "message", id: item.id, role, phase: item.phase,
+    content: item.content ?? [{ type: "output_text", text: item.text }],
+    internal_chat_message_metadata_passthrough: { turn_id: turnId },
+  });
+  const rollout = parseCodexRolloutActivity([
+    record("event_msg", { type: "task_started", turn_id: turnId }),
+    rolloutItem(root, "user"),
+    rolloutItem({ ...before, phase: "commentary" }, "assistant"),
+    rolloutItem(firstSteer, "user"), rolloutItem(secondSteer, "user"),
+    rolloutItem(after, "assistant"), rolloutItem(known, "assistant"),
+  ].join("\n") + "\n");
+  const placement = groups => groups.map(group => [group.sourceItemId, group.exchangeAfterUser?.itemId]);
+  assert.deepEqual(placement(run.activityGroups), placement(rollout.activityGroups[turnId]));
+});
+
+test("live reply keeps unknown placement after an unanchored first occurrence", async () => {
+  const run = { threadId: "thread-gap", turnId: "turn-gap", status: "running", userMessages: [] };
+  const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+  const notify = (method, params) => service.handle({
+    method, params: { threadId: run.threadId, turnId: run.turnId, ...params },
+  });
+  await notify("item/agentMessage/delta", { itemId: "reply", delta: "Text" });
+  await notify("item/completed", {
+    item: { type: "userMessage", id: "later", content: [{ type: "text", text: "Later" }] },
+  });
+  run.userMessages.push({ role: "user", itemId: "later" });
+  await notify("item/completed", {
+    item: { type: "agentMessage", id: "reply", text: "Text", phase: "commentary" },
+  });
+  await notify("item/completed", {
+    item: { type: "agentMessage", id: "completion-only", text: "Another reply", phase: "partial_answer" },
+  });
+  assert.equal(Object.hasOwn(run.activityGroups[0], "exchangeAfterUser"), false);
+  assert.equal(Object.hasOwn(run.activityGroups[1], "exchangeAfterUser"), false);
+});
+
 test("exact structured retry is persisted and cleared by response or terminal, foreign turn cannot alter it", async () => {
   const run = { status: "running", turnId: "turn-network", threadId: "thread-network", providerStart: { turnId: "turn-network" } };
   let saves = 0;

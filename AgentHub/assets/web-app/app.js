@@ -54,6 +54,7 @@ const JournalView = window.AgentHubJournalView;
 const JournalAccountPanel = window.AgentHubJournalAccountPanel;
 const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
+const liveExchangeDisclosure = new Map();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
 let activeSourceCitationCleanup = null;
@@ -7811,7 +7812,7 @@ function turnExchangePlan(owner, exchangeUsers) {
     const anchor = group.exchangeAfterUser;
     const matches = anchor ? users.filter(user => ["clientUserMessageId", "itemId", "sourceOccurrenceId"]
       .some(key => anchor[key] && user[key] === anchor[key])) : [];
-    if (steers.length && (anchor ? matches.length !== 1 : !Object.hasOwn(group, "exchangeAfterUser"))) continue;
+    if (anchor ? matches.length !== 1 : steers.length > 0) continue;
     slots[steers.indexOf(matches[0]) + 1].push({ group });
     groups.add(group.id);
   }
@@ -8722,6 +8723,12 @@ function renderLive() {
   const live = state.live.get(state.selectedId);
   const layout = chatLive.parentElement;
   const side = layout.querySelector("[data-live-turn-exchange]");
+  const previous = side.firstElementChild;
+  const previousTask = previous?.dataset.exchangeTask;
+  const previousTurn = previous?.dataset.exchangeTurn;
+  if (previousTask && previousTurn && turnExchangeKey(state.live.get(previousTask)) === previousTurn) {
+    liveExchangeDisclosure.set(previousTask, previous.open);
+  }
   if (!liveCardHasContent(live)) {
     chatLive.hidden = true;
     layout.hidden = true;
@@ -8735,11 +8742,18 @@ function renderLive() {
   layout.hidden = false;
   const messages = MessageView.conversationSurfaceMessages(state.messages.get(state.selectedId) ?? []);
   const exchange = exchangeWithCitations(turnExchangePlan(live, turnExchangeUsers(messages)), live);
-  liveCardRenderController.reconcile(chatLive, "exchange", [turnExchangeKey(live), exchange.items], () => {
-    const previous = side.firstElementChild;
-    side.replaceChildren(...(exchange.items.length ? [turnExchangeNode(exchange, live, {
-      open: previous?.open ?? true,
-    })] : []));
+  const turn = turnExchangeKey(live);
+  const exchangeTask = state.selectedId;
+  liveCardRenderController.reconcile(chatLive, "exchange", [exchangeTask, turn, exchange.items], () => {
+    if (!exchange.items.length) {
+      side.replaceChildren();
+      return;
+    }
+    const open = turn ? liveExchangeDisclosure.get(exchangeTask) ?? true : true;
+    const panel = turnExchangeNode(exchange, live, { open });
+    panel.dataset.exchangeTask = exchangeTask;
+    panel.dataset.exchangeTurn = turn;
+    side.replaceChildren(panel);
   });
   layout.classList.toggle("turn-exchange-layout", exchange.items.length > 0);
   populateLiveCard(chatLive, live, undefined, undefined, exchange);
@@ -12389,10 +12403,12 @@ const AgentHub = {
     const next = live ?? null;
     const previous = state.live.get(taskId) ?? null;
     if (sameData(previous, next)) return;
+    const turnChanged = turnExchangeKey(previous) !== turnExchangeKey(next);
+    if (turnChanged) liveExchangeDisclosure.delete(taskId);
     state.live.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
-      if (turnExchangeKey(previous) !== turnExchangeKey(next)) renderMessages({ preserveTop: true });
+      if (turnChanged) renderMessages({ preserveTop: true });
       renderLive();
     }
     else refreshSupplementaryStreamChat(taskId);

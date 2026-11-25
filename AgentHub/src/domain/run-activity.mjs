@@ -52,7 +52,8 @@ export function latestTurnExchangeUser(messages) {
 }
 
 export function upsertRunReasoningBlock(run, {
-  id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "", responseAnnotationTarget,
+  id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "",
+  responseAnnotationTarget, exchangeAfterUser,
 } = {}) {
   if (!run) return null;
   const groupKind = phase === "partial_answer" ? phase : kind === "commentary" ? "commentary" : "reasoning";
@@ -64,12 +65,13 @@ export function upsertRunReasoningBlock(run, {
     const target = normalizedResponseAnnotationTarget(responseAnnotationTarget)
       ?? responseAnnotationTargetForMessages(run.userMessages);
     if (target) group.responseAnnotationTarget = target;
-    if (phase === "commentary" || phase === "partial_answer") {
-      group.exchangeAfterUser = latestTurnExchangeUser(run.userMessages);
-    }
     groups.push(group);
   }
-  if (phase === "commentary" || phase === "partial_answer") group.phase = phase;
+  if (phase === "commentary" || phase === "partial_answer") {
+    group.phase = phase;
+    const predecessor = normalizedResponseAnnotationTarget(exchangeAfterUser);
+    if (predecessor && !Object.hasOwn(group, "exchangeAfterUser")) group.exchangeAfterUser = predecessor;
+  }
   if (text) group.reasoning = String(text).trim();
   else if (delta) group.reasoning = `${group.reasoning}${String(delta)}`.slice(-40_000);
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);

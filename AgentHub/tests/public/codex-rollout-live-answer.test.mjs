@@ -377,7 +377,24 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(4_000);
-    const errors = await openFixture(page, { fixtureSnapshot: await project(commentary, "phase-comment"),
+    const twoActiveTurns = async (source, version) => {
+      const value = await project(source, version);
+      const { run: firstRun } = value.tasks[0];
+      const other = value.tasks[1];
+      const secondRun = {
+        ...firstRun,
+        streamId: other.streamId,
+        threadId: other.threadId,
+        turnId: "phase-other-turn",
+        userMessages: [],
+        prompt: "Other task",
+        activityGroups: [{ id: "commentary:other", sourceItemId: "other", phase: "commentary",
+          reasoning: "Progress in the other turn.", activities: [] }],
+      };
+      value.tasks[1] = { ...other, running: true, run: secondRun };
+      return value;
+    };
+    const errors = await openFixture(page, { fixtureSnapshot: await twoActiveTurns(commentary, "phase-comment"),
       fixtureHistory: { ...binding, start: 0, end: 1, total: 1, version: "phase-history", items: codexRolloutHistory(activity) } });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
@@ -387,7 +404,17 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     assert.ok((await exchange.boundingBox()).x > (await card.boundingBox()).x);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
 
-    await applyFixtureSnapshot(page, await project(partial, "phase-partial"));
+    await exchange.locator("summary").click();
+    await applyFixtureSnapshot(page, await twoActiveTurns(partial, "phase-partial"));
+    await exchange.locator('[data-turn-exchange-item="steer-two"]').waitFor({ state: "attached" });
+    assert.equal(await exchange.evaluate(node => node.open), false);
+    await page.locator("[data-stream-task-id='stream-b']").first().click();
+    await exchange.getByText("Progress in the other turn.", { exact: true }).waitFor();
+    assert.equal(await exchange.evaluate(node => node.open), true);
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    await exchange.locator('[data-turn-exchange-item="steer-two"]').waitFor({ state: "attached" });
+    assert.equal(await exchange.evaluate(node => node.open), false);
+    await exchange.locator("summary").click();
     await exchange.locator('[data-turn-exchange-item="steer-two"]').waitFor();
     await exchange.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
     assert.deepEqual(await exchangeIds(exchange), exchangeOrder);

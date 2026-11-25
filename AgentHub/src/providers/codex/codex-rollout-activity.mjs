@@ -877,7 +877,10 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
       const group = { ...projected, activities: [] };
       const target = responseAnnotationTargetForMessages(metadata.userMessages.get(turnId));
       if (target) group.responseAnnotationTarget = target;
-      if (projected.phase) group.exchangeAfterUser = latestTurnExchangeUser(metadata.userMessages.get(turnId));
+      if (projected.phase) {
+        const predecessor = latestTurnExchangeUser(metadata.userMessages.get(turnId));
+        if (predecessor) group.exchangeAfterUser = predecessor;
+      }
       groups.push(group);
       index.byId.set(id, group);
     }

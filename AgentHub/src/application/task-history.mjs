@@ -123,6 +123,12 @@ function textContent(content) {
     .trim();
 }
 
+export function codexNativeExchangeUser(item) {
+  if (codexSubagentNotificationDetails(textContent(item?.content))) return null;
+  if (!item?.content?.length) return undefined;
+  return normalizedResponseAnnotationTarget({ itemId: item.id, clientUserMessageId: item.clientId }) ?? undefined;
+}
+
 function messageItemId(turnId, role, item, index) {
   const exact = String(item?.id ?? "").trim();
   return exact || `${String(turnId ?? "turn")}:${role}:${index}`;
@@ -378,7 +384,8 @@ export function codexTurnActivityGroups(turn) {
       const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
       current = {
         id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
-        ...(["commentary", "partial_answer"].includes(phase) ? { phase, exchangeAfterUser } : {}),
+        ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
+        ...(["commentary", "partial_answer"].includes(phase) && exchangeAfterUser ? { exchangeAfterUser } : {}),
         ...(normalizedResponseAnnotationItemId(item.id) ? { sourceItemId: normalizedResponseAnnotationItemId(item.id) } : {}),
         reasoning,
         ...(target ? { responseAnnotationTarget: target } : {}),
