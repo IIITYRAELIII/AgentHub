@@ -119,14 +119,21 @@ test("collapsed Inter-Stream reports open complete Task links and keep their ful
   const cut = '[Cut](' + uri + ' "' + "title".repeat(50) + '")';
   const full = prefix + "Additional context. ".repeat(80).slice(0, 1480 - prefix.length) + " " + cut + "\n"
     + "full body ".repeat(500) + "\n\n~~~text\nFULL-REPORT-TAIL\n~~~";
+  const insideCode = "[In code](agent-hub://task/22222222-2222-4222-8222-222222222222)";
+  const crReport = [
+    ordinary, "", "~~~text", insideCode, "~~~", "", "original ".repeat(540), "CR-REPORT-TAIL",
+  ].join("\r");
   const turn = (id, text, kind = "interstream") => ({
     id, completed: true, status: "completed", terminalRevision: 1,
     messages: [{ itemId: id + "-user", role: "user", kind, author: "S8", text }],
   });
   const history = {
     provider: "codex", streamId: "stream-a", threadId: "thread-a",
-    start: 0, end: 3, total: 3, messageTotal: 3, version: "collapsed-report-links",
-    items: [turn("long-report", full), turn("ordinary-user", full, ""), turn("short-report", ordinary)],
+    start: 0, end: 4, total: 4, messageTotal: 4, version: "collapsed-report-links",
+    items: [
+      turn("long-report", full), turn("ordinary-user", full, ""),
+      turn("short-report", ordinary), turn("cr-report", crReport),
+    ],
   };
   const browser = await launchBrowser();
   t.after(() => browser.close());
@@ -188,6 +195,23 @@ test("collapsed Inter-Stream reports open complete Task links and keep their ful
         assert.equal(await report.getByText("FULL-REPORT-TAIL", { exact: true }).count(), 1);
         await disclosure.click();
         await assertCollapsed();
+
+        const crCard = page.locator('[data-chat-log] [data-turn-id="cr-report"][data-role="user"]');
+        const crPreview = crCard.locator(".msg-deferred-preview");
+        const crLinkIds = () => crCard.locator("a[data-agent-hub-task-reference]").evaluateAll(
+          links => links.map(link => link.dataset.agentHubTaskReference),
+        );
+        assert.deepEqual(await crLinkIds(), [taskId]);
+        const crPreviewText = await crPreview.textContent();
+        assert.ok(crPreviewText.startsWith("Task\r\r~~~text\r" + insideCode + "\r~~~"));
+        assert.ok(crPreviewText.length <= 1602 && crPreviewText.endsWith("\n…"));
+        assert.equal(await crCard.getByText("CR-REPORT-TAIL", { exact: false }).count(), 0);
+        await crCard.locator("..").locator("[data-message-copy]").dispatchEvent("click");
+        await page.waitForFunction(text => window.__reportCopies[1] === text, crReport);
+        await crCard.locator("[data-message-disclosure]").click();
+        assert.deepEqual(await crLinkIds(), [taskId]);
+        assert.equal(await crCard.locator("pre code").textContent(), insideCode);
+
         await taskLink.click();
         assert.deepEqual(await page.evaluate(() => window.__openedReportTasks), [taskId]);
         assert.equal(await disclosure.getAttribute("aria-expanded"), "false");

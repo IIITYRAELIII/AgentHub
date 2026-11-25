@@ -7410,8 +7410,10 @@ function renderDeferredMessagePreview(target, source, message) {
     preview.textContent = source;
   } else {
     let fence = null;
-    for (const [index, line] of source.split("\n").entries()) {
-      if (index) preview.append("\n");
+    const lines = source.split(/(\r\n?|\n)/u);
+    for (let index = 0; index < lines.length; index += 2) {
+      if (index) preview.append(lines[index - 1]);
+      const line = lines[index];
       if (fence) {
         preview.append(line);
         if (MessageView.markdownFenceEnd(line, fence)) fence = null;
