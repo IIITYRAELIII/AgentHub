@@ -106,6 +106,7 @@ const MAX_CONTROL_REQUEST_BYTES = 512 * 1024;
 const MAX_MOBILE_UPDATE_BYTES = 100 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
+const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -168,7 +169,8 @@ async function resolveWorkspaceFile(value) {
   };
 }
 
-async function readJsonBody(request, maxBytes = MAX_CONTROL_REQUEST_BYTES) {
+async function readJsonBody(request, maxBytes = MAX_CONTROL_REQUEST_BYTES, timing = null) {
+  const started = timing ? performance.now() : null;
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
@@ -176,10 +178,17 @@ async function readJsonBody(request, maxBytes = MAX_CONTROL_REQUEST_BYTES) {
     if (size > maxBytes) throw new Error("Запрос слишком большой");
     chunks.push(chunk);
   }
+  const parseStarted = timing ? performance.now() : null;
+  if (timing) {
+    timing.requestBytes = size;
+    timing.bodyReadMs = parseStarted - started;
+    timing.bodyParseMs = 0;
+  }
   if (!chunks.length) return {};
   let value;
   try {
     value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (timing) timing.bodyParseMs = performance.now() - parseStarted;
   } catch (error) {
     error.diagnosticExpected = true;
     throw error;
@@ -1000,7 +1009,7 @@ export class MiniAppServer {
     return false;
   }
 
-  async #handle(request, response, transportReceivedAtMs = Date.now()) {
+  async #handle(request, response, transportReceivedAtMs, transportReceivedAtMonotonicMs) {
     const method = String(request.method ?? "GET").toUpperCase();
     const url = new URL(request.url ?? "/", "http://localhost");
     if (this.#startupOnly) {
@@ -1151,6 +1160,9 @@ export class MiniAppServer {
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
       const timing = readTiming("snapshot");
+      const wireRequestId = url.searchParams.get("clientHttpRequestId");
+      const traceHeaders = timing && CONTROL_COMMAND_ID_PATTERN.test(wireRequestId ?? "")
+        ? { "Server-Timing": `hub-snapshot;desc="${wireRequestId}"` } : {};
       if (!this.#controlHandler) {
         json(response, 503, { error: "Снимок Agent Hub недоступен." }, method);
         return;
@@ -1175,10 +1187,10 @@ export class MiniAppServer {
         const result = timing ? await timing.measure("http-snapshot-read", read) : await read();
         json(response, 200, result, method, {
           acceptEncoding: request.headers["accept-encoding"],
-          timing,
+          timing, headers: traceHeaders,
         });
       } catch (error) {
-        json(response, 400, { error: String(error?.message ?? error) }, method);
+        json(response, 400, { error: String(error?.message ?? error) }, method, { timing, headers: traceHeaders });
       }
       return;
     }
@@ -1268,8 +1280,10 @@ export class MiniAppServer {
         response.end("Method Not Allowed\n");
         return;
       }
+      const authorizationStartedAt = performance.now();
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
+      const authorizationMs = performance.now() - authorizationStartedAt;
       if (
         String(request.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase()
         !== "application/json"
@@ -1282,8 +1296,13 @@ export class MiniAppServer {
         return;
       }
       let timing = null;
+      let traceHeaders;
       try {
-        const body = await readJsonBody(request);
+        const requestMetrics = {
+          routeDispatchMs: authorizationStartedAt - transportReceivedAtMonotonicMs,
+          authorizationMs,
+        };
+        const body = await readJsonBody(request, MAX_CONTROL_REQUEST_BYTES, requestMetrics);
         const action = String(body.action ?? "").trim();
         if (!/^[a-z][a-z0-9-]{0,63}$/.test(action)) {
           throw new Error("Некорректная команда");
@@ -1300,13 +1319,28 @@ export class MiniAppServer {
           commandId: params.clientTraceId, route: action, response,
           record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
         }) : null;
+        if (TRACED_CONTROL_ACTIONS.has(action)) {
+          const traceId = [
+            action === "send-message" ? params.clientUserMessageId : undefined,
+            params.clientTraceId, commandId,
+          ].find(id => typeof id === "string" && CONTROL_COMMAND_ID_PATTERN.test(id));
+          timing = createHttpReadTiming({
+            commandId: traceId, route: "control", response, record: this.#recordCommandTrace,
+            receivedAtMs: transportReceivedAtMs, receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+            requestMetrics: { action, ...requestMetrics },
+          });
+        }
+        if (timing && commandId) {
+          const metric = action === "task-history" ? "hub-history" : "hub-control";
+          traceHeaders = { "Server-Timing": `${metric};desc="${commandId}"` };
+        }
         const result = await this.#controlHandler({
           action,
           params,
           context: {
             ...authorization,
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
-            ...(timing ? { historyTiming: timing } : {}),
+            ...(timing && action === "task-history" ? { historyTiming: timing } : {}),
           },
         });
         json(response, 200, {
@@ -1315,15 +1349,15 @@ export class MiniAppServer {
           ...(commandId ? { receiptId: commandId } : {}),
         }, method, {
           acceptEncoding: request.headers["accept-encoding"],
-          timing,
-          ...(timing && commandId ? { headers: { "Server-Timing": `hub-history;desc="${commandId}"` } } : {}),
+          timing, headers: traceHeaders,
           coldHistory: action === "task-history" && params.coldHistory === true
             && params.limit === 2 && params.before == null && params.refreshSource !== true && !params.tracePage,
         });
       } catch (error) {
         const statusCode = Number(error?.statusCode) === 409 ? 409 : 400;
         if (statusCode !== 409) this.#reportUnexpected(error, "control");
-        json(response, statusCode, { ok: false, error: String(error?.message ?? error) }, method, { timing });
+        json(response, statusCode, { ok: false, error: String(error?.message ?? error) }, method,
+          { timing, headers: traceHeaders });
       }
       return;
     }
@@ -2033,7 +2067,8 @@ export class MiniAppServer {
     if (this.#runtimeConfigured) await this.#prepareAttachmentUploads();
     const server = createServer((request, response) => {
       const transportReceivedAtMs = Date.now();
-      const handling = this.#handle(request, response, transportReceivedAtMs).catch((error) => {
+      const transportReceivedAtMonotonicMs = performance.now();
+      const handling = this.#handle(request, response, transportReceivedAtMs, transportReceivedAtMonotonicMs).catch((error) => {
         this.#reportUnexpected(error, "request");
         if (!response.headersSent) {
           send(response, 500, "text/plain; charset=utf-8", `Mini App error: ${error.message}\n`);

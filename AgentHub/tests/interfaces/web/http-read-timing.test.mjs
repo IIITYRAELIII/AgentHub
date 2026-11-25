@@ -4,6 +4,7 @@ import test from "node:test";
 import { createHttpReadTiming } from "../../../src/interfaces/web/http-read-timing.mjs";
 import { MiniAppServer, createJsonResponder } from "../../../src/interfaces/web/mini-app-server.mjs";
 import { createLocalWebviewSession } from "../../../src/interfaces/web/local-webview-session.mjs";
+import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
 
 test("read diagnostics keep original identity, errors, sync CPU and aborted outcome without request content", async () => {
   const response = Object.assign(new EventEmitter(), { statusCode: 200, writableFinished: false, setHeader() {} });
@@ -33,10 +34,11 @@ test("actual HTTP snapshot/health/static boundaries share the requested trace ID
   try {
     const address = await server.start();
     const headers = { Authorization: `webview ${createLocalWebviewSession(secret).token}` };
-    const response = await fetch(`${address.url}api/snapshot?clientTraceId=snapshot-original`, { headers });
+    const response = await fetch(`${address.url}api/snapshot?clientTraceId=snapshot-original&clientHttpRequestId=wire-snapshot`, { headers });
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { version: "same", tasks: [] });
     assert.equal(response.headers.get("x-agent-hub-trace-id"), "snapshot-original");
+    assert.equal(response.headers.get("server-timing"), 'hub-snapshot;desc="wire-snapshot"');
     assert.equal(contexts[0].commandId, "snapshot-original");
     for (const [uri, id] of [["health", "health-original"], ["messages/read-marker.js", "asset-original"]]) {
       const result = await fetch(`${address.url}${uri}?clientTraceId=${id}`);
@@ -52,6 +54,63 @@ test("actual HTTP snapshot/health/static boundaries share the requested trace ID
     const before = spans.length;
     await (await fetch(`${address.url}health`)).json();
     assert.equal(spans.length, before);
+  } finally { await server.close(); }
+});
+
+test("authenticated control names body, snapshot build and actual HTTP delivery by the original ID", async () => {
+  const secret = "fixture".repeat(9);
+  const spans = [];
+  const record = span => spans.push(span);
+  const snapshot = { version: "fixture", snapshotTiming: {
+    totalMs: 21, taskProjectionMs: 13.5, telemetryMs: 3, revisionAfterMs: Infinity,
+    selectedProjection: null, privateData: "fixture-hidden",
+  } };
+  const router = createDesktopControlRouter({
+    handlers: {
+      snapshot: async () => snapshot,
+      "runtime-health": async () => { throw Object.assign(new Error("private diagnostic"), { statusCode: 409 }); },
+      "send-message": async () => ({ accepted: true }),
+    },
+    commandTrace: { recordBestEffort: record }, mutationActions: ["send-message"],
+  });
+  const server = new MiniAppServer({
+    port: 0, localAccessSecret: secret, journalDatabase: { subscribe: () => () => {} },
+    recordCommandTrace: record, controlHandler: router.handleDesktopControl,
+  });
+  try {
+    const address = await server.start();
+    for (const [action, traceId, status] of [
+      ["snapshot", "fixture-snapshot", 200],
+      ["runtime-health", "fixture-health", 409],
+      ["send-message", "fixture-send", 200],
+    ]) {
+      const body = JSON.stringify({
+        commandId: traceId, action, params: { clientTraceId: traceId, text: "private body" },
+      });
+      const response = await fetch(address.url + "api/control", {
+        method: "POST", headers: { "Content-Type": "application/json",
+          Authorization: `webview ${createLocalWebviewSession(secret).token}` }, body,
+      });
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("x-agent-hub-trace-id"), traceId);
+      assert.equal(response.headers.get("server-timing"), `hub-control;desc="${traceId}"`);
+      const payload = await response.json();
+      if (status === 200) assert.equal(payload.receiptId, traceId);
+      const rows = spans.filter(row => row.commandId === traceId);
+      const end = rows.find(row => row.stage === "http-control" && row.outcome !== "started");
+      assert.equal(end.metadata.requestBytes, Buffer.byteLength(body, "utf8"));
+      assert.equal(end.metadata.statusCode, status);
+      for (const key of ["routeDispatchMs", "authorizationMs", "bodyReadMs", "bodyParseMs"]) {
+        assert.ok(Number.isFinite(end.metadata[key]) && end.metadata[key] >= 0, key);
+      }
+      assert.ok(rows.some(row => row.stage === "http-response-write" && row.outcome === end.outcome));
+    }
+    const build = spans.find(row => row.stage === "snapshot-build");
+    assert.equal(build.commandId, "fixture-snapshot");
+    assert.equal(build.monotonicDurationMs, 21);
+    assert.equal(build.metadata.taskProjectionMs, 13.5);
+    assert.equal(Object.hasOwn(build.metadata, "revisionAfterMs"), false);
+    assert.doesNotMatch(JSON.stringify(spans), /private body|private diagnostic|fixture-hidden/u);
   } finally { await server.close(); }
 });
 

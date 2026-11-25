@@ -815,6 +815,12 @@ revision and repairs through the ordinary projection owner before ACK. Lost
 ACK is idempotent. No SQL transaction spans import, projection or worker RPC.
 Read/ACK worker spans and the import span retain the original cycle identity
 across retries and contain only counts, bytes, queue and elapsed measurements.
+After journal point-read initialization, a bounded comparison reads committed
+SQLite state without joining the mutation queue. Import and checkpoint writes
+still use the canonical mutation lane and their revision fences. Barrier
+telemetry distinguishes repository wait and predecessor occupancy, lock
+admission, preparation, release and resumption. A projection waiting behind
+another coalesced projection measures that interval separately.
 
 A window is `(acknowledgedRevision, snapshotUpperRevision]`, with a tuple cursor
 inside it; initial paging includes revision zero. Completion timestamps are
@@ -857,7 +863,21 @@ must not scan, materialize, stringify or compress the journal on the Hub event
 loop. Test Contour comparison runs in an isolated worker. Production journal
 publication reads one SQLite snapshot and performs JSON encoding plus gzip in an
 isolated worker; compression favors bounded CPU over the smallest possible
-artifact. Synchronous SQLite stores on the Hub loop reuse initialized handles,
+artifact. Under the existing publication command ID, separate attempt timing
+records preparation, HTTP delivery and retry scheduling. A bounded delivery
+result reports attempted chunks, HTTP acknowledgements and the last observed
+HTTP status without logging response bodies or changing publication authority.
+For HTTP control requests with a recognized command ID, send, runtime health
+and snapshot keep origin dispatch, authorization, body read and JSON parsing,
+and actual response write timing under that identity. Snapshot build reports
+bounded existing phase timings even without a selected conversation. A
+controller result and an HTTP write are separate from browser acknowledgement.
+The direct browser pairs completed Resource Timing entries only through an
+echoed HTTP request identity on the observed same-origin response. Resource
+queue, time to headers, body delivery and JSON read remain diagnostic evidence
+under the original command ID. Missing or aborted entries supply no fabricated
+timing and never affect recovery or acknowledgement.
+Synchronous SQLite stores on the Hub loop reuse initialized handles,
 batch hierarchy metadata reads and use immediate `SQLITE_BUSY` failure with
 asynchronous retry rather than blocking busy waits. Mutation retries are
 deadline-bounded, yield through timers between attempts and retain the original

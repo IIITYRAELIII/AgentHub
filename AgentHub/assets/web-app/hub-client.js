@@ -1811,11 +1811,16 @@ function observeQueuedRemoteMessage(commandId, params) {
 async function readSnapshot(params = {}) {
   await localSessionReady;
   const query = snapshotQuery(params);
+  const traceId = params.clientTraceId;
+  const wireRequestId = traceId ? crypto.randomUUID() : "";
+  if (wireRequestId) query.set("clientHttpRequestId", wireRequestId);
   const response = await hubFetch(`/api/snapshot?${query}`, {
     headers: authorizationHeaders(),
     cache: "no-store",
   }, true, params.clientTraceId);
-  const payload = await response.json().catch(() => ({}));
+  const payload = await (wireRequestId
+    ? readTracedHttpJson(response, traceId, wireRequestId, "snapshot")
+    : response.json()).catch(() => ({}));
   if (!response.ok) {
     throw new Error(String(payload.error ?? `Agent Hub: HTTP ${response.status}`));
   }
@@ -1867,16 +1872,13 @@ async function prepareSnapshotTransport() {
   if (vscode) await window.__agentHubDirectTransport?.available?.();
 }
 
-async function readHistoryHttpResponse(response, traceId, requestId) {
-  const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
+function recordHttpResource(response, traceId, requestId, surface) {
   try {
-    const text = await measure("http-history-body", () => response.text());
-    return measure("http-history-json-parse", () => JSON.parse(text));
-  } finally {
+    if (surface !== "history" && new URL(response.url).origin !== window.location.origin) return;
     const entry = performance.getEntriesByName?.(response.url, "resource")?.findLast(resource =>
-      resource.serverTiming?.some(metric => metric.name === "hub-history" && metric.description === requestId));
+      resource.serverTiming?.some(metric => metric.name === `hub-${surface}` && metric.description === requestId));
     if (entry?.requestStart > 0 && entry.responseEnd >= entry.responseStart && entry.responseStart >= entry.requestStart) {
-      commandTrace.record("ui-control", "http-history-resource", entry.duration, traceId, {
+      commandTrace.record("ui-control", `http-${surface}-resource`, entry.duration, traceId, {
         browserBeforeRequestMs: entry.requestStart - entry.startTime,
         browserRequestToHeadersMs: entry.responseStart - entry.requestStart,
         browserBodyTransferMs: entry.responseEnd - entry.responseStart,
@@ -1884,6 +1886,24 @@ async function readHistoryHttpResponse(response, traceId, requestId) {
         decodedBodyBytes: entry.decodedBodySize,
       });
     }
+  } catch { /* Browser telemetry cannot change command delivery. */ }
+}
+
+async function readTracedHttpJson(response, traceId, requestId, surface) {
+  try {
+    return await commandTrace.measure("ui-control", `http-${surface}-json`, () => response.json(), traceId);
+  } finally {
+    recordHttpResource(response, traceId, requestId, surface);
+  }
+}
+
+async function readHistoryHttpResponse(response, traceId, requestId) {
+  const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
+  try {
+    const text = await measure("http-history-body", () => response.text());
+    return measure("http-history-json-parse", () => JSON.parse(text));
+  } finally {
+    recordHttpResource(response, traceId, requestId, "history");
   }
 }
 
@@ -1892,6 +1912,7 @@ async function httpControl(action, params = {}) {
   await localSessionReady;
   const commandId = crypto.randomUUID();
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
+  const controlTraceId = ["send-message", "runtime-health", "snapshot"].includes(action) ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
     const requestParams = params.clientTiming
       ? {
@@ -1914,6 +1935,7 @@ async function httpControl(action, params = {}) {
     }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS, params.clientTraceId);
     const result = await (historyTraceId
       ? readHistoryHttpResponse(response, historyTraceId, commandId)
+      : controlTraceId ? readTracedHttpJson(response, controlTraceId, commandId, "control")
       : response.json()).catch(() => ({}));
     if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
     return result;

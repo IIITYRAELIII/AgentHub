@@ -231,11 +231,25 @@ export function createDesktopControlRouter({
       } else {
         result = await measuredHandler();
       }
-      const projection = action === "snapshot"
-        ? result?.snapshotTiming?.selectedProjection
-        : action === "open-task" ? result?.snapshot?.snapshotTiming?.selectedProjection : null;
+      const snapshot = action === "snapshot" ? result : action === "open-task" ? result?.snapshot : null;
+      const snapshotTiming = snapshot?.snapshotTiming;
+      if (snapshotTiming && Number.isFinite(snapshotTiming.totalMs) && snapshotTiming.totalMs >= 0) {
+        const phases = {};
+        for (const key of [
+          "revisionBeforeMs", "taskProjectionMs", "telemetryMs", "serverStateMs",
+          "messageReceiptProjectionMs", "stateAssemblyMs", "versioningMs", "revisionAfterMs",
+        ]) {
+          const value = snapshotTiming[key];
+          if (Number.isFinite(value) && value >= 0) phases[key] = value;
+        }
+        commandTrace?.recordBestEffort?.({
+          commandId: traceCommandId, stage: "snapshot-build", outcome: "succeeded",
+          transport: traceTransport, monotonicDurationMs: snapshotTiming.totalMs,
+          metadata: { action, cacheHit: snapshotTiming.cacheHit === true, ...phases },
+        });
+      }
+      const projection = snapshotTiming?.selectedProjection;
       if (projection) {
-        const snapshot = action === "snapshot" ? result : result.snapshot;
         const boundedId = (value) => {
           const text = String(value ?? "").trim();
           return /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(text) ? text : "";

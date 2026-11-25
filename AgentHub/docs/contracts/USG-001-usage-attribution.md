@@ -447,3 +447,9 @@ before cutover; unrelated native sources are not runtime assets.
   cursor is not advanced for that migration attempt, so updating the sync server
   later causes the next sync to resend history again instead of leaving it
   stranded behind an old cursor.
+- After a full-history push returns HTTP 404, the next scheduled attempt for
+  that endpoint checks the same signed push route with an empty event list
+  before materializing the history again. The check publishes no facts and
+  cannot advance any cursor or resend marker. Once that route acknowledges
+  the check, the ordinary full-history push uses the unchanged cursor rules.
+  The route check and any HTTP failure status use the existing sync trace ID.
