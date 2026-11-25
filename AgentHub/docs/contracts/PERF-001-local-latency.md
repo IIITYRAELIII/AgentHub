@@ -1,5 +1,21 @@
 # PERF-001 — Local command latency
 
+Deferred Codex admission reads the existing rollout activity evidence on a
+bounded path independent of history backfill and trace pages. A missing source
+can be rediscovered through the normal Thread read. Unavailable evidence or a
+read deadline holds the original command. The exact message ledger reserves
+dispatch before the provider call. Snapshot persistence remains available for
+unowned legacy input. For exact deferred Codex commands the same ledger also
+checkpoints the admitted run and the provider request on the reserved command.
+Restart overlays only the matching active checkpoint and retains newer run
+state already present in the full snapshot. A rollback withdraws its exact
+checkpoint before the completion snapshot if no provider request was recorded.
+Confirmed provider and terminal
+processing continue through their existing owners. Original-command timing
+separates rollout lookup, worker queue/read, provider
+fallback and exact ledger preparation, SQLite transaction and commit. Timing
+carries only fixed phases, outcomes and scalar measurements.
+
 Journal title writes distinguish row preparation, BEGIN acquisition and the
 actual SQL transaction from local queue wait and contention retries. Existing
 usage-worker spans retain fixed numeric first/last transaction UTC intervals,
@@ -405,8 +421,12 @@ labelled lock wait. Only fixed phase/outcome and elapsed/UTC scalars are retaine
 without database paths, owner tokens or SQL content. Successful phase observations
 flush through the same trace worker; failure before that worker remains in the
 ordinary startup log. Diagnostic failure cannot change recovery or admission.
-Missing terminal phases and a passing private restart do not establish a
-historical holder or resolve the original stalled startup.
+Workspace catalog startup reports the existing asynchronous SQLite mutation
+queue's attempt count, queue wait, contention wait and SQL attempt duration
+under the same workspace-catalog-load startup identity. Contention retries
+only catalog SQLite work. Catalog schema changes commit atomically; an exhausted
+or unrelated SQLite failure remains a startup failure. Missing terminal phases
+and a passing private restart do not establish a historical lock holder.
 
 
 Retention is at most seven days and 250,000 spans. The existing worker prunes at

@@ -1,6 +1,25 @@
 # UI-001 — Canonical message projection
 
+The Server accounts panel projects the shared GitHub account's public identity and
+connected/disconnected/expired state. Connect, reconnect and disconnect use protected
+local control; remote clients cannot start or poll authorization. Primary sign-in
+is GitHub OAuth in the default browser, including from VS Code. The existing
+"?" disclosure next to the GitHub title contains the explanatory text and opens
+by hover, keyboard or touch. Actual state, action, errors and pending confirmation
+remain visible. The short-lived authorization URL comes only from the local start
+response and stays in page memory across snapshot refresh. No manual code is required.
+The private PKCE verifier and token never enter the page. Cancellation/replacement fences late responses. Credentials
+are never persisted as a client draft, command receipt or shared snapshot. A failed
+request is displayed without reflecting response secrets. See ADR-HUB-254.
+
 ## Addressed queue receipts and deferred Task presentation
+
+An addressed lookup projects the same result as the recent window. The command
+ledger takes precedence when it owns the ID. An exact retained runtime receipt
+still participates while it has no ledger row, including after it leaves the
+recent window. A lookup without a result never replaces a complete receipt.
+The client can correlate the visible removal of a provider-accepted queue card
+with the existing receipt and paint traces under the original client ID.
 
 The recent receipt window is a bounded projection, not cancellation authority.
 The normal client snapshot includes the exact original client message IDs of
@@ -1056,3 +1075,17 @@ New Spark selection and Task retry controls/routing are removed. Historical
 Spark messages, Task records and accounting remain readable; ordinary available
 model actions are preserved. There is no replacement setting or silent model
 substitution. The provider owner also refuses new Spark dispatch.
+
+## Stream status and explicit read actions
+
+The two eye controls beside the activity heading acknowledge the exact displayed
+ready identities on explicit user action. One selects finals of purely
+inter-Stream turns and the other selects all ready finals. Both use the existing
+account-scoped read cursor and exact-revision receipt. Automatic acknowledgement
+continues to require a rendered final. A newer revision retains its own marker.
+
+Stream cards show running, compaction, unread final and outstanding question
+independently. The static and dynamic modes share their geometry. A verified
+inter-Stream root stays dotted only while every accepted user input in that turn
+has inter-Stream origin. Legacy finals without this evidence use the ordinary
+stroke. See ADR-HUB-420.

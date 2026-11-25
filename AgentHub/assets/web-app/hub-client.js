@@ -7,7 +7,7 @@ const commandTrace = window.AgentHubCommandTrace;
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
-const clientAssetRevision = "hub283.client.4";
+const clientAssetRevision = "hub489.client.1";
 const documentInstanceId = commandTrace.newId();
 let previousDocumentInstanceId = "";
 try {
@@ -1061,7 +1061,7 @@ function canonicalAcceptedEvidence(snapshot) {
   return true;
 }
 
-function applyMessageReceipts(snapshot) {
+function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
   for (const receipt of snapshot?.messageReceipts ?? []) {
     const clientUserMessageId = String(receipt?.clientUserMessageId ?? "").trim();
     const provider = String(receipt?.provider ?? "").trim();
@@ -1090,6 +1090,11 @@ function applyMessageReceipts(snapshot) {
       || (local.streamId && local.streamId !== streamId))) continue;
     const projection = queueHistoryReceiptProjection(receipt);
     if (!projection.ownsDeferredQueue) {
+      if (projection.providerAccepted && String(receipt.turnId ?? "").trim()
+        && (optimisticDeferredClientUserMessageIds.has(clientUserMessageId)
+          || deferredClientUserMessageIds.has(clientUserMessageId))) {
+        onAcceptedQueue?.(stableTaskId, clientUserMessageId, receipt.id);
+      }
       retireAcceptedOutgoingQueue({ clientUserMessageId, provider, threadId, streamId,
         providerAccepted: projection.providerAccepted, turnId: receipt.turnId });
       optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
@@ -2078,7 +2083,10 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
       : task.lastAnswerAt,
     lastAnswer: task.lastAnswer ?? null,
     startedAt: running ? activeRunSubmissionTiming(task.run).startedAt : null,
-    unread: !running && unread,
+    unread,
+    interstreamRun: task.run?.interstreamOnly === true,
+    openQuestion: window.AgentHubApprovalForm.approvalsForTask(snapshot.pendingApprovals, task, { serverSelected })
+      .some(approval => approval.questions?.length && approval.state !== "dispatching"),
     running,
     selected: id === effectiveSelectedId,
     maintenance: task.maintenance ?? null,
@@ -2639,6 +2647,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   if (requestTraceId) commandTrace.associate(snapshot, requestTraceId);
   if (observeServerIdentity(snapshot)) return;
   const priorSnapshotForTrace = lastSnapshot;
+  const acceptedQueuePaints = [];
   let effectiveSelectedId = "";
   let tasks = [];
   runBatchedMessageRenders(() => {
@@ -2714,7 +2723,11 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     ]);
     if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts
       || snapshot.tasks !== previousSnapshot?.tasks
-      || optimisticDeferredClientUserMessageIds.size) applyMessageReceipts(snapshot);
+      || optimisticDeferredClientUserMessageIds.size) {
+      applyMessageReceipts(snapshot, (taskId, clientId, intakeId) => {
+        acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now() });
+      });
+    }
     const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
       snapshot.deferredInputs,
       snapshot.messageReceipts,
@@ -2853,6 +2866,16 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       ));
     }
   });
+  for (const { taskId, clientId, intakeId, started } of acceptedQueuePaints) {
+    const showingQueue = () => selectedTaskId === taskId && document.documentElement.dataset.view === "chat";
+    if (!showingQueue()) continue;
+    commandTrace.afterPaint("ui-render", "message-receipt-queue-paint", started, clientId,
+      { clientAssetRevision, documentInstanceId }, () => {
+        const retained = [...document.querySelectorAll(".queue-item[data-queue-id]")]
+          .some(row => row.dataset.queueId === `local:${clientId}` || row.dataset.queueId === intakeId);
+        return { outcome: retained ? "failed" : "succeeded", metadata: { retained } };
+      }, showingQueue);
+  }
   traceSnapshotGate(snapshot, {
     decision: "applied", id: effectiveSelectedId, before: priorSnapshotForTrace,
   });
@@ -3302,6 +3325,40 @@ function projectReadReceipt(id, entry) {
     });
 }
 
+async function acknowledgeTaskFinal(id, entry) {
+  const final = entry.final;
+  const result = await control("mark-task-read", { final, streamId: id, clientTraceId: entry.commandId });
+  const confirmed = result?.marked === true
+    && readMarker.finalIdentity(result.final) === entry.identity
+    && readMarker.cursorCovers(entry.final, result);
+  commandTrace.record("ui-render", "read-marker-receipt", commandTrace.now() - entry.viewedAt,
+    entry.commandId, { ...readMarkerMetadata(id, final), render: confirmed ? "confirmed" : "unconfirmed" });
+  entry.phase = confirmed ? "confirmed" : "retry";
+  if (confirmed) {
+    const key = readMarker.threadIdentity(final);
+    if ((lastSnapshot?.tasks ?? []).some((task) => task.provider === final.provider && task.threadId === final.threadId)) {
+      retainReadMarker(confirmedReadCursorByThread, key,
+        readMarker.newerReceipt(confirmedReadCursorByThread.get(key), { final: result.final, cursor: result.cursor }));
+    }
+    projectReadReceipt(id, entry);
+  } else if (result?.reason === "stale-final") void refresh();
+  return result;
+}
+
+agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () => {
+  const targets = (lastSnapshot?.tasks ?? []).filter(task => task.unread && task.latestFinal
+    && (!interstreamOnly || task.latestFinal.interstreamOnly)
+    && !readMarker.cursorCovers(task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal))));
+  const results = await Promise.allSettled(targets.map(task => {
+    const final = task.latestFinal;
+    return acknowledgeTaskFinal(taskId(task.provider, task.threadId, task.streamId), {
+      final, identity: readMarker.finalIdentity(final), commandId: commandTrace.newId(), viewedAt: commandTrace.now(),
+    });
+  }));
+  const failed = results.find(result => result.status === "rejected");
+  if (failed) throw failed.reason;
+}));
+
 function considerDisplayedFinal(id) {
   const task = snapshotTask(lastSnapshot, id);
   const final = task?.latestFinal;
@@ -3330,22 +3387,7 @@ function considerDisplayedFinal(id) {
       entry.phase = "pending";
       entry.viewedAt = commandTrace.now();
       const rect = card.getBoundingClientRect();
-      void control("mark-task-read", { final: entry.final, streamId: id, clientTraceId: entry.commandId }).then((result) => {
-        const confirmed = result?.marked === true
-          && readMarker.finalIdentity(result.final) === entry.identity
-          && readMarker.cursorCovers(entry.final, result);
-        commandTrace.record("ui-render", "read-marker-receipt", commandTrace.now() - entry.viewedAt,
-          entry.commandId, { ...readMarkerMetadata(id, final), render: confirmed ? "confirmed" : "unconfirmed" });
-        entry.phase = confirmed ? "confirmed" : "retry";
-        if (confirmed) {
-          const key = readMarker.threadIdentity(final);
-          if ((lastSnapshot?.tasks ?? []).some((task) => task.provider === final.provider && task.threadId === final.threadId)) {
-            retainReadMarker(confirmedReadCursorByThread, key,
-              readMarker.newerReceipt(confirmedReadCursorByThread.get(key), { final: result.final, cursor: result.cursor }));
-          }
-          projectReadReceipt(id, entry);
-        } else if (result?.reason === "stale-final") void refresh();
-      }).catch(() => { entry.phase = "retry"; });
+      void acknowledgeTaskFinal(id, entry).catch(() => { entry.phase = "retry"; });
       commandTrace.record("ui-render", "read-marker-view", commandTrace.now() - entry.paintStarted,
         entry.commandId, { ...readMarkerMetadata(id, final), render: "viewed",
           viewport: rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth });
@@ -5495,6 +5537,88 @@ agentHub.on("server:provider-login-cancel", ({ provider }) => runAction(async ()
   const result = await control("cancel-provider-login", { provider });
   applyProviderLoginReply(result);
   agentHub.toast(result?.message ?? "Вход отменён");
+}));
+// Local control only, no durable command receipt or draft persistence for PATs.
+// Reuse the existing protected-local-session owner before collecting/submitting
+// a credential; remote command relays must never receive a token-bearing body.
+let githubLocalAccess = false;
+void localSessionReady.then(() => hasLocalWorkspaceFileAccess()).then(
+  allowed => { githubLocalAccess = allowed; agentHub.setGitHubLocalAccess(allowed); },
+  () => agentHub.setGitHubLocalAccess(false),
+);
+let githubLoginEpoch = 0;
+let githubLogin = null;
+let githubLoginTimer = null;
+function clearGitHubLogin() {
+  ++githubLoginEpoch;
+  clearTimeout(githubLoginTimer);
+  githubLogin = null;
+  agentHub.setGitHubLogin(null);
+}
+function pollGitHubLogin(epoch, waitMs) {
+  githubLoginTimer = setTimeout(async () => {
+    if (epoch !== githubLoginEpoch || !githubLogin) return;
+    try {
+      if (!await hasLocalWorkspaceFileAccess()) throw new Error("Подключение GitHub доступно только локально на компьютере Hub");
+      const result = await control("poll-github-account-login", { attemptId: githubLogin.attemptId });
+      if (epoch !== githubLoginEpoch) return;
+      if (result.login?.status === "pending") return pollGitHubLogin(epoch, result.login.waitMs);
+      clearGitHubLogin();
+      agentHub.setGitHubAccount(result.githubAccount, result.login?.message ?? "");
+    } catch (error) {
+      if (epoch !== githubLoginEpoch) return;
+      clearGitHubLogin();
+      agentHub.setGitHubAccount(null, error.message);
+    }
+  }, waitMs);
+}
+agentHub.on("server:github-connect", () => runAction(async () => {
+  clearGitHubLogin();
+  const epoch = githubLoginEpoch;
+  // Reserve a tab during the local click so delayed start cannot trip popup blocking.
+  const tab = githubLocalAccess && !vscode ? window.open("about:blank", "_blank") : null;
+  if (tab) tab.opener = null;
+  let opened = false;
+  try {
+    if (!await hasLocalWorkspaceFileAccess()) throw new Error("Подключение GitHub доступно только локально на компьютере Hub");
+    const result = await control("connect-github-account", {});
+    if (epoch !== githubLoginEpoch) return;
+    const url = new URL(result.login.authorizationUrl);
+    if (url.origin !== "https://github.com" || url.pathname !== "/login/oauth/authorize" || url.username || url.password) {
+      throw new Error("Сервис вернул неверный адрес входа GitHub");
+    }
+    agentHub.setGitHubAccount(result?.githubAccount);
+    githubLogin = result.login;
+    agentHub.setGitHubLogin(githubLogin);
+    pollGitHubLogin(epoch, result.login.waitMs);
+    if (tab && !tab.closed) { tab.location.replace(url.href); opened = true; }
+    if (vscode) await openProviderLoginPage(url.href).catch(() => {
+      if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
+    });
+  } catch (error) {
+    if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message);
+  } finally { if (tab && !opened) tab.close(); }
+}));
+agentHub.on("server:github-cancel", () => runAction(async () => {
+  const previous = githubLogin;
+  clearGitHubLogin();
+  const epoch = githubLoginEpoch;
+  try {
+    if (!await hasLocalWorkspaceFileAccess()) throw new Error("Подключение GitHub доступно только локально на компьютере Hub");
+    const result = await control("cancel-github-account-login", { attemptId: previous?.attemptId });
+    if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(result?.githubAccount);
+  } catch (error) { if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message); }
+}));
+agentHub.on("server:github-disconnect", () => runAction(async () => {
+  clearGitHubLogin();
+  const epoch = githubLoginEpoch;
+  try {
+    if (!await hasLocalWorkspaceFileAccess()) throw new Error("Подключение GitHub доступно только локально на компьютере Hub");
+    const result = await control("disconnect-github-account", {});
+    if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(result?.githubAccount);
+  } catch (error) {
+    if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message);
+  }
 }));
 agentHub.on("server:config-update", ({ key, value, changes }) => runAction(async () => {
   /* Страница сохраняет всю карточку разом, поэтому принимаем и набор правок,

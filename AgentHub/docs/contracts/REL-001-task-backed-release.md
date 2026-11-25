@@ -1,5 +1,58 @@
 # REL-001 — Task Git integration
 
+## Connected GitHub account (ADR-HUB-254)
+
+The Hub owns one optional GitHub connection for its managed Git work. Protected
+local control verifies the account before saving its credential under current-user
+Windows DPAPI and the existing private-directory ACL. No credential enters a Task,
+command receipt, agent instruction, provider environment or ordinary diagnostic.
+The shared public profile contains only name/email and a generation-bound credential
+helper locator. GitHub permissions remain those of the user's access token.
+Browser OAuth uses the shared registered application. Only explicit local sign-in
+starts it. The GitHub callback marks its bounded attempt at the isolated OAuth Worker.
+The initiating Hub polls over HTTPS and proves its possession of the PKCE verifier.
+The exchange uses the Worker's secret, redeems only once, and sends the token only to
+that caller without storing it at the Worker. The existing account owner verifies
+the final token before atomic selection. The OAuth
+request matches the existing Git and GitHub CLI scope set
+`gist read:org repo workflow`. Actual permissions are the intersection of the grant,
+account rights, and organization policies. No separate private email scope is
+requested; the authenticated account's numeric noreply address is the fallback.
+The shared Git/gh/API credential owner enforces expiry and renews an expired
+access token on demand when the connection has a valid refresh grant. Authenticated
+sign-in can return both tokens to a compatible Hub. Both tokens are protected by
+DPAPI and rotated atomically under the same Git profile identity. The refresh
+operation uses the Worker's existing durable owner. It retains a short-lived
+encrypted result so a lost response can be read back using the same attempt.
+An uncertain GitHub exchange cannot trigger another exchange of the same grant.
+The account stays selected on temporary failures. A legacy connection without
+a refresh grant, an expired or rejected grant, or an unrecoverable exchange
+requires explicit sign-in. Application registration and real grants belong to
+the deployment owner.
+Cancellation/replacement invalidate pending authorization immediately, but replies
+join the existing credential writer through publication/readback and cleanup.
+Pre-publication cancellation preserves the original selection; a publication that
+wins is reported as the actual selected account. A completed reply cannot report
+an old account and then be followed by that cancelled attempt's publication.
+Quiesced snapshots join the same section; ordinary live reads stay independent.
+
+Internal commit/merge/commit-tree writers and both provider launch paths consume
+that same profile for new work. A persistent provider reads the latest atomic profile
+on each Git invocation; reconnect does not restart a turn. GitHub HTTPS credentials
+go only to Git's credential pipe; the gh launcher supplies its token only to its own
+GitHub CLI child and redacts accidental token output. Foreign hosts receive no Hub
+credential. HTTP 401 and Git rejection apply only to the exact credential used.
+An earlier credential cannot reject a newer pair. Authenticated requests are
+never repeated after a permission refusal.
+
+Global Git configuration, existing keys, original commit objects/authors/hashes,
+Task ownership/CAS and native content/history guards are unchanged. New synthetic
+archive anchors bind their Git identity once to the original archive receipt, so
+retry cannot change an already-created anchor after account reconnection. With no
+connection the previous Git defaults remain; this is not a server-side authorship
+enforcement or signature policy. Offline historical source projection is not a new
+interactive writer and must not re-attribute historical work to the current account.
+
 ## Exact retained insertion (ADR-HUB-460)
 
 The existing literal replay proof may also verify one pure insertion independently
@@ -157,7 +210,23 @@ Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt
 rolling dev, another checkout or a broader operational aggregate as Task source.
 Dependency ensure, explicit reviewed custody recovery, empty-WIP fencing and
-committed claim readback retain their existing checks and receipts.
+committed claim readback retain their existing checks and receipts. A historical
+forward fence does not reserve the working copy against ordinary claims. Task
+Git uses the established Task checkout and its existing locks. The withdrawn
+request remains fenced from assignment and result writes. A new ordinary binding
+also supersedes an unconsumed declared successor.
+
+Dependency ensure reuses the existing installed set by exact dependency
+compatibility under the shared input owner. That source remains stable across
+updates of a regular checkout's `node_modules`. Each Task keeps a local
+`node_modules` directory and its own cache. A warm attachment publishes
+package directory references once without rehashing or linking individual
+package payload files. Explicit verify still validates the installed source.
+When the shared input is absent, a compatible installation already in the
+registered main checkout seeds it once without running npm. The shared input
+owns its own bytes so an update of main cannot change a running Task's
+packages. Replaced per-file attachments retain their local files and cache. A
+project with task-local install inputs keeps its local npm path.
 
 Test integrates the addressed Task result into dev through the existing native
 Git owner. A conflict issues a bound native checkout; a normal resolution commit
