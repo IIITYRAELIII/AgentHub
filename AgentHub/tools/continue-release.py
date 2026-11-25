@@ -124,19 +124,51 @@ def deliver(job, directory, report):
         delay = min(delay * 2, 15)
 
 
-def package(job, directory, installer, run, candidate):
-    tools = Path(job["tools_root"])
-    cli = tools / "bin/release.mjs"
-    identity = json.loads(run("tool", [job["node"], cli, "identity"]))
+def verify_tool(job, root, run, stage):
+    identity = json.loads(run(stage, [job["node"], root / "bin/release.mjs", "identity"]))
     if identity["sha256"] != job["tools_sha256"]:
         raise RuntimeError("ReleaseTools pin differs")
+
+
+def tool_file(path):
+    if os.name != "nt":
+        return path
+    absolute = str(path.absolute())
+    if absolute.startswith("\\\\?\\"):
+        return path
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
+def retain_tool(source, destination):
+    manifest = read(tool_file(source / "export-manifest.json"))
+    for name in dict.fromkeys([*manifest["files"], "export-manifest.json", "package.json"]):
+        relative = Path(name)
+        if relative.anchor or ":" in name or "\\" in name or ".." in relative.parts or not relative.parts:
+            raise RuntimeError("Invalid tool export path")
+        target = tool_file(destination / relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tool_file(source / relative), target)
+
+
+def package(job, directory, installer, run, candidate):
+    original_tools = Path(job["tools_root"])
+    verify_tool(job, original_tools, run, "tool")
     app = candidate / "AgentHub"
     run("checks", [job["node"], app / "test-suite.mjs", "--selection=" + json.dumps(job["selection"])])
-    built = json.loads(run("build", [job["node"], cli, "build", "--candidate", candidate,
+    tools = directory / "release-tools"
+    retain_tool(original_tools, tools)
+    verify_tool(job, tools, run, "tool-snapshot")
+    built = json.loads(run("build", [job["node"], tools / "bin/release.mjs", "build", "--candidate", candidate,
         "--commit", job["commit"], "--runtime-root", directory / "build", "--release-id", job["release_id"],
-        "--artifact-version", job["artifact_version"]]))["result"]
+        "--artifact-version", job["artifact_version"]]))
+    if built.get("tool", {}).get("sha256") != job["tools_sha256"]:
+        raise RuntimeError("Build receipt names a different ReleaseTools export")
+    built = built["result"]
     if built["candidate"]["commit"] != job["commit"]:
         raise RuntimeError("Build receipt names a different source")
+    verify_tool(job, tools, run, "tool-before-package")
     recipient = directory / "recipient"
     recipient.mkdir()
     for name in ("install-prepared.mjs", "config.example.json"):
@@ -147,6 +179,7 @@ def package(job, directory, installer, run, candidate):
         "--prepared-runtime", built["prepared"]["releaseRoot"], "--source-commit", job["commit"],
         "--license", candidate / "LICENSE", "--notices", app / "THIRD_PARTY_NOTICES.md",
         "--recipient-root", recipient, "--output", archive])
+    verify_tool(job, tools, run, "tool-after-package")
     with zipfile.ZipFile(archive) as bundle:
         raw = bundle.read("runtime/runtime-manifest.json")
     manifest = json.loads(raw)
@@ -157,32 +190,83 @@ def package(job, directory, installer, run, candidate):
     return archive, dict(sha256=digest(archive), manifestSha256=hashlib.sha256(raw).hexdigest())
 
 
+def read_installation(job):
+    root = Path(job["runtime_root"])
+    try:
+        release = current_release(root)
+    except FileNotFoundError:
+        release = job["previous_release"]
+    entry = root / "releases" / release / "runtime-maintenance.mjs"
+    if not entry.is_file():
+        return None
+    result = subprocess.run([job["node"], str(entry), "maintenance-read"],
+                            input=json.dumps(dict(runtimeRoot=str(root), operationId=job["operation_id"])),
+                            capture_output=True, encoding="utf-8")
+    if result.returncode:
+        diagnostic = result.stderr.strip()
+        if "database is locked" in diagnostic or not entry.is_file():
+            return None
+        raise RuntimeError(f"Installer readback failed: {diagnostic}")
+    return json.loads(result.stdout)
+
+
+def optional_record(path):
+    try:
+        return read(path)
+    except (FileNotFoundError, json.JSONDecodeError):
+        # The installer writes its local evidence directly to an exclusive file.
+        return None
+
+
 def installer_result(job, directory, installer, archive, pins, run):
     root = Path(job["runtime_root"])
     scratch = directory / "installer-scratch"
     command = [sys.executable, "-X", "utf8", "-B", installer, "--archive", archive,
                "--sha256", pins["sha256"], "--runtime-root", root, "--scratch-root", scratch,
                "--operation-id", job["operation_id"], "--mode", "wait"]
-    dispatch = json.loads(run("install-dispatch", command))
-    if dispatch["operationId"] != job["operation_id"] or dispatch["status"] != "dispatched":
-        raise RuntimeError("Installer did not confirm dispatch of the original operation")
-    result_file = Path(dispatch["resultFile"])
+    dispatch, dispatch_error = None, None
+    try:
+        dispatch = json.loads(run("install-dispatch", command))
+        if dispatch["operationId"] != job["operation_id"] or dispatch["status"] != "dispatched":
+            raise RuntimeError("Installer did not confirm dispatch of the original operation")
+        if not Path(dispatch["resultFile"]).parent.is_relative_to(scratch):
+            raise RuntimeError("Installer dispatch names a foreign result file")
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        dispatch, dispatch_error = None, str(error)
+
+    delay = 2
     while True:
-        if result_file.is_file():
-            try:
-                return read(result_file)
-            except json.JSONDecodeError:
-                # The installer publishes the terminal file exclusively. A
-                # concurrent reader can see it before the writer closes it.
-                time.sleep(1)
-                return read(result_file)
-        failure = result_file.with_name("failure.json")
-        if failure.is_file():
-            # Wait/retirement failures may have a canonical outcome even if the
-            # worker could only write its own failure file before exiting.
-            original = json.loads(run("install-readback", [*command, "--update-status"]))
-            return {**original, "workerFailure": read(failure)}
-        time.sleep(2)
+        original = read_installation(job)
+        if original is not None:
+            if original["operationId"] != job["operation_id"]:
+                raise RuntimeError("Installer readback names a different operation")
+            if original["status"] in ("succeeded", "failed", "cancelled") or original.get("outcome") == "unknown":
+                return original
+
+        # A missing console reply can still have a retained request. The
+        # scratch directory belongs only to this original install command.
+        caches = ([Path(dispatch["resultFile"]).parent] if dispatch else
+                  list(scratch.glob("agenthub-autonomous-*")))
+        for cache in caches:
+            request = optional_record(cache / "request.json")
+            if (not dispatch and (not request or request.get("operationId") != job["operation_id"]
+                                  or request.get("sha256") != pins["sha256"])):
+                continue
+            failure = optional_record(cache / "failure.json")
+            refused = optional_record(cache / "worker-dispatch-failure.json")
+            if failure and failure.get("effectsAdmitted") is False:
+                return dict(operationId=job["operation_id"], status="failed", phase="installer-preflight",
+                            outcome="preflight-failed", workerFailure=failure)
+            if refused and refused.get("checks", {}).get("resumeAttempted") is False:
+                return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
+                            outcome="worker-not-resumed", workerFailure=refused)
+        if dispatch_error and not caches and original is None:
+            # The joined installer process must retain a request before WMI
+            # can launch its worker. No request means no installer was started.
+            return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
+                        outcome="dispatch-refused", workerFailure={"diagnostic": dispatch_error})
+        time.sleep(delay)
+        delay = min(delay * 2, 15)
 
 
 def verified_result(job, receipt, pins):
@@ -190,21 +274,31 @@ def verified_result(job, receipt, pins):
         raise RuntimeError("Installer result names a different operation")
     root = Path(job["runtime_root"])
     status, phase, outcome = (receipt.get(field) for field in ("status", "phase", "outcome"))
+    metadata = receipt.get("metadata", {})
+    binding = metadata.get("autonomousInstaller")
+    if binding is not None and (binding.get("releaseId") != job["release_id"]
+                                or binding.get("archiveSha256") != pins["sha256"]):
+        raise RuntimeError("Installer binding differs from this archive")
     if (status, phase, outcome) == ("succeeded", "ready", "succeeded"):
         expected = job["release_id"]
-        binding = receipt["metadata"]["autonomousInstaller"]
-        if (binding["releaseId"] != expected or binding["archiveSha256"] != pins["sha256"]
+        if (not binding or metadata.get("autonomousReady", {}).get("releaseId") != expected
                 or digest(root / "releases" / expected / "runtime-manifest.json") != pins["manifestSha256"]):
-            raise RuntimeError("Installed manifest or installer binding differs")
+            raise RuntimeError("Installed manifest or Ready evidence differs")
         state, summary = "succeeded", f"Установлена сборка {job['artifact_version']}, Hub в Ready."
     elif (status, phase, outcome) == ("failed", "previous-ready", "rolled-back"):
         expected = job["previous_release"]
+        if (not binding or binding.get("previous", {}).get("releaseId") != expected
+                or metadata.get("autonomousRecovery", {}).get("releaseId") != expected):
+            raise RuntimeError("Rollback does not name the previous installation")
         state, summary = "rolled-back", f"Установка не удалась. Установщик вернул {expected}, Hub в Ready."
     else:
         if status == "succeeded":
             raise RuntimeError("Installer success has no Ready proof")
         state = "failed" if status in ("failed", "cancelled") else "unconfirmed"
+        failure = receipt.get("workerFailure") or metadata.get("autonomousError") or metadata.get("autonomousWaitError") or {}
         summary = f"Установка: {status or state}, этап {phase or 'не подтверждён'}, исход {outcome or state}."
+        if failure.get("diagnostic"):
+            summary += f" {failure['diagnostic'][:400]}"
         return state, summary
     while (process := ready(job)) is None:
         time.sleep(2)
@@ -232,14 +326,15 @@ def worker(directory):
     stage = "candidate"
     installer = directory / "install_release.py"
     candidate = Path(job["candidate"])
-    env = {**os.environ, "AGENT_HUB_RELEASE_TOOLS_ROOT": job["tools_root"],
-           "AGENT_HUB_RELEASE_TOOLS_SHA256": job["tools_sha256"]}
+    env = {**os.environ, "AGENT_HUB_RELEASE_TOOLS_SHA256": job["tools_sha256"]}
 
     def run(name, args):
         nonlocal stage
         stage = name
+        local_env = {**env, "AGENT_HUB_RELEASE_TOOLS_ROOT": str(
+            directory / "release-tools" if name not in ("tool", "checks") else Path(job["tools_root"]))}
         with (directory / f"{name}.stdout").open("xb") as out, (directory / f"{name}.stderr").open("xb") as err:
-            process = subprocess.run([str(item) for item in args], cwd=candidate, env=env, stdout=out, stderr=err)
+            process = subprocess.run([str(item) for item in args], cwd=candidate, env=local_env, stdout=out, stderr=err)
         if process.returncode:
             raise RuntimeError(f"Команда завершилась с кодом {process.returncode}")
         return (directory / f"{name}.stdout").read_text(encoding="utf-8")

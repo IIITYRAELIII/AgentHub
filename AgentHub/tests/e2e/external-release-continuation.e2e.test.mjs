@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { callDesktopControl } from "../../desktop-control.mjs";
 import { CHAT_ID, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { messageCommandLedgerPath } from "../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { prepareWindowsLockDirectoryPublisher } from "../../src/infrastructure/process/windows-lock-directory-publication.mjs";
 
@@ -32,7 +33,7 @@ with zipfile.ZipFile(a.output, "w") as z:
 
 // Replace the public installer's deployment effect in this isolated fixture.
 // Its Windows worker dispatch, the Hub processes and the queue are real.
-function installerFixture() {
+function installerFixture(lostReply) {
   return `import argparse, importlib.util, json, pathlib, sys
 spec=importlib.util.spec_from_file_location("public_installer", ${JSON.stringify(path.join(APP, "distribution", "install_release.py"))})
 module=importlib.util.module_from_spec(spec)
@@ -47,15 +48,22 @@ if __name__ == "__main__":
     for name in ("archive","sha256","runtime-root","scratch-root","operation-id","mode"):
         p.add_argument("--"+name)
     a=p.parse_args()
-    result=pathlib.Path(a.scratch_root)/"result.json"
-    result.parent.mkdir()
-    (result.parent/"observed.json").write_text(json.dumps(vars(a)))
+    scratch=pathlib.Path(a.scratch_root)
+    cache=scratch/"agenthub-autonomous-fixture"
+    cache.mkdir(parents=True)
+    result=cache/"result.json"
+    (cache/"request.json").write_text(json.dumps(dict(operationId=a.operation_id,sha256=a.sha256)))
+    (scratch/"observed.json").write_text(json.dumps(vars(a)))
+    if ${lostReply ? "True" : "False"}:
+        sys.exit(19)
     print(json.dumps(dict(operationId=a.operation_id,status="dispatched",resultFile=str(result))))
 `;
 }
 
 async function stageCandidate(candidate, tools, outcome, files) {
   const app = path.join(candidate, "AgentHub");
+  const toolFiles = ["bin/release.mjs", "export-manifest.json", "package.json", "python/build_package.py",
+    "recipient/config.example.json", "recipient/install-prepared.mjs"];
   await Promise.all([
     mkdir(path.join(app, "distribution"), { recursive: true }),
     ...["bin", "python", "recipient"].map(name => mkdir(path.join(tools, name), { recursive: true })),
@@ -64,19 +72,35 @@ async function stageCandidate(candidate, tools, outcome, files) {
     put(path.join(candidate, "fixture-files.json"), files),
     writeFile(path.join(candidate, "LICENSE"), "test license"),
     writeFile(path.join(app, "THIRD_PARTY_NOTICES.md"), "test notices"),
-    writeFile(path.join(app, "distribution", "install_release.py"), installerFixture()),
+    writeFile(path.join(app, "distribution", "install_release.py"), installerFixture(outcome === "succeeded")),
     writeFile(path.join(app, "test-suite.mjs"), `
+      import { appendFile } from "node:fs/promises";
+      import path from "node:path";
       const selection = JSON.parse(process.argv[2].slice(12));
       if (selection.mode !== "include" || selection.ids[0] !== "fixture:chosen") process.exit(32);
+      if (${outcome === "tool-drift"}) {
+        await appendFile(path.join(process.env.AGENT_HUB_RELEASE_TOOLS_ROOT, "python/build_package.py"), "\\n# replaced");
+      }
       process.exit(${outcome === "failed" ? 17 : 0});`),
+    put(path.join(tools, "export-manifest.json"), { files: toolFiles }),
+    put(path.join(tools, "package.json"), { name: "tool-fixture", version: "1.0.0" }),
     writeFile(path.join(tools, "python", "build_package.py"), packageFixture),
     writeFile(path.join(tools, "recipient", "config.example.json"), "{}"),
     writeFile(path.join(tools, "recipient", "install-prepared.mjs"), "// synthetic receipt runner\n"),
     writeFile(path.join(tools, "bin", "release.mjs"), `
+      import { createHash } from "node:crypto";
       import { mkdir, readFile, writeFile } from "node:fs/promises";
       import path from "node:path";
+      const root = path.resolve(import.meta.dirname, "..");
+      const manifest = JSON.parse(await readFile(path.join(root, "export-manifest.json"), "utf8"));
+      const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+      const entries = await Promise.all(manifest.files.sort().map(async file => {
+        const bytes = await readFile(path.join(root, file));
+        return { path: file, bytes: bytes.length, sha256: hash(bytes) };
+      }));
+      const sha256 = hash(JSON.stringify(entries));
       if (process.argv[2] === "identity") {
-        console.log(JSON.stringify({sha256: "${"a".repeat(64)}"}));
+        console.log(JSON.stringify({sha256}));
       } else {
         const args = process.argv.slice(3);
         const get = (key) => args[args.indexOf("--" + key) + 1];
@@ -89,7 +113,8 @@ async function stageCandidate(candidate, tools, outcome, files) {
           versionScheme: "semver-build-v1", buildNumber: Number(build), files,
           distributionSource: { commit }
         }));
-        console.log(JSON.stringify({result: {candidate: {commit}, prepared: {releaseRoot}}}));
+        console.log(JSON.stringify({tool: {sha256: ${outcome === "build-drift" ? JSON.stringify("b".repeat(64)) : "sha256"}},
+          result: {candidate: {commit}, prepared: {releaseRoot}}}));
       }`),
   ]);
   await exec("git", ["init", "-q", candidate]);
@@ -105,12 +130,12 @@ function active(pid) {
   }
 }
 
-test("external release worker reports success, rollback or failed checks once through the durable queue", {
+test("external release worker resumes from owner receipts and rejects tool drift", {
   skip: process.platform !== "win32",
 }, async (t) => {
   const publisher = await prepareWindowsLockDirectoryPublisher();
   t.after(() => publisher.shutdown());
-  for (const outcome of ["succeeded", "rolled-back", "failed"]) {
+  for (const outcome of ["succeeded", "rolled-back", "failed", "tool-drift", "build-drift"]) {
     await t.test(outcome, async (sub) => {
       const base = await mkdtemp(path.join(os.tmpdir(), "hub-release-continuation-"));
       const runtimeRoot = path.join(base, "runtime");
@@ -218,8 +243,9 @@ test("external release worker reports success, rollback or failed checks once th
       start(oldRelease);
       const initial = await waitReady();
       const commit = await stageCandidate(candidate, tools, outcome, manifested);
+      const tool = JSON.parse((await exec(process.execPath, [path.join(tools, "bin/release.mjs"), "identity"])).stdout);
       const { stdout } = await exec(PYTHON, ["-X", "utf8", "-B", SCRIPT, "start", "--directory", directory,
-        "--candidate", candidate, "--commit", commit, "--tools-root", tools, "--tools-sha256", "a".repeat(64),
+        "--candidate", candidate, "--commit", commit, "--tools-root", tools, "--tools-sha256", tool.sha256,
         "--runtime-root", runtimeRoot, "--release-id", candidateRelease, "--artifact-version", version + "+build.1",
         "--stream", stream, "--selection", JSON.stringify({ mode: "include", ids: ["fixture:chosen"] })], {
         timeout: 15_000, windowsHide: true,
@@ -227,7 +253,8 @@ test("external release worker reports success, rollback or failed checks once th
       const dispatch = JSON.parse(stdout);
       workerPid = dispatch.worker.pid;
       const scratch = path.join(directory, "installer-scratch");
-      if (outcome !== "failed") {
+      const installation = outcome === "succeeded" || outcome === "rolled-back";
+      if (installation) {
         const install = await waitFor(() => read(path.join(scratch, "observed.json")).catch(() => null),
           "installer dispatch", 15_000);
         assert.equal(install.operation_id, dispatch.operationId);
@@ -239,22 +266,36 @@ test("external release worker reports success, rollback or failed checks once th
           await put(path.join(runtimeRoot, "releases", activeRelease, "runtime-manifest.json"), manifest);
           await put(path.join(runtimeRoot, "current.json"), { current: activeRelease, previous: oldRelease });
         }
-        await put(path.join(scratch, "result.json"), {
-          operationId: dispatch.operationId, outcome,
+        const store = new MaintenanceOperationStore({ dataDir });
+        store.create({
+          operationId: dispatch.operationId, outcome, kind: "restart", streamId: "agent-hub-installer",
+          threadId: runtimeRoot,
           status: outcome === "succeeded" ? "succeeded" : "failed",
           phase: outcome === "succeeded" ? "ready" : "previous-ready",
-          metadata: { autonomousInstaller: { releaseId: candidateRelease, archiveSha256: install.sha256 } },
+          metadata: {
+            autonomousInstaller: { releaseId: candidateRelease, archiveSha256: install.sha256,
+              previous: { releaseId: oldRelease } },
+            [outcome === "succeeded" ? "autonomousReady" : "autonomousRecovery"]: { releaseId: activeRelease },
+          },
         });
+        for (const file of ["result.json", "failure.json"]) {
+          await assert.rejects(read(path.join(scratch, "agenthub-autonomous-fixture", file)), { code: "ENOENT" });
+        }
         assert.equal(active(workerPid), true, "worker survives the stopped Hub");
         await assert.rejects(read(path.join(directory, "QUEUE-RECEIPT.json")), { code: "ENOENT" });
         start(activeRelease);
         assert.notEqual((await waitReady()).pid, initial.pid);
       }
       const report = await waitFor(() => read(dispatch.report).catch(() => null), "terminal report", 25_000);
-      assert.equal(report.status, outcome, JSON.stringify(report));
-      if (outcome === "failed") {
-        assert.equal(report.stage, "checks");
-        assert.match(report.message, /17/u);
+      assert.equal(report.status, installation ? outcome : "failed", JSON.stringify(report));
+      if (installation) {
+        assert.equal(report.installer.operationId, dispatch.operationId);
+        assert.equal(report.installer.entityType, "maintenance-operation");
+      } else {
+        const stages = { failed: "checks", "tool-drift": "tool-snapshot", "build-drift": "build" };
+        assert.equal(report.stage, stages[outcome]);
+        assert.match(report.message, outcome === "failed" ? /17/u : /ReleaseTools/u);
+        await assert.rejects(read(path.join(directory, "package.stdout")), { code: "ENOENT" });
         await assert.rejects(read(path.join(scratch, "observed.json")), { code: "ENOENT" });
       }
       assert.match(report.message, /^Продолжай выпуск\./u);
@@ -268,6 +309,7 @@ test("external release worker reports success, rollback or failed checks once th
       assert.equal(receipt.clientUserMessageId, dispatch.operationId + ":continue");
       assert.equal(receipt.queued, true);
       await waitFor(() => !active(workerPid), "worker exit", 10_000);
+      if (outcome.endsWith("-drift")) return;
       // Emulate a lost local readback after canonical admission and retry that
       // same notification after the receiving process is replaced again.
       await rm(queuePath);
