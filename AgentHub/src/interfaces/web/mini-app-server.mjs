@@ -1334,7 +1334,7 @@ export class MiniAppServer {
           timing = createHttpReadTiming({
             commandId: traceId, route: "control", response, record: this.#recordCommandTrace,
             receivedAtMs: transportReceivedAtMs, receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
-            requestMetrics: { action, ...requestMetrics },
+            requestMetrics: { action, ...requestMetrics, ...(commandId ? { wireRequestId: commandId } : {}) },
           });
         }
         if (timing && commandId) {
@@ -1347,6 +1347,7 @@ export class MiniAppServer {
           context: {
             ...authorization,
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
+            ...(timing && TRACED_CONTROL_ACTIONS.has(action) && commandId ? { traceWireId: commandId } : {}),
             ...(timing && action === "task-history" ? { historyTiming: timing } : {}),
           },
         });

@@ -1,4 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
+import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
+import { createDesktopMessageController } from "../../../src/interfaces/desktop/desktop-message-controller.mjs";
+import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
@@ -270,4 +277,85 @@ test("authenticated short cold history honors required gzip and refuses unaccept
     assert.equal(refused.status, 406);
     assert.equal(await refused.text(), "");
   } finally { await server.close(); }
+});
+
+test("send timeline joins queue wake, controller return, and the durable HTTP receipt for the original", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-http-send-timing-"));
+  const secret = "send-timing".repeat(5);
+  const spans = [];
+  const trace = new CommandTraceService({ store: { appendBestEffort: row => spans.push(row) } });
+  const original = "original-sent-message";
+  const queued = { id: "queue-item", clientUserMessageId: original, clientSource: "local-vscode-webview" };
+  let tick, elapsed = 0, effects = 0;
+  const deferred = new DeferredInputController({
+    queuedInputs: new Map(), pendingInputs: new Map(), commandTrace: trace,
+    now: () => 1000 + elapsed, monotonicNow: () => elapsed,
+    setTimeoutImpl: callback => { tick = callback; return 1; },
+  });
+  const message = createDesktopMessageController({
+    resolveTarget: async () => ({ provider: "codex", threadId: "fixture-thread", streamId: "fixture-stream" }),
+    attachmentPaths: async () => [], receipts: new MessageReceiptRegistry(), durableIntake: true,
+    commandTrace: trace, persistReceipts: async () => assert.fail("the addressed durable path owns persistence"),
+    runCoordinator: {
+      submitClientInput() { assert.fail("legacy route"); }, steer() { assert.fail("steer"); },
+      async acceptClientInput({ clientUserMessageId }) {
+        assert.equal(clientUserMessageId, original);
+        effects++;
+        deferred.schedule(queued, 500);
+        return { accepted: true, queued: true };
+      },
+    },
+  });
+  const router = createDesktopControlRouter({
+    handlers: { "send-message": message.sendMessage }, commandTrace: trace, mutationActions: ["send-message"],
+    receiptFile: path.join(directory, "receipts.json"),
+  });
+  const server = new MiniAppServer({ port: 0, localAccessSecret: secret,
+    journalDatabase: { subscribe: () => () => {} }, recordCommandTrace: row => trace.recordBestEffort(row),
+    controlHandler: router.handleDesktopControl });
+  try {
+    const { url } = await server.start();
+    async function send(wireId) {
+      const response = await fetch(url + "api/control", { method: "POST",
+        headers: { Authorization: 'webview ' + createLocalWebviewSession(secret).token, "Content-Type": "application/json" },
+        body: JSON.stringify({ commandId: wireId, action: "send-message",
+          params: { clientUserMessageId: original, text: "fixture-private-body" } }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("x-agent-hub-trace-id"), original);
+      assert.equal(response.headers.get("server-timing"), 'hub-control;desc="' + wireId + '"');
+      return (await response.json()).result;
+    }
+    const first = await send("wire-first");
+    elapsed = 825;
+    await tick();
+    assert.deepEqual(await send("wire-first"), first);
+    const newWire = await send("wire-second");
+    for (const field of ["clientUserMessageId", "threadId", "streamId", "provider", "accepted", "queued", "pending"]) {
+      assert.equal(newWire[field], first[field]);
+    }
+    assert.equal(effects, 1);
+    const rows = spans.filter(row => row.commandId === original);
+    const expected = [
+      ["deferred-wake", "queued"], ["message-submit-return", "succeeded"], ["message-receipt-projection", "succeeded"],
+      ["desktop-receipt-return", "succeeded"], ["http-response-write", "succeeded"], ["deferred-wake", "started"],
+    ];
+    let previous = -1;
+    for (const [stage, outcome] of expected) {
+      const index = rows.findIndex(row => row.stage === stage && row.outcome === outcome);
+      assert.ok(index > previous, stage + " " + outcome);
+      previous = index;
+      if (stage !== "deferred-wake") assert.equal(rows[index].metadata.wireRequestId, "wire-first");
+    }
+    assert.equal(rows.find(row => row.stage === "message-submit-return").metadata.durableIntake, true);
+    assert.equal(rows.find(row => row.stage === "deferred-wake" && row.outcome === "queued").metadata.dueAtMs, 1500);
+    assert.equal(rows.find(row => row.stage === "deferred-wake" && row.outcome === "started").metadata.timerLagMs, 325);
+    assert.equal(rows.filter(row => row.stage === "message-submit-return" && row.outcome === "succeeded").length, 1);
+    assert.ok(rows.some(row => row.stage === "http-response-write" && row.outcome === "succeeded"
+      && row.metadata.wireRequestId === "wire-second"));
+    assert.doesNotMatch(JSON.stringify(spans), /fixture-private-body/u);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

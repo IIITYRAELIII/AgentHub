@@ -333,9 +333,12 @@ exclusive CPU attribution to that request. Synchronous encode deltas cover that
 specific operation. No pre-callback network queue duration is invented.
 
 The existing runtime health sampling tick may take one internal CPU sample per
-process when its measured event-loop p95 reaches two seconds. It opens no TCP
-debugger endpoint and executes no debugger evaluation. Sampling targets fifteen
-seconds at a ten-millisecond interval; a delayed stop callback is reported as
+process when its measured event-loop p95 reaches two seconds or that tick runs
+at least two seconds late. The tick records its wall-clock window and monotonic
+overrun. A profile started by a late tick covers the following interval and
+cannot identify what ran during the preceding stall. It opens no TCP debugger
+endpoint and executes no debugger evaluation. Sampling targets fifteen seconds
+at a ten-millisecond interval. A delayed stop callback is reported as
 timer overrun rather than a hard deadline. Shutdown stops and drains that sample
 before closing the existing trace worker. Only twenty bounded code-location
 stacks and counters are retained through that worker; raw profiles, source text,
@@ -872,6 +875,11 @@ and snapshot keep origin dispatch, authorization, body read and JSON parsing,
 and actual response write timing under that identity. Snapshot build reports
 bounded existing phase timings even without a selected conversation. A
 controller result and an HTTP write are separate from browser acknowledgement.
+A send records admission return, in-memory message receipt projection, and
+durable desktop receipt return under the same original message ID as the
+existing deferred wake due time and timer lag. These return timestamps are
+distinct from the intake writer's commit. The echoed per-request wire ID ties
+the attempt-specific controller and receipt spans to its HTTP finish.
 The ordinary GET snapshot uses the same monotonic HTTP entry and retains
 origin dispatch and authorization before measuring snapshot construction.
 The direct browser pairs completed Resource Timing entries only through an

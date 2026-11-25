@@ -206,7 +206,7 @@ export function createDesktopControlRouter({
         } else {
           const noLiveResult = Symbol("no-live-result");
           let liveResult = noLiveResult;
-          const durableResult = await receipts.execute({
+          const executeReceipt = () => receipts.execute({
             id: commandId,
             fingerprint: commandFingerprint({
               action,
@@ -224,6 +224,12 @@ export function createDesktopControlRouter({
               : null,
             traceContext: { commandId: traceCommandId || commandId, transport: traceTransport, action },
           });
+          const durableResult = action === "send-message" && commandTrace?.measureBestEffort
+            ? await commandTrace.measureBestEffort({
+              commandId: traceCommandId || commandId, stage: "desktop-receipt-return", transport: traceTransport,
+              metadata: context?.traceWireId ? { wireRequestId: context.traceWireId } : {},
+            }, executeReceipt)
+            : await executeReceipt();
           result = liveResult !== noLiveResult
             ? await mutationResultForClient(liveResult, context)
             : await hydrateProjectedResult(durableResult, context);
