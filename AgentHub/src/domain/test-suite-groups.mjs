@@ -20,6 +20,7 @@ export const E2E_FILES = [
 // Запускаются профилем `reliability` при правках соответствующих подсистем.
 export const RELIABILITY_E2E_FILES = [
   "tests/e2e/terminal-queue-contention.local-control.e2e.test.mjs",
+  "tests/e2e/external-release-continuation.e2e.test.mjs",
 ];
 export const VSCODE_FILES = [
   "render.test.js",
