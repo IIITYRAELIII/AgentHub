@@ -219,16 +219,43 @@ def read_installation(job):
 def optional_record(path):
     try:
         return read(path)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError):
         # The installer writes its local evidence directly to an exclusive file.
         return None
 
 
-def wmi_creation_refused(evidence):
+def wmi_refusal_reported(evidence):
     return ((evidence.get("stage"), evidence.get("reason")) == ("wmi-reply", "wmi-create-refused")
             and type(evidence.get("providerExitCode")) is int and evidence["providerExitCode"] == 0
             and type(evidence.get("providerReturnValue")) is int and evidence["providerReturnValue"] > 0
-            and evidence.get("workerPid") is None)
+            and evidence.get("workerPid") is None
+            and evidence.get("workerIdentityVerified") is False)
+
+
+def confirmed_wmi_refusal(evidence, cache, operation_id, installer_sha256, archive_sha256):
+    if not wmi_refusal_reported(evidence):
+        return False
+    # Schema 1 also reports a null verified worker PID when an older
+    # installer saw a positive raw PID with a nonzero provider return.
+    try:
+        request_bytes = (cache / "request.json").read_bytes()
+        request = json.loads(request_bytes)
+        intent = read(cache / "worker-create-intent.json")
+        reply = read(cache / "worker-create-result.json")
+    except (OSError, ValueError):
+        return False
+    if not all(isinstance(record, dict) for record in (request, intent, reply)):
+        return False
+    pid = reply.get("pid")
+    return (request.get("operationId") == operation_id
+            and request.get("installerSha256") == installer_sha256
+            and request.get("sha256") == archive_sha256
+            and type(intent.get("schema")) is int and intent["schema"] == 1
+            and intent.get("mechanism") == "Win32_Process.Create"
+            and intent.get("operationId") == operation_id
+            and intent.get("requestSha256") == hashlib.sha256(request_bytes).hexdigest()
+            and type(reply.get("returnValue")) is int and reply["returnValue"] == evidence["providerReturnValue"]
+            and "pid" in reply and (pid is None or (type(pid) is int and pid == 0)))
 
 
 def installer_prestart_refusal(path, operation_id, installer_sha256):
@@ -249,7 +276,7 @@ def installer_prestart_refusal(path, operation_id, installer_sha256):
     stage, reason = diagnostic.get("stage"), diagnostic.get("reason")
     if stage in ("prepare-scratch", "prepare-worker") and reason == f"{stage}-failed":
         return diagnostic
-    if "workerPid" in diagnostic and wmi_creation_refused(diagnostic):
+    if "workerPid" in diagnostic and wmi_refusal_reported(diagnostic):
         return diagnostic
     return None
 
@@ -284,7 +311,7 @@ def installer_result(job, directory, installer, archive, pins, run):
                 raise RuntimeError("Installer readback names a different operation")
             if original["status"] in ("succeeded", "failed", "cancelled") or original.get("outcome") == "unknown":
                 return original
-        if prestart_refusal and original is None:
+        if prestart_refusal and prestart_refusal["stage"] != "wmi-reply" and original is None:
             return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
                         outcome="worker-not-resumed", workerFailure=prestart_refusal)
 
@@ -304,11 +331,14 @@ def installer_result(job, directory, installer, archive, pins, run):
             if failure and failure.get("effectsAdmitted") is False:
                 return dict(operationId=job["operation_id"], status="failed", phase="installer-preflight",
                             outcome="preflight-failed", workerFailure=failure)
-            checks = refused.get("checks", {}) if refused else {}
-            if (checks.get("resumeAttempted") is False
-                    and (checks.get("stage") not in ("wmi-launch", "wmi-reply") or wmi_creation_refused(checks))):
-                return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
-                            outcome="worker-not-resumed", workerFailure=refused)
+            checks = prestart_refusal or (refused.get("checks", {}) if refused else {})
+            if checks.get("resumeAttempted") is not False:
+                continue
+            if checks.get("stage") in ("wmi-launch", "wmi-reply") and not confirmed_wmi_refusal(
+                    checks, cache, job["operation_id"], installer_sha256, pins["sha256"]):
+                continue
+            return dict(operationId=job["operation_id"], status="failed", phase="installer-dispatch",
+                        outcome="worker-not-resumed", workerFailure=prestart_refusal or refused)
         time.sleep(delay)
         delay = min(delay * 2, 15)
 

@@ -45,12 +45,20 @@ clean_installer_environment=module.clean_installer_environment
 WorkerDispatchError=module.WorkerDispatchError
 if __name__ == "__main__":
     refusal = ${JSON.stringify(outcome)}
-    if refusal in ("scratch-refused", "prepare-refused", "provider-refused"):
+    legacy_conflict = refusal.startswith("legacy-provider-conflict-")
+    provider_refusal = legacy_conflict or refusal == "provider-refused"
+    if refusal in ("scratch-refused", "prepare-refused") or provider_refusal:
         module.__file__ = __file__
         scratch = pathlib.Path(sys.argv[sys.argv.index("--scratch-root")+1])
         operation_id = sys.argv[sys.argv.index("--operation-id")+1]
         write_record = module._write_record
+        report_dispatch_failure = module.report_worker_dispatch_failure
         mkdir = pathlib.Path.mkdir
+        def legacy_report(checks):
+            # The published schema-1 diagnostic lost the conflicting raw PID.
+            return {**checks, "reason": "wmi-create-refused"} if legacy_conflict else checks
+        def report_refusal(selection, checks, saved):
+            report_dispatch_failure(selection, legacy_report(checks), saved)
         def observe():
             with (scratch.parent/"installer-observed.json").open("x") as observed:
                 json.dump(dict(operation_id=operation_id), observed)
@@ -65,20 +73,23 @@ if __name__ == "__main__":
                 assert record["operationId"] == operation_id
                 observe()
                 raise PermissionError("fixture cannot save the installer request")
-            if refusal == "provider-refused" and file.name == "worker-dispatch-failure.json":
-                raise PermissionError("fixture cannot save the provider refusal")
+            if provider_refusal and file.name == "worker-dispatch-failure.json":
+                if not refusal.endswith("-retained"):
+                    raise PermissionError("fixture cannot save the provider refusal")
+                record = {**record, "checks": legacy_report(record["checks"])}
             return write_record(file, record)
         def unexpected_dispatch(*args, **kwargs):
             raise AssertionError("installer worker must not launch")
         def refuse_provider(command, **kwargs):
             observe()
-            reply = dict(returnValue=2, pid=None)
+            reply = dict(returnValue=2, pid=123 if legacy_conflict else None)
             write_record(pathlib.Path(json.loads(kwargs["input"])["result"]), reply)
             return subprocess.CompletedProcess(command, 0, json.dumps(reply), "")
         module._write_record = write_or_refuse
+        module.report_worker_dispatch_failure = report_refusal
         if refusal == "scratch-refused":
             pathlib.Path.mkdir = deny_scratch
-        if refusal == "provider-refused":
+        if provider_refusal:
             module.subprocess.run = refuse_provider
         else:
             module.independent_worker = unexpected_dispatch
@@ -176,6 +187,7 @@ test("external release worker resumes from owner receipts and rejects tool drift
   const publisher = await prepareWindowsLockDirectoryPublisher();
   t.after(() => publisher.shutdown());
   for (const outcome of ["succeeded", "rolled-back", "scratch-refused", "prepare-refused", "provider-refused",
+    "legacy-provider-conflict-unsaved", "legacy-provider-conflict-retained",
     "failed", "tool-drift", "build-drift"]) {
     await t.test(outcome, async (sub) => {
       const base = await mkdtemp(path.join(os.tmpdir(), "hub-release-continuation-"));
@@ -187,6 +199,8 @@ test("external release worker resumes from owner receipts and rejects tool drift
       const candidate = path.join(base, "candidate");
       const tools = path.join(base, "tools");
       const directory = path.join(base, "operation");
+      const legacyConflict = outcome.startsWith("legacy-provider-conflict-");
+      const readback = path.join(base, "observed-readback.json");
       const oldRelease = "old-release";
       const candidateRelease = "candidate-release";
       const version = (await read(path.join(APP, "package.json"))).version;
@@ -218,6 +232,22 @@ test("external release worker resumes from owner receipts and rejects tool drift
           recursive: entry.isDirectory(),
         })));
         await symlink(path.join(APP, "node_modules"), path.join(installed, "node_modules"), "junction");
+      }
+      if (legacyConflict) {
+        const installed = path.join(runtimeRoot, "releases", oldRelease);
+        const maintenance = path.join(installed, "runtime-maintenance.mjs");
+        await cp(maintenance, path.join(installed, "runtime-maintenance-owner.mjs"));
+        await writeFile(maintenance, `
+          import { writeFile } from "node:fs/promises";
+          import { runtimeMaintenance } from "./runtime-maintenance-owner.mjs";
+          let raw = "";
+          for await (const chunk of process.stdin) raw += chunk;
+          const input = JSON.parse(raw);
+          const result = await runtimeMaintenance(process.argv[2], input);
+          if (result === null) {
+            await writeFile(${JSON.stringify(readback)}, JSON.stringify(input.operationId));
+          }
+          console.log(JSON.stringify(result));`);
       }
       const staged = path.join(runtimeRoot, "releases", candidateRelease);
       await cp(publisher.provenance.executable, path.join(staged, "ReleaseLockPublisher.exe"));
@@ -294,10 +324,26 @@ test("external release worker resumes from owner receipts and rejects tool drift
       const dispatch = JSON.parse(stdout);
       workerPid = dispatch.worker.pid;
       const scratch = path.join(directory, "installer-scratch");
-      const installation = outcome === "succeeded" || outcome === "rolled-back";
+      const installation = outcome === "succeeded" || outcome === "rolled-back" || legacyConflict;
       if (installation) {
-        const install = await waitFor(() => read(path.join(scratch, "observed.json")).catch(() => null),
-          "installer dispatch", 15_000);
+        let install;
+        if (legacyConflict) {
+          const originalId = await waitFor(() => read(readback).catch(() => null), "absent original readback", 15_000);
+          assert.equal(originalId, dispatch.operationId);
+          const [cache] = (await readdir(scratch)).filter(name => name.startsWith("agenthub-autonomous-"));
+          install = await read(path.join(scratch, cache, "request.json"));
+          const raw = await read(path.join(scratch, cache, "worker-create-result.json"));
+          assert.deepEqual(raw, { returnValue: 2, pid: 123 });
+          const diagnostic = await read(path.join(directory, "install-dispatch.stderr"));
+          assert.equal(diagnostic.reason, "wmi-create-refused");
+          assert.equal(diagnostic.workerPid, null);
+          assert.equal(diagnostic.failureRecordSaved, outcome.endsWith("-retained"));
+          assert.equal((await read(path.join(directory, "installer-observed.json"))).operation_id, dispatch.operationId);
+          install = { operation_id: install.operationId, mode: install.mode, sha256: install.sha256 };
+        } else {
+          install = await waitFor(() => read(path.join(scratch, "observed.json")).catch(() => null),
+            "installer dispatch", 15_000);
+        }
         assert.equal(install.operation_id, dispatch.operationId);
         assert.equal(install.mode, "wait");
         await owner.stop();
@@ -309,7 +355,8 @@ test("external release worker resumes from owner receipts and rejects tool drift
         }
         const store = new MaintenanceOperationStore({ dataDir });
         store.create({
-          operationId: dispatch.operationId, outcome, kind: "restart", streamId: "agent-hub-installer",
+          operationId: dispatch.operationId, outcome: legacyConflict ? "rolled-back" : outcome,
+          kind: "restart", streamId: "agent-hub-installer",
           threadId: runtimeRoot,
           status: outcome === "succeeded" ? "succeeded" : "failed",
           phase: outcome === "succeeded" ? "ready" : "previous-ready",
@@ -328,7 +375,7 @@ test("external release worker resumes from owner receipts and rejects tool drift
         assert.notEqual((await waitReady()).pid, initial.pid);
       }
       const report = await waitFor(() => read(dispatch.report).catch(() => null), "terminal report", 25_000);
-      assert.equal(report.status, installation ? outcome : "failed", JSON.stringify(report));
+      assert.equal(report.status, legacyConflict ? "rolled-back" : installation ? outcome : "failed", JSON.stringify(report));
       if (installation) {
         assert.equal(report.installer.operationId, dispatch.operationId);
         assert.equal(report.installer.entityType, "maintenance-operation");
