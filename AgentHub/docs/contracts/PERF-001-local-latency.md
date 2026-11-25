@@ -172,6 +172,28 @@ Content-free reuse-check/window and render measurements distinguish eliminated
 render work from preserved ledger reads, callbacks and queue waits. A no-dirty
 result alone never establishes unchanged projection inputs.
 
+## Codex App Server output
+
+The owned App Server generation delegates stdout framing, UTF-8 accounting and
+JSON decoding to one worker. Pipe backpressure bounds chunks in transit to a
+512 KiB threshold plus the crossing chunk. This threshold is separate from
+the decoded frame and process RSS. Explicit metadata-only resume requests omit
+turns. A legacy server that ignores the option can still send an intact frame;
+its original wire size is counted and the unused turns are removed in the
+worker before handoff. Full reads and addressed turn pages retain their existing
+results. The worker-side fallback can be removed when the supported Codex
+channel proves that all accepted versions honor the option. One ordered
+output channel feeds the existing RPC and notification
+owners. Stop discards the old output and naturally exiting processes drain
+complete frames. Pending RPC timeouts still distinguish dispatched unknown
+effects from requests that did not reach the pipe.
+
+Existing latest-response diagnostics retain only bounded RPC identities and
+numeric queue, assembly, byte count, parsing and delivery observations.
+Delivery includes worker serialization, main-process scheduling and decoding
+the worker message. Response duration includes provider work and transport
+wait. Protocol data and parser error excerpts stay out of the measurements.
+
 ## Bounded Codex trace and fact projections
 
 The browser's canonical history cache follows the existing open-column layout,
@@ -1197,24 +1219,3 @@ is exclusive network time. A cold two-turn page of up to 128 KiB can use
 identity encoding when accepted, allowing the complete latest exchange to
 paint independently of the shared gzip pool. Wider reads and all trace-page
 requests retain ordinary compression. See ADR-HUB-517.
-## Codex App Server output
-
-The owned App Server generation delegates stdout framing, UTF-8 accounting and
-JSON decoding to one worker. Pipe backpressure bounds chunks in transit to a
-512 KiB threshold plus the crossing chunk. This threshold is separate from
-the decoded frame and process RSS. Explicit metadata-only resume requests omit
-turns. A legacy server that ignores the option can still send an intact frame;
-its original wire size is counted and the unused turns are removed in the
-worker before handoff. Full reads and addressed turn pages retain their existing
-results. The worker-side fallback can be removed when the supported Codex
-channel proves that all accepted versions honor the option. One ordered
-output channel feeds the existing RPC and notification
-owners. Stop discards the old output and naturally exiting processes drain
-complete frames. Pending RPC timeouts still distinguish dispatched unknown
-effects from requests that did not reach the pipe.
-
-Existing latest-response diagnostics retain only bounded RPC identities and
-numeric queue, assembly, byte count, parsing and delivery observations.
-Delivery includes worker serialization, main-process scheduling and decoding
-the worker message. Response duration includes provider work and transport
-wait. Protocol data and parser error excerpts stay out of the measurements.
