@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
@@ -23,6 +24,7 @@ async function startedTransport(overrides = {}) {
   const messages = [];
   const exits = [];
   const transport = new CodexAppServerTransport({
+    createInterfaceImpl: createInterface,
     spawnProcess: async (args) => {
       assert.deepEqual(args, ["app-server", "--stdio"]);
       queueMicrotask(() => child.emit("spawn"));
@@ -76,6 +78,7 @@ test("CodexAppServerTransport rejects an elicitation response bound to an old ge
   replacementChild.stdin.on("data", (chunk) => replacementWrites.push(String(chunk)));
   const transport = new CodexAppServerTransport({
     spawnProcess: async () => children.shift(),
+    createInterfaceImpl: createInterface,
     onStderr: () => {},
   });
   await transport.start();
@@ -147,6 +150,7 @@ test("CodexAppServerTransport allows initialization after a replacement process 
   const replacementChild = fakeChild({ pid: 654 });
   const children = [firstChild, replacementChild];
   const transport = new CodexAppServerTransport({
+    createInterfaceImpl: createInterface,
     spawnProcess: async () => children.shift(),
     onStderr: () => {},
   });
