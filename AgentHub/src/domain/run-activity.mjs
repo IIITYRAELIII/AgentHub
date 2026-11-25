@@ -46,6 +46,11 @@ function currentRunActivityGroup(run) {
   return group;
 }
 
+export function latestTurnExchangeUser(messages) {
+  const user = (messages ?? []).findLast(message => message?.role === "user");
+  return normalizedResponseAnnotationTarget(user);
+}
+
 export function upsertRunReasoningBlock(run, {
   id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "", responseAnnotationTarget,
 } = {}) {
@@ -59,6 +64,9 @@ export function upsertRunReasoningBlock(run, {
     const target = normalizedResponseAnnotationTarget(responseAnnotationTarget)
       ?? responseAnnotationTargetForMessages(run.userMessages);
     if (target) group.responseAnnotationTarget = target;
+    if (phase === "commentary" || phase === "partial_answer") {
+      group.exchangeAfterUser = latestTurnExchangeUser(run.userMessages);
+    }
     groups.push(group);
   }
   if (phase === "commentary" || phase === "partial_answer") group.phase = phase;
@@ -85,7 +93,9 @@ export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
     if (items.length > 1 || previous.length > 1) return group;
     const captured = preferredResponseAnnotationTarget(previous[0]?.responseAnnotationTarget, items[0]?.responseAnnotationTarget);
     const target = preferredResponseAnnotationTarget(captured, group.responseAnnotationTarget);
-    return target ? { ...group, responseAnnotationTarget: target } : group;
+    const exchangeAfterUser = group.exchangeAfterUser ?? previous[0]?.exchangeAfterUser;
+    return { ...group, ...(target ? { responseAnnotationTarget: target } : {}),
+      ...(exchangeAfterUser ? { exchangeAfterUser } : {}) };
   });
 }
 
@@ -144,6 +154,8 @@ export function replaceRunActivityGroups(run, groups) {
     id: String(group?.id ?? `group:${index}`),
     ...(normalizedResponseAnnotationTarget(group?.responseAnnotationTarget)
       ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
+    ...(Object.hasOwn(group ?? {}, "exchangeAfterUser")
+      ? { exchangeAfterUser: normalizedResponseAnnotationTarget(group.exchangeAfterUser) } : {}),
     ...(normalizedResponseAnnotationItemId(group?.sourceItemId)
       ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
     reasoning: String(group?.reasoning ?? ""),

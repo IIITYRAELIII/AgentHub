@@ -7,6 +7,7 @@ import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sy
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
+import { mergeCanonicalUserMessages } from "../../src/domain/canonical-user-messages.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
@@ -42,9 +43,10 @@ test("rollout observer through desktop and shipped client renders exact commenta
     const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: history });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
-    await page.waitForFunction(() => document.querySelector("[data-chat-live]")?.innerText
+    const layout = page.locator("[data-live-turn-layout]");
+    await page.waitForFunction(() => document.querySelector("[data-live-turn-layout]")?.innerText
       .includes("Equal text belongs to distinct provider items."));
-    assert.equal((await card.innerText()).split(text).length - 1, 1);
+    assert.equal((await layout.innerText()).split(text).length - 1, 1);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
       path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "rollout-commentary.png"),
@@ -56,8 +58,8 @@ test("rollout observer through desktop and shipped client renders exact commenta
     next.version = "rollout-second";
     next.tasks[0].run = { ...desktopRunSnapshot(run, { operationKind: "user-turn" }), projectionState: "active" };
     await applyFixtureSnapshot(page, next);
-    await page.waitForFunction(() => document.querySelectorAll("[data-chat-live] .turn-trace-reasoning").length === 2);
-    assert.equal((await card.innerText()).split(text).length - 1, 2,
+    await page.waitForFunction(() => document.querySelectorAll("[data-live-turn-layout] .turn-trace-reasoning").length === 2);
+    assert.equal((await layout.innerText()).split(text).length - 1, 2,
       "two equal commentary items remain distinct");
 
     activity = parseCodexRolloutActivity(source + message("comment-two", "commentary", text)
@@ -69,7 +71,7 @@ test("rollout observer through desktop and shipped client renders exact commenta
     await applyFixtureSnapshot(page, final);
     await page.waitForFunction(() => !document.querySelector("[data-chat-live] [data-live-body]").hidden);
     assert.equal(await card.locator("[data-live-body]").innerText(), text);
-    assert.equal((await card.innerText()).split(text).length - 1, 3,
+    assert.equal((await layout.innerText()).split(text).length - 1, 3,
       "the distinct streaming final remains visible beside both commentary items");
     assert.deepEqual(errors, []);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
@@ -119,7 +121,7 @@ test("commentary citation reaches the quoted user through live and streaming fin
         const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: history });
         if (width === 390) await page.evaluate(() => window.AgentHub.showSelectedTask());
         else await page.locator("[data-stream-task-id='stream-a']").first().click();
-        const trace = page.locator('[data-chat-live] .turn-trace-reasoning');
+        const trace = page.locator('[data-live-turn-layout] [data-turn-exchange] .turn-trace-reasoning');
         await trace.waitFor({ state: 'visible' });
         assert.equal((await trace.innerText()).includes(':agent-annotation'), false);
         assert.equal(await trace.locator('[data-response-citation-index="1"]').count(), 0);
@@ -199,7 +201,7 @@ test("commentary citations survive SQLite history and addressed trace pages with
           if (reload) await view.reload({ waitUntil: 'load' });
           if (width === 390) await view.evaluate(() => window.AgentHub.showSelectedTask());
           else await view.locator("[data-stream-task-id='stream-a']").first().click();
-          const disclosure = view.locator('details.turn-trace');
+          const disclosure = view.locator('details[data-turn-exchange]');
           await disclosure.locator('summary').click();
           const trace = disclosure.locator('.turn-trace-reasoning');
           const control = trace.locator('[data-response-citation-index="1"]');
@@ -227,7 +229,11 @@ test("linked commentary can be quoted again and its exact source reopened after 
   const raw = 'The correction is ready. :agent-annotation{index="1"}';
   const selectedText = 'The correction is ready.';
   const activity = parseCodexRolloutActivity(start() + message('requote-comment', 'commentary', raw));
-  const group = activity.activityGroups[turnId][0];
+  const group = {
+    ...activity.activityGroups[turnId][0],
+    responseAnnotationTarget: { itemId: "requote-user" },
+    exchangeAfterUser: { itemId: "requote-user" },
+  };
   const { desktopRunSnapshot } = createDesktopSnapshotFactory({
     runs: { titleFor: () => '' }, context: { latestUsage: () => null, compactionFor: () => null },
   });
@@ -236,7 +242,7 @@ test("linked commentary can be quoted again and its exact source reopened after 
   const firstUser = { role: 'user', itemId: 'requote-user', text: 'Check',
     responseAnnotations: [{ text: 'Original source', annotation: 'Exact user comment' }] };
   const value = snapshot(); value.tasks[0].running = true;
-  value.tasks[0].run = { ...live, projectionState: 'active' };
+  value.tasks[0].run = { ...live, prompt: firstUser.text, userMessages: [firstUser], projectionState: 'active' };
   const initialHistory = { provider: 'codex', threadId: 'thread-a', streamId: 'stream-a', start: 0, end: 1,
     total: 1, messageTotal: 1, version: 'requote-live', items: [{ id: turnId, active: true, messages: [firstUser] }] };
   const browser = await launchBrowser();
@@ -251,10 +257,10 @@ test("linked commentary can be quoted again and its exact source reopened after 
     try {
       const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: initialHistory });
       await page.locator('[data-stream-task-id="stream-a"]').first().click();
-      await page.locator('[data-chat-live] [data-response-citation-index="1"]').waitFor();
+      await page.locator('[data-live-turn-layout] [data-response-citation-index="1"]').waitFor();
       const result = await page.evaluate(async ({ group, selectedText }) => {
         window.AgentHub.on('history:trace-page', ({ resolve }) => resolve({ groups: [group] }));
-        const surface = document.querySelector('[data-chat-live] .turn-trace-reasoning');
+        const surface = document.querySelector('[data-live-turn-layout] .turn-trace-reasoning');
         const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(surface, 0, selectedText.length);
         getSelection().removeAllRanges(); getSelection().addRange(range);
         const selection = selectedQuotableSelection();
@@ -321,18 +327,24 @@ test("linked commentary can be quoted again and its exact source reopened after 
 
 test("phased Codex output stays ordered through tools, final delivery and interrupted history", { timeout: 45_000 }, async () => {
   const shared = "Equal text in separate provider items.";
-  const user = row("response_item", {
-    type: "message", role: "user", id: "phase-user",
+  const user = (id, text) => row("response_item", {
+    type: "message", role: "user", id,
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
-    content: [{ type: "input_text", text: "Show your progress." }],
+    content: [{ type: "input_text", text }],
   });
   const tool = (id, name) => row("response_item", {
     type: "function_call", id, call_id: id, name,
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
   });
-  const commentary = start() + user + message("phase-comment", "commentary", shared) + tool("phase-tool-a", "first_check");
-  const partial = commentary + message("phase-part-one", "partial_answer", shared)
-    + tool("phase-tool-b", "second_check") + message("phase-part-two", "partial_answer", shared);
+  const commentary = start() + user("phase-user", "Show your progress.")
+    + message("phase-comment", "commentary", shared) + tool("phase-tool-a", "first_check");
+  const partial = commentary + user("steer-one", "First follow-up.")
+    + message("phase-part-one", "partial_answer", shared)
+    + tool("phase-tool-b", "second_check") + user("steer-two", "Second follow-up.")
+    + message("phase-part-two", "partial_answer", shared);
+  const exchangeOrder = ["phase-comment", "steer-one", "phase-part-one", "steer-two", "phase-part-two"];
+  const exchangeIds = (panel) => panel.locator("[data-turn-exchange-item]")
+    .evaluateAll(nodes => nodes.map(node => node.dataset.turnExchangeItem));
   const final = partial + message("phase-final", "final_answer", "A separate final.");
   let activity = parseCodexRolloutActivity(commentary);
   const service = observer(async () => activity);
@@ -346,7 +358,12 @@ test("phased Codex output stays ordered through tools, final delivery and interr
   });
   async function project(source, version) {
     activity = parseCodexRolloutActivity(source);
-    service.applyObserved(run, await service.read(run));
+    const observation = await service.read(run);
+    service.applyObserved(run, observation);
+    run.promptPreview ||= observation.prompt;
+    run.userMessages = mergeCanonicalUserMessages(run.userMessages, observation.userMessages, {
+      authority: observation.userMessageSnapshotAuthority,
+    });
     const value = snapshot();
     value.version = version;
     value.tasks[0].running = true;
@@ -364,17 +381,23 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       fixtureHistory: { ...binding, start: 0, end: 1, total: 1, version: "phase-history", items: codexRolloutHistory(activity) } });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
-    await card.getByText(shared, { exact: true }).waitFor();
-    assert.equal(await card.getByText("По ходу работы", { exact: true }).count(), 1);
+    const exchange = page.locator("[data-live-turn-layout] [data-turn-exchange]");
+    await exchange.getByText(shared, { exact: true }).waitFor();
+    assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 1);
+    assert.ok((await exchange.boundingBox()).x > (await card.boundingBox()).x);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
 
     await applyFixtureSnapshot(page, await project(partial, "phase-partial"));
-    await card.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
-    assert.equal(await card.getByText(shared, { exact: true }).count(), 3);
+    await exchange.locator('[data-turn-exchange-item="steer-two"]').waitFor();
+    await exchange.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
+    assert.deepEqual(await exchangeIds(exchange), exchangeOrder);
+    assert.equal(await page.getByText("Show your progress.", { exact: true }).count(), 1);
+    assert.equal(await page.getByText("First follow-up.", { exact: true }).count(), 1);
+    assert.equal(await exchange.getByText(shared, { exact: true }).count(), 3);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
     assert.equal(await page.locator("[data-chat-stop]").filter({ visible: true }).count(), 1);
-    const groups = await card.locator(".turn-trace-reasoning").evaluateAll(nodes => nodes.map(node => node.dataset.traceGroupId));
+    const groups = await exchange.locator(".turn-trace-reasoning").evaluateAll(nodes => nodes.map(node => node.dataset.traceGroupId));
     assert.deepEqual(groups, ["commentary:phase-comment", "partial_answer:phase-part-one", "partial_answer:phase-part-two"]);
     const blocks = card.locator(".turn-trace-block");
     await blocks.nth(1).locator("summary").click();
@@ -382,7 +405,8 @@ test("phased Codex output stays ordered through tools, final delivery and interr
 
     await applyFixtureSnapshot(page, await project(final, "phase-final"));
     await card.locator("[data-live-body]").getByText("A separate final.").waitFor();
-    assert.equal(await card.getByText(shared, { exact: true }).count(), 3);
+    assert.equal(await exchange.getByText(shared, { exact: true }).count(), 3);
+    assert.equal(await exchange.evaluate(node => node.open), true);
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
     assert.deepEqual(errors, []);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
@@ -422,6 +446,14 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         settled.tasks[0].run = null;
         await applyFixtureSnapshot(page, settled);
         await page.locator("[data-chat-stop]").filter({ visible: true }).waitFor({ state: "detached" });
+        const historyPanel = page.locator("[data-chat-log] [data-turn-exchange]");
+        await historyPanel.waitFor();
+        assert.equal(await historyPanel.evaluate(node => node.open), false);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-settled.png"),
+        });
+        await historyPanel.locator("summary").click();
+        assert.deepEqual(await exchangeIds(historyPanel), exchangeOrder);
       }
       const saved = await browser.newPage({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
       saved.setDefaultTimeout(4_000);
@@ -429,6 +461,16 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       for (const reload of [false, true]) {
         if (reload) await saved.reload({ waitUntil: "load" });
         await saved.evaluate(() => window.AgentHub.showSelectedTask());
+        const panel = saved.locator("[data-chat-log] [data-turn-exchange]");
+        await panel.waitFor();
+        assert.equal(await panel.evaluate(node => node.open), !expectedFinal);
+        if (expectedFinal) await panel.locator("summary").click();
+        assert.deepEqual(await exchangeIds(panel), partialCount ? exchangeOrder : ["phase-comment"]);
+        if (partialCount) {
+          const actions = await panel.locator('[data-turn-exchange-item="steer-one"] .msg-actions').boundingBox();
+          const following = await panel.locator('[data-turn-exchange-item="phase-part-one"]').boundingBox();
+          assert.ok(actions.y + actions.height <= following.y, "input actions cannot cover the following answer");
+        }
         await saved.getByText("По ходу работы", { exact: true }).waitFor();
         assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
         assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);

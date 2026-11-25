@@ -14,7 +14,7 @@ import {
   withoutClaudeResumePreludes,
 } from "../domain/claude-transcript.mjs";
 import { taskReferencePromptDetails } from "../domain/task-board-task.mjs";
-import { codexAssistantResponseProjection, bindResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../domain/codex-response-annotation.mjs";
+import { codexAssistantResponseProjection, bindResponseAnnotationTarget, normalizedResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../domain/codex-response-annotation.mjs";
 import { normalizedResponseAnnotations, normalizedResponseAnnotationItemId } from "../domain/response-annotation-source.mjs";
 import {
   hasCanonicalUserMessages,
@@ -362,11 +362,15 @@ export function codexTurnActivityGroups(turn) {
   const groups = [];
   let current = null;
   let target = null;
+  let exchangeAfterUser = null;
   for (const [index, item] of (Array.isArray(turn?.items) ? turn.items : []).entries()) {
     if (item?.type === "userMessage") {
-      const annotations = responseAnnotationDetails(textContent(item.content))?.items;
-      const next = responseAnnotationTargetForMessages([{ role: "user", itemId: messageItemId(turn?.id, "user", item, index),
-        clientUserMessageId: item.clientId, sourceOccurrenceId: codexAppServerOccurrenceId(turn?.id, item, index), responseAnnotations: annotations }]);
+      const text = textContent(item.content);
+      const annotations = responseAnnotationDetails(text)?.items;
+      const userIdentity = { itemId: messageItemId(turn?.id, "user", item, index),
+        clientUserMessageId: item.clientId, sourceOccurrenceId: codexAppServerOccurrenceId(turn?.id, item, index) };
+      if (!codexSubagentNotificationDetails(text)) exchangeAfterUser = normalizedResponseAnnotationTarget(userIdentity);
+      const next = responseAnnotationTargetForMessages([{ ...userIdentity, role: "user", responseAnnotations: annotations }]);
       if (next) target = next;
     }
     const reasoning = codexVisibleReasoning(item);
@@ -374,7 +378,7 @@ export function codexTurnActivityGroups(turn) {
       const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
       current = {
         id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
-        ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
+        ...(["commentary", "partial_answer"].includes(phase) ? { phase, exchangeAfterUser } : {}),
         ...(normalizedResponseAnnotationItemId(item.id) ? { sourceItemId: normalizedResponseAnnotationItemId(item.id) } : {}),
         reasoning,
         ...(target ? { responseAnnotationTarget: target } : {}),

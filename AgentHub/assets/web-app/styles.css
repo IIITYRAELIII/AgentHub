@@ -8624,6 +8624,71 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   text-align: center;
 }
 
+.live-turn-layout:not([hidden]):not(.turn-exchange-layout) {
+  display: contents;
+}
+
+.turn-exchange-layout {
+  align-items: start;
+  align-self: stretch;
+  display: grid;
+  gap: 0.7rem;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+}
+
+.live-turn-layout.turn-exchange-layout:not([hidden]) {
+  margin: 0.7rem auto 0;
+  width: min(var(--dialog-column-width, 54rem), calc(100% - 32px));
+}
+
+.turn-exchange-layout > .msg,
+.turn-exchange-layout > .msg-stack {
+  margin: 0;
+  max-width: none;
+  min-width: 0;
+  width: 100%;
+}
+
+.turn-exchange {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-md);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 0.55rem 0.7rem;
+}
+
+.turn-exchange > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.turn-exchange-items {
+  display: grid;
+  gap: 0.65rem;
+  margin-block-start: 0.6rem;
+}
+
+.turn-exchange-items .msg,
+.turn-exchange-items .msg-stack {
+  max-width: 100%;
+}
+
+@media (max-width: 700px) {
+  .turn-exchange-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .turn-exchange-layout > :last-child {
+    justify-self: end;
+    max-width: 94%;
+  }
+
+  .live-turn-layout.turn-exchange-layout:not([hidden]) {
+    width: calc(100% - 24px);
+  }
+}
+
 .msg {
   background: var(--card-bg);
   border: 1px solid var(--card-border);

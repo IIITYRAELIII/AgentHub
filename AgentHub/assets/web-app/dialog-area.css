@@ -1037,6 +1037,16 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 0 9px;
 }
 
+.turn-exchange-items .msg-stack > .msg-actions {
+  flex-wrap: wrap;
+  position: static;
+}
+
+.turn-exchange-items .msg-action {
+  padding-inline: 5px;
+  white-space: nowrap;
+}
+
 .msg-action:hover,
 .msg-action:focus-visible {
   background: var(--dialog-control-hover);

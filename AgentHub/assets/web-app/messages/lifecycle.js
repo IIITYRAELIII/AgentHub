@@ -1048,6 +1048,7 @@ function mergeLiveUserMessages(messages, {
       ...candidate,
       id: existing.id ?? candidate.id,
       itemId: existing.itemId || candidate.itemId,
+      ...(duplicateIndex >= 0 && existing.turnUserSlot === "root" ? { turnUserSlot: "root" } : {}),
       clientUserMessageId: existing.clientUserMessageId || candidate.clientUserMessageId,
       author: candidate.author === "Вы" && String(existing.author ?? "").trim()
         ? existing.author
@@ -1819,6 +1820,7 @@ function createHistoryMessageProjection({
       semanticSlot: String(message.semanticSlot ?? ""),
       pinEligible: message.pinEligible === true,
       clientUserMessageId: String(message.clientUserMessageId ?? ""),
+      sourceOccurrenceId: String(message.sourceOccurrenceId ?? ""),
       turnUserSlot: String(message.turnUserSlot ?? ""),
       role: message.role,
       operationKind: String(item.operationKind ?? "user-turn"),
