@@ -168,6 +168,76 @@ test("Dashboard renders current cards on first reveal and updates only addressed
   }
 });
 
+test("Collapsed separate task column defers card updates but keeps its count current", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true"));
+    await openFixture(page);
+    const evidence = await page.evaluate(async ({ tasks, workspaces }) => {
+      const panel = document.querySelector("[data-workspace-task-panel]");
+      const toggle = document.querySelector("[data-activity-task-toggle]");
+      const heading = toggle.querySelector("[data-activity-task-heading]");
+      const card = (id) => panel.querySelector(`[data-board-task-id="${id}"]`);
+      const title = (id) => card(id)?.querySelector(".board-task-title")?.textContent;
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const snapshot = { tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream" };
+      const update = (id, values) => {
+        snapshot.tasks = snapshot.tasks.map(task => task.id === id
+          ? { ...task, ...values, revision: task.revision + 1 } : task);
+        window.AgentHubTaskBoard.setSnapshot(snapshot);
+      };
+      window.AgentHubTaskBoard.setSnapshot(snapshot);
+      await frame();
+      const target = card("1");
+      const neighbor = card("2");
+      const initial = { ready: !!target && !!neighbor, count: heading.textContent, toggleVisible: !toggle.hidden };
+      const records = [];
+      const observer = new MutationObserver(batch => records.push(...batch));
+      observer.observe(panel, { childList: true, subtree: true });
+      const readHidden = () => ({
+        display: getComputedStyle(panel).display, count: heading.textContent,
+        replaces: records.splice(0).length, keepsTarget: card("1") === target,
+      });
+      toggle.click();
+      await frame();
+      update("1", { title: "First hidden update" });
+      await frame();
+      const first = readHidden();
+      update("1", { title: "Second hidden update" });
+      await frame();
+      const second = readHidden();
+      toggle.click();
+      await frame();
+      const reopened = { display: getComputedStyle(panel).display,
+        title: title("1"), keepsNeighbor: card("2") === neighbor };
+      toggle.click();
+      await frame();
+      records.length = 0;
+      update("2", { status: "done" });
+      await frame();
+      const changedCount = { writes: records.length, count: heading.textContent, keepsNeighbor: card("2") === neighbor };
+      toggle.click();
+      await frame();
+      const afterCount = { title: title("1"), neighborRemoved: !card("2") };
+      observer.disconnect();
+      return { initial, first, second, reopened, changedCount, afterCount };
+    }, { tasks: [task("1"), task("2")], workspaces });
+    assert.deepEqual(evidence.initial, { ready: true, count: "Задачи (2)", toggleVisible: true });
+    for (const hidden of [evidence.first, evidence.second]) {
+      assert.deepEqual(hidden, { display: "none", count: "Задачи (2)", replaces: 0, keepsTarget: true });
+    }
+    assert.notEqual(evidence.reopened.display, "none");
+    assert.equal(evidence.reopened.title, "Second hidden update");
+    assert.equal(evidence.reopened.keepsNeighbor, true);
+    assert.deepEqual(evidence.changedCount, { writes: 0, count: "Задачи (1)", keepsNeighbor: true });
+    assert.deepEqual(evidence.afterCount, { title: "Second hidden update", neighborRemoved: true });
+  } finally {
+    await browser.close();
+  }
+});
+
 async function setBoard(page, boardWorkspaces = workspaces) {
   await page.evaluate(({ tasks, workspaces }) => {
     document.documentElement.dataset.view = "dashboard";

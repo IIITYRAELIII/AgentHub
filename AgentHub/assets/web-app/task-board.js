@@ -1037,6 +1037,7 @@
   const completedToggle = document.querySelector("[data-task-board-completed-toggle]");
   const statusLanguageButtons = Array.from(document.querySelectorAll?.("[data-task-status-language]") ?? []);
   const workspacePanel = document.querySelector("[data-workspace-task-panel]");
+  const activityRail = workspacePanel?.closest("[data-activity-rail]");
   const streamPanelList = document.querySelector("[data-stream-task-list]");
   const workspacePanelList = document.querySelector("[data-workspace-task-list]");
   const activityTaskHeading = document.querySelector("[data-activity-task-heading]");
@@ -2706,6 +2707,7 @@
 
   const boardProjection = { rebuild: true, cards: new Map() };
   const panelProjection = { rebuild: true, cards: new Map() };
+  let panelHeadingDirty = true;
   let boardPaintGeneration = 0;
   let boardWasVisible = false;
 
@@ -2764,9 +2766,12 @@
     }
     if (boardVisible) flushBoardProjection();
     if (view !== "chat" || surface === "mobile") return;
+    syncWorkspacePanelHeading();
+    // The rail layout owns collapse independently of the panel's HTML hidden flag.
+    if (workspacePanel.hidden || activityRail?.hasAttribute("data-task-column-collapsed")) return;
     if (panelProjection.rebuild) {
       window.AgentHubCommandTrace.measure("ui-render", "task-board-rail", renderWorkspacePanelContent);
-    } else if (panelProjection.cards.size && !workspacePanel.hidden) {
+    } else if (panelProjection.cards.size) {
       window.AgentHubCommandTrace.measure("ui-render", "task-board-rail-card-update", () => {
         updateProjectedCards(workspacePanel, panelProjection.cards, { compact: true });
       });
@@ -2887,25 +2892,29 @@
   }
 
   function renderWorkspacePanel() {
-    invalidateProjection(panelProjection);
+    invalidateWorkspacePanel();
     syncVisibleProjection();
   }
 
-  function renderWorkspacePanelContent() {
+  function invalidateWorkspacePanel(cards = null) {
+    if (cards === null) panelHeadingDirty = true;
+    invalidateProjection(panelProjection, cards);
+  }
+
+  function syncWorkspacePanelHeading() {
+    if (!panelHeadingDirty) return;
     const workspace = workspaceById(state.selectedWorkspaceId);
-    const sections = workspaceTaskSectionsForPanel(
-      state.tasks,
-      workspace?.id,
-      state.selectedStreamId,
-    );
+    if (workspacePanel.hidden !== !workspace) workspacePanel.hidden = !workspace;
     if (activityTaskHeading) {
-      activityTaskHeading.textContent = window.AgentHubActivityRailLayout.countedActivityHeading(
-        "Задачи",
-        sections.total,
-      );
+      const total = workspaceTasksForPanel(state.tasks, workspace?.id).length;
+      const heading = window.AgentHubActivityRailLayout.countedActivityHeading("Задачи", total);
+      if (activityTaskHeading.textContent !== heading) activityTaskHeading.textContent = heading;
     }
-    workspacePanel.hidden = !workspace;
-    if (!workspace) return;
+    panelHeadingDirty = false;
+  }
+
+  function renderWorkspacePanelContent() {
+    const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId);
     streamPanelList.replaceChildren();
     workspacePanelList.replaceChildren();
     if (!sections.streamTasks.length) {
@@ -2986,13 +2995,15 @@
     scheduleTaskCardEditorSizing();
   }, { passive: true });
   if (typeof MutationObserver === "function") {
-    new MutationObserver((records) => {
+    const visibilityObserver = new MutationObserver((records) => {
       syncVisibleProjection();
       if (records.some((record) => record.attributeName === "data-view")) {
         syncTaskCardPlacement();
         scheduleTaskCardEditorSizing();
       }
-    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-view", "data-surface"] });
+    });
+    visibilityObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-view", "data-surface"] });
+    if (activityRail) visibilityObserver.observe(activityRail, { attributes: true, attributeFilter: ["data-task-column-collapsed"] });
   }
   taskCardModal?.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !event.defaultPrevented && taskCardIsDocked()) {
@@ -3193,7 +3204,7 @@
       });
       Object.assign(state, changes.next, { snapshotInitialized: true });
       if (changes.boardChanged) invalidateProjection(boardProjection, changes.boardCards);
-      if (changes.panelChanged) invalidateProjection(panelProjection, changes.panelCards);
+      if (changes.panelChanged) invalidateWorkspacePanel(changes.panelCards);
       syncVisibleProjection();
       if (changes.openTaskChanged) {
         renderOpenTaskCard();
