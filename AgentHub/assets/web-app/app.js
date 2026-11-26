@@ -3750,6 +3750,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
             : "Диалоги";
   }
   syncMobileNav();
+  window.AgentHubTaskBoard?.syncVisibleProjection?.();
   if (activate) activateView(next);
   if (persist) persistNavigationTab();
   if (enteringChat && activeChatId) {

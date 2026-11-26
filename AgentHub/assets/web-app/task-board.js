@@ -515,6 +515,23 @@
     }
   }
 
+  function changedBoardCards(previous, next) {
+    if (previous.length !== next.length) return null;
+    const changed = [];
+    for (let index = 0; index < next.length; index += 1) {
+      const before = previous[index];
+      const task = next[index];
+      if (sameSnapshotValue(before, task)) continue;
+      if (!before || !task || before.id !== task.id || before.bucket !== task.bucket
+        || before.workspaceId !== task.workspaceId || before.streamId !== task.streamId
+        || (before.status === "done") !== (task.status === "done")
+        || taskWorkflowStatus(before) !== taskWorkflowStatus(task)
+        || (task.status === "done" && completedAtMs(before) !== completedAtMs(task))) return null;
+      changed.push(task);
+    }
+    return changed;
+  }
+
   function taskBoardSnapshotChanges(current = {}, payload = {}, { initialized = true } = {}) {
     const next = {
       tasks: Array.isArray(payload.tasks) ? payload.tasks : [],
@@ -527,21 +544,23 @@
       conversations: Array.isArray(payload.conversations) ? payload.conversations : [],
       deferredInputs: Array.isArray(payload.deferredInputs) ? payload.deferredInputs : [],
     };
-    const tasksChanged = !sameSnapshotValue(current.tasks ?? [], next.tasks);
+    const previousTasks = current.tasks ?? [];
+    const cards = previousTasks === next.tasks ? [] : changedBoardCards(previousTasks, next.tasks);
+    const tasksChanged = cards === null || cards.length > 0;
     const workspacesChanged = !sameSnapshotValue(current.workspaces ?? [], next.workspaces);
-    const boardChanged = !initialized
-      || tasksChanged
+    const boardLayoutChanged = !initialized
       || workspacesChanged
       || !sameSnapshotValue(current.columnOrder ?? [], next.columnOrder)
       || String(current.notesComment ?? "") !== next.notesComment;
+    const panelLayoutChanged = !initialized || workspacesChanged
+      || (current.selectedWorkspaceId ?? null) !== next.selectedWorkspaceId
+      || (current.selectedStreamId ?? null) !== next.selectedStreamId;
     return {
       next,
-      boardChanged,
-      panelChanged: !initialized
-        || tasksChanged
-        || workspacesChanged
-        || (current.selectedWorkspaceId ?? null) !== next.selectedWorkspaceId
-        || (current.selectedStreamId ?? null) !== next.selectedStreamId,
+      boardChanged: tasksChanged || boardLayoutChanged,
+      panelChanged: tasksChanged || panelLayoutChanged,
+      boardCards: boardLayoutChanged ? null : cards,
+      panelCards: panelLayoutChanged ? null : cards,
       openTaskChanged: !initialized || tasksChanged,
     };
   }
@@ -954,7 +973,9 @@
     windowTarget?.addEventListener?.("blur", blur);
 
     return Object.freeze({
-      cancelForRerender() {
+      cancelForRerender(changedTasks = null) {
+        if (changedTasks && !changedTasks.has(nativeDragTaskId)
+          && !changedTasks.has(pointer?.taskId) && !changedTasks.has(pointer?.drop?.beforeId)) return;
         nativeDragTaskId = null;
         cleanup({ suppress: Boolean(pointer?.active) });
       },
@@ -1016,6 +1037,7 @@
   const completedToggle = document.querySelector("[data-task-board-completed-toggle]");
   const statusLanguageButtons = Array.from(document.querySelectorAll?.("[data-task-status-language]") ?? []);
   const workspacePanel = document.querySelector("[data-workspace-task-panel]");
+  const activityRail = workspacePanel?.closest("[data-activity-rail]");
   const streamPanelList = document.querySelector("[data-stream-task-list]");
   const workspacePanelList = document.querySelector("[data-workspace-task-list]");
   const activityTaskHeading = document.querySelector("[data-activity-task-heading]");
@@ -2679,11 +2701,91 @@
   }
 
   function renderBoard() {
-    return window.AgentHubCommandTrace.measure("ui-render", "task-board", renderBoardContent);
+    invalidateProjection(boardProjection);
+    syncVisibleProjection();
+  }
+
+  const boardProjection = { rebuild: true, cards: new Map() };
+  const panelProjection = { rebuild: true, cards: new Map() };
+  let panelHeadingDirty = true;
+  let boardPaintGeneration = 0;
+  let boardWasVisible = false;
+
+  function invalidateProjection(projection, cards = null) {
+    if (cards === null) {
+      projection.rebuild = true;
+      projection.cards.clear();
+    } else if (!projection.rebuild) {
+      for (const task of cards) projection.cards.set(task.id, task);
+    }
+  }
+
+  function updateProjectedCards(container, cards, { compact = false, boardRow = false } = {}) {
+    for (const task of cards.values()) {
+      const previous = container.querySelector(`[data-board-task-id="${CSS.escape(task.id)}"]`);
+      if (!previous) continue;
+      const replacement = taskCard(task, { compact, boardRow });
+      if (boardRow && state.openTaskId) {
+        replacement.classList.toggle("is-selected", task.id === state.openTaskId);
+        replacement.setAttribute("aria-current", String(task.id === state.openTaskId));
+      }
+      const focused = previous === document.activeElement;
+      previous.replaceWith(replacement);
+      if (taskCardOpener === previous) taskCardOpener = replacement;
+      if (focused) replacement.focus({ preventScroll: true });
+    }
+  }
+
+  function flushBoardProjection() {
+    if (!boardProjection.rebuild && !boardProjection.cards.size) return;
+    const trace = window.AgentHubCommandTrace;
+    const commandId = trace.currentId() || trace.newId();
+    const started = trace.now();
+    const generation = ++boardPaintGeneration;
+    if (boardProjection.rebuild) {
+      trace.measure("ui-render", "task-board", renderBoardContent, commandId);
+    } else {
+      trace.measure("ui-render", "task-board-card-update", () => {
+        pointerTaskDrag.cancelForRerender(boardProjection.cards);
+        updateProjectedCards(boardColumnRegions.columns, boardProjection.cards, { boardRow: true });
+      }, commandId);
+    }
+    boardProjection.rebuild = false;
+    boardProjection.cards.clear();
+    trace.afterPaint("ui-render", "task-board-painted", started, commandId, { trigger: "next-paint" },
+      null, () => boardWasVisible && boardPaintGeneration === generation);
+  }
+
+  function syncVisibleProjection() {
+    if (!state.snapshotInitialized) return;
+    const { view, surface } = document.documentElement.dataset;
+    const boardVisible = view === "dashboard";
+    if (boardWasVisible !== boardVisible) {
+      boardWasVisible = boardVisible;
+      boardPaintGeneration += 1;
+    }
+    if (boardVisible) flushBoardProjection();
+    if (view !== "chat" || surface === "mobile") return;
+    syncWorkspacePanelHeading();
+    // The rail layout owns collapse independently of the panel's HTML hidden flag.
+    if (workspacePanel.hidden || activityRail?.hasAttribute("data-task-column-collapsed")) return;
+    if (panelProjection.rebuild) {
+      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail", renderWorkspacePanelContent);
+    } else if (panelProjection.cards.size) {
+      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail-card-update", () => {
+        updateProjectedCards(workspacePanel, panelProjection.cards, { compact: true });
+      });
+    }
+    panelProjection.rebuild = false;
+    panelProjection.cards.clear();
   }
 
   function renderBoardContent() {
-    const scrollSnapshot = taskBoardScrollSnapshot({ workspaces: boardColumnRegions.columns });
+    const trace = window.AgentHubCommandTrace;
+    const scrollRegions = { workspaces: boardColumnRegions.columns };
+    const scrollSnapshot = scrollRegions.workspaces.childElementCount
+      ? trace.measure("ui-render", "task-board-scroll-capture", () => taskBoardScrollSnapshot(scrollRegions))
+      : null;
     pointerTaskDrag.cancelForRerender();
     const visibleTasks = tasksForMode(state.tasks, { completedOnly: state.completedOnly })
       .filter((task) => state.statusFilter === "all" || taskWorkflowStatus(task) === state.statusFilter);
@@ -2729,7 +2831,7 @@
       statusFilter.value = state.statusFilter;
     }
     renderScopeStrip();
-    const rendered = singleStatusView ? [] : [renderColumn({
+    const rendered = singleStatusView || state.boardView === "list" ? [] : [renderColumn({
       id: "backlog", title: "Бэклог", subtitle: "Неразобранные входящие",
       tasks: visibleTasks.filter((task) => task.bucket === "backlog"), accent: "is-backlog", emptyText,
       acceptsTaskDrops: !state.completedOnly,
@@ -2781,26 +2883,38 @@
         workspace: state.boardScope.startsWith("workspace:") ? workspaceById(state.boardScope.slice(10)) : null,
       }));
     }
-    replaceBoardColumnsPreservingScroll(boardColumnRegions.columns, rendered);
-    restoreTaskBoardScroll({ workspaces: boardColumnRegions.columns }, scrollSnapshot);
+    scrollRegions.workspaces.replaceChildren(...rendered);
+    if (scrollSnapshot && (scrollSnapshot.workspaceScrollLeft || scrollSnapshot.matrixScrollLeft
+      || scrollSnapshot.matrixScrollTop || scrollSnapshot.columns.some((column) => column.scrollTop))) {
+      trace.measure("ui-render", "task-board-scroll-restore", () => restoreTaskBoardScroll(scrollRegions, scrollSnapshot));
+    }
     if (state.openTaskId) syncTaskCardPlacement();
   }
 
   function renderWorkspacePanel() {
+    invalidateWorkspacePanel();
+    syncVisibleProjection();
+  }
+
+  function invalidateWorkspacePanel(cards = null) {
+    if (cards === null) panelHeadingDirty = true;
+    invalidateProjection(panelProjection, cards);
+  }
+
+  function syncWorkspacePanelHeading() {
+    if (!panelHeadingDirty) return;
     const workspace = workspaceById(state.selectedWorkspaceId);
-    const sections = workspaceTaskSectionsForPanel(
-      state.tasks,
-      workspace?.id,
-      state.selectedStreamId,
-    );
+    if (workspacePanel.hidden !== !workspace) workspacePanel.hidden = !workspace;
     if (activityTaskHeading) {
-      activityTaskHeading.textContent = window.AgentHubActivityRailLayout.countedActivityHeading(
-        "Задачи",
-        sections.total,
-      );
+      const total = workspaceTasksForPanel(state.tasks, workspace?.id).length;
+      const heading = window.AgentHubActivityRailLayout.countedActivityHeading("Задачи", total);
+      if (activityTaskHeading.textContent !== heading) activityTaskHeading.textContent = heading;
     }
-    workspacePanel.hidden = !workspace;
-    if (!workspace) return;
+    panelHeadingDirty = false;
+  }
+
+  function renderWorkspacePanelContent() {
+    const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId);
     streamPanelList.replaceChildren();
     workspacePanelList.replaceChildren();
     if (!sections.streamTasks.length) {
@@ -2881,10 +2995,15 @@
     scheduleTaskCardEditorSizing();
   }, { passive: true });
   if (typeof MutationObserver === "function") {
-    new MutationObserver(() => {
-      syncTaskCardPlacement();
-      scheduleTaskCardEditorSizing();
-    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-view"] });
+    const visibilityObserver = new MutationObserver((records) => {
+      syncVisibleProjection();
+      if (records.some((record) => record.attributeName === "data-view")) {
+        syncTaskCardPlacement();
+        scheduleTaskCardEditorSizing();
+      }
+    });
+    visibilityObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-view", "data-surface"] });
+    if (activityRail) visibilityObserver.observe(activityRail, { attributes: true, attributeFilter: ["data-task-column-collapsed"] });
   }
   taskCardModal?.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !event.defaultPrevented && taskCardIsDocked()) {
@@ -3014,6 +3133,7 @@
   });
 
   window.AgentHubTaskBoard = Object.freeze({
+    syncVisibleProjection,
     showOperations({ id, result }) {
       if (state.openTaskId !== id || result?.task?.id !== id) return;
       const task = state.tasks.find(item => item.id === id);
@@ -3083,11 +3203,9 @@
         initialized: state.snapshotInitialized,
       });
       Object.assign(state, changes.next, { snapshotInitialized: true });
-      // Run snapshots change while an agent is working, but Dashboard data
-      // usually does not. Rebuilding every column also schedules synchronous
-      // card measurements and can stall typing in the chat surface.
-      if (changes.boardChanged) renderBoard();
-      if (changes.panelChanged) renderWorkspacePanel();
+      if (changes.boardChanged) invalidateProjection(boardProjection, changes.boardCards);
+      if (changes.panelChanged) invalidateWorkspacePanel(changes.panelCards);
+      syncVisibleProjection();
       if (changes.openTaskChanged) {
         renderOpenTaskCard();
         requestOpenTaskDetails();
