@@ -97,6 +97,77 @@ const tasks = [
   task("7", { status: "done", workflowStatus: "done" }),
 ];
 
+test("Dashboard renders current cards on first reveal and updates only addressed rows", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    for (const width of [1280, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 840 } });
+      try {
+        await openFixture(page, { grouping: "on" });
+        const evidence = await page.evaluate(async ({ tasks, workspaces }) => {
+          const root = document.documentElement;
+          const board = document.querySelector("[data-task-board-columns]");
+          const rail = document.querySelector("[data-workspace-task-list]");
+          const card = (id) => board.querySelector(`[data-board-task-id="${id}"]`);
+          const title = (id) => card(id)?.querySelector(".board-task-title")?.textContent;
+          const view = (name) => document.querySelector(`[data-view-button="${name}"]`).click();
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+          const boardApi = window.AgentHubTaskBoard;
+          const payload = { tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream" };
+          boardApi.setSnapshot(payload);
+          const initial = { view: root.dataset.view, surface: root.dataset.surface,
+            boardCards: board.querySelectorAll("[data-board-task-id]").length,
+            railCards: rail.querySelectorAll("[data-board-task-id]").length };
+          const patchTask = (updates) => {
+            payload.tasks = payload.tasks.map(task => task.id === "1"
+              ? { ...task, ...updates, revision: task.revision + 1 } : task);
+            boardApi.setSnapshot(payload);
+          };
+          patchTask({ title: "Latest before reveal" });
+          view("dashboard");
+          await frame();
+          const first = { view: root.dataset.view, title: title("1"),
+            cards: board.querySelectorAll("[data-board-task-id]").length };
+          const railBefore = rail.querySelector('[data-board-task-id="1"]');
+          const other = card("2");
+          const column = other.closest("[data-board-column-id]");
+          other.focus();
+          patchTask({ title: "Visible update" });
+          const update = { title: title("1"), keepsOther: card("2") === other,
+            keepsColumn: card("2").closest("[data-board-column-id]") === column,
+            keepsFocus: document.activeElement === other,
+            hiddenRailChanged: rail.querySelector('[data-board-task-id="1"]') !== railBefore };
+          view("chat");
+          patchTask({ title: "First hidden update" });
+          patchTask({ title: "Second hidden update" });
+          const boardTitleWhileHidden = title("1");
+          view("dashboard");
+          await frame();
+          const afterHidden = { title: title("1"), keepsOther: card("2") === other };
+          patchTask({ workflowStatus: "testing" });
+          const afterMove = { status: card("1").querySelector("[data-workflow-status]").dataset.workflowStatus,
+            cards: board.querySelectorAll("[data-board-task-id]").length };
+          return { initial, first, update, boardTitleWhileHidden, afterHidden, afterMove };
+        }, { tasks, workspaces });
+        assert.equal(evidence.initial.view, "chat");
+        assert.equal(evidence.initial.boardCards, 0);
+        assert.equal(evidence.initial.railCards, evidence.initial.surface === "mobile" ? 0 : 3);
+        assert.deepEqual(evidence.first, { view: "dashboard", title: "Latest before reveal", cards: 6 });
+        assert.deepEqual(evidence.update, { title: "Visible update", keepsOther: true, keepsColumn: true,
+          keepsFocus: true, hiddenRailChanged: false });
+        assert.equal(evidence.boardTitleWhileHidden, "Visible update");
+        assert.deepEqual(evidence.afterHidden, { title: "Second hidden update", keepsOther: true });
+        assert.deepEqual(evidence.afterMove, { status: "testing", cards: 6 });
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 async function setBoard(page, boardWorkspaces = workspaces) {
   await page.evaluate(({ tasks, workspaces }) => {
     document.documentElement.dataset.view = "dashboard";
