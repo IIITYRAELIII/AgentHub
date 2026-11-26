@@ -178,6 +178,11 @@ to truncate or infer an annotation source.
 
 ## Invariants
 
+- Collapsed long Inter-Stream reports activate only complete Task links in the
+  existing bounded preview. Other text stays literal, including link-shaped
+  code and truncated tokens. The full body renders on disclosure, and message
+  copy uses the original full text.
+
 - Copying a selected ordered list inside one message preserves its visible
   ordinals in plain text, including a non-one start, selected item values,
   nesting and selected line breaks. Partial selection includes only the selected

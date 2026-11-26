@@ -7326,11 +7326,15 @@ function appendLocalResourceOverflow(target, link, targetLink, name) {
   target.append(control);
 }
 
-function markdownLink(raw, fileContext = currentFileLinkContext()) {
+function markdownLinkValue(raw) {
   const source = String(raw ?? "").trim();
-  const value = source.startsWith("<") && source.endsWith(">")
+  return source.startsWith("<") && source.endsWith(">")
     ? source.slice(1, -1).trim()
     : source;
+}
+
+function markdownLink(raw, fileContext = currentFileLinkContext()) {
+  const value = markdownLinkValue(raw);
   const taskReferenceLink = TaskReferences.link(value);
   if (taskReferenceLink) return taskReferenceLink;
   const imageLink = projectedImageLink(value, fileContext.attachments);
@@ -7375,6 +7379,32 @@ function codexFileCitation(raw) {
   const name = path.replaceAll("\\", "/").split("/").filter(Boolean).at(-1) || "Файл";
   const location = [attributes.sheet, attributes.range].filter(Boolean).join(" · ");
   return { path, label: location ? `${name} · ${location}` : name };
+}
+
+function appendMarkdownLinkToken(target, token, resolveLink) {
+  const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
+  const destination = parts?.[2] ?? "";
+  const title = destination.endsWith('"')
+    ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
+    : null;
+  const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
+  const targetLink = parts && resolveLink(linkDestination);
+  if (!targetLink) {
+    target.append(document.createTextNode(token));
+    return;
+  }
+  const link = el("a", {
+    href: targetLink.href,
+    target: targetLink.taskId ? null : "_blank",
+    rel: targetLink.taskId ? null : "noopener noreferrer",
+    text: parts[1],
+    title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
+  });
+  if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
+  if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
+  if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
+  target.append(link);
+  appendLocalResourceOverflow(target, link, targetLink, parts[1]);
 }
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
@@ -7432,33 +7462,55 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
       appendInlineMarkdown(emphasis, token.slice(1, -1), fileContext);
       target.append(emphasis);
     } else {
-      const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
-      const destination = parts?.[2] ?? "";
-      const title = destination.endsWith('"')
-        ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
-        : null;
-      const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
-      const targetLink = markdownLink(linkDestination, fileContext);
-      if (targetLink) {
-        const link = el("a", {
-          href: targetLink.href,
-          target: targetLink.taskId ? null : "_blank",
-          rel: targetLink.taskId ? null : "noopener noreferrer",
-          text: parts[1],
-          title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
-        });
-        if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
-        if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
-        if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
-        target.append(link);
-        appendLocalResourceOverflow(target, link, targetLink, parts[1]);
-      } else {
-        target.append(document.createTextNode(token));
-      }
+      appendMarkdownLinkToken(target, token, value => markdownLink(value, fileContext));
     }
     cursor = match.index + token.length;
   }
   target.append(document.createTextNode(text.slice(cursor)));
+}
+
+function appendReportPreviewLine(target, line) {
+  let cursor = 0;
+  for (const { index, token } of MessageView.inlineMarkdownTokens(line)) {
+    const before = line.slice(0, index);
+    if ((before.match(/\\+$/u)?.[0].length ?? 0) % 2) continue;
+    if (token.startsWith("*")) {
+      const width = token.startsWith("**") ? 2 : 1;
+      target.append(line.slice(cursor, index + width));
+      appendReportPreviewLine(target, token.slice(width, -width));
+      target.append(token.slice(-width));
+    } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
+      target.append(line.slice(cursor, index));
+      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+    } else {
+      continue;
+    }
+    cursor = index + token.length;
+  }
+  target.append(line.slice(cursor));
+}
+
+function renderDeferredMessagePreview(target, source, message) {
+  const preview = el("p", { class: "msg-deferred-preview" });
+  if (message.kind !== "interstream" || !/agent-hub:\/\/task\//iu.test(source)) {
+    preview.textContent = source;
+  } else {
+    let fence = null;
+    const lines = source.split(/(\r\n?|\n)/u);
+    for (let index = 0; index < lines.length; index += 2) {
+      if (index) preview.append(lines[index - 1]);
+      const line = lines[index];
+      if (fence) {
+        preview.append(line);
+        if (MessageView.markdownFenceEnd(line, fence)) fence = null;
+      } else if ((fence = MessageView.markdownFenceStart(line))) {
+        preview.append(line);
+      } else {
+        appendReportPreviewLine(preview, line);
+      }
+    }
+  }
+  target.append(preview);
 }
 
 function markdownTableCells(line) {
@@ -8166,10 +8218,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     body.dataset.deferredMessageBody = "";
     configureDeferredUserMessageBody(body, {
       expanded: Boolean(message.id && expandedUserMessageIds.has(message.id)),
-      renderPreview: (target) => target.append(el("p", {
-        class: "msg-deferred-preview",
-        text: deferredPreview,
-      })),
+      renderPreview: (target) => renderDeferredMessagePreview(target, deferredPreview, message),
       renderFull: renderBody,
     });
   } else renderBody(body);
