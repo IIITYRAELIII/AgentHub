@@ -1140,6 +1140,7 @@ export class HubMcpService {
   }
 
   async #submitTaskOperation(context, toolName, args, invoke) {
+    if (toolName === TASK_COMPLETE_BATCH) await this.#startupReconciliation;
     const requestId = requiredText(args.request_id, "request id", 200);
     const existing = this.workspaceCatalog.mcpOperation(requestId);
     if (toolName === TASK_COMPLETE_BATCH) context = this.#batchReceiptContext(context, args, existing);
@@ -1268,7 +1269,6 @@ export class HubMcpService {
     if (name === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
       args = { ...args, request_id: randomUUID() };
     }
-    if (name === TASK_COMPLETE_BATCH) await this.#startupReconciliation;
     return this.#submitTaskOperation(context, name, args, onAdmission => this.call(name, args, { onAdmission }));
   }
 
@@ -1307,23 +1307,21 @@ export class HubMcpService {
       return { ...receipt, result: withArchiveCleanupInstruction(receipt.result) };
     }
     await this.#startupReconciliation;
-    let context = this.#authorize(args.context_token);
+    const context = this.#authorize(args.context_token);
     const toolName = String(name ?? "");
     if (toolName === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
       args = { ...args, request_id: randomUUID() };
-    }
-    if (toolName === TASK_COMPLETE_BATCH) {
-      const requestId = requiredText(args.request_id, "request id", 200);
-      context = this.#batchReceiptContext(context, args, this.workspaceCatalog.mcpOperation(requestId));
     }
     if (MUTATING_TOOLS.has(toolName)) {
       // Check the durable successor envelope before occupying its request ID.
       if (toolName === "hub_task_claim" && args.forward_custody_request_id && !this.workspaceCatalog.mcpOperation(args.request_id)) {
         this.#claimCustodySuccessor(context, args);
       }
-      const operation = (admissionReceipt) => this.#dispatch({ ...context, admissionReceipt }, toolName, args);
+      const receiptContext = toolName === TASK_COMPLETE_BATCH
+        ? this.#batchReceiptContext(context, args) : context;
+      const operation = (admissionReceipt) => this.#dispatch({ ...receiptContext, admissionReceipt }, toolName, args);
 
-      const result = await this.#mutate(context, toolName, args, operation, { onAdmission });
+      const result = await this.#mutate(receiptContext, toolName, args, operation, { onAdmission });
       return ["hub_task_complete", "hub_task_operation_reconcile"].includes(toolName)
         ? withArchiveCleanupInstruction(result) : result;
     }
@@ -2431,7 +2429,8 @@ export class HubMcpService {
     return compactCompleteResult(result);
   }
 
-  #batchReceiptContext(context, args, receipt) {
+  #batchReceiptContext(context, args,
+    receipt = this.workspaceCatalog.mcpOperation(requiredText(args.request_id, "request id", 200))) {
     // A new provider Thread in the same Stream can resume the exact batch.
     // Keep the original receipt's audit identity on its deterministic children.
     if (receipt?.toolName === TASK_COMPLETE_BATCH && receipt.workspaceId === context.workspaceId

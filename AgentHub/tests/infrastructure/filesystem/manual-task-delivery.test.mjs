@@ -1559,7 +1559,9 @@ test("batch Complete retains the original across process exits at Done, preview 
     };
     try {
       const args = { ...batch, context_token: hub.contextToken({ provider: "codex", threadId }) };
-      await hub.call("hub_task_get", { context_token: args.context_token, task_id: batch.task_ids[0] });
+      if (stage === "preview") {
+        await hub.call("hub_task_get", { context_token: args.context_token, task_id: batch.task_ids[0] });
+      }
       await hub.submitTaskOperation("hub_task_complete_batch", args);
       const result = await hub.joinSubmittedTaskOperation(args);
       writeSync(1, JSON.stringify(result));
