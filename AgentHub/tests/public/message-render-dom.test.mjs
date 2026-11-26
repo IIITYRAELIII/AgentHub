@@ -9,7 +9,9 @@ import { codexAssistantResponseProjection } from "../../src/domain/codex-respons
 import { claudeTranscriptHistory } from "../../src/application/task-history.mjs";
 import { PreTurnInstructionStore } from "../../src/infrastructure/persistence/pre-turn-instruction-store.mjs";
 import { fileURLToPath } from "node:url";
-import { codexTraceEntry } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { codexTraceEntry, parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
+import { row, message, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
 
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
@@ -23,6 +25,14 @@ const TEST_THEME_CATALOG = JSON.stringify([{
 }]);
 
 let browser;
+
+function isUnservedRuntimeProbe(message) {
+  const url = message.location().url;
+  if (message.type() !== "error" || !message.text().includes("404 (Not Found)") || !URL.canParse(url)) return false;
+  const { origin, pathname } = new URL(url);
+  // These routed DOM fixtures supply assets and message data, with no health or SSE service.
+  return origin === "http://127.0.0.1" && (pathname === "/health" || pathname === "/events");
+}
 
 function webAssetContentType(pathname) {
   if (/\.css$/u.test(pathname)) return "text/css; charset=utf-8";
@@ -152,8 +162,7 @@ test("rollout citation controls survive SQLite, Desktop history and cold mobile 
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
       page.on("console", message => {
-        if (message.text().includes("404 (Not Found)")
-          && ["http://127.0.0.1/health", "http://127.0.0.1/events"].includes(message.location().url)) return;
+        if (isUnservedRuntimeProbe(message)) return;
         if (["error", "warning"].includes(message.type())) errors.push(message.text());
       });
       try {
@@ -216,8 +225,7 @@ test("positioned annotations interleave four nonsorted answers through stream hi
     page.setDefaultTimeout(3000);
     page.on('pageerror',e=>diagnostics.push(e.message));
     page.on('console',m=>{
-      if(m.type()==='error' && m.text().includes('404 (Not Found)')
-        && ['http://127.0.0.1/health','http://127.0.0.1/events'].includes(m.location().url)) return;
+      if(isUnservedRuntimeProbe(m)) return;
       if(['error','warning'].includes(m.type())) diagnostics.push(m.text());
     });
     try {
@@ -280,15 +288,94 @@ test("positioned annotations interleave four nonsorted answers through stream hi
   }
 });
 
+test("4+1+1 batches keep unique links and an intact list through live, final and reload", { timeout: 45_000 }, async () => {
+  const provider = "codex";
+  const threadId = "thread-1";
+  const users = [4, 1, 1].map((count, batch) => row("response_item", {
+    type: "message", role: "user", id: `user-${batch}`,
+    internal_chat_message_metadata_passthrough: { turn_id: turnId },
+    content: [{ type: "input_text", text: `<response-annotations>${JSON.stringify(Array.from({ length: count },
+      (_, index) => ({ text: `Selection ${batch + 1}.${index + 1}`, annotation: index ? "" : `Batch ${batch + 1} note` })))
+    }</response-annotations>\n<user-request>Batch ${batch + 1}</user-request>` }],
+  })).join("");
+  const raw = [1, 2, 3, 4, 1, 1].map((index, offset) =>
+    `${offset < 5 ? "- " : ""}:agent-annotation{index="${index}"} Answer ${offset + 1}`)
+    .join("\n") + '\n\n```text\n:agent-annotation{index="4"}\n```';
+  const [turn] = codexRolloutHistory(parseCodexRolloutActivity(start() + users + message("batch-answer", "final_answer", raw)
+    + row("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: raw })));
+  const messages = turn.messages.map(item => ({ ...item, id: item.itemId, provider, threadId, turnId }));
+  const sources = messages.filter(item => item.role === "user");
+  const answer = { ...messages.find(item => item.role === "agent"), id: "batch-answer" };
+  assert.equal(sources.length, 3);
+  assert.deepEqual(sources.map(item => item.responseAnnotations.length), [4, 1, 1]);
+  assert.equal(answer.responseAnnotationReferences[0].target.unresolved, true);
+
+  const legacyText = Array.from({ length: 4 }, (_, i) => `- \nЦитата ${i + 1}\nAnswer ${i + 1}`)
+    .join("\n") + '\n- Answer 5\nAnswer 6\n\n```text\n:agent-annotation{index="4"}\n```';
+  const legacy = { ...answer, text: legacyText, responseAnnotationReferences: Array.from({ length: 4 }, (_, i) => {
+    const label = `Цитата ${i + 1}`;
+    const start = legacyText.indexOf(label);
+    return { index: i + 1, position: { start, end: start + label.length },
+      target: { itemId: sources[2].itemId, origin: "native-item" } };
+  }) };
+
+  for (const width of [1280, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: 860 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const showChat = () => page.evaluate(() => window.AgentHub.showSelectedTask());
+    const assertVisible = async (body) => {
+      assert.deepEqual(await body.locator("ul > li").evaluateAll(items => items.map(item =>
+        item.textContent.match(/Answer [1-5]/u)?.[0])), ["Answer 1", "Answer 2", "Answer 3", "Answer 4", "Answer 5"]);
+      assert.equal(await body.locator("ul").count(), 1);
+      assert.deepEqual(await body.locator("button[data-response-citation-index]").evaluateAll(buttons =>
+        buttons.map(button => button.dataset.responseCitationIndex)), ["2", "3", "4"]);
+      assert.equal(await body.locator(".msg-response-citation.is-fallback").count(), 1);
+      assert.equal(await body.locator(".msg-response-citation.is-fallback").evaluate(node => getComputedStyle(node).borderTopWidth), "0px");
+      const text = await body.textContent();
+      assert.match(text, /Answer 6/u);
+      assert.match(text, /Selection 1\.2/u);
+      assert.doesNotMatch(text, /Batch [23] note/u);
+      assert.doesNotMatch(text, /(^|\n)\s*-\s*($|\n)/u);
+      assert.match(await body.locator("pre").textContent(), /:agent-annotation\{index="4"\}/u);
+    };
+    try {
+      await openWebApp(page);
+      await seedMessages(page, sources, { running: true });
+      if (width === 390) await showChat();
+      await page.evaluate(value => window.AgentHub.setLive("task-1", { ...value, id: undefined, responsePhase: "final" }), answer);
+      await assertVisible(page.locator("[data-live-body]"));
+
+      await page.evaluate(() => window.AgentHub.setLive("task-1", null));
+      await seedMessages(page, [...sources, answer]);
+      if (width === 390) await showChat();
+      const body = page.locator('[data-message-id="batch-answer"] .msg-body');
+      await assertVisible(body);
+      await body.locator('button[data-response-citation-index="2"]').click();
+      await page.locator(`[data-message-id="${sources[0].itemId}"] [data-response-annotation-index="2"].is-citation-target`).waitFor();
+
+      await page.reload();
+      await seedMessages(page, JSON.parse(JSON.stringify([...sources, legacy])));
+      if (width === 390) await showChat();
+      await assertVisible(body);
+      assert.equal(await page.title(), "Agent Hub");
+      assert.equal(page.url(), "http://127.0.0.1/");
+      assert.deepEqual(errors, []);
+      if (process.env.AGENT_HUB_QA_SCREENSHOT) {
+        await body.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: `${process.env.AGENT_HUB_QA_SCREENSHOT}-citation-batches-${width}.png` });
+      }
+    } finally { await page.close(); }
+  }
+});
+
 test("generic annotation aliases render one exact source link for each provider on desktop and mobile", {timeout:30000}, async()=>{
   for(const width of [1366,390]) for(const provider of ['codex','claude']) {
     const page=await browser.newPage({viewport:{width,height:850}}); const diagnostics=[];
     page.setDefaultTimeout(3000);
     page.on('pageerror',e=>diagnostics.push(e.message));
     page.on('console',m=>{
-      // This existing routed harness has no runtime health/SSE server.
-      if(m.type()==='error' && m.text().includes('404 (Not Found)')
-        && ['http://127.0.0.1/health','http://127.0.0.1/events'].includes(m.location().url)) return;
+      if(isUnservedRuntimeProbe(m)) return;
       if(['error','warning'].includes(m.type())) diagnostics.push({text:m.text(),location:m.location()});
     });
     try {
@@ -504,9 +591,7 @@ test("Markdown details safely render historical and new messages with native dis
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
-    // The routed DOM fixture intentionally has no runtime health/SSE server.
-    if (message.text().includes("404 (Not Found)")
-      && ["http://127.0.0.1/health", "http://127.0.0.1/events"].includes(message.location().url)) return;
+    if (isUnservedRuntimeProbe(message)) return;
     if (["error", "warning"].includes(message.type())) errors.push(`${message.text()} ${message.location().url}`);
   });
   try {
@@ -976,7 +1061,9 @@ test("active quote binds native reasoning before response item and survives draf
       await page.evaluate(live=>{
         window.__quoteLive=live;window.__quoteSends=[];
         window.AgentHub.on('message:send',detail=>window.__quoteSends.push(detail));
-        window.AgentHub.on('history:trace-page',({identity,tracePage,resolve})=>{window.__nativeQuoteRequest={identity,tracePage};window.__nativeQuoteResolve=resolve;});
+        window.__removeNativeQuoteListener=window.AgentHub.on('history:trace-page',({identity,tracePage,resolve})=>{
+          window.__nativeQuoteRequest={identity,tracePage};window.__nativeQuoteResolve=resolve;
+        });
         window.AgentHub.setLive('task-1',live);
       },live);
       await page.locator('[data-live-trace] .turn-trace-reasoning').waitFor();
@@ -989,6 +1076,8 @@ test("active quote binds native reasoning before response item and survives draf
       assert.equal(await page.evaluate(()=>typeof window.__nativeQuoteResolve),'function');
       await page.evaluate(()=>{
         window.AgentHub.setLive('task-1',{...window.__quoteLive,itemId:'later-answer-item',text:'Later answer',activityGroups:[...window.__quoteLive.activityGroups,{id:'reasoning:next',sourceItemId:'next',reasoning:'Next stage',activities:[]}]});
+        window.AgentHub.setMessages('task-1',[{...window.__quoteLive,id:'completed-overlap',role:'agent',
+          itemId:'final-answer-item',text:'Completed'}]);
         window.__nativeQuoteResolve({groups:window.__quoteLive.activityGroups});
       });
       assert.equal(await page.evaluate(()=>window.__nativeQuotePending),true);
@@ -1008,6 +1097,29 @@ test("active quote binds native reasoning before response item and survives draf
       const user={id:'quoted-user',role:'user',provider:'codex',threadId:'thread-1',turnId:'next-turn',itemId:'user-item',text:'Check',responseAnnotations:[{text:annotation.quote,annotation:annotation.annotation,source:annotation.source}]};
       const projection=codexAssistantResponseProjection(':codex-annotation{index="1"} Verified');
       const answer={id:'linked-answer',role:'agent',provider:'codex',threadId:'thread-1',turnId:'next-turn',itemId:'answer-item',...projection};
+      await page.evaluate(({source,user,answer,group})=>{
+        const preview={...group,reasoning:'Current **exact**'};
+        window.AgentHub.setLive('task-1',{...window.__quoteLive,itemId:'later-answer-item',activityGroups:[preview]});
+        window.AgentHub.setMessages('task-1',[{...source,itemId:'final-answer-item',activityGroups:[preview]},user,answer]);
+        window.__removeNativeQuoteListener();
+        window.__navigationReads=[];
+        window.AgentHub.on('history:trace-page',({tracePage,resolve})=>{
+          window.__navigationReads.push(tracePage);resolve({groups:[group]});
+        });
+      },{source,user,answer,group});
+      const sourceLink=page.locator('[data-message-id="quoted-user"] [data-response-annotation-source]');
+      await sourceLink.click();
+      const overlapHighlight=page.locator('[data-message-id="completed-source"] .msg-source-citation-highlight');
+      await overlapHighlight.first().waitFor();
+      assert.equal((await overlapHighlight.allTextContents()).join(''),annotation.quote);
+      assert.deepEqual(await page.evaluate(()=>window.__navigationReads),[{turnId:'quote-turn',groupId:group.id}]);
+      const ambiguous=await page.evaluate(({source,user,answer,group})=>{
+        window.AgentHub.setMessages('task-1',[{...source,itemId:'final-answer-item',
+          activityGroups:[{...group,reasoning:'Different rendered group'}]},user,answer]);
+        return focusResponseCitationSource(document.querySelector('[data-message-id="quoted-user"] [data-response-annotation-source]'));
+      },{source,user,answer,group});
+      assert.equal(ambiguous,false);
+      assert.equal(await page.evaluate(()=>window.__navigationReads.length),1);
       await page.reload();await page.waitForFunction(()=>window.AgentHub);
       await seedMessages(page,[source,user,answer]);if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());
       await page.evaluate(group=>window.AgentHub.on('history:trace-page',({resolve})=>resolve({groups:[group]})),group);
@@ -1060,6 +1172,39 @@ test("active quote refuses missing foreign changed and mismatched sources with b
     assert.ok(spans.every(x=>x.outcome==='failed'));
     assert.doesNotMatch(JSON.stringify(results.events),/Private selected|Changed private|dependency details/u);
   } finally {await page.close();}
+});
+
+test("clicking a retained live trace quote shows refusal when the native group is gone", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-missing-native-quote-"));
+  const file = path.join(directory, "rollout.jsonl");
+  const page = await browser.newPage({ viewport: { width: 1366, height: 850 } });
+  try {
+    await writeFile(file, JSON.stringify({ type: "session_meta", payload: { id: "01a0ea85-db2c-7bd3-bfad-2634824c6069" } }) + "\n");
+    await openWebApp(page);
+    await seedMessages(page, [], { running: true, status: "running" });
+    await page.exposeFunction("readMissingNativeGroup", request => readCodexTracePageInWorker(file, request));
+    await page.evaluate(() => {
+      window.AgentHub.on("history:trace-page", ({ tracePage, resolve, reject }) =>
+        window.readMissingNativeGroup(tracePage).then(resolve, reject));
+      window.AgentHub.setLive("task-1", { provider: "codex", threadId: "thread-1", turnId: "old-turn",
+        itemId: null, activityGroups: [{ id: "reasoning:native-item", sourceItemId: "native-item",
+          reasoning: "Previously visible native fragment.", activities: [] }] });
+    });
+    const surface = page.locator("[data-live-trace] .turn-trace-reasoning");
+    await surface.scrollIntoViewIfNeeded();
+    await surface.evaluate(node => {
+      const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, 0, node.textContent.length);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+    });
+    await surface.click({ button: "right", position: { x: 10, y: 8 } });
+    await page.locator('[data-action="annotate-selection"]').click();
+    await page.getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true }).waitFor();
+    assert.equal(await page.locator("[data-annotations] .annotation-quote").count(), 0);
+  } finally {
+    await page.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("managed quote survives persistence, receipt absence, API, UI reload and history reopen", { timeout: 40_000 }, async () => {
@@ -1124,8 +1269,7 @@ test("managed quote survives persistence, receipt absence, API, UI reload and hi
       const errors = [];
       page.on("pageerror", (error) => errors.push(error.message));
       page.on("console", (message) => {
-        if (message.text().includes("404 (Not Found)")
-          && ["http://127.0.0.1/health", "http://127.0.0.1/events"].includes(message.location().url)) return;
+        if (isUnservedRuntimeProbe(message)) return;
         if (["error", "warning"].includes(message.type())) errors.push(message.text());
       });
       try {

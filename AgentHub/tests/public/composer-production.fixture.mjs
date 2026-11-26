@@ -206,18 +206,21 @@ async function openFixture(page, {
   chunkedUpload = false,
   attachmentStorageOpenFailure = false,
   surface = "vscode",
+  localWeb = false,
   directTransport = false,
   webAppRoot = WEB_APP_ROOT,
   assetOverrides = {},
   initialHash = "",
   themeRegistry = null,
   followSelection = false,
+  tracePageReader = null,
 } = {}) {
   const diagnostics = [];
   page.on("pageerror", (error) => diagnostics.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") diagnostics.push(message.text());
   });
+  if (tracePageReader) await page.exposeFunction("__fixtureTracePageReader", tracePageReader);
   await page.addInitScript(({
     initialSnapshot, initialHistory, initialDrafts, authorityAvailable, holdAuthority, attachmentOpenFailure,
     transportSurface, direct, followSelection,
@@ -384,6 +387,14 @@ async function openFixture(page, {
               : { ...fixture.snapshot, selectionChanged };
           }
         }
+        else if (message.action === "task-history" && message.params.tracePage
+          && typeof window.__fixtureTracePageReader === "function") {
+          void window.__fixtureTracePageReader(message.params).then(
+            result => respond({ id: message.id, result }),
+            failure => respond({ id: message.id, ok: false, error: String(failure?.message ?? failure) }),
+          );
+          return;
+        }
         else if (message.action === "open-task" || message.action === "task-history") {
           const streamId = message.params.streamId
             || fixture.snapshot.tasks.find((entry) => entry.provider === message.params.provider
@@ -462,10 +473,15 @@ async function openFixture(page, {
     transportSurface: surface, direct: directTransport, followSelection,
   });
   const uploads = new Map();
+  const origin = localWeb ? "http://127.0.0.1" : "http://agent-hub.test";
   await page.route("**/*", async (route) => {
     const requestUrl = new URL(route.request().url());
-    if (requestUrl.hostname !== "agent-hub.test") {
+    if (requestUrl.origin !== origin) {
       await route.abort();
+      return;
+    }
+    if (localWeb && requestUrl.pathname === "/api/local-session") {
+      await route.fulfill({ status: 204 });
       return;
     }
     if (requestUrl.pathname === "/api/attachment-upload") {
@@ -607,7 +623,7 @@ async function openFixture(page, {
       await route.fulfill({ status: 404, body: "Not found" });
     }
   });
-  await page.goto(`http://agent-hub.test/${initialHash}`, { waitUntil: "load" });
+  await page.goto(`${origin}/${initialHash}`, { waitUntil: "load" });
   if (expectedTaskId) {
     try {
       await page.waitForFunction((taskId) => document.querySelector(`[data-stream-task-id='${taskId}']`), expectedTaskId, {

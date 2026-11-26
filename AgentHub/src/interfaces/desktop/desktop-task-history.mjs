@@ -1,8 +1,8 @@
 import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   displayUserPrompt,
-  EMPTY_TURN_COMPLETION_TEXT,
   exactTurnReceiptBindings,
   isEmptyTurnCompletionPlaceholder,
   responseAnnotationDetails,
@@ -11,7 +11,7 @@ import {
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
 import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
-import { normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
+import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
   canonicalizeUserMessages,
   mergedUserMessageSnapshotAuthority,
@@ -19,7 +19,6 @@ import {
   userMessageSnapshotAuthority,
 } from "../../domain/canonical-user-messages.mjs";
 import {
-  CODEX_AUTO_COMPACTION_TURN_ID_PREFIX,
   isCodexAutoCompactionTurnId,
 } from "../../domain/codex-internal-turn.mjs";
 import {
@@ -32,11 +31,14 @@ import {
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
+import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { taskRunIsActive } from "../../domain/task-runs.mjs";
 import { isLegacyCodexContextProbeTurn } from "../../domain/legacy-codex-context-probe.mjs";
 import { withDurableMessageMetadata } from "../../domain/stream-message-pin.mjs";
+import { codexVisualizationIdentity } from "../../domain/codex-visualization-reference.mjs";
 
 const MAX_CACHED_HISTORIES = 12;
+const HISTORY_VERSION_LENGTH = 22;
 const MAX_CACHED_TURNS_PER_HISTORY = 40;
 
 function coalesceInterstreamRootAlias(messages, turn) {
@@ -381,6 +383,7 @@ export function createDesktopTaskHistoryFactory({
   interstreamOriginForClientMessage = () => null,
   attachmentImporter = async () => [],
   responseBudget,
+  commandTrace,
   warn = () => {},
 }) {
   const refreshes = new Map();
@@ -413,9 +416,9 @@ export function createDesktopTaskHistoryFactory({
     }
   }
 
-  async function hydrateHistory(history) {
+  async function hydrateHistory(history, cachedAttachments) {
     const result = structuredClone(Array.isArray(history) ? history : []);
-    await Promise.all(result.flatMap((item) => (
+    await Promise.all(result.flatMap((item, index) => (
       (Array.isArray(item.messages) ? item.messages : [])
         .filter((message) => (
           ["user", "agent"].includes(String(message?.role ?? ""))
@@ -424,7 +427,9 @@ export function createDesktopTaskHistoryFactory({
           && !(Array.isArray(message.attachments) && message.attachments.length)
         ))
         .map(async (message) => {
-          const imported = await attachmentImporter(message.attachmentSources);
+          const cached = cachedAttachments?.[index]?.messages?.find(previous =>
+            previous.attachments?.length && isDeepStrictEqual(previous.attachmentSources, message.attachmentSources));
+          const imported = cached ? structuredClone(cached.attachments) : await attachmentImporter(message.attachmentSources);
           if (imported.length) message.attachments = imported;
         })
     )));
@@ -510,14 +515,18 @@ export function createDesktopTaskHistoryFactory({
       .finally(() => { catalogRefresh = null; });
   }
 
-  return async function desktopTaskHistory(params) {
+  return async function desktopTaskHistory(params, context) {
+    const exactTraceStarted = params.tracePage?.groupId ? performance.now() : null;
+    const timing = context?.historyTiming;
+    const sync = (stage, operation) => timing ? timing.sync(stage, operation) : operation();
+    const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
     const provider = String(params.provider ?? selection.activeProvider()).trim();
     const selectedStreamId = String(params.streamId ?? "").trim();
     const selectedThreadId = String(params.threadId ?? selection.threadId() ?? "").trim();
     if (!["codex", "claude"].includes(provider) || !selectedThreadId) {
       throw new Error("Укажите корректный поток");
     }
-    const limit = Math.max(1, Math.min(Number(params.limit) || 10, 20));
+    const limit = Math.max(1, Math.min(Number(params.limit) || 10, 30));
 
     // Opening a chat must be a local operation. App Server discovery can take
     // tens of seconds when a provider is stuck, while SQLite/taskCatalog is
@@ -525,7 +534,7 @@ export function createDesktopTaskHistoryFactory({
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
       : await catalog.refresh();
-    scheduleCatalogRefresh();
+    if (!params.visualization) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
       ? catalog.threadsForStream(selectedStreamId)
@@ -561,15 +570,43 @@ export function createDesktopTaskHistoryFactory({
       taskTitle: binding.taskTitle,
       chatId: binding.chatId,
     })) : [binding];
+    if (params.visualization) {
+      const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });
+      const source = threadBindings.find((thread) => thread.provider === provider && thread.threadId === selectedThreadId);
+      if (!identity) return { html: null };
+      const response = { ...identity, provider, streamId: binding.streamId };
+      if (provider !== "codex" || !selectedStreamId || !source
+        || typeof historyReader.readVisualization !== "function") return { ...response, html: null };
+      const turn = await historyReader.readTurn?.({ provider, threadId: selectedThreadId, turnId: identity.turnId });
+      const html = await historyReader.readVisualization(identity, turn?.startedAt);
+      const result = { ...response, html };
+      return Buffer.byteLength(JSON.stringify(result)) <= (params.maxResponseBytes ?? 3_500_000)
+        ? result : { ...response, html: null };
+    }
     const historySources = new Map();
     if (params.tracePage) {
       const source = threadBindings.find((thread) => thread.provider === provider
         && thread.threadId === selectedThreadId);
       if (!source) throw new Error("Trace Thread does not belong to the Stream");
-      return { provider, threadId: selectedThreadId,
-        tracePage: await historyReader.refresh(source, { tracePage: params.tracePage }) };
+      const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
+        ? params.clientTraceId : context?.commandId;
+      const traceTiming = exactTraceStarted !== null && commandId && commandTrace
+        ? (stage, outcome, monotonicDurationMs) => commandTrace.recordBestEffort({
+          commandId, transport: context?.source ?? "desktop-control",
+          stage, outcome, monotonicDurationMs, metadata: { action: "task-history" },
+        })
+        : undefined;
+      traceTiming?.("trace-history-binding", "succeeded", performance.now() - exactTraceStarted);
+      const tracePage = await historyReader.refresh(source, {
+        tracePage: params.tracePage, ...(traceTiming ? { traceTiming } : {}),
+      });
+      const presentationStarted = performance.now();
+      const groups = tracePage.groups.map(assistantTraceAnnotationPresentation);
+      traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
+      return { provider, threadId: selectedThreadId, tracePage: { ...tracePage, groups } };
     }
     const history = [];
+    const deferProviderRefresh = params.coldHistory === true && params.before == null;
     let sourceRefreshFailed = false;
     const currentThreadBinding = threadBindings.find((threadBinding) => (
       threadBinding.provider === binding.provider && threadBinding.threadId === binding.threadId
@@ -580,37 +617,34 @@ export function createDesktopTaskHistoryFactory({
       throw new Error("Invalid subagent recovery turn IDs");
     }
     if (params.refreshSource === true || repairSubagentTurnIds.length) {
-      sourceRefreshFailed = await scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds }) === false;
+      sourceRefreshFailed = await measure("history-provider-refresh",
+        () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds })) === false;
     }
     const pagedHistory = typeof historyReader.readPage === "function"
-      ? await historyReader.readPage(threadBindings, {
+      ? await measure("history-local-read", () => historyReader.readPage(threadBindings, {
+        timing,
         before: params.before,
         limit,
-        hiddenProvider: "codex",
-        hiddenTurnIdPrefixes: [CODEX_AUTO_COMPACTION_TURN_ID_PREFIX],
-        emptyCompletionText: EMPTY_TURN_COMPLETION_TEXT,
-      })
+        ...CHAT_HISTORY_VISIBILITY,
+      }))
       : null;
     if (pagedHistory) {
-      for (const source of pagedHistory.items) {
-        const key = `${source.provider}:${source.threadId}`;
-        const id = String(source.turn?.id ?? "").trim();
-        const providerTurn = readCachedTurn(providerHistories, key, id);
-        const hydratedTurn = readCachedTurn(hydratedHistories, key, id);
-        let item = mergeCachedTaskHistory(
-          providerTurn ? [providerTurn] : [],
-          [source.turn],
-        )[0];
-        item = mergeCachedTaskHistory(
-          hydratedTurn ? [hydratedTurn] : [],
-          [item],
-        )[0];
-        if (!(await visibleProviderHistory(source.provider, [item],
-          (turn) => noteLegacyProbe(source, turn))).length) continue;
-        history.push(item);
-        historySources.set(item, { key, provider: source.provider, threadId: source.threadId });
-      }
-      scheduleRefresh(currentThreadBinding);
+      await measure("history-merge-visible-turns", async () => {
+        for (const source of pagedHistory.items) {
+          const key = `${source.provider}:${source.threadId}`;
+          const id = String(source.turn?.id ?? "").trim();
+          const providerTurn = readCachedTurn(providerHistories, key, id);
+          const item = mergeCachedTaskHistory(
+            providerTurn ? [providerTurn] : [],
+            [source.turn],
+          )[0];
+          if (!(await visibleProviderHistory(source.provider, [item],
+            (turn) => noteLegacyProbe(source, turn))).length) continue;
+          history.push(item);
+          historySources.set(item, { key, provider: source.provider, threadId: source.threadId });
+        }
+      });
+      if (!deferProviderRefresh) scheduleRefresh(currentThreadBinding);
     } else for (const threadBinding of threadBindings) {
       const key = `${threadBinding.provider}:${threadBinding.threadId}`;
       const currentThread = threadBinding.provider === binding.provider
@@ -629,7 +663,7 @@ export function createDesktopTaskHistoryFactory({
       );
       threadHistory = await visibleProviderHistory(threadBinding.provider, threadHistory,
         (turn) => noteLegacyProbe(threadBinding, turn));
-      if (currentThread) scheduleRefresh(threadBinding);
+      if (currentThread && !deferProviderRefresh) scheduleRefresh(threadBinding);
       for (const item of threadHistory) {
         history.push(item);
         historySources.set(item, {
@@ -767,12 +801,17 @@ export function createDesktopTaskHistoryFactory({
       rawPage = orderedHistory.slice(start, end);
     }
     const pageSources = rawPage.map((item) => historySources.get(item));
-    const page = await hydrateHistory(rawPage);
+    // SQL already supplies these turns. The previous hydration can supply
+    // imported attachments, but replaying its messages would duplicate legacy requests.
+    const cachedAttachments = pagedHistory ? rawPage.map((item, index) =>
+      item.messages?.some(message => message.attachmentSources?.length && !message.attachments?.length)
+        ? readCachedTurn(hydratedHistories, pageSources[index]?.key, item.id) : null) : null;
+    const page = await measure("history-attachment-hydration", () => hydrateHistory(rawPage, cachedAttachments));
     for (let index = 0; index < page.length; index += 1) {
       const source = pageSources[index];
       if (source?.key) cacheHistory(hydratedHistories, source.key, [page[index]]);
     }
-    const payload = {
+    const payload = sync("history-project-page", () => ({
       ...(binding.streamId ? { streamId: binding.streamId } : {}),
       // A Stream reference is authoritative.  The caller may still carry the
       // provider/thread pair that was current before a rebirth, so expose the
@@ -861,7 +900,7 @@ export function createDesktopTaskHistoryFactory({
           completedAt: item.completedAt ?? null,
           activities: Array.isArray(item.activities) ? item.activities : [],
           ...(Array.isArray(item.activityGroups) && item.activityGroups.length
-            ? { activityGroups: item.activityGroups }
+            ? { activityGroups: item.activityGroups.map(assistantTraceAnnotationPresentation) }
             : {}),
           messages: (() => {
             const sourceMessages = coalesceInterstreamRootAlias(
@@ -1067,17 +1106,22 @@ export function createDesktopTaskHistoryFactory({
           threadId: itemThreadId,
         });
       }),
-    };
-    const fitted = responseBudget.fit(payload, {
+    }));
+    const fitted = sync("history-fit-page", () => responseBudget.fit(payload, {
+      ...(deferProviderRefresh ? {
+        preferCompleteTail: true,
+        knownFinal: params.knownFinal ?? entry.latestFinal,
+        reservedBytes: Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH,
+      } : {}),
       maxBytes: Math.min(
         Math.max(Number(params.maxResponseBytes) || 3_500_000, 64 * 1_024),
         3_500_000,
       ),
-    });
-    const version = createHash("sha256")
+    }));
+    const version = sync("history-version", () => createHash("sha256")
       .update(JSON.stringify(fitted))
       .digest("base64url")
-      .slice(0, 22);
+      .slice(0, HISTORY_VERSION_LENGTH));
     if (params.knownVersion && String(params.knownVersion) === version) {
       return {
         ...(binding.streamId ? { streamId: binding.streamId } : {}),

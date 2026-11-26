@@ -88,11 +88,13 @@ export async function publishedMetadataContext({ publication, repositoryRoot, gi
   const entry = publicationStateRepositories(publication ?? {})
     .find(item => canonicalPath(item.root) === canonicalPath(repositoryRoot));
   if (!publication?.generation || !entry) return null;
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(entry.revision)
-      || await git(["rev-parse", `${entry.revision}^{commit}`]) !== entry.revision) reject("published metadata identity changed");
+  const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+  if (!oid.test(entry.revision)) reject("published metadata identity changed");
+  const [commit, tree, ...extra] = String(await git(["rev-parse", "--revs-only",
+    `${entry.revision}^{commit}`, `${entry.revision}^{tree}`])).split(/\r?\n/u);
+  if (commit !== entry.revision || !oid.test(tree) || extra.length) reject("published metadata identity changed");
   return { generation: publication.generation, repositoryRoot: canonicalPath(repositoryRoot),
-    recordHash: taskGitIdentityHash(entry), commit: entry.revision,
-    tree: await git(["rev-parse", `${entry.revision}^{tree}`]) };
+    recordHash: taskGitIdentityHash(entry), commit, tree };
 }
 
 async function regular(file) {
@@ -104,7 +106,7 @@ async function regular(file) {
   return readFile(file);
 }
 
-function sourceMatches(source, physical, relative) {
+export function sourceMatches(source, physical, relative) {
   const pointer = /^version https:\/\/git-lfs.github.com\/spec\/v1\noid sha256:([a-f0-9]{64})\nsize (\d+)\n?$/u
     .exec(normalized(source).toString("utf8"));
   if (pointer) return sha(physical) === pointer[1] && physical.length === Number(pointer[2]);

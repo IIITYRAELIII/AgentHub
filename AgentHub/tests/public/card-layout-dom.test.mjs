@@ -178,7 +178,7 @@ for (const width of [1440, 390]) test(`переключатель роли ос�
     assert.equal(page.url(), "http://agent-hub.test/");
     assert.equal(await page.title(), "Agent Hub");
     const releaseManager = page.locator("[data-dialog-stream-task-acceptance]");
-    assert.equal(await page.locator(".stream-task-acceptance-setting .switch-text").textContent(), "Приёмка задач");
+    assert.equal(await page.locator(".stream-task-acceptance-setting .switch-text").textContent(), "Релиз-менеджер");
     assert.equal(await releaseManager.isChecked(), false);
 
     assert.equal(await page.locator(".stream-task-acceptance-setting .switch-track").isVisible(), true,
@@ -203,9 +203,12 @@ for (const width of [1440, 390]) test(`переключатель роли ос�
     assert.equal(await page.locator("#stream-task-acceptance-note").isVisible(), true,
       "знак вопроса не открыл пояснение роли");
     const instructions = await page.locator("#stream-task-acceptance-note").textContent();
-    assert.match(instructions, /Приёмка результатов задач/u);
-    assert.match(instructions, /ветками и историей/u);
-    assert.doesNotMatch(instructions, /freeze|releaseCandidates|публикаци/iu);
+    assert.match(instructions, /установи именно из него/u);
+    assert.match(instructions, /правь прямо в PreRelease|пакетом прямо в PreRelease/u);
+    assert.match(instructions, /GitHub Release/u);
+    assert.match(instructions, /только если этого требуют правила Workspace/u);
+    assert.match(instructions, /после уже опубликованного выпуска относятся к следующему/u);
+    assert.doesNotMatch(instructions, /hub_release_|останови работу исполнителей|заморозь включённые|релизный конвейер/iu);
     assert.doesNotMatch(instructions, /архитектор|Architect/iu);
     assert.deepEqual(errors, []);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
@@ -226,6 +229,15 @@ test("переключатель веток задач Workspace кликает�
     await page.evaluate(() => document.querySelector("[data-workspace-card-modal]").showModal());
     const release = page.locator("[data-workspace-task-workflow]");
     assert.equal(await release.isChecked(), false);
+    assert.equal(await page.locator(".workspace-task-workflow-switch .switch-text").textContent(), "Релизный процесс");
+    await page.getByLabel("Что включает релизный процесс", { exact: true }).click();
+    const tooltip = page.locator("[data-workspace-task-workflow-tooltip]");
+    assert.equal(await tooltip.isVisible(), true);
+    assert.match(await tooltip.innerText(), /36 символов/u);
+    assert.match(await tooltip.innerText(), /ВСЕ задачи Workspace/u);
+    assert.match(await tooltip.innerText(), /только если этого требуют правила Workspace/u);
+    assert.match(await tooltip.innerText(), /после уже опубликованного выпуска относятся к следующему/u);
+    await page.getByLabel("Что включает релизный процесс", { exact: true }).click();
 
     await page.locator(".workspace-task-workflow-switch .switch-track").click();
     assert.equal(await release.isChecked(), true, "клик по тумблеру не включил ветки задач");
@@ -319,40 +331,29 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("действия карточки задачи одного размера, а удаление отделено справа", async () => {
+test("архив и удаление отделены от основных действий карточки", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
     await page.evaluate(() => {
-      const dialog = document.querySelector("[data-task-card-modal]");
-      dialog.showModal();
-      dialog.querySelector("[data-task-card-actions]").innerHTML = `
-        <button type="button" class="board-task-primary">Переназначить…</button>
-        <select class="board-task-destination"><option>Agent HUB</option></select>
-        <button type="button" class="board-task-quiet">Закрыть задачу</button>
-        <button type="button" class="board-task-remove">Удалить</button>`;
+      window.AgentHubTaskBoard.setSnapshot({ tasks: [{ id: "lifecycle", title: "Lifecycle Task",
+        text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "new" }],
+        workspaces: [{ id: "w", name: "Workspace", streams: [] }] });
+      document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", { detail: { taskId: "lifecycle" } }));
     });
     const layout = await page.evaluate(() => {
       const footer = document.querySelector("[data-task-card-actions]");
-      const heights = [...footer.children].map((child) => Math.round(child.getBoundingClientRect().height));
-      const remove = footer.querySelector(".board-task-remove").getBoundingClientRect();
-      const quiet = footer.querySelector(".board-task-quiet").getBoundingClientRect();
-      const style = getComputedStyle(footer);
-      return {
-        heights,
-        removeRight: Math.round(remove.right),
-        quietRight: Math.round(quiet.right),
-        footerInner: Math.round(footer.getBoundingClientRect().right - Number.parseFloat(style.paddingRight)),
-      };
+      const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
+      return { primary: rect(footer.querySelector(".task-primary-actions")),
+        lifecycle: rect(footer.querySelector(".task-lifecycle-actions")),
+        buttons: [...footer.querySelectorAll(".task-lifecycle-button")].map(n => ({ text: n.textContent, ...rect(n) })) };
     });
-    assert.ok(Math.max(...layout.heights) - Math.min(...layout.heights) <= 1,
-      `высоты действий футера разошлись: ${layout.heights.join(", ")}`);
-    assert.equal(layout.removeRight, layout.footerInner,
-      "удаление не прижато к правому краю футера");
-    assert.ok(layout.removeRight > layout.quietRight + 24,
-      "удаление не отделено от обычных действий");
+    assert.ok(layout.lifecycle.top > layout.primary.bottom);
+    assert.deepEqual(layout.buttons.map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
+    assert.ok(layout.buttons.every(n => n.height >= 44));
+    assert.ok(layout.buttons[1].top >= layout.buttons[0].bottom + 12);
   } finally {
     await browser.close();
   }
