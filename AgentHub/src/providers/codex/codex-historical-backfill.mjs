@@ -3,9 +3,11 @@ import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/t
 import { Worker } from "node:worker_threads";
 
 function scanRolloutInWorker(workerData, {
+  signal,
   WorkerImpl = Worker,
   workerUrl = new URL("./codex-historical-backfill-worker.mjs", import.meta.url),
 } = {}) {
+  signal?.throwIfAborted();
   const live = workerData.mode === "live";
   return new Promise((resolve, reject) => {
     const worker = new WorkerImpl(workerUrl, {
@@ -13,11 +15,18 @@ function scanRolloutInWorker(workerData, {
       resourceLimits: { maxOldGenerationSizeMb: 512 },
     });
     observeRuntimeWorkerMemory("historicalBackfill", worker);
+    const cancel = () => {
+      void worker.terminate();
+      reject(signal.reason);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
     let settled = false;
     worker.once("message", (message) => {
       settled = true;
       if (message?.ok !== true) {
         reject(new Error(String(message?.error ?? (live ? "Live rollout worker failed" : "Historical rollout worker failed"))));
+      } else if (workerData.mode === "pricing") {
+        resolve(message.result);
       } else if (!live) {
         resolve({ turns: message.turns ?? [] });
       } else {
@@ -36,11 +45,18 @@ function scanRolloutInWorker(workerData, {
       reject(error);
     });
     worker.once("exit", (code) => {
+      signal?.removeEventListener("abort", cancel);
       if (!settled && live) reject(new Error(`Live rollout worker exited with code ${code} without a scan result`));
+      else if (!settled && workerData.mode === "pricing") reject(new Error(`Pricing rollout worker exited with code ${code} without a scan result`));
       else if (!settled && code !== 0) reject(new Error(`Historical rollout worker exited with code ${code}`));
       else if (!settled) resolve({ turns: [] });
     });
   });
+}
+
+export function scanPricingUsageInWorker(transcriptPath, threadId, turnIds, recoverUsageIds, { signal } = {}) {
+  assertCodexRolloutReadAllowed("scanCodexTurnPricingMetadata");
+  return scanRolloutInWorker({ mode: "pricing", transcriptPath, threadId, turnIds, recoverUsageIds }, { signal });
 }
 
 export function scanCodexHistoricalRolloutInWorker(thread, options = {}) {

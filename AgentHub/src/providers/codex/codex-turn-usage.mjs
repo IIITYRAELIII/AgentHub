@@ -1536,6 +1536,8 @@ export async function readCodexSubagentSpawn(transcriptPath, childThreadId, {
 
 export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
   createReadStreamImpl = createReadStream,
+  threadId = "",
+  recoverUsageIds = [],
   signal,
 } = {}) {
   assertCodexRolloutReadAllowed("scanCodexTurnPricingMetadata");
@@ -1544,6 +1546,8 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
   );
   const result = new Map();
   if (!requested.size) return result;
+  const recover = new Set(recoverUsageIds);
+  const exactUsage = new Map();
   let latestModel = "";
   let latestServiceTier = "default";
   signal?.throwIfAborted();
@@ -1554,11 +1558,28 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
     for await (const line of lines) {
       signal?.throwIfAborted();
       if (++processedLines % 256 === 0) await setImmediate(undefined, { signal });
-      if (!line) continue;
+      // Chat bodies and tool outputs can dwarf the pricing records in a rollout.
+      if (!line || (recover.size && !line.includes('"token_usage_record"')
+        && !line.includes('"turn_context"') && !line.includes('"thread_settings_applied"')
+        && !line.includes('"task_started"'))) continue;
       let entry;
       try {
         entry = JSON.parse(line);
       } catch {
+        continue;
+      }
+      if (recover.size && entry?.type === "token_usage_record" && entry.payload?.thread_id === threadId) {
+        const id = entryTurnId(entry);
+        if (recover.has(id)) {
+          const values = entry.payload.turn_token_usage;
+          const fields = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"];
+          if (fields.every(field => Number.isSafeInteger(values?.[field]) && values[field] >= 0)
+            && (values.cache_write_input_tokens === undefined || (Number.isSafeInteger(values.cache_write_input_tokens) && values.cache_write_input_tokens >= 0))) {
+            exactUsage.set(id, normalizedRolloutUsage(values));
+          } else {
+            exactUsage.delete(id);
+          }
+        }
         continue;
       }
       if (entry?.type === "event_msg" && entry.payload?.type === "thread_settings_applied") {
@@ -1576,7 +1597,7 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
             serviceTier: latestServiceTier,
           });
         }
-        if (result.size === requested.size) break;
+        if (!recover.size && result.size === requested.size) break;
         continue;
       }
       if (entry?.type !== "turn_context") continue;
@@ -1588,11 +1609,12 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
           entry.payload?.service_tier ?? latestServiceTier,
         ).trim() || "default",
       });
-      if (result.size === requested.size) break;
+      if (!recover.size && result.size === requested.size) break;
     }
   } finally {
     lines.close();
   }
+  for (const [id, usage] of exactUsage) result.set(id, { ...result.get(id), exactUsage: usage });
   return result;
 }
 

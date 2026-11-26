@@ -5,6 +5,27 @@ const TOKEN_USAGE_FIELDS = [
   "reasoningOutputTokens",
   "totalTokens",
 ];
+// A legacy zero may be padding. Only the exact provider turn can confirm it.
+export function needsMeasuredPricingUsage(record) {
+  if (record?.provider !== "codex" || !record.usageReported
+    || !["gpt-6.2-sol", "gpt-6.2-astra"].includes(record.model)) return false;
+  const usage = record.usage;
+  if (!usage || !TOKEN_USAGE_FIELDS.every(field => Number.isSafeInteger(usage[field]) && usage[field] >= 0)) return false;
+  const observed = new Set(typeof usage.measuredTokenFields === "string" ? usage.measuredTokenFields.split(",") : []);
+  return ["inputTokens", "cachedInputTokens", "outputTokens", "totalTokens"]
+    .some(field => usage[field] === 0 && !observed.has(field));
+}
+
+export function restoreMeasuredPricingUsage(record, exact) {
+  if (!exact || !needsMeasuredPricingUsage(record)) return null;
+  if (!TOKEN_USAGE_FIELDS.every(field => exact[field] === record.usage[field])
+    || (exact.cacheWriteInputTokens ?? 0) !== (record.usage.cacheWriteInputTokens ?? 0)
+    || exact.inputTokens + exact.outputTokens !== exact.totalTokens
+    || exact.cachedInputTokens + (exact.cacheWriteInputTokens ?? 0) > exact.inputTokens
+    || exact.reasoningOutputTokens > exact.outputTokens) return null;
+  return { ...record.usage, measuredTokenFields: TOKEN_USAGE_FIELDS.join(",") };
+}
+
 const PRICING_USAGE_FIELDS = [
   "cacheWriteInputTokens",
   "longContextInputTokens",

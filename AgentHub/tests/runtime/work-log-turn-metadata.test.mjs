@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createJournalBackfillComposition } from "../../src/composition/journal-backfill-composition.mjs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -43,6 +44,47 @@ async function fixture() {
     },
   };
 }
+
+test("background pricing restores only exactly attributed measured zeros and remains idempotent", async () => {
+  const f = await fixture();
+  try {
+    const threadId = "thread-pricing";
+    const usage = { inputTokens: 224409, cachedInputTokens: 0, outputTokens: 122, reasoningOutputTokens: 72, totalTokens: 224531 };
+    const base = { provider: "codex", threadId, projectRoot: f.root, usage, usageReported: true,
+      model: "gpt-6.2-sol", serviceTier: "default", pricingMetadataResolved: true,
+      status: "completed", completedAt: "2026-11-26T09:14:32.582Z", body: "Retained" };
+    const turnIds = ["exact", "foreign", "mismatch", "missing-field", "aborted"];
+    await f.journal.upsertRecords(turnIds.map(turnId => ({ ...base, turnId })));
+    const counts = { input_tokens: 224409, cached_input_tokens: 0, output_tokens: 122,
+      reasoning_output_tokens: 72, total_tokens: 224531 };
+    const exact = (turn_id, turn_token_usage, thread_id = threadId) => ({
+      type: "token_usage_record", payload: { turn_id, thread_id, turn_token_usage },
+    });
+    const file = path.join(f.root, "rollout.jsonl");
+    await writeFile(file, [
+      exact("exact", counts), exact("foreign", counts, "other"),
+      exact("mismatch", { ...counts, cached_input_tokens: 10 }),
+      exact("missing-field", { ...counts, cached_input_tokens: undefined }),
+      { type: "event_msg", payload: { type: "token_count", turn_id: "aborted", info: { last_token_usage: counts } } },
+    ].map(row => JSON.stringify(row)).join("\n"));
+    const run = () => createJournalBackfillComposition({ projects: [{ path: f.root }],
+      projectionProjectRoots: [f.root], workLogUsageStore: f.store, logger: { log() {}, warn() {}, error() {} },
+    }).backfill([{ id: threadId, path: file }], { propagateErrors: true });
+    await run();
+    const saved = await f.journal.getRecord({ ...base, turnId: "exact" });
+    assert.equal(saved.usage.measuredTokenFields, Object.keys(usage).join(","));
+    assert.equal(saved.body, base.body);
+    for (const turnId of turnIds.slice(1)) {
+      const record = await f.journal.getRecord({ ...base, turnId });
+      assert.deepEqual(record.usage, usage);
+    }
+    const revision = await f.journal.recordRevision(saved);
+    await f.reopen();
+    await run();
+    assert.equal(await f.journal.recordRevision(saved), revision);
+    assert.deepEqual((await f.store.missingPricingTurns()).map(item => item.turnId).sort(), turnIds.slice(1).sort());
+  } finally { await f.close(); }
+});
 
 test("metadata discovery returns canonical compact candidates without retaining the main ledger", async () => {
   const f = await fixture();
