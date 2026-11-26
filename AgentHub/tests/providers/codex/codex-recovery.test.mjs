@@ -39,7 +39,10 @@ test("only new explicit input can load saved context after definite not-found", 
       calls.push("new-input");
       if (calls.length === 1) throw new Error("thread not found: thread-1");
       return { turn: { id: "new-turn" } };
-    }, resume: async () => calls.push("load-context"),
+    }, resume: async (params) => {
+      assert.deepEqual(params, { threadId: "thread-1", excludeTurns: true });
+      calls.push("load-context");
+    },
     rollback: async () => assert.fail("No history deletion"),
   });
   assert.deepEqual(calls, ["new-input", "load-context", "new-input"]);
