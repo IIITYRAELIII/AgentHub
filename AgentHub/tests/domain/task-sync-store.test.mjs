@@ -12,6 +12,7 @@ import {
 } from "../../src/domain/stream-message-pin.mjs";
 import { TASK_EXECUTION_OWNERS } from "../../src/domain/task-execution-owner.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
+import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { mergeDurableTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
@@ -1478,6 +1479,89 @@ test("startup backfills run once per version and commit their marker atomically"
     query: "индекс восстановлен",
   }).total, 1);
   store.close();
+});
+
+test("startup searches only changed journal records and commits the cursor with the documents", async (t) => {
+  const filePath = await storeFile();
+  const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  let store = new LocalTaskSyncStore({ filePath, databaseFile });
+  let observer;
+  t.after(async () => {
+    store.close();
+    journal.close();
+    observer?.close();
+    await rm(path.dirname(filePath), { recursive: true, force: true });
+  });
+  const journalRecord = (turnId, body) => ({
+    provider: task.provider,
+    projectRoot: task.projectRoot,
+    threadId: task.threadId,
+    taskThreadId: task.threadId,
+    turnId,
+    status: "completed",
+    startedAt: "2026-09-06T10:00:00.000Z",
+    completedAt: "2026-09-06T10:01:00.000Z",
+    body,
+  });
+  await journal.upsertRecords([journalRecord("history", "preservedneedle")]);
+  await store.load();
+  store.close();
+
+  const key = "backfill_journal_message_search_version";
+  const readCheckpoint = (database) => database.prepare(
+    "SELECT value FROM task_read_model_meta WHERE key = ?",
+  ).get(key).value;
+  observer = new DatabaseSync(databaseFile);
+  const checkpoint = readCheckpoint(observer);
+  observer.exec(`
+    CREATE TRIGGER prohibit_unchanged_search_insert
+      BEFORE INSERT ON task_message_search_documents WHEN new.turn_id = 'history'
+      BEGIN SELECT RAISE(ABORT, 'unchanged history was replayed'); END;
+    CREATE TRIGGER fail_changed_search_insert
+      BEFORE INSERT ON task_message_search_documents WHEN new.turn_id = 'recent'
+      BEGIN SELECT RAISE(ABORT, 'changed document could not be indexed'); END;
+  `);
+  await journal.upsertRecords([
+    journalRecord("fresh", "transferredneedle"),
+    journalRecord("recent", "recentneedle"),
+  ]);
+  const journalRevision = observer.prepare("SELECT value FROM journal_store_meta WHERE key = 'revision'").get().value;
+
+  store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await assert.rejects(store.load(), /changed document could not be indexed/u);
+  store.close();
+  assert.equal(readCheckpoint(observer), checkpoint);
+  assert.equal(observer.prepare(
+    "SELECT count(*) AS count FROM task_message_search_documents WHERE turn_id != 'history'",
+  ).get().count, 0);
+
+  observer.exec("DROP TRIGGER fail_changed_search_insert");
+  store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await store.load();
+  for (const [query, turnId] of [
+    ["preservedneedle", "history"],
+    ["transferredneedle", "fresh"],
+    ["recentneedle", "recent"],
+  ]) {
+    const result = store.searchMessages({ references: [task], query });
+    assert.deepEqual(result.results.map((item) => item.turnId), [turnId]);
+  }
+  assert.match(readCheckpoint(observer), new RegExp(`^5:revision:${journalRevision}$`, "u"));
+  store.close();
+
+  await journal.upsertRecords([journalRecord("following", "followingneedle")]);
+  observer.exec(`
+    DROP TRIGGER prohibit_unchanged_search_insert;
+    DROP INDEX journal_records_changed_idx;
+    DELETE FROM task_message_search_documents WHERE turn_id = 'history';
+  `);
+  store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await store.load();
+  assert.deepEqual(store.searchMessages({ references: [task], query: "preservedneedle" })
+    .results.map((item) => item.turnId), ["history"]);
+  assert.deepEqual(store.searchMessages({ references: [task], query: "followingneedle" })
+    .results.map((item) => item.turnId), ["following"]);
 });
 
 test("message search indexes more than one hundred intermediate messages in one turn", async () => {

@@ -761,6 +761,26 @@ function migrateReceiptBackedUserItemIds(database) {
   }
 }
 
+function journalRevision(identity) {
+  const revision = Number(/^revision:(0|[1-9]\d*)$/u.exec(identity)?.[1]);
+  return Number.isSafeInteger(revision) ? revision : null;
+}
+
+function measureStartupWork(startSpan, stage, operation, metadata = {}) {
+  if (!startSpan) return operation();
+  const span = startSpan(stage);
+  const cpuStart = process.cpuUsage();
+  let outcome = "failed";
+  try {
+    const result = operation();
+    outcome = "succeeded";
+    return result;
+  } finally {
+    const cpu = process.cpuUsage(cpuStart);
+    span.finish({ outcome, metadata: { ...metadata, processCpuMs: (cpu.user + cpu.system) / 1000 } });
+  }
+}
+
 function configure(database) {
   database.exec(`
     PRAGMA journal_mode = WAL;
@@ -2180,35 +2200,60 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #backfillJournalSearchIndex() {
-    const rows = this.#database.prepare(`
-      SELECT provider, thread_id, task_thread_id, turn_id, record_json
-      FROM journal_records ORDER BY completed_at_ms
-    `).all();
-    for (const row of rows) {
-      let record;
-      try { record = JSON.parse(String(row.record_json ?? "{}")); } catch { continue; }
-      if (record?.aggregateOnly === true || String(record?.parentThreadId ?? "").trim()) continue;
-      const provider = String(row.provider ?? record?.provider ?? "").trim().toLowerCase();
-      const threadId = String(row.task_thread_id ?? record?.taskThreadId ?? row.thread_id ?? "").trim();
-      const turnThreadId = String(row.thread_id ?? record?.threadId ?? threadId).trim();
-      const turnId = String(row.turn_id ?? record?.turnId ?? "").trim();
-      if (!provider || !threadId || !turnId) continue;
-      for (const candidate of [
-        { role: "user", itemId: `${turnId}:prompt`, text: record?.prompt, occurredAt: record?.startedAt },
-        { role: "agent", itemId: `${turnId}:answer`, text: record?.body ?? record?.text, occurredAt: record?.completedAt },
-      ]) {
-        if (!String(candidate.text ?? "").trim()) continue;
-        this.#writeSearchDocument({
-          provider,
-          threadId,
-          turnThreadId,
-          turnId,
-          ...candidate,
-          source: "journal",
-        }, { replace: false });
-      }
+  #journalSearchRange(previous, identity) {
+    const prefix = `${SEARCH_BACKFILL_VERSION}:`;
+    const after = previous.startsWith(prefix) ? journalRevision(previous.slice(prefix.length)) : null;
+    const through = journalRevision(identity);
+    if (after === null || through === null || after >= through) return null;
+    const index = this.#database.prepare("PRAGMA index_info(journal_records_changed_idx)").get();
+    if (index?.name !== "changed_revision") return null;
+    const reset = this.#database.prepare(`
+      SELECT value FROM journal_store_meta WHERE key = 'journal_ingest_reset_revision'
+    `).get();
+    if (reset) {
+      const resetRevision = journalRevision(`revision:${reset.value}`);
+      if (resetRevision === null || resetRevision > after) return null;
     }
+    return [after, through];
+  }
+
+  #backfillJournalSearchIndex(previous, identity, startStartupSpan) {
+    // The existing version is committed with the documents in this same
+    // transaction. Only the owning journal's monotonic cursor can narrow it.
+    const range = this.#journalSearchRange(previous, identity);
+    const incremental = range !== null;
+    const rows = measureStartupWork(startStartupSpan, "pre-web-journal-search-read", () => this.#database.prepare(`
+      SELECT provider, thread_id, task_thread_id, turn_id, record_json
+      FROM journal_records
+      ${incremental ? "WHERE changed_revision > ? AND changed_revision <= ?" : ""}
+      ORDER BY completed_at_ms${incremental ? ", provider, thread_id, turn_id" : ""}
+    `).all(...(range ?? [])), { incremental });
+    measureStartupWork(startStartupSpan, "pre-web-journal-search-apply", () => {
+      for (const row of rows) {
+        let record;
+        try { record = JSON.parse(String(row.record_json ?? "{}")); } catch { continue; }
+        if (record?.aggregateOnly === true || String(record?.parentThreadId ?? "").trim()) continue;
+        const provider = String(row.provider ?? record?.provider ?? "").trim().toLowerCase();
+        const threadId = String(row.task_thread_id ?? record?.taskThreadId ?? row.thread_id ?? "").trim();
+        const turnThreadId = String(row.thread_id ?? record?.threadId ?? threadId).trim();
+        const turnId = String(row.turn_id ?? record?.turnId ?? "").trim();
+        if (!provider || !threadId || !turnId) continue;
+        for (const candidate of [
+          { role: "user", itemId: `${turnId}:prompt`, text: record?.prompt, occurredAt: record?.startedAt },
+          { role: "agent", itemId: `${turnId}:answer`, text: record?.body ?? record?.text, occurredAt: record?.completedAt },
+        ]) {
+          if (!String(candidate.text ?? "").trim()) continue;
+          this.#writeSearchDocument({
+            provider,
+            threadId,
+            turnThreadId,
+            turnId,
+            ...candidate,
+            source: "journal",
+          }, { replace: false });
+        }
+      }
+    }, { incremental, rows: rows.length });
   }
 
   #journalBackfillIdentity() {
@@ -2241,8 +2286,9 @@ export class LocalTaskSyncStore {
     const current = this.#database.prepare(
       "SELECT value FROM task_read_model_meta WHERE key = ?",
     ).get(key);
-    if (String(current?.value ?? "") === version) return false;
-    backfill();
+    const previous = String(current?.value ?? "");
+    if (previous === version) return false;
+    backfill(previous);
     this.#database.prepare(`
       INSERT INTO task_read_model_meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -2372,9 +2418,10 @@ export class LocalTaskSyncStore {
     }).finally(() => { this.#orderBackfill = null; });
   }
 
-  async load() {
+  async load({ startStartupSpan = null } = {}) {
     await this.#open();
     await this.#migrateLegacyFile();
+    const startupSqlite = startStartupSpan?.("pre-web-task-sync-sqlite");
     await this.#mutations.run(() => this.#transaction(() => {
       this.#recoverTerminalCommandIdentities();
       this.#runVersionedBackfill(
@@ -2402,9 +2449,15 @@ export class LocalTaskSyncStore {
       this.#runVersionedBackfill(
         "backfill_journal_message_search_version",
         `${SEARCH_BACKFILL_VERSION}:${journalIdentity}`,
-        () => this.#backfillJournalSearchIndex(),
+        previous => this.#backfillJournalSearchIndex(previous, journalIdentity, startStartupSpan),
       );
-    }), { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:load" });
+    }), {
+      timeoutMs: this.#mutationTimeoutMs,
+      requestId: "task-sync:load",
+      ...(startupSqlite ? { onTiming: ({ outcome, queueWaitMs, persistenceMs, contentionWaitMs, attempts }) =>
+        startupSqlite.finish({ outcome: outcome === "ok" ? "succeeded" : "failed",
+          sqliteBusyWaitMs: contentionWaitMs, metadata: { queueWaitMs, persistenceMs, attempts } }) } : {}),
+    });
     this.#scheduleOrderBackfill();
     return this;
   }

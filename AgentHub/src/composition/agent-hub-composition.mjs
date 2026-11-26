@@ -124,6 +124,13 @@ function measureComposition(stage, operation) {
   }, operation);
 }
 
+function startCompositionSpan(stage) {
+  return commandTraceService.startBestEffortSpan({
+    commandId: `startup:${startupTraceId}`, stage: `startup-${stage}`, transport: "server-runtime",
+    recordStarted: true, metadata: { startupTraceId, operationId: "pre-web-composition" },
+  });
+}
+
 const { startAgentHub, shutdownAgentHub } = await measureComposition("pre-web-composition", composeAfterInfrastructure);
 
 async function composeAfterInfrastructure() {
@@ -249,6 +256,8 @@ async function composeAfterInfrastructure() {
   } = agentHubDeferred;
   const providerApplication = await measureComposition("pre-web-provider-composition", () => createProviderApplicationComposition({
     config,
+    measureStartup: measureComposition,
+    startStartupSpan: startCompositionSpan,
     constants: {
       projects: PROJECTS,
       taskDiffsFile: TASK_DIFFS_FILE,
