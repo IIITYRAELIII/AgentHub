@@ -1155,7 +1155,8 @@ lost. The original request with identical arguments can continue from the
 same authenticated Workspace, Stream and provider after Thread rotation.
 The saved actor and deterministic child IDs remain attached to that batch.
 The repeat reads terminal children and admits missing stages. An UNKNOWN Done
-can settle from its exact committed workflow outcome. An UNKNOWN retain-only
+can settle from its exact committed workflow outcome or a durable failure
+through the existing workflow reconciler. An UNKNOWN retain-only
 preview can read its exact saved result or obtain a current token through the
 single-card preview owner. An unresolved archive can settle through the
 single-card reconciler when its exact admitted evidence exists.

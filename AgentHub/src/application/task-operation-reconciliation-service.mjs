@@ -410,6 +410,22 @@ export class TaskOperationReconciliationService {
     }
     const cutover = squash || selected || initial ? null : cutoverArguments(options);
     const workflowCas = squash || selected || cutover || initial ? null : workflowCasArguments(options);
+    const failedManualDelivery = options.failedManualDelivery;
+    if (failedManualDelivery != null) {
+      const execution = receipt?.taskExecution;
+      const proof = transition?.evidence?.manualDelivery;
+      if (!workflowCas?.expected_task_revision || !workflowCas.expected_workflow_status || exactGuardId
+          || transition?.phase !== "failed" || targetWorkflowStatus !== "done" || outcome
+          || execution?.taskId !== task.id || execution.taskWorkspaceId !== workspace.id || execution.cancellation
+          || !execution.arguments || mcpArgumentsHash(execution.arguments) !== receipt.argumentsHash
+          || options.expectedArgumentsHash !== receipt.argumentsHash || proof?.taskId !== task.id
+          || !proof.manualDelivery?.length || !proof.manualDelivery.every(({ delivery }) =>
+            delivery?.kind === "verified-manual-task-delivery-v1" && delivery.revision === failedManualDelivery.revision
+            && delivery.releaseId === failedManualDelivery.releaseId
+            && delivery.manifestSha256 === failedManualDelivery.manifestSha256)) {
+        throw new Error("Failed manual delivery reconciliation requires its exact original Done and durable refusal");
+      }
+    }
     const validTarget = WORKFLOW_STATUSES.has(targetWorkflowStatus);
     const taskRoot = taskProjectRoot({
       workspace,
@@ -488,6 +504,7 @@ export class TaskOperationReconciliationService {
       && receipt.argumentsHash === workflowArgumentsHash({
         operationId, taskId: task.id, status: targetWorkflowStatus,
         identityArguments: { ...(initial ?? squash ?? selected ?? cutover ?? workflowCas),
+          ...(failedManualDelivery != null ? { manual_delivery: failedManualDelivery } : {}),
           ...(options.nativeResolutionReview != null ? { native_resolution_review: options.nativeResolutionReview } : {}) },
       })
       && ((receipt.operationStatus === "pending" && receipt.receiptState === "unknown") || receiptSettled);

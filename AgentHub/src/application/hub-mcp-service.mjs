@@ -2555,8 +2555,22 @@ export class HubMcpService {
 
   async #recoverBatchChildReceipt(context, args, operation) {
     const requestId = operation.requestId;
-    if (operation.taskExecution?.cancellation || this.taskBoard.lifecycleTransition(requestId)) return;
+    if (operation.taskExecution?.cancellation) return;
+    const transition = this.taskBoard.lifecycleTransition(requestId);
     const outcome = this.taskBoard.lifecycleOutcome(requestId);
+    if (transition) {
+      if (operation.toolName === "hub_task_status_update" && transition.phase === "failed" && !outcome) {
+        const workspace = this.workspaceCatalog.workspace(context.workspaceId);
+        const stream = transition.priorTask?.streamId ? this.workspaceCatalog.stream(transition.priorTask.streamId) : null;
+        await this.taskOperationReconciliation?.reconcileUnknownWorkflow({
+          workspaceId: context.workspaceId, taskId: args.task_id, operationRequestId: requestId,
+          projectRoot: taskProjectRoot({ workspace, stream }), expectedArgumentsHash: operation.argumentsHash,
+          expectedTaskRevision: args.expected_task_revision, expectedWorkflowStatus: args.expected_workflow_status,
+          failedManualDelivery: args.manual_delivery,
+        });
+      }
+      return;
+    }
     if (outcome && (outcome.taskId !== args.task_id || outcome.operationId !== requestId)) return;
     let result;
     let proof;
