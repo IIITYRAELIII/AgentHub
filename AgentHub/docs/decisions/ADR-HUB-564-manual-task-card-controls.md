@@ -24,6 +24,9 @@ Otherwise the card offers an explicit start in its assigned Stream. The Task row
 keeps the original checkout holder across successive assignments. The launcher
 checks that holder's active runs and queue, prepares the current assignment by
 revision, and admits one launch using the existing Task start protocol.
+If another reassignment supersedes an admitted launch, that launch's
+destination becomes the recorded holder. Its queue or active turn continues
+to block a new start after the launcher's local send finishes.
 An explicit message to an existing destination Thread uses a context reference
 in the busy case.
 A recovered assignment receipt does not replay a possible launch and reports

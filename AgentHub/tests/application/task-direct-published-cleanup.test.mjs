@@ -621,6 +621,88 @@ test("a separate start after reassignment fences the exact owner and delivers on
   assert.deepEqual(deliveries.map(input => input.taskReferences[0].taskId), [f.task.id, unstarted.id]);
 });
 
+test("reassignment during an admitted start waits for the queued and running destination", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const { id, workspaceId } = f.board.task(f.task.id);
+  const a = f.catalog.resolveThread({ provider: "codex", threadId: "rm" }).streamId;
+  const [b, c] = await f.catalog.runMutation(() => ["B", "C"].map(name => {
+    const stream = f.catalog.createStream({ workspaceId, name });
+    f.catalog.bindThread({ provider: "codex", threadId: name, streamId: stream.id, projectRoot: f.managed.projectRoot });
+    return stream;
+  }));
+  await f.board.claim({ id, workspaceId, streamId: a, provider: "codex", threadId: "rm",
+    turnId: "completed-a", operationId: "claim-a" });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const bThread = { provider: "codex", threadId: "B" };
+  const deliveries = [];
+  let bPhase = "sending";
+  let prepares = 0;
+  const launcher = taskBoard => new TaskBoardLaunchService({
+    taskBoard, workspaceCatalog: f.catalog,
+    deferredInputs: () => bPhase === "queued" ? [bThread] : [],
+    activeRuns: () => bPhase === "running" ? [bThread] : [],
+    taskGitWorkspaces: { prepare: () => { prepares++; return f.managed; } },
+    dispatchCommand: async command => assert.equal(command, "task.select"),
+    sendMessage: async (input, context) => {
+      await context.bindInterstreamAuditContent(createInterstreamMessage({ ...context.messageOrigin, text: input.text }));
+      deliveries.push([input.threadId, input.taskReferences[0].intent]);
+      if (input.threadId === bThread.threadId) {
+        entered.resolve();
+        await release.promise;
+        bPhase = "queued";
+      }
+      return { accepted: true, queued: input.threadId === bThread.threadId };
+    },
+  });
+  const originalLauncher = launcher(f.board);
+  f.hub.setTaskLauncher((params, context) => originalLauncher.start(params, context));
+  const move = (stream, request_id) => f.call("hub_task_reassign", { task_id: id, stream_id: stream.id, request_id });
+  const startArgs = (stream, request_id) => ({ task_id: id, stream_id: stream.id, request_id, confirm_launch: true,
+    expected_task_revision: f.board.task(id).revision, message: "Continue" });
+  await move(b, "admitted-race-move-b");
+  const first = f.call("hub_task_start", startArgs(b, "admitted-race-start-b"));
+  const firstOutcome = first.then(result => ({ result }), error => ({ error }));
+  try {
+    await Promise.race([entered.promise, firstOutcome.then(() => assert.fail("B did not reach delivery"))]);
+    const assigned = await move(c, "admitted-race-move-c");
+    assert.equal(assigned.task.streamId, c.id);
+    assert.equal(assigned.assignment.launchStatus, "separate-start");
+    await assert.rejects(f.call("hub_task_start", startArgs(c, "admitted-race-c-while-sending")), /Stream ещё работает/u);
+  } finally {
+    release.resolve();
+  }
+  assert.match((await firstOutcome).error?.message ?? "", /launch request does not match/u);
+  assert.equal(bPhase, "queued");
+
+  const reopenedStore = new TaskBoardStore({ databaseFile: path.join(f.root, "journal.sqlite") });
+  try {
+    const reopenedBoard = new TaskBoardService({ store: reopenedStore, workspaceCatalog: f.catalog });
+    const reopenedLauncher = launcher(reopenedBoard);
+    const reopenedHub = new HubMcpService({ workspaceCatalog: f.catalog, taskBoard: reopenedBoard,
+      taskLifecycle: f.hub.taskLifecycle, workLog: { threadTurns: () => [] }, attachmentDirectory: f.root, secret: "fixture" });
+    reopenedHub.setTaskLauncher((params, context) => reopenedLauncher.start(params, context));
+    const startC = args => reopenedHub.call("hub_task_start", { ...args, context_token: f.token });
+    await assert.rejects(startC(startArgs(c, "admitted-race-c-while-queued")), /Stream ещё работает/u);
+    assert.equal(reopenedBoard.task(id).startHandoffStreamId, b.id);
+    bPhase = "running";
+    await assert.rejects(startC(startArgs(c, "admitted-race-c-while-running")), /Stream ещё работает/u);
+    assert.deepEqual(deliveries, [["B", "start"]]);
+    assert.equal(prepares, 1);
+    assert.equal(reopenedBoard.task(id).streamId, c.id);
+
+    bPhase = "finished";
+    const args = startArgs(c, "admitted-race-c-after-release");
+    const [result, duplicate] = await Promise.all([startC(args), startC(args)]);
+    assert.equal(result.task.streamId, c.id);
+    assert.equal(result.task.assignedStartPending, undefined);
+    assert.deepEqual(duplicate, result);
+    assert.deepEqual(deliveries, [["B", "start"], ["C", "start"]]);
+    assert.equal(prepares, 2);
+  } finally {
+    reopenedStore.close();
+  }
+});
+
 test("direct cleanup refuses identical patch lines applied to a different repeated source context", { timeout: 45_000 }, async t => {
   const f = await fixture(t, { ambiguous: true });
   await assert.rejects(f.preview(), /Ambiguous publication projection context/);

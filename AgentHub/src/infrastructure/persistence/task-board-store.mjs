@@ -2505,10 +2505,13 @@ export class TaskBoardStore {
           throw new Error("Stream не найден в выбранном Workspace");
         }
         const changed = current.stream_id !== streamId;
-        // NULL means no pending start. An empty value means there's no previous
-        // checkout holder. Keep any previous holder across repeated transfers.
+        // An admitted launch may still deliver after this reassignment. Its
+        // destination takes precedence over the holder before that admission.
+        const admittedStreamId = current.start_effect_state === "admitted" ? current.start_destination_stream_id : null;
+        // NULL means no pending start. An empty value means no previous holder.
         const handoffStreamId = current.status !== "done" && current.workflow_status !== "done"
-          ? current.start_handoff_stream_id ?? (["starting", "started"].includes(current.status) ? current.stream_id ?? "" : "")
+          ? admittedStreamId ?? current.start_handoff_stream_id
+            ?? (["starting", "started"].includes(current.status) ? current.stream_id ?? "" : "")
           : null;
         if (changed) {
           database.prepare(`
