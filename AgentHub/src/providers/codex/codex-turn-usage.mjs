@@ -1569,7 +1569,10 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
         continue;
       }
       if (recover.size && entry?.type === "token_usage_record" && entry.payload?.thread_id === threadId) {
-        const id = entryTurnId(entry);
+        const id = entry.payload.turn_id;
+        const metadata = entry.payload.internal_chat_message_metadata_passthrough;
+        if ((metadata?.turn_id !== undefined && metadata.turn_id !== id)
+          || (metadata?.thread_id !== undefined && metadata.thread_id !== threadId)) continue;
         if (recover.has(id)) {
           const values = entry.payload.turn_token_usage;
           const fields = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"];

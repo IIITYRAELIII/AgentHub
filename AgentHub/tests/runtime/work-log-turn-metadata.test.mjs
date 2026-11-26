@@ -53,7 +53,8 @@ test("background pricing restores only exactly attributed measured zeros and rem
     const base = { provider: "codex", threadId, projectRoot: f.root, usage, usageReported: true,
       model: "gpt-6.2-sol", serviceTier: "default", pricingMetadataResolved: true,
       status: "completed", completedAt: "2026-11-26T09:14:32.582Z", body: "Retained" };
-    const turnIds = ["exact", "foreign", "mismatch", "missing-field", "aborted"];
+    const turnIds = ["exact", "foreign", "mismatch", "missing-field", "aborted",
+      "nested-only", "explicit-conflict", "nested-conflict", "thread-conflict", "missing-thread"];
     await f.journal.upsertRecords(turnIds.map(turnId => ({ ...base, turnId })));
     const counts = { input_tokens: 224409, cached_input_tokens: 0, output_tokens: 122,
       reasoning_output_tokens: 72, total_tokens: 224531 };
@@ -63,6 +64,15 @@ test("background pricing restores only exactly attributed measured zeros and rem
     const file = path.join(f.root, "rollout.jsonl");
     await writeFile(file, [
       exact("exact", counts), exact("foreign", counts, "other"),
+      ...[
+        [undefined, threadId, { turn_id: "nested-only" }],
+        ["explicit-conflict", threadId, { turn_id: "nested-conflict" }],
+        ["thread-conflict", threadId, { thread_id: "other" }],
+        ["missing-thread", undefined, { thread_id: threadId }],
+      ].map(([turn_id, thread_id, metadata]) => ({
+        type: "token_usage_record",
+        payload: { turn_id, thread_id, internal_chat_message_metadata_passthrough: metadata, turn_token_usage: counts },
+      })),
       exact("mismatch", { ...counts, cached_input_tokens: 10 }),
       exact("missing-field", { ...counts, cached_input_tokens: undefined }),
       { type: "event_msg", payload: { type: "token_count", turn_id: "aborted", info: { last_token_usage: counts } } },
