@@ -7496,23 +7496,42 @@ function renderMarkdownCodeBlock(lines, language = "") {
 }
 
 const visualizationResponseOwners = new WeakMap();
+const liveMarkdownPrefixes = new WeakMap();
 
-function renderMarkdown(target, source, fileContext = currentFileLinkContext(), messageRole = "agent", detailsDepth = 0) {
-  const disclosureState = MessageView.captureMarkdownDetailsState(target);
-  target.replaceChildren();
-  const lines = String(source ?? "").replace(/\r\n?/gu, "\n").split("\n");
+function renderMarkdown(target, source, fileContext = currentFileLinkContext(), messageRole = "agent", detailsDepth = 0, liveScope = "") {
+  const text = String(source ?? "").replace(/\r\n?/gu, "\n");
+  // A later closing tag can turn earlier literal text into a disclosure.
+  const trackPrefix = liveScope && !/<details\b/iu.test(text);
+  const previous = trackPrefix ? liveMarkdownPrefixes.get(target) : null;
+  const reusePrefix = previous?.scope === liveScope && previous.anchor.parentNode === target
+    && text.length > previous.text.length && text.startsWith(previous.text);
+  const disclosureState = reusePrefix ? null : MessageView.captureMarkdownDetailsState(target);
+  const offset = reusePrefix ? previous.offset : 0;
+  if (reusePrefix) {
+    while (target.lastChild !== previous.anchor) target.lastChild.remove();
+  } else target.replaceChildren();
+  if (!trackPrefix && liveScope) liveMarkdownPrefixes.delete(target);
+  const lines = text.slice(offset).split("\n");
   const visualization = window.AgentHubVisualization;
   const visualizationOwner = visualizationResponseOwners.get(target);
   const isVisualizationLine = (line) => visualizationOwner && visualization?.markerLine(line);
   const headingPattern = /^\s*(#{1,6})\s+(.+)$/u;
   const listItemPattern = /^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u;
+  let checkpoint = null;
+  let canEndAtBlank = true;
   let index = 0;
   while (index < lines.length) {
     const line = lines[index];
     if (!line.trim()) {
       index += 1;
+      // The parser must reach a terminated blank outside a block. Lists can
+      // consume later items past any number of blanks, so keep the list open.
+      if (trackPrefix && canEndAtBlank && index < lines.length && target.lastChild) {
+        checkpoint = { index, anchor: target.lastChild };
+      }
       continue;
     }
+    canEndAtBlank = true;
     const fence = MessageView.markdownFenceStart(line);
     if (fence) {
       const code = [];
@@ -7580,6 +7599,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     }
     const list = line.match(listItemPattern);
     if (list) {
+      canEndAtBlank = false;
       const ordered = Boolean(list[2]);
       const node = document.createElement(ordered ? "ol" : "ul");
       if (ordered && Number(list[2]) !== 1) node.start = Number(list[2]);
@@ -7637,7 +7657,15 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     const technicalRows = renderTechnicalRows(extracted.rows);
     if (technicalRows) target.append(technicalRows);
   }
-  MessageView.restoreMarkdownDetailsState(target, disclosureState);
+  if (disclosureState) MessageView.restoreMarkdownDetailsState(target, disclosureState);
+  if (checkpoint) {
+    liveMarkdownPrefixes.set(target, {
+      scope: liveScope, text, anchor: checkpoint.anchor,
+      offset: text.length - lines.slice(checkpoint.index).join("\n").length,
+    });
+  } else if (reusePrefix) {
+    liveMarkdownPrefixes.set(target, { ...previous, text });
+  } else if (liveScope) liveMarkdownPrefixes.delete(target);
 }
 
 function activityDisclosureSummary({ label = "Выполненные действия", count = 0, stage = "" } = {}) {
@@ -8556,8 +8584,16 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
     else visualizationResponseOwners.delete(body);
     if (liveMessage.responseCitationPresentations.length) {
+      liveMarkdownPrefixes.delete(body);
       renderAgentResponseBody(body, liveMessage, visibleText, fileContext);
-    } else renderMarkdown(body, visibleText, fileContext);
+    } else {
+      const { provider, threadId, turnId, itemId, responsePhase } = liveMessage;
+      const scope = task?.id && provider && threadId && turnId && itemId
+        ? JSON.stringify([task.id, provider, threadId, turnId, itemId, responsePhase, fileContext])
+        : "";
+      if (!scope) liveMarkdownPrefixes.delete(body);
+      renderMarkdown(body, visibleText, fileContext, "agent", 0, scope);
+    }
   });
   body.hidden = !visibleText && liveMessage.responseCitationPresentations.length === 0;
   const attachmentStrip = node.querySelector("[data-live-attachments]");
