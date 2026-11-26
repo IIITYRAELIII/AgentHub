@@ -4,6 +4,7 @@ import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-trac
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
 import { ContextCompactionTracker, isContextCompactionItem } from "../../../src/providers/codex/context-compaction-tracker.mjs";
 import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
+import { responseAnnotationTargetAtIndex } from "../../../src/domain/codex-response-annotation.mjs";
 import { codexTraceEntry, parseCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexThreadHistory, codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -54,7 +55,8 @@ test("late commentary phase keeps the native item's pre-steer annotation target 
     run.userMessages.push(b);
     await send("item/completed", { item: { id: "answer-A", type: "agentMessage", phase: "commentary", text: 'A :agent-annotation{index="1"}' } });
     await send("item/completed", { item: { id: "answer-B", type: "agentMessage", phase: "commentary", text: 'B :agent-annotation{index="1"}' } });
-    assert.deepEqual(run.activityGroups.map(group => group.responseAnnotationTarget.clientUserMessageId), ["client-A", "client-B"]);
+    assert.equal(responseAnnotationTargetAtIndex(run.activityGroups[0].responseAnnotationTarget, 1).clientUserMessageId, "client-A");
+    assert.equal(responseAnnotationTargetAtIndex(run.activityGroups[1].responseAnnotationTarget, 1).unresolved, true);
     assert.equal(run.activityGroups[0].reasoning, 'A :agent-annotation{index="1"}',
       "native commentary retains the original provider source for the existing citation projection");
     const recovered = {}; replaceRunActivityGroups(recovered, run.activityGroups);
@@ -63,7 +65,9 @@ test("late commentary phase keeps the native item's pre-steer annotation target 
     store = new LocalTaskSyncStore({ filePath }); await store.load();
     await store.recordHistory(task, [{ id: "turn", prompt: "Check", answer: "", active: true, activityGroups: run.activityGroups }]);
     store.close(); store = new LocalTaskSyncStore({ filePath }); await store.load();
-    assert.deepEqual(store.history(task)[0].activityGroups.map(group => group.responseAnnotationTarget.clientUserMessageId), ["client-A", "client-B"]);
+    const [reopenedA, reopenedB] = store.history(task)[0].activityGroups;
+    assert.equal(responseAnnotationTargetAtIndex(reopenedA.responseAnnotationTarget, 1).clientUserMessageId, "client-A");
+    assert.equal(responseAnnotationTargetAtIndex(reopenedB.responseAnnotationTarget, 1).unresolved, true);
   } finally { store?.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
