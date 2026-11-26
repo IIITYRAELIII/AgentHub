@@ -1,4 +1,6 @@
 // Projects provider-native task records into the shared Agent Hub catalog.
+import { providerRunTerminalStatusSupported } from "../domain/provider-run-terminal.mjs";
+
 function requiredFunction(value, name) {
   if (typeof value !== "function") throw new TypeError(`${name} is required`);
   return value;
@@ -36,11 +38,29 @@ export class CodexCatalogProjectionService {
         const ignoredTurnIds = new Set(
           (activity.internalTurnIds ?? []).map((turnId) => String(turnId ?? "").trim()).filter(Boolean),
         );
-        for (const [turnId, status] of Object.entries(activity.terminalStatusesByTurnId ?? {})) {
-          if (["completed", "failed", "aborted"].includes(status)
-            && !activity.activeTurnIds.includes(turnId)) ignoredTurnIds.add(turnId);
-        }
         const retainedTurnId = String(existingRun?.turnId ?? "").trim();
+        const nativeActiveTurnIds = new Set(activity.activeTurnIds);
+        for (const [turnId, status] of Object.entries(activity.terminalStatusesByTurnId ?? {})) {
+          if (providerRunTerminalStatusSupported(status) && !nativeActiveTurnIds.has(turnId)) {
+            ignoredTurnIds.add(turnId);
+          }
+        }
+        // A cold rollout read may have no terminal cache. Consult durable
+        // status only for exact identities still claiming to be active.
+        if (d.readTerminalStatuses) {
+          const suspectTurns = new Set([retainedTurnId, ...(thread.turns ?? [])
+            .filter(turn => turn?.status === "inProgress")
+            .map(turn => String(turn.id ?? "").trim())]);
+          const turnIds = [...suspectTurns].filter(turnId => (
+            turnId && !ignoredTurnIds.has(turnId) && !nativeActiveTurnIds.has(turnId)
+          ));
+          if (turnIds.length) {
+            const persisted = d.readTerminalStatuses({ provider: "codex", threadId: thread.id, turnIds });
+            for (const turnId of turnIds) {
+              if (providerRunTerminalStatusSupported(persisted.get(turnId))) ignoredTurnIds.add(turnId);
+            }
+          }
+        }
         const selectedTurnId = retainedTurnId && !ignoredTurnIds.has(retainedTurnId)
           ? retainedTurnId : String(d.selectActiveTurnId(activity) ?? "").trim();
         const activeTurnId = selectedTurnId && !ignoredTurnIds.has(selectedTurnId)

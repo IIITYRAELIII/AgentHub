@@ -32,7 +32,6 @@ export function createExecutionBootstrapPhase({
   const runtime = createRuntimeOrchestrationComposition({
     config,
     constants: {
-      selectedTaskWatchIntervalMs: 2_000,
       terminalAuditIntervalMs: 30_000,
       externalPollIntervalMs: 1_500,
       managedPollIntervalMs: 5_000,
@@ -156,6 +155,7 @@ export function createExecutionBootstrapPhase({
       workLogUsageStore: infrastructure.workLogUsageStore,
       rateLimitHistoryStore: infrastructure.rateLimitHistoryStore,
       providerTurnTelemetryStore: infrastructure.providerTurnTelemetryStore,
+      githubAccount: infrastructure.githubAccount,
       fileTransferService: infrastructure.fileTransferService,
       taskReadStateStore: infrastructure.taskReadStateStore,
       runtimeStateStore: infrastructure.runtimeStateStore,
@@ -343,7 +343,21 @@ export function createExecutionBootstrapPhase({
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,
-    handleDesktopControl: api.handleDesktopControl,
+    handleDesktopControl: async (request) => {
+      // This handler is installed only on the authenticated Desktop socket.
+      // The browser, Telegram and ordinary user send do not reach this port.
+      if (request.action !== "release-continuation") return api.handleDesktopControl(request);
+      const health = await api.handleDesktopControl({
+        action: "runtime-health", params: {}, context: request.context,
+      });
+      if (selection.hostState.stopping || !health.live || !health.ready || health.degraded
+          || health.installerCutover?.admissionClosed) return { retry: true };
+      const { contextToken, requestId, streamId, text } = request.params ?? {};
+      return infrastructure.hubMcpService.call("hub_stream_message_send", {
+        context_token: contextToken, request_id: requestId, stream_id: streamId, text,
+        mode: "steer", confirm_send: true,
+      });
+    },
     forgetDesktopControl: api.forgetDesktopControl,
     runtimeCommandServer: infrastructure.runtimeCommandServer,
     hubMcpServer: infrastructure.hubMcpServer,
@@ -366,7 +380,6 @@ export function createExecutionBootstrapPhase({
       signal?.throwIfAborted();
       return measure("startup-pricing-backfill", () => api.backfillWorkLogPricingMetadata(threads, { signal, propagateErrors: true }));
     },
-    recoverRuns: (...args) => runtime.runRecovery.recoverAll(...args),
     retryTerminalProjections: () => api.retryPendingTurnEndProjections({ recoverProjecting: true }),
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
@@ -386,6 +399,7 @@ export function createExecutionBootstrapPhase({
     sqliteRecovery: infrastructure.sqliteRecovery,
     acknowledgeSqliteRecovery: infrastructure.acknowledgeSqliteRecovery,
     commandTrace: infrastructure.commandTraceService,
+    startupTraceId: infrastructure.startupTraceId,
   });
   ports.bootstrap.bind(bootstrap);
 

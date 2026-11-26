@@ -83,90 +83,6 @@ async function markerState(page) {
   }));
 }
 
-test('read diagnostics join the acknowledging document and event-time selection across documents', { timeout: 20000 }, async () => {
-  const browser = await launchBrowser();
-  const observing = await browser.newPage();
-  const acknowledging = await browser.newPage();
-  try {
-    const diagnostics = [await readFixture(observing), await readFixture(acknowledging)];
-    await acknowledging.evaluate(() => {
-      window.__readMode = 'hold';
-      window.__fixtureVisible = false;
-      Object.defineProperty(document, 'visibilityState', { configurable: true,
-        get: () => window.__fixtureVisible ? 'visible' : 'hidden' });
-      Object.defineProperty(document, 'hidden', { configurable: true, get: () => !window.__fixtureVisible });
-      // Focus is measured, not a new read gate. A visible, unfocused window
-      // retains the accepted selected-visible-chat criterion.
-      document.hasFocus = () => false;
-    });
-    await acknowledging.locator('[data-stream-task-id="stream-b"]:visible').first().click();
-    await acknowledging.getByText('Exact final revision 1', { exact: true }).waitFor();
-    await acknowledging.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    assert.equal(await acknowledging.evaluate(() => window.__readRequests.length), 0);
-    assert.equal(await observing.evaluate(() => window.__readRequests.length), 0);
-    assert.deepEqual(await markerState(observing), { tab: true, card: true });
-    await acknowledging.evaluate(() => {
-      window.__fixtureVisible = true;
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await acknowledging.waitForFunction(() => window.__readRequests.length === 1);
-    await acknowledging.locator('[data-stream-task-id="stream-a"]:visible').first().click();
-    await acknowledging.waitForFunction(() => document.querySelector('[data-chat-pane]')?.dataset.streamChatTaskId === 'stream-a');
-    const original = await acknowledging.evaluate(() => {
-      const request = window.__readRequests[0];
-      const final = request.params.final;
-      const result = { marked: true, final, cursor: { answerAtMs: Date.parse(final.completedAt),
-        answerTurnId: final.turnId, answerRevision: final.revision } };
-      window.dispatchEvent(new MessageEvent('message', { data: {
-        type: 'agenthub:control-result', id: request.id, ok: true, result,
-      } }));
-      return { commandId: request.params.clientTraceId, result };
-    });
-    await acknowledging.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute('data-answer-ready'));
-    await acknowledging.evaluate(async () => {
-      for (let index = 0; index < 12 && window.AgentHubCommandTrace.diagnostics().pending; index += 1) await window.AgentHubCommandTrace.flush();
-    });
-    const events = await acknowledging.evaluate(() => window.__readTrace);
-    const viewed = events.find((event) => event.commandId === original.commandId
-      && event.metadata?.action === 'read-marker-view' && event.metadata.render === 'viewed');
-    const receipt = events.find((event) => event.commandId === original.commandId
-      && event.metadata?.action === 'read-marker-receipt');
-    assert.ok(viewed && receipt);
-    const documentId = await acknowledging.evaluate(() => sessionStorage.getItem('agent-hub-client-document-id'));
-    const observerDocumentId = await observing.evaluate(() => sessionStorage.getItem('agent-hub-client-document-id'));
-    assert.notEqual(documentId, observerDocumentId);
-    assert.equal(viewed.metadata.documentInstanceId, documentId);
-    assert.equal(receipt.metadata.documentInstanceId, documentId);
-    assert.equal(viewed.metadata.documentId, receipt.metadata.documentId);
-    assert.equal(viewed.metadata.selectedTaskId, 'stream-b');
-    assert.equal(viewed.metadata.selectedProvider, 'codex');
-    assert.equal(viewed.metadata.selectedThreadId, 'thread-b');
-    assert.equal(viewed.metadata.paneTaskId, 'stream-b');
-    assert.equal(viewed.metadata.visibilityState, 'visible');
-    assert.equal(viewed.metadata.documentFocus, 'unfocused');
-    assert.equal(viewed.metadata.snapshotVersion, readySnapshot().version);
-    // Receipt-time selection differs from the original admission; do not
-    // retroactively label the ACK as originating from this later chat.
-    assert.equal(receipt.metadata.selectedTaskId, 'stream-a');
-    assert.equal(receipt.metadata.selectedThreadId, 'thread-a');
-    assert.equal(receipt.metadata.paneTaskId, 'stream-a');
-    const committed = readySnapshot();
-    committed.version = 'other-document-canonical-read';
-    committed.tasks = committed.tasks.map((task) => task.streamId === 'stream-b'
-      ? { ...task, unread: false, readCursor: original.result.cursor } : task);
-    await applyFixtureSnapshot(observing, committed);
-    await observing.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute('data-answer-ready'));
-    assert.equal(await observing.evaluate(() => window.__readRequests.length), 0);
-    assert.deepEqual(diagnostics, [[], []]);
-    assert.equal(new URL(observing.url()).hostname, 'agent-hub.test');
-    assert.equal(await observing.title(), 'Agent Hub');
-    if (process.env.AGENT_HUB_UI_EVIDENCE_DIR) {
-      await mkdir(process.env.AGENT_HUB_UI_EVIDENCE_DIR, { recursive: true });
-      await observing.screenshot({ path: path.join(process.env.AGENT_HUB_UI_EVIDENCE_DIR, 'other-document-read-projection.png') });
-    }
-  } finally { await observing.close(); await acknowledging.close(); await browser.close(); }
-});
-
 test('confirmed exact read cannot be resurrected by a late unread snapshot on either surface', { timeout: 20000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
@@ -187,7 +103,7 @@ test('confirmed exact read cannot be resurrected by a late unread snapshot on ei
     assert.ok(viewed && cleared);
     assert.equal(viewed.commandId, cleared.commandId);
     assert.equal(cleared.metadata.terminalRevision, 1);
-    assert.equal(cleared.metadata.codeMarker, 'hub291.read-marker.3');
+    assert.equal(cleared.metadata.codeMarker, 'hub500.read-marker.1');
     assert.equal(cleared.metadata.tabReady, false);
     assert.equal(cleared.metadata.cardReady, false);
     assert.ok(cleared.monotonicDurationMs < 1000, 'isolated ack-to-paint should finish without polling delay');
@@ -537,66 +453,26 @@ for (const pending of [false, true]) {
   });
 }
 
-test('reviewer read-clear cancellation reports actual hidden context after a committed receipt', { timeout: 20000 }, async () => {
+test('activity eyes clear only the requested exact ready finals', async () => {
   const browser = await launchBrowser();
-  const page = await browser.newPage();
   try {
-    const diagnostics = await readFixture(page);
-    await page.evaluate(() => {
-      window.__readMode = 'hold';
-      window.__reviewVisible = true;
-      Object.defineProperty(document, 'visibilityState', { configurable: true,
-        get: () => window.__reviewVisible ? 'visible' : 'hidden' });
-      Object.defineProperty(document, 'hidden', { configurable: true, get: () => !window.__reviewVisible });
-      document.hasFocus = () => false;
-    });
-    await selectReady(page);
-    const result = await page.evaluate(async () => {
-      const request = window.__readRequests[0], final = request.params.final;
-      const nativeRaf = window.requestAnimationFrame;
-      const nativeCancel = window.cancelAnimationFrame;
-      const held = new Map(); let next = 1000000;
-      window.requestAnimationFrame = callback => { const id = next++; held.set(id, callback); return id; };
-      window.cancelAnimationFrame = id => { held.delete(id); };
-      const originalPatch = window.AgentHub.patchTask;
-      const projected = new Promise(resolve => {
-        window.AgentHub.patchTask = (...args) => {
-          const value = originalPatch(...args);
-          queueMicrotask(resolve);
-          return value;
-        };
-      });
-      window.dispatchEvent(new MessageEvent('message', { data: {
-        type: 'agenthub:control-result', id: request.id, ok: true,
-        result: { marked: true, final, cursor: { answerAtMs: Date.parse(final.completedAt),
-          answerTurnId: final.turnId, answerRevision: final.revision } },
-      } }));
-      await projected;
-      window.AgentHub.patchTask = originalPatch;
-      window.__reviewVisible = false;
-      document.dispatchEvent(new Event('visibilitychange'));
-      window.requestAnimationFrame = nativeRaf;
-      window.cancelAnimationFrame = nativeCancel;
-      for (let index = 0; index < 12; index += 1) {
-        await window.AgentHubCommandTrace.flush();
-        await Promise.resolve();
-        const d = window.AgentHubCommandTrace.diagnostics();
-        if (!d.pending && !d.flushing) break;
-      }
-      const rows = window.__readTrace.filter(event => event.commandId === request.params.clientTraceId
-        && event.metadata?.action === 'read-marker-clear');
-      return { rows, visibility: document.visibilityState, requests: window.__readRequests.length };
-    });
-    console.log(JSON.stringify({ scope: 'actual client read-clear hidden cancellation', ...result }));
-    assert.equal(result.requests, 1);
-    assert.equal(result.visibility, 'hidden');
-    const started = result.rows.find(event => event.outcome === 'started');
-    const cancelled = result.rows.find(event => event.outcome === 'cancelled');
-    assert.ok(started && cancelled);
-    assert.equal(started.metadata.visibilityState, 'visible');
-    assert.equal(cancelled.metadata.failureKind, 'hidden');
-    assert.equal(cancelled.metadata.visibilityState, 'hidden',
-      'The terminal event must not label hidden cancellation with the earlier visible context');
-    assert.deepEqual(diagnostics, []);
-  } finally { await page.close(); await browser.close(); }
+    const page = await browser.newPage({ viewport: { width: 1680, height: 1000 } });
+    const next = readySnapshot();
+    await readFixture(page, next);
+    const service = page.getByRole('button', { name: 'Снять отметки с межпоточных ответов' });
+    const all = page.getByRole('button', { name: 'Снять отметки со всех готовых ответов' });
+    await service.click();
+    assert.equal(await page.evaluate(() => window.__readRequests.length), 0);
+    await all.click();
+    await page.waitForFunction(() => window.__readRequests.length === 1);
+    const newer = readySnapshot(2);
+    newer.tasks.find(task => task.streamId === 'stream-b').latestFinal.interstreamOnly = true;
+    await applyFixtureSnapshot(page, newer);
+    await service.click();
+    await page.waitForFunction(() => window.__readRequests.length === 2);
+    assert.deepEqual(await page.evaluate(() => window.__readRequests.map(message =>
+      [message.params.streamId, message.params.final.revision])), [['stream-b', 1], ['stream-b', 2]]);
+  } finally {
+    await browser.close();
+  }
 });

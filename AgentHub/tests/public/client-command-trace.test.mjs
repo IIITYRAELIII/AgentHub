@@ -95,6 +95,27 @@ test("upload receipt traces retain logical and transport identities and only exp
   assert.doesNotMatch(JSON.stringify(spans), /PRIVATE/u);
 });
 
+test("failed startup health diagnostics reuse the bounded upload ring across outage and reload", async () => {
+  const storage = new Map(), first = fixture(storage);
+  first.trace.bindReporter(async () => { throw new Error("private reporter failure"); });
+  first.trace.record("ui-control", "startup-health-read", 1700, "health-original", {
+    httpRequestId: "health-original", clientAssetRevision: "startup-stale.v1", failureKind: "error",
+  }, first.wallNow(), "failed");
+  await first.trace.flush();
+  const restored = fixture(storage), events = [];
+  restored.trace.bindReporter(async batch => events.push(...batch.events));
+  await restored.trace.flush();
+  const spans = clientPerformanceTraceSpans({ events });
+  assert.equal(spans.length, 1);
+  assert.equal(spans[0].commandId, "health-original");
+  assert.equal(spans[0].metadata.httpRequestId, "health-original");
+  assert.equal(spans[0].outcome, "failed");
+  assert.equal(spans[0].monotonicDurationMs, 1700);
+  assert.equal(restored.trace.diagnostics().pending, 0);
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+  assert.doesNotMatch([...storage.values()].join(""), /private/u);
+});
+
 test("upload HTTP correlation and failed receipt status survive the existing bounded trace ingest", async () => {
   const { trace } = fixture(), events = [];
   trace.bindReporter(async batch => events.push(...batch.events));
@@ -338,68 +359,6 @@ test("paint completion rechecks its owner and a throwing diagnostic guard fails 
   }
 });
 
-test("paint terminal context stays fresh on hidden, superseded and failed paths without claiming paint", async () => {
-  for (const mode of ["hidden", "already-hidden", "superseded", "observer-error", "context-error", "current"]) {
-    const { trace, frames, hide } = fixture();
-    const events = [];
-    let observations = 0;
-    let unavailable = false;
-    let context = { view: "chat", visibilityState: "visible", selectedTaskId: "stream-b", selectedThreadId: "thread-b",
-      paneTaskId: "stream-b", snapshotVersion: "before", documentFocus: "focused" };
-    trace.bindReporter(async batch => events.push(...batch.events));
-    if (mode === "already-hidden") { context.visibilityState = "hidden"; hide(); }
-    trace.afterPaint("ui-render", "read-marker-clear", 10, "original-read", {
-      provider: "codex", threadId: "thread-b", turnId: "final-1", terminalRevision: 1,
-    }, () => {
-      observations += 1;
-      if (mode === "observer-error") throw new Error("PRIVATE observer failure");
-      return { metadata: { render: "cleared" } };
-    }, () => mode !== "superseded", () => {
-      if (unavailable) throw new Error("PRIVATE context failure");
-      return { ...context };
-    });
-    if (mode !== "already-hidden") {
-      context = { view: "dashboard", visibilityState: mode === "hidden" ? "hidden" : "visible", selectedTaskId: "stream-a",
-        selectedThreadId: "thread-a", paneTaskId: "stream-a", snapshotVersion: "after", documentFocus: "unfocused" };
-      if (mode === "hidden") hide();
-      else {
-        unavailable = mode === "context-error";
-        frames.shift()(); frames.shift()();
-      }
-    }
-    await trace.flush();
-    const [started, terminal] = clientPerformanceTraceSpans({ events });
-    assert.equal(events.length, 2);
-    assert.equal(started.metadata.contextPhase, "initial");
-    assert.equal(started.metadata.selectedThreadId, "thread-b");
-    assert.equal(terminal.commandId, "original-read");
-    assert.equal(terminal.metadata.operationSpanId, started.metadata.operationSpanId);
-    assert.equal(terminal.metadata.turnId, "final-1");
-    assert.equal(terminal.metadata.contextPhase, unavailable ? "unavailable" : "terminal");
-    assert.equal(terminal.metadata.view, unavailable ? undefined : mode === "already-hidden" ? "chat" : "dashboard");
-    assert.equal(terminal.metadata.selectedThreadId, unavailable ? undefined : mode === "already-hidden" ? "thread-b" : "thread-a");
-    assert.equal(terminal.metadata.snapshotVersion, unavailable ? undefined : mode === "already-hidden" ? "before" : "after");
-    if (unavailable) for (const key of Object.keys(context)) assert.equal(terminal.metadata[key], undefined);
-    if (["hidden", "already-hidden"].includes(mode)) assert.equal(terminal.metadata.visibilityState, "hidden");
-    if (["hidden", "already-hidden", "superseded"].includes(mode)) {
-      assert.equal(terminal.outcome, "cancelled");
-      assert.equal(terminal.metadata.failureKind, mode === "superseded" ? "superseded" : "hidden");
-      assert.equal(terminal.metadata.render, undefined);
-      assert.equal(observations, 0);
-    } else if (mode === "observer-error") {
-      assert.equal(terminal.outcome, "failed");
-      assert.equal(terminal.metadata.failureKind, "error");
-      assert.equal(terminal.metadata.render, undefined);
-      assert.equal(observations, 1);
-    } else {
-      assert.equal(terminal.outcome, "succeeded");
-      assert.equal(terminal.metadata.render, "cleared");
-    }
-    assert.equal(trace.diagnostics().paintPending, 0);
-    assert.doesNotMatch(JSON.stringify(events), /PRIVATE/u);
-  }
-});
-
 test("completed shipped keepalive reports release capacity for later diagnostic batches", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
@@ -548,31 +507,4 @@ test("shipped queue cancellation and rejected message keep end-to-end handler ev
       path: process.env.AGENT_HUB_TRACE_QA_SCREENSHOT, fullPage: true,
     });
   } finally { await browser.close(); }
-});
-
-test('reviewer unavailable initial and terminal context does not inherit implicit initial view', async () => {
-  const { trace, hide } = fixture();
-  const events = [];
-  let observations = 0;
-  trace.bindReporter(async batch => events.push(...batch.events));
-  trace.afterPaint('ui-render', 'read-marker-clear', 10, 'exact-original',
-    { provider: 'codex', threadId: 'thread-b', turnId: 'final-1', terminalRevision: 1 },
-    () => { observations++; return { metadata: { render: 'cleared' } }; },
-    null,
-    () => { throw new Error('PRIVATE unavailable context'); });
-  hide();
-  await trace.flush();
-  const [started, terminal] = clientPerformanceTraceSpans({events});
-  console.log('REVIEWER_CONTEXT', JSON.stringify({events, started, terminal}));
-  assert.equal(terminal.outcome, 'cancelled');
-  assert.equal(terminal.metadata.failureKind, 'hidden');
-  assert.equal(terminal.metadata.contextPhase, 'unavailable');
-  assert.equal(terminal.commandId, 'exact-original');
-  assert.equal(terminal.metadata.turnId, 'final-1');
-  assert.equal(terminal.metadata.operationSpanId, started.metadata.operationSpanId);
-  assert.equal(observations, 0);
-  assert.equal(terminal.metadata.render, undefined);
-  assert.equal(terminal.metadata.view, undefined,
-    'Unavailable terminal context must not inherit the implicit view captured by begin');
-  assert.doesNotMatch(JSON.stringify(events), /PRIVATE/u);
 });

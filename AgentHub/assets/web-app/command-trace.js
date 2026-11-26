@@ -29,6 +29,8 @@
   let activeId = "";
   let retryDelayMs = 1_000;
   const pendingPaints = new Set();
+  const watchedResources = new Map();
+  let resourceObserver = null;
   const now = () => global.performance.now();
   const newId = () => typeof global.crypto.randomUUID === "function" ? global.crypto.randomUUID()
     : `ui-${Array.from(global.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
@@ -37,6 +39,9 @@
     : global.AgentHubAndroid ? "android" : "browser";
   const view = () => views.has(global.document?.documentElement?.dataset?.view)
     ? global.document.documentElement.dataset.view : "chat";
+  const retainDiagnostic = (event) => event?.stage === "attachment-upload"
+    || ["ui-control", "ui-render"].includes(event?.stage)
+      && ["startup-health-authenticated", "startup-health-headers", "startup-health-body", "startup-health-read", "startup-health-paint", "startup-first-working-paint"].includes(event?.metadata?.action);
 
   function persistUploadEvents() {
     try {
@@ -70,7 +75,7 @@
     const cutoff = Date.now() - UPLOAD_TRACE_TTL_MS;
     const saved = JSON.parse(global.localStorage?.getItem(UPLOAD_TRACE_KEY) || "[]");
     if (Array.isArray(saved)) for (const event of saved.slice(-MAX_PENDING)) {
-      if (event?.stage === "attachment-upload" && typeof event.traceEventId === "string"
+      if (retainDiagnostic(event) && typeof event.traceEventId === "string"
         && Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= cutoff
         && event.observedAtMs <= Date.now() + 60_000) {
         retainedUploadEvents.set(event.traceEventId, event);
@@ -99,7 +104,7 @@
     } catch {
       failedBatches += 1;
       retryDelayMs = Math.min(60_000, retryDelayMs * 2);
-      const uploadEvents = events.filter((event) => event.stage === "attachment-upload");
+      const uploadEvents = events.filter(retainDiagnostic);
       droppedCount += events.length - uploadEvents.length;
       pending.unshift(...uploadEvents);
       pruneExpiredPending();
@@ -116,12 +121,12 @@
   function enqueue(event) {
     pruneExpiredPending();
     if (pending.length >= MAX_PENDING) {
-      if (event.stage !== "attachment-upload") { droppedCount += 1; return; }
+      if (!retainDiagnostic(event)) { droppedCount += 1; return; }
       const evicted = pending.shift();
       retainedUploadEvents.delete(evicted.traceEventId);
       droppedCount += 1;
     }
-    if (event.stage === "attachment-upload") {
+    if (retainDiagnostic(event)) {
       event.traceEventId = newId();
       retainedUploadEvents.set(event.traceEventId, event);
       if (retainedUploadEvents.size > MAX_PENDING) retainedUploadEvents.delete(retainedUploadEvents.keys().next().value);
@@ -227,29 +232,15 @@
     } catch (error) { return failed(error); }
   }
 
-  function afterPaint(stage, action, started, commandId, metadata = {}, observe = null, isCurrent = null, context = null) {
+  function afterPaint(stage, action, started, commandId, metadata = {}, observe = null, isCurrent = null, onSettled = null) {
     // A hidden WebView cannot paint. Never leave per-event frame callbacks
     // accumulating while it is suspended; the immediate stage remains recorded.
     if (pendingPaints.size >= BATCH_SIZE) { droppedCount += 1; return false; }
-    // begin() captures view independently of the optional reader. Clear that
-    // implicit dynamic field too when even the initial read is unavailable.
-    const contextKeys = new Set(["view"]);
-    const captureContext = (phase) => {
-      if (typeof context !== "function") return {};
-      const cleared = Object.fromEntries([...contextKeys].map((key) => [key, undefined]));
-      try {
-        const facts = context();
-        if (!facts || typeof facts !== "object" || Array.isArray(facts)) return { ...cleared, contextPhase: "unavailable" };
-        for (const key of Object.keys(facts)) contextKeys.add(key);
-        return { ...cleared, ...facts, contextPhase: phase };
-      } catch {
-        return { ...cleared, contextPhase: "unavailable" };
-      }
+    const finishSpan = begin(stage, action, commandId, started, metadata);
+    const finish = (outcome, details) => {
+      finishSpan(outcome, details);
+      try { onSettled?.(outcome); } catch { /* One observer cannot interrupt other paint records. */ }
     };
-    const finishSpan = begin(stage, action, commandId, started, { ...metadata, ...captureContext("initial") });
-    // Context is separate from the paint observer: cancellation can describe
-    // current visibility/selection without observing or claiming a new paint.
-    const finish = (outcome, details = {}) => finishSpan(outcome, { ...details, ...captureContext("terminal") });
     if (global.document?.hidden) { finish("cancelled", { failureKind: "hidden" }); return false; }
     const entry = { frame: null, finish };
     pendingPaints.add(entry);
@@ -270,6 +261,36 @@
       });
     });
     return true;
+  }
+
+  function rememberResourceEntries(entries) {
+    for (const entry of entries) {
+      const watched = watchedResources.get(entry.name);
+      if (watched && entry.initiatorType === "fetch") watched.entry = entry;
+    }
+  }
+
+  function watchResource(name) {
+    if (watchedResources.size >= BATCH_SIZE || !global.PerformanceObserver?.supportedEntryTypes?.includes("resource")) {
+      return () => global.performance.getEntriesByName?.(name, "resource")?.at(-1);
+    }
+    const watched = { entry: null };
+    watchedResources.set(name, watched);
+    if (!resourceObserver) {
+      try {
+        resourceObserver = new global.PerformanceObserver(list => rememberResourceEntries(list.getEntries()));
+        resourceObserver.observe({ type: "resource" });
+      } catch { resourceObserver = null; }
+    }
+    return () => {
+      if (resourceObserver) rememberResourceEntries(resourceObserver.takeRecords());
+      watchedResources.delete(name);
+      if (watchedResources.size === 0 && resourceObserver) {
+        resourceObserver.disconnect();
+        resourceObserver = null;
+      }
+      return watched.entry ?? global.performance.getEntriesByName?.(name, "resource")?.at(-1);
+    };
   }
 
   function interaction(event) {
@@ -317,7 +338,7 @@
   global.addEventListener?.("pagehide", () => { void flush(); });
 
   global.AgentHubCommandTrace = Object.freeze({
-    record, measure, upload, afterPaint, now, newId, surface,
+    record, measure, upload, afterPaint, watchResource, now, newId, surface,
     http(action, operation, commandId) {
       return measure("ui-control", action, operation, commandId, (response) => ({
         outcome: response.status >= 400 ? "failed" : "succeeded",

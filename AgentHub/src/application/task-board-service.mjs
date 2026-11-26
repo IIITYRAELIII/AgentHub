@@ -101,9 +101,9 @@ export class TaskBoardService {
     });
   }
 
-  task(id) {
+  task(id, { required = true } = {}) {
     const task = this.store.task(id);
-    if (!task) throw new Error("Задача не найдена");
+    if (!task && required) throw new Error("Задача не найдена");
     return task;
   }
 
@@ -231,6 +231,11 @@ export class TaskBoardService {
 
   recoverChecklistEvents() {
     return this.#deliverChecklistEvents();
+  }
+
+  manualDeliveryReleaseReference(input) {
+    requiredMethod(this.store, "manualDeliveryReleaseReference");
+    return this.store.manualDeliveryReleaseReference(input);
   }
 
   async updateChecklist(payload = {}) {
@@ -385,6 +390,11 @@ export class TaskBoardService {
     return this.store.committedNativeTestForDev(payload);
   }
 
+  admitInterruptedAwaitPromotion(payload) {
+    requiredMethod(this.store, "admitInterruptedAwaitPromotion");
+    return this.store.admitInterruptedAwaitPromotion(payload);
+  }
+
   recordWorkflowAdmissionRefusal(payload) {
     requiredMethod(this.store, "recordWorkflowAdmissionRefusal");
     return this.store.recordWorkflowAdmissionRefusal(payload);
@@ -435,6 +445,10 @@ export class TaskBoardService {
   resumeConfirmedDeleteTransition(operationId, payload) {
     requiredMethod(this.store, "resumeConfirmedDeleteTransition");
     return this.store.resumeConfirmedDeleteTransition(operationId, payload);
+  }
+
+  recordArchivePreview(taskId, operationId, result, evidence) {
+    return this.store.recordArchivePreview(taskId, operationId, result, evidence);
   }
 
   finalizeCleanupTransition(operationId, payload = {}) {

@@ -32,3 +32,15 @@ late-`inProgress` mechanism is reproduced against installed 2.1.9 owners using
 the exact completed compaction identity, with a controlled provider projection;
 it is not claimed as uniquely established historical attribution for 09:43.
 The old accepted HUB-342 capture and original UNKNOWN remain unchanged.
+
+
+## Cold catalog read
+
+An aged rollout can return no terminal rows on an empty cache. For a
+provider turn still described as in progress or retained by the runtime
+registry, the catalog can then consult terminal status through the existing
+durable owner. The lookup is read-only, uses the exact provider, Thread and turn
+key, and does not read the final body or drive delivery. Evidence for a
+different turn cannot affect this decision. A contrary native active ID keeps
+its original treatment. Failed, aborted or completed status can absorb the
+late signal; unavailable or missing evidence preserves uncertainty.
