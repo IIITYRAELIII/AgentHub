@@ -571,6 +571,7 @@ export async function createProviderApplicationComposition({
     resolveCodexTaskActivity,
     providerTurnTelemetryStore,
     terminalCommits: completion.terminalCommits,
+    readCodexTerminalStatuses: (identity) => completion.terminalStore.readStatuses(identity),
     commandTrace: commandTraceService,
   });
   const providerStartup = ports.providerStartup.bind(createProviderStartupComposition({

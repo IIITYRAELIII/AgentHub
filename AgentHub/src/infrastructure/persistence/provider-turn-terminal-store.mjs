@@ -504,6 +504,28 @@ export class ProviderTurnTerminalStore {
     }, `${key.provider}\0${key.threadId}\0${key.turnId}`);
   }
 
+  readStatuses({ provider, threadId, turnIds }) {
+    const statuses = new Map();
+    if (!turnIds.length) return statuses;
+    let database;
+    try {
+      database = openRuntimeDatabase(this.#dataDir, { readOnly: true });
+      const select = database.prepare(`SELECT status FROM provider_turn_terminals
+        WHERE provider = ? AND thread_id = ? AND turn_id = ?`);
+      for (const turnId of turnIds) {
+        const key = identity({ provider, threadId, turnId });
+        const row = select.get(key.provider, key.threadId, key.turnId);
+        if (row) statuses.set(key.turnId, row.status);
+      }
+    } catch (error) {
+      // An unopened or transiently unavailable ledger proves no terminal.
+      if (error?.code !== "ERR_SQLITE_ERROR") throw error;
+    } finally {
+      database?.close();
+    }
+    return statuses;
+  }
+
   get(value) {
     const key = identity(value);
     return this.#enqueue(() => {

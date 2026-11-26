@@ -161,6 +161,13 @@ terminal.
   missing chronology cannot authorize a new numeric-parent descendant.
 - Terminal is absorbing: late running, progress, snapshot or reconnect events
   cannot revive it.
+  The catalog excludes retained Codex `inProgress` only with an exact
+  provider/Thread/turn terminal from the native rollout or durable terminal
+  store, and with no contrary native active identity for that turn. A cold
+  rollout cache does not erase durable evidence. Different live turns and
+  missing or foreign proof retain their own activity. This projection leaves
+  admission, terminals and the read cursor with their existing owners.
+  See ADR-HUB-342-catalog-terminal-absorption.
 - A bounded restart or opened-history-page reprojection may replace a corrupted terminal user
   projection only when the retained terminal payload and command ledger prove
   the same non-empty `provider + threadId + turnId + runId` for every distinct
