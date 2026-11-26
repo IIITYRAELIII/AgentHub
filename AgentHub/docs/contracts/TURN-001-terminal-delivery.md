@@ -221,13 +221,36 @@ terminal.
   display metadata or account attribution. Projection-only recovery never
   repeats the provider turn, command trace or Telegram delivery.
   An older terminal payload can omit the completion time or carry no reported
-  usage. Recovery keeps the valid time already stored for that exact journal turn
-  and the journal's independently reported usage. The turn index and usage fact
+  usage. Without stronger exact terminal evidence, recovery keeps the valid
+  time already stored for that exact journal turn. It also keeps the
+  journal's independently reported usage. The turn index and usage fact
   must still match that journal record. Explicit image counts and accounting
   estimates must also be covered according to the same normalization and merge
   rules used for a journal write. Recovery persists the exact terminal
   history and checks its current revision before saving and acknowledging the
   outbox. Terminal payloads retain their original time and usage evidence.
+- Ordinary Codex terminal revisions retain the completion time of the same
+  exact provider, thread and turn, including when the in-memory completion is
+  gone. Recovery of an older outbox revision with a missing time reads the
+  latest valid prior revision of that identity, then exact provider terminal
+  telemetry. A verified later status correction still owns its own time.
+  Observation, retry and commit clocks are separate from completion time.
+  If recovery resolves a time from terminal evidence, the exact-revision
+  outbox acknowledgement also updates the ready-answer index in the same
+  SQLite transaction. Raw terminal timestamps and read cursors stay intact.
+- The configured `TurnEndDeliveryService.recoverJournalCompletion` supports a
+  read-only preview and an explicit addressable apply for a legacy Codex
+  terminal revision with missing time. The caller pins the current terminal
+  revision and the exact erroneous journal timestamp. The standalone
+  `turn-completion-recovery.mjs` command supports only read-only preview.
+  Apply uses the configured owner through `recoverCompletionFromDatabase`.
+  A turn-local interprocess lock protects the pinned revision through mutation
+  and readback. Writers changing a legacy revision with a missing timestamp
+  share the lock, and ordinary valid first or repeat commits keep their existing
+  SQLite path. The journal owner preserves the original timestamp and updates the same
+  local usage fact and rebuilds the affected day indexes. Retries can finish
+  the projection after an interrupted apply. The operation does not reopen
+  the outbox or replay provider, history, command or Telegram effects.
 - Transient SQLite busy/locked and journal-revision conflicts receive one
   runtime-scoped, bounded single-flight retry with capped backoff. Conflict
   recovery re-reads the exact projection before another write. A retry of an

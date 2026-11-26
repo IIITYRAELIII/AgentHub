@@ -2,6 +2,7 @@ import { turnEndKey } from "./turn-end-notifications.mjs";
 import { conciseTurnTitle } from "./turn-title.mjs";
 import { normalizeServiceTier } from "../domain/token-usage.mjs";
 import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
+import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
@@ -106,6 +107,7 @@ export class TurnEndDeliveryService {
     flushTurnProjections = null,
     ensureTurnUsageFact = null,
     readTurnProjection = null,
+    recoverTurnCompletion = null,
     finalizeRunDelivery = null,
     rememberLastMessage,
     rememberSeenTurn,
@@ -130,6 +132,7 @@ export class TurnEndDeliveryService {
     this.flushTurnProjections = flushTurnProjections;
     this.ensureTurnUsageFact = ensureTurnUsageFact;
     this.readTurnProjection = readTurnProjection;
+    this.recoverTurnCompletion = recoverTurnCompletion;
     this.finalizeRunDelivery = finalizeRunDelivery;
     this.rememberLastMessage = rememberLastMessage;
     this.rememberSeenTurn = rememberSeenTurn;
@@ -282,6 +285,19 @@ export class TurnEndDeliveryService {
     return { ...result, delivered: true };
   }
 
+  async recoverJournalCompletion(identity, { expectedCompletedAt, apply = false } = {}) {
+    if (!this.recoverTurnCompletion || identity?.provider !== "codex"
+      || !terminalCompletionTime(expectedCompletedAt)) return { eligible: false, applied: false };
+    const evidence = await this.terminalCommits?.completionTimeEvidence(identity, { verifyTelemetry: true });
+    if (!evidence?.completedAt || evidence.sourceRevision === evidence.terminalRevision) {
+      return { eligible: false, applied: false };
+    }
+    if (apply !== true) return this.recoverTurnCompletion(evidence, { expectedCompletedAt });
+    const result = await this.terminalCommits.withCurrentCompletionRevision(evidence,
+      () => this.recoverTurnCompletion(evidence, { expectedCompletedAt, apply: true }));
+    return result ?? { eligible: false, applied: false, reason: "stale-terminal-revision" };
+  }
+
   async deliverOutbox(item, { waitForProjection = null, projectionOnly = false, startupTraceId = null } = {}) {
     if (!item || !this.terminalCommits) return false;
     const key = turnEndKey(item);
@@ -312,10 +328,23 @@ export class TurnEndDeliveryService {
           let projection = this.readTurnProjection
             ? await measure("terminal-projection-readback", claimed, () => this.readTurnProjection(completion))
             : null;
+          const needsCodexTime = claimed.provider === "codex"
+            && !terminalCompletionTime(completion.completedAt, completion.startedAt);
+          const sparseTime = completion.completedAt == null || needsCodexTime;
+          let resolvedCompletedAt = "";
+          if (needsCodexTime) {
+            const evidence = await this.terminalCommits.completionTimeEvidence?.(claimed);
+            resolvedCompletedAt = evidence?.completedAt || "";
+            const record = projection?.record;
+            const journalTime = projectionIdentityMatches(record, completion)
+              ? terminalCompletionTime(record.completedAt, completion.startedAt)
+              : "";
+            completion.completedAt = resolvedCompletedAt || journalTime;
+          }
           let journalCurrent = projectionRecordMatches(projection, completion, notificationBody);
           // For a sparse terminal the journal proof alone does not cover the exact
           // history revision, even if its display and accounting are already current.
-          if (!journalCurrent || completion.completedAt == null || preservesReportedUsage(projection?.record, completion)) {
+          if (!journalCurrent || sparseTime || preservesReportedUsage(projection?.record, completion)) {
             await measure("terminal-history-persist", claimed, async () => {
               const historyProjection = await this.persistHistory(history, {
                 answer: notificationBody,
@@ -399,8 +428,10 @@ export class TurnEndDeliveryService {
           this.rememberCompletion(completion, notificationBody);
           this.legacy.markProjected(completion);
           await measure("terminal-state-save", completion, () => this.saveState());
-          const acknowledged = await measure("terminal-outbox-ack", claimed, () => this.terminalCommits.acknowledge(claimed));
-          if (waitForProjection && !acknowledged) return false;
+          const ackIdentity = resolvedCompletedAt ? { ...claimed, resolvedCompletedAt } : claimed;
+          const acknowledged = await measure("terminal-outbox-ack", claimed,
+            () => this.terminalCommits.acknowledge(ackIdentity));
+          if ((waitForProjection || resolvedCompletedAt) && !acknowledged) return false;
           const commandId = String(history.clientUserMessageId ?? completion.clientUserMessageId ?? "").trim();
           if (!projectionOnly) {
             this.commandTrace?.recordBestEffort?.({
