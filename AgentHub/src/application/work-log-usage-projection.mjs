@@ -90,21 +90,6 @@ function normalizeImageGenerationCount(value, { estimatedCredits = 0, estimateKi
   return Math.max(0, Math.round(normalizeEstimatedCredits(estimatedCredits) / IMAGE_GENERATION_ESTIMATE_CREDITS));
 }
 
-function normalizedLedgerAccounting({ usage, usageReported, estimatedCredits, estimateKind, imageGenerationCount }) {
-  const credits = normalizeEstimatedCredits(estimatedCredits);
-  const kind = String(estimateKind ?? "").trim();
-  return {
-    usage: normalizeTokenUsage(usage),
-    usageReported: usageReported === true,
-    estimatedCredits: credits,
-    estimateKind: kind,
-    imageGenerationCount: normalizeImageGenerationCount(imageGenerationCount, {
-      estimatedCredits: credits,
-      estimateKind: kind,
-    }),
-  };
-}
-
 function mergeLedgerAccounting(existing, incoming) {
   if (incoming.usageReported || !existing.usageReported) {
     existing.usage = incoming.usage;
@@ -3118,6 +3103,20 @@ export function applyWorkLogUsage(workLogText, workLogId, usage) {
   );
 }
 
+function normalizedLedgerAccounting({ usage, usageReported, estimatedCredits, estimateKind, imageGenerationCount, model }) {
+  const credits = normalizeEstimatedCredits(estimatedCredits);
+  const kind = String(estimateKind ?? "").trim();
+  return {
+    usage: normalizeTokenUsage(isGpt62UsageModel(model) ? normalizeJournalTokenUsage(usage, model) : usage),
+    usageReported: usageReported === true,
+    estimatedCredits: credits,
+    estimateKind: kind,
+    imageGenerationCount: normalizeImageGenerationCount(imageGenerationCount, {
+      estimatedCredits: credits, estimateKind: kind,
+    }),
+  };
+}
+
 export function incomingLedgerRecord({
   provider = "codex",
   threadId,
@@ -3159,7 +3158,6 @@ export function incomingLedgerRecord({
   observedAt,
   status,
 }) {
-  const usage = isGpt62UsageModel(model) ? normalizeJournalTokenUsage(providerUsage, model) : providerUsage;
   const normalizedServiceUsageKind = ["context-probe", "context-compaction"].includes(serviceUsageKind)
     ? serviceUsageKind : "";
   const accountFields = normalizedAccountFields(normalizedServiceUsageKind ? {
@@ -3175,7 +3173,7 @@ export function incomingLedgerRecord({
   return {
     workLogId,
     projectRoot: normalizeProjectRoot(projectRoot),
-    ...normalizedLedgerAccounting({ usage, usageReported, estimatedCredits, estimateKind, imageGenerationCount }),
+    ...normalizedLedgerAccounting({ usage: providerUsage, usageReported, estimatedCredits, estimateKind, imageGenerationCount, model }),
     model: String(model ?? "").trim().toLowerCase(),
     serviceTier: serviceTier == null ? "" : normalizeServiceTier(serviceTier),
     pricingMetadataResolved: Boolean(String(model ?? "").trim() && serviceTier != null),

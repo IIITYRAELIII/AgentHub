@@ -93,6 +93,7 @@
       "paths": [
         "docs/decisions/ADR-HUB-342-catalog-terminal-absorption.md",
         "tests/public/completed-compaction-activity.test.mjs",
+        "docs/decisions/ADR-HUB-534-ready-chat-recovery.md",
         "docs/decisions/ADR-HUB-392-exact-orphan-recovery.md",
         "tests/providers/shared/codex-orphan-recovery.test.mjs",
         "tests/providers/shared/codex-cancellation-terminal-settlement.test.mjs",
@@ -235,6 +236,7 @@
         "tests/runtime/test-contour-manual-lock.test.mjs",
         "tests/runtime/owner-runtime-lifecycle-queue.test.mjs",
         "tests/helpers/owner-runtime-lifecycle.fixture.mjs",
+        "docs/decisions/ADR-HUB-534-ready-chat-recovery.md",
         "src/application/stream-context-maintenance-service.mjs",
         "tests/application/stream-context-maintenance-service.test.mjs",
         "tests/providers/shared/provider-turn-services.test.mjs",
@@ -386,6 +388,7 @@
       "title": "Local command latency",
       "document": "PERF-001-local-latency.md",
       "paths": [
+        "docs/decisions/ADR-HUB-534-ready-chat-recovery.md",
         "src/infrastructure/filesystem/task-dependency-inputs.mjs",
         "src/infrastructure/filesystem/task-worktree-dependencies.mjs",
         "src/infrastructure/filesystem/task-git-workspace.mjs",
