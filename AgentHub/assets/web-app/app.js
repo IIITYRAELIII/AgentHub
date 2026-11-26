@@ -7518,6 +7518,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
   const headingPattern = /^\s*(#{1,6})\s+(.+)$/u;
   const listItemPattern = /^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u;
   let checkpoint = null;
+  let canCheckpoint = trackPrefix;
   let canEndAtBlank = true;
   let index = 0;
   while (index < lines.length) {
@@ -7526,7 +7527,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       index += 1;
       // The parser must reach a terminated blank outside a block. Lists can
       // consume later items past any number of blanks, so keep the list open.
-      if (trackPrefix && canEndAtBlank && index < lines.length && target.lastChild) {
+      if (canCheckpoint && canEndAtBlank && index < lines.length && target.lastChild) {
         checkpoint = { index, anchor: target.lastChild };
       }
       continue;
@@ -7542,6 +7543,9 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       continue;
     }
     if (isVisualizationLine(line)) {
+      // The artifact may become available on the next append. Keep its
+      // one-shot loading element in the part the renderer refreshes.
+      canCheckpoint = false;
       const { provider, threadId, streamId, turnId, itemId } = visualizationOwner;
       const load = provider === "codex" && threadId && streamId && turnId && itemId
         ? (markerHash) => new Promise((resolve, reject) => emit("history:visualization", {
@@ -8589,7 +8593,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     } else {
       const { provider, threadId, turnId, itemId, responsePhase } = liveMessage;
       const scope = task?.id && provider && threadId && turnId && itemId
-        ? JSON.stringify([task.id, provider, threadId, turnId, itemId, responsePhase, fileContext])
+        ? JSON.stringify([task.id, task.streamId, liveMessage.streamId, provider, threadId, turnId, itemId, responsePhase, fileContext])
         : "";
       if (!scope) liveMarkdownPrefixes.delete(body);
       renderMarkdown(body, visibleText, fileContext, "agent", 0, scope);

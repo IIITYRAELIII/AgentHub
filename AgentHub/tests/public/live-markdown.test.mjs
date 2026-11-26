@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { launchBrowser, openFixture } from "./composer-production.fixture.mjs";
 
@@ -65,4 +66,52 @@ test("live Markdown keeps completed blocks on append and matches a full render",
       }
     });
   }
+});
+
+test("an exact live visualization that was unavailable can load on the next append", async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+  const diagnostics = await openFixture(page, { surface: "browser", localWeb: true, directTransport: true });
+  const frame = await readFile(new URL("../../assets/web-app/visualization-frame.html", import.meta.url), "utf8");
+  await page.route("**/visualization-frame.html", (route) => route.fulfill({ contentType: "text/html", body: frame }));
+
+  const requests = [];
+  let artifact = null;
+  await page.route("**/api/control", (route) => {
+    const { action, params } = route.request().postDataJSON();
+    if (action !== "task-history" || !params?.visualization) return route.fallback();
+    const { provider, threadId, streamId, visualization } = params;
+    const address = { provider, threadId, streamId, ...visualization };
+    requests.push(address);
+    return route.fulfill({ json: { ok: true, result: { ...address, html: artifact } } });
+  });
+
+  const identity = { provider: "codex", streamId: "stream-a", threadId: "thread-a", turnId: "visualization-turn",
+    itemId: "visualization-answer", responsePhase: "final_answer", author: "Codex" };
+  const marker = "\uE200visualize\uE202" + JSON.stringify({ path: "chart.html", title: "Chart" }) + "\uE201";
+  const initial = "Stable paragraph\n\n" + marker + "\n\nWriting";
+  const publish = (text) => page.evaluate(({ owner, text }) => {
+    window.AgentHub.setLive("stream-a", { ...owner, text });
+  }, { owner: identity, text });
+  const body = page.locator("[data-live-body]");
+  const card = body.locator("hub-message-visualization");
+  await publish(initial);
+  await card.scrollIntoViewIfNeeded();
+  await card.getByText("Визуализация недоступна").waitFor();
+  assert.equal(requests.length, 1);
+  await body.evaluate((node) => { window.__liveMarkdownBeforeChart = node.firstElementChild; });
+
+  artifact = "<p>Visible chart</p>";
+  await publish(initial + " is done");
+  await card.scrollIntoViewIfNeeded();
+  await card.frameLocator("iframe").frameLocator("iframe").getByText("Visible chart").waitFor();
+  assert.equal(await body.evaluate((node) => node.firstElementChild === window.__liveMarkdownBeforeChart), true);
+  assert.match(await body.textContent(), /Writing is done/u);
+  const [{ markerHash }] = requests;
+  assert.match(markerHash, /^[a-f0-9]{64}$/u);
+  const { provider, streamId, threadId, turnId, itemId } = identity;
+  assert.deepEqual(requests, Array.from({ length: 2 }, () => ({ provider, streamId, threadId, turnId, itemId, markerHash })));
+  assert.equal(await card.locator("iframe").getAttribute("sandbox"), "allow-scripts");
+  assert.deepEqual(diagnostics.filter((error) => !error.includes("The document is sandboxed and lacks")), []);
 });
