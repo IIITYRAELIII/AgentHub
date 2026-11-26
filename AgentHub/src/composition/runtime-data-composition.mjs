@@ -13,6 +13,8 @@ import { DeferredComposerTransferRegistry } from "../application/deferred-compos
 
 export async function createRuntimeDataComposition({
   config,
+  measureStartup = (_stage, operation) => operation(),
+  startStartupSpan = null,
   projects,
   taskDiffsFile,
   taskSyncFile,
@@ -36,7 +38,11 @@ export async function createRuntimeDataComposition({
   const messagePins = new StreamMessagePinStore({
     databaseFile: path.join(config.dataDir, "journal.sqlite"),
   });
-  await Promise.all([taskDiffs.load(), taskSyncStore.load(), messagePins.initialize()]);
+  await Promise.all([
+    measureStartup("pre-web-task-diffs", () => taskDiffs.load()),
+    measureStartup("pre-web-task-sync", () => taskSyncStore.load({ startStartupSpan })),
+    measureStartup("pre-web-message-pins", () => messagePins.initialize()),
+  ]);
   await taskSyncStore.save();
 
   return {
