@@ -131,6 +131,8 @@ function coalesceHydrationMessages(messages) {
 }
 
 export class CodexAppServerTransport {
+  #childRetirement = null;
+
   constructor({
     spawnProcess,
     stopProcessTree,
@@ -221,7 +223,7 @@ export class CodexAppServerTransport {
   }
 
   async start() {
-    if (this.child) return this.child;
+    if (this.child && this.child !== this.endingChild) return this.child;
     if (this.startPromise) return this.startPromise;
     this.startPromise = this.#start();
     try {
@@ -232,6 +234,8 @@ export class CodexAppServerTransport {
   }
 
   async #start() {
+    const retirement = this.#childRetirement;
+    if (retirement) await retirement.promise;
     let child;
     try {
       child = await this.spawnProcess(["app-server", "--stdio"]);
@@ -251,11 +255,14 @@ export class CodexAppServerTransport {
     this.generation += 1;
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (data) => this.onStderr(String(data).trimEnd()));
-    child.on("error", (error) => void this.#handleExit(child, null, null, error));
-    child.stdin.on("error", (error) => void this.#handleExit(child, null, null, error));
+    const reportExit = (code, signal, error) => {
+      if (this.stopOperation?.child !== child) void this.#handleExit(child, code, signal, error);
+    };
+    child.on("error", (error) => reportExit(null, null, error));
+    child.stdin.on("error", (error) => reportExit(null, null, error));
     if (this.createInterfaceImpl) {
       // Explicit synchronous reader injection for scheduler tests.
-      child.on("exit", (code, signal) => void this.#handleExit(child, code, signal));
+      child.on("exit", reportExit);
       this.lines = this.createInterfaceImpl({ input: child.stdout });
       this.lines.on("line", (line) => {
         if (this.child !== child) return;
@@ -272,16 +279,14 @@ export class CodexAppServerTransport {
       const finish = () => {
         if (!processClosed || !outputEnded) return;
         // Deliver the already framed notifications before reporting the exit.
-        setImmediate(() => {
-          if (this.stopOperation?.child !== child) void this.#handleExit(child, exitCode, exitSignal);
-        });
+        setImmediate(() => reportExit(exitCode, exitSignal));
       };
       child.on("exit", () => {
-        if (this.child === child) this.endingChild = child;
+        if (this.child === child) this.#beginChildRetirement(child);
       });
       child.on("close", (code, signal) => {
         if (this.child !== child) return;
-        this.endingChild = child;
+        this.#beginChildRetirement(child);
         processClosed = true;
         exitCode = code;
         exitSignal = signal;
@@ -309,13 +314,19 @@ export class CodexAppServerTransport {
 
   stop() {
     const child = this.child;
-    return child ? this.#stopChild(child, "owner-stop", new Error("stopped by Hub owner")) : Promise.resolve();
+    if (child) return this.#stopChild(child, "owner-stop", new Error("stopped by Hub owner"));
+    return this.#childRetirement?.promise ?? Promise.resolve();
+  }
+
+  #beginChildRetirement(child) {
+    this.endingChild = child;
+    return this.#childRetirement ??= Promise.withResolvers();
   }
 
   #stopChild(child, signal, cause) {
     if (this.child !== child) return Promise.resolve();
     if (this.stopOperation?.child === child) return this.stopOperation.promise;
-    this.endingChild = child;
+    this.#beginChildRetirement(child);
     const stopping = async () => {
       const outputClosed = this.lines?.close?.();
       try {
@@ -835,6 +846,7 @@ export class CodexAppServerTransport {
 
   async #handleExit(instance, code, signal, cause = null, outputClosed = null) {
     if (this.child !== instance) return;
+    const retirement = this.#beginChildRetirement(instance);
     const detail = cause?.message ?? `code=${code}, signal=${signal}`;
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
@@ -866,14 +878,21 @@ export class CodexAppServerTransport {
     this.endingChild = null;
     this.child = null;
     try {
-      await (outputClosed ?? output?.close?.());
-    } catch (error) {
-      this.onMessageError(error);
-    }
-    try {
-      await this.onExit?.({ code, signal, cause, detail });
-    } catch (error) {
-      this.onMessageError(error);
+      try {
+        await (outputClosed ?? output?.close?.());
+      } catch (error) {
+        this.onMessageError(error);
+      }
+      try {
+        await this.onExit?.({ code, signal, cause, detail });
+      } catch (error) {
+        this.onMessageError(error);
+      }
+    } finally {
+      // The exit owner still sees this generation while the old worker joins
+      // and its exit is reported. Only then may start publish a replacement.
+      this.#childRetirement = null;
+      retirement.resolve();
     }
   }
 }

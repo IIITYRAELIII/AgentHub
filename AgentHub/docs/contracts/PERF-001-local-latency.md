@@ -185,7 +185,8 @@ results. The worker-side fallback can be removed when the supported Codex
 channel proves that all accepted versions honor the option. One ordered
 output channel feeds the existing RPC and notification
 owners. Stop discards the old output and naturally exiting processes drain
-complete frames. Pending RPC timeouts still distinguish dispatched unknown
+complete frames. A replacement starts after the retiring worker joins and its
+exit is reported. Pending RPC timeouts still distinguish dispatched unknown
 effects from requests that did not reach the pipe.
 
 Existing latest-response diagnostics retain only bounded RPC identities and

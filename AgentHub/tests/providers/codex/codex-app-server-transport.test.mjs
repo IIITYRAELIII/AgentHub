@@ -468,6 +468,81 @@ test("CodexAppServerTransport coalesces concurrent starts", async () => {
 });
 
 
+for (const mode of ["natural EOF", "concurrent Stop/start"]) {
+  test(`Codex transport retires the old generation before replacement on ${mode}`, { timeout: 10_000 }, async (t) => {
+    const first = fakeChild({ pid: 111 });
+    const replacement = fakeChild({ pid: 222 });
+    const children = [first, replacement];
+    const timeline = [];
+    const writes = [];
+    const exitReported = Promise.withResolvers();
+    const releaseProcessStop = Promise.withResolvers();
+    const originalExitCode = 7;
+    const finalFrame = { method: "fixture/final", params: { id: "old-final" } };
+    const transport = new CodexAppServerTransport({
+      spawnProcess: () => {
+        const child = children.shift();
+        timeline.push(["spawn", child.pid]);
+        child.stdin.on("data", (chunk) => writes.push([child.pid, JSON.parse(chunk).method]));
+        return child;
+      },
+      stopProcessTree: async (pid) => {
+        if (pid === first.pid) await releaseProcessStop.promise;
+        return true;
+      },
+      onMessage: (message) => timeline.push(["frame", transport.generation, message]),
+      onExit: ({ code, signal }) => {
+        timeline.push(["exit", transport.generation, transport.pid, code, signal]);
+        exitReported.resolve();
+      },
+      maxConcurrentRequests: 1,
+      rpcTimeoutMs: 5_000,
+      onStderr: () => {},
+    });
+    t.after(async () => {
+      releaseProcessStop.resolve();
+      await transport.stop();
+    });
+
+    await transport.start();
+    const sent = assert.rejects(transport.request("turn/start"), { deliveryOutcome: "unknown", uncertain: true });
+    const queued = assert.rejects(transport.request("fixture/unwritten", {}, { priority: "background" }), {
+      deliveryOutcome: "not-sent", uncertain: false,
+    });
+    assert.deepEqual(writes, [[first.pid, "turn/start"]]);
+
+    let stopped;
+    if (mode === "natural EOF") {
+      first.stdout.end(JSON.stringify(finalFrame));
+      first.emit("exit", originalExitCode, null);
+      first.emit("close", originalExitCode, null);
+    } else {
+      stopped = transport.stop();
+    }
+    const concurrent = transport.start();
+    releaseProcessStop.resolve();
+    await Promise.all([sent, queued]);
+    const later = transport.start();
+    const [restarted, coalesced] = await Promise.all([concurrent, later, exitReported.promise, stopped]);
+
+    assert.deepEqual(timeline, mode === "natural EOF" ? [
+      ["spawn", first.pid],
+      ["frame", 1, finalFrame],
+      ["exit", 1, null, originalExitCode, null],
+      ["spawn", replacement.pid],
+    ] : [
+      ["spawn", first.pid],
+      ["exit", 1, null, null, "owner-stop"],
+      ["spawn", replacement.pid],
+    ]);
+    assert.equal(restarted, replacement);
+    assert.equal(coalesced, replacement);
+    assert.equal(transport.generation, 2);
+    assert.deepEqual(writes, [[first.pid, "turn/start"]]);
+  });
+}
+
+
 function diagnosticWire(child, value) {
   const line = JSON.stringify(value);
   child.stdout.write(`${line}\n`);
