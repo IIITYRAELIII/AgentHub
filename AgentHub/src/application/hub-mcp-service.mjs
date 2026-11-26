@@ -574,6 +574,12 @@ export class HubMcpService {
     for (const receipt of this.workspaceCatalog.pendingMcpOperations()) {
       if (receipt.taskExecution?.cancellation) continue;
       if (this.workspaceCatalog.claimCustodyForOriginal?.(receipt.requestId)) continue;
+      if (receipt.toolName === TASK_COMPLETE_BATCH) {
+        await this.workspaceCatalog.markMcpOperationUnknown(receipt.requestId,
+          new Error("Interrupted batch has no saved summary; repeat the original request to read its child receipts"));
+        reconciled += 1;
+        continue;
+      }
       await this.workspaceCatalog.beginMcpOperationReconciliation?.(receipt.requestId);
       if (receipt.toolName === "hub_task_reassign") {
         const assigned = this.taskBoard.assignmentOutcome?.(receipt.requestId);
@@ -1136,6 +1142,7 @@ export class HubMcpService {
   async #submitTaskOperation(context, toolName, args, invoke) {
     const requestId = requiredText(args.request_id, "request id", 200);
     const existing = this.workspaceCatalog.mcpOperation(requestId);
+    if (toolName === TASK_COMPLETE_BATCH) context = this.#batchReceiptContext(context, args, existing);
     let recoveringCleanup = false;
     if (existing) {
       if (existing.workspaceId !== context.workspaceId || existing.streamId !== context.streamId
@@ -1261,6 +1268,7 @@ export class HubMcpService {
     if (name === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
       args = { ...args, request_id: randomUUID() };
     }
+    if (name === TASK_COMPLETE_BATCH) await this.#startupReconciliation;
     return this.#submitTaskOperation(context, name, args, onAdmission => this.call(name, args, { onAdmission }));
   }
 
@@ -1299,10 +1307,14 @@ export class HubMcpService {
       return { ...receipt, result: withArchiveCleanupInstruction(receipt.result) };
     }
     await this.#startupReconciliation;
-    const context = this.#authorize(args.context_token);
+    let context = this.#authorize(args.context_token);
     const toolName = String(name ?? "");
     if (toolName === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
       args = { ...args, request_id: randomUUID() };
+    }
+    if (toolName === TASK_COMPLETE_BATCH) {
+      const requestId = requiredText(args.request_id, "request id", 200);
+      context = this.#batchReceiptContext(context, args, this.workspaceCatalog.mcpOperation(requestId));
     }
     if (MUTATING_TOOLS.has(toolName)) {
       // Check the durable successor envelope before occupying its request ID.
@@ -2419,6 +2431,18 @@ export class HubMcpService {
     return compactCompleteResult(result);
   }
 
+  #batchReceiptContext(context, args, receipt) {
+    // A new provider Thread in the same Stream can resume the exact batch.
+    // Keep the original receipt's audit identity on its deterministic children.
+    if (receipt?.toolName === TASK_COMPLETE_BATCH && receipt.workspaceId === context.workspaceId
+        && receipt.streamId === context.streamId && receipt.provider === context.provider
+        && (receipt.actorKind ?? "provider") === (context.actorKind ?? "provider")
+        && receipt.argumentsHash === argumentsHash(args)) {
+      return { ...context, auditThreadId: receipt.threadId };
+    }
+    return context;
+  }
+
   async #completeTaskBatch(context, args) {
     let taskIds;
     try {
@@ -2493,6 +2517,7 @@ export class HubMcpService {
   async #completeBatchChild(context, toolName, args) {
     const requestId = args.request_id, childHash = argumentsHash(args);
     let operation = this.workspaceCatalog.mcpOperation(requestId);
+    const previouslyUnknown = operation?.status === "unknown";
     const matches = row => row.workspaceId === context.workspaceId && row.streamId === context.streamId
       && row.provider === context.provider && row.threadId === context.auditThreadId
       && (row.actorKind ?? "provider") === (context.actorKind ?? "provider")
@@ -2508,12 +2533,15 @@ export class HubMcpService {
       operation = this.workspaceCatalog.mcpOperation(requestId);
     }
     if (operation && !matches(operation)) return { outcome: "failed", summary: { outcome: "failed", error: "Child receipt identity differs" } };
-    if (operation?.status === "unknown" && !this.#pendingMutations.has(requestId)
-        && (args.completion_mode === "close" || (args.completion_mode === "archive" && args.confirm_cleanup === true))) {
-      // Continue the admitted child through the single-operation reconciler.
+    if (operation?.status === "unknown" && !this.#pendingMutations.has(requestId)) {
       try {
-        await this.#reconcilePublishedDeliveryComplete(context, { operation_request_id: requestId,
-          task_id: args.task_id, expected_arguments_hash: childHash });
+        if (args.completion_mode === "close" || (args.completion_mode === "archive" && args.confirm_cleanup === true)) {
+          // Continue the admitted child through the single-operation reconciler.
+          await this.#reconcilePublishedDeliveryComplete(context, { operation_request_id: requestId,
+            task_id: args.task_id, expected_arguments_hash: childHash });
+        } else if (previouslyUnknown && context.admissionReceipt?.replayed) {
+          await this.#recoverBatchChildReceipt(context, args, operation);
+        }
       } catch (failure) {
         error = failure;
       }
@@ -2524,6 +2552,41 @@ export class HubMcpService {
     return { outcome, result: operation?.result, summary: { outcome,
       receipt: { requestId, argumentsHash: childHash, status: operation?.status ?? "not_found" },
       ...(message ? { error: message } : {}) } };
+  }
+
+  async #recoverBatchChildReceipt(context, args, operation) {
+    const requestId = operation.requestId;
+    if (operation.taskExecution?.cancellation || this.taskBoard.lifecycleTransition(requestId)) return;
+    const outcome = this.taskBoard.lifecycleOutcome(requestId);
+    if (outcome && (outcome.taskId !== args.task_id || outcome.operationId !== requestId)) return;
+    let result;
+    let proof;
+    if (operation.toolName === "hub_task_status_update") {
+      const task = outcome?.result?.task;
+      const delivery = outcome?.result?.evidence?.manualDelivery;
+      if (outcome?.kind !== "workflow" || outcome.result.rollback || task?.id !== args.task_id
+          || task.workflowStatus !== "done" || delivery?.taskId !== task.id
+          || !delivery.manualDelivery?.length || !delivery.manualDelivery.every(({ delivery: verified }) =>
+            verified?.kind === "verified-manual-task-delivery-v1" && verified.revision === args.manual_delivery.revision
+            && verified.releaseId === args.manual_delivery.releaseId
+            && verified.manifestSha256 === args.manual_delivery.manifestSha256)) return;
+      result = { ...compactTask(task), ...(outcome.result.evidence.response ?? {}) };
+      proof = "terminal_manual_delivery";
+    } else {
+      // The exact child hash proves retain-artifacts preview with no confirmation.
+      // Only the single Complete owner can read a new token or its saved preview.
+      const saved = outcome?.result?.evidence;
+      if (outcome && (outcome.kind !== "complete" || saved?.archive !== true || !saved.originalArguments
+          || argumentsHash(saved.originalArguments) !== operation.argumentsHash)) return;
+      result = outcome ? compactCompleteResult(completedLifecycleResult(outcome)) : await this.#completeTask(context, args);
+      if (result?.confirmationRequired !== true || result.task?.id !== args.task_id || !result.cleanupToken) return;
+      proof = "read_only_archive_preview";
+    }
+    await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
+      workspaceId: context.workspaceId, toolName: operation.toolName, result,
+      reconciliation: { kind: "task-complete-batch-child-receipts-v1", proof,
+        previousError: operation.error, previousCompletedAtMs: operation.completedAtMs },
+    });
   }
 
   async #deleteTask(context, args = {}) {

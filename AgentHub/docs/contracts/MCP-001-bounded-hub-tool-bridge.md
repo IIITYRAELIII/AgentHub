@@ -1150,12 +1150,17 @@ token, Task lease and CAS. Optional
 before archive, leaving each failed or unresolved item visible in the result.
 A bounded batch preserves the full index of item outcomes in the outer receipt.
 
-An exact aggregate repeat may read existing child receipts and admit only
-missing stages under deterministic child IDs. An unresolved archive can
-settle through the single-card reconciler when its exact admitted evidence
-exists. A missing or unresolved effect is never labeled an archived Task.
-Terminal child receipts are not replayed. Terminal aggregate readback is
-immutable; an unresolved child has its own canonical readback.
+Startup retains an interrupted aggregate as UNKNOWN when its summary was
+lost. The original request with identical arguments can continue from the
+same authenticated Workspace, Stream and provider after Thread rotation.
+The saved actor and deterministic child IDs remain attached to that batch.
+The repeat reads terminal children and admits missing stages. An UNKNOWN Done
+can settle from its exact committed workflow outcome. An UNKNOWN retain-only
+preview can read its exact saved result or obtain a current token through the
+single-card preview owner. An unresolved archive can settle through the
+single-card reconciler when its exact admitted evidence exists.
+A missing or unresolved effect is never labeled an archived Task. Terminal
+child receipts are not replayed. Terminal aggregate readback is immutable.
 
 Successful complete/delete preview compaction preserves action, token, exact
 Task identity/revision and the complete preview digest/length within 64 KiB.
