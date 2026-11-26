@@ -104,6 +104,55 @@ async function setBoard(page, boardWorkspaces = workspaces) {
   }, { tasks, workspaces: boardWorkspaces });
 }
 
+test("Busy and archived Task cards offer reassignment and address the original revision", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    for (const width of [1440, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 860 } });
+      try {
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        await openFixture(page);
+        const entries = [task("1", { status: "started", streamId: "old", revision: 7, workflowStatus: "testing" }),
+          task("2", { status: "done", streamId: "old", revision: 11, workflowStatus: "awaiting_implementation" })];
+        await page.evaluate(tasks => {
+          document.documentElement.dataset.view = "dashboard";
+          window.AgentHubTaskBoard.setSnapshot({
+            tasks, workspaces: [{ id: "one", name: "Agent HUB", streams: [{ id: "old", name: "Old" }, { id: "next", name: "Next" }] }],
+            conversations: [{ streamId: "old", running: true }], deferredInputs: [{ streamId: "old" }],
+          });
+        }, entries);
+        for (const entry of entries) {
+          if (entry.status === "done") await page.locator("[data-task-board-completed-toggle]").click();
+          await page.locator(`[data-board-task-id="${entry.id}"]`).first().click();
+          const card = page.locator("[data-task-card-modal]");
+          assert.equal(await card.locator("[data-task-archive-trigger]").count(), entry.status === "done" ? 0 : 1);
+          await card.getByRole("button", { name: "Переназначить…" }).click();
+          const picker = page.locator("[data-task-start-modal]");
+          const next = picker.getByRole("button", { name: /Next/u });
+          assert.equal(await next.isEnabled(), true);
+          assert.equal(await picker.locator("[data-task-start-submit]").isEnabled(), true);
+          if (process.env.AGENT_HUB_QA_SCREENSHOT && entry.status === "started") {
+            await page.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", "-" + width + ".png") });
+          }
+          await next.click();
+          const { clientUserMessageId, provider, ...action } = await page.evaluate(() => window.__boardActions.at(-1));
+          assert.ok(clientUserMessageId.startsWith(`board-task:${entry.id}:`));
+          assert.ok(provider);
+          assert.deepEqual(action, { type: "start", id: entry.id, workspaceId: "one",
+            streamId: "next", reassign: true, expectedRevision: entry.revision });
+        }
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test("Task card opens exact journal links and fences on-demand Git previews", { timeout: 30_000 }, async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);

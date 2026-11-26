@@ -42,6 +42,7 @@
 
   function taskCleanupConfirmationText(confirmation = {}) {
     const preview = confirmation.preview ?? {};
+    if (preview.retainedWithoutCleanup) return "Карточка будет закрыта. Статус работы, ветки, рабочие копии и история сохранятся.";
     if (preview.archive && preview.remainingArtifacts?.length) {
       return ["Останутся файлы и ветки:", ...preview.remainingArtifacts.map(item => {
         if (item.kind === "worktree_registration") return "Запись worktree: " + item.path;
@@ -567,11 +568,15 @@
   }
 
   function taskStartActionLabels(task) {
-    const reassigning = task?.status === "started";
+    const reassigning = taskUsesReassignment(task);
     return Object.freeze({
       eyebrow: reassigning ? "Переназначить Task" : "Начать работу",
       newStreamSubmit: reassigning ? "Создать Stream и переназначить" : "Создать Stream и начать",
     });
+  }
+
+  function taskUsesReassignment(task) {
+    return Boolean(task?.streamId) || ["started", "done"].includes(task?.status) || task?.workflowStatus === "done";
   }
 
   function taskAttachmentCountLabel(attachments) {
@@ -1115,7 +1120,7 @@
     boardScope: "all",
     taskCardModalRequested: false,
     openTaskId: null,
-    startingTaskId: null,
+    startingTask: null,
     creatingWorkspaceId: null,
     draggingColumnId: null,
     editingTaskId: null,
@@ -1576,15 +1581,8 @@
   function openStart(task) {
     const workspace = workspaceById(task.workspaceId);
     if (!workspace) return;
-    state.startingTaskId = task.id;
-    const reassigning = task.status === "started";
-    const currentStream = (workspace.streams ?? []).find((stream) => stream.id === task.streamId);
-    const currentAvailability = streamAvailability(
-      currentStream,
-      state.conversations,
-      state.deferredInputs,
-    );
-    const sourceBusy = reassigning && !currentAvailability.free;
+    const reassigning = taskUsesReassignment(task);
+    state.startingTask = { id: task.id, workspaceId: workspace.id, reassign: reassigning, expectedRevision: task.revision };
     const actionLabels = taskStartActionLabels(task);
     startEyebrow.textContent = actionLabels.eyebrow;
     startSubmit.textContent = actionLabels.newStreamSubmit;
@@ -1596,8 +1594,6 @@
       startOptions.append(node("button", {
         type: "button",
         class: "task-start-stream",
-        disabled: sourceBusy ? "" : null,
-        title: sourceBusy ? "У текущего исполнителя ещё есть активный ход или очередь" : null,
         onclick: () => {
           closeStart();
           emit("start", {
@@ -1607,6 +1603,7 @@
             provider: state.provider,
             clientUserMessageId: taskLaunchMessageId(task.id),
             reassign: reassigning,
+            ...(reassigning ? { expectedRevision: task.revision } : {}),
           });
         },
       }, [
@@ -1625,15 +1622,12 @@
     }
     startNewName.value = (task.title || task.text).slice(0, 80);
     startProvider.value = state.provider;
-    startNewName.disabled = sourceBusy;
-    startProvider.disabled = sourceBusy;
-    startNewForm.querySelector("button[type='submit']").disabled = sourceBusy;
     startModal.showModal?.();
     if (!startModal.open) startModal.setAttribute("open", "");
   }
 
   function closeStart() {
-    state.startingTaskId = null;
+    state.startingTask = null;
     startModal.close?.();
     startModal.removeAttribute("open");
   }
@@ -2077,11 +2071,11 @@
           expectedRevision: task.revision, requestId: crypto.randomUUID(), confirmCancel: true }),
       }));
     }
-    if (task.status !== "done" && taskWorkflowStatus(task) !== "done" && task.bucket === "workspace") {
+    if (task.bucket === "workspace") {
       actions.push(node("button", {
         type: "button",
         class: "board-task-primary",
-        text: task.status === "started" ? "Переназначить…" : "Начать работу",
+        text: taskUsesReassignment(task) ? "Переназначить…" : "Начать работу",
         onclick: () => { closeTaskCard(); openStart(task); },
       }));
     }
@@ -2736,9 +2730,10 @@
     })];
     const scopedTasks = singleStatusView && state.boardScope === "all"
       ? visibleTasks : selectedScopeTasks(visibleTasks);
-    const statuses = singleStatusView ? [state.statusFilter] : state.boardScope === "backlog" ? [] : state.completedOnly ? ["done"] : TASK_WORKFLOW_STATUSES.filter((status) => (
-      status !== "done" || scopedTasks.some((task) => taskWorkflowStatus(task) === "done")
-    ));
+    const statuses = singleStatusView ? [state.statusFilter] : state.boardScope === "backlog" ? []
+      : TASK_WORKFLOW_STATUSES.filter(status => state.completedOnly
+        ? (status === "done" && !scopedTasks.length) || scopedTasks.some(task => taskWorkflowStatus(task) === status)
+        : status !== "done" || scopedTasks.some(task => taskWorkflowStatus(task) === status));
     if (grouped) rendered.push(renderStatusMatrix(scopedTasks, statuses, emptyText));
     for (const status of state.boardView === "statuses" && !grouped ? statuses : []) {
       const presentation = taskWorkflowPresentation({ workflowStatus: status }, state.statusLanguage);
@@ -2995,7 +2990,7 @@
   });
   startNewForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const task = state.tasks.find((item) => item.id === state.startingTaskId);
+    const task = state.startingTask;
     if (!task) return;
     const streamName = startNewName.value.trim();
     if (!streamName) return;
@@ -3006,7 +3001,8 @@
       streamName,
       provider: startProvider.value,
       clientUserMessageId: taskLaunchMessageId(task.id),
-      reassign: task.status === "started",
+      reassign: task.reassign,
+      ...(task.reassign ? { expectedRevision: task.expectedRevision } : {}),
     });
   });
   document.querySelector("[data-workspace-task-dashboard]")?.addEventListener("click", () => {

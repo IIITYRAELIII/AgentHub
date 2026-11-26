@@ -4694,7 +4694,10 @@ document.addEventListener("agenthub:board-action", (event) => {
     if (!action) return;
     const { type: _type, ...params } = detail;
     if (lastSnapshot && ["move", "status"].includes(detail.type)) params.responseView = "task-board";
-    if (detail.type === "complete") params.completionMode = "archive";
+    if (detail.type === "complete") {
+      params.completionMode = "archive";
+      params.retainArtifacts = true;
+    }
     let result = await control(action, params);
     while (["complete", "remove"].includes(detail.type) && result.lifecycleResult?.confirmationRequired) {
       const decision = await window.AgentHubTaskCleanupConfirmation.confirm({
@@ -4708,7 +4711,12 @@ document.addEventListener("agenthub:board-action", (event) => {
     }
     succeeded = true;
     applySnapshot(result);
-    if (detail.type === "start") agentHub.showSelectedTask();
+    if (detail.type === "start" && result.startedBoardTask) agentHub.showSelectedTask();
+    if (result.taskAssignment?.launchStatus === "separate-start") {
+      agentHub.toast("Исполнитель изменён. Запуск в новом Stream выполняется отдельно.");
+    } else if (result.taskAssignment?.launchStatus === "unconfirmed") {
+      agentHub.toast("Исполнитель изменён. Запуск в новом Stream не подтверждён.");
+    }
     if (detail.type === "update") agentHub.toast("Изменения сохранены");
     if (detail.type === "status") agentHub.toast("Статус задачи изменён");
     if (detail.type === "remove") agentHub.toast("Задача удалена");

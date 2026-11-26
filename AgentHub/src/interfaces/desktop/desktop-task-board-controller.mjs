@@ -288,6 +288,7 @@ export class DesktopTaskBoardController {
     return {
       ...await this.snapshot({ refresh: true }),
       startedBoardTask: result.startedBoardTask,
+      ...(result.assignment ? { taskAssignment: result.assignment } : {}),
     };
   }
 }

@@ -64,6 +64,12 @@ selection, identity, replay boundaries and the other content proofs remain intac
 
 ## Task card archive (ADR-HUB-466)
 
+The ordinary Dashboard archive and the MCP archive with artifact retention
+close the card in the Task store. They preserve workflow status, Git artifacts,
+and publication evidence, and do not require Git or a release receipt.
+The confirmation binds the exact Task revision. The explicit cleanup and
+publication-proof modes retain their existing evidence requirements.
+
 Ordinary card archive does not attest delivery. It can clean exact, clean,
 Task-owned branches and worktrees using the existing published-result proof
 independently of which runtime is currently installed. Unverified repositories,

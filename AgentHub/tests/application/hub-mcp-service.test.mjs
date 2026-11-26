@@ -1305,23 +1305,24 @@ test("HubMcpService reassigns a started Task and preserves assignment context", 
   assert.match(operations.get("reassign-task").interstreamContentHash, /^[a-f0-9]{64}$/u);
 });
 
-test("HubMcpService blocks reassignment while the current executor is busy", async (context) => {
+test("HubMcpService delegates reassignment while the current executor is busy", async (context) => {
   const { service, token, tasks, taskLaunchCalls } = await fixture(context);
   Object.assign(tasks.get("task-current"), {
     status: "started", workflowStatus: "in_progress", streamId: "stream-1",
   });
 
-  await assert.rejects(() => service.call("hub_task_reassign", {
+  const result = await service.call("hub_task_reassign", {
     context_token: token,
     request_id: "reassign-busy-task",
     task_id: "task-current",
     stream_id: "stream-2",
     confirm_launch: true,
-  }), /active turn or queued input/u);
-  assert.equal(taskLaunchCalls.length, 0);
+  });
+  assert.equal(result.task.streamId, "stream-2");
+  assert.equal(taskLaunchCalls[0].reassign, true);
 });
 
-test("HubMcpService blocks reassignment while the current executor has queued input", async (context) => {
+test("HubMcpService delegates reassignment while the current executor has queued input", async (context) => {
   const { service, token, tasks, taskLaunchCalls } = await fixture(context);
   Object.assign(tasks.get("task-current"), {
     status: "started", workflowStatus: "in_progress", streamId: "stream-1",
@@ -1329,14 +1330,15 @@ test("HubMcpService blocks reassignment while the current executor has queued in
   service.setActiveRuns(() => []);
   service.setDeferredInputs(() => [{ id: "queued-current", streamId: "stream-1" }]);
 
-  await assert.rejects(() => service.call("hub_task_reassign", {
+  const result = await service.call("hub_task_reassign", {
     context_token: token,
     request_id: "reassign-queued-task",
     task_id: "task-current",
     stream_id: "stream-2",
     confirm_launch: true,
-  }), /active turn or queued input/u);
-  assert.equal(taskLaunchCalls.length, 0);
+  });
+  assert.equal(result.task.streamId, "stream-2");
+  assert.equal(taskLaunchCalls[0].reassign, true);
 });
 
 test("HubMcpService keeps workflow Done visible until explicit completion", async (context) => {

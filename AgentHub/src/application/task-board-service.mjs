@@ -309,6 +309,16 @@ export class TaskBoardService {
     return this.#withEvent(this.store.complete(id), "task.completed");
   }
 
+  commitRetainedArchive({ id, ...payload } = {}) {
+    return this.store.commitRetainedArchive(id, payload);
+  }
+
+  assignmentOutcome(operationId) { return this.store.assignmentOutcome(operationId); }
+
+  reassignCard({ id, ...payload } = {}) {
+    return this.store.reassignCard(id, payload);
+  }
+
   remove({ id } = {}) {
     return this.#resolved(this.store.remove(id), (removed) => {
       if (!removed) throw new Error("Задача не найдена");
@@ -340,9 +350,10 @@ export class TaskBoardService {
   claim({
     id, workspaceId, streamId, provider, threadId, turnId, operationId,
     operationKind = "claim", gitBaseline = null, forwardCustodyRequestId = null, validateClaimAdmission = null,
+    expectedRevision = null,
   } = {}) {
     const result = this.store.claim(id, {
-      workspaceId, streamId, provider, threadId, turnId, operationId, operationKind, gitBaseline, forwardCustodyRequestId, validateClaimAdmission,
+      workspaceId, streamId, provider, threadId, turnId, operationId, operationKind, gitBaseline, forwardCustodyRequestId, validateClaimAdmission, expectedRevision,
     });
     return this.#resolved(result, (task) => {
       const event = this.#event("task.claimed", task, { provider, threadId, turnId, operationId, operationKind });
