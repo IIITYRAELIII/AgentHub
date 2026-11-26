@@ -23,7 +23,8 @@ import {
   userMessageSnapshotAuthority,
 } from "../domain/canonical-user-messages.mjs";
 
-export const EMPTY_TURN_COMPLETION_TEXT = "Ход завершён без текстового ответа.";
+import { EMPTY_TURN_COMPLETION_TEXT } from "../domain/history-page-visibility.mjs";
+export { EMPTY_TURN_COMPLETION_TEXT };
 
 export function withoutMisclassifiedSubagentUsers(currentMessages, observedMessages) {
   const current = Array.isArray(currentMessages) ? currentMessages : [];
@@ -367,21 +368,24 @@ function codexAnswerPhase(item) {
 export function codexTurnActivityGroups(turn) {
   const groups = [];
   let current = null;
-  let target = null;
+  const annotationMessages = [];
   let exchangeAfterUser = null;
   for (const [index, item] of (Array.isArray(turn?.items) ? turn.items : []).entries()) {
     if (item?.type === "userMessage") {
       const text = textContent(item.content);
       const annotations = responseAnnotationDetails(text)?.items;
-      const userIdentity = { itemId: messageItemId(turn?.id, "user", item, index),
-        clientUserMessageId: item.clientId, sourceOccurrenceId: codexAppServerOccurrenceId(turn?.id, item, index) };
+      const userIdentity = {
+        itemId: messageItemId(turn?.id, "user", item, index),
+        clientUserMessageId: item.clientId,
+        sourceOccurrenceId: codexAppServerOccurrenceId(turn?.id, item, index),
+      };
       if (!codexSubagentNotificationDetails(text)) exchangeAfterUser = normalizedResponseAnnotationTarget(userIdentity);
-      const next = responseAnnotationTargetForMessages([{ ...userIdentity, role: "user", responseAnnotations: annotations }]);
-      if (next) target = next;
+      if (annotations?.length) annotationMessages.push({ ...userIdentity, role: "user", responseAnnotations: annotations });
     }
     const reasoning = codexVisibleReasoning(item);
     if (reasoning) {
       const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
+      const target = responseAnnotationTargetForMessages(annotationMessages);
       current = {
         id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
         ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
@@ -429,7 +433,7 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
       ))
       : []
   )).filter(([threadId]) => threadId));
-  let target = null;
+  const annotationMessages = [];
   const messages = items.flatMap((item, index) => {
     if (item?.type === "userMessage") {
       const rawText = textContent(item.content);
@@ -450,9 +454,11 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
       const taskReferences = userTaskReferencePromptDetails(rawText)?.references ?? [];
       const attachmentSources = codexAttachmentSources(item.content, envelope, rawText);
       const responseAnnotations = responseAnnotationDetails(rawText);
-      const nextTarget = responseAnnotationTargetForMessages([{ role: "user", itemId: messageItemId(turnId, "user", item, index),
-        clientUserMessageId, sourceOccurrenceId: codexAppServerOccurrenceId(turnId, item, index), responseAnnotations: responseAnnotations?.items }]);
-      if (nextTarget) target = nextTarget;
+      if (responseAnnotations?.items.length) annotationMessages.push({
+        role: "user", itemId: messageItemId(turnId, "user", item, index),
+        clientUserMessageId, sourceOccurrenceId: codexAppServerOccurrenceId(turnId, item, index),
+        responseAnnotations: responseAnnotations.items,
+      });
       const text = displayUserPrompt(rawText)
         || (attachmentSources.length ? (envelope ? "Вложение" : "Изображение") : "");
       const author = String(userAuthor).trim();
@@ -486,7 +492,8 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
       }] : [];
     }
     if (isCodexAnswerItem(item) && codexAnswerPhase(item) !== "partial_answer" && String(item.text ?? "").trim()) {
-      const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(item.text), target);
+      const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(item.text),
+        responseAnnotationTargetForMessages(annotationMessages));
       return [{
         itemId: messageItemId(turnId, "agent", item, index),
         role: "agent",
