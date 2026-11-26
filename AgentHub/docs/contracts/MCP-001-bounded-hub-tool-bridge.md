@@ -1051,11 +1051,17 @@ lease, cleanup and publication guards remain mandatory.
 For a manual card close, `hub_task_complete` uses `completion_mode=archive`
 with `retain_artifacts=true`, preview and exact confirmation. Its same-request
 outcome survives a lost reply. It has no source cleanup or publication effect.
+Its `retained-archive:` token binds the Task revision. A stale token is
+refused before Git inspection, and existing inventory tokens remain valid
+for their original preview.
 
 `hub_task_reassign` can also address an archived card. Its Task revision CAS
 and assignment receipt preserve the selected Stream and prior result across
 retry. `confirm_launch=true` preserves automatic launch for an available
-previous executor. A busy previous executor requires separate launch. An explicitly supplied
+previous executor. A busy previous executor requires a separate
+`hub_task_start` after the held checkout is available. A pending assignment
+defaults to its current Stream, accepts `expected_task_revision`, and admits
+delivery through the existing exact-request start CAS. An explicitly supplied
 message can use an existing destination Thread with a context Task reference.
 Assignment-only results carry no message delivery. The bridge accepts them
 from the exact durable Task assignment outcome; deliveries retain their

@@ -7,6 +7,9 @@ remain authoritative.
 
 Ordinary archive retains artifacts, Git references, workflow status and history.
 The Task store commits the closed card and its exact receipt together.
+The ordinary retained archive uses a distinct confirmation token. A stale token
+is refused before Git inspection. Inventory confirmations and previously
+admitted cleanup retain their existing meaning.
 Publication, release-service closure, optional Git cleanup and permanent
 deletion retain their separate proof and confirmation paths.
 
@@ -17,9 +20,12 @@ the current result after displacement. The old turn and inputs are left intact.
 Archived cards retain their closure status and time.
 
 The existing launch path may continue when the previous executor is available.
-The launcher rechecks activity and the committed assignment before delivery.
-Otherwise launch is a separate explicit action. An explicit message to an
-existing destination Thread uses a context reference in the busy case.
+Otherwise the card offers an explicit start in its assigned Stream. The Task row
+keeps the original checkout holder across successive assignments. The launcher
+checks that holder's active runs and queue, prepares the current assignment by
+revision, and admits one launch using the existing Task start protocol.
+An explicit message to an existing destination Thread uses a context reference
+in the busy case.
 A recovered assignment receipt does not replay a possible launch and reports
 unconfirmed delivery separately from the committed assignment.
 

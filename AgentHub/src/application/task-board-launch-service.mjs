@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
 
-import { taskDisplayText, taskDisplayTitle } from "../domain/task-board-task.mjs";
+import { TaskLifecycleBeginRejectedError, taskDisplayText, taskDisplayTitle } from "../domain/task-board-task.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 
 function requiredMethod(value, name) {
@@ -21,6 +21,8 @@ function samePath(left, right) {
 }
 
 export class TaskBoardLaunchService {
+  #inFlightStarts = new Set();
+
   constructor({
     taskBoard, workspaceCatalog, dispatchCommand, sendMessage, taskGitWorkspaces = null,
     activeRuns = () => [], deferredInputs = () => [], recordEvent = null, logger = console,
@@ -51,11 +53,17 @@ export class TaskBoardLaunchService {
 
   #executorBusy(streamId) {
     if (!streamId) return false;
-    const threadKeys = new Set((this.workspaceCatalog.stream(streamId)?.threads ?? []).map(thread =>
-      `${String(thread?.provider ?? "").trim()}\0${String(thread?.threadId ?? "").trim()}`));
     const belongs = input => String(input?.streamId ?? "").trim() === streamId
-      || threadKeys.has(`${String(input?.provider ?? "").trim()}\0${String(input?.threadId ?? "").trim()}`);
+      || Boolean(input?.provider && input?.threadId
+        && this.workspaceCatalog.resolveThread?.({ provider: input.provider, threadId: input.threadId })?.streamId === streamId);
     return this.activeRuns().some(belongs) || this.deferredInputs().some(belongs);
+  }
+
+  #assertHandoffAvailable(task) {
+    if (task.assignedStartPending
+        && (this.#inFlightStarts.has(task.id) || this.#executorBusy(task.startHandoffStreamId))) {
+      throw new TaskLifecycleBeginRejectedError("Прежний Stream ещё работает или имеет очередь задач");
+    }
   }
 
   async start(params, context = {}) {
@@ -78,6 +86,22 @@ export class TaskBoardLaunchService {
     }
     const reassign = params.reassign === true;
     if (reassign) return this.#reassign(task, workspace, requestedStreamId, requestedStreamName, launchRequestId, params, context);
+    if (params.expectedRevision != null && task.startRequestId === launchRequestId && task.startEffectState === "completed"
+        && task.status === "started" && task.streamId === requestedStreamId) {
+      const target = this.workspaceCatalog.activeThread(requestedStreamId);
+      return { task, target: { streamId: requestedStreamId, provider: target?.provider ?? params.provider,
+        threadId: target?.threadId ?? null }, delivery: null, gitWorkspace: null,
+        startedBoardTask: { id: task.id, streamId: requestedStreamId } };
+    }
+    if (params.expectedRevision != null && task.startRequestId !== launchRequestId
+        && params.expectedRevision !== task.revision) {
+      throw new TaskLifecycleBeginRejectedError("Task launch revision conflict");
+    }
+    if (task.assignedStartPending && (!requestedStreamId || task.streamId !== requestedStreamId
+        || task.status === "done" || task.workflowStatus === "done")) {
+      throw new TaskLifecycleBeginRejectedError("Start must use the current Task assignment");
+    }
+    this.#assertHandoffAvailable(task);
     const sourceRoot = taskProjectRoot({ workspace, stream: requestedStream });
     const gitWorkspace = this.taskGitWorkspaces && sourceRoot
       ? await this.taskGitWorkspaces.prepare({
@@ -101,7 +125,7 @@ export class TaskBoardLaunchService {
       expectedRevision: params.expectedRevision ?? task.revision,
       argumentsHash: context.admissionReceipt?.argumentsHash ?? null,
       previousAvailable: params.allowAutomaticLaunch !== false && Boolean(task.streamId && this.workspaceCatalog.stream(task.streamId))
-        && !this.#executorBusy(task.streamId),
+        && !this.#executorBusy(task.startHandoffStreamId ?? task.streamId),
       ...(!requestedStreamId ? { newStream: {
         name: (requestedStreamName || taskDisplayText(task)).slice(0, 80), settings: params.settings ?? {},
       } } : {}),
@@ -122,30 +146,22 @@ export class TaskBoardLaunchService {
       return live.revision === assigned.task.revision && live.streamId === streamId
         && destination?.workspaceId === workspace.id && destination.archivedAtMs == null;
     };
-    const canStart = () => assigned.launchAllowed && stillAssigned() && !this.#executorBusy(assigned.previousStreamId);
-    const stream = this.workspaceCatalog.stream(streamId);
-    let target = this.workspaceCatalog.activeThread(streamId);
-    let gitWorkspace = null;
-    let launch = canStart();
+    const heldByStreamId = assigned.task.startHandoffStreamId ?? assigned.previousStreamId;
     const message = String(params.message ?? "");
     try {
-      if (launch) {
-        const sourceRoot = taskProjectRoot({ workspace, stream });
-        if (this.taskGitWorkspaces && sourceRoot) {
-          gitWorkspace = await this.taskGitWorkspaces.prepare({ taskId: task.id, taskNumber: task.taskNumber, projectRoot: sourceRoot });
-        }
-        launch = canStart();
-        if (launch) target = await this.#selectTarget(assigned.task, workspace, stream, {
-          ...params, ...(gitWorkspace ? { workingDirectory: gitWorkspace.projectRoot } : {}),
+      if (assigned.launchAllowed && stillAssigned()
+          && !this.#inFlightStarts.has(task.id) && !this.#executorBusy(heldByStreamId)) {
+        const launched = await this.start({
+          ...params, id: task.id, workspaceId: workspace.id, streamId, streamName: null,
+          reassign: false, expectedRevision: assigned.task.revision,
         }, context);
-        launch = launch && canStart();
+        return { ...reply, ...launched, assignment: { requestId, launchStatus: "submitted" } };
       }
-      if (!stillAssigned() || (!launch && !message.trim())) return reply;
+      if (!stillAssigned() || !message.trim()) return reply;
+      const target = this.workspaceCatalog.activeThread(streamId);
       if (!target) return { ...reply, assignment: { ...reply.assignment, messageStatus: "requires-thread" } };
-      const delivery = await this.#send(assigned.task, target, params, requestId, context, launch ? "start" : "context");
-      return { ...reply, target, delivery, gitWorkspace: launch ? gitWorkspace : null,
-        assignment: { requestId, launchStatus: launch ? "submitted" : "separate-start" },
-        ...(launch ? { startedBoardTask: { id: task.id, streamId } } : {}) };
+      const delivery = await this.#send(assigned.task, target, params, requestId, context, "context");
+      return { ...reply, target, delivery };
     } catch (error) {
       return { ...reply, assignment: { requestId, launchStatus: "unconfirmed",
         error: String(error?.message ?? error).slice(0, 500) } };
@@ -167,6 +183,7 @@ export class TaskBoardLaunchService {
     const streamId = requestedStreamId || plannedStreamId(task.id, launchRequestId);
     const streamName = requestedStreamId ? null : (requestedStreamName || taskDisplayText(task)).slice(0, 80);
     const attemptId = randomUUID();
+    this.#assertHandoffAvailable(task);
     const prepared = await this.#mutation(() => this.taskBoard.prepareStart({
       id: task.id,
       workspaceId: workspace.id,
@@ -221,7 +238,20 @@ export class TaskBoardLaunchService {
     assertLaunchOwner();
     const target = await this.#selectTarget(admitted, workspace, stream, params, context);
     assertLaunchOwner();
-    const delivery = await this.#send(admitted, target, params, launchRequestId, context, "start");
+    if (admitted.assignedStartPending
+        && (this.#inFlightStarts.has(task.id) || this.#executorBusy(admitted.startHandoffStreamId))) {
+      await this.#mutation(() => this.taskBoard.cancelPreparedStart({
+        id: admitted.id, requestId: launchRequestId, attemptId, expectedRevision: admitted.revision,
+      }), launchRequestId);
+      throw new TaskLifecycleBeginRejectedError("Прежний Stream ещё работает или имеет очередь задач");
+    }
+    this.#inFlightStarts.add(task.id);
+    let delivery;
+    try {
+      delivery = await this.#send(admitted, target, params, launchRequestId, context, "start");
+    } finally {
+      this.#inFlightStarts.delete(task.id);
+    }
     const started = await this.#mutation(() => this.taskBoard.markStarted({
       id: admitted.id,
       workspaceId: workspace.id,

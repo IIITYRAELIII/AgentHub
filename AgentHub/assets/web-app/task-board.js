@@ -2072,6 +2072,22 @@
       }));
     }
     if (task.bucket === "workspace") {
+      if (task.assignedStartPending && task.streamId && task.status !== "done" && task.workflowStatus !== "done") {
+        actions.push(node("button", {
+          type: "button", class: "board-task-primary", text: "Запустить в назначенном Stream",
+          onclick: () => {
+            closeTaskCard();
+            emit("start", {
+              id: task.id,
+              workspaceId: task.workspaceId,
+              streamId: task.streamId,
+              provider: state.provider,
+              expectedRevision: task.revision,
+              clientUserMessageId: task.startRequestId ?? `board-task:${task.id}:assigned:${task.revision}`,
+            });
+          },
+        }));
+      }
       actions.push(node("button", {
         type: "button",
         class: "board-task-primary",

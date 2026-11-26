@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { TaskCleanupConfirmationRejectedError } from "../domain/task-cleanup-confirmation.mjs";
+import { RETAINED_ARCHIVE_TOKEN_PREFIX, TaskCleanupConfirmationRejectedError } from "../domain/task-cleanup-confirmation.mjs";
 import { selectedCompositionFields, selectedAbsorptionHandoff, normalizedSelectedAbsorption,
   assertSelectedAbsorptionTasks } from "../domain/task-selected-composition.mjs";
 import { realpathSync } from "node:fs";
@@ -87,7 +87,7 @@ function samePath(left, right) {
 }
 
 function confirmation(task, action, preview) {
-  const cleanupToken = createHash("sha256").update(JSON.stringify({
+  const digest = createHash("sha256").update(JSON.stringify({
     action,
     taskId: task.id,
     revision: task.revision,
@@ -115,7 +115,7 @@ function confirmation(task, action, preview) {
   return {
     confirmationRequired: true,
     action,
-    cleanupToken,
+    cleanupToken: preview.retainedWithoutCleanup ? RETAINED_ARCHIVE_TOKEN_PREFIX + digest : digest,
     warning: preview.retainedWithoutCleanup
       ? "Archive closes the card and preserves its Task Git artifacts and workflow status."
       : action === "delete"
@@ -2293,6 +2293,9 @@ export class TaskLifecycleService {
           cleanupToken: plan.cleanupToken,
         }), operationId);
       }
+    }
+    if (String(expectedCleanupToken ?? "").startsWith(RETAINED_ARCHIVE_TOKEN_PREFIX)) {
+      throw new TaskCleanupConfirmationRejectedError(taskId, "complete");
     }
     return this.#withLock(taskId, async lease => {
       const task = this.#task(taskId);

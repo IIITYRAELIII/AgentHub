@@ -115,7 +115,9 @@ test("Busy and archived Task cards offer reassignment and address the original r
         page.on("pageerror", error => errors.push(error.message));
         await openFixture(page);
         const entries = [task("1", { status: "started", streamId: "old", revision: 7, workflowStatus: "testing" }),
-          task("2", { status: "done", streamId: "old", revision: 11, workflowStatus: "awaiting_implementation" })];
+          task("2", { status: "done", streamId: "next", revision: 11, workflowStatus: "awaiting_implementation" }),
+          task("3", { status: "started", streamId: "next", revision: 12, workflowStatus: "testing",
+            assignedStartPending: true })];
         await page.evaluate(tasks => {
           document.documentElement.dataset.view = "dashboard";
           window.AgentHubTaskBoard.setSnapshot({
@@ -128,12 +130,27 @@ test("Busy and archived Task cards offer reassignment and address the original r
           await page.locator(`[data-board-task-id="${entry.id}"]`).first().click();
           const card = page.locator("[data-task-card-modal]");
           assert.equal(await card.locator("[data-task-archive-trigger]").count(), entry.status === "done" ? 0 : 1);
+          const assignedStart = card.getByRole("button", { name: "Запустить в назначенном Stream" });
+          assert.equal(await assignedStart.count(), entry.assignedStartPending ? 1 : 0);
+          if (entry.assignedStartPending) {
+            if (process.env.AGENT_HUB_QA_SCREENSHOT) {
+              await page.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", "-assigned-" + width + ".png") });
+            }
+            await assignedStart.click();
+            assert.deepEqual(await page.evaluate(() => {
+              const { provider, ...action } = window.__boardActions.at(-1);
+              return action;
+            }), { type: "start", id: entry.id, workspaceId: "one", streamId: entry.streamId,
+              expectedRevision: entry.revision, clientUserMessageId: "board-task:3:assigned:12" });
+            await page.locator(`[data-board-task-id="${entry.id}"]`).first().click();
+          }
           await card.getByRole("button", { name: "Переназначить…" }).click();
           const picker = page.locator("[data-task-start-modal]");
-          const next = picker.getByRole("button", { name: /Next/u });
+          const other = entry.streamId === "old" ? "next" : "old";
+          const next = picker.getByRole("button", { name: other === "next" ? /Next/u : /Old/u });
           assert.equal(await next.isEnabled(), true);
           assert.equal(await picker.locator("[data-task-start-submit]").isEnabled(), true);
-          if (process.env.AGENT_HUB_QA_SCREENSHOT && entry.status === "started") {
+          if (process.env.AGENT_HUB_QA_SCREENSHOT && entry.id === "1") {
             await page.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", "-" + width + ".png") });
           }
           await next.click();
@@ -141,7 +158,8 @@ test("Busy and archived Task cards offer reassignment and address the original r
           assert.ok(clientUserMessageId.startsWith(`board-task:${entry.id}:`));
           assert.ok(provider);
           assert.deepEqual(action, { type: "start", id: entry.id, workspaceId: "one",
-            streamId: "next", reassign: true, expectedRevision: entry.revision });
+            streamId: other, reassign: true, expectedRevision: entry.revision });
+          if (entry.status === "done") await page.locator("[data-task-board-completed-toggle]").click();
         }
         assert.deepEqual(errors, []);
       } finally {

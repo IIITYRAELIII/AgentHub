@@ -399,6 +399,8 @@ function compactTask(task) {
     startedAt: task.startedAt,
     completedAt: task.completedAt,
     revision: task.revision,
+    ...(task.assignedStartPending && task.status !== "done" && task.workflowStatus !== "done"
+      ? { assignedStartPending: true } : {}),
     checklist: task.checklist ?? [],
     checklistParent: task.checklistParent ?? null,
     workLog: task.workLog ?? [],
@@ -764,8 +766,9 @@ export class HubMcpService {
       tool("hub_task_start", "Send a Dashboard task into an existing or new Stream through the normal Hub queue, then mark it started.", {
         task_id: { type: "string" },
         workspace_id: { type: "string", description: "Workspace for new_stream_name, or consistency check for stream_id." },
-        stream_id: { type: "string", description: "Globally unique existing Stream ID. Defaults to the caller Stream." },
+        stream_id: { type: "string", description: "Existing Stream ID. Defaults to the current assignment for a pending handoff, otherwise the caller Stream." },
         new_stream_name: { type: "string", description: "Create a new Stream instead of using stream_id." },
+        expected_task_revision: { type: "integer", minimum: 1, description: "Optional revision fence from the current card." },
         provider: { type: "string", enum: ["codex", "claude"] },
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
         confirm_launch: { type: "boolean", description: "Must be true because this starts or queues another agent turn." },
@@ -2068,6 +2071,14 @@ export class HubMcpService {
     const assertCurrentRun = namespace ? this.#claimRunValidator(context, active) : null;
     if (task.status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
     if (args.forward_custody_request_id) return this.#consumeClaimCustody(context, args, { committedReadbackOnly });
+    const assertAssignedCustody = current => {
+      if (!current.assignedStartPending) return;
+      if (current.streamId !== context.streamId) throw new TaskInputValidationError("Task ownership was transferred to another Stream");
+      if (this.#claimExecutorBusyReason({ streamId: current.startHandoffStreamId }, context.streamId)) {
+        throw new TaskInputValidationError("The previous Task executor still has active or queued work");
+      }
+    };
+    assertAssignedCustody(task);
     if (!namespace) await this.#requireClaimExecutorIdle(context, args, task);
     if (namespace && task.workspaceId !== context.workspaceId) throw new Error("Task is outside the current Workspace");
     const projectRoot = namespace?.namespace.workspace.projectRoot ?? this.#taskProjectRoot(context);
@@ -2075,6 +2086,7 @@ export class HubMcpService {
       return this.taskGitWorkspaces.withTaskLock(task.id, async lease => {
         const guarded = this.#claimLease(lease, task.id, operationId);
         await guarded.assertOwned();
+        assertAssignedCustody(this.#task(context, taskId));
         // An ordinary claim may have become the executor while this one waited.
         if (namespace) await this.#requireClaimExecutorIdle(context, args, this.#task(context, taskId));
         let workspace;
@@ -2094,16 +2106,19 @@ export class HubMcpService {
           throw error;
         }
         await guarded.assertOwned();
-        const validateAdmission = assertCurrentRun ? () => {
-          assertCurrentRun();
-          if (this.#claimExecutorBusyReason(this.#task(context, taskId), context.streamId)) throw new TaskClaimExecutorBusyError();
-        } : null;
+        const validateAdmission = () => {
+          assertCurrentRun?.();
+          const current = this.#task(context, taskId);
+          assertAssignedCustody(current);
+          if (assertCurrentRun && this.#claimExecutorBusyReason(current, context.streamId)) throw new TaskClaimExecutorBusyError();
+        };
         return this.#writeClaim(context, task, active, operationId, workspace, null, validateAdmission);
       });
     }
     const gitWorkspace = this.taskGitWorkspaces && projectRoot
       ? await this.taskGitWorkspaces.prepare({ taskId: task.id, taskNumber: task.taskNumber, projectRoot, dependencyMode, dependencyOverrideReason })
       : null;
+    assertAssignedCustody(this.#task(context, taskId));
     return this.#writeClaim(context, task, active, operationId, gitWorkspace);
   }
 
@@ -2641,7 +2656,7 @@ export class HubMcpService {
       targetStreamId = null;
     } else {
       const target = this.#streamTarget(context, {
-        stream_id: requestedStreamId || context.streamId,
+        stream_id: requestedStreamId || (!reassign && task.assignedStartPending ? task.streamId : context.streamId),
         workspace_id: requestedWorkspaceId || null,
       });
       targetWorkspace = target.workspace;
@@ -2673,7 +2688,8 @@ export class HubMcpService {
       provider: targetProvider,
       ...(inheritedSettings ? { settings: inheritedSettings } : {}),
       reassign,
-      ...(reassign ? { expectedRevision: expectedRevision ?? task.revision, allowAutomaticLaunch: confirmLaunch === true } : {}),
+      ...(expectedRevision != null || reassign ? { expectedRevision: expectedRevision ?? task.revision } : {}),
+      ...(reassign ? { allowAutomaticLaunch: confirmLaunch === true } : {}),
       message: optionalText(message, 100_000) ?? "",
       followUpMode: "queue",
       launchRequestId: normalizedRequestId,

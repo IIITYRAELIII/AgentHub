@@ -118,6 +118,11 @@ function fixture({ interruptAfterCreate = false, gitWorktree = false, started = 
       return stream;
     },
     activeThread: (streamId) => threads.get(streamId) ?? null,
+    resolveThread: ({ provider, threadId }) => {
+      const stream = [...streams.values()].find(candidate => candidate.threads?.some(thread =>
+        thread.provider === provider && thread.threadId === threadId));
+      return stream ? { streamId: stream.id } : null;
+    },
   };
   let shouldInterrupt = interruptAfterCreate;
   const launch = new TaskBoardLaunchService({
