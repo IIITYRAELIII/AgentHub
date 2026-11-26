@@ -137,7 +137,7 @@ let refreshTimer = null;
 let rateLimitRefreshTimer = null;
 let rateLimitRefreshRange = window.AgentHubStatisticsControls.storedLimitsRange(window.localStorage);
 let rateLimitRefreshInFlight = false;
-let refreshing = false;
+let refreshFlight = null;
 let refreshRequested = false;
 let connectionFailureCount = 0;
 let connectionFailureSince = 0;
@@ -1883,7 +1883,7 @@ function observeQueuedRemoteMessage(commandId, params) {
         if (resolvedTaskId) renderTaskMessages(resolvedTaskId);
       }
       if (result?.snapshot) applySnapshot(result.snapshot);
-      else void refresh();
+      else void refresh({ afterSend: result?.accepted === true || result?.deferred === true });
     },
     reject: (error) => {
       releaseOptimisticQueue("rejected");
@@ -1899,8 +1899,9 @@ function observeQueuedRemoteMessage(commandId, params) {
   });
 }
 
-async function readSnapshot(params = {}) {
+async function readSnapshot(params = {}, signal) {
   await localSessionReady;
+  signal?.throwIfAborted();
   const query = snapshotQuery(params);
   const traceId = params.clientTraceId;
   const wireRequestId = traceId ? crypto.randomUUID() : "";
@@ -1908,10 +1909,12 @@ async function readSnapshot(params = {}) {
   const response = await hubFetch(`/api/snapshot?${query}`, {
     headers: authorizationHeaders(),
     cache: "no-store",
+    signal,
   }, true, params.clientTraceId);
   const payload = await (wireRequestId
     ? readTracedHttpJson(response, traceId, wireRequestId, "snapshot")
     : response.json()).catch(() => ({}));
+  signal?.throwIfAborted();
   if (!response.ok) {
     throw new Error(String(payload.error ?? `Agent Hub: HTTP ${response.status}`));
   }
@@ -2034,7 +2037,7 @@ async function readHistoryHttpResponse(response, traceId, requestId) {
 }
 
 async function httpControl(action, params = {}, signal) {
-  if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params);
+  if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
   if (exactTracePage) {
@@ -2046,6 +2049,7 @@ async function httpControl(action, params = {}, signal) {
   const tracedControl = ["send-message", "runtime-health", "snapshot"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
+    signal?.throwIfAborted();
     const wireRequestId = tracedControl || historyTraceId ? crypto.randomUUID() : "";
     const requestParams = params.clientTiming
       ? {
@@ -2080,6 +2084,7 @@ async function httpControl(action, params = {}, signal) {
         ? readHistoryHttpResponse(response, historyTraceId, wireRequestId)
         : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control")
         : response.json()).catch(() => ({}));
+      signal?.throwIfAborted();
       if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
       outcome = "succeeded";
       return result;
@@ -2089,7 +2094,7 @@ async function httpControl(action, params = {}, signal) {
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
     wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
-    shouldRetry: (error) => String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
+    shouldRetry: (error) => !signal?.aborted && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
   if (payload.receiptId === commandId) {
     void acknowledgeLocalControl(commandId).catch((error) => {
@@ -4536,7 +4541,7 @@ function sendUserMessage(request, frozenParams = null) {
     },
     synchronize: async (result) => {
       if (result?.snapshot) applySnapshot(result.snapshot);
-      else if (result?.accepted || result?.deferred) await refresh();
+      else if (result?.accepted || result?.deferred) await refresh({ afterSend: true });
       if (result?.threadId && (
         String(result.threadId) !== String(identity?.threadId ?? "")
         || String(result?.provider ?? identity?.provider ?? "") !== String(identity?.provider ?? "")
@@ -6558,22 +6563,32 @@ function refreshConnectionLatency() {
   return connectionLatencyProbe;
 }
 
-async function refresh({ reportError = false } = {}) {
-  if (refreshing) {
-    refreshRequested = true;
-    return;
+async function refresh({ reportError = false, afterSend = false } = {}) {
+  if (refreshFlight) {
+    // A confirmed send may replace a background Web read once. Other callers
+    // still coalesce; the VS Code bridge has no cancellation handshake.
+    if (!afterSend || refreshFlight.afterSend || !refreshFlight.controller) {
+      refreshRequested = true;
+      return;
+    }
+    refreshFlight.controller.abort();
   }
   window.clearTimeout(refreshTimer);
   refreshTimer = null;
-  refreshing = true;
+  const flight = { afterSend, controller: vscode ? null : new AbortController() };
+  refreshFlight = flight;
+  const signal = flight.controller?.signal;
   try {
     await composerRecoveryBarrier;
     const previousSnapshot = lastSnapshot;
     await prepareSnapshotTransport();
+    signal?.throwIfAborted();
     let snapshotResult = await control(
       "snapshot",
       window.AgentHubSnapshotTransport.requestParams(lastSnapshot),
+      { signal },
     );
+    if (refreshFlight !== flight) return;
     if (snapshotResponseIsStale(snapshotResult)) {
       refreshRequested = true;
       return;
@@ -6587,7 +6602,9 @@ async function refresh({ reportError = false } = {}) {
         snapshotResult = await control(
           "snapshot",
           window.AgentHubSnapshotTransport.requestParams(null),
+          { signal },
         );
+        if (refreshFlight !== flight) return;
         if (snapshotResponseIsStale(snapshotResult)) {
           refreshRequested = true;
           return;
@@ -6611,19 +6628,23 @@ async function refresh({ reportError = false } = {}) {
       console.error("Agent Hub visible history refresh failed", error);
     });
   } catch (error) {
-    recordTransientConnectionFailure();
-    if (reportError) throw error;
-  } finally {
-    refreshing = false;
-    if (refreshRequested) {
-      refreshRequested = false;
-      refreshTimer = window.setTimeout(refresh, 0);
-      return;
+    if (refreshFlight === flight) {
+      recordTransientConnectionFailure();
+      if (reportError) throw error;
     }
-    const active = Boolean(lastSnapshot?.tasks?.some(
-      (task) => task.running || task.activityUnknown || task.context?.compacting || task.maintenance,
-    )) || [...visibleStreamTaskIds].some(historyNeedsCatchUp) || historyNeedsCatchUp(selectedTaskId);
-    refreshTimer = window.setTimeout(refresh, active ? 1_200 : 5_000);
+  } finally {
+    if (refreshFlight === flight) {
+      refreshFlight = null;
+      if (refreshRequested) {
+        refreshRequested = false;
+        refreshTimer = window.setTimeout(refresh, 0);
+      } else {
+        const active = Boolean(lastSnapshot?.tasks?.some(
+          (task) => task.running || task.activityUnknown || task.context?.compacting || task.maintenance,
+        )) || [...visibleStreamTaskIds].some(historyNeedsCatchUp) || historyNeedsCatchUp(selectedTaskId);
+        refreshTimer = window.setTimeout(refresh, active ? 1_200 : 5_000);
+      }
+    }
   }
 }
 

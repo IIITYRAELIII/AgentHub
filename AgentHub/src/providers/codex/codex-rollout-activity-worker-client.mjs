@@ -28,7 +28,6 @@ function createRolloutWorkerClient(admission = false) {
     if (worker) return worker;
     const activeWorker = new Worker(workerUrl, { workerData: { admission } });
     observeRuntimeWorkerMemory("rollout", activeWorker);
-    activeWorker.unref();
     activeWorker.on("message", (message) => {
       const requestId = Number(message?.requestId);
       const timing = message?.timing;
@@ -64,6 +63,7 @@ function createRolloutWorkerClient(admission = false) {
       }
     });
     worker = activeWorker;
+    activeWorker.unref();
     return activeWorker;
   }
 
@@ -83,16 +83,21 @@ function createRolloutWorkerClient(admission = false) {
       }
     });
   }
-  return requestWorker;
+  return { request: requestWorker, prepare: ensureWorker };
 }
 
-const requestWorker = createRolloutWorkerClient();
-const requestAdmissionWorker = createRolloutWorkerClient(true);
+const { request: requestWorker } = createRolloutWorkerClient();
+const { request: requestAdmissionWorker, prepare: prepareAdmissionWorker } = createRolloutWorkerClient(true);
 // Interactive exact reads cannot wait behind background rollout scans or page browsing.
-const requestExactTraceWorker = createRolloutWorkerClient();
+const { request: requestExactTraceWorker } = createRolloutWorkerClient();
 
 const MAX_ADMISSION_READS = 8;
 const admissionReads = new Map();
+
+export function warmCodexAdmissionWorker() {
+  // Startup prepares only the worker. Every admission still reads live activity.
+  try { prepareAdmissionWorker(); } catch { /* The first real read can still start the worker. */ }
+}
 
 export function readCodexAdmissionActivityInWorker(rolloutPath, pathKey, threadId, deadlineAt) {
   const active = admissionReads.get(pathKey);
