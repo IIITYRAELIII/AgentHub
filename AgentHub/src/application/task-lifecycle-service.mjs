@@ -953,12 +953,6 @@ export class TaskLifecycleService {
         }
         throw new Error(revisionChanged ? "Task workflow cutover revision changed" : "Task workflow cutover status changed");
       }
-      const operationProofs = manualDelivery ? new Map() : null;
-      const readManual = () => this.taskGitWorkspaces.manualDeliveryPreviewOwned({
-        task, input: manualDelivery, lease, operationProofs,
-      });
-      const manualProof = manualDelivery ? await readManual() : null;
-      if (manualProof) operationEvidence = { ...(operationEvidence ?? {}), manualDelivery: manualProof };
       const snapshotsResult = releaseWorkflow && workflowStatus === "testing";
       const withdrawsResult = releaseWorkflow && ["new", "in_progress", "blocked"].includes(workflowStatus)
         && ["testing", "awaiting_implementation"].includes(task.workflowStatus);
@@ -967,7 +961,20 @@ export class TaskLifecycleService {
       const workspace = task.workspaceId ? this.workspaceCatalog.workspace(task.workspaceId) : null;
       const affectsAwait = workspace?.settings?.releaseWorkflowEnabled === true
         && (task.workflowStatus === "awaiting_implementation" || workflowStatus === "awaiting_implementation");
-      const selectedProjectRoot = releaseWorkflow ? projectRoot || this.#projectRoot(task) : null;
+      const selectedProjectRoot = releaseWorkflow || affectsAwait ? projectRoot || this.#projectRoot(task) : null;
+      if ((affectsAwait || acceptsExistingResult) && !selectedProjectRoot) {
+        throw new Error("Task project root is unavailable; exact result was not accepted");
+      }
+      const readManual = () => this.taskGitWorkspaces.manualDeliveryPreviewOwned({
+        task, input: manualDelivery, lease, confirmedRelease: true,
+      });
+      const manualProof = manualDelivery ? await readManual() : null;
+      if (manualProof) {
+        if (affectsAwait && !manualProof.manualDelivery.some(delivery => samePath(delivery.repositoryRoot, selectedProjectRoot))) {
+          throw new Error("Confirmed manual delivery does not match the Await project root");
+        }
+        operationEvidence = { ...(operationEvidence ?? {}), manualDelivery: manualProof };
+      }
       const nativeAbsorptionInput = operationEvidence?.nativeAbsorptionInput ?? null;
       const nativeAbsorptionHistory = operationEvidence?.nativeAbsorptionHistory ?? null;
       const initialNativeTest = operationEvidence?.initialNativeTest ?? null;
@@ -1001,9 +1008,6 @@ export class TaskLifecycleService {
         });
       }
       let acceptedReference = null;
-      if ((affectsAwait || acceptsExistingResult) && !selectedProjectRoot) {
-        throw new Error("Task project root is unavailable; exact result was not accepted");
-      }
       if (acceptsExistingResult) {
         if (!["testing", "awaiting_implementation"].includes(task.workflowStatus)) {
           throw new Error("Task must enter Test before its exact result can be accepted");
@@ -1029,7 +1033,7 @@ export class TaskLifecycleService {
         targetWorkflowStatus: workflowStatus,
         expectedRevision: task.revision,
         evidence: operationEvidence,
-        ...(releaseWorkflow && (affectsAwait || initialNativeTest) ? {
+        ...(affectsAwait || releaseWorkflow && initialNativeTest ? {
           releaseContext: {
             workspaceId: task.workspaceId,
             streamId: task.streamId,

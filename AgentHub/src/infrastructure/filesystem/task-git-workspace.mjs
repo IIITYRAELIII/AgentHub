@@ -22,7 +22,7 @@ import { canonicalPath } from "./config.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { mergeSelectedResults, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
-import { synchronizePublishedDev } from "./published-dev-sync.mjs";
+import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
 import { manualDeliveryReferenceSourceBinding } from "../../domain/task-checklist.mjs";
 import { NativeMergeTransportRetention } from "./native-merge-transport-retention.mjs";
@@ -7108,7 +7108,8 @@ export class TaskGitWorkspaceService {
     });
   }
 
-  async manualDeliveryPreviewOwned({ task, input, lease, retainedRepositories = [], operationProofs = null, publicationOnly = false }) {
+  async manualDeliveryPreviewOwned({ task, input, lease, retainedRepositories = [], operationProofs = null,
+    publicationOnly = false, confirmedRelease = false }) {
     await requiredGuardLease(lease).assertOwned();
     const references = task.gitReferences ?? [];
     const workspaces = await this.describe(task.id);
@@ -7132,11 +7133,27 @@ export class TaskGitWorkspaceService {
       const results = references.filter(r => samePath(r.projectRoot, root)).map(r => r.resultCommit);
       const owned = workspaces.filter(w => samePath(w.repositoryRoot, root));
       const sourceCommits = [...new Set([...results, ...owned.map(w => w.headCommit)])];
-      const delivery = publicationOnly
-        ? await this.#readManualDeliveryForOperation(root, input, sourceCommits, lease, operationProofs, true)
-        : await withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(root)}`)],
+      let delivery;
+      if (confirmedRelease) {
+        delivery = await this.measureOperation("manual-delivery-proof", async () => {
+          const git = args => gitMaybe(["--no-lazy-fetch", "--no-replace-objects", ...args], { cwd: root });
+          const proof = await readConfirmedManualDelivery({ dataDir: this.dataDir, repositoryRoot: root,
+            runtimeRoot: this.runtimeRoot, workspaceId: task.workspaceId, input, devBranch: this.devBranch,
+            blockFile: await this.#integrationBlockFile(root), git });
+          for (const commit of sourceCommits) {
+            if (await git(["merge-base", "--is-ancestor", exactCommitId(commit, "Task result"), proof.revision]) === null) {
+              throw Error("Exact Task result is not contained in the confirmed manual delivery");
+            }
+          }
+          return { ...proof, resultCommits: sourceCommits };
+        });
+      } else if (publicationOnly) {
+        delivery = await this.#readManualDeliveryForOperation(root, input, sourceCommits, lease, operationProofs, true);
+      } else {
+        delivery = await withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(root)}`)],
           releaseLease => this.#readManualDeliveryForOperation(root, input, sourceCommits, combinedLease(lease, releaseLease), operationProofs),
           { signal: taskOperationExecution()?.signal });
+      }
       deliveries.push({ repositoryRoot: root, delivery, ...(!references.length ? { sourceKind: "owned-managed-source-without-test-ref" } : {}) });
     }
     for (const w of workspaces) w.ignoredPaths = String(await runGit([

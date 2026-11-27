@@ -10,6 +10,19 @@ receipts also outlive Git clean status and must not be discarded to close a card
 
 ## Decision
 
+On 27 November 2026 the 2.1.28 Done attempt spent 66.3 seconds verifying the
+same installation after manual main-to-dev synchronization. It then refused
+the Await transition because the project root was resolved only on ordinary
+release admission. The full runtime, manifest, authenticated Ready and remote
+checks belong to manual release synchronization. The existing native
+synchronization journal preserves their proof. Done accepts its exact matching
+Workspace, repository, revision, release ID and manifest hash after local dev
+readback and release of the sync guard. It checks the Task's exact Git
+containment, binds the configured project root when leaving Await, and commits
+the proof under the original Task CAS and request ID. The ordinary Close and
+explicit manual cleanup retain their separate owners and behavior. Existing
+original receipts keep their meaning.
+
 The existing native checklist release-reference relation also supports a real
 manual Done without Test refs. Its alternative input names the original Done
 request ID and argument hash with the fresh member revision. The existing Task
