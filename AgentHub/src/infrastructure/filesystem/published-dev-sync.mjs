@@ -25,20 +25,6 @@ function readbackMatches(delivery, branch) {
     && readback.tree === delivery.tree && readback.ref === `refs/heads/${branch}`;
 }
 
-async function legacyPromotionRecorded({ git, devCommit, target, devBranch, intentModifiedMs }) {
-  if (!commitPattern.test(devCommit ?? "") || devCommit === target) return false;
-  const log = await git(["reflog", "show", "--no-abbrev", "--date=raw", "--format=%H %gD",
-    `refs/heads/${devBranch}`]);
-  const entries = log?.split(/\r?\n/u) ?? [];
-  return entries.some((entry, index) => {
-    const promotion = /^([a-f0-9]{40}) .+@\{(\d+) [+-]\d{4}\}$/u.exec(entry);
-    return promotion?.[1] === target && Number(promotion[2]) >= Math.floor(intentModifiedMs / 1000)
-      && entries[index + 1]?.startsWith(`${devCommit} `);
-  });
-}
-
-// Older journals can prove an actual ref promotion through dev's reflog.
-// An unchanged dev ref supplies no legacy evidence of a completed readback.
 export async function readConfirmedManualDelivery({ dataDir, repositoryRoot, runtimeRoot, workspaceId, input,
   devBranch, blockFile, git }) {
   if (!workspaceId || !commitPattern.test(input?.revision ?? "")
@@ -70,6 +56,7 @@ export async function readConfirmedManualDelivery({ dataDir, repositoryRoot, run
         || proof.running?.releaseId !== input.releaseId || !hashPattern.test(proof.pointerSha256 ?? "")
         || !identity.operationId || record.version !== 1 || record.next !== 1 || record.merging || record.conflict
         || !commitPattern.test(target?.commit ?? "") || !commitPattern.test(target?.tree ?? "")
+        || !readbackMatches(target, devBranch)
         || record.head !== target.commit || !Array.isArray(record.merges) || record.merges.length !== 1
         || merge?.commit !== target.commit || merge?.resultCommit !== input.revision
         || merge?.taskId !== `published:${identity.operationId}`
@@ -81,11 +68,6 @@ export async function readConfirmedManualDelivery({ dataDir, repositoryRoot, run
       return current && JSON.parse(current).publishedDevSync === identityHash;
     };
     if (await blocked()) continue;
-    if (!readbackMatches(target, devBranch)) {
-      if (Object.hasOwn(target, "readback") || Object.hasOwn(target, "requiresReadback")
-          || !await legacyPromotionRecorded({ git, devCommit: identity.devCommit,
-            target: target.commit, devBranch, intentModifiedMs: info.mtimeMs })) continue;
-    }
     if (await git(["rev-parse", `${target.commit}^{tree}`]) !== target.tree
         || await git(["merge-base", "--is-ancestor", target.commit, `refs/heads/${devBranch}`]) === null
         || await git(["merge-base", "--is-ancestor", input.revision, target.commit]) === null) continue;
@@ -138,8 +120,7 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
   await inspect(delivery?.commit);
   if (!delivery) {
     const state = await readJson(file);
-    state.delivery = { commit: composition.head, tree: composition.tree,
-      ...(identity.manualDelivery ? { requiresReadback: true } : {}) };
+    state.delivery = { commit: composition.head, tree: composition.tree };
     await writeJson(file, state); // BEFORE import, checkout or ref CAS
   }
   await beforeDelivery();

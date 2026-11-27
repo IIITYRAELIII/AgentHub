@@ -1111,15 +1111,9 @@ async function standalonePublication(f, dataDir, { hostCRLF = false } = {}) {
   return { root, git, remote, revision, delivery, markerFile, marker };
 }
 
-test("manual Done requires readback of a no-op sync even when dev already contains the release", async t => {
-  const f = await publicFixture(t);
-  const dev = await f.taskGit.prepareDev(f.repo);
-  assert.equal(dev.headCommit, f.input.revision);
+async function interruptSyncBeforeGuard(f, sync) {
   const merges = path.join(f.taskGit.dataDir, "task-native-merges");
   const block = path.join(f.taskGit.dataDir, "integration-blocks", taskRepositoryKey(f.repo) + ".json");
-  const sync = { projectRoot: f.repo, publishedRevision: f.input.revision, manualSync: {
-    operationId: "interrupted-no-op", workspaceId: f.task.workspaceId, expectedDevCommit: dev.headCommit, delivery: f.input,
-  } };
   const run = f.taskGit.runCommand;
   let journalFile;
   f.taskGit.runCommand = async (args, options) => {
@@ -1134,7 +1128,6 @@ test("manual Done requires readback of a no-op sync even when dev already contai
           throw error;
         });
         if (record?.identity?.operationId === sync.manualSync.operationId && record.delivery) {
-          assert.equal(record.delivery.commit, dev.headCommit);
           assert.equal(record.delivery.readback, undefined);
           await assert.rejects(stat(block), { code: "ENOENT" });
           journalFile = file;
@@ -1148,8 +1141,18 @@ test("manual Done requires readback of a no-op sync even when dev already contai
     await assert.rejects(f.taskGit.synchronizeMainIntoDev(sync), /fixture stops after sync intent/u);
   } finally { f.taskGit.runCommand = run; }
   assert.ok(journalFile);
+  return { journalFile, block };
+}
+
+test("manual Done requires readback of a no-op sync even when dev already contains the release", async t => {
+  const f = await publicFixture(t);
+  const dev = await f.taskGit.prepareDev(f.repo);
+  assert.equal(dev.headCommit, f.input.revision);
+  const sync = { projectRoot: f.repo, publishedRevision: f.input.revision, manualSync: {
+    operationId: "interrupted-no-op", workspaceId: f.task.workspaceId, expectedDevCommit: dev.headCommit, delivery: f.input,
+  } };
+  const { journalFile, block } = await interruptSyncBeforeGuard(f, sync);
   assert.equal(await f.git(["rev-parse", "refs/heads/dev"]), dev.headCommit);
-  const interruptedBytes = await readFile(journalFile);
   const before = f.board.task(f.task.id);
   const doneArgs = requestId => ({
     request_id: requestId, task_id: f.task.id, status: "done", manual_delivery: f.input,
@@ -1162,12 +1165,6 @@ test("manual Done requires readback of a no-op sync even when dev already contai
     assert.equal(f.board.task(f.task.id).revision, before.revision);
   };
   await mustRefuse("done-before-sync-readback");
-  const legacy = JSON.parse(interruptedBytes);
-  delete legacy.delivery.requiresReadback;
-  await writeFile(journalFile, JSON.stringify(legacy));
-  try {
-    await mustRefuse("done-from-legacy-no-op-intent");
-  } finally { await writeFile(journalFile, interruptedBytes); }
 
   assert.equal((await f.taskGit.synchronizeMainIntoDev(sync)).integrated, true);
   const journal = JSON.parse(await readFile(journalFile));
@@ -1181,6 +1178,42 @@ test("manual Done requires readback of a no-op sync even when dev already contai
   const done = await f.call("hub_task_status_update", terminal);
   assert.equal(done.workflowStatus, "done");
   assert.deepEqual(await f.call("hub_task_status_update", terminal), JSON.parse(JSON.stringify(done)));
+});
+
+test("manual Done refuses a dev ref move without the original sync readback", async t => {
+  const f = await publicFixture(t);
+  const dev = await f.taskGit.prepareDev(f.repo);
+  await writeFile(path.join(f.repo, "next-release.txt"), "published change\n");
+  const revision = await f.commit();
+  await f.git(["update-ref", "refs/remotes/origin/main", revision]);
+  const delivery = await f.install(revision);
+  const sync = { projectRoot: f.repo, publishedRevision: revision, manualSync: {
+    operationId: "interrupted-with-ref-move", workspaceId: f.task.workspaceId, expectedDevCommit: dev.headCommit, delivery,
+  } };
+  const { journalFile, block } = await interruptSyncBeforeGuard(f, sync);
+  const originalJournal = await readFile(journalFile);
+  const { delivery: target } = JSON.parse(originalJournal);
+  assert.notEqual(target.commit, dev.headCommit);
+  const mustRefuse = async requestId => {
+    await assert.rejects(f.call("hub_task_status_update", {
+      request_id: requestId, task_id: f.task.id, status: "done", manual_delivery: delivery,
+      expected_task_revision: f.task.revision, expected_workflow_status: f.task.workflowStatus,
+    }), /Confirmed manual delivery proof is unavailable/u);
+    assert.equal(f.raw.lifecycleOutcome(requestId), null);
+    assert.equal(f.board.task(f.task.id).revision, f.task.revision);
+  };
+  await mustRefuse("done-before-external-ref-move");
+
+  // Another Git operation moved the exact ref without updating the dev checkout.
+  await f.git(["fetch", "--no-tags", "--no-write-fetch-head", path.join(path.dirname(journalFile), "repository"), target.commit]);
+  await f.git(["update-ref", "refs/heads/dev", target.commit, dev.headCommit]);
+  const devGit = args => runTaskGitCommand(args, { cwd: dev.projectRoot });
+  assert.equal(await devGit(["rev-parse", "HEAD"]), target.commit);
+  assert.notEqual(await devGit(["write-tree"]), target.tree);
+  await assert.rejects(stat(block), { code: "ENOENT" });
+  f.taskGit.readManualDelivery = () => assert.fail("Done rechecked installation");
+  await mustRefuse("done-after-external-ref-move");
+  assert.deepEqual(await readFile(journalFile), originalJournal);
 });
 
 test("confirmed standalone delivery moves published Await to Done offline under the original ID", async t => {

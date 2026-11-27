@@ -19,11 +19,11 @@ synchronization journal preserves their proof. Done accepts its exact matching
 Workspace, repository, revision, release ID and manifest hash. The sync owner
 seals the same journal after verifying dev HEAD, ref, index and checkout, then
 releases the guard. This also seals a completed sync that leaves dev unchanged.
-For a legacy journal without a seal, Done requires the exact prior-to-target
-promotion in dev's reflog at or after the intent and a released recovery guard.
-An unchanged-ref legacy intent requires continuation by its original sync
-owner. Done checks the Task's exact Git containment, binds the configured
-project root when leaving Await, and commits
+A journal from before this change requires continuation by its original sync
+owner when the original inputs and dev state still match. Historical release
+receipts can establish what happened in that release. Done requires a readback
+in the journal before accepting it. Done checks the Task's exact Git
+containment, binds the configured project root when leaving Await, and commits
 the proof under the original Task CAS and request ID. The ordinary Close and
 explicit manual cleanup retain their separate owners and behavior. Existing
 original receipts keep their meaning.
