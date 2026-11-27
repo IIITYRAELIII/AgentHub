@@ -13,18 +13,20 @@ import { mergeSelectedResults } from "../../../src/infrastructure/filesystem/nat
 import { runTaskGitCommand } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
+import { isRuntimeSourceFile, verifyRuntimeImportClosure } from "../../../src/infrastructure/filesystem/runtime-manifest-verifier.mjs";
 
 const execute = promisify(execFile);
 async function git(cwd, ...args) {
   return (await execute("git", args, { cwd, windowsHide: true })).stdout.trim();
 }
-async function fixture(t, { hub = false } = {}) {
+async function fixture(t, { hub = false, changelog = null } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "nreuse-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const source = path.join(root, "source"); await mkdir(source);
   await git(source, "init", "--initial-branch=main");
   await writeFile(path.join(source, ".gitattributes"), "* text eol=lf\n");
   await writeFile(path.join(source, "shared.txt"), "before\n");
+  if (changelog !== null) await writeFile(path.join(source, "CHANGELOG.md"), "previous notes\n");
   if (hub) {
     await mkdir(path.join(source, "AgentHub/src"), { recursive: true });
     await writeFile(path.join(source, "AgentHub/package.json"), JSON.stringify({ name: "agent-hub", version: "2.0.3" }));
@@ -36,14 +38,19 @@ async function fixture(t, { hub = false } = {}) {
     await git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "-m", message);
     return git(cwd, "rev-parse", "HEAD");
   };
-  const base = await commit(source, "base"), folders = new Map();
+  const taskBase = await commit(source, "base"), folders = new Map();
+  let base = taskBase;
+  if (changelog !== null) {
+    await writeFile(path.join(source, "CHANGELOG.md"), changelog);
+    base = await commit(source, "publish release notes");
+  }
   const result = async (id, file, bytes) => {
     let folder = folders.get(id);
     if (!folder) {
-      folder = path.join(root, id); await git(source, "worktree", "add", "-b", id, folder, base); folders.set(id, folder);
+      folder = path.join(root, id); await git(source, "worktree", "add", "-b", id, folder, taskBase); folders.set(id, folder);
     }
     await writeFile(path.join(folder, file), bytes);
-    return { taskId: id, taskRevision: 1, baseCommit: base, resultCommit: await commit(folder, id) };
+    return { taskId: id, taskRevision: 1, baseCommit: taskBase, resultCommit: await commit(folder, id) };
   };
   const captures = path.join(root, "captures"); await mkdir(captures);
   const counts = { merge: 0 }, timings = [];
@@ -113,6 +120,36 @@ test("identical whole conflict context reuses marker resolution while retaining 
   assert.deepEqual((await git(next.root, "show", "-s", "--format=%P", next.head)).split(" "), [next.merges[0].commit, nextB.resultCommit]);
   assert.deepEqual(await readFile(path.join(original.root, "merge.json")), old);
   assert.equal(await git(f.source, "status", "--porcelain=v1"), "");
+});
+
+test("retained conflict reuse preserves the published root changelog", async t => {
+  for (const notes of [null, "published notes\n"]) {
+    await t.test(notes ? "task changelog conflicts with published notes" : "task adds a root changelog", async t => {
+      const f = await fixture(t, { changelog: notes });
+      const a = await f.result("A", "shared.txt", "A\n");
+      await f.result("B", "shared.txt", "B\n");
+      const b = await f.result("B", "CHANGELOG.md", "task B notes\n");
+      const original = f.request([a, b], "with-notes");
+      await assert.rejects(f.run(original), error => {
+        assert.equal(error.code, "RELEASE_NATIVE_MERGE_CONFLICT");
+        assert.deepEqual(error.conflicts, ["shared.txt"]);
+        return true;
+      });
+      const checkout = path.join(original.root, "repository");
+      await writeFile(path.join(checkout, "shared.txt"), "A\nB\n");
+      await f.commit(checkout, "resolve shared file");
+      await f.run(original);
+      const journal = await readFile(path.join(original.root, "merge.json"));
+      const nextB = await f.result("B", "new.txt", "new automatic contribution\n");
+      const result = await f.run(f.request([a, nextB], "new-contribution"));
+      assert.equal(await git(result.root, "show", "HEAD:shared.txt"), "A\nB");
+      assert.equal(await git(result.root, "show", "HEAD:new.txt"), "new automatic contribution");
+      assert.equal(await git(result.root, "ls-tree", "HEAD", "--", "CHANGELOG.md"),
+        await git(f.source, "ls-tree", f.base, "--", "CHANGELOG.md"));
+      assert.equal(result.merges[1].resultCommit, nextB.resultCommit);
+      assert.deepEqual(await readFile(path.join(original.root, "merge.json")), journal);
+    });
+  }
 });
 
 test("reuse preserves compatibility helpers or leaves their real conflict unresolved", async t => {
@@ -402,7 +439,7 @@ test("provenance changes after transport intent refuse before importing or check
   assert.equal(await git(path.join(input.root, "repository"), "rev-parse", "HEAD"), f.base);
 });
 
-test("actual preparation admits one legacy prepared seed and still refuses missing runtime imports before promotion", async t => {
+test("legacy native reuse honors live authority and the package verifier rejects missing runtime imports", async t => {
   const f = await fixture(t, { hub: true });
   const origin = path.join(f.root, "origin.git");
   await git(f.root, "init", "--bare", "--initial-branch=main", origin);
@@ -422,8 +459,16 @@ test("actual preparation admits one legacy prepared seed and still refuses missi
   const corrected = await f.result("B", "B-new.txt", "new\n");
   let ordinaryMerges = 0;
   const spawn = childProcess.spawn;
+  const gitArguments = (executable, args) => {
+    if (String(executable) === "git") return args;
+    if (args[0] === "--run-owned-task-job" && path.basename(String(args[6])).toLowerCase() === "git.exe") {
+      return args.slice(7);
+    }
+    return [];
+  };
   childProcess.spawn = function (executable, args, ...options) {
-    if (String(executable) === "git" && args.includes("merge") && args.includes("--no-ff")) ordinaryMerges++;
+    const command = gitArguments(executable, args);
+    if (command.includes("merge") && command.includes("--no-ff")) ordinaryMerges++;
     return Reflect.apply(spawn, this, [executable, args, ...options]);
   };
   syncBuiltinESMExports();
@@ -435,15 +480,12 @@ test("actual preparation admits one legacy prepared seed and still refuses missi
   assert.deepEqual(await readFile(journalFile), legacyBytes, "never add a stamp to the historical journal");
   assert.equal(await git(second.releaseRoot, "show", "HEAD:B-new.txt"), "new");
   const checkpointFile = path.join(path.dirname(second.releaseRoot), "checkpoint.json"), checkpoint = await readFile(checkpointFile);
-  const bad = await f.result("Bad", "AgentHub/src/missing-user.mjs", 'import "./absent.mjs";\n');
-  await assert.rejects(service.prepareCandidate(request([a, corrected, bad], "missing-import")), /Native runtime import closure failed/u);
-  assert.deepEqual(await readFile(checkpointFile), checkpoint);
-  assert.equal((await service.frozenCandidate(f.source)).preReleaseHead, second.preReleaseHead);
   const nextB = await f.result("B", "late.txt", "later correction\n");
   let authorityValid = true, drifted = false;
   childProcess.spawn = function (executable, args, ...options) {
     const child = Reflect.apply(spawn, this, [executable, args, ...options]);
-    if (String(executable) === "git" && args.includes("fetch") && args.some(x => String(x).includes("retained-"))) {
+    const command = gitArguments(executable, args);
+    if (command.includes("fetch") && command.some(x => String(x).includes("retained-"))) {
       child.once("close", () => { authorityValid = false; drifted = true; });
     }
     return child;
@@ -457,6 +499,13 @@ test("actual preparation admits one legacy prepared seed and still refuses missi
   assert.equal(drifted, true, "fault occurs after the actual retained-object fetch, not before lookup");
   assert.deepEqual(await readFile(checkpointFile), checkpoint);
   assert.equal((await service.frozenCandidate(f.source)).preReleaseHead, second.preReleaseHead);
+  const bad = await f.result("Bad", "AgentHub/src/missing-user.mjs", 'import "./absent.mjs";\n');
+  const candidate = await service.prepareCandidate(request([a, corrected, bad], "missing-import"));
+  const app = path.join(candidate.releaseRoot, "AgentHub");
+  // Product validation owns the import gate after native Git preparation.
+  const runtimeFiles = (await git(app, "ls-files", "--", ".")).split("\n").filter(isRuntimeSourceFile);
+  await assert.rejects(verifyRuntimeImportClosure(app, runtimeFiles),
+    /src\/missing-user\.mjs -> \.\/absent\.mjs/u);
   assert.equal(await git(f.source, "rev-parse", "HEAD"), f.base);
   assert.equal(await git(f.source, "status", "--porcelain=v1"), "");
 });

@@ -12,17 +12,17 @@ import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/deskt
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
-import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
+import { codexRolloutHistory, TaskViewController } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { row, message, start, turnId, observer } from "../providers/codex/codex-rollout-answer.fixture.mjs";
-import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+import { applyFixtureSnapshot, launchBrowser, openFixture, setSelectedTask, snapshot } from "./composer-production.fixture.mjs";
 
-const user = (id, comment) => row("response_item", { type: "message", role: "user", id,
+const user = (id, comment, leadingAnnotations = []) => row("response_item", { type: "message", role: "user", id,
   internal_chat_message_metadata_passthrough: { turn_id: turnId },
   content: [{ type: "input_text", text: `<response-annotations>${JSON.stringify([
-    { text: `Exact source ${id}`, annotation: comment },
+    ...leadingAnnotations, { text: `Exact source ${id}`, annotation: comment },
   ])}</response-annotations>\n<user-request>Check ${id}</user-request>` }],
 });
-const marked = text => `${text} :agent-annotation{index="1"}`;
+const marked = (text, index = 1) => `${text} :agent-annotation{index="${index}"}`;
 const binding = { provider: "codex", threadId: "thread-a", turnId, streamId: "stream-a",
   observer: true, exactTurnObserver: true, status: "running", operationKind: "user-turn" };
 const { desktopRunSnapshot } = createDesktopSnapshotFactory({
@@ -36,6 +36,235 @@ function liveSnapshot(run, version) {
 const historyFor = activity => ({ provider: "codex", threadId: "thread-a", streamId: "stream-a",
   start: 0, end: 1, total: 1, messageTotal: 1, version: "citation-context",
   items: codexRolloutHistory(activity) });
+
+test("real quote clicks acknowledge immediately and paint the exact card after live completion", { timeout: 30_000 }, async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-live-quote-"));
+  const file = path.join(directory, "rollout.jsonl");
+  const browser = await launchBrowser();
+  try {
+    const quote = "A native 🦊 fragment.";
+    const native = message("quote-item", "commentary", quote);
+    const activity = parseCodexRolloutActivity(start() + native);
+    const service = observer(async () => activity);
+    const observed = await service.read(binding);
+    const run = createObservedTaskRun({ ...binding, userMessages: observed.userMessages }, observed);
+    service.applyObserved(run, observed);
+    const group = activity.activityGroups[turnId][0];
+    const full = quote + " More reasoning.";
+    await writeFile(file, row("session_meta", { id: "01a0ea85-db2c-7bd3-bfad-2634824c6069" })
+      + start() + message("quote-item", "commentary", full));
+
+    const owner = new TaskViewController({
+      findCodexRolloutPath: async () => file,
+      readCodexTracePage: readCodexTracePageInWorker,
+    });
+    const serverEvents = [];
+    const requests = [];
+    const gate = Promise.withResolvers();
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => binding.provider, threadId: () => binding.threadId, chatId: () => 42 },
+      catalog: { entries: () => [{ ...binding, title: "Quote source" }] },
+      historyReader: { refresh: (source, options) => owner.readHistory(source, options) },
+      commandTrace: { recordBestEffort: event => serverEvents.push(event) },
+    });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
+    page.setDefaultTimeout(5_000);
+    const errors = await openFixture(page, {
+      fixtureSnapshot: liveSnapshot(run, "quote-live"), fixtureHistory: historyFor(activity),
+      localWeb: true, surface: "browser",
+      tracePageReader: async params => {
+        requests.push(params);
+        if (requests.length === 1) await gate.promise;
+        return api(params, { source: "test-fixture" });
+      },
+    });
+    await page.evaluate(() => {
+      window.AgentHub.showSelectedTask();
+      window.__quoteTraceEvents = [];
+      window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__quoteTraceEvents.push(...events));
+    });
+    const live = page.locator("[data-chat-live] .turn-trace-reasoning").first();
+    const menu = page.locator('[data-action="annotate-selection"]');
+    const pending = page.getByText("Проверяем источник цитаты…", { exact: true });
+    const card = page.locator("[data-annotations] .annotation-quote");
+    const input = page.locator("[data-composer-input]");
+    const send = page.locator("[data-composer-send]");
+    await page.evaluate(() => {
+      window.__quoteSends = [];
+      document.addEventListener("agenthub:intent", ({ detail }) => {
+        if (detail.type === "message:send") window.__quoteSends.push(detail.annotations);
+      });
+    });
+    async function openMenu(surface, length) {
+      await surface.scrollIntoViewIfNeeded();
+      await surface.evaluate((node, end) => {
+        const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, 0, end ?? node.textContent.length);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }, length);
+      await surface.click({ button: "right", position: { x: 10, y: 8 } });
+      await menu.waitFor({ state: "visible" });
+    }
+
+    await input.fill("Draft before quote");
+    await openMenu(live, quote.length);
+    await menu.click();
+    await pending.waitFor();
+    assert.equal(await card.textContent(), quote, "first click must show the complete text before the worker answers");
+    assert.ok(await card.isVisible());
+    assert.ok(await send.isDisabled());
+    assert.deepEqual(await page.evaluate(() => {
+      document.querySelector("[data-composer]").requestSubmit();
+      return [composerDraftState("stream-a").annotations, window.__quoteSends];
+    }), [[], []], "the visible preview must not enter the draft or be sent without an exact source");
+    await openMenu(live, quote.length);
+    await menu.click();
+    assert.equal(requests.length, 1, "a repeated click while pending must share the current UI action");
+
+    const completed = { id: "final-source", role: "agent", provider: "codex", threadId: binding.threadId,
+      turnId, itemId: "native-final", text: "Final response.", activityGroups: [{ ...group, reasoning: full }] };
+    await page.evaluate(({ completed, group }) => {
+      window.AgentHub.setLive("stream-a", { ...completed, activityGroups: [{ ...group, reasoning: group.reasoning + " More reasoning." }] });
+    }, { completed, group });
+    await input.fill("Draft edited while waiting");
+    await input.press("Home");
+    const beforeCursor = await input.evaluate(node => node.selectionStart);
+    const terminalHistory = historyFor(parseCodexRolloutActivity(start()
+      + message("quote-item", "commentary", full)
+      + message(completed.itemId, "final_answer", completed.text)
+      + row("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: completed.text })));
+    await page.evaluate(({ completed, terminalHistory }) => {
+      const fixture = window.__agentHubFixture;
+      fixture.history = terminalHistory;
+      fixture.snapshot.version = "quote-completed";
+      fixture.snapshot.tasks[0].running = false;
+      delete fixture.snapshot.tasks[0].run;
+      window.AgentHub.setMessages("stream-a", [completed]);
+      window.AgentHub.setLive("stream-a", null);
+    }, { completed, terminalHistory });
+    gate.resolve();
+    await card.waitFor();
+    await pending.waitFor({ state: "hidden" });
+    assert.equal(await card.textContent(), quote);
+    assert.equal(await input.inputValue(), "Draft edited while waiting");
+    assert.deepEqual(await input.evaluate(node => [document.activeElement === node, node.selectionStart]), [true, beforeCursor]);
+    const saved = await page.evaluate(() => composerDraftState("stream-a").annotations[0].source);
+    assert.deepEqual([saved.provider, saved.threadId, saved.turnId, saved.itemId, saved.traceGroupId, saved.start, saved.end],
+      ["codex", binding.threadId, turnId, group.sourceItemId, group.id, 0, quote.length]);
+    for (const hash of [saved.contentHash, saved.surfaceHash, saved.selectionHash]) assert.match(hash, /^sha256:[a-f0-9]{64}$/u);
+
+    const commandId = requests[0].clientTraceId;
+    assert.match(commandId, /^[a-f0-9-]{36}$/u);
+    assert.deepEqual(serverEvents.map(event => event.stage), ["trace-history-binding", "trace-source-locate",
+      "trace-worker-wait", "trace-source-read", "trace-worker-return", "trace-history-presentation"]);
+    assert.ok(serverEvents.every(event => event.commandId === commandId && event.outcome === "succeeded"
+      && Number.isFinite(event.monotonicDurationMs)));
+    const clientEvents = await page.evaluate(async id => {
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        await window.AgentHubCommandTrace.flush();
+        if (window.__quoteTraceEvents.some(event => event.commandId === id && event.metadata?.action === "annotation-card"
+          && event.outcome === "succeeded")) break;
+      }
+      return window.__quoteTraceEvents.filter(event => event.commandId === id);
+    }, commandId);
+    for (const action of ["annotation-preview", "annotation-source", "annotation-draft", "annotation-card",
+      "http-history-local-session", "http-history-device-session"]) {
+      assert.ok(clientEvents.some(event => event.metadata?.action === action && event.outcome === "succeeded"), action);
+    }
+    assert.ok(clientEvents.some(event => event.stage === "client-ack"));
+    assert.doesNotMatch(JSON.stringify({ clientEvents, serverEvents }), /native 🦊 fragment|rollout\.jsonl/u);
+    t.diagnostic(JSON.stringify({ commandId,
+      client: clientEvents.filter(event => event.outcome === "succeeded" && event.metadata?.action?.startsWith("annotation-"))
+        .map(event => ({ action: event.metadata.action, ms: event.monotonicDurationMs })),
+      server: serverEvents.map(event => ({ stage: event.stage, ms: event.monotonicDurationMs })),
+    }));
+
+    const paintedAt = action => clientEvents.find(event => event.metadata?.action === action
+      && event.outcome === "succeeded").monotonicDurationMs;
+    assert.ok(paintedAt("annotation-preview") < paintedAt("annotation-card"));
+    assert.equal(await card.count(), 1);
+    assert.ok(await send.isEnabled());
+    await page.evaluate(() => localStorage.setItem("fixture:send-mode", "accept"));
+    await send.click();
+    await page.waitForFunction(() => window.__agentHubFixture.log.some(record => record.action === "send-message"));
+    const sent = await page.evaluate(() => ({
+      intents: window.__quoteSends,
+      submissions: window.__agentHubFixture.log.filter(record => record.action === "send-message"),
+    }));
+    assert.deepEqual(sent.intents, [[{ quote, annotation: "", source: saved }]]);
+    assert.equal(sent.submissions.length, 1);
+    assert.deepEqual(sent.submissions[0].params.responseAnnotations, [{ text: quote, annotation: "", source: saved }]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a long provisional quote is discarded on dismissal, Stream change or ambiguous native source", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-provisional-quote-"));
+  const file = path.join(directory, "rollout.jsonl");
+  const browser = await launchBrowser();
+  try {
+    const quote = "Long visible source 🦊. ".repeat(100).trimEnd();
+    const item = message("provisional-item", "commentary", quote);
+    const activity = parseCodexRolloutActivity(start() + item);
+    const service = observer(async () => activity);
+    const observed = await service.read(binding);
+    const run = createObservedTaskRun({ ...binding, userMessages: observed.userMessages }, observed);
+    service.applyObserved(run, observed);
+    const head = row("session_meta", { id: "01a0ea85-db2c-7bd3-bfad-2634824c6069" }) + start();
+    for (const outcome of ["dismissed", "switched", "ambiguous"]) {
+      await writeFile(file, head + item + (outcome === "ambiguous" ? item : ""));
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      await openFixture(page, {
+        fixtureSnapshot: liveSnapshot(run, "provisional"), fixtureHistory: historyFor(activity),
+        localWeb: true, surface: "browser",
+        tracePageReader: async ({ tracePage }) => {
+          entered.resolve();
+          await release.promise;
+          return { provider: binding.provider, threadId: binding.threadId,
+            tracePage: await readCodexTracePageInWorker(file, tracePage) };
+        },
+      });
+      await page.evaluate(() => window.AgentHub.showSelectedTask());
+      const surface = page.locator("[data-chat-live] .turn-trace-reasoning").first();
+      await surface.waitFor();
+      await surface.evaluate(node => {
+        const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, 0, node.textContent.length);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+        window.__provisionalQuote = window.AgentHub.addSelectedAnnotation();
+      });
+      await entered.promise;
+      const card = page.locator("[data-annotations] .annotation-quote");
+      assert.ok(await card.isVisible());
+      assert.equal(await card.textContent(), quote);
+      if (outcome === "dismissed") {
+        await page.getByRole("button", { name: "Убрать аннотацию" }).click();
+      } else if (outcome === "switched") {
+        await setSelectedTask(page, "stream-b");
+      }
+      if (outcome !== "ambiguous") await card.waitFor({ state: "hidden" });
+      release.resolve();
+      assert.equal(await page.evaluate(() => window.__provisionalQuote), false);
+      await card.waitFor({ state: "hidden" });
+      assert.deepEqual(await page.evaluate(() => [
+        composerDraftState("stream-a").annotations, composerDraftState("stream-b").annotations,
+      ]), [[], []]);
+      if (outcome === "ambiguous") {
+        await page.getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true }).waitFor();
+      }
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("same-turn steer B cannot replace commentary A before or after SQLite reload", { timeout: 35_000 }, async (t) => {
   const first = start() + user("user-A", "Comment A") + message("answer-A", "commentary", `${marked("Answer A.")}\n\nUntruncated native tail.`);
@@ -62,8 +291,7 @@ test("same-turn steer B cannot replace commentary A before or after SQLite reloa
       page.setDefaultTimeout(3_000);
       try {
         const errors = await openFixture(page, { fixtureSnapshot: liveSnapshot(run, `A-${width}`), fixtureHistory: historyFor(activity),
-          tracePageReader: params => traceApi(params) });
-        await page.goto("https://agent-hub.test/", { waitUntil: "load" });
+          localWeb: true, tracePageReader: params => traceApi(params) });
         await page.evaluate(() => window.AgentHub.showSelectedTask());
         const a = page.locator('[data-chat-live] [data-trace-group-id="commentary:answer-A"] [data-response-citation-index="1"]');
         await a.waitFor(); assert.match(await a.innerText(), /Comment A/u);
@@ -72,11 +300,14 @@ test("same-turn steer B cannot replace commentary A before or after SQLite reloa
         const steered = await service.read(run);
         Object.assign(run, createObservedTaskRun({ ...binding, userMessages: steered.userMessages }, steered)); service.applyObserved(run, steered);
         await applyFixtureSnapshot(page, liveSnapshot(run, `B-${width}`));
-        const b = page.locator('[data-chat-live] [data-trace-group-id="commentary:answer-B"] [data-response-citation-index="1"]');
-        await b.waitFor();
+        const b = page.locator('[data-chat-live] [data-trace-group-id="commentary:answer-B"]');
+        const ambiguous = b.locator(".msg-response-citation.is-fallback");
+        await ambiguous.waitFor();
+        assert.equal(await ambiguous.textContent(), "Цитата 1");
+        assert.equal(await b.locator("[data-response-citation-target]").count(), 0);
         assert.match(await a.innerText(), /Comment A/u, "an earlier native item retains its original user entity");
         assert.doesNotMatch(await a.innerText(), /Comment B/u);
-        assert.match(await b.innerText(), /Comment B/u);
+        assert.doesNotMatch(await b.innerText(), /Comment A|Comment B/u);
         await writeFile(nativePath, row("session_meta", { id: "01a0ea85-db2c-7bd3-bfad-2634824c6069" }) + first + row("response_item", { type: "custom_tool_call_output", call_id: "old-call",
           output: "large output ".repeat(350_000) }) + user("user-B", "Comment B")
           + message("answer-B", "commentary", marked("Answer B.")));
@@ -130,8 +361,7 @@ test("same-turn steer B cannot replace commentary A before or after SQLite reloa
         cold.setDefaultTimeout(3_000);
         try {
           const coldErrors = await openFixture(cold, { fixtureHistory: history, fixtureSnapshot: idle,
-            tracePageReader: params => traceApi(params) });
-          await cold.goto("https://agent-hub.test/", { waitUntil: "load" });
+            localWeb: true, tracePageReader: params => traceApi(params) });
           for (const reload of [false, true]) {
             if (reload) await cold.reload({ waitUntil: "load" });
             await cold.evaluate(() => window.AgentHub.showSelectedTask());
@@ -184,14 +414,15 @@ test("commentary references do not create a detached empty answer citation", { t
 
 test("native A survives late completion observation and SQLite history while a new final targets B", { timeout: 30_000 }, async () => {
   const a = { role: "user", itemId: "user-A", clientUserMessageId: "client-A", text: "Check A", responseAnnotations: [{ text: "same", annotation: "Comment A" }] };
-  const b = { ...a, itemId: "user-B", clientUserMessageId: "client-B", text: "Check B", responseAnnotations: [{ text: "same", annotation: "Comment B" }] };
+  const firstB = { text: "another quote", annotation: "First comment in B" };
+  const b = { ...a, itemId: "user-B", clientUserMessageId: "client-B", text: "Check B", responseAnnotations: [firstB, { text: "same", annotation: "Comment B" }] };
   const run = { ...binding, id: "native-run", userMessages: [a], responseItems: [] };
   const rawA = marked("Native answer A.");
   startCodexAgentMessage(run, { turnId, item: { id: "native-A", type: "agentMessage", phase: "commentary" } });
   run.userMessages.push(b);
   const item = completeCodexAgentMessage(run, { turnId, item: { id: "native-A", type: "agentMessage", phase: "commentary", text: rawA } });
   upsertRunReasoningBlock(run, { id: item.id, sourceItemId: item.id, kind: "commentary", text: codexAgentMessageSourceText(item), responseAnnotationTarget: item.responseAnnotationTarget });
-  const records = start() + user("user-A", "Comment A") + user("user-B", "Comment B")
+  const records = start() + user("user-A", "Comment A") + user("user-B", "Comment B", [firstB])
     + message("native-A", "commentary", rawA);
   const activity = parseCodexRolloutActivity(records);
   const service = observer(async () => activity);
@@ -212,11 +443,11 @@ test("native A survives late completion observation and SQLite history while a n
     await applyFixtureSnapshot(page, liveSnapshot(run, "native-after-observation"));
     assert.match(await aLink.innerText(), /Comment A/u);
     assert.doesNotMatch(await aLink.innerText(), /Comment B/u);
-    const finalText = marked("New final B.");
+    const finalText = marked("New final B.", 2);
     startCodexAgentMessage(run, { turnId, item: { id: "native-B", type: "agentMessage", phase: "final_answer" } });
     completeCodexAgentMessage(run, { turnId, item: { id: "native-B", type: "agentMessage", phase: "final_answer", text: finalText } });
     await applyFixtureSnapshot(page, liveSnapshot(run, "native-final-B"));
-    const bLink = page.locator('[data-live-body] [data-response-citation-index="1"]');
+    const bLink = page.locator('[data-live-body] [data-response-citation-index="2"]');
     await bLink.waitFor(); assert.match(await bLink.innerText(), /Comment B/u);
     assert.match(await aLink.innerText(), /Comment A/u);
     store = new LocalTaskSyncStore({ filePath }); await store.load();
@@ -240,7 +471,7 @@ test("native A survives late completion observation and SQLite history while a n
         await cold.evaluate(() => window.AgentHub.showSelectedTask());
         const trace = cold.locator("details.turn-trace"); await trace.locator("summary").click();
         assert.match(await trace.locator('[data-trace-group-id="commentary:native-A"] [data-response-citation-index="1"]').innerText(), /Comment A/u);
-        assert.match(await cold.locator('.msg-agent > .msg-body [data-response-citation-index="1"]').last().innerText(), /Comment B/u);
+        assert.match(await cold.locator('.msg-agent > .msg-body [data-response-citation-index="2"]').last().innerText(), /Comment B/u);
       }
       assert.deepEqual(coldErrors, []);
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await cold.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "late-native-source-390.png") });

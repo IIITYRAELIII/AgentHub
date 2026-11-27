@@ -12,7 +12,9 @@ import { publicationStateRepositories } from "../persistence/publication-state.m
 import { canonicalPath } from "./config.mjs";
 import { taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
 import { createSelectedGitBundle } from "./selected-git-bundle.mjs";
-import { isRuntimeSourceFile, verifyRuntimeManifest } from "./runtime-manifest-verifier.mjs";
+import { measureTaskOperation } from "../process/task-operation-timing.mjs";
+import { observeRuntimeContent } from "./runtime-installation-custody.mjs";
+import { isRuntimeSourceFile, verifyRuntimeManifest, releasePath } from "./runtime-manifest-verifier.mjs";
 import { preparedRuntimeVariantMatchesPublic } from "../../domain/runtime-package-identity.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -328,7 +330,7 @@ export async function assertInstalledLocalSourceBaseline({
   adoptionGit = git, repositoryRoot = null,
   originalAuthority = null,
   readOwnGitPublication = null,
-  inheritedMainMetadata = [], environment = process.env,
+  inheritedMainMetadata = [], environment = process.env, onVerified = null,
 }) {
   const p = normalizedReleaseBaseProvenance(provenance);
   if (p?.kind !== LOCAL_SOURCE_BASELINE_PROVENANCE) reject("missing provenance");
@@ -353,28 +355,29 @@ export async function assertInstalledLocalSourceBaseline({
     const tree = await git(["-C", manifest.sourceRoot, "rev-parse", "HEAD^{tree}"]);
     await ensureRetainedSourceHistory({ git, sourceRoot: manifest.sourceRoot, commit: manifest.publicationRevision, tree });
   }
-  let adoptions = [];
-  if (p.adoptions) {
+  const readAdoptions = async () => {
+    if (!p.adoptions) return [];
     if (!repositoryRoot) reject("adoption repository is absent");
-    adoptions = await readNativeUpstreamAdoptions({ git: adoptionGit, tasks, repositoryRoot,
+    const adoptions = await readNativeUpstreamAdoptions({ git: adoptionGit, tasks, repositoryRoot,
       localMainCommit: primaryMainCommit });
     const pins = adoptions.map(({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit }) =>
       ({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit }));
     if (JSON.stringify(pins) !== JSON.stringify(p.adoptions)) reject("selected adoption receipts changed");
-  }
-  const validateOrigin = async (final = false) => {
+    return adoptions;
+  };
+  const adoptions = await readAdoptions();
+  const validateOrigin = async (currentAdoptions = adoptions) => {
     if (p.ownGitPublication) return assertOwnGitPublicationOrigin({ provenance: p, git: adoptionGit,
       readOwnGitPublication, repositoryRoot, tasks });
     if (!p.adoptions) {
-      if ((!final || portable)
-          && String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0] !== publishedRevision) {
+      if (String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0] !== publishedRevision) {
         reject("origin differs from the pinned OWN publication");
       }
       return;
     }
     await adoptionGit(["merge-base", "--is-ancestor", publishedRevision, p.approvedOriginMainCommit]);
-    if (adoptions.length) {
-      await assertNativeUpstreamOrigin({ git: adoptionGit, adoptions, originCommit: p.approvedOriginMainCommit });
+    if (currentAdoptions.length) {
+      await assertNativeUpstreamOrigin({ git: adoptionGit, adoptions: currentAdoptions, originCommit: p.approvedOriginMainCommit });
     } else {
       // No new incoming is adopted when origin is the exact already agreed main.
       // Seal that identity; an existing envelope cannot switch back to published.
@@ -395,7 +398,6 @@ export async function assertInstalledLocalSourceBaseline({
         || typeof manifest.sourceRoot !== "string" || !path.isAbsolute(manifest.sourceRoot)) {
       reject("published baseline requires an older retained installed source");
     }
-    await verifyRuntimeManifest(releaseRoot, p.installedReleaseId);
   }
   if (manifest.releaseId !== p.installedReleaseId || !Array.isArray(manifest.files)
       || manifest.files.some(file => typeof file.path !== "string"
@@ -414,6 +416,17 @@ export async function assertInstalledLocalSourceBaseline({
   const needsHost = changed.some(file => file.startsWith("AgentHub/") && hostInputs.has(file.slice(9)));
   const sources = await sourceBlobs(git, objects, [...new Set([...runtimePaths,
     ...(needsHost ? [...hostInputs].map(relative => `AgentHub/${relative}`) : [])])]);
+  const observedFiles = onVerified ? await observeRuntimeContent([
+    path.join(releaseRoot, "runtime-manifest.json"), path.join(runtimeRoot, "current.json"),
+    ...(publishedOnly ? manifest.files.map(file => releasePath(releaseRoot, file.path))
+      : runtimePaths.map(relative => releasePath(releaseRoot, relative.slice(9)))),
+    ...(needsHost ? [
+      path.join(releaseRoot, "AgentHub.RuntimeHost.exe"),
+      path.join(releaseRoot, "AgentHub.RuntimeHost.source.sha256"),
+      ...[...hostInputs].map(file => path.join(manifest.sourceRoot ?? releaseRoot, file)),
+    ] : []),
+  ], releaseRoot) : null;
+  if (publishedOnly) await verifyRuntimeManifest(releaseRoot, p.installedReleaseId);
   let runtimeFiles = 0;
   let hostChanged = false;
   let repositoryFilesVerified = false;
@@ -448,26 +461,40 @@ export async function assertInstalledLocalSourceBaseline({
   // Keep the exact installed source's inherited metadata when an explicitly
   // verified source base has incorporated a later agreed main. This identity
   // comes from the hash-pinned installed manifest, never from Task arguments.
-  if (typeof manifest.publicationRevision === "string" && /^[a-f0-9]{40}$/u.test(manifest.publicationRevision)
-      && typeof manifest.sourceRoot === "string" && path.isAbsolute(manifest.sourceRoot)) {
-    const installedSource = manifest.publicationRevision;
-    const installedTree = portable && publishedOnly
-      ? await git(["rev-parse", installedSource + "^{tree}"]) : p.sourceBaseTree;
-    if (await git(["-C", manifest.sourceRoot, "rev-parse", "HEAD^{commit}"]) !== installedSource
-        || (portable && await git(["-C", manifest.sourceRoot, "rev-parse", "HEAD^{tree}"]) !== installedTree)
-        || await git(["-C", manifest.sourceRoot, "status", "--porcelain=v1", "-z", "--untracked-files=all"])) {
+  const installedSource = typeof manifest.sourceRoot === "string" && path.isAbsolute(manifest.sourceRoot)
+    && /^[a-f0-9]{40}$/u.test(manifest.publicationRevision ?? "") ? manifest.publicationRevision : null;
+  const installedTree = portable && installedSource
+    ? (publishedOnly ? await git(["rev-parse", installedSource + "^{tree}"]) : p.sourceBaseTree) : null;
+  const assertSource = async () => {
+    if (installedSource && (await git(["-C", manifest.sourceRoot, "rev-parse", "HEAD^{commit}"]) !== installedSource
+        || (installedTree && await git(["-C", manifest.sourceRoot, "rev-parse", "HEAD^{tree}"]) !== installedTree)
+        || await git(["-C", manifest.sourceRoot, "status", "--porcelain=v1", "-z", "--untracked-files=all"]))) {
       reject("retained installed source identity changed");
     }
+  };
+  if (installedSource) {
+    await assertSource();
     await git(["merge-base", "--is-ancestor", installedSource, p.sourceBaseCommit]);
     if (installedSource !== p.sourceBaseCommit) metadataBases.push(installedSource);
   }
-  const changelogEntries = await assertHistoricalChangelog({ provenance: p, originalAuthority, tasks, repositoryRoot, git, runtimeRoot });
-  await validateOrigin(true);
-  await evidence.assertUnchanged?.();
-  const afterCurrent = await regular(currentFile);
-  if (current.current !== JSON.parse(afterCurrent).current
-      || ((portable || publishedOnly) && !currentBytes.equals(afterCurrent))) reject("installed release changed");
-  if (!manifestBytes.equals(await regular(path.join(releaseRoot, "runtime-manifest.json")))) reject("installed manifest changed");
+  await validateOrigin();
+  const readChangelog = () => assertHistoricalChangelog({ provenance: p, originalAuthority, tasks, repositoryRoot, git, runtimeRoot });
+  const changelogEntries = await readChangelog();
+  const assertInstalledIdentity = async () => {
+    const pointerBytes = await regular(path.join(runtimeRoot, "current.json"));
+    if (current.current !== JSON.parse(pointerBytes).current
+        || (portable || publishedOnly) && !currentBytes.equals(pointerBytes)) reject("installed release changed");
+    if (!manifestBytes.equals(await regular(path.join(releaseRoot, "runtime-manifest.json")))) reject("installed manifest changed");
+    await observedFiles?.();
+    await evidence.assertUnchanged?.();
+  };
+  await assertInstalledIdentity();
+  onVerified?.(async () => {
+    await validateOrigin(await readAdoptions());
+    await assertSource();
+    await readChangelog();
+    await assertInstalledIdentity();
+  });
   return { provenance: p, runtimeFiles, hostChanged,
     metadataBases: portable ? [...new Set([p.compositionBaseCommit, publishedRevision])] : metadataBases,
     ...(changelogEntries.length ? { changelogEntries } : {}), ...(p.adoptions ? { adoptions } : {}) };
@@ -478,7 +505,7 @@ export async function assertInstalledLocalSourceBaseline({
 // the complete ordinary baseline verifier above accepts it.
 export async function installedNativeHistoryBaseline({ git, sourceGit, repositoryRoot,
   primaryMainCommit, publishedRevision, tasks, runtimeRoot, planRevision, adoptions = [], readOwnGitPublication = null,
-  inheritedMainMetadata = [], environment = process.env }) {
+  inheritedMainMetadata = [], environment = process.env, onVerified = null }) {
   const currentFile = path.join(runtimeRoot, "current.json");
   if (!await lstat(currentFile).catch(error => { if (error.code === "ENOENT") return null; throw error; })) return null;
   const currentBytes = await regular(currentFile);
@@ -534,13 +561,17 @@ export async function installedNativeHistoryBaseline({ git, sourceGit, repositor
         ({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit })),
     } : ownGitPublication ? { approvedOriginMainCommit: ownGitPublication.commit, adoptions: [], ownGitPublication }
       : agreedOrigin ? { approvedOriginMainCommit: primaryMainCommit, adoptions: [] } : {}) };
-  const verified = await assertInstalledLocalSourceBaseline({ provenance: p, git, repositoryRoot, primaryMainCommit,
-    publishedRevision, planRevision, tasks, runtimeRoot, readOwnGitPublication, inheritedMainMetadata, environment });
-  await evidence.assertUnchanged?.();
+  let assertCurrent;
+  const verified = await measureTaskOperation("native:installed-source-proof", () =>
+    assertInstalledLocalSourceBaseline({ provenance: p, git, repositoryRoot, primaryMainCommit,
+      publishedRevision, planRevision, tasks, runtimeRoot, readOwnGitPublication, inheritedMainMetadata, environment,
+      ...(onVerified ? { onVerified: recheck => { assertCurrent = recheck; } } : {}) }));
   if (!currentBytes.equals(await regular(currentFile))) reject("installed release changed");
   if (!bytes.equals(await regular(path.join(runtimeRoot, "releases", current.current, "runtime-manifest.json")))) reject("installed manifest changed");
   if (await sourceGit(manifest.sourceRoot, ["rev-parse", "HEAD^{commit}"]) !== sourceBaseCommit
       || await sourceGit(manifest.sourceRoot, ["rev-parse", "HEAD^{tree}"]) !== sourceBaseTree
       || await sourceGit(manifest.sourceRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])) reject("retained source checkout changed");
+  await evidence.assertUnchanged?.();
+  onVerified?.(verified, assertCurrent);
   return verified.provenance;
 }
