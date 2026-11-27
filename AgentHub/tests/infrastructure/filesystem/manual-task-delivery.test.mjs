@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, stat, utimes, rm, writeFile, unlink, rename } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, stat, utimes, rm, writeFile, unlink, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1110,6 +1110,78 @@ async function standalonePublication(f, dataDir, { hostCRLF = false } = {}) {
   }
   return { root, git, remote, revision, delivery, markerFile, marker };
 }
+
+test("manual Done requires readback of a no-op sync even when dev already contains the release", async t => {
+  const f = await publicFixture(t);
+  const dev = await f.taskGit.prepareDev(f.repo);
+  assert.equal(dev.headCommit, f.input.revision);
+  const merges = path.join(f.taskGit.dataDir, "task-native-merges");
+  const block = path.join(f.taskGit.dataDir, "integration-blocks", taskRepositoryKey(f.repo) + ".json");
+  const sync = { projectRoot: f.repo, publishedRevision: f.input.revision, manualSync: {
+    operationId: "interrupted-no-op", workspaceId: f.task.workspaceId, expectedDevCommit: dev.headCommit, delivery: f.input,
+  } };
+  const run = f.taskGit.runCommand;
+  let journalFile;
+  f.taskGit.runCommand = async (args, options) => {
+    if (!journalFile && args.join(" ").endsWith("rev-parse --verify refs/remotes/origin/main^{commit}")) {
+      for (const entry of await readdir(merges).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      })) {
+        const file = path.join(merges, entry, "merge.json");
+        const record = await readFile(file, "utf8").then(JSON.parse, error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (record?.identity?.operationId === sync.manualSync.operationId && record.delivery) {
+          assert.equal(record.delivery.commit, dev.headCommit);
+          assert.equal(record.delivery.readback, undefined);
+          await assert.rejects(stat(block), { code: "ENOENT" });
+          journalFile = file;
+          throw Object.assign(Error("fixture stops after sync intent and before recovery guard"), { processTreeStopped: true });
+        }
+      }
+    }
+    return run(args, options);
+  };
+  try {
+    await assert.rejects(f.taskGit.synchronizeMainIntoDev(sync), /fixture stops after sync intent/u);
+  } finally { f.taskGit.runCommand = run; }
+  assert.ok(journalFile);
+  assert.equal(await f.git(["rev-parse", "refs/heads/dev"]), dev.headCommit);
+  const interruptedBytes = await readFile(journalFile);
+  const before = f.board.task(f.task.id);
+  const doneArgs = requestId => ({
+    request_id: requestId, task_id: f.task.id, status: "done", manual_delivery: f.input,
+    expected_task_revision: before.revision, expected_workflow_status: before.workflowStatus,
+  });
+  const mustRefuse = async requestId => {
+    await assert.rejects(f.call("hub_task_status_update", doneArgs(requestId)),
+      /Confirmed manual delivery proof is unavailable/u);
+    assert.equal(f.raw.lifecycleOutcome(requestId), null);
+    assert.equal(f.board.task(f.task.id).revision, before.revision);
+  };
+  await mustRefuse("done-before-sync-readback");
+  const legacy = JSON.parse(interruptedBytes);
+  delete legacy.delivery.requiresReadback;
+  await writeFile(journalFile, JSON.stringify(legacy));
+  try {
+    await mustRefuse("done-from-legacy-no-op-intent");
+  } finally { await writeFile(journalFile, interruptedBytes); }
+
+  assert.equal((await f.taskGit.synchronizeMainIntoDev(sync)).integrated, true);
+  const journal = JSON.parse(await readFile(journalFile));
+  assert.deepEqual(journal.delivery.readback, {
+    version: 1, commit: dev.headCommit, tree: journal.delivery.tree, ref: "refs/heads/dev",
+  });
+  await assert.rejects(stat(block), { code: "ENOENT" });
+  assert.equal(await f.git(["rev-parse", "refs/heads/dev"]), dev.headCommit);
+  f.taskGit.readManualDelivery = () => assert.fail("Done rechecked installation");
+  const terminal = doneArgs("done-after-no-op-readback");
+  const done = await f.call("hub_task_status_update", terminal);
+  assert.equal(done.workflowStatus, "done");
+  assert.deepEqual(await f.call("hub_task_status_update", terminal), JSON.parse(JSON.stringify(done)));
+});
 
 test("confirmed standalone delivery moves published Await to Done offline under the original ID", async t => {
   const f = await publicFixture(t);

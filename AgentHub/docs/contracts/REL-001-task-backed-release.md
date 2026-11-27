@@ -87,8 +87,12 @@ Manual release verification checks the exact runtime, manifest, source and
 main/origin once for the release. Ready requires the authenticated live desktop
 control owner, matching PID/release and a stable endpoint. Manual Done reads the
 same Workspace/repository/revision/release/manifest from the completed manual
-main-to-dev synchronization journal. It verifies local Task-result containment
-and records the journal binding in its own durable outcome. The original Done
+main-to-dev synchronization journal, sealed after the final dev readback.
+For older journals, Done checks the exact prior-to-target promotion in dev's
+reflog at or after the delivery intent and a released recovery guard. An older
+unchanged-ref intent requires readback through its original sync owner. Done
+verifies local Task-result containment and records the journal binding in its
+own durable outcome. The original Done
 request ID is replayable from that outcome. An Await-to-Done transition binds
 the configured project root and exact Task revision/status. Close is a separate
 operation; neither install verification nor origin access is part of Done.
