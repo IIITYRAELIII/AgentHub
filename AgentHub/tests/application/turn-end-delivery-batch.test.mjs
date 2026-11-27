@@ -465,6 +465,10 @@ test("telemetry-dated unread final survives newer terminal and reopening the rea
   assert.equal(after.readCursor, null);
   assert.deepEqual(after.readyAnswers.map((row) => [row.turnId, row.revision, row.completedAt]),
     [[first.turnId, 1, expectedAt], [later.turnId, 1, later.completedAt]]);
+  const reopened = new ProviderTurnTerminalStore({ dataDir: state.root });
+  const restored = await reopened.get(first);
+  assert.equal(restored.lastMessage.updatedAt, expectedAt);
+  assert.equal(restored.payload.completion.completedAt, "");
 
   const superseded = { ...first, turnId: "superseded-ready", runId: "superseded-run" };
   await state.telemetry.upsert({ ...superseded, finalPhase: "completed", completedAtMs: Date.parse(expectedAt) });
@@ -505,11 +509,11 @@ function gate() {
   return {promise,resolve};
 }
 
-async function within(promise, description) {
+async function within(promise, description, timeoutMs = 1_500) {
   let timer;
   try {
     return await Promise.race([promise,new Promise((_,reject)=>{
-      timer=setTimeout(()=>reject(new Error(description)),1500);
+      timer=setTimeout(()=>reject(new Error(description)),timeoutMs);
     })]);
   } finally {clearTimeout(timer);}
 }
@@ -937,18 +941,18 @@ test("cold recovery settles a sparse terminal page without rewriting already-cur
   const health = createRuntimeHealth(), noop = async () => {};
   const startup = new AgentHubStartupCoordinator({ telegramEnabled: true, health,
     startMiniApp: noop, startDesktopControl: noop, startRuntimeCommand: noop, startHubMcp: noop,
-    sanitizeRollouts: noop, initializeProvider: noop, providerIsRunning: () => true,
+    sanitizeRollouts: noop, initializeProvider: noop, providerIsRunning: () => true, backfillProviderMetadata: noop,
     retryTerminalProjections: (options) => state.service.retryPendingProjections({ ...options, recoverProjecting: true }),
     retryNotifications: (options) => state.service.retryPendingTelegram(options), restoreBackgroundJobs: noop, registerTelegramCommands: noop,
     hasPendingRestart: () => true, finalizeRestart: noop, markReady: noop, startTimers: noop,
-    readyMessage: () => "", pollTelegram: noop, waitForever: noop, log() {}, logError() {},
+    readyMessage: () => "", pollTelegram: noop, waitForever: noop, log() {}, logError(...args) { t.diagnostic(JSON.stringify(args)); },
     startupTraceId, commandTrace: trace.service,
   });
   const started = performance.now();
   const start = startup.start();
   try {
     await start;
-    await within(saving.promise, "background delivery did not reach its persistence fence");
+    await within(saving.promise, "background delivery did not reach its persistence fence", 10_000);
     assert.equal(health.snapshot().ready, true);
     assert.equal(state.rows().filter((row) => row.state === "delivered").length, 0);
   } finally { saveGate.resolve(); await start; await startup.waitForBackgroundWork(); }

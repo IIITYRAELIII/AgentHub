@@ -424,7 +424,8 @@ export class ProviderTurnTerminalStore {
           const retainedTime = terminalCompletionTime(previous?.completedAt, completion.startedAt);
           // A repeat after restart can obtain a fresh observation from the
           // in-memory registry. Only a new turn or an exact correction owns it.
-          completion.completedAt = terminalStatusCorrection || !current ? incomingTime : retainedTime;
+          const exactTime = terminalStatusCorrection || !current ? incomingTime : retainedTime;
+          completion.completedAt = exactTime || (completion.completedAt === null ? null : "");
           if (lastMessage) lastMessage.updatedAt = completion.completedAt;
         }
         const storedTelegramIntent = ["intent", "uncertain"].includes(
@@ -892,6 +893,12 @@ export class ProviderTurnTerminalStore {
         if (resolvedCompletedAt) {
           if (changed) {
             const lastMessage = terminal.lastMessage ? { ...terminal.lastMessage, updatedAt: indexCompletedAt } : null;
+            if (lastMessage) {
+              database.prepare(`
+                UPDATE provider_turn_terminals SET last_message_json = ?
+                WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+              `).run(JSON.stringify(lastMessage), key.provider, key.threadId, key.turnId, key.terminalRevision);
+            }
             indexReadyAnswer(database, key, lastMessage, terminal.payload);
           }
           database.exec("COMMIT");
