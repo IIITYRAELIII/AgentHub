@@ -451,7 +451,7 @@ The receipt then becomes terminal `failed` with structural `NO_EFFECT` and
 refusal. Queued input without a Stream ID uses its exact existing Thread binding.
 No context capability or message/file payload is retained in this evidence.
 
-A fresh ordinary claim whose first repository-dev-lock acquisition expires
+An explicitly requested release-wait override whose repository-dev-lock acquisition expires
 before the preparation callback enters may seal `task-claim-lock-admission-v1`
 through that same catalog transaction. The live Git owner binds its actual
 acquisition failure, exact operation/Task/repository key and physical lock path
@@ -459,7 +459,9 @@ while the Task lease still holds. The original receipt binds the complete caller
 and argument identity and observed Task CAS, then becomes terminal `failed` with
 `NO_EFFECT` and `TASK_CLAIM_LOCK_ADMISSION_TIMEOUT`. Task-lock timeouts, dependency
 work, failures after callback entry, forged typed errors and legacy error text
-do not acquire this proof. No shorter timeout, retry or lock removal is added.
+do not acquire this proof. Historical ordinary claim refusals retain the same
+readback contract. Ordinary claims use Task-owned preparation without this
+repository-dev-lock acquisition. See ADR-HUB-584.
 
 A fresh claim refused during read-only source identity discovery may likewise
 seal `task-claim-source-admission-v1`, with `TASK_CLAIM_SOURCE_ADMISSION_FAILED`.

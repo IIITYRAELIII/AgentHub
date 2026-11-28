@@ -1105,102 +1105,102 @@ export class TaskLifecycleService {
         if (!snapshotsResult) {
           if (manualProof && JSON.stringify(await readManual()) !== JSON.stringify(manualProof)) throw Error("Manual delivery changed before Done");
           if (releaseWorkflow && workflowStatus === "awaiting_implementation") {
-            requiredMethod(this.taskGitWorkspaces, "withTaskRepositoryRecoveryLock");
             requiredMethod(this.releasePreflight, "prepareAwaitAcceptance");
-            return await this.taskGitWorkspaces.withTaskRepositoryRecoveryLock(
-              task.id,
-              selectedProjectRoot,
-              lease,
-              async (repositoryLease) => {
-                nativeAwaitRecovery ??= await this.#failedArchivedAwaitSuccessor({ task, operationId,
-                  projectRoot: selectedProjectRoot, lease: repositoryLease });
-                return this.releasePreflight.prepareAwaitAcceptance({
-                  workspaceId: task.workspaceId,
-                  acceptingTask: { id: task.id, revision: task.revision },
-                  projectRoot: selectedProjectRoot,
-                  lease: repositoryLease,
-                  operationId,
-                  nativeAwaitRecovery,
-                  readAcceptedAwaitOutcome: originalId => this.taskBoard.lifecycleOutcome(originalId),
-                  admitAwaitPromotion: nativeAwaitRecovery?.preparedPromotion ? async () => {
-                    await this.#assertOwned(repositoryLease);
-                    const { manifestHash, head, tree } = nativeAwaitRecovery.preparedPromotion;
-                    return this.#mutation(() => this.taskBoard.admitInterruptedAwaitPromotion({
-                      operationId, taskId: task.id, taskRevision: task.revision, workspaceId: task.workspaceId,
-                      argumentsHash: nativeAwaitRecovery.argumentsHash, manifestHash, head, tree,
-                    }), operationId);
-                  } : null,
-                  validateAwaitOriginal: nativeAwaitRecovery?.preparedPromotion ? async () => {
-                    const { receipt } = this.#readPendingNativeAwait(task.id, operationId);
-                    if (receipt.argumentsHash !== nativeAwaitRecovery.argumentsHash
-                        || receipt.taskExecution?.cancellation) throw new Error("Original Await receipt or cancellation changed");
-                    await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
-                    await this.#assertOwned(repositoryLease);
-                  } : null,
+            nativeAwaitRecovery ??= await this.#failedArchivedAwaitSuccessor({ task, operationId,
+              projectRoot: selectedProjectRoot, lease });
+            // Guard-based recovery arrives with its repository owner already held.
+            const committedDev = !nativeAwaitRecovery && !lease.repositoryLockKeys?.size;
+            const prepareAcceptance = (repositoryLease) => this.releasePreflight.prepareAwaitAcceptance({
+              workspaceId: task.workspaceId,
+              acceptingTask: { id: task.id, revision: task.revision },
+              projectRoot: selectedProjectRoot,
+              lease: repositoryLease,
+              operationId,
+              nativeAwaitRecovery,
+              committedDev,
+              readAcceptedAwaitOutcome: originalId => this.taskBoard.lifecycleOutcome(originalId),
+              admitAwaitPromotion: nativeAwaitRecovery?.preparedPromotion ? async () => {
+                await this.#assertOwned(repositoryLease);
+                const { manifestHash, head, tree } = nativeAwaitRecovery.preparedPromotion;
+                return this.#mutation(() => this.taskBoard.admitInterruptedAwaitPromotion({
+                  operationId, taskId: task.id, taskRevision: task.revision, workspaceId: task.workspaceId,
+                  argumentsHash: nativeAwaitRecovery.argumentsHash, manifestHash, head, tree,
+                }), operationId);
+              } : null,
+              validateAwaitOriginal: nativeAwaitRecovery?.preparedPromotion ? async () => {
+                const { receipt } = this.#readPendingNativeAwait(task.id, operationId);
+                if (receipt.argumentsHash !== nativeAwaitRecovery.argumentsHash
+                    || receipt.taskExecution?.cancellation) throw new Error("Original Await receipt or cancellation changed");
+                await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
+                await this.#assertOwned(repositoryLease);
+              } : null,
 
-                  commitPrepared: async (prepared) => {
-                    if (prepared.task.resultCommit !== acceptedReference.resultCommit) {
-                      throw new Error("Task prospective Await result changed before acceptance");
+              commitPrepared: async (prepared) => {
+                if (prepared.task.resultCommit !== acceptedReference.resultCommit) {
+                  throw new Error("Task prospective Await result changed before acceptance");
+                }
+                await this.#assertOwned(repositoryLease);
+                let current;
+                try {
+                  current = await this.#mutation(async () => {
+                    if (nativeAwaitRecovery || prepared.verifyNativeAwaitAuthority) {
+                      if (typeof prepared.verifyNativeAwaitAuthority !== "function") throw new Error("Native Await terminal authority recheck is unavailable");
+                      await prepared.verifyNativeAwaitAuthority();
+                      if (nativeAwaitRecovery?.predecessor) this.#assertFailedAwaitPredecessor(task, nativeAwaitRecovery.predecessor, selectedProjectRoot);
+                      await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
+                      await this.#assertOwned(repositoryLease);
                     }
-                    await this.#assertOwned(repositoryLease);
-                    let current;
-                    try {
-                      current = await this.#mutation(async () => {
-                        if (nativeAwaitRecovery || prepared.verifyNativeAwaitAuthority) {
-                          if (typeof prepared.verifyNativeAwaitAuthority !== "function") throw new Error("Native Await terminal authority recheck is unavailable");
-                          await prepared.verifyNativeAwaitAuthority();
-                          if (nativeAwaitRecovery?.predecessor) this.#assertFailedAwaitPredecessor(task, nativeAwaitRecovery.predecessor, selectedProjectRoot);
-                          await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
-                          await this.#assertOwned(repositoryLease);
-                        }
-                        return this.taskBoard.commitWorkflowTransition({
-                        operationId, gitReferences: [], replaceGitReferences: false, ...binding,
-                        evidence: {
-                          ...(operationEvidence ?? {}), outcome: "accepted_existing_result",
-                          ...(nativeAwaitRecovery ? { nativeAwaitRecovery } : {}),
-                          resultCommit: acceptedReference.resultCommit,
-                          releaseIntegration: prepared.task,
-                          ...(prepared.nativeAwaitProof ? { nativeAwaitProof: prepared.nativeAwaitProof } : {}),
-                          response: { releaseCandidate: {
-                            status: "prepared", reason: "LiveIntegration includes the accepted result",
-                            planRevision: prepared.planRevision,
-                          } },
-                        },
-                        });
-                      }, operationId);
-                    } catch (error) {
-                      try {
-                        const outcome = this.taskBoard.lifecycleOutcome(operationId);
-                        if (outcome?.taskId === task.id
-                            && outcome.result?.task?.workflowStatus === "awaiting_implementation"
-                            && outcome.result?.task?.revision === task.revision + 1
-                            && outcome.result?.evidence?.resultCommit === acceptedReference.resultCommit) {
-                          current = outcome.result.task;
-                        } else {
-                          const transition = this.taskBoard.lifecycleTransition(operationId);
-                          if (!outcome && transition?.taskId === task.id && transition.phase === "pending_git") throw error;
-                          throw new Error("Await acceptance durable outcome does not match its exact result");
-                        }
-                      } catch (readError) {
-                        if (readError === error) throw error;
-                        const unknown = new Error(`Await acceptance outcome is unknown: ${readError.message}`);
-                        unknown.code = "AWAIT_ACCEPTANCE_UNKNOWN";
-                        throw unknown;
-                      }
-                    }
-                    try {
-                    } catch {}
-                    return {
-                      task: current,
+                    return this.taskBoard.commitWorkflowTransition({
+                    operationId, gitReferences: [], replaceGitReferences: false, ...binding,
+                    evidence: {
+                      ...(operationEvidence ?? {}), outcome: "accepted_existing_result",
+                      ...(nativeAwaitRecovery ? { nativeAwaitRecovery } : {}),
+                      resultCommit: acceptedReference.resultCommit,
                       releaseIntegration: prepared.task,
-                      releaseCandidate: {
+                      ...(prepared.nativeAwaitProof ? { nativeAwaitProof: prepared.nativeAwaitProof } : {}),
+                      response: { releaseCandidate: {
                         status: "prepared", reason: "LiveIntegration includes the accepted result",
                         planRevision: prepared.planRevision,
-                      },
-                    };
+                      } },
+                    },
+                    });
+                  }, operationId);
+                } catch (error) {
+                  try {
+                    const outcome = this.taskBoard.lifecycleOutcome(operationId);
+                    if (outcome?.taskId === task.id
+                        && outcome.result?.task?.workflowStatus === "awaiting_implementation"
+                        && outcome.result?.task?.revision === task.revision + 1
+                        && outcome.result?.evidence?.resultCommit === acceptedReference.resultCommit) {
+                      current = outcome.result.task;
+                    } else {
+                      const transition = this.taskBoard.lifecycleTransition(operationId);
+                      if (!outcome && transition?.taskId === task.id && transition.phase === "pending_git") throw error;
+                      throw new Error("Await acceptance durable outcome does not match its exact result");
+                    }
+                  } catch (readError) {
+                    if (readError === error) throw error;
+                    const unknown = new Error(`Await acceptance outcome is unknown: ${readError.message}`);
+                    unknown.code = "AWAIT_ACCEPTANCE_UNKNOWN";
+                    throw unknown;
+                  }
+                }
+                try {
+                } catch {}
+                return {
+                  task: current,
+                  releaseIntegration: prepared.task,
+                  releaseCandidate: {
+                    status: "prepared", reason: "LiveIntegration includes the accepted result",
+                    planRevision: prepared.planRevision,
                   },
-                });
+                };
               },
+            });
+            if (committedDev) return await prepareAcceptance(lease);
+            requiredMethod(this.taskGitWorkspaces, "withTaskRepositoryRecoveryLock");
+            return await this.taskGitWorkspaces.withTaskRepositoryRecoveryLock(
+              task.id, selectedProjectRoot, lease, prepareAcceptance,
             );
           }
           await this.#assertOwned(lease);

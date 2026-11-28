@@ -98,6 +98,7 @@ async function holdRepository(f, target = path.join(f.dataDir, "locks", `task-gi
 test("real repository lock timeout seals pre-effect claim refusal and exact readback never assigns", { timeout: 90000 }, async t => {
   let holder; t.after(async () => holder?.release());
   const f = await fixture(t); holder = await holdRepository(f);
+  f.input.dependency_override_reason = "Exercise the explicit repository-owned release-wait override";
   const pending = f.hub.call("hub_task_claim", f.input);
   await assert.rejects(f.reconcile(f.hub, "live-reconcile"), /active|still running|unavailable/);
   let refusal;
@@ -116,7 +117,7 @@ test("real repository lock timeout seals pre-effect claim refusal and exact read
   await assert.rejects(f.hub.call("hub_task_claim", { ...f.input, dependency_mode: "verify" }), /already used/);
   await assert.rejects(f.hub.call("hub_task_claim", { ...f.input,
     context_token: f.hub.contextToken({ provider: "codex", threadId: f.manager.id }) }), /already used/);
-  await assert.rejects(f.reconcile(f.hub, "foreign-task", { task_id: "different-task" }), /exact durable/);
+  await assert.rejects(f.reconcile(f.hub, "foreign-task", { task_id: "different-task" }), /Original operation Task identity differs/);
   await assert.rejects(f.reconcile(f.hub, "foreign-root", { project_root: f.dataDir }), /locator/);
   await assert.rejects(f.tasks.claim({ id: f.prior.id, workspaceId: f.workspace.id, streamId: f.caller.id,
     provider: "codex", threadId: f.caller.id, turnId: "late-turn", operationId: f.input.request_id }), /durably refused/);
@@ -167,6 +168,7 @@ test("admitted assignment with a lost outer receipt cannot be classified as lock
 test("sealed lock refusal survives receipt-write loss and RM reconciliation after reopen", { timeout: 90000 }, async t => {
   let holder; t.after(async () => holder?.release());
   const f = await fixture(t); holder = await holdRepository(f);
+  f.input.dependency_override_reason = "Exercise the explicit repository-owned release-wait override";
   const terminalFailure = new Error("lost outer terminal write");
   f.rawCatalog.failMcpOperation = () => { throw terminalFailure; };
   await assert.rejects(f.hub.call("hub_task_claim", f.input),
@@ -197,6 +199,7 @@ test("sealed lock refusal survives receipt-write loss and RM reconciliation afte
 test("pending sealed lock refusal recovers at startup after both outer writes are lost", { timeout: 90000 }, async t => {
   let holder; t.after(async () => holder?.release());
   const f = await fixture(t); holder = await holdRepository(f);
+  f.input.dependency_override_reason = "Exercise the explicit repository-owned release-wait override";
   const terminalFailure = new Error("process lost before terminal receipt");
   f.rawCatalog.failMcpOperation = () => { throw terminalFailure; };
   f.rawCatalog.markMcpOperationUnknown = () => { throw Error("process already lost"); };
