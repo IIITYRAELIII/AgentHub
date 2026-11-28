@@ -1199,12 +1199,49 @@ test("clicking a retained live trace quote shows refusal when the native group i
     });
     await surface.click({ button: "right", position: { x: 10, y: 8 } });
     await page.locator('[data-action="annotate-selection"]').click();
-    await page.getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true }).waitFor();
-    assert.equal(await page.locator("[data-annotations] .annotation-quote").count(), 0);
+    const card = page.locator("[data-annotations] .annotation");
+    await card.getByRole("alert").getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true }).waitFor();
+    assert.equal(await card.locator(".annotation-quote").textContent(), "Previously visible native fragment.");
+    assert.equal(await card.locator("textarea").count(), 0);
   } finally {
     await page.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("a Thread change leaves an explanation for a waiting quote in the same Stream", { timeout: 15_000 }, async () => {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(4000);
+  try {
+    await openWebApp(page);
+    await seedMessages(page, [], { running: true, status: "running" });
+    const group = { id: "reasoning:native", sourceItemId: "native", reasoning: "Waiting quote", activities: [] };
+    await page.evaluate(group => {
+      window.AgentHub.on("history:trace-page", ({ resolve }) => { window.__resolveWaitingQuote = resolve; });
+      window.AgentHub.setLive("task-1", { provider: "codex", threadId: "thread-1", turnId: "old-turn",
+        itemId: null, activityGroups: [group] });
+      const surface = document.querySelector("[data-live-trace] .turn-trace-reasoning");
+      const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(surface, 0, group.reasoning.length);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      window.__waitingQuote = addAnnotation(selectedQuotableSelection());
+    }, group);
+    const card = page.locator("[data-annotations] .annotation");
+    await card.getByRole("status").waitFor();
+    await page.evaluate(() => window.AgentHub.patchTask("task-1", { threadId: "thread-next" }));
+    const alert = card.getByRole("alert");
+    await alert.waitFor();
+    assert.equal(await alert.textContent(), "Источник цитаты сменился. Выдели фрагмент заново.");
+    assert.equal(await card.locator(".annotation-quote").textContent(), group.reasoning);
+    await page.evaluate(group => window.__resolveWaitingQuote({ groups: [group] }), group);
+    assert.equal(await page.evaluate(() => window.__waitingQuote), false);
+    assert.equal(await alert.count(), 1);
+    assert.equal(await card.locator("textarea").count(), 0);
+    await page.locator("[data-composer-input]").fill("Ordinary draft");
+    assert.equal(await page.locator("[data-composer] button[type=submit]").isEnabled(), true);
+    await card.getByRole("button", { name: "Убрать аннотацию" }).click();
+    assert.equal(await card.count(), 0);
+  } finally { await page.close(); }
 });
 
 test("managed quote survives persistence, receipt absence, API, UI reload and history reopen", { timeout: 40_000 }, async () => {
