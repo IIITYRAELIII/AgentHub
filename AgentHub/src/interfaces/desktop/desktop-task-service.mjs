@@ -50,6 +50,7 @@ export class DesktopTaskService {
     commandTaskTarget,
     readTurn,
     committedAnswer = () => null,
+    supersededAnswer = () => false,
     searchMessage = () => null,
     threadsForStream = () => [],
     currentThread = () => null,
@@ -67,6 +68,7 @@ export class DesktopTaskService {
     this.commandTaskTarget = commandTaskTarget;
     this.readTurn = readTurn;
     this.committedAnswer = committedAnswer;
+    this.supersededAnswer = supersededAnswer;
     this.searchMessage = searchMessage;
     this.threadsForStream = threadsForStream;
     this.currentThread = currentThread;
@@ -327,8 +329,11 @@ export class DesktopTaskService {
       throw new Error("Сообщение не соответствует указанной identity");
     }
     const identity = { provider: targetProvider, threadId: turnThread, turnId };
-    const queuedAnswer = !itemId && taskThread === turnThread && Number.isSafeInteger(params.answerRevision)
-      && params.answerRevision > 0 ? this.committedAnswer(identity) : null;
+    const queued = !itemId && taskThread === turnThread && Number.isSafeInteger(params.answerRevision) && params.answerRevision > 0;
+    const queuedAnswer = queued ? this.committedAnswer(identity) : null;
+    if (queued && !queuedAnswer && this.supersededAnswer({ ...identity, revision: params.answerRevision })) {
+      throw new Error("Ход не найден в журнале");
+    }
     const record = queuedAnswer ? { ...queuedAnswer, body: queuedAnswer.text, completedAt: queuedAnswer.updatedAt }
       : await this.readTurn(identity);
     if (!record && !indexedMessage) throw new Error("Ход не найден в журнале");

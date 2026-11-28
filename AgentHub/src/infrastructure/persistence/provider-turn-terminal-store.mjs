@@ -511,7 +511,7 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
-        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload);
+        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
           SET state = CASE

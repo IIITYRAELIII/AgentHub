@@ -85,14 +85,19 @@ export class DesktopReadModelService {
 
   projectTask(task, accountId = this.accountId()) {
     const record = this.lastTaskMessage(task);
-    const saved = this.latestFinal(task, record);
+    const retained = (message) => {
+      const final = this.latestFinal(task, message);
+      return final && !this.readStateStore.supersedes?.(final) ? final : null;
+    };
+    const saved = retained(record);
     const provider = saved?.provider ?? task?.provider;
     const threadId = saved?.threadId ?? task?.threadId;
     const identified = ["codex", "claude"].includes(provider) && Boolean(threadId);
     const cursor = identified && typeof this.readStateStore.get === "function"
       ? this.readStateStore.get({ accountId, provider, threadId }) : null;
     const indexed = identified ? this.readStateStore.readyAnswers?.(provider, threadId, cursor) ?? [] : [];
-    let latestFinal = saved;
+    const direct = record?.lastDirectFinal ? retained(record.lastDirectFinal) : null;
+    let latestFinal = saved ?? direct;
     for (const final of indexed) {
       if (!latestFinal || (final.turnId === latestFinal.turnId ? final.revision > latestFinal.revision
         : Date.parse(final.completedAt) > Date.parse(latestFinal.completedAt)
@@ -114,8 +119,6 @@ export class DesktopReadModelService {
       provider: final.provider, threadId: final.threadId, answerAt: final.completedAt,
       answerTurnId: final.turnId, answerRevision: final.revision, migrationGuard: final.migrationGuard,
     }, cursor);
-    const direct = latestFinal?.interstreamOnly && record?.lastDirectFinal
-      ? this.latestFinal(task, record.lastDirectFinal) : null;
     const byTurn = new Map();
     if (latestFinal) {
       for (const final of [direct, saved, ...indexed, latestFinal]) {
@@ -194,6 +197,7 @@ export class DesktopReadModelService {
     const cursorBefore = projection?.readCursor;
     if (cursorBefore && requested && cursorBefore.answerTurnId === requested.turnId && cursorBefore.answerRevision === requested.revision
       && requested.provider === projection.latestFinal?.provider && requested.threadId === projection.latestFinal.threadId
+      && !this.readStateStore.supersedes?.(requested)
       && !projection.readyAnswers.some(answer => answer.turnId === requested.turnId && answer.revision !== requested.revision)) {
       return { marked: true, final: { provider: requested.provider, threadId: requested.threadId,
         turnId: cursorBefore.answerTurnId, revision: cursorBefore.answerRevision,
@@ -223,6 +227,10 @@ export class DesktopReadModelService {
       answerTurnId: current.turnId,
       answerRevision: current.revision,
     }, { commandId, commandTrace: this.commandTrace });
+    if (cursor === null) {
+      const latest = this.projectTask(task, accountId).latestFinal;
+      return { marked: false, reason: "stale-final", ...(latest ? { latestFinal: latest } : {}) };
+    }
     this.commandTrace?.recordBestEffort?.({ commandId, stage: "read-cursor-confirmed", transport: "server",
       outcome: "succeeded", metadata: { provider: current.provider, threadId: current.threadId,
         turnId: current.turnId, terminalRevision: current.revision, streamId: task?.streamId ?? null } });

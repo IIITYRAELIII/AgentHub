@@ -307,3 +307,46 @@ test('startup leaves history and journal recovery in the background and retains 
     await readState.close();
   }
 });
+
+test('an empty exact correction cannot consume earlier unread answers while projection is held', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'hub-ready-withdrawn-'));
+  const state = new TaskReadStateStore({ dataDir: root });
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: root }) });
+  const task = { provider: 'codex', threadId: 'thread', projectRoot: root };
+  const at = '2026-11-27T10:00:00.000Z';
+  const main = { ...task, turnId: 'later', status: 'completed', operationKind: 'user-turn', completedAt: at };
+  const saved = { ...main, terminalRevision: 1, text: 'Old body', updatedAt: at };
+  const model = new DesktopReadModelService({
+    readStateStore: state, hasUnread: taskHasUnreadAnswer, lastTaskMessage: () => saved,
+    snapshot: ({ projectTask }) => projectTask(task), resolveReadTask: () => task, trustedDeviceUserId: () => 'local',
+  });
+  try {
+    await state.initialize();
+    await terminal.commit({ ...main, turnId: 'earlier', completedAt: '2026-11-27T09:58:00.000Z', finalAnswer: 'Earlier' });
+    await terminal.commit({ ...main, finalAnswer: saved.text });
+    const first = await model.snapshot();
+    const original = first.latestFinal;
+    assert.deepEqual(first.readyAnswers.map(entry => entry.turnId), ['earlier', 'later']);
+    // Interrupt a validated read before its actual SQLite mutation.
+    const write = state.markRead.bind(state);
+    state.markRead = async (...args) => {
+      const correction = await terminal.correctFromExactProviderTerminal(main,
+        { status: 'failed', completedAt: '2026-11-27T10:02:00.000Z' });
+      assert.equal(correction.outbox.state, 'pending');
+      return write(...args);
+    };
+    assert.equal((await model.markTaskRead({ scope: 'queue', final: original })).marked, false);
+    state.markRead = write;
+    const remaining = await model.snapshot();
+    assert.deepEqual(remaining.readyAnswers.map(entry => entry.turnId), ['earlier']);
+    assert.equal(remaining.latestFinal.turnId, 'earlier');
+    assert.equal((await model.markTaskRead({ scope: 'queue', final: original })).marked, false);
+    assert.equal(state.get({ ...task, accountId: 'local' }), null);
+    assert.equal((await model.markTaskRead({ scope: 'queue', final: remaining.latestFinal })).marked, true);
+    saved.turnId = 'legacy-without-terminal';
+    assert.equal((await model.snapshot()).latestFinal.turnId, saved.turnId);
+  } finally {
+    await state.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

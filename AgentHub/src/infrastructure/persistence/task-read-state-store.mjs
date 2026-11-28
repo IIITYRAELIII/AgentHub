@@ -91,6 +91,7 @@ export class TaskReadStateStore {
   #readyStatement;
   #readyWithPending;
   #answerRecord;
+  #terminalRevision;
   #dataDir;
   #now;
   #revision = 0;
@@ -155,6 +156,13 @@ export class TaskReadStateStore {
 
   #hasTerminalStore() {
     return this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name='provider_turn_terminal_outbox'").get();
+  }
+
+  supersedes({ provider, threadId, turnId, revision }) {
+    if (!this.#terminalRevision && !this.#hasTerminalStore()) return false;
+    this.#terminalRevision ??= this.#database.prepare(`SELECT terminal_revision FROM provider_turn_terminals
+      WHERE provider=? AND thread_id=? AND turn_id=?`);
+    return this.#terminalRevision.get(provider, threadId, turnId)?.terminal_revision > revision;
   }
 
   committedAnswer({ provider, threadId, turnId }) {
@@ -263,53 +271,65 @@ export class TaskReadStateStore {
     const nowMs = Number(this.#now());
     const readAtMs = Number.isSafeInteger(nowMs) && nowMs > 0 ? nowMs : Date.now();
     const updatedAt = new Date(readAtMs).toISOString();
-    const result = this.#database.prepare(`
-      INSERT INTO task_read_state
-        (account_id, provider, thread_id, answer_at_ms, answer_turn_id, answer_revision, read_at_ms, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(account_id, provider, thread_id) DO UPDATE SET
-        answer_at_ms = excluded.answer_at_ms,
-        answer_turn_id = excluded.answer_turn_id,
-        answer_revision = excluded.answer_revision,
-        read_at_ms = excluded.read_at_ms,
-        updated_at = excluded.updated_at
-      WHERE NOT (
-        excluded.answer_turn_id = task_read_state.answer_turn_id
-        AND excluded.answer_revision = task_read_state.answer_revision
-      ) AND (
-        (
-          excluded.answer_turn_id <> ''
-          AND excluded.answer_turn_id = task_read_state.answer_turn_id
-          AND excluded.answer_revision > task_read_state.answer_revision
-        )
-        OR (
-          (excluded.answer_turn_id = '' OR excluded.answer_turn_id <> task_read_state.answer_turn_id)
-          AND (
-            excluded.answer_at_ms > task_read_state.answer_at_ms
-            OR (
-              excluded.answer_at_ms = task_read_state.answer_at_ms
-              AND excluded.answer_turn_id <> '' AND excluded.answer_revision > 0
-              AND (
-                task_read_state.answer_turn_id = ''
-                OR task_read_state.answer_revision <= 0
-                OR excluded.answer_turn_id > task_read_state.answer_turn_id
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      if (next.turnId && next.revision > 0 && this.supersedes({ ...identity, turnId: next.turnId, revision: next.revision })) {
+        this.#database.exec("ROLLBACK");
+        return null;
+      }
+      const result = this.#database.prepare(`
+        INSERT INTO task_read_state
+          (account_id, provider, thread_id, answer_at_ms, answer_turn_id, answer_revision, read_at_ms, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, provider, thread_id) DO UPDATE SET
+          answer_at_ms = excluded.answer_at_ms,
+          answer_turn_id = excluded.answer_turn_id,
+          answer_revision = excluded.answer_revision,
+          read_at_ms = excluded.read_at_ms,
+          updated_at = excluded.updated_at
+        WHERE NOT (
+          excluded.answer_turn_id = task_read_state.answer_turn_id
+          AND excluded.answer_revision = task_read_state.answer_revision
+        ) AND (
+          (
+            excluded.answer_turn_id <> ''
+            AND excluded.answer_turn_id = task_read_state.answer_turn_id
+            AND excluded.answer_revision > task_read_state.answer_revision
+          )
+          OR (
+            (excluded.answer_turn_id = '' OR excluded.answer_turn_id <> task_read_state.answer_turn_id)
+            AND (
+              excluded.answer_at_ms > task_read_state.answer_at_ms
+              OR (
+                excluded.answer_at_ms = task_read_state.answer_at_ms
+                AND excluded.answer_turn_id <> '' AND excluded.answer_revision > 0
+                AND (
+                  task_read_state.answer_turn_id = ''
+                  OR task_read_state.answer_revision <= 0
+                  OR excluded.answer_turn_id > task_read_state.answer_turn_id
+                )
               )
             )
           )
         )
-      )
-    `).run(
-      identity.accountId,
-      identity.provider,
-      identity.threadId,
-      next.atMs,
-      next.turnId,
-      next.revision,
-      readAtMs,
-      updatedAt,
-    );
-    if (result.changes > 0) this.#revision += 1;
-    return this.get(identity);
+      `).run(
+        identity.accountId,
+        identity.provider,
+        identity.threadId,
+        next.atMs,
+        next.turnId,
+        next.revision,
+        readAtMs,
+        updatedAt,
+      );
+      const cursor = this.get(identity);
+      this.#database.exec("COMMIT");
+      if (result.changes > 0) this.#revision += 1;
+      return cursor;
+    } catch (error) {
+      if (this.#database.isTransaction) this.#database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async close() {
@@ -320,5 +340,6 @@ export class TaskReadStateStore {
     this.#readyStatement = null;
     this.#readyWithPending = null;
     this.#answerRecord = null;
+    this.#terminalRevision = null;
   }
 }

@@ -38,7 +38,7 @@ export function readyAnswerFields(database, key, lastMessage, payload) {
   return { completed_ms: completed, interstream: Number(interstream) };
 }
 
-export function indexReadyAnswer(database, key, lastMessage, payload) {
+export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false } = {}) {
   const fields = readyAnswerFields(database, key, lastMessage, payload);
   const args = [key.provider, key.threadId, key.turnId];
   const result = fields
@@ -48,5 +48,8 @@ export function indexReadyAnswer(database, key, lastMessage, payload) {
         WHERE revision != excluded.revision OR completed_ms != excluded.completed_ms
           OR interstream != excluded.interstream`).run(...args, key.terminalRevision, fields.completed_ms, fields.interstream)
     : database.prepare("DELETE FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?").run(...args);
-  if (result.changes) database.prepare("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1").run();
+  // A correction can also withdraw a pre-index answer still held by the saved projection.
+  if (result.changes || (newRevision && key.terminalRevision > 1 && !fields)) {
+    database.prepare("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1").run();
+  }
 }

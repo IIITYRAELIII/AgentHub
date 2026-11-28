@@ -710,6 +710,10 @@ export function createDesktopTaskHistoryFactory({
       });
     }
     let savedCompletion = latestMessage(binding);
+    if (savedCompletion?.turnId && historyReader.supersededAnswer?.({
+      provider: binding.provider, threadId: binding.threadId, turnId: savedCompletion.turnId,
+      revision: savedCompletion.terminalRevision || 1,
+    })) savedCompletion = null;
     let committedOpening = false;
     const expected = params.knownFinal;
     if (expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId

@@ -289,6 +289,7 @@ export function createDesktopShellComposition({
       androidEnabled: () => Boolean(config.components.androidApp),
       readCachedHistory,
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
+      supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
       readVisualization: async (identity, startedAt) => {
         if (config.testContourRecording) return null;
@@ -401,6 +402,7 @@ export function createDesktopShellComposition({
       taskHistory: desktopReadSystem.desktopTaskHistory,
       readTurn: (identity) => workLogUsageStore.getTurn(identity),
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
+      supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       searchMessage: (identity) => taskSyncStore.searchMessage(identity),
       threadsForStream: (streamId) => workspaceCatalogStore.threadsForStream(streamId),
       currentThread: (streamId) => workspaceCatalogStore.activeThread(streamId),
