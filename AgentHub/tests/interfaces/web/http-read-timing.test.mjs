@@ -281,6 +281,81 @@ test("authenticated short cold history honors required gzip and refuses unaccept
   } finally { await server.close(); }
 });
 
+test("recent history can finish before a delayed gzip callback without freeing its worker slot early", async () => {
+  const pending = [];
+  const json = createJsonResponder({
+    compress: (body, done) => pending.push(done), maxConcurrentCompressions: 1,
+  });
+  const target = () => {
+    let resolve;
+    const finished = new Promise(done => { resolve = done; });
+    return {
+      finished, writes: 0,
+      getHeader() {},
+      writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+      end(body) { this.writes += 1; this.writableEnded = true; resolve(body); },
+      destroy() { assert.fail("unexpected socket failure"); },
+    };
+  };
+  const page = { text: "latest visible page".repeat(95_000) };
+  const recent = target();
+  json(recent, 200, page, "POST", { interactive: true, acceptEncoding: "gzip" });
+  assert.equal(recent.writes, 0);
+  assert.equal(pending.length, 1);
+  const [body] = await Promise.all([recent.finished, delay(300)]);
+  assert.deepEqual(JSON.parse(body), page);
+  assert.equal(recent.headers["Content-Encoding"], undefined);
+  assert.equal(recent.headers.Vary, "Accept-Encoding");
+
+  const required = target();
+  const gzipOnly = { interactive: true, acceptEncoding: "gzip, identity;q=0" };
+  json(required, 200, page, "POST", gzipOnly);
+  assert.equal(required.statusCode, 503);
+  assert.equal((await required.finished).length, 0);
+  assert.equal(pending.length, 1);
+  pending.shift()(null, Buffer.from("late gzip"));
+  assert.equal(recent.writes, 1);
+
+  const compressed = target();
+  json(compressed, 200, page, "POST", gzipOnly);
+  assert.equal(pending.length, 1);
+  pending.shift()(null, Buffer.from("gzip"));
+  assert.equal((await compressed.finished).toString(), "gzip");
+  assert.equal(compressed.headers["Content-Encoding"], "gzip");
+});
+
+test("loopback chat reads avoid gzip while forwarded, archive and legacy reads can use it", async () => {
+  const secret = "recent-history".repeat(5);
+  const result = { items: [{ id: "recent-turn", answer: "complete answer".repeat(110_000) }] };
+  const server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
+    journalDatabase: { subscribe: () => () => {} },
+    deviceStore: { resolveSession: async () => ({ id: "fixture-account", deviceId: "fixture-browser" }) },
+    controlHandler: async () => result });
+  try {
+    const address = await server.start();
+    for (const [action, params, expected, forwarded] of [
+      ["task-history", { refreshSource: true }, null],
+      ["task-history", { refreshSource: true }, "gzip", true],
+      ["task-history", { before: 30 }, "gzip"],
+      ["task-history", { tracePage: { turnId: "recent-turn" } }, "gzip"],
+      ["snapshot", { compactSnapshot: true }, null],
+      ["snapshot", {}, "gzip"],
+    ]) {
+      const response = await fetch(address.url + "api/control", {
+        method: "POST",
+        headers: { Authorization: forwarded ? "device forwarded-fixture"
+          : `webview ${createLocalWebviewSession(secret).token}`,
+          "Content-Type": "application/json", "Accept-Encoding": "gzip",
+          ...(forwarded ? { "X-Forwarded-For": "192.0.2.1" } : {}) },
+        body: JSON.stringify({ action, params }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-encoding"), expected);
+      assert.deepEqual((await response.json()).result, result);
+    }
+  } finally { await server.close(); }
+});
+
 test("send timeline joins queue wake, controller return, and the durable HTTP receipt for the original", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-http-send-timing-"));
   const secret = "send-timing".repeat(5);

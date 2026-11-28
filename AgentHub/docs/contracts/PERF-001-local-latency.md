@@ -1306,6 +1306,15 @@ request. Node response finish describes handoff to the OS, and a gzip callback
 interval can include native-worker queue and event-loop scheduling. Neither
 is exclusive network time. A cold chat page requests up to 30 turns. The
 first page on loopback uses identity encoding when accepted. Remote first pages
-up to 128 KiB can also bypass the shared gzip pool. Larger remote responses,
-ordinary background reads and trace pages retain negotiated compression.
-See ADR-HUB-517 and ADR-HUB-536.
+up to 128 KiB can also bypass the shared gzip pool. Older pages and trace
+pages retain negotiated compression. A latest history read, including a
+background refresh, and an interactive compact snapshot POST send their
+JSON directly on loopback when identity is accepted. These requests prefer
+gzip remotely and can send the same identity body if the compression
+callback is still pending after 250 ms. The compression slot remains held
+until its callback returns, and a late callback cannot write a second
+response. If identity is refused, the response continues to require an
+acceptable encoding. The terminal read and paint record the actual history
+request ID alongside the original user command ID. The queued history read
+records the triggering snapshot request ID when available.
+See ADR-HUB-517, ADR-HUB-536 and ADR-HUB-583-latest-history-delivery.

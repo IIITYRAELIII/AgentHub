@@ -3530,7 +3530,7 @@ function applyOpened(result, {
   if (rootUser?.clientUserMessageId) {
     const metadata = { streamId: history.streamId, provider: finalMessage.provider,
       threadId: finalMessage.threadId, turnId: finalMessage.turnId,
-      terminalRevision: finalMessage.terminalRevision };
+      terminalRevision: finalMessage.terminalRevision, requestTraceId: historyTraceId };
     commandTrace.record("ui-control", "history-retrieved", 0, rootUser.clientUserMessageId,
       metadata, historyReceivedAtMs);
     if (selectedTaskId === id && document.documentElement.dataset.view === "chat"
@@ -3905,6 +3905,7 @@ function mergeHistoryLoadRequest(previous, next) {
     ...next,
     traceId: previous.traceId,
     queuedAt: previous.queuedAt,
+    snapshotTraceId: previous.snapshotTraceId || next.snapshotTraceId,
     refreshSource: previous.refreshSource || next.refreshSource,
     preserveScroll: previous.preserveScroll || next.preserveScroll,
     onlyWhenSelected: previous.onlyWhenSelected && next.onlyWhenSelected,
@@ -3916,6 +3917,7 @@ function enqueueTaskHistoryLoad(id, identity, {
   preserveScroll = true,
   onlyWhenSelected = false,
   traceId = commandTrace.newId(),
+  snapshotTraceId = "",
 } = {}) {
   let state = historyLoadStates.get(id);
   if (!state) {
@@ -3927,6 +3929,7 @@ function enqueueTaskHistoryLoad(id, identity, {
     generation: historyRequestGenerationByTask.get(id) ?? 0,
     traceId,
     queuedAt: performance.now(),
+    snapshotTraceId,
     refreshSource,
     preserveScroll,
     onlyWhenSelected,
@@ -3957,7 +3960,8 @@ function enqueueTaskHistoryLoad(id, identity, {
           () => {
             controller?.signal.throwIfAborted();
             commandTrace.record("ui-control", "history-queue", performance.now() - pending.queuedAt,
-              pending.traceId, { ...pending.identity, clientAssetRevision: "hub333.history.1" });
+              pending.traceId, { ...pending.identity, requestTraceId: pending.snapshotTraceId,
+                clientAssetRevision: "hub333.history.1" });
             return control("task-history", {
               ...pending.identity,
               clientTraceId: pending.traceId,
@@ -6367,7 +6371,7 @@ function streamChatRoute() {
   return parts[0] === "chat" && parts[1] === "stream" && Boolean(parts[2]);
 }
 
-async function refreshVisibleTaskHistories(previousSnapshot, snapshot) {
+async function refreshVisibleTaskHistories(previousSnapshot, snapshot, snapshotTraceId) {
   const visibleIds = new Set(visibleStreamTaskIds);
   if (selectedTaskId) visibleIds.add(selectedTaskId);
   const chatVisible = document.documentElement.dataset.view === "chat";
@@ -6410,6 +6414,7 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot) {
     await enqueueTaskHistoryLoad(id, identity, {
       refreshSource: historyRefreshSourceRequired({ answerTransition, catchUpPending }),
       preserveScroll: true,
+      snapshotTraceId,
     });
   }));
 }
@@ -6502,7 +6507,7 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
       applySnapshot(snapshot, { materialized: true });
     }
     if (!snapshot) return;
-    void refreshVisibleTaskHistories(previousSnapshot, snapshot).catch((error) => {
+    void refreshVisibleTaskHistories(previousSnapshot, snapshot, commandTrace.objectId(snapshotResult)).catch((error) => {
       console.error("Agent Hub visible history refresh failed", error);
     });
   } catch (error) {

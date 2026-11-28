@@ -216,6 +216,10 @@ for (const oldFirst of [true, false]) test(`production Desktop → representativ
     const paint = correlated.find((span) => span.metadata.action === "history-terminal-paint" && span.outcome === "succeeded");
     assert.ok(retrieval, "history retrieval must join the original durable client identity");
     assert.ok(paint, "selected terminal DOM must reach a separate paint opportunity");
+    assert.ok(retrieval.metadata.requestTraceId);
+    assert.equal(paint.metadata.requestTraceId, retrieval.metadata.requestTraceId);
+    assert.ok(state.traces.some((span) => span.commandId === retrieval.metadata.requestTraceId
+      && span.metadata.action === "task-history" && span.outcome === "succeeded"));
     assert.equal(paint.metadata.threadId, "thread-new");
     assert.equal(paint.metadata.turnId, "new-turn");
     assert.equal(paint.metadata.terminalRevision, 1);

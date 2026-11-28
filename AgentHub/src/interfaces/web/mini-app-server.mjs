@@ -223,6 +223,7 @@ const DEVICE_SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const VSCODE_WEBVIEW_ORIGIN = /^(?:vscode-webview:\/\/[a-z0-9-]+|https:\/\/[a-z0-9-]+\.vscode-cdn\.net)$/iu;
 const JSON_GZIP_MIN_BYTES = 16 * 1_024;
 const COLD_HISTORY_IDENTITY_MAX_BYTES = 128 * 1_024;
+const INTERACTIVE_JSON_GZIP_WAIT_MS = 250;
 
 function safeEqualText(left, right) {
   const leftBytes = Buffer.from(String(left ?? ""), "utf8");
@@ -439,10 +440,12 @@ function varyHeader(...values) {
 export function createJsonResponder({ compress = gzip, maxConcurrentCompressions = 2 } = {}) {
   let activeCompressions = 0;
   return function json(response, statusCode, value, method = "GET", options = {}) {
-    const { acceptEncoding = "", headers = {}, timing = null, coldHistory = false, localHistory = false, ...sendOptions } = options;
+    const { acceptEncoding = "", headers = {}, timing = null, coldHistory = false,
+      interactive = false, loopback = false, ...sendOptions } = options;
     const encode = () => Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
     const body = timing ? timing.sync("http-json-encode", encode) : encode();
-    const identityAllowed = !coldHistory || acceptedEncodingQuality(acceptEncoding, "identity", 1) > 0;
+    const negotiateIdentity = coldHistory || interactive;
+    const identityAllowed = !negotiateIdentity || acceptedEncodingQuality(acceptEncoding, "identity", 1) > 0;
     const wantsGzip = acceptedEncodingQuality(acceptEncoding, "gzip") > 0
       && (body.length >= JSON_GZIP_MIN_BYTES || !identityAllowed);
     const deliver = (responseBody, compressed, status = statusCode) => {
@@ -458,7 +461,7 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
         headers: {
           ...headers,
           "Content-Length": String(responseBody.length),
-          ...(wantsGzip || coldHistory ? {
+          ...(wantsGzip || negotiateIdentity ? {
             Vary: varyHeader(response.getHeader("Vary"), headers.Vary, "Accept-Encoding"),
           } : {}),
           ...(compressed ? {
@@ -467,16 +470,15 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
         },
       });
     };
-    // A first page on loopback need not wait for the shared native gzip pool.
-    const sendColdHistoryDirectly = coldHistory && identityAllowed
-      && (localHistory || body.length <= COLD_HISTORY_IDENTITY_MAX_BYTES);
+    const sendDirectly = identityAllowed
+      && ((negotiateIdentity && loopback) || (coldHistory && body.length <= COLD_HISTORY_IDENTITY_MAX_BYTES));
     const compressionAtCapacity = activeCompressions >= maxConcurrentCompressions;
     if (!identityAllowed && (!wantsGzip || compressionAtCapacity)) {
       // No accepted body is available. Do not send identity or grow the gzip queue.
       deliver(Buffer.alloc(0), false, wantsGzip ? 503 : 406);
       return;
     }
-    if (!wantsGzip || sendColdHistoryDirectly || compressionAtCapacity) {
+    if (!wantsGzip || sendDirectly || compressionAtCapacity) {
       // HTTP permits an uncompressed representation even when gzip is accepted.
       // Do not queue more whole snapshot buffers behind the compression workers.
       deliver(body, false);
@@ -484,20 +486,29 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
     }
     activeCompressions += 1;
     const compressionFinished = timing?.start("http-json-compress");
+    const deliverAsync = (...args) => {
+      try {
+        deliver(...args);
+      } catch {
+        // A disconnected socket must not take down the Hub process.
+        response.destroy();
+      }
+    };
+    // Prefer gzip remotely, but release the serialized interactive response
+    // if shared native work delays the callback.
+    // The native job owns its slot until it actually settles.
+    const fallback = interactive && identityAllowed
+      ? setTimeout(() => deliverAsync(body, false), INTERACTIVE_JSON_GZIP_WAIT_MS).unref()
+      : null;
     let settled = false;
     const finish = (error, compressedBody) => {
       if (settled) return;
       settled = true;
+      if (fallback) clearTimeout(fallback);
       activeCompressions -= 1;
       compressionFinished?.(error ? "failed" : "succeeded");
-      try {
-        if (error && !identityAllowed) deliver(Buffer.alloc(0), false, 503);
-        else deliver(error ? body : compressedBody, !error);
-      } catch {
-        // The compression callback runs outside the route's synchronous catch.
-        // A broken/disconnected socket must not take down the Hub process.
-        response.destroy();
-      }
+      if (error && !identityAllowed) deliverAsync(Buffer.alloc(0), false, 503);
+      else deliverAsync(error ? body : compressedBody, !error);
     };
     try {
       compress(body, finish);
@@ -1364,7 +1375,9 @@ export class MiniAppServer {
           coldHistory: action === "task-history" && params.coldHistory === true
             && (params.limit === 30 || params.limit === 2) && params.before == null
             && params.refreshSource !== true && !params.tracePage,
-          localHistory: action === "task-history" && loopbackRequest(request),
+          interactive: (action === "task-history" && params.before == null && !params.tracePage)
+            || (action === "snapshot" && params.compactSnapshot === true),
+          loopback: loopbackRequest(request),
         });
       } catch (error) {
         const statusCode = Number(error?.statusCode) === 409 ? 409 : 400;
