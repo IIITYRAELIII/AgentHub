@@ -149,6 +149,50 @@ for (const replacement of ["pack file", "pack directory"]) {
   });
 }
 
+for (const change of ["external object store", "owner loss"]) {
+  test("consumer refuses " + change + " after waiting for SQLite", async t => {
+    const unblock = Promise.withResolvers();
+    const ownerLost = new Error("fixture owner changed in the SQLite queue");
+    let repository, alternates, queuedChange, lost = false;
+    const f = await fixture(t, {
+      assertCurrent: async () => { if (lost) throw ownerLost; },
+      async gitAt(cwd, args, options) {
+        const output = await gitAt(cwd, args, options);
+        if (cwd === repository && args.includes("fsck") && !queuedChange) {
+          const runMutation = f.store.runRestartMutation.bind(f.store);
+          queuedChange = runMutation(async () => {
+            await unblock.promise;
+            if (change === "owner loss") lost = true;
+            else await writeFile(alternates, alternateContents);
+          });
+          f.store.runRestartMutation = (...args) => {
+            f.store.runRestartMutation = runMutation;
+            const result = runMutation(...args);
+            unblock.resolve();
+            return result;
+          };
+        }
+        return output;
+      },
+    });
+    const alternateContents = path.join(f.source, ".git", "objects") + "\n";
+    repository = path.join(f.root, "consumer");
+    alternates = path.join(repository, ".git", "objects", "info", "alternates");
+    const identityHash = "d".repeat(64);
+    const input = { repository, sourceRoot: f.source, inputs: [f.result], identityHash };
+    try {
+      await assert.rejects(f.objects.provision(input), change === "owner loss"
+        ? error => error === ownerLost : /Native consumer cannot borrow objects/u);
+    } finally {
+      unblock.resolve();
+      await queuedChange;
+    }
+    assert.notEqual(f.store.getReadonly("native-object-consumer:" + identityHash).status, "succeeded");
+    if (change === "external object store") assert.equal(await readFile(alternates, "utf8"), alternateContents);
+    else assert.equal(lost, true);
+  });
+}
+
 test("two native consumers share one physical pack and retain independent metadata and history", async t => {
   let showIndexCalls = 0;
   const f = await fixture(t, { gitAt(cwd, args, options) {

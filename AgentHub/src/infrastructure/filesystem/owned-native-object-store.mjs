@@ -537,11 +537,10 @@ export class OwnedNativeObjectStore {
           }
           await this.#git(repository, ["fsck", "--connectivity-only", "--no-dangling", ...inputs]);
         });
-        await this.#guard();
-        if (!await absent(path.join(git, "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
         // Check after the SQLite queue wait, also when a busy writer retries.
         // The proof is local to provisioning: consumers can outlive a pool repack.
         row = await this.#patch(row, "linked", async () => {
+          await this.#guard();
           await measureTaskOperation("native:object-link-readback", () => readInventory([...identities], async ([file, before]) => {
             const directory = before.isDirectory();
             const after = await plain(file, directory);
@@ -549,6 +548,7 @@ export class OwnedNativeObjectStore {
               throw fail("Owned object links changed before completion");
             }
           }));
+          if (!await absent(path.join(git, "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
           return { physicalRepository: physical(identities.get(repository)), physicalGit: physical(identities.get(git)) };
         }, true);
       } else {
