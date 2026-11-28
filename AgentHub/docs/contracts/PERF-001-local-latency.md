@@ -1264,15 +1264,14 @@ measures these producer effects, not reclaimed production GB or provider latency
 Existing repository/pool and exact dependency-key locks serialize only their own
 resources; an unknown process tree retains its original lifetime fence.
 
-For a fresh durable Test or Await consumer without a reusable exact pack, the
-existing owner sends the imported object closure to one native
-`git pack-objects` call. The `native:object-consumer-pack` span measures it.
-An Await consumer can copy an existing owned pack and index from a completed
-intake or an exact subset of the selected Git results. A newly required
-closure delta is packed separately. The `native:object-consumer-copy` span
-covers this path. Consumers keep independent files and connectivity checks.
-The import queries selected objects, and validates its existing receipt and
-publishes refs through its original owner. See ADR-HUB-568 and ADR-HUB-574.
+Fresh durable Test and Await consumers link the immutable pool files that
+cover exactly the selected object set. Preparation reads pack indexes and file
+identities without packing or copying the full closure to each consumer. A
+legacy or repacked mixed pool materializes only the still-uncovered selection
+once in the pool. The native object inventory, aliases and pool projection
+spans measure these separate costs. Each consumer retains its own Git metadata
+and connectivity checks. Existing receipts continue to identify their original
+consumer. See ADR-HUB-581.
 
 ## Cold history selection dependency
 

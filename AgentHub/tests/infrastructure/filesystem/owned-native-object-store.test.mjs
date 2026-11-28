@@ -96,16 +96,13 @@ test("v2 pack membership agrees with Git for ordinary and extended indexes", asy
   assert.match(await gitAt(f.source, ["show-index"], { input: legacy }), new RegExp(f.result, "u"));
 });
 
-test("a fresh consumer stops before its native pack when ownership changes", async t => {
+test("a fresh consumer stops before linking when ownership changes", async t => {
   const ownerLost = new Error("fixture owner changed after consumer configuration");
-  let ready = false, startedPacks = 0;
+  let ready = false;
   let consumer;
   const f = await fixture(t, {
     assertCurrent: async () => { if (ready) throw ownerLost; },
     async gitAt(cwd, args, options) {
-      if (args.includes("pack-objects") && args.some(arg => arg === path.join(consumer, ".git", "objects", "pack", "pack"))) {
-        startedPacks += 1;
-      }
       const result = await gitAt(cwd, args, options);
       if (cwd === consumer && args.includes("config") && args.includes("gc.auto")) ready = true;
       return result;
@@ -114,11 +111,10 @@ test("a fresh consumer stops before its native pack when ownership changes", asy
   consumer = path.join(f.root, "one", "repository");
   await assert.rejects(compose(f, "one"), error => error === ownerLost);
   assert.equal(ready, true);
-  assert.equal(startedPacks, 0);
   assert.deepEqual(await readdir(path.join(consumer, ".git", "objects", "pack")), []);
 });
 
-test("two native consumers own one exact pack each and retain independent metadata and history", async t => {
+test("two native consumers share one physical pack and retain independent metadata and history", async t => {
   let showIndexCalls = 0;
   const f = await fixture(t, { gitAt(cwd, args, options) {
     if (args.includes("show-index")) showIndexCalls += 1;
@@ -138,9 +134,12 @@ test("two native consumers own one exact pack each and retain independent metada
     assert.equal(files.filter(file => file.name.endsWith(".pack")).length, 1);
     assert.equal(files.filter(file => file.name.endsWith(".idx")).length, 1);
   }
-  assert.ok(a.every(x => x.nlink === 1) && b.every(x => x.nlink === 1));
-  const firstIndex = new Set(a.map(x => x.dev + ":" + x.ino));
-  assert.ok(b.every(x => !firstIndex.has(x.dev + ":" + x.ino)));
+  const pool = (await objectFiles(path.join(f.objects.repository, "objects"))).filter(x => x.name.startsWith("pack/"));
+  const key = file => file.dev + ":" + file.ino;
+  const distinctBytes = files => [...new Map(files.map(file => [key(file), file.bytes])).values()]
+    .reduce((sum, bytes) => sum + bytes, 0);
+  assert.equal(distinctBytes([...pool, ...a, ...b]), distinctBytes(pool), "consumers allocate no duplicate pack or index payload");
+  assert.ok(a.every(x => x.nlink === 3) && b.every(x => x.nlink === 3));
   assert.ok((await lstat(path.join(firstRepo, ".git/index"))).ino !== (await lstat(path.join(secondRepo, ".git/index"))).ino);
   await gitAt(firstRepo, ["update-ref", "refs/heads/private-one", f.base]);
   await assert.rejects(gitAt(secondRepo, ["rev-parse", "--verify", "refs/heads/private-one"]));
@@ -194,11 +193,11 @@ test("a later distinct selection imports only missing objects and preserves the 
   await gitAt(path.join(f.root, "two/repository"), ["fsck", "--full"]);
 });
 
-test("a release consumer copies the exact owned prefix and packs only newly selected objects", async t => {
+test("new release consumers link existing packs and import only newly selected objects", async t => {
   const packSizes = [];
   const f = await fixture(t, {
     async gitAt(cwd, args, options) {
-      if (args.includes("pack-objects") && !args.includes("--stdout")) {
+      if (args.includes("pack-objects")) {
         packSizes.push(options.input.trim().split("\n").length);
       }
       return gitAt(cwd, args, options);
@@ -207,14 +206,12 @@ test("a release consumer copies the exact owned prefix and packs only newly sele
   const inputs = [f.base, f.result];
   const donor = path.join(f.root, "donor");
   const identityHash = "a".repeat(64);
-  const storage = await f.objects.provision({ sourceRoot: f.source, repository: donor, inputs, identityHash });
+  await f.objects.provision({ sourceRoot: f.source, repository: donor, inputs, identityHash });
   const cold = path.join(f.root, "cold");
-  await f.objects.provision({ sourceRoot: f.source, repository: cold, inputs, identityHash: "d".repeat(64),
-    reuseCompleteImport: true });
+  await f.objects.provision({ sourceRoot: f.source, repository: cold, inputs, identityHash: "d".repeat(64) });
   assert.equal(packSizes.length, 1, "the completed exact intake already holds the full cold pack");
-  const reusableSource = { inputs, identityHash, storage };
   const exact = path.join(f.root, "exact");
-  await f.objects.provision({ sourceRoot: donor, repository: exact, inputs, identityHash: "b".repeat(64), reusableSource });
+  await f.objects.provision({ sourceRoot: donor, repository: exact, inputs, identityHash: "b".repeat(64) });
   assert.equal(packSizes.length, 1, "an exact prefix requires no pack encoding");
   await writeFile(path.join(f.source, "later.txt"), "later selection\n");
   await gitAt(f.source, ["add", "."]);
@@ -224,18 +221,19 @@ test("a release consumer copies the exact owned prefix and packs only newly sele
   const incremental = path.join(f.root, "incremental");
   const selected = [...inputs, later];
   await f.objects.provision({ sourceRoot: donor, repository: incremental, inputs: selected,
-    identityHash: "c".repeat(64), reusableSource });
+    identityHash: "c".repeat(64) });
   assert.deepEqual(packSizes.slice(1), [3], "only the new commit, tree and blob enter the delta pack");
   const packs = root => objectFiles(path.join(root, ".git", "objects"));
   const [donorFiles, incrementalFiles] = await Promise.all([packs(donor), packs(incremental)]);
   const shared = donorFiles.filter(file => /\.(?:idx|pack)$/u.test(file.name));
   assert.ok(shared.length >= 2);
-  const copied = shared.filter(file => incrementalFiles.some(copy => copy.name === file.name));
-  assert.equal(copied.length, 2, "only the admitted pack and index were copied");
-  for (const file of copied) {
-    const copy = incrementalFiles.find(item => item.name === file.name);
-    assert.equal(copy.bytes, file.bytes);
-    assert.notEqual(copy.ino, file.ino);
+  const reused = shared.filter(file => incrementalFiles.some(alias => alias.name === file.name));
+  assert.equal(reused.length, 2, "the original pack and index are shared");
+  for (const file of reused) {
+    const alias = incrementalFiles.find(item => item.name === file.name);
+    assert.equal(alias.bytes, file.bytes);
+    assert.equal(alias.ino, file.ino);
+    assert.equal(alias.dev, file.dev);
   }
   await gitAt(incremental, ["fsck", "--full", ...selected]);
 });
@@ -386,7 +384,7 @@ test("native missing-object encoding shares delta history and preserves archive 
     assert.equal(files.filter(file => file.name.endsWith(".idx")).length, 1);
   }
   const firstPacks = new Set(a.map(x => x.dev + ":" + x.ino));
-  assert.ok(b.every(x => !firstPacks.has(x.dev + ":" + x.ino)));
+  assert.ok(b.every(x => firstPacks.has(x.dev + ":" + x.ino)));
   assert.notEqual((await lstat(path.join(one, ".git/index"))).ino, (await lstat(path.join(two, ".git/index"))).ino);
   const measured = await measureNativeCaptureAllocation([f.objects.root]);
   t.diagnostic("Exact ten-revision pool encoding allocation " + JSON.stringify(measured));
@@ -407,6 +405,11 @@ test("native missing-object encoding shares delta history and preserves archive 
   assert.deepEqual(await readFile(path.join(two, "history.bin")), history);
   assert.equal(await gitAt(f.source, ["show-ref"]), sourceRefs);
   assert.deepEqual(await readFile(path.join(f.source, ".git/index")), sourceIndex);
+  // The archive repack mixed recovery data with the original source pack.
+  // Cover the old closure once in the pool before measuring the next delta.
+  await compose(f, "encoding-after-archive-repack");
+  const afterProjection = await measureNativeCaptureAllocation([f.objects.root]);
+  assert.ok(afterProjection.uniqueAllocatedBytes < history.length * 4, JSON.stringify(afterProjection));
   const before = await objectFiles(path.join(f.objects.repository, "objects"));
   await writeFile(path.join(f.source, "later-encoding.txt"), "one later tiny selection\n"); await gitAt(f.source, ["add", "."]);
   await gitAt(f.source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "later tiny selection"]);
