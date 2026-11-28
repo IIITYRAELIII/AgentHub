@@ -553,6 +553,13 @@ export class TurnEndDeliveryService {
       return this.retryPendingProjections({ recoverProjecting, startupTraceId, signal });
     }
     const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId, signal })
+      .then(async result => {
+        if (recoverProjecting && this.terminalCommits?.backfillReadyAnswerTitles) {
+          await this.#measure("terminal-ready-title-backfill", null,
+            () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId });
+        }
+        return result;
+      })
       .finally(() => {
         if (this.#projectionDrain === drain) this.#projectionDrain = null;
         if (this.#projectionRecoveryEnabled) {

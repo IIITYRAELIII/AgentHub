@@ -16,6 +16,39 @@ export function configureReadyAnswers(database) {
     CREATE INDEX IF NOT EXISTS ready_answer_order
       ON ready_answer_index(provider, thread_id, completed_ms, turn_id);
   `);
+  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title'").get()) return;
+  // Keep the original ready index writable by releases that insert all six columns.
+  database.exec("SAVEPOINT ready_title_schema");
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS ready_answer_title (
+        provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+        revision INTEGER NOT NULL, prefix TEXT,
+        PRIMARY KEY (provider, thread_id, turn_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS ready_answer_title_pending
+        ON ready_answer_title(provider,thread_id,turn_id) WHERE prefix IS NULL;
+      INSERT OR IGNORE INTO ready_answer_title(provider,thread_id,turn_id,revision)
+        SELECT provider,thread_id,turn_id,revision FROM ready_answer_index WHERE interstream=0;
+      CREATE TRIGGER IF NOT EXISTS ready_answer_title_delete AFTER DELETE ON ready_answer_index BEGIN
+        DELETE FROM ready_answer_title WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
+      END;
+    `);
+    for (const event of ["INSERT", "UPDATE"]) {
+      database.exec(`CREATE TRIGGER IF NOT EXISTS ready_answer_title_${event} AFTER ${event} ON ready_answer_index BEGIN
+        INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,prefix)
+          VALUES (NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision,CASE WHEN NEW.interstream=0 THEN
+            COALESCE((SELECT substr(json_extract(last_message_json,'$.text'),1,512) FROM provider_turn_terminals
+              WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id
+                AND terminal_revision=NEW.revision),'') ELSE '' END)
+          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix;
+      END;`);
+    }
+    database.exec("RELEASE ready_title_schema");
+  } catch (error) {
+    database.exec("ROLLBACK TO ready_title_schema; RELEASE ready_title_schema");
+    throw error;
+  }
 }
 
 export function readyAnswerFields(database, key, lastMessage, payload) {

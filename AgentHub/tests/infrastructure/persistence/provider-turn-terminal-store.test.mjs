@@ -1342,6 +1342,36 @@ test("startup reconciles every page of command intents without touching pending 
   assert.equal((await store.pendingProjections({ limit: 101 })).length, 101);
 });
 
+test("pre-title ready entries retain their addresses until background recovery fills their titles", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-ready-title-upgrade-"));
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const reader = new TaskReadStateStore({ dataDir });
+  try {
+    for (let i = 0; i < 10; i++) await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: "Title " + i }));
+    const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+    try {
+      db.exec("DROP TRIGGER ready_answer_title_insert; DROP TRIGGER ready_answer_title_update; DROP TRIGGER ready_answer_title_delete; DROP TABLE ready_answer_title");
+    } finally { db.close(); }
+    await reader.initialize();
+    const queue = () => reader.readyAnswers("codex", "thread-1", null);
+    const old = queue();
+    assert.equal(old.length, 10);
+    assert.ok(old.every(entry => entry.title === undefined));
+    const initial = reader.readyAnswerRevision;
+    await terminal.backfillReadyAnswerTitles();
+    const filled = queue();
+    assert.deepEqual(filled.map(({title, ...address}) => address), old);
+    assert.deepEqual(filled.map(entry => entry.title), old.map(entry => "Title " + entry.turnId.slice(4)));
+    const version = reader.readyAnswerRevision;
+    assert.ok(version > initial);
+    await terminal.backfillReadyAnswerTitles();
+    assert.equal(reader.readyAnswerRevision, version);
+  } finally {
+    await reader.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("legacy sparse revision opens at its proven time before recovery and survives exact ACK", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-sparse-answer-"));
   const reader = new TaskReadStateStore({ dataDir });

@@ -92,8 +92,6 @@ export class TaskReadStateStore {
   #readyStatement;
   #readyWithPending;
   #answerRecord;
-  #answerTitleText;
-  #answerTitles = new Map();
   #terminalRevision;
   #dataDir;
   #now;
@@ -187,31 +185,19 @@ export class TaskReadStateStore {
       messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt };
   }
 
-  #indexedAnswerTitle(key) {
-    const address = [key.provider, key.threadId, key.turnId, key.terminalRevision];
-    const cacheKey = JSON.stringify(address);
-    if (this.#answerTitles.has(cacheKey)) return this.#answerTitles.get(cacheKey);
-    this.#answerTitleText ??= this.#database.prepare(`SELECT substr(json_extract(last_message_json,'$.text'),1,512) AS prefix
-      FROM provider_turn_terminals WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision=?`);
-    const row = this.#answerTitleText.get(...address);
-    if (!row) return "";
-    const title = readyAnswerTitle(row.prefix);
-    this.#answerTitles.set(cacheKey, title);
-    if (this.#answerTitles.size > 1024) this.#answerTitles.delete(this.#answerTitles.keys().next().value);
-    return title;
-  }
-
   readyAnswers(provider, threadId, cursor) {
-    const indexed = `SELECT turn_id, revision, completed_ms, interstream, NULL AS last_message_json, NULL AS payload_json
-      FROM ready_answer_index WHERE provider=$provider AND thread_id=$threadId AND completed_ms >= $at
-      UNION ALL SELECT turn_id, revision, completed_ms, interstream, NULL, NULL FROM ready_answer_index
-      WHERE provider=$provider AND thread_id=$threadId AND turn_id=$turnId AND completed_ms < $at AND revision > $revision`;
+    const projection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
+        NULL AS last_message_json, NULL AS payload_json
+      FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+      WHERE i.provider=$provider AND i.thread_id=$threadId`;
+    const indexed = `${projection} AND i.completed_ms >= $at
+      UNION ALL ${projection} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
     // Upgrades can leave an exact terminal in the old outbox without an index entry.
     // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
       statement = this.#readyWithPending = this.#database.prepare(`${indexed}
-        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, t.last_message_json, t.payload_json
+        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json
         FROM provider_turn_terminal_outbox AS o JOIN provider_turn_terminals AS t
           USING(provider, thread_id, turn_id, terminal_revision)
         LEFT JOIN ready_answer_index AS i USING(provider, thread_id, turn_id)
@@ -228,11 +214,7 @@ export class TaskReadStateStore {
       const fields = row.completed_ms == null ? readyAnswerFields(this.#database, key,
         message, JSON.parse(row.payload_json)) : row;
       if (!fields) continue;
-      let title = "";
-      if (!fields.interstream) {
-        if (message) title = readyAnswerTitle(message.text);
-        else if (this.#readyWithPending) title = this.#indexedAnswerTitle(key);
-      }
+      const title = fields.interstream ? "" : readyAnswerTitle(row.prefix ?? message?.text);
       answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
         completedAt: new Date(fields.completed_ms).toISOString(), ...(title ? { title } : {}),
         ...(fields.interstream ? { interstreamOnly: true } : {}) });
@@ -365,8 +347,6 @@ export class TaskReadStateStore {
     this.#readyStatement = null;
     this.#readyWithPending = null;
     this.#answerRecord = null;
-    this.#answerTitleText = null;
-    this.#answerTitles.clear();
     this.#terminalRevision = null;
   }
 }

@@ -461,6 +461,10 @@ export class TerminalTurnCommitService {
     return this.store.pendingProjections(options);
   }
 
+  backfillReadyAnswerTitles(options) {
+    return this.store.backfillReadyAnswerTitles(options);
+  }
+
   recoverProjecting() {
     return this.store.recoverProjecting();
   }

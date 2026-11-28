@@ -336,6 +336,32 @@ export class ProviderTurnTerminalStore {
     }
   }
 
+  async backfillReadyAnswerTitles({ signal } = {}) {
+    let changed;
+    do {
+      signal?.throwIfAborted();
+      changed = await this.#enqueue(() => {
+        const db = this.#database();
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          const result = db.prepare(`UPDATE ready_answer_title AS h SET prefix=COALESCE((
+              SELECT substr(json_extract(t.last_message_json,'$.text'),1,512) FROM provider_turn_terminals t
+              WHERE t.provider=h.provider AND t.thread_id=h.thread_id AND t.turn_id=h.turn_id
+                AND t.terminal_revision=h.revision),'')
+            WHERE (provider,thread_id,turn_id) IN (
+              SELECT provider,thread_id,turn_id FROM ready_answer_title WHERE prefix IS NULL LIMIT 8
+            )`).run();
+          if (result.changes) db.exec("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1");
+          db.exec("COMMIT");
+          return result.changes;
+        } finally {
+          db.close();
+        }
+      });
+      if (changed === 8) await new Promise(resolve => setImmediate(resolve));
+    } while (changed === 8);
+  }
+
   #withCompletionLock(key, operation) {
     const digest = contentHash([key.provider, key.threadId, key.turnId]);
     const lockPath = path.join(path.resolve(this.#dataDir), `turn-completion-${digest}`);
