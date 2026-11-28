@@ -74,7 +74,7 @@ export function createAgentHubDeferredPorts() {
     "rememberCodexTaskSettings", "restoreCodexTaskSettings", "applyCodexThreadSettings",
     "backfillWorkLogPricingMetadata", "auditClaudeTranscriptSnapshots", "finalizeTaskCatalog",
     "refreshTaskCatalog",
-    "prepareStartupTurnEndProjections",
+    "prepareStartupCommandAdmission",
     "retryPendingTurnEndProjections",
   ]);
   const statePersistence = createDeferredCompositionPort("state persistence", [

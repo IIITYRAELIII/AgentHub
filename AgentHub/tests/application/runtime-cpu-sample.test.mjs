@@ -112,3 +112,36 @@ test("CPU sample success and setup failure survive the existing SQLite worker an
     } finally { db.close(); }
   } finally { await composition.close(); await rm(dataDir, { recursive: true, force: true }); }
 });
+
+test("a late health interval starts one post-stall CPU sample without a p95 rise", async () => {
+  const session = fakeSession(), spans = [];
+  let callback, now = 0;
+  const trace = { recordBestEffort: span => spans.push(span) };
+  const cpuSample = createRuntimeCpuSample({ instanceId: "late", trace,
+    createSession: () => session, clock: () => 1000 + now, monotonicClock: () => now,
+    setTimeoutImpl: () => ({ unref() {} }), clearTimeoutImpl() {} });
+  const sampler = createRuntimePerformanceSampler({ instanceId: "late", trace, cpuSample,
+    readHealth: () => ({ diagnostics: { process: { eventLoopDelayP95Ms: 40, eventLoopDelayMaxMs: 30800 } } }),
+    clock: () => 1000 + now, monotonicClock: () => now,
+    setIntervalImpl: fn => { callback = fn; return { unref() {} }; }, clearIntervalImpl() {} });
+  sampler.start();
+  now = 10000;
+  callback();
+  assert.deepEqual(session.calls, []);
+  now = 40200;
+  callback();
+  now = 60200;
+  callback();
+  await sampler.stop();
+  const health = spans.filter(row => row.stage === "runtime-health")[1];
+  assert.equal(health.metadata.intervalOverrunMs, 20200);
+  assert.equal(health.metadata.windowStartedAtMs, 11000);
+  assert.equal(health.metadata.windowEndedAtMs, 41200);
+  const starts = spans.filter(row => row.stage === "runtime-cpu-sample" && row.outcome === "started");
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].commandId, health.commandId);
+  assert.equal(starts[0].metadata.windowEndedAtMs, 41200);
+  assert.equal(starts[0].metadata.startedAtMs, 41200);
+  assert.equal(starts[0].metadata.intervalOverrunMs, 20200);
+  assert.equal(session.disconnected, 1);
+});

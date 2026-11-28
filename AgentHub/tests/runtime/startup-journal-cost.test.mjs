@@ -3,6 +3,12 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { DesktopReadModelService } from '../../src/interfaces/desktop/desktop-read-model-service.mjs';
+import { DesktopTaskService } from '../../src/interfaces/desktop/desktop-task-service.mjs';
+import { createDesktopTaskHistoryFactory } from '../../src/interfaces/desktop/desktop-task-history.mjs';
+import { mergeCompletedTaskHistory } from '../../src/application/task-history.mjs';
+import { TaskReadStateStore, taskHasUnreadAnswer } from '../../src/infrastructure/persistence/task-read-state-store.mjs';
 import { JournalDatabase } from '../../src/infrastructure/persistence/journal-database.mjs';
 import { WorkspaceCatalogStore } from '../../src/infrastructure/persistence/workspace-catalog-store.mjs';
 import { WorkLogUsageRepository } from '../../src/infrastructure/persistence/work-log-usage-repository.mjs';
@@ -199,7 +205,7 @@ test('an incomplete workspace batch refuses projection without committing a part
   assert.equal((await s.worker.projectJournal(s.options, { workspaceResolver: resolver })).projected, true);
 });
 
-test('startup prepares chat before Ready and retains every real outbox ACK fence during background repair', async t => {
+test('startup leaves history and journal recovery in the background and retains every real outbox ACK fence', async t => {
   const s = await fixture(t);
   const completions = Array.from({ length: 17 }, (_, i) => ({ ...s.record(i),
     status: 'completed', finalAnswer: `Exact retained final ${i}`,
@@ -216,12 +222,14 @@ test('startup prepares chat before Ready and retains every real outbox ACK fence
     workspaceCatalogStore: s.catalog, repositoryFactory: options => new WorkLogUsageRepository(options) });
   const journal = new RunJournalService({ usageStore: realUsage, defaultProjectRoot: s.root,
     projectionProjectRoots: [s.root], findProject: root => ({ path: root }) });
-  let releaseSave, reachedSave, ready = 0;
+  let releaseSave, reachedSave, releaseProjections, ready = 0, readyMs;
+  const projectionGate = new Promise(resolve => { releaseProjections = resolve; });
   const saved = new Promise(resolve => { releaseSave = resolve; });
   const saving = new Promise(resolve => { reachedSave = resolve; });
   const service = new TurnEndDeliveryService({ terminalCommits: terminal,
     notifications: { values: () => [], markDelivered() {} }, taskRuns: { forEvent: () => null },
-    persistHistory: async () => {}, projectTurn: (...args) => journal.projectTurn(...args),
+    persistHistory: async () => assert.equal(ready, 1, "history recovery began before Ready"),
+    projectTurn: (...args) => journal.projectTurn(...args),
     ensureTurnUsageFact: (...args) => journal.ensureTurnUsageFact(...args),
     readTurnProjection: (...args) => journal.turnProjectionStatus(...args),
     flushTurnProjections: (...args) => journal.flushTurnProjections(...args),
@@ -234,23 +242,68 @@ test('startup prepares chat before Ready and retains every real outbox ACK fence
     health, startMiniApp: noop, startDesktopControl: noop,
     startRuntimeCommand: noop, startHubMcp: noop, sanitizeRollouts: noop,
     initializeProvider: noop, providerIsRunning: () => false, recoverRuns: noop,
-    prepareStartupProjections: () => service.prepareStartupProjections(),
-    retryTerminalProjections: () => service.retryPendingProjections({ recoverProjecting: true }),
+    prepareStartupCommandAdmission: () => service.prepareStartupCommandAdmission(),
+    retryTerminalProjections: async () => {
+      await projectionGate;
+      return service.retryPendingProjections({ recoverProjecting: true });
+    },
     retryNotifications: noop, restoreBackgroundJobs: noop, startTimers: noop,
-    hasPendingRestart: () => false, markReady: () => { ready++; }, readyMessage: () => 'ready',
+    hasPendingRestart: () => false, markReady: () => { ready++; readyMs = performance.now() - startMs; }, readyMessage: () => 'ready',
     waitForever: noop, log() {}, logError() {} });
+  const readState = new TaskReadStateStore({ dataDir: s.root });
+  await readState.initialize();
+  const selected = completions.at(-1);
+  const account = { provider: selected.provider, threadId: selected.threadId, accountId: 'local' };
+  const preUpgrade = new DatabaseSync(path.join(s.root, 'runtime.sqlite'));
+  preUpgrade.prepare("DELETE FROM ready_answer_index WHERE turn_id=?").run(selected.turnId);
+  preUpgrade.close();
+  const readModel = new DesktopReadModelService({
+    readStateStore: readState, hasUnread: taskHasUnreadAnswer, lastTaskMessage: () => null,
+    snapshot: ({ projectTask }) => projectTask(selected), resolveReadTask: () => selected,
+    trustedDeviceUserId: () => 'local',
+  });
+  const committedAnswer = (key) => readState.committedAnswer(key);
+  const readHistory = createDesktopTaskHistoryFactory({
+    selection: { chatId: () => 1 }, catalog: { entries: () => [selected] },
+    historyReader: { read: async () => ({ history: [] }), committedAnswer },
+    runs: { forTask: () => null }, historyMerger: { mergeCompleted: mergeCompletedTaskHistory },
+    responseBudget: { fit: value => value },
+  });
+  const open = new DesktopTaskService({
+    catalog: () => [selected], refreshCatalog: async () => [selected], committedAnswer, readTurn: () => assert.fail('queued answer waited for the journal'),
+    samePath: (a, b) => a === b, dispatchCommand: noop, commandTaskTarget: value => value,
+    taskHistory: async () => ({ items: [] }),
+  });
+  const startMs = performance.now();
   const start = startup.start();
   try {
     await start;
-    await saving;
     assert.equal(ready, 1);
+    assert.ok((await terminal.pendingProjections()).length > 0);
+    assert.equal(await realUsage.getTurn(selected), null);
+    const openMs = performance.now();
+    const { readyAnswers, latestFinal } = await readModel.snapshot();
+    assert.deepEqual(readyAnswers, [latestFinal]);
+    assert.equal(latestFinal.turnId, selected.turnId);
+    const page = await readHistory({ ...account, coldHistory: true, knownFinal: latestFinal });
+    assert.deepEqual(page.items.map(turn => [turn.id, turn.answer, turn.terminalRevision]),
+      [[selected.turnId, selected.finalAnswer, latestFinal.revision]]);
+    const result = await open.openTurn({ ...account, turnId: selected.turnId, answerRevision: latestFinal.revision });
+    assert.equal(result.focusedTurn.answer, selected.finalAnswer);
+    assert.equal(result.focusedTurn.terminalRevision, latestFinal.revision);
+    t.diagnostic(`Ready ${Math.round(readyMs)} ms for ${completions.length} pending terminals; snapshot, cold page and addressed read ${Math.round(performance.now() - openMs)} ms with background held`);
+    assert.equal(readState.get(account), null);
+    assert.equal((await readModel.markTaskRead({ scope: 'queue', final: latestFinal })).marked, true);
+    assert.deepEqual((await readModel.snapshot()).readyAnswers, []);
+    releaseProjections(); await saving;
     assert.ok((await terminal.pendingProjections()).length > 0);
     releaseSave(); await startup.waitForBackgroundWork();
     assert.equal(ready, 1);
     assert.deepEqual(await terminal.pendingProjections(), []);
     for (const c of completions) assert.equal((await journal.turnProjectionStatus(c)).current, true);
   } finally {
-    releaseSave(); await start; await startup.waitForBackgroundWork();
+    releaseProjections(); releaseSave(); await start; await startup.waitForBackgroundWork();
     await realUsage.close();
+    await readState.close();
   }
 });

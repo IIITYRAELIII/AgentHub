@@ -1,4 +1,4 @@
-import { configureReadyAnswers } from "./ready-answer-index.mjs";
+import { configureReadyAnswers, readyAnswerFields } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { performance } from "node:perf_hooks";
@@ -87,7 +87,10 @@ export function taskHasUnreadAnswer(task, cursor) {
  */
 export class TaskReadStateStore {
   #database;
+  #indexRevision;
   #readyStatement;
+  #readyWithPending;
+  #answerRecord;
   #dataDir;
   #now;
   #revision = 0;
@@ -150,20 +153,67 @@ export class TaskReadStateStore {
     `).get(identity.accountId, identity.provider, identity.threadId));
   }
 
+  #hasTerminalStore() {
+    return this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name='provider_turn_terminal_outbox'").get();
+  }
+
+  committedAnswer({ provider, threadId, turnId }) {
+    if (!this.#answerRecord && !this.#hasTerminalStore()) return null;
+    this.#answerRecord ??= this.#database.prepare(`SELECT terminal_revision AS revision,
+      payload_json, last_message_json FROM provider_turn_terminals
+      WHERE provider=? AND thread_id=? AND turn_id=?`);
+    const row = this.#answerRecord.get(provider, threadId, turnId);
+    if (!row) return null;
+    const payload = JSON.parse(row.payload_json);
+    const message = JSON.parse(row.last_message_json);
+    const fields = readyAnswerFields(this.#database, { provider, threadId, turnId, terminalRevision: row.revision }, message, payload);
+    if (!fields) return null;
+    const completion = payload.completion ?? {};
+    const history = payload.history ?? {};
+    return { ...message, provider, threadId, turnId, terminalRevision: row.revision, updatedAt: new Date(fields.completed_ms).toISOString(),
+      taskThreadId: completion.taskThreadId || threadId, projectRoot: history.projectRoot || completion.projectRoot,
+      prompt: history.promptPreview || completion.prompt, clientUserMessageId: history.clientUserMessageId,
+      messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt };
+  }
+
   readyAnswers(provider, threadId, cursor) {
-    // Include a corrected revision of the cursor's turn even if its timestamp changed.
-    this.#readyStatement ??= this.#database.prepare(`SELECT turn_id, revision, completed_ms, interstream
-      FROM ready_answer_index WHERE provider=? AND thread_id=? AND completed_ms >= ?
-      UNION ALL SELECT turn_id, revision, completed_ms, interstream FROM ready_answer_index
-      WHERE provider=? AND thread_id=? AND turn_id=? AND completed_ms < ? AND revision > ?
-      ORDER BY completed_ms, turn_id`);
-    const rows = this.#readyStatement.all(provider, threadId, cursor?.answerAtMs ?? 0,
-        provider, threadId, cursor?.answerTurnId ?? "", cursor?.answerAtMs ?? 0, cursor?.answerRevision ?? 0);
-    return rows.map(row => ({ provider, threadId, turnId: row.turn_id, revision: row.revision,
-      completedAt: new Date(row.completed_ms).toISOString(), ...(row.interstream ? { interstreamOnly: true } : {}) }));
+    const indexed = `SELECT turn_id, revision, completed_ms, interstream, NULL AS last_message_json, NULL AS payload_json
+      FROM ready_answer_index WHERE provider=$provider AND thread_id=$threadId AND completed_ms >= $at
+      UNION ALL SELECT turn_id, revision, completed_ms, interstream, NULL, NULL FROM ready_answer_index
+      WHERE provider=$provider AND thread_id=$threadId AND turn_id=$turnId AND completed_ms < $at AND revision > $revision`;
+    // Upgrades can leave an exact terminal in the old outbox without an index entry.
+    // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
+    let statement = this.#readyWithPending;
+    if (!statement && this.#hasTerminalStore()) {
+      statement = this.#readyWithPending = this.#database.prepare(`${indexed}
+        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, t.last_message_json, t.payload_json
+        FROM provider_turn_terminal_outbox AS o JOIN provider_turn_terminals AS t
+          USING(provider, thread_id, turn_id, terminal_revision)
+        LEFT JOIN ready_answer_index AS i USING(provider, thread_id, turn_id)
+        WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
+          AND i.turn_id IS NULL`);
+    }
+    statement ??= this.#readyStatement ??= this.#database.prepare(indexed);
+    const rows = statement.all({ provider, threadId, at: cursor?.answerAtMs ?? 0,
+      turnId: cursor?.answerTurnId ?? "", revision: cursor?.answerRevision ?? 0 });
+    const answers = [];
+    for (const row of rows) {
+      const key = { provider, threadId, turnId: row.turn_id, terminalRevision: row.revision };
+      const fields = row.completed_ms == null ? readyAnswerFields(this.#database, key,
+        JSON.parse(row.last_message_json), JSON.parse(row.payload_json)) : row;
+      if (fields) answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
+        completedAt: new Date(fields.completed_ms).toISOString(), ...(fields.interstream ? { interstreamOnly: true } : {}) });
+    }
+    return answers;
   }
 
   get revision() { return this.#revision; }
+
+  get readyAnswerRevision() {
+    if (!this.#database) return 0;
+    this.#indexRevision ??= this.#database.prepare("SELECT revision FROM ready_answer_revision WHERE singleton=1");
+    return this.#indexRevision.get().revision;
+  }
 
   async markRead(value, { commandId = "", commandTrace = null } = {}) {
     const retained = { ...value };
@@ -266,6 +316,9 @@ export class TaskReadStateStore {
     await this.#mutations.idle();
     this.#database?.close();
     this.#database = null;
+    this.#indexRevision = null;
     this.#readyStatement = null;
+    this.#readyWithPending = null;
+    this.#answerRecord = null;
   }
 }

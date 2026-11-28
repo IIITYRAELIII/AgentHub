@@ -83,9 +83,23 @@ export class DesktopReadModelService {
     };
   }
 
-  projectTask(task, accountId = "") {
+  projectTask(task, accountId = this.accountId()) {
     const record = this.lastTaskMessage(task);
-    const latestFinal = this.latestFinal(task, record);
+    const saved = this.latestFinal(task, record);
+    const provider = saved?.provider ?? task?.provider;
+    const threadId = saved?.threadId ?? task?.threadId;
+    const identified = ["codex", "claude"].includes(provider) && Boolean(threadId);
+    const cursor = identified && typeof this.readStateStore.get === "function"
+      ? this.readStateStore.get({ accountId, provider, threadId }) : null;
+    const indexed = identified ? this.readStateStore.readyAnswers?.(provider, threadId, cursor) ?? [] : [];
+    let latestFinal = saved;
+    for (const final of indexed) {
+      if (!latestFinal || (final.turnId === latestFinal.turnId ? final.revision > latestFinal.revision
+        : Date.parse(final.completedAt) > Date.parse(latestFinal.completedAt)
+          || (Date.parse(final.completedAt) === Date.parse(latestFinal.completedAt) && final.turnId > latestFinal.turnId))) {
+        latestFinal = final;
+      }
+    }
     const run = task?.run;
     const operation = this.projectedOperation(run, task?.context);
     const terminalAbsorbsRun = Boolean(
@@ -95,25 +109,22 @@ export class DesktopReadModelService {
     const userRunning = task?.running === true
       && operation.kind === "user-turn"
       && !terminalAbsorbsRun;
-    const cursor = latestFinal && typeof this.readStateStore.get === "function"
-      ? this.readStateStore.get({ accountId, provider: latestFinal.provider, threadId: latestFinal.threadId })
-      : null;
     const isUnread = final => final && this.hasUnread({
       accountId,
       provider: final.provider, threadId: final.threadId, answerAt: final.completedAt,
       answerTurnId: final.turnId, answerRevision: final.revision, migrationGuard: final.migrationGuard,
     }, cursor);
-    const direct = latestFinal?.interstreamOnly && record.lastDirectFinal
+    const direct = latestFinal?.interstreamOnly && record?.lastDirectFinal
       ? this.latestFinal(task, record.lastDirectFinal) : null;
     const byTurn = new Map();
     if (latestFinal) {
-      const latestTime = Date.parse(latestFinal.completedAt);
-      const indexed = this.readStateStore.readyAnswers?.(latestFinal.provider, latestFinal.threadId, cursor) ?? [];
-      for (const final of indexed) {
-        if (Date.parse(final.completedAt) <= latestTime && isUnread(final)) byTurn.set(final.turnId, final);
+      for (const final of [direct, saved, ...indexed, latestFinal]) {
+        if (!final) continue;
+        const current = byTurn.get(final.turnId);
+        if (!current || final.revision > current.revision) byTurn.set(final.turnId, final);
       }
-      for (const final of [direct, latestFinal]) {
-        if (isUnread(final) && !byTurn.has(final.turnId)) byTurn.set(final.turnId, final);
+      for (const final of byTurn.values()) {
+        if (!isUnread(final)) byTurn.delete(final.turnId);
       }
     }
     const readyAnswers = [...byTurn.values()].sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt)

@@ -49,6 +49,7 @@ export class DesktopTaskService {
     dispatchCommand,
     commandTaskTarget,
     readTurn,
+    committedAnswer = () => null,
     searchMessage = () => null,
     threadsForStream = () => [],
     currentThread = () => null,
@@ -65,6 +66,7 @@ export class DesktopTaskService {
     this.dispatchCommand = dispatchCommand;
     this.commandTaskTarget = commandTaskTarget;
     this.readTurn = readTurn;
+    this.committedAnswer = committedAnswer;
     this.searchMessage = searchMessage;
     this.threadsForStream = threadsForStream;
     this.currentThread = currentThread;
@@ -324,11 +326,11 @@ export class DesktopTaskService {
     )) {
       throw new Error("Сообщение не соответствует указанной identity");
     }
-    const record = await this.readTurn({
-      provider: targetProvider,
-      threadId: turnThread,
-      turnId,
-    });
+    const identity = { provider: targetProvider, threadId: turnThread, turnId };
+    const queuedAnswer = !itemId && taskThread === turnThread && Number.isSafeInteger(params.answerRevision)
+      && params.answerRevision > 0 ? this.committedAnswer(identity) : null;
+    const record = queuedAnswer ? { ...queuedAnswer, body: queuedAnswer.text, completedAt: queuedAnswer.updatedAt }
+      : await this.readTurn(identity);
     if (!record && !indexedMessage) throw new Error("Ход не найден в журнале");
     const recordedTaskThread = String(record?.taskThreadId ?? record?.threadId ?? "").trim();
     const owningProjectRoot = String(historicalBinding?.projectRoot ?? entry.projectRoot ?? "").trim();
@@ -403,6 +405,7 @@ export class DesktopTaskService {
         streamId: entry.streamId,
         provider: targetProvider,
         threadId: taskThread,
+        ...(indexedMessage ? { focusTurnId: turnId } : {}),
         limit: params.limit,
         maxAnswerChars: params.maxAnswerChars,
       }, params, {

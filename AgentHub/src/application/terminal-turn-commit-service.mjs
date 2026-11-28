@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { providerTurnAcceptance } from "../domain/task-runs.mjs";
+import { providerTerminalCompletionTime, terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 
 import {
   consistentInterstreamRecordIdentity,
@@ -146,7 +147,7 @@ function historySnapshot(run, completion) {
 }
 
 export class TerminalTurnCommitService {
-  constructor({ store, messageCommands = null, commandTrace = null, logger = console }) {
+  constructor({ store, messageCommands = null, commandTrace = null, readTerminalTelemetry = null, logger = console }) {
     if (!store?.commit || !store?.get) throw new TypeError("terminal turn store is required");
     if (messageCommands && typeof messageCommands.transitionMessageCommand !== "function") {
       throw new TypeError("message command transition port is invalid");
@@ -154,6 +155,7 @@ export class TerminalTurnCommitService {
     this.store = store;
     this.messageCommands = messageCommands;
     this.commandTrace = commandTrace;
+    this.readTerminalTelemetry = readTerminalTelemetry;
     this.logger = logger;
     this.terminals = new Map();
   }
@@ -263,15 +265,17 @@ export class TerminalTurnCommitService {
       throw new Error("exact Codex terminal identity is required for correction");
     }
     if (!["completed", "failed", "aborted", "cancelled"].includes(status)
-      || !Number.isFinite(Date.parse(String(completedAt ?? "")))) {
+      || !terminalCompletionTime(completedAt)) {
       throw new Error("exact provider terminal status and time are required for correction");
     }
     const current = await this.get(identity);
     if (!current || current.status === status) {
       return { corrected: false, terminal: current, outbox: null };
     }
-    const previousAt = Date.parse(String(current.payload?.completion?.completedAt ?? ""));
-    if (!Number.isFinite(previousAt) || Date.parse(completedAt) <= previousAt) {
+    const evidence = await this.completionTimeEvidence(current);
+    const previousAt = Date.parse(evidence?.completedAt || current.payload?.completion?.completedAt || "");
+    if (!terminalCompletionTime(completedAt, current.payload?.completion?.startedAt)
+      || !Number.isFinite(previousAt) || Date.parse(completedAt) <= previousAt) {
       return { corrected: false, stale: true, terminal: current, outbox: null };
     }
     const answer = String(finalAnswer ?? "").trim();
@@ -407,25 +411,20 @@ export class TerminalTurnCommitService {
     return this.store.committedProjectionKeys(items);
   }
 
-  async startupPendingPage(after, isPrepared) {
-    const page = await this.store.startupPendingPage(after, isPrepared);
-    for (const item of page) {
-      if (item.channels.command.state !== "intent") continue;
-      const current = await this.store.get(item);
-      if (current?.terminalRevision !== item.terminalRevision) continue;
-      if (!await this.#reconcileTerminal(current)) {
-        throw new Error(`Cannot reconcile startup command for ${item.provider}/${item.threadId}/${item.turnId}`);
+  async reconcileStartupCommands() {
+    let reconciled = 0;
+    for (;;) {
+      const page = await this.store.startupPendingCommands();
+      if (!page.length) return { reconciled };
+      for (const item of page) {
+        const current = await this.store.get(item);
+        if (current?.terminalRevision !== item.terminalRevision) continue;
+        if (!await this.#reconcileTerminal(current)) {
+          throw new Error(`Cannot reconcile startup command for ${item.provider}/${item.threadId}/${item.turnId}`);
+        }
+        reconciled++;
       }
     }
-    return page;
-  }
-
-  prepareStartupAnswer(item) {
-    return this.store.prepareStartupAnswer(item);
-  }
-
-  currentRevision(identity) {
-    return this.store.currentRevision(identity);
   }
 
   async pending(options) {
@@ -439,6 +438,23 @@ export class TerminalTurnCommitService {
       });
     }
     return items;
+  }
+
+  async completionTimeEvidence(identity, { verifyTelemetry = false } = {}) {
+    const stored = await this.store.completionTime?.(identity);
+    if (!stored) return null;
+    if (stored.completedAt && !verifyTelemetry) return stored;
+    const telemetry = await this.readTerminalTelemetry?.(stored);
+    const providerCompletedAt = providerTerminalCompletionTime(stored, telemetry);
+    return {
+      ...stored,
+      completedAt: stored.completedAt || providerCompletedAt,
+      providerCompletedAt,
+    };
+  }
+
+  withCurrentCompletionRevision(evidence, operation) {
+    return this.store.withCurrentCompletionRevision(evidence, operation);
   }
 
   pendingProjections(options) {

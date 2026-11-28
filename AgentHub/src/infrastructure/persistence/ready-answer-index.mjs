@@ -1,3 +1,4 @@
+import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { isInterstreamOnlyTurn } from "../../domain/interstream-message.mjs";
 
 // Scalar projection of a committed terminal. Written in the terminal transaction.
@@ -8,21 +9,25 @@ export function configureReadyAnswers(database) {
       revision INTEGER NOT NULL, completed_ms INTEGER NOT NULL, interstream INTEGER NOT NULL,
       PRIMARY KEY (provider, thread_id, turn_id)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ready_answer_revision (
+      singleton INTEGER PRIMARY KEY CHECK (singleton=1), revision INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO ready_answer_revision VALUES (1,0);
     CREATE INDEX IF NOT EXISTS ready_answer_order
       ON ready_answer_index(provider, thread_id, completed_ms, turn_id);
   `);
 }
 
-export function indexReadyAnswer(database, key, lastMessage, payload) {
+export function readyAnswerFields(database, key, lastMessage, payload) {
   const history = payload.history ?? {};
   const completion = payload.completion ?? {};
-  const completed = Date.parse(lastMessage?.updatedAt);
+  const time = lastMessage?.updatedAt || (lastMessage?.text && completion.completedAt == null && key.terminalRevision > 1
+    ? selectPrecedingProjectionCompletedAt(database, key, key.terminalRevision, completion.startedAt) : null);
+  const completed = Date.parse(time);
   if (!lastMessage?.text || !Number.isFinite(completed)
     || (history.operationKind ?? completion.operationKind ?? "user-turn") !== "user-turn"
     || completion.aggregateOnly || completion.serviceUsageKind) {
-    database.prepare("DELETE FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?")
-      .run(key.provider, key.threadId, key.turnId);
-    return;
+    return null;
   }
   const interstream = isInterstreamOnlyTurn({
     prompt: history.promptPreview || completion.prompt,
@@ -30,8 +35,18 @@ export function indexReadyAnswer(database, key, lastMessage, payload) {
     messageOrigin: history.messageOrigin ?? completion.messageOrigin,
     userMessages: [...(completion.userMessages ?? []), ...(history.userMessages ?? [])],
   });
-  database.prepare(`INSERT INTO ready_answer_index VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(provider, thread_id, turn_id) DO UPDATE SET revision=excluded.revision,
-      completed_ms=excluded.completed_ms, interstream=excluded.interstream`)
-    .run(key.provider, key.threadId, key.turnId, key.terminalRevision, completed, Number(interstream));
+  return { completed_ms: completed, interstream: Number(interstream) };
+}
+
+export function indexReadyAnswer(database, key, lastMessage, payload) {
+  const fields = readyAnswerFields(database, key, lastMessage, payload);
+  const args = [key.provider, key.threadId, key.turnId];
+  const result = fields
+    ? database.prepare(`INSERT INTO ready_answer_index VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, thread_id, turn_id) DO UPDATE SET revision=excluded.revision,
+          completed_ms=excluded.completed_ms, interstream=excluded.interstream
+        WHERE revision != excluded.revision OR completed_ms != excluded.completed_ms
+          OR interstream != excluded.interstream`).run(...args, key.terminalRevision, fields.completed_ms, fields.interstream)
+    : database.prepare("DELETE FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?").run(...args);
+  if (result.changes) database.prepare("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1").run();
 }

@@ -10,8 +10,8 @@ import { TerminalTurnCommitService } from "../../../src/application/terminal-tur
 import {
   createCodexTerminalAuditScheduler,
 } from "../../../src/composition/provider-runtime-wiring-composition.mjs";
-import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
+import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { MessageCommandLedgerStore } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { CodexTerminalAudit } from "../../../src/providers/codex/codex-terminal-audit.mjs";
 import { CodexTerminalReconciliationService } from "../../../src/providers/codex/codex-terminal-reconciliation-service.mjs";
@@ -1269,56 +1269,6 @@ test("preceding completion time is limited to the same current terminal and chro
   assert.equal(await terminal.precedingProjectionCompletedAt(lateStart.outbox), null);
 });
 
-test("a sparse terminal updates the ready queue with its proven prior time", async (context) => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-ready-answer-sparse-time-"));
-  const reader = new TaskReadStateStore({ dataDir });
-  context.after(async () => {
-    reader.close();
-    await rm(dataDir, { recursive: true, force: true });
-  });
-  await reader.initialize();
-  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
-  const original = completion({ startedAt: "2026-08-25T11:59:00.000Z" });
-  const before = await terminal.commit(original);
-  await terminal.acknowledge(await terminal.claim(before.outbox));
-  const sparse = await terminal.commit({ ...original, finalAnswer: "Recovered", completedAt: null });
-  const ready = (cursor = null) => reader.readyAnswers(original.provider, original.threadId, cursor);
-  const priorCursor = { answerAtMs: Date.parse(original.completedAt), answerTurnId: original.turnId, answerRevision: 1 };
-  const exact = { provider: original.provider, threadId: original.threadId, turnId: original.turnId,
-    revision: 2, completedAt: original.completedAt };
-  assert.deepEqual(ready(priorCursor), [exact]);
-  assert.equal(sparse.terminal.payload.completion.completedAt, null);
-
-  const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
-  try {
-    const readPayloads = () => database.prepare(
-      "SELECT payload_json FROM provider_turn_terminal_outbox ORDER BY terminal_revision",
-    ).all();
-    const originalPayloads = readPayloads();
-    database.prepare("DELETE FROM ready_answer_index").run();
-    assert.deepEqual(ready(), []);
-    const startup = new TurnEndDeliveryService({
-      terminalCommits: terminal, taskRuns: { forEvent: () => null }, rememberLastMessage() {}, rememberSeenTurn() {},
-    });
-    await startup.prepareStartupProjections();
-    assert.deepEqual(ready(priorCursor), [exact]);
-    assert.equal((await terminal.pendingProjections())[0].state, "pending");
-    database.prepare("DELETE FROM ready_answer_index").run();
-    const claim = await terminal.claim(sparse.outbox);
-    assert.equal((await terminal.acknowledge(claim)).state, "delivered");
-    assert.deepEqual(ready(), [exact]);
-    assert.deepEqual(readPayloads(), originalPayloads);
-
-    const newerAt = "2026-08-25T12:00:01.000Z";
-    await terminal.commit({ ...original, completedAt: newerAt, finalAnswer: "New exact final" });
-    assert.equal(await terminal.acknowledge(claim), null);
-    assert.equal(await terminal.prepareStartupAnswer(sparse.outbox), false);
-    assert.deepEqual(ready(), [{ ...exact, completedAt: newerAt, revision: 3 }]);
-  } finally {
-    database.close();
-  }
-});
-
 test("startup admits only the current command revision before and after legacy channel migration", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-legacy-command-revisions-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -1332,14 +1282,14 @@ test("startup admits only the current command revision before and after legacy c
   const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
   try {
     database.exec(`
-      DROP INDEX provider_turn_terminal_outbox_admission_idx;
+      DROP INDEX provider_turn_terminal_outbox_command_intent_idx;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_state;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_client_user_message_id;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_last_error;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_updated_at;
     `);
     const store = new ProviderTurnTerminalStore({ dataDir });
-    const page = await store.startupPendingPage(null, () => false);
+    const page = await store.startupPendingCommands();
     assert.deepEqual(page.map(item => [item.terminalRevision, item.channels.command.state]), [[3, "intent"]]);
     const oldStates = () => database.prepare(`
       SELECT state, command_state FROM provider_turn_terminal_outbox WHERE terminal_revision < 3 ORDER BY terminal_revision
@@ -1355,9 +1305,8 @@ test("startup admits only the current command revision before and after legacy c
         return { changed: true, record: { state: "completed" } };
       },
     } });
-    const admitted = await terminal.startupPendingPage(null, () => false);
-    assert.deepEqual(admitted.map(item => item.terminalRevision), [3]);
-    assert.deepEqual(await terminal.startupPendingPage(admitted[0], () => true), []);
+    assert.deepEqual(await terminal.reconcileStartupCommands(), { reconciled: 1 });
+    assert.deepEqual(await store.startupPendingCommands(), []);
     assert.deepEqual(reconciled, [3]);
     assert.deepEqual(oldStates(), [["delivered", "intent"], ["superseded", "intent"]]);
     const [pending] = await store.pendingProjections();
@@ -1369,7 +1318,7 @@ test("startup admits only the current command revision before and after legacy c
   }
 });
 
-test("startup prepares every page of unresolved exact revisions and refuses a failed command", async t => {
+test("startup reconciles every page of command intents without touching pending history", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-startup-pages-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   let available = false;
@@ -1380,49 +1329,63 @@ test("startup prepares every page of unresolved exact revisions and refuses a fa
       return { changed: true, record: { state: "completed" } };
     } },
   });
-  const saved = [];
   const owner = new TurnEndDeliveryService({
     terminalCommits: terminal, taskRuns: { forEvent: () => null },
-    persistHistory: async (history) => saved.push(history.turnId),
-    rememberLastMessage() {}, rememberSeenTurn() {},
+    persistHistory: async () => assert.fail("history must stay in the background"),
   });
   for (let i = 0; i < 101; i++) {
-    await terminal.commit(completion({ turnId: String(i).padStart(3, "0"),
-      ...(i === 0 ? { clientUserMessageId: "unresolved" } : {}) }));
+    await terminal.commit(completion({ turnId: String(i).padStart(3, "0"), clientUserMessageId: `original-${i}` }));
   }
-  await assert.rejects(owner.prepareStartupProjections(), /Cannot reconcile startup command/);
-  assert.deepEqual(saved, []);
+  await assert.rejects(owner.prepareStartupCommandAdmission(), /Cannot reconcile startup command/);
   available = true;
-  assert.equal((await owner.prepareStartupProjections()).prepared, 101);
-  assert.deepEqual(saved, Array.from({ length: 101 }, (_, i) => String(i).padStart(3, "0")));
+  assert.equal((await owner.prepareStartupCommandAdmission()).reconciled, 101);
   assert.equal((await store.pendingProjections({ limit: 101 })).length, 101);
 });
 
-test("startup revisits a prepared turn corrected behind the previous page boundary", async t => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-startup-revised-page-"));
-  t.after(() => rm(dataDir, { recursive: true, force: true }));
-  const store = new ProviderTurnTerminalStore({ dataDir });
-  const terminal = new TerminalTurnCommitService({ store });
-  const writer = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
-  for (let i = 0; i <= 100; i++) {
-    await terminal.commit(completion({ turnId: String(i).padStart(3, "0") }));
+test("legacy sparse revision opens at its proven time before recovery and survives exact ACK", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-sparse-answer-"));
+  const reader = new TaskReadStateStore({ dataDir });
+  await reader.initialize();
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const prior = completion({ startedAt: "2026-08-25T11:59:00.000Z" });
+  const emptyVersion = reader.readyAnswerRevision;
+  await terminal.commit(prior);
+  assert.ok(reader.readyAnswerRevision > emptyVersion);
+  const corrected = await terminal.commit({ ...prior, finalAnswer: "Corrected", completedAt: null });
+  const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    // Older builds retained the undated correction while the prior outbox kept its exact time.
+    db.exec(`UPDATE provider_turn_terminals SET payload_json=json_set(payload_json,
+      '$.completion.completedAt',NULL,'$.lastMessage.updatedAt',NULL),
+      last_message_json=json_set(last_message_json,'$.updatedAt',NULL);
+      UPDATE provider_turn_terminal_outbox SET payload_json=json_set(payload_json,
+        '$.completion.completedAt',NULL,'$.lastMessage.updatedAt',NULL) WHERE terminal_revision=2;
+      DELETE FROM ready_answer_index`);
+    const payload = () => db.prepare("SELECT payload_json FROM provider_turn_terminals").get().payload_json;
+    const original = payload();
+    const ready = () => reader.readyAnswers(prior.provider, prior.threadId, null);
+    const expected = { provider: prior.provider, threadId: prior.threadId, turnId: prior.turnId,
+      revision: 2, completedAt: prior.completedAt };
+    assert.deepEqual(ready(), [expected]);
+    assert.equal(reader.committedAnswer(prior).text, "Corrected");
+    const claimed = await terminal.claim(corrected.outbox);
+    assert.deepEqual(ready(), [expected]);
+    await terminal.acknowledge(claimed);
+    assert.deepEqual(ready(), [expected]);
+    assert.equal(payload(), original);
+    const visibleVersion = reader.readyAnswerRevision;
+    assert.equal((await terminal.commit({ ...prior, finalAnswer: "Corrected", completedAt: null })).created, false);
+    assert.equal(reader.readyAnswerRevision, visibleVersion);
+    const replacement = await terminal.commit({ ...prior, finalAnswer: "New revision" });
+    assert.equal(await terminal.acknowledge(claimed), null);
+    assert.equal(ready()[0].revision, replacement.terminal.terminalRevision);
+    const undated = { ...prior, turnId: "no-time", completedAt: null };
+    await terminal.commit(undated);
+    assert.equal(reader.committedAnswer(undated), null);
+    assert.equal(ready().length, 1);
+  } finally {
+    db.close();
+    await reader.close();
+    await rm(dataDir, { recursive: true, force: true });
   }
-  const writes = [];
-  const owner = new TurnEndDeliveryService({
-    terminalCommits: terminal, taskRuns: { forEvent: () => null },
-    rememberLastMessage() {}, rememberSeenTurn() {},
-    async persistHistory(history, projection) {
-      writes.push([history.turnId, projection.terminalRevision, projection.answer]);
-      if (history.turnId === "100") {
-        await writer.commit(completion({ turnId: "000", finalAnswer: "Corrected on the next page" }));
-        await writer.commit(completion({ turnId: "001-new", finalAnswer: "New turn behind cursor" }));
-      }
-    },
-  });
-  assert.equal((await owner.prepareStartupProjections()).prepared, 102);
-  assert.equal(writes.length, 103);
-  assert.deepEqual(writes.slice(-2), [
-    ["000", 2, "Corrected on the next page"], ["001-new", 1, "New turn behind cursor"],
-  ]);
-  assert.equal((await store.pendingProjections({ limit: 200 })).length, 102);
 });

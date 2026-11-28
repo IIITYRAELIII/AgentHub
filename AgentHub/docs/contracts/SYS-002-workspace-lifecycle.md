@@ -8,11 +8,30 @@ does not require a folder allowlist, per-file grant or confirmation. Local brows
 download/copy and local/trusted-device runtime reveal retain their current
 authentication modes. Trusted-device downloads retain their existing one-time
 File Bridge tickets; they do not gain the direct local-browser endpoint.
+Android WebView requests the same one-time ticket using its HttpOnly device
+session, fetches the bytes from the same origin, and passes them to the
+existing Android document picker within its 20 MiB save limit. The native
+save port selects the destination flow; it grants no server authority.
 Path syntax, real-file/size checks and operating-system errors retain their
 existing behavior. Workspace roots may still resolve relative link text; they
 are not an access boundary for these actions. Creating a public external share
 is a separate action with its existing owner and publication policy.
 See [ADR-HUB-447](../decisions/ADR-HUB-447-local-file-location.md).
+
+Chat previews for image files share the direct local GET path resolver. Only
+the image preview response is available to a verified local VS Code webview
+session. Trusted-device download tickets, reveal, copy and ordinary download
+retain their own authentication rules. Image responses remain sandboxed on
+direct navigation, including when the source is SVG.
+
+## Runtime command transport
+
+Local runtime command files belong to the installation's runtime data and are
+independent of a Stream's cwd or registered Git checkout. The original command
+ID, authorization and durable receipt remain authoritative across the upgrade.
+The preceding server's configured spool remains an input only for its former
+owner's pending work and already launched clients. See
+[ADR-HUB-537](../decisions/ADR-HUB-537-runtime-command-spool.md).
 
 ## Archive and deletion
 

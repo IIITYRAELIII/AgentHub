@@ -5,9 +5,10 @@ import { createRuntimeCpuSample } from "./runtime-cpu-sample.mjs";
 // event-loop monitor, database or lifecycle state is created here.
 export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
   cpuSample = createRuntimeCpuSample({ trace, instanceId }),
-  setIntervalImpl = setInterval, clearIntervalImpl = clearInterval, intervalMs = 10_000 }) {
-  let timer;
-  function sample() {
+  setIntervalImpl = setInterval, clearIntervalImpl = clearInterval, intervalMs = 10_000,
+  clock = Date.now, monotonicClock = () => performance.now() }) {
+  let timer, previousTick;
+  function sample(window = {}) {
     try {
       const diagnostics = readHealth()?.diagnostics ?? {};
       const metrics = {};
@@ -25,8 +26,8 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
       if (backlog) visit(backlog, "trace", 1);
       visit(diagnostics, "", 0);
       trace.recordBestEffort({ commandId: `runtime:${instanceId}`, stage: "runtime-health",
-        transport: "runtime", outcome: "succeeded", metadata: { metrics, sampleIntervalMs: intervalMs } });
-      void cpuSample.start(diagnostics.process)?.catch?.(() => {});
+        transport: "runtime", outcome: "succeeded", metadata: { metrics, sampleIntervalMs: intervalMs, ...window } });
+      void cpuSample.start({ eventLoopDelayP95Ms: diagnostics.process?.eventLoopDelayP95Ms, ...window })?.catch?.(() => {});
       // Reuse the existing sampler/trace stage; no timer or new profiler.
       // Separate bounded frames preserve the original 64-metric frame intact.
       for (const owner of RUNTIME_WORKER_MEMORY_OWNERS) {
@@ -43,6 +44,24 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
     } catch { /* Diagnostics cannot fail application work. */ }
     finally { void scheduleRuntimeWorkerMemory()?.catch(() => {}); }
   }
-  return { start() { if (!timer) { timer = setIntervalImpl(sample, intervalMs); timer.unref?.(); } },
-    stop() { if (timer) clearIntervalImpl(timer); timer = null; return cpuSample.stop(); }, sample };
+  function takeIntervalSample() {
+    const tick = { atMs: clock(), monotonicMs: monotonicClock() };
+    const previous = previousTick;
+    previousTick = tick;
+    sample({
+      windowStartedAtMs: previous.atMs,
+      windowEndedAtMs: tick.atMs,
+      intervalOverrunMs: Math.max(0, tick.monotonicMs - previous.monotonicMs - intervalMs),
+    });
+  }
+  return {
+    start() {
+      if (timer) return;
+      previousTick = { atMs: clock(), monotonicMs: monotonicClock() };
+      timer = setIntervalImpl(takeIntervalSample, intervalMs);
+      timer.unref?.();
+    },
+    stop() { if (timer) clearIntervalImpl(timer); timer = null; return cpuSample.stop(); },
+    sample,
+  };
 }

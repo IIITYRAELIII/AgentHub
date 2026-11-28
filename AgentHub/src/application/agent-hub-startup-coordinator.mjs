@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import { agentHubRuntimeHealth } from "./runtime-health.mjs";
+
+const TELEGRAM_COMMAND_RETRY_DELAYS_MS = [500, 2_000, 10_000, 30_000];
 
 let activeStartupCoordinator = null;
 
@@ -33,12 +35,12 @@ export const AGENT_HUB_STARTUP_OPERATIONS = Object.freeze([
   { id: "history", label: "Проверка истории Codex" },
   { id: "provider", label: "Инициализация провайдера" },
   { id: "provider-metadata", label: "Восстановление метаданных провайдера" },
-  { id: "notifications", label: "Подготовка завершённых ходов" },
-  { id: "terminal-projections", label: "Восстановление проекций завершённых ходов" },
-  { id: "telegram-delivery", label: "Доставка завершённых ходов в Telegram" },
+  { id: "notifications", label: "Сверка квитанций команд" },
+  { id: "terminal-projections", label: "Восстановление проекций завершённых ходов", background: true },
+  { id: "telegram-delivery", label: "Доставка завершённых ходов в Telegram", background: true },
   { id: "background-jobs", label: "Восстановление фоновых операций" },
   { id: "timers", label: "Запуск фоновых таймеров" },
-  { id: "telegram", label: "Регистрация команд Telegram" },
+  { id: "telegram", label: "Регистрация команд Telegram", background: true },
   { id: "restart", label: "Завершение перезапуска" },
   { id: "readiness", label: "Подтверждение готовности" },
   { id: "recovery", label: "Подтверждение восстановления хранилища" },
@@ -46,6 +48,7 @@ export const AGENT_HUB_STARTUP_OPERATIONS = Object.freeze([
 
 export class AgentHubStartupCoordinator {
   #initialStartupFinished = false;
+  #readyRecoveryPromise = null;
   #retryPromise = null;
   #metadataPromise = null;
   #metadataAbort = null;
@@ -60,11 +63,12 @@ export class AgentHubStartupCoordinator {
     startRuntimeCommand,
     startHubMcp,
     startMiniApp,
+    startMiniAppTransports = null,
     sanitizeRollouts,
     initializeProvider,
     providerIsRunning,
     backfillProviderMetadata,
-    prepareStartupProjections = null,
+    prepareStartupCommandAdmission = async () => {},
     retryTerminalProjections,
     retryNotifications,
     restoreBackgroundJobs,
@@ -92,11 +96,12 @@ export class AgentHubStartupCoordinator {
       startRuntimeCommand,
       startHubMcp,
       startMiniApp,
+      startMiniAppTransports,
       sanitizeRollouts,
       initializeProvider,
       providerIsRunning,
       backfillProviderMetadata,
-      prepareStartupProjections,
+      prepareStartupCommandAdmission,
       retryTerminalProjections,
       retryNotifications,
       restoreBackgroundJobs,
@@ -117,6 +122,12 @@ export class AgentHubStartupCoordinator {
       log,
       logError,
     });
+    if (commandTrace?.measureBestEffort && typeof startDesktopControl === "function") {
+      this.startDesktopControl = () => startDesktopControl((phase, operation) => commandTrace.measureBestEffort({
+        commandId: `startup:${startupTraceId}`, stage: `startup-desktop-control-${phase}`, transport: "server-runtime",
+        metadata: { startupTraceId, operationId: "desktop-control" },
+      }, operation));
+    }
     // Wrap the existing awaited ports, keeping their order and failure handling.
     // Recording the start separately makes a never-settled port observable.
     for (const [name, stage, action] of [
@@ -124,7 +135,7 @@ export class AgentHubStartupCoordinator {
       ["startRuntimeCommand", "runtime-command"], ["startHubMcp", "hub-mcp"],
       ["sanitizeRollouts", "history"], ["initializeProvider", "provider"],
       ["backfillProviderMetadata", "provider-metadata"],
-      ["prepareStartupProjections", "notifications", "terminal-admission"],
+      ["prepareStartupCommandAdmission", "notifications", "terminal-admission"],
       ["retryTerminalProjections", "notifications", "terminal-projections"],
       ["retryNotifications", "notifications", "telegram-delivery"],
       ["restoreBackgroundJobs", "background-jobs"],
@@ -134,11 +145,28 @@ export class AgentHubStartupCoordinator {
     ]) {
       const operation = this[name];
       if (commandTrace?.measureBestEffort && typeof operation === "function") {
-        this[name] = (...args) => commandTrace.measureBestEffort({
-          commandId: `startup:${startupTraceId}`, stage: `startup-${stage}`,
-          transport: "server-runtime",
-          metadata: { startupTraceId, operationId: stage, ...(action ? { action } : {}) },
-        }, () => operation(...args));
+        this[name] = (...args) => {
+          const startedAtMs = Date.now();
+          const metadata = { startupTraceId, operationId: stage, ...(action ? { action } : {}) };
+          return commandTrace.measureBestEffort({
+            commandId: `startup:${startupTraceId}`, stage: `startup-${stage}`,
+            transport: "server-runtime", metadata,
+          }, async () => {
+            try { return await operation(...args); }
+            finally {
+              if (stage === "provider") {
+                try {
+                  const selection = health.readDiagnostic("codexExecutableUpdate")?.startupSelection;
+                  if (selection?.startedAtMs >= startedAtMs && selection.outcome) {
+                    const { previousAttempt, ...current } = selection;
+                    metadata.codexSelection = current;
+                    if (previousAttempt?.startedAtMs >= startedAtMs) current.previousAttempt = previousAttempt;
+                  }
+                } catch { /* Diagnostics cannot change the provider outcome. */ }
+              }
+            }
+          });
+        };
       }
     }
   }
@@ -244,12 +272,7 @@ export class AgentHubStartupCoordinator {
     else this.health.setCapability("telegram", { critical: false, state: "disabled" });
     this.health.startOperation("notifications");
     try {
-      if (this.prepareStartupProjections) {
-        await this.prepareStartupProjections({ startupTraceId: this.startupTraceId });
-      } else {
-        await this.retryTerminalProjections({ startupTraceId: this.startupTraceId });
-        if (this.telegramEnabled) await this.retryNotifications();
-      }
+      await this.prepareStartupCommandAdmission({ startupTraceId: this.startupTraceId });
       this.health.completeOperation("notifications");
     } catch (error) {
       this.health.failOperation("notifications", error);
@@ -277,25 +300,8 @@ export class AgentHubStartupCoordinator {
     }
     if (this.telegramEnabled && !backgroundFailed) this.health.completeOperation("background-jobs");
 
-    if (this.telegramEnabled) {
-      this.health.startOperation("telegram");
-      await this.registerTelegramCommands().then(() => {
-        this.health.completeOperation("telegram");
-      }).catch((error) => {
-        this.health.failOperation("telegram", error);
-        this.#capture(error, "telegram");
-        this.health.setCapability("telegram", {
-          critical: false,
-          state: "failed",
-          error: error.message,
-        });
-        this.logError("Cannot register Telegram commands:", error.message);
-      });
-      if (!this.health.snapshot().capabilities.some((capability) => capability.name === "telegram" && capability.state === "failed")) {
-        this.health.setCapability("telegram", { critical: false, state: "ready" });
-      }
-    } else {
-      this.health.skipOperation("telegram");
+    if (this.telegramEnabled && !backgroundFailed) {
+      this.health.setCapability("telegram", { critical: false, state: "ready" });
     }
 
     if (this.hasPendingRestart()) {
@@ -305,8 +311,6 @@ export class AgentHubStartupCoordinator {
     }
 
     await this.#runOperation("readiness", this.markReady);
-
-    await this.#runOperation("timers", async () => this.startTimers());
 
     if (this.sqliteRecovery?.degraded) {
       this.health.startOperation("recovery");
@@ -327,12 +331,11 @@ export class AgentHubStartupCoordinator {
 
     this.health.complete();
     this.#initialStartupFinished = true;
-    if (this.prepareStartupProjections) this.#startNotificationRecovery();
-    else {
-      this.health.skipOperation("terminal-projections");
-      this.health.skipOperation("telegram-delivery");
+    if (this.startMiniAppTransports) {
+      void this.startMiniAppTransports().catch(error => this.#capture(error, "web-transports"));
     }
     if (this.#providerInitializeObserved) this.providerInitialized();
+    await this.#startReadyRecovery();
     if (!providerFailed && providerRunning) this.#startMetadataBackfill();
     const status = this.health.snapshot();
     if (status.status === "ready") this.log(this.readyMessage());
@@ -367,7 +370,15 @@ export class AgentHubStartupCoordinator {
     }
     this.#providerUpdatePending = false;
     this.health.setCapability("provider", { critical: true, state: "ready" });
+    void this.#startReadyRecovery()?.catch(error => this.logError("Cannot start runtime timers:", error.message));
     this.#startMetadataBackfill();
+  }
+
+  #startReadyRecovery() {
+    if (this.#readyRecoveryPromise || !this.health.snapshot().ready) return this.#readyRecoveryPromise;
+    this.#readyRecoveryPromise = this.#runOperation("timers", async () => this.startTimers());
+    this.#startNotificationRecovery();
+    return this.#readyRecoveryPromise;
   }
 
   #startMetadataBackfill() {
@@ -393,9 +404,16 @@ export class AgentHubStartupCoordinator {
     this.#notificationAbort = new AbortController();
     const signal = this.#notificationAbort.signal;
     const operations = [["terminal-projections",
-      () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId })]];
-    if (this.telegramEnabled) operations.push(["telegram-delivery", this.retryNotifications]);
-    else this.health.skipOperation("telegram-delivery");
+      () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId, signal })]];
+    if (this.telegramEnabled) {
+      operations.push(
+        ["telegram-delivery", () => this.retryNotifications({ startupTraceId: this.startupTraceId, signal })],
+        ["telegram", () => this.#registerTelegramWithRetry(signal)],
+      );
+    } else {
+      this.health.skipOperation("telegram-delivery");
+      this.health.skipOperation("telegram");
+    }
     this.#notificationRecovery = setImmediate(undefined, { signal }).then(() =>
       Promise.all(operations.map(async ([id, recover]) => {
         this.health.startOperation(id, { background: true });
@@ -403,6 +421,10 @@ export class AgentHubStartupCoordinator {
           await recover();
           this.health.completeOperation(id);
         } catch (error) {
+          if (signal.aborted) {
+            this.health.skipOperation(id);
+            return;
+          }
           this.health.failOperation(id, error);
           this.#capture(error, id);
           this.logError(`Cannot recover ${id}:`, error.message);
@@ -411,6 +433,23 @@ export class AgentHubStartupCoordinator {
     ).catch((error) => {
       if (!signal.aborted) this.logError("Cannot start notification recovery:", error.message);
     }).finally(() => { this.#notificationRecovery = null; });
+  }
+
+  async #registerTelegramWithRetry(signal) {
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      try {
+        return await this.registerTelegramCommands({ signal });
+      } catch (error) {
+        signal?.throwIfAborted();
+        const backoffMs = TELEGRAM_COMMAND_RETRY_DELAYS_MS[attempt];
+        const retryAfterMs = Number(error?.retryAfterMs);
+        if (error?.retryable !== true || backoffMs === undefined
+          || retryAfterMs > 2_147_483_647) throw error;
+        const waitMs = Math.max(backoffMs, Number.isFinite(retryAfterMs) ? retryAfterMs : 0);
+        await setTimeout(waitMs, undefined, { signal });
+      }
+    }
   }
 
   stopBackgroundWork() {
@@ -447,17 +486,15 @@ export class AgentHubStartupCoordinator {
   async #retryFailed() {
     const operations = this.health.snapshot().startup.operations;
     const providerRetry = operations.some((operation) => operation.id === "provider" && operation.state === "failed");
+    const signal = this.#notificationAbort?.signal;
     const retryable = [
       ["provider", this.initializeProvider, "provider"],
       ["provider-metadata", this.backfillProviderMetadata],
-      ["notifications", async () => {
-        await this.retryTerminalProjections({ startupTraceId: this.startupTraceId });
-        if (this.telegramEnabled) await this.retryNotifications();
-      }],
-      ["terminal-projections", () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId })],
-      ["telegram-delivery", this.retryNotifications],
+      ["notifications", () => this.prepareStartupCommandAdmission({ startupTraceId: this.startupTraceId })],
+      ["terminal-projections", () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId, signal })],
+      ["telegram-delivery", () => this.retryNotifications({ startupTraceId: this.startupTraceId, signal })],
       ["background-jobs", this.restoreBackgroundJobs, "telegram"],
-      ["telegram", this.registerTelegramCommands, "telegram"],
+      ["telegram", () => this.#registerTelegramWithRetry(signal)],
       ["recovery", this.acknowledgeSqliteRecovery, "sqlite_recovery"],
     ];
     try {
@@ -470,7 +507,7 @@ export class AgentHubStartupCoordinator {
           this.#startMetadataBackfill();
           continue;
         }
-        this.health.retryOperation(id, { background: ["terminal-projections", "telegram-delivery"].includes(id) });
+        this.health.retryOperation(id, { background: operation?.background === true });
         if (capability) this.health.setCapability(capability, { critical: capability === "provider" });
         try {
           await run();
@@ -491,6 +528,7 @@ export class AgentHubStartupCoordinator {
       }
     } finally {
       this.health.complete();
+      await this.#startReadyRecovery();
     }
   }
 }

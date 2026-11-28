@@ -1,17 +1,19 @@
-# Prepare chat and command admission before Ready
+# Reconcile commands before Ready and repair projections in the background
 
-A restarted Hub needs a settled command ledger, a correct first chat view and
-the unread answer queue as soon as it advertises readiness. Journal repair and
-usage calculation can take seconds even with those data already available.
+A restarted Hub must settle outstanding message commands using the durable
+terminal revision before accepting new inputs. History repair, journal
+projection and usage calculation may wait on other work in their owners.
 
-The terminal owner restores abandoned projection claims once and locates missing
-legacy terminal identities. It walks pending command or projection rows by their
-composite key, reconciles command intents and writes exact chat history. The
-existing ready-answer index uses the same terminal revision. A current or
-verified preceding completion timestamp takes precedence over a lagging journal
-date during history repair. Older history rows keep their journal fallback.
+The terminal owner migrates missing legacy terminals that own a message command
+and reads only indexed current command intents before Ready. After Ready, the
+existing outbox restores abandoned claims and repairs history, journal and
+usage. A verified terminal timestamp takes precedence over a lagging journal
+date. An exact readback still precedes each ACK.
 
-After Ready, the existing projection owner verifies journal, usage and index
-before ACK. Telegram recovery uses the existing exact delivery intent. Both
-operations join runtime teardown and record their own health outcomes. Failed
-command reconciliation or chat persistence keeps startup incomplete.
+The ready-answer queue includes committed current revisions while their outbox
+entries await projection. First opening uses the selected Thread and exact turn
+to read a committed answer when the journal or saved history lags. Opening alone
+preserves the read cursor. No history-wide write is required for Ready.
+
+Telegram recovery uses the existing delivery identity. Both background stages
+record separate health outcomes and join runtime teardown.

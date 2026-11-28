@@ -101,9 +101,9 @@ export class TaskBoardService {
     });
   }
 
-  task(id) {
+  task(id, { required = true } = {}) {
     const task = this.store.task(id);
-    if (!task) throw new Error("Задача не найдена");
+    if (!task && required) throw new Error("Задача не найдена");
     return task;
   }
 
@@ -388,6 +388,11 @@ export class TaskBoardService {
   committedNativeTestForDev(payload) {
     requiredMethod(this.store, "committedNativeTestForDev");
     return this.store.committedNativeTestForDev(payload);
+  }
+
+  admitInterruptedAwaitPromotion(payload) {
+    requiredMethod(this.store, "admitInterruptedAwaitPromotion");
+    return this.store.admitInterruptedAwaitPromotion(payload);
   }
 
   recordWorkflowAdmissionRefusal(payload) {

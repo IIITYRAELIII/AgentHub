@@ -2,6 +2,7 @@ import { turnEndKey } from "./turn-end-notifications.mjs";
 import { conciseTurnTitle } from "./turn-title.mjs";
 import { normalizeServiceTier } from "../domain/token-usage.mjs";
 import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
+import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
@@ -38,9 +39,9 @@ function projectionRecordMatches(status, completion, body) {
     && String(record.model ?? "").trim().toLowerCase() === String(completion.model ?? "").trim().toLowerCase()
     && normalizeServiceTier(record.serviceTier) === normalizeServiceTier(completion.serviceTier)
     && String(record.startedAt ?? "") === String(completion.startedAt ?? "")
-    && (completion.completedAt == null
-      ? Number.isFinite(Date.parse(record.completedAt))
-      : String(record.completedAt ?? "") === String(completion.completedAt))
+    && (!completion.completedAt
+      ? !record.completedAt || Number.isFinite(Date.parse(record.completedAt))
+      : record.completedAt === completion.completedAt)
     && String(record.body ?? "").trim() === String(body ?? "").trim();
 }
 
@@ -106,6 +107,7 @@ export class TurnEndDeliveryService {
     flushTurnProjections = null,
     ensureTurnUsageFact = null,
     readTurnProjection = null,
+    recoverTurnCompletion = null,
     finalizeRunDelivery = null,
     rememberLastMessage,
     rememberSeenTurn,
@@ -130,6 +132,7 @@ export class TurnEndDeliveryService {
     this.flushTurnProjections = flushTurnProjections;
     this.ensureTurnUsageFact = ensureTurnUsageFact;
     this.readTurnProjection = readTurnProjection;
+    this.recoverTurnCompletion = recoverTurnCompletion;
     this.finalizeRunDelivery = finalizeRunDelivery;
     this.rememberLastMessage = rememberLastMessage;
     this.rememberSeenTurn = rememberSeenTurn;
@@ -146,7 +149,6 @@ export class TurnEndDeliveryService {
     this.projectionRetryLimit = Math.max(1, Math.floor(Number(projectionRetryLimit) || DEFAULT_PROJECTION_RETRY_LIMIT));
     this.delivering = new Set();
     this.recoveredOutbox = false;
-    this.startupPublishedProjections = new Map();
   }
 
   #measure(stage, item, operation, metadata = {}) {
@@ -283,12 +285,30 @@ export class TurnEndDeliveryService {
     return { ...result, delivered: true };
   }
 
+  async recoverJournalCompletion(identity, { expectedCompletedAt, apply = false } = {}) {
+    if (!this.recoverTurnCompletion || identity?.provider !== "codex"
+      || !terminalCompletionTime(expectedCompletedAt)) return { eligible: false, applied: false };
+    const evidence = await this.terminalCommits?.completionTimeEvidence(identity, { verifyTelemetry: true });
+    if (!evidence?.completedAt || evidence.sourceRevision === evidence.terminalRevision) {
+      return { eligible: false, applied: false };
+    }
+    if (apply !== true) return this.recoverTurnCompletion(evidence, { expectedCompletedAt });
+    const result = await this.terminalCommits.withCurrentCompletionRevision(evidence,
+      () => this.recoverTurnCompletion(evidence, { expectedCompletedAt, apply: true }));
+    return result ?? { eligible: false, applied: false, reason: "stale-terminal-revision" };
+  }
+
   async #projectionInputs(item) {
     const terminalRevision = item.terminalRevision;
     const rawCompletion = item.payload?.completion ?? {};
-    const recoveredCompletedAt = rawCompletion.completedAt == null && terminalRevision > 1
+    const missingCodexTime = item.provider === "codex"
+      && !terminalCompletionTime(rawCompletion.completedAt, rawCompletion.startedAt);
+    let recoveredCompletedAt = rawCompletion.completedAt == null && terminalRevision > 1
       ? await this.terminalCommits.precedingProjectionCompletedAt?.(item)
       : null;
+    if (!recoveredCompletedAt && missingCodexTime) {
+      recoveredCompletedAt = (await this.terminalCommits.completionTimeEvidence?.(item))?.completedAt;
+    }
     const completion = {
       ...rawCompletion,
       ...(recoveredCompletedAt ? { completedAt: recoveredCompletedAt, resolveAccount: false } : {}),
@@ -307,33 +327,13 @@ export class TurnEndDeliveryService {
     if (result?.failed) throw new Error(`history projection failed: ${result.error || "unknown error"}`);
   }
 
-  async prepareStartupProjections({ startupTraceId } = {}) {
-    if (!this.terminalCommits) return { prepared: 0 };
-    if (!this.recoveredOutbox) {
-      await this.terminalCommits.recoverProjecting();
-      this.recoveredOutbox = true;
-    }
-    const legacy = this.legacy.values();
+  async prepareStartupCommandAdmission() {
+    if (!this.terminalCommits) return { reconciled: 0 };
+    // Legacy entries without a message command can be migrated by the background drain.
+    const legacy = this.legacy.values().filter(item => item.clientUserMessageId);
     const committed = new Set((await this.terminalCommits.committedProjectionKeys(legacy)).map(turnEndKey));
     await this.#migrateLegacyProjections(legacy.filter(item => !committed.has(turnEndKey(item))), { required: true });
-    const isPrepared = (identity, revision) => this.startupPublishedProjections.get(turnEndKey(identity)) === revision;
-    let after = null;
-    for (;;) {
-      const page = await this.terminalCommits.startupPendingPage(after, isPrepared);
-      if (!page.length) break;
-      for (const item of page) {
-        if (item.state !== "pending") continue;
-        if (await this.terminalCommits.currentRevision(item) !== item.terminalRevision) continue;
-        const { completion, history, body } = await this.#projectionInputs(item);
-        await this.#measure("terminal-history-persist", item, () => this.#persistTerminalHistory(history, completion, body),
-          startupTraceId ? { startupTraceId } : {});
-        if (!await this.terminalCommits.prepareStartupAnswer(item)) continue;
-        if (completion.completedAt) this.rememberCompletion(completion, body);
-        this.startupPublishedProjections.set(turnEndKey(item), item.terminalRevision);
-      }
-      after = page.at(-1);
-    }
-    return { prepared: this.startupPublishedProjections.size };
+    return this.terminalCommits.reconcileStartupCommands();
   }
 
   async deliverOutbox(item, { waitForProjection = null, projectionOnly = false, startupTraceId = null } = {}) {
@@ -351,8 +351,6 @@ export class TurnEndDeliveryService {
         if (claimed) {
           const terminalRevision = claimed.terminalRevision;
           const { rawCompletion, completion, history, body: notificationBody, recoveredCompletedAt } = await this.#projectionInputs(claimed);
-          const alreadyPublished = this.startupPublishedProjections.get(key) === terminalRevision;
-          this.startupPublishedProjections.delete(key);
           const notificationTitle = completion.message?.title
             || conciseTurnTitle(notificationBody, completion.status);
           let projection = this.readTurnProjection
@@ -363,11 +361,9 @@ export class TurnEndDeliveryService {
             && projection.record.completedAt !== recoveredCompletedAt;
           // For a sparse terminal the journal proof alone does not cover the exact
           // history revision, even if its display and accounting are already current.
-          if (!journalCurrent || rawCompletion.completedAt == null || preservesReportedUsage(projection?.record, completion)) {
-            if (!alreadyPublished) {
-              await measure("terminal-history-persist", claimed,
-                () => this.#persistTerminalHistory(history, completion, notificationBody));
-            }
+          if (!journalCurrent || !rawCompletion.completedAt || preservesReportedUsage(projection?.record, completion)) {
+            await measure("terminal-history-persist", claimed,
+              () => this.#persistTerminalHistory(history, completion, notificationBody));
             // The exact final is already durable and readable by task-history.
             // Publish its existing last-message projection before accounting or
             // the global journal index can stall. This is not an outbox ACK:
@@ -445,8 +441,10 @@ export class TurnEndDeliveryService {
           this.rememberCompletion(completion, notificationBody);
           this.legacy.markProjected(completion);
           await measure("terminal-state-save", completion, () => this.saveState());
-          const acknowledged = await measure("terminal-outbox-ack", claimed, () => this.terminalCommits.acknowledge(claimed));
-          if (waitForProjection && !acknowledged) return false;
+          const ackIdentity = recoveredCompletedAt ? { ...claimed, resolvedCompletedAt: recoveredCompletedAt } : claimed;
+          const acknowledged = await measure("terminal-outbox-ack", claimed,
+            () => this.terminalCommits.acknowledge(ackIdentity));
+          if ((waitForProjection || recoveredCompletedAt) && !acknowledged) return false;
           const commandId = String(history.clientUserMessageId ?? completion.clientUserMessageId ?? "").trim();
           if (!projectionOnly) {
             this.commandTrace?.recordBestEffort?.({
@@ -545,9 +543,16 @@ export class TurnEndDeliveryService {
     });
   }
 
-  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null } = {}) {
-    if (this.#projectionDrain) return this.#projectionDrain;
-    const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId })
+  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal } = {}) {
+    signal?.throwIfAborted();
+    if (this.#projectionDrain) {
+      if (!recoverProjecting || this.recoveredOutbox) return this.#projectionDrain;
+      // An ordinary timer may have started first. Restore abandoned claims once
+      // its current drain settles, without racing either owner.
+      await this.#projectionDrain.catch(() => {});
+      return this.retryPendingProjections({ recoverProjecting, startupTraceId, signal });
+    }
+    const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId, signal })
       .finally(() => {
         if (this.#projectionDrain === drain) this.#projectionDrain = null;
         if (this.#projectionRecoveryEnabled) {
@@ -558,9 +563,10 @@ export class TurnEndDeliveryService {
     return drain;
   }
 
-  async #migrateLegacyProjections(completions = this.legacy.values(), { required = false } = {}) {
+  async #migrateLegacyProjections(completions = this.legacy.values(), { required = false, signal } = {}) {
     const migratedOutbox = [];
     for (const completion of completions) {
+      signal?.throwIfAborted();
       const run = this.taskRuns.forEvent({
         provider: completion.provider,
         threadId: completion.threadId,
@@ -588,13 +594,13 @@ export class TurnEndDeliveryService {
     return migratedOutbox;
   }
 
-  async #retryPendingProjections({ recoverProjecting, startupTraceId }) {
+  async #retryPendingProjections({ recoverProjecting, startupTraceId, signal }) {
     const trace = startupTraceId ? { startupTraceId } : {};
     if (this.terminalCommits && recoverProjecting && !this.recoveredOutbox) {
       await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
       this.recoveredOutbox = true;
     }
-    const migrate = () => this.#migrateLegacyProjections();
+    const migrate = () => this.#migrateLegacyProjections(this.legacy.values(), { signal });
     const migratedOutbox = startupTraceId && this.commandTrace?.measureBestEffort
       ? await this.commandTrace.measureBestEffort({
         commandId: `startup:${startupTraceId}`,
@@ -611,11 +617,13 @@ export class TurnEndDeliveryService {
     ].map((item) => [`${turnEndKey(item)}\0${item.terminalRevision}`, item])).values()];
     if (this.flushTurnProjections) {
       for (let offset = 0; offset < pending.length; offset += 16) {
+        signal?.throwIfAborted();
         await this.#deliverProjectionBatch(pending.slice(offset, offset + 16), startupTraceId);
       }
       return { processed: pending.length };
     }
     for (const item of pending) {
+      signal?.throwIfAborted();
       await this.deliverOutbox(item, { projectionOnly: true, startupTraceId }).catch((error) => {
         this.logger.error(
           `Cannot project terminal revision ${item.terminalRevision} for ${item.turnId}:`,
@@ -626,14 +634,16 @@ export class TurnEndDeliveryService {
     return { processed: pending.length };
   }
 
-  async retryPendingTelegram() {
+  async retryPendingTelegram({ startupTraceId, signal } = {}) {
     if (!this.terminalCommits) return { processed: 0 };
+    const trace = startupTraceId ? { startupTraceId } : {};
     const pending = await this.#measure("terminal-outbox-list", null,
-      () => this.terminalCommits.pending({ channel: "telegram" }));
+      () => this.terminalCommits.pending({ channel: "telegram" }), trace);
     let processed = 0;
     for (const item of pending) {
+      signal?.throwIfAborted();
       if (!["intent", "uncertain"].includes(item.channels?.telegram?.state)) continue;
-      await this.#measure("terminal-telegram-intent", item, () => this.#materializeTelegramIntent(item));
+      await this.#measure("terminal-telegram-intent", item, () => this.#materializeTelegramIntent(item), trace);
       processed += 1;
     }
     return { processed };

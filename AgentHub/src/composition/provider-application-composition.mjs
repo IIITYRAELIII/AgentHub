@@ -11,6 +11,7 @@ import { processIsAlive } from "../providers/claude/claude-run-io.mjs";
 import { readClaudeSessionSnapshot } from "../providers/claude/claude-session-reader.mjs";
 import { ClaudeRunAdmissionGate, ClaudeRuntimeOwner } from "../providers/claude/claude-runtime-owner.mjs";
 import { readCodexTurnUsage } from "../providers/codex/codex-turn-usage.mjs";
+import { prepareCodexVisualizationDirectory } from "../providers/codex/codex-visualization.mjs";
 import {
   codexObservedRuntimeActive, resolveCodexObservedExecutionOwner, resolveCodexTaskActivity,
 } from "../providers/codex/codex-runtime-owner.mjs";
@@ -68,6 +69,8 @@ export function createClaudeRunAdmissionBoundary({
 
 export async function createProviderApplicationComposition({
   config,
+  measureStartup,
+  startStartupSpan,
   constants,
   state,
   infrastructure,
@@ -169,6 +172,8 @@ export async function createProviderApplicationComposition({
   });
   const runtimeData = await createRuntimeDataComposition({
     config,
+    measureStartup,
+    startStartupSpan,
     projects,
     taskDiffsFile,
     taskSyncFile,
@@ -275,6 +280,7 @@ export async function createProviderApplicationComposition({
     revokeRunAdmission: (run) => claudeRunAdmission.revoke(run),
     turnEndNotifications,
     runJournal,
+    providerTurnTelemetryStore,
     lastSeenTaskTurnIds: runtimeData.lastSeenTaskTurnIds,
     codexTurnStarts: codexObservability.turnStarts,
     discardContextCompactionRun: api.discardContextCompactionRun,
@@ -359,7 +365,7 @@ export async function createProviderApplicationComposition({
     commandTrace: commandTraceService,
   });
 
-  const backgroundWork = await createBackgroundWorkComposition({
+  const backgroundWork = createBackgroundWorkComposition({
     backgroundDirectory: backgroundJobsDirectory,
     contourExternalEffects,
     failedUpdatesDirectory,
@@ -471,6 +477,8 @@ export async function createProviderApplicationComposition({
     sendRpc: api.sendRpc,
     activeProjectRoot: selectedProjectRoot,
     codexSandboxMode: () => config.codexSandboxMode,
+    prepareVisualizationDirectory: config.testContourRecording ? null
+      : (threadId) => prepareCodexVisualizationDirectory(infrastructure.attachmentDirectory, threadId),
     codexModel: () => agentPreferences.codexModel,
     invalidateTaskCatalog,
     restoreCodexTaskSettings: api.restoreCodexTaskSettings,

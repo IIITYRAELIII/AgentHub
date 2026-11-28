@@ -74,11 +74,12 @@ async function fixture(run) {
   const target = new JournalDatabase(databaseFile);
   let worker;
   let store;
+  let repository;
   const open = () => {
     worker = new WorkLogUsageSyncWorkerStore({ databaseFile });
     store = createWorkLogUsageStore({
       ledgerFile: path.join(root, "retired.json"), databaseFile, defaultProjectRoot: "",
-      repositoryFactory: (options) => new WorkLogUsageRepository(options), usageSyncStore: worker,
+      repositoryFactory: (options) => repository = new WorkLogUsageRepository(options), usageSyncStore: worker,
     });
     return store;
   };
@@ -92,13 +93,59 @@ async function fixture(run) {
       acknowledgePage: (options) => store.acknowledgeTestContourJournalPage(options), ...overrides,
     });
     await run({ root, source, target, sourceDatabaseFile, databaseFile,
-      get worker() { return worker; }, get store() { return store; }, service,
+      get worker() { return worker; }, get store() { return store; },
+      get repository() { return repository; }, service,
       reopen: async () => { await store.close(); open(); } });
   } finally {
     await store?.close(); await worker?.close(); source.close(); target.close();
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("a warm bounded comparison reads SQLite while a journal writer is still queued", async () => {
+  await fixture(async f => {
+    await f.source.upsertRecords([turn("new-record")]);
+    const input = { sourceDatabaseFile: f.sourceDatabaseFile, operationId: "contour-original" };
+    const spans = [];
+    f.store.setTraceService({ startBestEffortSpan: span => ({
+      finish: result => spans.push({ ...span, ...result }),
+    }) });
+    const coldRead = await f.store.readTestContourJournalPage(input);
+    assert.deepEqual(coldRead.records.map(row => row.turnId), ["new-record"]);
+    assert.equal(spans[0].outcome, "succeeded");
+    assert.equal(spans[0].metadata.reusedPreparation, false);
+    for (const field of ["queueWaitMs", "lockAcquireMs", "prepareMs", "lockReleaseMs", "callerResumeMs"]) {
+      assert.ok(Number.isFinite(spans[0].metadata[field]), field);
+    }
+    const owned = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const writing = f.repository.enqueue(async () => {
+      owned.resolve();
+      await release.promise;
+    }, { load: false });
+    await owned.promise;
+    let timer;
+    try {
+      const read = await Promise.race([
+        f.store.readTestContourJournalPage(input),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("warm read waited for the held writer")), 8000);
+        }),
+      ]);
+      assert.deepEqual(read.records.map(row => row.turnId), coldRead.records.map(row => row.turnId));
+      assert.equal(await f.target.testContourJournalCheckpoint(), "");
+      assert.equal(spans[1].commandId, input.operationId);
+      assert.equal(spans[1].metadata.reusedPreparation, true);
+      assert.equal(Object.hasOwn(spans[1].metadata, "queueWaitMs"), false);
+    } finally {
+      clearTimeout(timer);
+      release.resolve();
+      await writing;
+    }
+    assert.equal((await f.service().sync()).imported, 1);
+    assert.ok(await f.target.testContourJournalCheckpoint());
+  });
+});
 
 test("contour production ingestion acknowledges only durable import and projection, cold retry repairs projection", async () => {
   await fixture(async (f) => {

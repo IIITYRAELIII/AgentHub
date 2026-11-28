@@ -1,5 +1,6 @@
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 
 import {
   ledgerRecordChanges,
@@ -23,6 +24,9 @@ export class WorkLogUsageRepository {
   #recordSnapshot = new Map();
   #pointReadsReady = false;
   #tail = Promise.resolve();
+  #queueSequence = 0;
+  #activeEntry = null;
+  #tailEntry = null;
   #writes = new AsyncSqliteMutationQueue();
 
   constructor({
@@ -178,27 +182,77 @@ export class WorkLogUsageRepository {
     return result;
   }
 
-  enqueue(operation, { load = true, retain = true, pointRead = false } = {}) {
-    const queued = this.#tail.catch(() => {}).then(() => withInterprocessLocks(
-      [this.#databaseFile],
-      async () => {
-        if (pointRead) await this.#preparePointReads();
-        else if (load) await this.#load();
-        try {
-          return await operation();
-        } finally {
-          if (load && !retain) this.#releaseLoadedLedger();
+  enqueue(operation, { load = true, retain = true, pointRead = false, timing = null } = {}) {
+    const submittedAt = performance.now();
+    const preceding = this.#tailEntry;
+    const activeAtSubmission = this.#activeEntry;
+    const entry = {
+      sequence: ++this.#queueSequence,
+      started: null,
+      finished: null,
+      owner: pointRead ? "journal-point" : !load ? "journal-direct" : retain ? "ledger-update" : "ledger-read",
+    };
+    if (timing) {
+      timing.queueSequence = entry.sequence;
+      if (activeAtSubmission) {
+        timing.activeOwnerSequence = activeAtSubmission.sequence;
+        timing.activeOwner = activeAtSubmission.owner;
+      }
+    }
+    const queued = this.#tail.catch(() => {}).then(async () => {
+      entry.started = performance.now();
+      this.#activeEntry = entry;
+      if (timing) {
+        timing.queueWaitMs = entry.started - submittedAt;
+        if (activeAtSubmission?.finished >= submittedAt) {
+          timing.activeOwnerOccupiedMs = activeAtSubmission.finished - submittedAt;
         }
-      },
-    ));
+        if (preceding?.finished >= submittedAt) {
+          timing.predecessorSequence = preceding.sequence;
+          timing.predecessorOwner = preceding.owner;
+          timing.predecessorOccupiedMs = preceding.finished - Math.max(submittedAt, preceding.started);
+          timing.queueResumeMs = entry.started - preceding.finished;
+        }
+      }
+      let callbackFinished = null;
+      try {
+        return await withInterprocessLocks([this.#databaseFile], async () => {
+          const lockedAt = performance.now();
+          let workStarted = null;
+          if (timing) timing.lockAcquireMs = lockedAt - entry.started;
+          try {
+            if (pointRead) await this.#preparePointReads();
+            else if (load) await this.#load();
+            workStarted = performance.now();
+            return await operation();
+          } finally {
+            if (workStarted !== null && load && !retain) this.#releaseLoadedLedger();
+            callbackFinished = performance.now();
+            if (timing) {
+              timing.prepareMs = (workStarted ?? callbackFinished) - lockedAt;
+              if (workStarted !== null) timing.ownerWorkMs = callbackFinished - workStarted;
+            }
+          }
+        });
+      } finally {
+        entry.finished = performance.now();
+        this.#activeEntry = null;
+        if (timing) {
+          timing.repositoryFinishedAt = entry.finished;
+          if (callbackFinished !== null) timing.lockReleaseMs = entry.finished - callbackFinished;
+          else timing.lockAcquireMs = entry.finished - entry.started;
+        }
+      }
+    });
     this.#tail = queued;
+    this.#tailEntry = entry;
     return queued;
   }
 
-  prepareIndependentRead() {
-    return this.#pointReadsReady
-      ? Promise.resolve()
-      : this.enqueue(() => null, { load: false, pointRead: true });
+  prepareIndependentRead(timing = null) {
+    const reuse = this.#pointReadsReady;
+    if (timing) timing.reusedPreparation = reuse;
+    return reuse ? Promise.resolve() : this.enqueue(() => null, { load: false, pointRead: true, timing });
   }
 
   getRecord(identity) {
@@ -209,8 +263,8 @@ export class WorkLogUsageRepository {
     return this.#database.turnProjectionStatus(identity);
   }
 
-  upsertRecords(records) {
-    return this.applyExternalMutation(() => this.#write(() => this.#database.upsertRecords(records)));
+  upsertRecords(records, options) {
+    return this.applyExternalMutation(() => this.#write(() => this.#database.upsertRecords(records, options)));
   }
 
   async deleteRecord(identity) {

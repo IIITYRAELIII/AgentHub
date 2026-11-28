@@ -46,6 +46,7 @@ const STATIC_CONTENT_TYPES = new Map([
   [".jpeg", "image/jpeg"],
   [".jpg", "image/jpeg"],
   [".js", "text/javascript; charset=utf-8"],
+  [".html", "text/html; charset=utf-8"],
   [".mjs", "text/javascript; charset=utf-8"],
   [".png", "image/png"],
   [".svg", "image/svg+xml; charset=utf-8"],
@@ -54,6 +55,14 @@ const STATIC_CONTENT_TYPES = new Map([
   [".woff", "font/woff"],
   [".woff2", "font/woff2"],
 ]);
+const WORKSPACE_IMAGE_TYPES = new Map([
+  [".apng", "image/png"],
+  [".cur", "image/x-icon"],
+  [".dib", "image/bmp"],
+  [".jfif", "image/jpeg"],
+  [".jpe", "image/jpeg"],
+]);
+
 function staticAssetManifest(assetsDirectory) {
   const root = path.resolve(assetsDirectory);
   const indexSource = readFileSync(path.join(root, "index.html"), "utf8");
@@ -97,6 +106,7 @@ const MAX_CONTROL_REQUEST_BYTES = 512 * 1024;
 const MAX_MOBILE_UPDATE_BYTES = 100 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
+const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -159,7 +169,8 @@ async function resolveWorkspaceFile(value) {
   };
 }
 
-async function readJsonBody(request, maxBytes = MAX_CONTROL_REQUEST_BYTES) {
+async function readJsonBody(request, maxBytes = MAX_CONTROL_REQUEST_BYTES, timing = null) {
+  const started = timing ? performance.now() : null;
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
@@ -167,10 +178,17 @@ async function readJsonBody(request, maxBytes = MAX_CONTROL_REQUEST_BYTES) {
     if (size > maxBytes) throw new Error("Запрос слишком большой");
     chunks.push(chunk);
   }
+  const parseStarted = timing ? performance.now() : null;
+  if (timing) {
+    timing.requestBytes = size;
+    timing.bodyReadMs = parseStarted - started;
+    timing.bodyParseMs = 0;
+  }
   if (!chunks.length) return {};
   let value;
   try {
     value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (timing) timing.bodyParseMs = performance.now() - parseStarted;
   } catch (error) {
     error.diagnosticExpected = true;
     throw error;
@@ -204,6 +222,7 @@ const DEVICE_SESSION_COOKIE = "agent_hub_device";
 const DEVICE_SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const VSCODE_WEBVIEW_ORIGIN = /^(?:vscode-webview:\/\/[a-z0-9-]+|https:\/\/[a-z0-9-]+\.vscode-cdn\.net)$/iu;
 const JSON_GZIP_MIN_BYTES = 16 * 1_024;
+const COLD_HISTORY_IDENTITY_MAX_BYTES = 128 * 1_024;
 
 function safeEqualText(left, right) {
   const leftBytes = Buffer.from(String(left ?? ""), "utf8");
@@ -362,6 +381,7 @@ function responseHeaders(contentType, {
   immutable = false,
   telegramRuntime = true,
   styleNonce = "",
+  externalImages = false,
 } = {}) {
   return {
     "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-store",
@@ -370,8 +390,9 @@ function responseHeaders(contentType, {
       "base-uri 'none'",
       "connect-src 'self'",
       "form-action 'none'",
+      "frame-src 'self'",
       "frame-ancestors 'none'",
-      "img-src 'self' data: blob:",
+      `img-src 'self' data: blob:${externalImages ? " http: https:" : ""}`,
       "object-src 'none'",
       `script-src 'self'${telegramRuntime ? " https://telegram.org" : ""}`,
       `style-src 'self'${styleNonce ? ` 'nonce-${styleNonce}'` : ""}`,
@@ -395,7 +416,7 @@ function send(response, statusCode, contentType, body, method = "GET", options =
   response.end(method === "HEAD" ? "" : body);
 }
 
-function acceptedEncodingQuality(value, encoding) {
+function acceptedEncodingQuality(value, encoding, defaultQuality = 0) {
   const qualities = new Map();
   for (const entry of String(value ?? "").toLowerCase().split(",")) {
     const [name, ...parameters] = entry.trim().split(";").map((item) => item.trim());
@@ -404,7 +425,7 @@ function acceptedEncodingQuality(value, encoding) {
     const quality = qualityParameter ? Number(qualityParameter.slice(2)) : 1;
     qualities.set(name, Number.isFinite(quality) ? quality : 0);
   }
-  return qualities.get(encoding) ?? qualities.get("*") ?? 0;
+  return qualities.get(encoding) ?? qualities.get("*") ?? defaultQuality;
 }
 
 function varyHeader(...values) {
@@ -418,19 +439,26 @@ function varyHeader(...values) {
 export function createJsonResponder({ compress = gzip, maxConcurrentCompressions = 2 } = {}) {
   let activeCompressions = 0;
   return function json(response, statusCode, value, method = "GET", options = {}) {
-    const { acceptEncoding = "", headers = {}, timing = null, ...sendOptions } = options;
+    const { acceptEncoding = "", headers = {}, timing = null, coldHistory = false, localHistory = false, ...sendOptions } = options;
     const encode = () => Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
     const body = timing ? timing.sync("http-json-encode", encode) : encode();
-    const wantsGzip = body.length >= JSON_GZIP_MIN_BYTES
-      && acceptedEncodingQuality(acceptEncoding, "gzip") > 0;
-    const deliver = (responseBody, compressed) => {
+    const identityAllowed = !coldHistory || acceptedEncodingQuality(acceptEncoding, "identity", 1) > 0;
+    const wantsGzip = acceptedEncodingQuality(acceptEncoding, "gzip") > 0
+      && (body.length >= JSON_GZIP_MIN_BYTES || !identityAllowed);
+    const deliver = (responseBody, compressed, status = statusCode) => {
       if (response.destroyed || response.writableEnded) return;
-      send(response, statusCode, "application/json; charset=utf-8", responseBody, method, {
+      timing?.responseBody?.({
+        jsonBytes: body.length,
+        responseBytes: responseBody.length,
+        compression: compressed ? "gzip" : "identity",
+        socketPendingBytes: response.socket?.writableLength ?? 0,
+      });
+      send(response, status, "application/json; charset=utf-8", responseBody, method, {
         ...sendOptions,
         headers: {
           ...headers,
           "Content-Length": String(responseBody.length),
-          ...(wantsGzip ? {
+          ...(wantsGzip || coldHistory ? {
             Vary: varyHeader(response.getHeader("Vary"), headers.Vary, "Accept-Encoding"),
           } : {}),
           ...(compressed ? {
@@ -439,7 +467,16 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
         },
       });
     };
-    if (!wantsGzip || activeCompressions >= maxConcurrentCompressions) {
+    // A first page on loopback need not wait for the shared native gzip pool.
+    const sendColdHistoryDirectly = coldHistory && identityAllowed
+      && (localHistory || body.length <= COLD_HISTORY_IDENTITY_MAX_BYTES);
+    const compressionAtCapacity = activeCompressions >= maxConcurrentCompressions;
+    if (!identityAllowed && (!wantsGzip || compressionAtCapacity)) {
+      // No accepted body is available. Do not send identity or grow the gzip queue.
+      deliver(Buffer.alloc(0), false, wantsGzip ? 503 : 406);
+      return;
+    }
+    if (!wantsGzip || sendColdHistoryDirectly || compressionAtCapacity) {
       // HTTP permits an uncompressed representation even when gzip is accepted.
       // Do not queue more whole snapshot buffers behind the compression workers.
       deliver(body, false);
@@ -454,7 +491,8 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
       activeCompressions -= 1;
       compressionFinished?.(error ? "failed" : "succeeded");
       try {
-        deliver(error ? body : compressedBody, !error);
+        if (error && !identityAllowed) deliver(Buffer.alloc(0), false, 503);
+        else deliver(error ? body : compressedBody, !error);
       } catch {
         // The compression callback runs outside the route's synchronous catch.
         // A broken/disconnected socket must not take down the Hub process.
@@ -971,9 +1009,9 @@ export class MiniAppServer {
     return false;
   }
 
-  async #handle(request, response, transportReceivedAtMs = Date.now()) {
+  async #handle(request, response, transportReceivedAtMs, transportReceivedAtMonotonicMs) {
     const method = String(request.method ?? "GET").toUpperCase();
-    const url = new URL(request.url ?? "/", `http://${this.#host}`);
+    const url = new URL(request.url ?? "/", "http://localhost");
     if (this.#startupOnly) {
       const read = ["GET", "HEAD"].includes(method);
       const localSession = url.pathname === "/api/local-session";
@@ -984,9 +1022,9 @@ export class MiniAppServer {
       }
     }
     if (await this.#fileTransferRoutes.handlePublic(request, response, method, url)) return;
-    const readTiming = route => createHttpReadTiming({
+    const readTiming = (route, options = {}) => createHttpReadTiming({
       commandId: url.searchParams.get("clientTraceId"), route, response,
-      record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+      record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs, ...options,
     });
     const webviewCors = applyVscodeWebviewCors(
       request,
@@ -1119,9 +1157,19 @@ export class MiniAppServer {
         response.end("Method Not Allowed\n");
         return;
       }
+      const authorizationStartedAt = performance.now();
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
-      const timing = readTiming("snapshot");
+      const timing = readTiming("snapshot", {
+        receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+        requestMetrics: {
+          routeDispatchMs: authorizationStartedAt - transportReceivedAtMonotonicMs,
+          authorizationMs: performance.now() - authorizationStartedAt,
+        },
+      });
+      const wireRequestId = url.searchParams.get("clientHttpRequestId");
+      const traceHeaders = timing && CONTROL_COMMAND_ID_PATTERN.test(wireRequestId ?? "")
+        ? { "Server-Timing": `hub-snapshot;desc="${wireRequestId}"` } : {};
       if (!this.#controlHandler) {
         json(response, 503, { error: "Снимок Agent Hub недоступен." }, method);
         return;
@@ -1146,10 +1194,10 @@ export class MiniAppServer {
         const result = timing ? await timing.measure("http-snapshot-read", read) : await read();
         json(response, 200, result, method, {
           acceptEncoding: request.headers["accept-encoding"],
-          timing,
+          timing, headers: traceHeaders,
         });
       } catch (error) {
-        json(response, 400, { error: String(error?.message ?? error) }, method);
+        json(response, 400, { error: String(error?.message ?? error) }, method, { timing, headers: traceHeaders });
       }
       return;
     }
@@ -1239,8 +1287,10 @@ export class MiniAppServer {
         response.end("Method Not Allowed\n");
         return;
       }
+      const authorizationStartedAt = performance.now();
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
+      const authorizationMs = performance.now() - authorizationStartedAt;
       if (
         String(request.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase()
         !== "application/json"
@@ -1252,8 +1302,14 @@ export class MiniAppServer {
         json(response, 503, { error: "Управление Agent Hub недоступно." }, method);
         return;
       }
+      let timing = null;
+      let traceHeaders;
       try {
-        const body = await readJsonBody(request);
+        const requestMetrics = {
+          routeDispatchMs: authorizationStartedAt - transportReceivedAtMonotonicMs,
+          authorizationMs,
+        };
+        const body = await readJsonBody(request, MAX_CONTROL_REQUEST_BYTES, requestMetrics);
         const action = String(body.action ?? "").trim();
         if (!/^[a-z][a-z0-9-]{0,63}$/.test(action)) {
           throw new Error("Некорректная команда");
@@ -1266,24 +1322,55 @@ export class MiniAppServer {
         if (commandId && !CONTROL_COMMAND_ID_PATTERN.test(commandId)) {
           throw new Error("Некорректный идентификатор команды");
         }
+        const wireRequestId = typeof body.clientHttpRequestId === "string"
+          && CONTROL_COMMAND_ID_PATTERN.test(body.clientHttpRequestId) ? body.clientHttpRequestId : commandId;
+        const wireMetrics = wireRequestId ? { wireRequestId } : {};
+        timing = action === "task-history" ? createHttpReadTiming({
+          commandId: params.clientTraceId, route: action, response,
+          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs, requestMetrics: wireMetrics,
+        }) : null;
+        if (TRACED_CONTROL_ACTIONS.has(action)) {
+          const traceId = [
+            action === "send-message" ? params.clientUserMessageId : undefined,
+            params.clientTraceId, commandId,
+          ].find(id => typeof id === "string" && CONTROL_COMMAND_ID_PATTERN.test(id));
+          timing = createHttpReadTiming({
+            commandId: traceId, route: "control", response, record: this.#recordCommandTrace,
+            receivedAtMs: transportReceivedAtMs, receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+            requestMetrics: { action, ...requestMetrics, ...wireMetrics },
+          });
+        }
+        if (timing && wireRequestId) {
+          const metric = action === "task-history" ? "hub-history" : "hub-control";
+          traceHeaders = { "Server-Timing": `${metric};desc="${wireRequestId}"` };
+        }
+        const result = await this.#controlHandler({
+          action,
+          params,
+          context: {
+            ...authorization,
+            ...(commandId ? { commandId, transportReceivedAtMs } : {}),
+            ...(timing && TRACED_CONTROL_ACTIONS.has(action) && wireRequestId ? { traceWireId: wireRequestId } : {}),
+            ...(timing && action === "task-history" ? { historyTiming: timing } : {}),
+          },
+        });
         json(response, 200, {
           ok: true,
-          result: await this.#controlHandler({
-            action,
-            params,
-            context: {
-              ...authorization,
-              ...(commandId ? { commandId, transportReceivedAtMs } : {}),
-            },
-          }),
+          result,
           ...(commandId ? { receiptId: commandId } : {}),
         }, method, {
           acceptEncoding: request.headers["accept-encoding"],
+          timing, headers: traceHeaders,
+          coldHistory: action === "task-history" && params.coldHistory === true
+            && (params.limit === 30 || params.limit === 2) && params.before == null
+            && params.refreshSource !== true && !params.tracePage,
+          localHistory: action === "task-history" && loopbackRequest(request),
         });
       } catch (error) {
         const statusCode = Number(error?.statusCode) === 409 ? 409 : 400;
         if (statusCode !== 409) this.#reportUnexpected(error, "control");
-        json(response, statusCode, { ok: false, error: String(error?.message ?? error) }, method);
+        json(response, statusCode, { ok: false, error: String(error?.message ?? error) }, method,
+          { timing, headers: traceHeaders });
       }
       return;
     }
@@ -1391,17 +1478,33 @@ export class MiniAppServer {
       }
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
-      if (authorization.source !== "local-mini-app") {
+      const preview = url.searchParams.get("preview") === "image";
+      const webviewPreview = preview && authorization.source === "local-vscode-webview";
+      if (authorization.source !== "local-mini-app" && !webviewPreview) {
         json(response, 403, { error: "Локальные файлы Workspace доступны только локальному Agent Hub." }, method);
         return;
       }
       try {
         const file = await resolveWorkspaceFile(url.searchParams.get("path"));
-        await sendBoundedFile(response, file.target, file.bytes, file.type, method, {
-          "Content-Disposition": downloadDisposition(file.name),
-        });
+        const headers = { "Content-Disposition": downloadDisposition(file.name) };
+        if (!preview) {
+          await sendBoundedFile(response, file.target, file.bytes, file.type, method, headers);
+          return;
+        }
+
+        // Image documents can also be navigated to directly. Keep the image
+        // response sandboxed even when the source is an active SVG document.
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+        const extension = path.extname(file.name).toLowerCase();
+        const type = WORKSPACE_IMAGE_TYPES.get(extension) ?? STATIC_CONTENT_TYPES.get(extension) ?? file.type;
+        if (!type.startsWith("image/")) {
+          json(response, 415, { error: "Формат изображения не поддерживается" }, method);
+          return;
+        }
+        await sendBoundedFile(response, file.target, file.bytes, type, method, headers);
       } catch (error) {
-        json(response, 404, { error: String(error?.message ?? error) }, method);
+        if (response.headersSent) { response.destroy(error); return; }
+        json(response, 404, { error: preview ? "Изображение недоступно" : String(error?.message ?? error) }, method);
       }
       return;
     }
@@ -1939,6 +2042,11 @@ export class MiniAppServer {
       const styleNonce = url.pathname === "/" ? randomBytes(18).toString("base64") : "";
       const read = () => this.#staticBody(url.pathname, assetBundle, { nonce: styleNonce });
       const body = timing ? await timing.measure("http-asset-read", read) : await read();
+      const frameHeaders = url.pathname === "/visualization-frame.html" ? {
+        "Content-Security-Policy": loopbackRequest(request)
+          ? "frame-ancestors 'self' vscode-webview: vscode-file:"
+          : "frame-ancestors 'self'",
+      } : undefined;
       send(
         response,
         200,
@@ -1950,6 +2058,8 @@ export class MiniAppServer {
           immutable: descriptor.immutable || url.searchParams.has("v"),
           telegramRuntime,
           styleNonce,
+          externalImages: url.pathname === "/",
+          headers: frameHeaders,
         },
       );
     } catch (error) {
@@ -1970,7 +2080,8 @@ export class MiniAppServer {
     if (this.#runtimeConfigured) await this.#prepareAttachmentUploads();
     const server = createServer((request, response) => {
       const transportReceivedAtMs = Date.now();
-      const handling = this.#handle(request, response, transportReceivedAtMs).catch((error) => {
+      const transportReceivedAtMonotonicMs = performance.now();
+      const handling = this.#handle(request, response, transportReceivedAtMs, transportReceivedAtMonotonicMs).catch((error) => {
         this.#reportUnexpected(error, "request");
         if (!response.headersSent) {
           send(response, 500, "text/plain; charset=utf-8", `Mini App error: ${error.message}\n`);
