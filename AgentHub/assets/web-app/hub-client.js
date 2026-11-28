@@ -209,6 +209,8 @@ const completionOverlaysByTask = new Map();
 const completionBoundariesByTask = new Map();
 const queueActionsInFlight = new Set();
 const acknowledgedQueueRemovals = new Set();
+const answeredAsyncQuestions = new Set();
+const answeringAsyncQuestions = new Set();
 const optimisticQueueSteerIds = new Set();
 const optimisticDeferredClientUserMessageIds = new Set();
 const requestedContextCompactions = new Set();
@@ -2290,6 +2292,11 @@ async function controlTransport(action, params = {}, signal) {
 
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
 
+function projectedTaskApprovals(snapshot, task, serverSelected) {
+  return window.AgentHubApprovalForm.approvalsForTask(snapshot.pendingApprovals, task, { serverSelected })
+    .filter((approval) => !answeredAsyncQuestions.has(approval.id));
+}
+
 function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
   const id = taskId(task.provider, task.threadId, task.streamId);
   const streamId = String(task.streamId ?? "").trim()
@@ -2349,7 +2356,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     startedAt: running ? activeRunSubmissionTiming(task.run).startedAt : null,
     unread,
     interstreamRun: task.run?.interstreamOnly === true,
-    openQuestion: window.AgentHubApprovalForm.approvalsForTask(snapshot.pendingApprovals, task, { serverSelected })
+    openQuestion: projectedTaskApprovals(snapshot, task, serverSelected)
       .some(approval => approval.questions?.length && approval.state !== "dispatching"),
     running,
     selected: id === effectiveSelectedId,
@@ -3132,9 +3139,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     for (const id of focusedHistoryChanged) renderTaskMessages(id, { preserveScroll: true });
     for (const task of representativeTasks) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
-      agentHub.setApprovals(stableTaskId, window.AgentHubApprovalForm.approvalsForTask(
-        snapshot.pendingApprovals, task, { serverSelected: stableTaskId === serverSelectedId },
-      ));
+      agentHub.setApprovals(stableTaskId, projectedTaskApprovals(snapshot, task, stableTaskId === serverSelectedId));
     }
   });
   for (const { taskId, clientId, intakeId, started } of acceptedQueuePaints) {
@@ -5202,8 +5207,44 @@ agentHub.on("selection:set", async ({ key, value, mutationId = "" }) => {
   }
 });
 agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async () => {
-  await control("resolve-approval", { key: id, decision, ...(answers ? { answers } : {}) });
-  applySnapshot(await control("snapshot"));
+  const question = decision === "submit" && lastSnapshot?.pendingApprovals?.find((approval) => (
+    (approval.key ?? approval.id) === id && approval.kind === "async-user-input"
+  ));
+  if (question && (answeredAsyncQuestions.has(id) || answeringAsyncQuestions.has(id))) return;
+  if (question) answeringAsyncQuestions.add(id);
+  const traceId = commandTrace.currentId() || commandTrace.newId();
+  try {
+    const receipt = await control("resolve-approval", {
+      key: id, decision, clientTraceId: traceId, ...(answers ? { answers } : {}),
+    });
+    if (!question || receipt?.decision !== "submitted"
+      || receipt.clientUserMessageId !== "question-answer:" + id.slice("question:".length)
+      || !id.startsWith("question:")) {
+      applySnapshot(await control("snapshot"));
+      return;
+    }
+    const started = commandTrace.now();
+    answeredAsyncQuestions.add(id);
+    const task = snapshotTask(lastSnapshot, question.streamId);
+    if (task) {
+      const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
+      const approvals = projectedTaskApprovals(lastSnapshot, task, task.selected === true);
+      agentHub.setApprovals(stableTaskId, approvals);
+      agentHub.patchTask(stableTaskId, {
+        openQuestion: approvals.some((approval) => approval.questions?.length && approval.state !== "dispatching"),
+      });
+      commandTrace.afterPaint("ui-render", "approval-answer-paint", started, traceId,
+        { streamId: question.streamId }, () => ({
+          outcome: document.querySelector('[data-approvals] .approval[data-approval-id="' + CSS.escape(id) + '"]')
+            ? "failed" : "succeeded",
+        }), () => selectedTaskId === stableTaskId && document.documentElement.dataset.view === "chat");
+    }
+    // The exact durable ACK is authoritative for the question. The usual
+    // refresh can reconcile the rest of the Stream after the card closes.
+    void refresh();
+  } finally {
+    if (question) answeringAsyncQuestions.delete(id);
+  }
 }));
 agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () => {
   const displayId = String(id ?? "");

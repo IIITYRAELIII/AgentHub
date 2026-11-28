@@ -492,6 +492,10 @@ the same answer to the same destination. Rotation never silently changes a
 claimed destination. Closing a still-pending question is durable and sends no
 message; an ambiguous claimed answer cannot be dismissed as if unsent.
 These asynchronous cards do not use the blocking tool-approval RPC response.
+The browser closes the exact asynchronous card on the matching submitted
+receipt and reports the resulting paint under the resolve command ID. It can
+reconcile the broader snapshot in the background. A delayed snapshot cannot
+reopen a card already acknowledged in this document.
 
 The question answer uses ordinary durable intake with `followUpMode=steer`.
 While an eligible turn is active, it reaches that turn rather than waiting for
