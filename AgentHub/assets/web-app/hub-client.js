@@ -208,7 +208,7 @@ const liveCardsByTask = new Map();
 const completionOverlaysByTask = new Map();
 const completionBoundariesByTask = new Map();
 const queueActionsInFlight = new Set();
-const acknowledgedQueueCancels = new Set();
+const acknowledgedQueueRemovals = new Set();
 const optimisticQueueSteerIds = new Set();
 const optimisticDeferredClientUserMessageIds = new Set();
 const requestedContextCompactions = new Set();
@@ -964,6 +964,7 @@ function deferredEntriesForTask(snapshot, taskIdValue) {
     queuedCommandUsesQueue(item, snapshot?.messageReceipts)
     && !acceptedHistoryIds.has(String(item?.clientUserMessageId ?? item?.clientMessageId ?? "").trim())
     && !optimisticQueueSteerIds.has(String(item.id ?? ""))
+    && !acknowledgedQueueRemovals.has(String(item.id ?? ""))
     && (!item.provider || taskId(item.provider, item.threadId, item.streamId) === taskIdValue)
   ));
 }
@@ -978,7 +979,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
   return [...outgoingMessages(taskIdValue).values()]
     .filter((message) => (
       !acceptedHistoryIds.has(String(message?.clientUserMessageId ?? "").trim())
-      && !acknowledgedQueueCancels.has(String(message.itemId ?? "").trim())
+      && !acknowledgedQueueRemovals.has(String(message.queueAdmission?.id ?? message.itemId ?? "").trim())
       && !optimisticQueueSteerIds.has(String(message.queueAdmission?.id ?? ""))
       && (
         optimisticDeferredClientUserMessageIds.has(message.clientUserMessageId)
@@ -2928,16 +2929,16 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       appliedSnapshotGeneration += 1;
     }
     lastSnapshot = snapshot;
-    if (acknowledgedQueueCancels.size && Array.isArray(snapshot.deferredInputs)) {
+    if (acknowledgedQueueRemovals.size && Array.isArray(snapshot.deferredInputs)) {
       const currentQueueIds = new Set(snapshot.deferredInputs.map((item) => String(item.id ?? "").trim()));
       for (const receipt of snapshot.messageReceipts ?? []) {
         const id = String(receipt?.id ?? "").trim();
-        if (acknowledgedQueueCancels.has(id) && queueHistoryReceiptProjection(receipt).ownsDeferredQueue) {
+        if (acknowledgedQueueRemovals.has(id) && queueHistoryReceiptProjection(receipt).ownsDeferredQueue) {
           currentQueueIds.add(id);
         }
       }
-      for (const id of acknowledgedQueueCancels) {
-        if (!currentQueueIds.has(id)) acknowledgedQueueCancels.delete(id);
+      for (const id of acknowledgedQueueRemovals) {
+        if (!currentQueueIds.has(id)) acknowledgedQueueRemovals.delete(id);
       }
     }
     const representativeTasks = representativeSnapshotTasks(snapshot.tasks);
@@ -5224,7 +5225,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
   // A receipt-only card displays a local alias, which is never an RPC address.
   const addressedId = localAlias ? deferred?.itemId : deferred?.itemId ?? deferred?.id ?? id;
   const key = String(addressedId ?? "").trim();
-  if (!key || key.startsWith("local:") || queueActionsInFlight.has(key) || acknowledgedQueueCancels.has(key)) return;
+  if (!key || key.startsWith("local:") || queueActionsInFlight.has(key) || acknowledgedQueueRemovals.has(key)) return;
   queueActionsInFlight.add(key);
   try {
     const clientUserMessageId = String(deferred?.clientUserMessageId ?? "");
@@ -5237,7 +5238,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
       && (!clientUserMessageId || result.clientUserMessageId === clientUserMessageId);
     if (cancelled) {
       // A failed readback does not undo an exact positive acknowledgement.
-      acknowledgedQueueCancels.add(key);
+      acknowledgedQueueRemovals.add(key);
     }
     if (clientUserMessageId) {
       const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
@@ -5253,7 +5254,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
 }));
 async function runQueueAction(id, taskIdValue, operation) {
   const key = String(id ?? "").trim();
-  if (!key || queueActionsInFlight.has(key)) return null;
+  if (!key || queueActionsInFlight.has(key) || acknowledgedQueueRemovals.has(key)) return null;
   queueActionsInFlight.add(key);
   try {
     return await operation();
@@ -5277,9 +5278,9 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQ
   const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
     ?? [...(outgoingByTask.get(taskIdValue)?.values() ?? [])].find((item) => item.queueAdmission?.id === id);
   const clientUserMessageId = String(deferred?.clientUserMessageId ?? "").trim();
+  const deferredTaskId = deferred ? taskId(deferred.provider, deferred.threadId, deferred.streamId) : taskIdValue;
   optimisticQueueSteerIds.add(String(id ?? ""));
   if (clientUserMessageId) {
-    const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
     optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
     deferredClientUserMessageIds.delete(clientUserMessageId);
     patchOutgoing(deferredTaskId, clientUserMessageId, {
@@ -5289,25 +5290,39 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQ
     });
   }
   renderTaskQueue(taskIdValue);
+  let result;
   try {
-    const result = await control("deferred-input", { id, action: "steer" });
-    if (clientUserMessageId) {
-      const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
-      patchOutgoing(deferredTaskId, clientUserMessageId, {
-        turnId: String(result?.turnId ?? ""),
-        ...deliveryPatch("accepted"),
-      });
+    result = await control("deferred-input", { id, action: "steer",
+      ...(clientUserMessageId ? { clientUserMessageId } : {}) });
+    if (result?.accepted !== true || result.steered !== true
+      || (result.id != null && result.id !== id)
+      || (clientUserMessageId && result.clientUserMessageId !== clientUserMessageId)
+      || (deferred?.threadId && result.threadId !== deferred.threadId)) {
+      throw new Error(result?.message ?? "Перенос сообщения в текущий ход не подтверждён");
     }
-    agentHub.toast(result?.message ?? "Сообщение добавлено в текущий ход");
   } catch (error) {
     if (clientUserMessageId) {
-      const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
       optimisticDeferredClientUserMessageIds.add(clientUserMessageId);
       deferredClientUserMessageIds.add(clientUserMessageId);
       patchOutgoing(deferredTaskId, clientUserMessageId, deliveryPatch("queued"));
     }
     throw error;
   }
+  // A confirmed move retires this queue address even if snapshot readback fails.
+  acknowledgedQueueRemovals.add(id);
+  if (clientUserMessageId) {
+    const projection = queueHistoryReceiptProjection({ ...result, clientProjectionIntent: "conversation" });
+    patchOutgoing(deferredTaskId, clientUserMessageId, {
+      turnId: String(result.turnId ?? ""),
+      queueAdmission: null,
+      projectionAuthority: "canonical",
+      projectionState: projection.projectionState,
+      providerAccepted: projection.providerAccepted,
+      ...deliveryPatch(projection.deliveryState, projection),
+    });
+  }
+  renderTaskQueue(taskIdValue);
+  agentHub.toast(result.message ?? "Сообщение добавлено в текущий ход");
 })));
 async function composerAttachmentFromQueue(attachment) {
   const { blob, name, type } = await attachmentBlob(attachment);

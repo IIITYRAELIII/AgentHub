@@ -3,7 +3,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { createHash, randomUUID, webcrypto } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -142,4 +142,33 @@ test("one-part HTTP upload publishes once and resumes a lost receipt without ret
   });
   assert.equal(refused.status, 409);
   assert.deepEqual(await readFile(accepted.path), bytes);
+});
+
+test("one-part binds the digest of an empty multipart attempt before a failed staging write", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-upload-single-existing-"));
+  let service = new AttachmentUploadService({ attachmentDirectory: root });
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }); });
+  const user = "fixture";
+  const bytes = png().subarray(0, 256 * 1024);
+  const changed = Buffer.from(bytes);
+  changed[12] ^= 1;
+  const uploadId = randomUUID();
+  const metadata = { uploadId, name: "test.png", type: "image/png", size: bytes.length };
+  const stagingPath = path.join(root, ".uploads", sha(user), uploadId);
+
+  await service.begin(user, metadata);
+  await writeFile(stagingPath, "");
+  await assert.rejects(service.uploadSingle(user, metadata, bytes, sha(bytes)), { code: "EEXIST" });
+  await service.close();
+  await rm(stagingPath);
+  service = new AttachmentUploadService({ attachmentDirectory: root });
+
+  await assert.rejects(service.uploadSingle(user, metadata, changed, sha(changed)), { statusCode: 409 });
+  const ready = await service.uploadSingle(user, metadata, bytes, sha(bytes));
+  const readback = await service.status(user, uploadId);
+  assert.equal(readback.status, "ready");
+  assert.equal(readback.uploadId, uploadId);
+  assert.equal(readback.path, ready.path);
+  assert.equal(readback.sha256, sha(bytes));
+  assert.deepEqual(await readFile(readback.path), bytes);
 });

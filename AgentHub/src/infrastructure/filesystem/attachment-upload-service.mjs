@@ -226,6 +226,10 @@ export class AttachmentUploadService {
         || previous.received.some(part => part.index !== 0 || part.sha256 !== singleSha256 || part.size !== size))) {
         throw failure("Upload chunk conflict", 409);
       }
+      if (singleSha256 && previous.status === "uploading" && !previous.singleSha256 && !previous.received.length) {
+        previous.singleSha256 = singleSha256;
+        await this.#save(user, records);
+      }
       return { records, record: previous };
     }
     if (attemptedAtMs !== undefined && now >= attemptedAtMs + this.#limits.ttlMs) throw failure("Upload attempt expired", 410, "expired");
