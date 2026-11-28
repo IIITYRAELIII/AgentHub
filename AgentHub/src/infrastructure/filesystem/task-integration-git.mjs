@@ -1794,8 +1794,8 @@ export class TaskIntegrationGitService {
           && journal.manifestHash !== manifestHash) {
         throw Object.assign(new Error("A different native preparation remains unresolved"), { code: "AWAIT_PREPARATION_UNKNOWN" });
       }
-      const validate = async () => measureTaskOperation("native:promotion-authority", async () => {
-        if (typeof validateBeforeCommit === "function") await validateBeforeCommit();
+      const validate = async ({ applicationLast = false } = {}) => measureTaskOperation("native:promotion-authority", async () => {
+        if (!applicationLast && typeof validateBeforeCommit === "function") await validateBeforeCommit();
         await validatePreparationMain();
         const current = await primarySnapshot(initial.root);
         assertPrimarySnapshot(current, "native release promotion");
@@ -1829,6 +1829,7 @@ export class TaskIntegrationGitService {
             throw Object.assign(new Error("Original Await origin pin changed"), { code: "AWAIT_PREPARATION_UNKNOWN" });
           }
         }
+        if (applicationLast && typeof validateBeforeCommit === "function") await validateBeforeCommit({ final: true });
       });
       const checkoutTrees = new Map([[composition.head, composition.tree]]);
       const requireCheckout = async (head) => {
@@ -1844,9 +1845,13 @@ export class TaskIntegrationGitService {
           throw Object.assign(new Error("Native release checkout changed; foreign bytes retained"), { code: "AWAIT_PREPARATION_UNKNOWN" });
         }
       };
-      await validate();
       const reused = !preparedPromotion && checkpoint?.manifestHash === manifestHash
         && checkpoint?.preReleaseHead === composition.head;
+      const newOrdinaryPromotion = canWitness && !reused
+        && (!journal || ["completed", "rolled_back"].includes(journal.phase));
+      // A fetch only imports objects. Check the live inputs after it, just
+      // before creating the new journal and changing the checkout.
+      if (!newOrdinaryPromotion) await validate();
       if (reused) {
         if (await git(["rev-parse", `${branchRef}^{commit}`]) !== composition.head) throw new Error("Native candidate ref changed");
         await requireCheckout(composition.head);
@@ -1864,6 +1869,7 @@ export class TaskIntegrationGitService {
             }))?.toString("base64") ?? null,
           };
           await requireCheckout(before.head);
+          if (newOrdinaryPromotion) await validate();
           journal = { version: 1, policy: NATIVE_RELEASE_POLICY, phase: "prepared",
             manifestHash, target: composition.head, targetTree: composition.tree, before,
             ...(preflightRequestId || awaitOperationId
@@ -1884,7 +1890,7 @@ export class TaskIntegrationGitService {
           throw Object.assign(new Error("Native preparation ref state is unknown"), { code: "AWAIT_PREPARATION_UNKNOWN" });
         }
         await requireCheckout(head);
-        await validate();
+        if (!newOrdinaryPromotion) await validate();
         let promotionPhase = "checkout";
         try {
         // Git owns physical checkout and EOL. No reset, clean, force checkout,
@@ -1955,9 +1961,11 @@ export class TaskIntegrationGitService {
           if (preparedPromotion) await verifyPromotedCheckout();
         } } : {}),
       };
+      const finalInputsChecked = canWitness && typeof validateBeforeCommit === "function";
       try {
-        await validate();
+        if (!finalInputsChecked) await validate();
         await requireCheckout(composition.head);
+        if (finalInputsChecked) await validate({ applicationLast: true });
         if (preparedPromotion) await verifyPromotedCheckout();
         // Forward completion must not outlive unfinished native bookkeeping.
         // The same in-memory rollback boundary and lease remain live; on an
@@ -1966,7 +1974,7 @@ export class TaskIntegrationGitService {
           journal.phase = "completed";
           await writeJsonAtomic(journalFile, journal);
         }
-        if (commitPrepared) await commitPrepared(result);
+        if (commitPrepared) await commitPrepared(result, { finalInputsChecked });
       } catch (error) {
         if (AWAIT_UNKNOWN_OUTCOME_CODES.has(error?.code) || reused || preparedPromotion) throw error;
         try {
