@@ -356,7 +356,7 @@ export class TaskIntegrationService {
     const checkedPrimaries = new Set();
     for (const projectRoot of fallbackProjectRoots) {
       const primary = await this.measureOperation("release:primary-validation", async () => this.releaseGitWorkspaces.assertPrimaryInvariant(projectRoot, {
-        phase: "Await PreRelease rebuild",
+        phase: "Await PreRelease rebuild", includeDirty: false,
       }));
       fallbackRepositories.push(primary.projectRoot);
       checkedPrimaries.add(canonicalRoot(primary.projectRoot));
@@ -429,17 +429,19 @@ export class TaskIntegrationService {
     let committedResult;
     // Retain each repository's rollback boundary until every candidate and the
     // one Task status CAS succeed. All callers hold the Workspace Await lock.
-    const prepare = async (index) => {
+    const prepare = async (index, finalInputsChecked = false) => {
       if (index === selectedRepositories.length) {
-        await validatePlan();
-        await validateBases();
+        if (!finalInputsChecked) {
+          await validatePlan();
+          await validateBases();
+        }
         if (commitPrepared) committedResult = await commitPrepared(result());
         return;
       }
       const repository = selectedRepositories[index];
       if (!checkedPrimaries.has(canonicalRoot(repository.projectRoot))) {
         await this.measureOperation("release:primary-validation", async () => this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
-          phase: "Await PreRelease rebuild",
+          phase: "Await PreRelease rebuild", includeDirty: false,
         }));
       }
       const base = await this.taskGitWorkspaces.releaseBaseEvidence({
@@ -529,16 +531,19 @@ export class TaskIntegrationService {
         ...(!nativeAwaitRecovery && !localSource && !reviewed && selectedRepositories.length === 1
           && readAcceptedAwaitOutcome ? { readAcceptedAwaitOutcome } : {}),
 
-        validateBeforeCommit: async () => {
-          await validateAcceptanceInputs();
+        validateBeforeCommit: async ({ final = false } = {}) => {
+          if (final) {
+            await validatePlan();
+            await validateBases();
+          } else await validateAcceptanceInputs();
           await validateAwaitOriginal?.();
         },
-        ...((acceptingTask && !prospectiveOnly) ? { commitPrepared: async (prepared) => {
+        ...((acceptingTask && !prospectiveOnly) ? { commitPrepared: async (prepared, { finalInputsChecked = false } = {}) => {
           if (acceptingTask && localSource && typeof prepared.verifyNativeAwaitAuthority !== "function") {
             throw new Error("Native Await candidate authority recheck is unavailable");
           }
           releaseCandidates.push(prepared);
-          await prepare(index + 1);
+          await prepare(index + 1, finalInputsChecked && selectedRepositories.length === 1);
         } } : {}),
       }));
       if (!acceptingTask || prospectiveOnly) {
