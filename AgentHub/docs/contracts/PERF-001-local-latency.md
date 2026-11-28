@@ -1308,7 +1308,7 @@ is exclusive network time. A cold chat page requests up to 30 turns. The
 first page on loopback uses identity encoding when accepted. Remote first pages
 up to 128 KiB can also bypass the shared gzip pool. Older pages and trace
 pages retain negotiated compression. A latest history read, including a
-background refresh, and an interactive compact snapshot POST send their
+background refresh, and an interactive compact snapshot send their
 JSON directly on loopback when identity is accepted. These requests prefer
 gzip remotely and can send the same identity body if the compression
 callback is still pending after 250 ms. The compression slot remains held

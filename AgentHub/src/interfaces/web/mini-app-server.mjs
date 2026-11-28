@@ -1188,11 +1188,12 @@ export class MiniAppServer {
       try {
         const knownVersion = String(url.searchParams.get("knownVersion") ?? "").slice(0, 128);
         const boundedVersion = (name) => String(url.searchParams.get(name) ?? "").slice(0, 128);
+        const compactSnapshot = url.searchParams.get("compactSnapshot") === "1";
         const read = () => this.#controlHandler({
           action: "snapshot",
           params: {
             knownVersion,
-            compactSnapshot: url.searchParams.get("compactSnapshot") === "1",
+            compactSnapshot,
             snapshotProtocol: Math.min(4, Math.max(3, Number(url.searchParams.get("snapshotProtocol")) || 3)),
             conversationsVersion: boundedVersion("conversationsVersion"),
             workspacesVersion: boundedVersion("workspacesVersion"),
@@ -1206,6 +1207,8 @@ export class MiniAppServer {
         json(response, 200, result, method, {
           acceptEncoding: request.headers["accept-encoding"],
           timing, headers: traceHeaders,
+          interactive: compactSnapshot,
+          loopback: loopbackRequest(request),
         });
       } catch (error) {
         json(response, 400, { error: String(error?.message ?? error) }, method, { timing, headers: traceHeaders });

@@ -353,6 +353,19 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
       assert.equal(response.headers.get("content-encoding"), expected);
       assert.deepEqual((await response.json()).result, result);
     }
+    for (const [query, encoding, expected] of [
+      ["?compactSnapshot=1&snapshotProtocol=4", "gzip", null],
+      ["?compactSnapshot=1&snapshotProtocol=4", "gzip, identity;q=0", "gzip"],
+      ["", "gzip", "gzip"],
+    ]) {
+      const response = await fetch(address.url + "api/snapshot" + query, {
+        headers: { Authorization: `webview ${createLocalWebviewSession(secret).token}`,
+          "Accept-Encoding": encoding },
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-encoding"), expected);
+      assert.deepEqual(await response.json(), result);
+    }
   } finally { await server.close(); }
 });
 
