@@ -231,7 +231,7 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
     && event.stage === "native:prefix-reused")?.count, 2);
 });
 
-test("ordinary Await still refuses a changed publication at its final authority check", async t => {
+for (const changedAuthority of ["publication", "primary"]) test(`ordinary Await rolls back when ${changedAuthority} changes during its final plan`, async t => {
   const f = await fixture(t);
   const first = await f.testedTask("First", "first.txt", "first\n");
   const { candidate } = await acceptAndPrepare(f, first, "keep-first");
@@ -239,19 +239,24 @@ test("ordinary Await still refuses a changed publication at its final authority 
   const checkpoint = await readFile(checkpointFile);
   const next = await f.testedTask("Next", "next.txt", "next\n");
   const readPlan = f.releasePlanner.planAcceptance.bind(f.releasePlanner);
-  const published = f.publication.repositories[0];
+  const app = path.join(f.primary, "app.txt");
+  const changedContent = "primary changed during final plan\n";
   let changed = false;
   f.releasePlanner.planAcceptance = async (...args) => {
-    if (await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease") !== candidate.preReleaseHead) {
+    const result = await readPlan(...args);
+    if (!changed && await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease") !== candidate.preReleaseHead) {
       changed = true;
-      published.revision = "f".repeat(40);
+      if (changedAuthority === "primary") await writeFile(app, changedContent);
+      else f.publication.repositories[0].revision = "f".repeat(40);
     }
-    return readPlan(...args);
+    return result;
   };
   await assert.rejects(f.lifecycle.updateWorkflowStatus({
     taskId: next.id, status: "awaiting_implementation", operationId: "late-publication-change",
-  }), { code: "TASK_AWAIT_INTEGRATION_FAILED" });
+  }), error => error.code === "TASK_AWAIT_INTEGRATION_FAILED"
+    && (changedAuthority === "primary" ? /Registered primary changed/u : /published|publication/i).test(error.message));
   assert.equal(changed, true);
+  if (changedAuthority === "primary") assert.equal(await readFile(app, "utf8"), changedContent);
   assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
   assert.equal(f.taskBoard.lifecycleOutcome("late-publication-change"), null);
   assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
