@@ -7725,6 +7725,7 @@ html[data-surface="mobile"]
   pointer-events: none;
 }
 .chat-answer-list {
+  max-width: 100%;
   display: grid;
   justify-items: end;
   gap: 0.25rem;
@@ -7736,6 +7737,13 @@ html[data-surface="mobile"]
   position: static;
   flex-shrink: 0;
   pointer-events: auto;
+}
+.chat-answer-list [data-ready-turn] {
+  display: block;
+  max-width: min(32rem, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .chat-answer-list:empty { display: none; }
 

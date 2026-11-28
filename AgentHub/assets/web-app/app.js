@@ -4606,7 +4606,7 @@ function renderAnswerQueue(list, task) {
   const previous = answerQueueLists.get(list);
   const same = (answer, other) => answer.turnId === other?.turnId && answer.threadId === other.threadId
     && answer.provider === other.provider && answer.revision === other.revision
-    && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt;
+    && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt && answer.title === other.title;
   if (previous && previous.id === task?.id && previous.answers.length === answers.length
     && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
   answerQueueLists.set(list, { id: task?.id, answers });
@@ -4617,7 +4617,7 @@ function renderAnswerQueue(list, task) {
     const batch = answers.slice(count, count + 32);
     count += batch.length;
     list.append(...batch.map(final => {
-      const label = final.interstreamOnly ? "Межпоточный ответ" : "Ответ готов";
+      const label = final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
       const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
         title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
         "data-ready-turn": final.turnId });

@@ -960,7 +960,7 @@ provider, Thread or request identity.
 
 The snapshot exposes the latest final and chronological ready answers by
 `provider + threadId + turnId + revision`. Choosing a queued answer opens its exact
-card and sends `mark-task-read` for that entry. Choosing the current run opens
+card and sends `mark-task-read` for that entry. A direct answer button shows the first line of its answer as plain text, falling back to `Ответ готов` when no title is available. Inter-Stream entries retain `Межпоточный ответ`. Choosing the current run opens
 the tail and acknowledges the last answer observed at the click. The server compares
 the requested revision with the exact queue entry before advancing the account cursor;
 stale requests are rejected with the newer identity and retries are idempotent.

@@ -1,3 +1,4 @@
+import { readyAnswerTitle } from "../../application/turn-title.mjs";
 import { configureReadyAnswers, readyAnswerFields } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
@@ -91,6 +92,8 @@ export class TaskReadStateStore {
   #readyStatement;
   #readyWithPending;
   #answerRecord;
+  #answerTitleText;
+  #answerTitles = new Map();
   #terminalRevision;
   #dataDir;
   #now;
@@ -184,6 +187,20 @@ export class TaskReadStateStore {
       messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt };
   }
 
+  #indexedAnswerTitle(key) {
+    const address = [key.provider, key.threadId, key.turnId, key.terminalRevision];
+    const cacheKey = JSON.stringify(address);
+    if (this.#answerTitles.has(cacheKey)) return this.#answerTitles.get(cacheKey);
+    this.#answerTitleText ??= this.#database.prepare(`SELECT substr(json_extract(last_message_json,'$.text'),1,512) AS prefix
+      FROM provider_turn_terminals WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision=?`);
+    const row = this.#answerTitleText.get(...address);
+    if (!row) return "";
+    const title = readyAnswerTitle(row.prefix);
+    this.#answerTitles.set(cacheKey, title);
+    if (this.#answerTitles.size > 1024) this.#answerTitles.delete(this.#answerTitles.keys().next().value);
+    return title;
+  }
+
   readyAnswers(provider, threadId, cursor) {
     const indexed = `SELECT turn_id, revision, completed_ms, interstream, NULL AS last_message_json, NULL AS payload_json
       FROM ready_answer_index WHERE provider=$provider AND thread_id=$threadId AND completed_ms >= $at
@@ -207,10 +224,18 @@ export class TaskReadStateStore {
     const answers = [];
     for (const row of rows) {
       const key = { provider, threadId, turnId: row.turn_id, terminalRevision: row.revision };
+      const message = row.last_message_json ? JSON.parse(row.last_message_json) : null;
       const fields = row.completed_ms == null ? readyAnswerFields(this.#database, key,
-        JSON.parse(row.last_message_json), JSON.parse(row.payload_json)) : row;
-      if (fields) answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
-        completedAt: new Date(fields.completed_ms).toISOString(), ...(fields.interstream ? { interstreamOnly: true } : {}) });
+        message, JSON.parse(row.payload_json)) : row;
+      if (!fields) continue;
+      let title = "";
+      if (!fields.interstream) {
+        if (message) title = readyAnswerTitle(message.text);
+        else if (this.#readyWithPending) title = this.#indexedAnswerTitle(key);
+      }
+      answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
+        completedAt: new Date(fields.completed_ms).toISOString(), ...(title ? { title } : {}),
+        ...(fields.interstream ? { interstreamOnly: true } : {}) });
     }
     return answers;
   }
@@ -340,6 +365,8 @@ export class TaskReadStateStore {
     this.#readyStatement = null;
     this.#readyWithPending = null;
     this.#answerRecord = null;
+    this.#answerTitleText = null;
+    this.#answerTitles.clear();
     this.#terminalRevision = null;
   }
 }

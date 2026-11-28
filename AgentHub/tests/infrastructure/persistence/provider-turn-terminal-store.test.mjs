@@ -1365,7 +1365,7 @@ test("legacy sparse revision opens at its proven time before recovery and surviv
     const original = payload();
     const ready = () => reader.readyAnswers(prior.provider, prior.threadId, null);
     const expected = { provider: prior.provider, threadId: prior.threadId, turnId: prior.turnId,
-      revision: 2, completedAt: prior.completedAt };
+      revision: 2, completedAt: prior.completedAt, title: "Corrected" };
     assert.deepEqual(ready(), [expected]);
     assert.equal(reader.committedAnswer(prior).text, "Corrected");
     const claimed = await terminal.claim(corrected.outbox);
@@ -1379,6 +1379,7 @@ test("legacy sparse revision opens at its proven time before recovery and surviv
     const replacement = await terminal.commit({ ...prior, finalAnswer: "New revision" });
     assert.equal(await terminal.acknowledge(claimed), null);
     assert.equal(ready()[0].revision, replacement.terminal.terminalRevision);
+    assert.equal(ready()[0].title, "New revision");
     const undated = { ...prior, turnId: "no-time", completedAt: null };
     await terminal.commit(undated);
     assert.equal(reader.committedAnswer(undated), null);

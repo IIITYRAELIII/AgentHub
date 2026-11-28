@@ -1,3 +1,5 @@
+import { readyAnswerTitle } from "../../application/turn-title.mjs";
+
 function sameFinal(requested, final) {
   return final && String(requested?.provider ?? "").trim().toLowerCase() === final.provider
     && requested?.threadId === final.threadId && requested.turnId === final.turnId
@@ -68,6 +70,7 @@ export class DesktopReadModelService {
     const turnId = String(lastMessage?.turnId ?? "").trim();
     const completedAt = String(lastMessage?.updatedAt ?? "").trim();
     if (!provider || !threadId || !turnId || !completedAt) return null;
+    const title = lastMessage?.interstreamOnly ? "" : readyAnswerTitle(lastMessage?.text);
     const terminalRevision = Number(lastMessage?.terminalRevision);
     const revision = Number.isSafeInteger(terminalRevision) && terminalRevision > 0
       ? terminalRevision
@@ -78,6 +81,7 @@ export class DesktopReadModelService {
       turnId,
       revision,
       completedAt,
+      ...(title ? { title } : {}),
       ...(lastMessage?.interstreamOnly ? { interstreamOnly: true } : {}),
       ...(terminalRevision > 0 ? {} : { migrationGuard: "legacy-terminal-revision" }),
     };
@@ -125,6 +129,9 @@ export class DesktopReadModelService {
         if (!final) continue;
         const current = byTurn.get(final.turnId);
         if (!current || final.revision > current.revision) byTurn.set(final.turnId, final);
+        else if (final.revision === current.revision && final.title && !current.title && !current.interstreamOnly) {
+          byTurn.set(final.turnId, { ...current, title: final.title });
+        }
       }
       for (const final of byTurn.values()) {
         if (!isUnread(final)) byTurn.delete(final.turnId);
