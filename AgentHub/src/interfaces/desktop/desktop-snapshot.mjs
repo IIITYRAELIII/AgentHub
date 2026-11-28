@@ -105,6 +105,19 @@ function deferredMessageProjection(item, deferred, receipts) {
   };
 }
 
+function liveReceiptBody(receipt, display, identity, observedOrigin, sourceText) {
+  if (!display || receipt.result.displayTextKind !== "interstream-body") return null;
+  const origin = confirmedInterstreamOrigin("", {
+    origin: receiptUserOrigin(receipt, identity),
+    clientUserMessageId: identity.clientUserMessageId,
+  });
+  const compatible = origin && (!observedOrigin || sameInterstreamOrigin(origin, observedOrigin))
+    && (sourceText === display.text || confirmedInterstreamOrigin(sourceText, {
+      origin, clientUserMessageId: identity.clientUserMessageId,
+    }));
+  return { text: display.text, origin: compatible ? origin : null };
+}
+
 export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle = item?.taskTitle ?? null) {
   const waitProjection = deferredWaitProjection(item);
   return {
@@ -402,15 +415,18 @@ export function createDesktopSnapshotFactory({
 
   function desktopRunSnapshot(run, { compactSnapshot = false, operationKind = "" } = {}) {
     if (!run) return null;
-    const promptDisplay = receiptUserDisplay(receipts.forMessage?.(run), run)?.text ?? run.promptPreview;
-    const promptInterstream = trustedInterstreamMessageDetails(promptDisplay, {
+    const promptReceipt = receipts.forMessage?.(run);
+    const promptDisplay = receiptUserDisplay(promptReceipt, run);
+    const promptBody = liveReceiptBody(promptReceipt, promptDisplay, run, run.messageOrigin, run.promptPreview);
+    const promptText = promptDisplay?.text ?? run.promptPreview;
+    const promptIdentity = {
       origin: run.messageOrigin,
       clientUserMessageId: run.clientUserMessageId,
-    });
-    const promptOrigin = confirmedInterstreamOrigin(promptDisplay, {
-      origin: run.messageOrigin,
-      clientUserMessageId: run.clientUserMessageId,
-    });
+    };
+    const promptOrigin = promptBody ? promptBody.origin : confirmedInterstreamOrigin(promptText, promptIdentity);
+    const prompt = promptBody?.text ?? displayUserPrompt(
+      trustedInterstreamMessageDetails(promptText, promptIdentity)?.text ?? promptText,
+    );
     const responseItem = (Array.isArray(run.responseItems) ? run.responseItems : [])
       .find((item) => String(item?.id ?? "") === String(run.responseItemId ?? ""));
     const responseProjection = codexAssistantResponseProjection(
@@ -461,7 +477,7 @@ export function createDesktopSnapshotFactory({
       stage: String(run.progressStage ?? "Выполняется…"),
       ...(run.providerStart ? { providerStart: structuredClone(run.providerStart) } : {}),
       ...(isInterstreamOnlyTurn(run) ? { interstreamOnly: true } : {}),
-      prompt: displayUserPrompt(promptInterstream?.text ?? promptDisplay),
+      prompt,
       ...(promptOrigin ? {
         promptAuthor: interstreamOriginAuthor(promptOrigin),
         promptOrigin,
@@ -479,37 +495,31 @@ export function createDesktopSnapshotFactory({
             ?? "",
         ).trim();
         const displayIdentity = { provider: run.provider, threadId: run.threadId, clientUserMessageId };
-        const displayReceipt = role === "user" ? receipts.forMessage?.(displayIdentity) ?? turnReceipt : null;
+        const receipt = role === "user" && clientUserMessageId
+          ? receipts.forMessage?.(displayIdentity) ?? turnReceipt
+          : null;
         // The provider echo carries the origin only after the run enrichment
         // settles. Until then the exact receipt of this message is the
         // authoritative source, so the first frame already names its author and
         // renders the body instead of the raw transport envelope.
-        const directOrigin = message?.origin
-          ?? message?.messageOrigin
-          ?? (role === "user" ? receiptUserOrigin(displayReceipt, displayIdentity) : null);
+        const observedOrigin = message?.origin ?? message?.messageOrigin;
+        const directOrigin = observedOrigin ?? receiptUserOrigin(receipt, displayIdentity);
+        const display = receiptUserDisplay(receipt, displayIdentity);
+        const body = liveReceiptBody(receipt, display, displayIdentity, observedOrigin, rawText);
         const displayText = role === "user"
-          ? receiptUserDisplay(displayReceipt, displayIdentity)?.text
-            ?? userDisplayText(message.userDisplay, displayIdentity) ?? rawText
+          ? display?.text ?? userDisplayText(message.userDisplay, displayIdentity) ?? rawText
           : rawText;
-        const interstream = role === "user" ? trustedInterstreamMessageDetails(displayText, {
-          origin: directOrigin,
-          clientUserMessageId,
-        }) : null;
+        const interstream = role === "user" && !body
+          ? trustedInterstreamMessageDetails(displayText, { origin: directOrigin, clientUserMessageId })
+          : null;
         const origin = role === "user"
-          ? confirmedInterstreamOrigin(displayText, { origin: directOrigin, clientUserMessageId })
+          ? body ? body.origin : confirmedInterstreamOrigin(displayText, { origin: directOrigin, clientUserMessageId })
           : normalizeInterstreamOrigin(directOrigin);
         const text = role === "user"
-          ? displayUserPrompt(interstream?.text ?? displayText)
+          ? body?.text ?? displayUserPrompt(interstream?.text ?? displayText)
           : rawText.trim();
         const rootUserMessage = role === "user"
           && clientUserMessageId === String(run.clientUserMessageId ?? "").trim();
-        const receipt = role === "user" && clientUserMessageId
-          ? receipts.forMessage?.({
-            provider: run.provider,
-            threadId: run.threadId,
-            clientUserMessageId,
-          }) ?? turnReceipt
-          : null;
         const receiptAttachments = Array.isArray(receipt?.result?.attachments)
           ? receipt.result.attachments
           : [];

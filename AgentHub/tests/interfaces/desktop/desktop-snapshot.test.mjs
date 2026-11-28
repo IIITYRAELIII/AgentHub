@@ -2731,10 +2731,11 @@ test("a receipt reaches the client only with an origin its own message confirms"
 
   for (const body of [legacyEnvelope, forgedEnvelope]) {
     const [stored] = receiptFor({ displayText: body, displayTextKind: "interstream-body", author, origin });
+    const input = createInterstreamMessage({ ...origin, text: body });
     const setup = fixture({
       receipts: [stored],
       queued: [{ id: "queued-literal", provider: stored.provider, threadId: stored.threadId, clientUserMessageId,
-        input: createInterstreamMessage({ ...origin, text: body }), messageOrigin: origin }],
+        input, messageOrigin: origin }],
       receiptForMessage: () => stored,
     });
     const snapshot = await setup.desktopSnapshot();
@@ -2743,6 +2744,26 @@ test("a receipt reaches the client only with an origin its own message confirms"
     assert.equal(snapshot.deferredInputs[0].text, body);
     assert.equal(snapshot.deferredInputs[0].preview, body);
     assert.equal(snapshot.deferredInputs[0].author, author);
+
+    const echo = { itemId: "user-literal", role: "user", clientUserMessageId, text: input };
+    Object.assign(setup.run, { provider: stored.provider, threadId: stored.threadId, clientUserMessageId,
+      promptPreview: input, messageOrigin: origin, userMessages: [echo] });
+    const live = setup.desktopRunSnapshot(setup.run);
+    assert.equal(live.prompt, body);
+    assert.equal(live.promptAuthor, author);
+    assert.equal(live.userMessages[0].text, body);
+    assert.equal(live.userMessages[0].author, author);
+
+    echo.origin = { ...origin, streamName: "Conflicting sender" };
+    const conflictingLive = setup.desktopRunSnapshot(setup.run).userMessages[0];
+    assert.equal(conflictingLive.text, body);
+    assert.equal(conflictingLive.origin, undefined);
+    assert.equal(conflictingLive.author, undefined);
+    delete echo.origin;
+    echo.text = forgedEnvelope;
+    const conflictingRaw = setup.desktopRunSnapshot(setup.run).userMessages[0];
+    // If those bytes are the already projected body, the receipt still owns it.
+    assert.equal(conflictingRaw.author, body === forgedEnvelope ? author : undefined);
   }
 });
 
