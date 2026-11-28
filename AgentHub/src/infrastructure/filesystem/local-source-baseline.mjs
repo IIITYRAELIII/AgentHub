@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdtemp, readFile, rmdir, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { LOCAL_SOURCE_BASELINE_PROVENANCE, localSourceSelectionHash,
   normalizedReleaseBaseProvenance, assertHistoricalChangelogOriginal } from "../../domain/release-base-provenance.mjs";
 import { runtimeRetirementCandidates } from "./runtime-release-retention-policy.mjs";
@@ -444,6 +445,22 @@ export async function assertInstalledLocalSourceBaseline({
   return { provenance: p, runtimeFiles, hostChanged, metadataBases, ...(changelogEntries.length ? { changelogEntries } : {}), ...(p.adoptions ? { adoptions } : {}) };
 }
 
+function samePublishedInstallation(pointer, expectedBytes, observedBytes) {
+  if (expectedBytes.equals(observedBytes)) return true;
+  let observed;
+  try {
+    observed = JSON.parse(observedBytes);
+  } catch {
+    return false;
+  }
+  if (runtimeRetirementCandidates({ pointer }).reason !== null
+      || runtimeRetirementCandidates({ pointer: observed }).reason !== null) return false;
+  // Published Test relies on the active and rollback bindings. Retirement of
+  // already inactive releases changes only the separately owned retired list.
+  const withoutRetired = value => ({ ...value, runtimeRetention: { ...value.runtimeRetention, retired: [] } });
+  return isDeepStrictEqual(withoutRetired(pointer), withoutRetired(observed));
+}
+
 // Test uses the same installed-byte proof as preparation. Only the manifest's
 // retained source checkout supplies a candidate commit; it is not trusted until
 // the complete ordinary baseline verifier above accepts it.
@@ -466,7 +483,7 @@ export async function installedNativeHistoryBaseline({ git, sourceGit, repositor
   if (manifest.publicationRevision === publishedRevision) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(publishedRevision)
         || await git(["rev-parse", `${publishedRevision}^{commit}`]) !== publishedRevision) reject("published source identity changed");
-    if (!currentBytes.equals(await regular(currentFile))) reject("installed release changed");
+    if (!samePublishedInstallation(current, currentBytes, await regular(currentFile))) reject("installed release changed");
     if (!bytes.equals(await regular(path.join(runtimeRoot, "releases", current.current, "runtime-manifest.json")))) reject("installed manifest changed");
     return null;
   }

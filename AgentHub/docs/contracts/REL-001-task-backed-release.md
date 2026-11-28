@@ -97,6 +97,11 @@ files' identities and change metadata. A change invalidates the invocation's pro
 Immediately before each effect and terminal settlement it checks current dev state
 and physical ownership. Partial effects keep the original recovery identity.
 See ADR-HUB-569 for the one-proof boundary.
+For Test against the exact publication, an independent update of the installed
+pointer's retired-runtime list can coexist with the baseline proof when both
+retirement records are valid. The active and rollback selections and bindings,
+other pointer fields, and exact active manifest bytes still bind the proof.
+Retained-source history continues to require its original retirement evidence.
 Preview/confirmation uses existing Task CAS. Complete removes only the listed
 clean managed branches/worktrees after exact published result/current HEAD
 verification, then archives the card. Every present worktree must independently
