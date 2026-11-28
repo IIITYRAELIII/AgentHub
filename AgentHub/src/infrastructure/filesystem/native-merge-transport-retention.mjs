@@ -18,6 +18,23 @@ async function plain(target, directory = true) {
   return info;
 }
 
+// Reachability through Git does not prove that its object files are stored
+// locally. Inspect directory metadata only, without opening pack or loose data.
+async function assertPlainObjectStorage(gitDir) {
+  const pending = [path.join(gitDir, "objects")];
+  while (pending.length) {
+    const directory = pending.pop();
+    await plain(directory);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        pending.push(path.join(directory, entry.name));
+      } else if (!entry.isFile() || entry.isSymbolicLink()) {
+        throw new Error("orphan-transport-object-storage-redirected");
+      }
+    }
+  }
+}
+
 async function stateAt(root) {
   const file = path.join(root, "merge.json");
   const info = await plain(file, false);
@@ -153,6 +170,7 @@ export class NativeMergeTransportRetention {
             || (await stateAt(root)).hash !== stateHash || await lstat(repository).catch(absent)) {
           throw new Error("orphan-transport-custody-changed");
         }
+        await assertPlainObjectStorage(authority.gitDir);
         for (const relative of ["objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"]) {
           if (await lstat(path.join(authority.gitDir, relative)).catch(absent)) throw new Error("orphan-transport-history-borrowed");
         }
@@ -217,10 +235,10 @@ export class NativeMergeTransportRetention {
       const current = await this.#preview(owned);
       if (current.status !== "eligible") return current;
       if (JSON.stringify(current.binding) !== JSON.stringify(binding)) return retained("preview-changed");
-      await owned.assertCurrent();
       if (binding.orphan && !await bundleHeadsAnchored(owned.git, readBundleHeads(binding), {
         commitRoots: owned.commitRoots, additionalCommits: owned.captureInputs,
       })) return retained("bundle-roots-unanchored");
+      await owned.assertCurrent();
       if (!binding.orphan && binding.headsProof && !await this.#wideAnchored(owned, readBundleHeads(binding))) return retained("bundle-roots-unanchored");
       const before = await freeBytes(this.root);
       await this.deleteTransport(await realpath(owned.bundle), binding.file);

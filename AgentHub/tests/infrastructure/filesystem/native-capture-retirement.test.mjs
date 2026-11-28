@@ -183,6 +183,25 @@ test("an orphan bundle preserves private refs and unresolved native originals", 
   assert.ok((await lstat(found.bundle)).isFile());
 });
 
+test("an orphan bundle refuses packs redirected after a valid preview", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t, { selectedFiles: 1 });
+  const found = await orphanedBundle(f);
+  await git(f.source, ["repack", "-ad"]);
+  const preview = await f.nativeOwner.preview({ candidate: found.candidate });
+  assert.equal(preview.status, "eligible", JSON.stringify(preview));
+  const pack = path.join(f.source, ".git", "objects", "pack");
+  const exterior = path.join(f.root, "foreign-packs");
+  await rename(pack, exterior);
+  await assert.rejects(git(f.source, ["cat-file", "-e", f.state.identity.resultCommit + "^{commit}"]));
+  await symlink(exterior, pack, "junction");
+  await git(f.source, ["cat-file", "-e", f.state.identity.resultCommit + "^{commit}"]);
+
+  assert.equal((await f.nativeOwner.preview({ candidate: found.candidate })).status, "retained");
+  await assert.rejects(f.nativeOwner.prune({ candidate: found.candidate, binding: preview.binding }),
+    /orphan-transport-object-storage-redirected/u);
+  assert.ok((await lstat(found.bundle)).isFile());
+});
+
 async function admitBeforeArchiveFailure(f) {
   const preview = await f.owner.preview({ candidate: f.candidate });
   assert.equal(preview.status, "eligible", JSON.stringify(preview));
