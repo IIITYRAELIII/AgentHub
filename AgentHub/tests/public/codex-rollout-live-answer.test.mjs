@@ -400,7 +400,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     const card = page.locator("[data-chat-live]");
     const exchange = page.locator("[data-live-turn-layout] [data-turn-exchange]");
     await exchange.getByText(shared, { exact: true }).waitFor();
-    assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 1);
+    assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 0);
     assert.ok((await exchange.boundingBox()).x > (await card.boundingBox()).x);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
 
@@ -498,7 +498,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
           const following = await panel.locator('[data-turn-exchange-item="phase-part-one"]').boundingBox();
           assert.ok(actions.y + actions.height <= following.y, "input actions cannot cover the following answer");
         }
-        await saved.getByText("По ходу работы", { exact: true }).waitFor();
+        assert.equal(await panel.getByText("По ходу работы", { exact: true }).count(), 0);
         assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
         assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
         assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);
