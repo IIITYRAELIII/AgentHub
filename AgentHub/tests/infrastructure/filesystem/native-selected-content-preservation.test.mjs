@@ -103,6 +103,25 @@ test("ordinary selected replay refuses unbound publication ancestry", async t =>
   assert.equal(await gitAt(f.sourceRoot, ["rev-parse", "HEAD"]), f.moved);
 });
 
+test("a newer publication does not make an earlier release's content belong to a Task", async t => {
+  const f = await publishedReplayFixture(t);
+  await gitAt(f.sourceRoot, ["checkout", "--detach", f.published]);
+  await writeFile(path.join(f.sourceRoot, "new-release.txt"), "another publication\n");
+  const currentPublication = await commit(f.sourceRoot, "next publication on the release branch");
+  const value = await f.compose(currentPublication, f.tasks);
+  const expected = f.body({ published: true, moved: true, selected: true, mode: "current" });
+  assert.equal(await readFile(path.join(value.root, "selection.txt"), "utf8"), expected);
+  assert.match(await readFile(path.join(value.root, "new-release.txt"), "utf8"), /another publication/u);
+  const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: currentPublication, tasks: f.tasks };
+  await assertNativeMergedResults({ git: (args, options) => gitAt(value.root, args, options),
+    baseCommit: currentPublication, tasks: f.tasks, merges: value.merges, head: value.head, tree: value.tree, identity });
+  const lostGuardResult = await f.create("later Task drops the selected guard",
+    expected.replace("guard selected\n", "guard baseline\n"), f.selected);
+  const losingTasks = [f.tasks[0], { ...f.tasks[1], resultCommit: lostGuardResult }];
+  await assert.rejects(f.compose(currentPublication, losingTasks, {}, "lost-guard"),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+});
+
 test("published Test replay validates metadata and retains exact automatic selected content", async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.sourceRoot, "inherited.txt"), "header\n\nmiddle\n\nfooter\n");

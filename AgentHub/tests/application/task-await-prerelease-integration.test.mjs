@@ -213,6 +213,8 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
   assert.ok(first.proof.manifestHash);
   const second = await accept("second", "second.txt", "second-accepted");
   assert.ok(second.proof.manifestHash);
+  assert.equal(timings.filter(event => event.operationId === "second-accepted"
+    && event.stage === "native:promotion-authority" && event.phase === "end").length, 3);
   assert.equal(timings.find(event => event.operationId === "second-accepted"
     && event.stage === "native:accepted-prefix-size")?.count, 1);
   const read = f.taskBoard.lifecycleOutcome.bind(f.taskBoard);
@@ -227,6 +229,33 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
     && event.stage === "native:accepted-prefix-size"), false);
   assert.equal(timings.find(event => event.operationId === "third-accepted"
     && event.stage === "native:prefix-reused")?.count, 2);
+});
+
+test("ordinary Await still refuses a changed publication at its final authority check", async t => {
+  const f = await fixture(t);
+  const first = await f.testedTask("First", "first.txt", "first\n");
+  const { candidate } = await acceptAndPrepare(f, first, "keep-first");
+  const checkpointFile = path.join(path.dirname(candidate.releaseRoot), "checkpoint.json");
+  const checkpoint = await readFile(checkpointFile);
+  const next = await f.testedTask("Next", "next.txt", "next\n");
+  const readPlan = f.releasePlanner.planAcceptance.bind(f.releasePlanner);
+  const published = f.publication.repositories[0];
+  let changed = false;
+  f.releasePlanner.planAcceptance = async (...args) => {
+    if (await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease") !== candidate.preReleaseHead) {
+      changed = true;
+      published.revision = "f".repeat(40);
+    }
+    return readPlan(...args);
+  };
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({
+    taskId: next.id, status: "awaiting_implementation", operationId: "late-publication-change",
+  }), { code: "TASK_AWAIT_INTEGRATION_FAILED" });
+  assert.equal(changed, true);
+  assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
+  assert.equal(f.taskBoard.lifecycleOutcome("late-publication-change"), null);
+  assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
+  assert.deepEqual(await readFile(checkpointFile), checkpoint);
 });
 
 test("Await membership prepares the candidate and fences changed agreed-main evidence before acceptance", async (t) => {

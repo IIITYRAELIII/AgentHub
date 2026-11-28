@@ -822,15 +822,17 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
   }
   for (const [index, task] of tasks.entries()) {
     let replayBase = publishedBase || task.baseCommit || baseCommit;
-    // The captured composition already owns its complete baseline tree. If
-    // that exact baseline lies inside this selected history, replay only the
-    // remaining delta rather than reinserting inherited code at an old site.
-    // No remote/ref lookup or path exemption supplies this ancestry evidence;
-    // ordinary Test's separately bound published base keeps its own policy.
-    if (capturedComposition && !publishedBase && replayBase !== baseCommit
-        && await maybe(git, ["merge-base", "--is-ancestor", replayBase, baseCommit]) !== null
-        && await maybe(git, ["merge-base", "--is-ancestor", baseCommit, task.resultCommit]) !== null) {
-      replayBase = baseCommit;
+    // Descendants of the same published tree can have inherited content even
+    // after the publication advances on a separate branch. Use the common
+    // history of the captured base and result, never the later candidate,
+    // whose ancestry already includes every selected result.
+    if (capturedComposition && !publishedBase && replayBase !== baseCommit) {
+      const commonBase = String(await git(["merge-base", "--all", baseCommit, task.resultCommit],
+        { acceptableExitCodes: [1] }));
+      if (/^[a-f0-9]{40}$/u.test(commonBase) && commonBase !== task.resultCommit
+          && await maybe(git, ["merge-base", "--is-ancestor", replayBase, commonBase]) !== null) {
+        replayBase = commonBase;
+      }
     }
     const replayBefore = virtualReplay ? baseCommit : head;
     const replay = String(await git(["merge-tree", "--write-tree", "--name-only", "-z",
