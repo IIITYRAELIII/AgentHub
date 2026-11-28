@@ -127,7 +127,7 @@ async function dirtyState(root) {
   };
 }
 
-async function primarySnapshot(projectRoot) {
+async function primarySnapshot(projectRoot, { includeDirty = true } = {}) {
   const { root, commonDir } = await measureTaskOperation("release:primary-root", () => repositoryDirectories(projectRoot), { detail: true });
   const [revisions, worktrees, dirty] = await Promise.all([
     // --not marks main independently of HEAD, including when main is absent.
@@ -135,7 +135,7 @@ async function primarySnapshot(projectRoot) {
     measureTaskOperation("release:primary-revisions", () => runGit(["rev-parse", "--revs-only", "HEAD^{commit}", "--not",
       "refs/heads/main^{commit}", "--not", "--symbolic-full-name", "HEAD"], { cwd: root }), { detail: true }),
     measureTaskOperation("release:primary-worktrees", () => runGit(["worktree", "list", "--porcelain"], { cwd: root }), { detail: true }),
-    measureTaskOperation("release:primary-dirty", () => dirtyState(root), { detail: true }),
+    includeDirty ? measureTaskOperation("release:primary-dirty", () => dirtyState(root), { detail: true }) : null,
   ]);
   const fields = revisions.split("\n");
   const headCommit = fields.shift();
@@ -434,9 +434,11 @@ function publicPrimaryEvidence(snapshot) {
     branch: snapshot.branchRef,
     headCommit: snapshot.headCommit,
     mainCommit: snapshot.mainCommit,
-    dirtyFingerprint: snapshot.dirty.fingerprint,
-    indexFingerprint: snapshot.dirty.indexFingerprint,
-    dirtyPaths: snapshot.dirty.files.map((item) => item.path),
+    ...(snapshot.dirty ? {
+      dirtyFingerprint: snapshot.dirty.fingerprint,
+      indexFingerprint: snapshot.dirty.indexFingerprint,
+      dirtyPaths: snapshot.dirty.files.map((item) => item.path),
+    } : {}),
     legacyLinkedHolders: snapshot.legacyLinkedHolders,
   };
 }
@@ -515,9 +517,9 @@ export class TaskIntegrationGitService {
     assertContourGitAvailable(this.#contourExternalEffects, "release-git", operation);
   }
 
-  async assertPrimaryInvariant(projectRoot, { phase = "release" } = {}) {
+  async assertPrimaryInvariant(projectRoot, { phase = "release", includeDirty = true } = {}) {
     this.#assertAvailable("assertPrimaryInvariant");
-    const snapshot = await primarySnapshot(projectRoot);
+    const snapshot = await primarySnapshot(projectRoot, { includeDirty });
     assertPrimarySnapshot(snapshot, phase);
     return publicPrimaryEvidence(snapshot);
   }
@@ -942,7 +944,7 @@ export class TaskIntegrationGitService {
   async deriveInstalledLocalSourceBaselineForSelection({ projectRoot, planRevision, tasks,
     publishedRevision, adoptions = [], retainProof = false } = {}) {
     this.#assertAvailable("deriveInstalledLocalSourceBaselineForSelection");
-    const initial = await primarySnapshot(projectRoot);
+    const initial = await primarySnapshot(projectRoot, { includeDirty: false });
     this.#assertAvailable("assertPrimaryInvariant");
     assertPrimarySnapshot(initial, "ordinary Await installed source binding");
     if (publishedRevision !== await durablePublishedRevision(this.#environment, initial.root)) {
@@ -1323,13 +1325,18 @@ export class TaskIntegrationGitService {
       throw new Error("Isolated original preparation still owns this candidate");
     }
     const revision = String(planRevision ?? "").trim();
-    const initial = await primarySnapshot(projectRoot);
-    assertPrimarySnapshot(initial, "native release preparation");
     const baseCommit = String(approvedBaseCommit ?? "").trim();
     const localSource = baseProvenance?.kind === LOCAL_SOURCE_BASELINE_PROVENANCE
       ? normalizedBaseProvenance(baseProvenance, baseCommit) : null;
     const nativeSource = baseProvenance?.kind === NATIVE_MAIN_PROVENANCE
       ? normalizedBaseProvenance(baseProvenance, baseCommit) : null;
+    // An ordinary Await only uses committed objects from the primary.
+    const ordinaryAwait = awaitOperationId && commitPrepared && !preflightRequestId
+      && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard && !localSource
+      && !nativeSource?.approvedLocalMainCommit && !nativeSource?.approvedOriginMainCommit;
+    const primaryOptions = { includeDirty: !ordinaryAwait };
+    const initial = await primarySnapshot(projectRoot, primaryOptions);
+    assertPrimarySnapshot(initial, "native release preparation");
     if (!revision || !/^[a-f0-9]{40}$/u.test(baseCommit)
         || ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) !== initial.mainCommit) {
       throw new Error("native release requires the exact agreed local main and plan revision");
@@ -1797,12 +1804,12 @@ export class TaskIntegrationGitService {
       const validate = async ({ final = false } = {}) => measureTaskOperation("native:promotion-authority", async () => {
         if (typeof validateBeforeCommit === "function") await validateBeforeCommit({ final });
         await validatePreparationMain();
-        const current = await primarySnapshot(initial.root);
+        const current = await primarySnapshot(initial.root, primaryOptions);
         assertPrimarySnapshot(current, "native release promotion");
         if (current.mainCommit !== ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) || current.headCommit !== initial.headCommit
             || current.branchRef !== initial.branchRef
-            || current.dirty.indexFingerprint !== initial.dirty.indexFingerprint
-            || current.dirty.fingerprint !== initial.dirty.fingerprint) {
+            || (!ordinaryAwait && (current.dirty.indexFingerprint !== initial.dirty.indexFingerprint
+              || current.dirty.fingerprint !== initial.dirty.fingerprint))) {
           throw new Error("Registered primary changed during native release preparation");
         }
         if (!localSource && (provenance?.approvedLocalMainCommit || provenance?.approvedOriginMainCommit)) {
@@ -1962,9 +1969,8 @@ export class TaskIntegrationGitService {
       };
       const finalInputsChecked = canWitness && typeof validateBeforeCommit === "function";
       try {
-        if (!finalInputsChecked) await validate();
+        await validate({ final: finalInputsChecked });
         await requireCheckout(composition.head);
-        if (finalInputsChecked) await validate({ final: true });
         if (preparedPromotion) await verifyPromotedCheckout();
         // Forward completion must not outlive unfinished native bookkeeping.
         // The same in-memory rollback boundary and lease remain live; on an

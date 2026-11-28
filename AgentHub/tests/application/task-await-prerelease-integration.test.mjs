@@ -231,36 +231,61 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
     && event.stage === "native:prefix-reused")?.count, 2);
 });
 
-for (const changedAuthority of ["publication", "primary"]) test(`ordinary Await rolls back when ${changedAuthority} changes during its final plan`, async t => {
-  const f = await fixture(t);
+for (const changedAuthority of ["publication", "primary", "PreRelease"]) test(`ordinary Await handles a change to ${changedAuthority} during its final plan`, async t => {
+  const timings = [];
+  const f = await fixture(t, { recordTiming: event => timings.push(event) });
   const first = await f.testedTask("First", "first.txt", "first\n");
   const { candidate } = await acceptAndPrepare(f, first, "keep-first");
   const checkpointFile = path.join(path.dirname(candidate.releaseRoot), "checkpoint.json");
   const checkpoint = await readFile(checkpointFile);
   const next = await f.testedTask("Next", "next.txt", "next\n");
   const readPlan = f.releasePlanner.planAcceptance.bind(f.releasePlanner);
-  const app = path.join(f.primary, "app.txt");
-  const changedContent = "primary changed during final plan\n";
+  const newPublication = f.taskBoard.task(first.id).gitReferences[0].resultCommit;
+  const app = path.join(changedAuthority === "PreRelease" ? candidate.releaseRoot : f.primary, "app.txt");
+  const changedContent = `${changedAuthority} changed during final plan\n`;
+  const operationId = `late-${changedAuthority}-change`;
+  let preparedHead;
   let changed = false;
   f.releasePlanner.planAcceptance = async (...args) => {
     const result = await readPlan(...args);
-    if (!changed && await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease") !== candidate.preReleaseHead) {
+    const head = await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease");
+    if (!changed && head !== candidate.preReleaseHead) {
       changed = true;
-      if (changedAuthority === "primary") await writeFile(app, changedContent);
-      else f.publication.repositories[0].revision = "f".repeat(40);
+      preparedHead = head;
+      if (changedAuthority === "publication") f.publication.repositories[0].revision = newPublication;
+      else {
+        await writeFile(app, changedContent);
+        if (changedAuthority === "primary") await git(f.primary, "add", "--", "app.txt");
+      }
     }
     return result;
   };
-  await assert.rejects(f.lifecycle.updateWorkflowStatus({
-    taskId: next.id, status: "awaiting_implementation", operationId: "late-publication-change",
-  }), error => error.code === "TASK_AWAIT_INTEGRATION_FAILED"
-    && (changedAuthority === "primary" ? /Registered primary changed/u : /published|publication/i).test(error.message));
+  const acceptance = f.lifecycle.updateWorkflowStatus({
+    taskId: next.id, status: "awaiting_implementation", operationId,
+  });
+  if (changedAuthority === "primary") {
+    await acceptance;
+    assert.equal(changed, true);
+    assert.equal(f.taskBoard.task(next.id).workflowStatus, "awaiting_implementation");
+    assert.equal(await readFile(app, "utf8"), changedContent);
+    assert.equal(await git(f.primary, "show", ":app.txt"), changedContent.trim());
+    assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:app.txt"), "main");
+    assert.equal(timings.some(event => event.operationId === operationId && event.stage === "release:primary-dirty"), false);
+    return;
+  }
+  if (changedAuthority === "PreRelease") {
+    await assert.rejects(acceptance, { code: "AWAIT_PREPARATION_UNKNOWN", message: /Native release checkout changed/u });
+    assert.equal(await readFile(app, "utf8"), changedContent);
+    assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), preparedHead);
+    assert.equal(JSON.parse(await readFile(checkpointFile, "utf8")).preReleaseHead, preparedHead);
+  } else {
+    await assert.rejects(acceptance, { code: "TASK_AWAIT_INTEGRATION_FAILED", message: /accepted release base changed/u });
+    assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
+    assert.deepEqual(await readFile(checkpointFile), checkpoint);
+  }
   assert.equal(changed, true);
-  if (changedAuthority === "primary") assert.equal(await readFile(app, "utf8"), changedContent);
   assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
-  assert.equal(f.taskBoard.lifecycleOutcome("late-publication-change"), null);
-  assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
-  assert.deepEqual(await readFile(checkpointFile), checkpoint);
+  assert.equal(f.taskBoard.lifecycleOutcome(operationId), null);
 });
 
 test("Await membership prepares the candidate and fences changed agreed-main evidence before acceptance", async (t) => {
