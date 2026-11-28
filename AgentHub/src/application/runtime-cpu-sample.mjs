@@ -78,15 +78,18 @@ export function createRuntimeCpuSample({ trace, instanceId, createSession = () =
       observedAtMs: clock(), monotonicDurationMs: duration, metadata })?.catch?.(() => {}); } catch { /* Diagnostics never own work. */ }
   }
   return {
-    start({ eventLoopDelayP95Ms } = {}) {
-      // A single sample of an actually slow process. No second loop monitor or
-      // new timer-based polling lane; the existing health sampler calls here.
-      if (attempted || !(eventLoopDelayP95Ms >= 2000)) return active;
+    start({ eventLoopDelayP95Ms, intervalOverrunMs, windowStartedAtMs, windowEndedAtMs } = {}) {
+      const lateInterval = Number.isFinite(intervalOverrunMs) && intervalOverrunMs >= 2000
+        && Number.isSafeInteger(windowStartedAtMs) && windowStartedAtMs >= 0
+        && Number.isSafeInteger(windowEndedAtMs) && windowEndedAtMs >= windowStartedAtMs;
+      // Start at most one bounded profile, after a missed health interval or sustained delay.
+      if (attempted || !(eventLoopDelayP95Ms >= 2000 || lateInterval)) return active;
       attempted = true;
       const startedAtMs = clock(), started = monotonicClock();
       const operationSpanId = `cpu:${instanceId}`;
       const common = { operationSpanId, startedAtMs, targetDurationMs: durationMs,
-        samplingIntervalUs: 10_000, eventLoopDelayP95Ms };
+        samplingIntervalUs: 10_000, eventLoopDelayP95Ms,
+        ...(lateInterval ? { intervalOverrunMs, windowStartedAtMs, windowEndedAtMs } : {}) };
       record("runtime-cpu-sample", "started", common);
       let resolve;
       active = new Promise(done => { resolve = done; });

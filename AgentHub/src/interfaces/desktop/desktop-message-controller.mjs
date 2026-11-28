@@ -48,11 +48,12 @@ export function createDesktopMessageController({
     if (!clientUserMessageId) throw new Error("Сообщение не содержит идентификатор доставки");
     const transport = String(context?.source ?? "desktop-control").trim().toLowerCase()
       || "desktop-control";
-    const preparation = commandTrace?.startBestEffortSpan?.({
+    const traceInput = {
       commandId: clientUserMessageId,
-      stage: "attachment-preparation",
       transport,
-    });
+      metadata: context?.traceWireId ? { wireRequestId: context.traceWireId } : {},
+    };
+    const preparation = commandTrace?.startBestEffortSpan?.({ ...traceInput, stage: "attachment-preparation" });
     let target;
     try {
       target = await resolveTarget(params, context);
@@ -225,6 +226,10 @@ export function createDesktopMessageController({
       const submit = usesDurableIntake
         ? runCoordinator.acceptClientInput.bind(runCoordinator)
         : runCoordinator.submitClientInput.bind(runCoordinator);
+      const submission = commandTrace?.startBestEffortSpan?.({
+        ...traceInput, stage: "message-submit-return", recordStarted: true,
+        metadata: { ...traceInput.metadata, durableIntake: usesDurableIntake },
+      });
       let result;
       try {
         result = await submit({
@@ -235,7 +240,9 @@ export function createDesktopMessageController({
           clientProjectionIntent,
           followUpMode,
         });
+        submission?.finish({ outcome: "succeeded" });
       } catch (error) {
+        submission?.finish({ outcome: "failed" });
         receipts.updateResult(receiptIdentity, {
           accepted: false,
           pending: false,
@@ -257,6 +264,7 @@ export function createDesktopMessageController({
       if (clientProjectionIntent) storedResult.clientProjectionIntent = clientProjectionIntent;
       if (messageAttachments.length) storedResult.attachments = messageAttachments;
       receipts.updateResult(receiptIdentity, storedResult);
+      commandTrace?.recordBestEffort?.({ ...traceInput, stage: "message-receipt-projection", outcome: "succeeded" });
       if (composerTransfer) {
         const consumed = await composerTransfers.consume(composerTransfer, { clientUserMessageId });
         if (!consumed) {

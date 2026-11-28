@@ -2,19 +2,21 @@ import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
-const ROUTES = new Set(["snapshot", "health", "static", "task-history"]);
+const ROUTES = new Set(["snapshot", "health", "static", "task-history", "control"]);
 
 // Opt-in, content-free request timing through the existing trace worker. The
 // original client ID is diagnostic only and never becomes mutation authority.
 export function createHttpReadTiming({ commandId, route, response, record,
-  receivedAtMs = Date.now(), now = () => performance.now(), clock = Date.now,
+  receivedAtMs = Date.now(), receivedAtMonotonicMs, requestMetrics = {},
+  now = () => performance.now(), clock = Date.now,
   cpu = () => process.threadCpuUsage?.(), loop = () => performance.eventLoopUtilization() } = {}) {
   if (!ID.test(String(commandId ?? "")) || !ROUTES.has(route) || typeof record !== "function") return null;
-  const started = now(), operationSpanId = randomUUID();
+  const started = receivedAtMonotonicMs ?? now(), operationSpanId = randomUUID();
+  const boundaryStage = route === "control" ? "http-control" : "http-read";
   let ended = false;
   let write = null;
-  const emit = (stage, outcome, start, metadata, duration = 0) => {
-    try { record({ commandId, stage, outcome, transport: "http", observedAtMs: clock(),
+  const emit = (stage, outcome, start, metadata, duration = 0, observedAtMs = clock()) => {
+    try { record({ commandId, stage, outcome, transport: "http", observedAtMs,
       monotonicDurationMs: duration, metadata: { route, operationSpanId, startedAtMs: start, ...metadata } })?.catch?.(() => {}); }
     catch { /* Diagnostics cannot reject an HTTP request. */ }
   };
@@ -29,26 +31,31 @@ export function createHttpReadTiming({ commandId, route, response, record,
       ...(before.loop && after.loop ? { loopActiveWindowMs: Math.max(0, after.loop.active - before.loop.active),
         loopIdleWindowMs: Math.max(0, after.loop.idle - before.loop.idle) } : {}) };
   };
-  emit("http-read", "started", receivedAtMs, {});
-  const finish = () => {
+  emit(boundaryStage, "started", receivedAtMs, requestMetrics, 0,
+    receivedAtMonotonicMs === undefined ? clock() : receivedAtMs);
+  const finish = (observedAfterClose = false) => {
     if (ended) return;
     ended = true;
     const completed = response.writableFinished;
     const outcome = completed && response.statusCode < 400 ? "succeeded" : "failed";
-    const details = { ...write?.metadata, statusCode: response.statusCode,
-      ...(!completed ? { failureKind: "aborted" } : {}) };
+    const details = { ...requestMetrics, ...write?.metadata, statusCode: response.statusCode,
+      ...(!completed ? { failureKind: "aborted", ...(observedAfterClose ? { observedAfterClose: true } : {}) } : {}) };
     if (write) {
       emit("http-response-write", outcome, write.at, details, Math.max(0, now() - write.started));
     }
-    emit("http-read", outcome, receivedAtMs, details, Math.max(0, now() - started));
+    emit(boundaryStage, outcome, receivedAtMs, details, Math.max(0, now() - started));
   };
-  response.once("finish", finish);
-  response.once("close", finish);
-  response.setHeader("X-Agent-Hub-Trace-Id", commandId);
+  if (response.destroyed || response.writableFinished) {
+    finish(true);
+  } else {
+    response.once("finish", finish);
+    response.once("close", finish);
+    response.setHeader("X-Agent-Hub-Trace-Id", commandId);
+  }
   return {
     commandId,
     responseBody(metadata) {
-      if (route !== "task-history") return;
+      if (ended || (route !== "task-history" && route !== "control" && route !== "snapshot")) return;
       write = { metadata, started: now(), at: clock() };
       emit("http-response-write", "started", write.at, metadata);
     },

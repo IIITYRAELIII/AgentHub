@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { planTurnDurationRecovery } from "../domain/turn-duration-recovery.mjs";
 import { planTurnCompletionRecovery } from "../domain/turn-completion-time.mjs";
 
@@ -127,6 +128,7 @@ export class WorkLogUsageStore {
   #logger;
   #journalProjections = new Map();
   #accountResolutions = new Map();
+  #traceService = null;
 
   constructor({
     repository,
@@ -194,6 +196,46 @@ export class WorkLogUsageStore {
 
   setUsageSyncDeviceLabel(value) {
     this.#usageSyncDeviceLabel = String(value ?? "").trim();
+  }
+
+  setTraceService(traceService) {
+    this.#traceService = traceService;
+  }
+
+  #startJournalSpan(commandId, stage, metadata) {
+    if (!commandId) return null;
+    try {
+      return this.#traceService?.startBestEffortSpan?.({
+        commandId, stage, transport: "server-runtime", metadata,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  #finishJournalSpan(span, result) {
+    try { span?.finish(result)?.catch?.(() => {}); }
+    catch { /* Diagnostics are independent of repository results. */ }
+  }
+
+  async #repositoryBarrier(commandId, action, independent = false) {
+    const span = this.#startJournalSpan(commandId, "journal-repository-barrier", { action });
+    const timing = span ? {} : null;
+    let outcome = "failed";
+    try {
+      if (independent && typeof this.#repository.prepareIndependentRead === "function") {
+        await this.#repository.prepareIndependentRead(timing);
+      } else {
+        await this.#repository.enqueue(() => undefined, { load: false, pointRead: true, timing });
+      }
+      outcome = "succeeded";
+    } finally {
+      if (timing?.repositoryFinishedAt !== undefined) {
+        timing.callerResumeMs = performance.now() - timing.repositoryFinishedAt;
+        delete timing.repositoryFinishedAt;
+      }
+      this.#finishJournalSpan(span, { outcome, metadata: timing });
+    }
   }
 
   #save(options) {
@@ -903,8 +945,9 @@ export class WorkLogUsageStore {
     if (typeof this.#usageSyncStore?.readTestContourJournalPage !== "function") {
       throw new Error("Test Contour import requires the existing usage worker");
     }
-    // Release the repository barrier before requesting its worker.
-    await this.#repository.enqueue(() => {}, { load: false, pointRead: true });
+    // Initialize the durable read once. The worker compares committed snapshots;
+    // import and checkpoint acknowledgement still go through the mutation owner.
+    await this.#repositoryBarrier(options?.operationId, "contour-read", true);
     return this.#usageSyncStore.readTestContourJournalPage(options);
   }
 
@@ -1051,7 +1094,11 @@ export class WorkLogUsageStore {
     if (!lane.trailing) {
       let settle;
       const promise = new Promise((resolve, reject) => { settle = { resolve, reject }; });
-      lane.trailing = { promise, settle, scope };
+      lane.trailing = { promise, settle, scope, start: Promise.withResolvers() };
+    }
+    const span = this.#startJournalSpan(scope.traceCommandId, "journal-projection-coalesce", {});
+    if (span) {
+      void lane.trailing.start.promise.then(() => this.#finishJournalSpan(span, { outcome: "succeeded" }));
     }
     return lane.trailing.promise;
   }
@@ -1066,6 +1113,7 @@ export class WorkLogUsageStore {
         this.#journalProjections.delete(key);
         return;
       }
+      trailing.start.resolve();
       this.#startWorkerProjection(key, trailing.scope).then(trailing.settle.resolve, trailing.settle.reject);
     };
     run.then(advance, advance);
@@ -1073,7 +1121,7 @@ export class WorkLogUsageStore {
   }
 
   #workerProjection({ includeClaudeUsage, projectRoots, imageBackfillVersion, traceCommandId }) {
-    return this.#repository.enqueue(() => undefined, { load: false, pointRead: true }).then(async () => {
+    return this.#repositoryBarrier(traceCommandId, "project-journal").then(async () => {
       let projection;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         projection = await this.#usageSyncStore.projectJournal({
