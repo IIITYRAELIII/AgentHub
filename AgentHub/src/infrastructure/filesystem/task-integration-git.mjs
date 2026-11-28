@@ -1857,8 +1857,8 @@ export class TaskIntegrationGitService {
           && journal.manifestHash !== manifestHash) {
         throw Object.assign(new Error("A different native preparation remains unresolved"), { code: "AWAIT_PREPARATION_UNKNOWN" });
       }
-      const validate = async ({ applicationLast = false } = {}) => measureTaskOperation("native:promotion-authority", async () => {
-        if (!applicationLast && typeof validateBeforeCommit === "function") await validateBeforeCommit();
+      const validate = async ({ final = false } = {}) => measureTaskOperation("native:promotion-authority", async () => {
+        if (typeof validateBeforeCommit === "function") await validateBeforeCommit({ final });
         await validatePreparationMain();
         const current = await primarySnapshot(initial.root);
         assertPrimarySnapshot(current, "native release promotion");
@@ -1892,7 +1892,6 @@ export class TaskIntegrationGitService {
             throw Object.assign(new Error("Original Await origin pin changed"), { code: "AWAIT_PREPARATION_UNKNOWN" });
           }
         }
-        if (applicationLast && typeof validateBeforeCommit === "function") await validateBeforeCommit({ final: true });
       });
       const checkoutTrees = new Map([[composition.head, composition.tree]]);
       const requireCheckout = async (head) => {
@@ -2028,7 +2027,7 @@ export class TaskIntegrationGitService {
       try {
         if (!finalInputsChecked) await validate();
         await requireCheckout(composition.head);
-        if (finalInputsChecked) await validate({ applicationLast: true });
+        if (finalInputsChecked) await validate({ final: true });
         if (preparedPromotion) await verifyPromotedCheckout();
         // Forward completion must not outlive unfinished native bookkeeping.
         // The same in-memory rollback boundary and lease remain live; on an
