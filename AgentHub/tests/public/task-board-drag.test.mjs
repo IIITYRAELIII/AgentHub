@@ -277,10 +277,15 @@ test("cancel, blur, and rerender release capture and clear drag state", async ()
   harness.windowTarget.dispatch("blur");
   begin(13);
   harness.controller.cancelForRerender();
+  begin(14);
+  harness.controller.cancelForRerender(new Set(["unrelated"]));
+  assert.equal(harness.source.classList.contains("is-pointer-dragging"), true);
+  assert.equal(harness.target.classList.contains("is-dragover"), true);
+  harness.controller.cancelForRerender(new Set(["task-2"]));
 
   assert.deepEqual(harness.moves, []);
-  assert.deepEqual(harness.source.captured, [11, 12, 13]);
-  assert.deepEqual(harness.source.released, [11, 12, 13]);
+  assert.deepEqual(harness.source.captured, [11, 12, 13, 14]);
+  assert.deepEqual(harness.source.released, [11, 12, 13, 14]);
   assert.equal(harness.source.classList.contains("is-pointer-dragging"), false);
   assert.equal(harness.target.classList.contains("is-dragover"), false);
   harness.controller.destroy();
