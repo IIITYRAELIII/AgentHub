@@ -5,10 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { E2eChildProcessOwner } from "../../e2e/telegram-harness.mjs";
+import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 
-test("installed production factories wire every retention owner through ready, timer and shutdown drain", {  }, async t => {
+test("installed production factories resume installed retention with historical SQLite receipts through ready and shutdown", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-retention-startup-"));
   const owner = new E2eChildProcessOwner({ label: "isolated production retention" });
   t.after(async () => {
@@ -16,6 +17,19 @@ test("installed production factories wire every retention owner through ready, t
     await rm(root, { recursive: true, force: true });
   });
   await Promise.all(["data", "project", "profile", "temp"].map(name => mkdir(path.join(root, name))));
+  const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data") });
+  const original = store.create({ operationId: "historical-selected-original", kind: "storage-retention",
+    streamId: "agent-hub-runtime", threadId: "historical-selected", status: "reconciling", phase: "partial",
+    metadata: { version: 1, owner: "release-selected-repository", candidate: { id: "old", cursor: "old" },
+      binding: { original: "old" }, admitted: true } });
+  store.create({ operationId: "storage-retention:v1", kind: "storage-retention", streamId: "agent-hub-runtime",
+    threadId: "storage-retention", status: "running", metadata: {
+      version: 1, policyVersion: 4, ownerIds: ["runtime-update-backup", "native-merge-transport", "runtime-release",
+        "release-generation-transport", "release-selected-repository", "task-git-artifact"],
+      cycle: "historical-release:0", ownerIndex: 4, cursor: "old",
+      pending: [{ operationId: original.operationId, owner: original.metadata.owner, candidate: original.metadata.candidate }],
+      summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} },
+    } });
   const config = path.join(root, "config.json");
   await writeFile(config, JSON.stringify({
     components: { telegram: false, miniApp: false, androidApp: false, testContour: false },
