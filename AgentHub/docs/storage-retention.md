@@ -42,6 +42,13 @@ in the original maintenance intent. Repositories, refs, merge journals, WIP,
 attachments and historical results are preserved. An open, dirty, unpublished,
 unknown, changed, oversized or unsupported artifact is retained with a reason.
 
+When the adjacent Task-native checkout is already absent, the same transport
+owner uses the original terminal native integration record and the canonical
+Task repository. Only the published commit and the owned dev ref anchor captured
+commits; original tags must retain their exact ref, and prerequisites and local
+object connectivity must verify. The native single-file effect uses the same
+sealed hash and original receipt. No repository is rebuilt to check the bundle.
+
 The publication preview resolves the exact repository entry in a multi-repository
 publication. If origin/main later advances, the recorded publication must remain
 its ancestor. The later tip does not grant cleanup authority to later Task work:
