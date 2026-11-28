@@ -356,7 +356,7 @@ export class TaskIntegrationService {
     const checkedPrimaries = new Set();
     for (const projectRoot of fallbackProjectRoots) {
       const primary = await this.measureOperation("release:primary-validation", async () => this.releaseGitWorkspaces.assertPrimaryInvariant(projectRoot, {
-        phase: "Await PreRelease rebuild",
+        phase: "Await PreRelease rebuild", includeDirty: false,
       }));
       fallbackRepositories.push(primary.projectRoot);
       checkedPrimaries.add(canonicalRoot(primary.projectRoot));
@@ -441,7 +441,7 @@ export class TaskIntegrationService {
       const repository = selectedRepositories[index];
       if (!checkedPrimaries.has(canonicalRoot(repository.projectRoot))) {
         await this.measureOperation("release:primary-validation", async () => this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
-          phase: "Await PreRelease rebuild",
+          phase: "Await PreRelease rebuild", includeDirty: false,
         }));
       }
       const base = await this.taskGitWorkspaces.releaseBaseEvidence({
