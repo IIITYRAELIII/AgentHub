@@ -89,10 +89,20 @@ test("only a matching submitted receipt closes a question before slow snapshot r
     const digest = "a".repeat(64);
     const key = "question:" + digest;
     const initial = snapshot();
-    initial.pendingApprovals = [question(key, "stream-a"), question("neighbor", "stream-a")];
+    const previousThread = { ...initial.tasks[0], threadPosition: 1 };
+    const head = { ...previousThread, threadId: "thread-a-new", threadPosition: 2, selected: false };
+    initial.tasks = [previousThread, head, initial.tasks[1]];
+    initial.workspaces[0].streams[0].threads.push({ id: head.threadId });
+    initial.pendingApprovals = [
+      question(key, "stream-a", { threadId: previousThread.threadId }),
+      question("neighbor", "stream-a"),
+      { key: "blocking-neighbor", kind: "command", text: "Подтверждение команды", runId: null },
+    ];
     await openFixture(page, { fixtureSnapshot: initial });
     const card = page.locator('[data-approvals] .approval[data-approval-id="' + key + '"]');
+    const blockingNeighbor = page.locator('[data-approvals] .approval[data-approval-id="blocking-neighbor"]');
     await card.waitFor({ state: "visible" });
+    await blockingNeighbor.waitFor({ state: "visible" });
     await page.evaluate(() => {
       const vscode = window.__agentHubVscode;
       const send = vscode.postMessage.bind(vscode);
@@ -133,6 +143,7 @@ test("only a matching submitted receipt closes a question before slow snapshot r
     await page.waitForFunction(() => window.questionSnapshots.length > 0);
     const neighbor = page.locator('[data-approvals] .approval[data-approval-id="neighbor"]');
     await neighbor.waitFor();
+    assert.equal(await blockingNeighbor.isVisible(), true);
     await page.evaluate(() => {
       const stale = { ...window.__agentHubFixture.snapshot, version: "late-question-snapshot" };
       window.questionSnapshots.splice(0).forEach(message => window.replyToQuestionRequest(message, stale));
@@ -140,5 +151,6 @@ test("only a matching submitted receipt closes a question before slow snapshot r
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await card.count(), 0);
     await neighbor.waitFor();
+    assert.equal(await blockingNeighbor.isVisible(), true);
   } finally { await browser.close(); }
 });

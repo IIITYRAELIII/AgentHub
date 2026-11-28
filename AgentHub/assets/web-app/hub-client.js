@@ -2292,6 +2292,11 @@ async function controlTransport(action, params = {}, signal) {
 
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
 
+function snapshotServerSelectedId(snapshot) {
+  const selected = (snapshot?.tasks ?? []).find((task) => task.selected);
+  return selected ? taskId(selected.provider, selected.threadId, selected.streamId) : "";
+}
+
 function projectedTaskApprovals(snapshot, task, serverSelected) {
   return window.AgentHubApprovalForm.approvalsForTask(snapshot.pendingApprovals, task, { serverSelected })
     .filter((approval) => !answeredAsyncQuestions.has(approval.id));
@@ -3026,10 +3031,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       ...serverDeferredClientUserMessageIds,
       ...optimisticDeferredClientUserMessageIds,
     ]);
-    const serverSelected = (snapshot.tasks ?? []).find((task) => task.selected);
-    const serverSelectedId = serverSelected
-      ? taskId(serverSelected.provider, serverSelected.threadId, serverSelected.streamId)
-      : "";
+    const serverSelectedId = snapshotServerSelectedId(snapshot);
     const emptyStreamIds = (snapshot.workspaces ?? []).flatMap((workspace) => (
       (workspace.streams ?? []).filter((stream) => !(stream.threads ?? []).length).map((stream) => String(stream.id))
     ));
@@ -5228,7 +5230,7 @@ agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async (
     const task = snapshotTask(lastSnapshot, question.streamId);
     if (task) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
-      const approvals = projectedTaskApprovals(lastSnapshot, task, task.selected === true);
+      const approvals = projectedTaskApprovals(lastSnapshot, task, stableTaskId === snapshotServerSelectedId(lastSnapshot));
       agentHub.setApprovals(stableTaskId, approvals);
       agentHub.patchTask(stableTaskId, {
         openQuestion: approvals.some((approval) => approval.questions?.length && approval.state !== "dispatching"),
