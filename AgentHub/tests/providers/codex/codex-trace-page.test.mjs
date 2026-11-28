@@ -15,14 +15,16 @@ const row = (index, text = `block-${index}`) => ({ type: "response_item", payloa
 } });
 const jsonl = rows => `${rows.map(value => JSON.stringify(value)).join("\n")}\n`;
 
-test("large non-trace tool results cannot hide a later exact streaming quote source", async () => {
+test("large tool results and item completion events cannot hide a later exact streaming quote source", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub469-tool-result-"));
   const file = path.join(directory, "rollout.jsonl");
   try {
     const output = "image or tool result ".repeat(230_000);
     const ignored = ["custom_tool_call_output", "customToolCallOutput", "function_call_output", "functionCallOutput"]
       .map(type => ({ type: "response_item", payload: { type, call_id: "old-tool", output } }));
-    const source = jsonl([meta, ...ignored, row(7, "Exact currently visible source")]);
+    const fileChange = { type: "event_msg", payload: { type: "item_completed", turn_id: "old-turn",
+      item: { type: "FileChange", id: "old-edit", stdout: output } } };
+    const source = jsonl([meta, ...ignored, fileChange, row(7, "Exact currently visible source")]);
     await writeFile(file, source);
     const page = await readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-7" });
     assert.equal(page.groups[0].reasoning, "Exact currently visible source");
@@ -65,6 +67,7 @@ test("compaction projection cannot admit oversized trace data or malformed recor
     for (const record of [
       JSON.stringify(row(1, huge)),
       JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: turnId, text: huge } }),
+      `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","stdout":"${huge}\\q"}}}`,
       JSON.stringify({ type: "compacted", payload: { text: huge } }).slice(0, -1),
       `{"type":"compacted","payload":{"text":"${huge}\\q"}}`,
       `{"type":"compacted","payload":{"text":"${huge}"},"type":"response_item"}`,
