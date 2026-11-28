@@ -620,10 +620,12 @@ test("desktop stores the interstream body while queueing and delivering the exac
     streamId: "stream-source", streamName: "Source", provider: "codex", model: "gpt-6.2-sol",
     sourceThreadId: "thread-source", requestId: "interstream-display",
   };
-  const body = "Keep this literal tag: <agent-hub-stream-message>";
-  const envelope = createInterstreamMessage({ ...messageOrigin, text: body });
+  const plain = "Keep this literal tag: <agent-hub-stream-message>";
+  const literal = createInterstreamMessage({ ...messageOrigin, text: "Literal body" });
+  const otherLiteral = createInterstreamMessage({ ...messageOrigin, requestId: "other-request", text: "Literal body" });
   const clientUserMessageId = "mcp:interstream-display";
-  for (const running of [true, false]) {
+  for (const [running, body] of [[true, plain], [false, plain], [true, literal], [true, otherLiteral]]) {
+    const envelope = createInterstreamMessage({ ...messageOrigin, text: body });
     const receipts = new MessageReceiptRegistry();
     const providerInputs = [];
     const queuedInputs = [];
@@ -650,6 +652,7 @@ test("desktop stores the interstream body while queueing and delivering the exac
     assert.deepEqual(providerInputs, running ? [] : [envelope]);
     const receipt = receipts.get({ provider: "codex", threadId: "thread-1", clientUserMessageId });
     assert.equal(receipt.result.displayText, body);
+    assert.equal(receipt.result.displayTextKind, "interstream-body");
     assert.equal(receipt.result.author, "Agent HUB - Source (Sol)");
     assert.deepEqual(receipt.result.origin, messageOrigin);
   }

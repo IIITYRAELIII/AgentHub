@@ -3,7 +3,6 @@ import { messageInputWithAttachments } from "../../domain/attachment-files.mjs";
 import { messageWithTaskReferences } from "../../domain/task-board-task.mjs";
 import {
   createInterstreamMessage,
-  interstreamDisplayText,
   interstreamOriginAuthor,
   normalizeInterstreamOrigin,
   trustedInterstreamMessageDetails,
@@ -110,9 +109,10 @@ export function createDesktopMessageController({
     )) {
       throw new Error("Идентификатор mcp: зарезервирован для подтверждённых межпоточных сообщений");
     }
-    const displayText = params.displayText == null && transport === "mcp"
-      ? interstreamDisplayText(text, { origin: messageOrigin, clientUserMessageId })
-      : String(params.displayText ?? text).trim();
+    const interstreamBody = params.displayText == null && transport === "mcp" && messageOrigin
+      ? trustedInterstreamMessageDetails(text, { origin: messageOrigin, clientUserMessageId })
+      : null;
+    const displayText = interstreamBody?.text ?? String(params.displayText ?? text).trim();
     const taskReferencedInput = messageWithTaskReferences(text, taskReferences);
     const referencedInput = messageOrigin && !trustedInterstreamMessageDetails(taskReferencedInput, {
       origin: messageOrigin,
@@ -217,6 +217,7 @@ export function createDesktopMessageController({
         clientUserMessageId,
         ...(clientProjectionIntent ? { clientProjectionIntent } : {}),
         displayText,
+        ...(interstreamBody ? { displayTextKind: "interstream-body" } : {}),
         responseAnnotations,
         responseAnnotationRequest,
         attachments: messageAttachments,

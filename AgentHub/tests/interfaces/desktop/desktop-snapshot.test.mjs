@@ -2728,6 +2728,22 @@ test("a receipt reaches the client only with an origin its own message confirms"
   const [literalReceipt] = (await literal.desktopSnapshot()).messageReceipts;
   assert.equal(literalReceipt.displayText, legacyEnvelope);
   assert.equal(literalReceipt.author, undefined);
+
+  for (const body of [legacyEnvelope, forgedEnvelope]) {
+    const [stored] = receiptFor({ displayText: body, displayTextKind: "interstream-body", author, origin });
+    const setup = fixture({
+      receipts: [stored],
+      queued: [{ id: "queued-literal", provider: stored.provider, threadId: stored.threadId, clientUserMessageId,
+        input: createInterstreamMessage({ ...origin, text: body }), messageOrigin: origin }],
+      receiptForMessage: () => stored,
+    });
+    const snapshot = await setup.desktopSnapshot();
+    assert.equal(snapshot.messageReceipts[0].displayText, body);
+    assert.equal(snapshot.messageReceipts[0].author, author);
+    assert.equal(snapshot.deferredInputs[0].text, body);
+    assert.equal(snapshot.deferredInputs[0].preview, body);
+    assert.equal(snapshot.deferredInputs[0].author, author);
+  }
 });
 
 test("a restart failure invalidates the cache and survives disconnect until a later success", async (t) => {

@@ -12,6 +12,7 @@ import {
   interstreamOriginAuthor,
   isInterstreamOnlyTurn,
   normalizeInterstreamOrigin,
+  sameInterstreamOrigin,
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
@@ -75,13 +76,24 @@ export function workspaceBindingForTask(task, workspaces) {
 }
 
 function deferredMessageProjection(item, deferred, receipts) {
-  const display = receiptUserDisplay(receipts.forMessage?.(item), item);
+  const receipt = receipts.forMessage?.(item);
+  const display = receiptUserDisplay(receipt, item);
   const rawText = display?.text ?? deferred.editableText?.(item.input) ?? deferred.inputPreview(item.input);
   const rawPreview = display?.text ?? deferred.inputPreview(item.input);
   const identity = {
     origin: item.messageOrigin,
     clientUserMessageId: item.clientUserMessageId,
   };
+  if (display && receipt.result.displayTextKind === "interstream-body") {
+    const origin = confirmedInterstreamOrigin("", identity);
+    return {
+      text: rawText,
+      preview: rawPreview,
+      ...(sameInterstreamOrigin(origin, receiptUserOrigin(receipt, item))
+        ? { author: interstreamOriginAuthor(origin), origin }
+        : {}),
+    };
+  }
   const textInterstream = trustedInterstreamMessageDetails(rawText, identity);
   const previewInterstream = trustedInterstreamMessageDetails(rawPreview, identity);
   const origin = confirmedInterstreamOrigin(rawText, identity)
@@ -281,8 +293,9 @@ export function createDesktopSnapshotFactory({
       const displayText = String(result.displayText ?? "");
       const identity = { origin: result.origin, clientUserMessageId };
       // Older receipts stored the provider envelope in the display field.
-      const envelope = result.origin ? trustedInterstreamMessageDetails(displayText, identity) : null;
-      const receiptOrigin = envelope?.origin ?? confirmedInterstreamOrigin(displayText, identity);
+      const literalBody = result.displayTextKind === "interstream-body";
+      const envelope = !literalBody && result.origin ? trustedInterstreamMessageDetails(displayText, identity) : null;
+      const receiptOrigin = envelope?.origin ?? confirmedInterstreamOrigin(literalBody ? "" : displayText, identity);
       const receiptAuthor = receiptOrigin
         ? interstreamOriginAuthor(receiptOrigin) || String(result.author ?? "").trim()
         : "";
