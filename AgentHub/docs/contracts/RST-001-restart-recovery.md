@@ -201,6 +201,28 @@ effects remain under their original owners.
 
 ## Background storage policy (ADR-0126)
 
+The released runtime can use its three retained owners with an exact known v4
+registry that contains additional historical owners (ADR-HUB-425).
+The retained registry and historical child receipts stay in their existing
+store. The first background pass reserves already pending historical receipts
+for addressed reconciliation, and the retained receipts do not consume the
+background admission budget. Fresh eligible artifacts use the normal preview,
+intent, lease, and reconciliation. Unrecognized registry shapes still defer.
+
+A Task-native transport with an absent adjacent capture checkout may use the
+same bundle owner if the Task is closed and its original native integration and
+Task/MCP evidence are terminal. The canonical source's durable publication and
+managed dev ref must anchor the exact input/merge commits and every advertised
+commit. Tags require their exact original tag ref. The owner verifies bundle
+prerequisites and complete local object connectivity without fetching,
+reconstructing the checkout, or letting a Task/private ref or alternate stand
+in for published history. The registered source may verify the exact durable
+publication through the already owned standalone publication clone when its
+origin/main lags. The existing dev lock has bounded admission and holds the
+ref evidence through the Windows sealed file effect. Changed inputs, a
+reappearing checkout, or an unresolved original retain the bundle. A lost reply
+reconciles that same original transport and never starts a second delete.
+
 Normal installed startup schedules versioned storage maintenance after actual
 ready, then periodically; update installation itself does not launch the runtime.
 Test/recording/acceptance isolation and development do not construct production

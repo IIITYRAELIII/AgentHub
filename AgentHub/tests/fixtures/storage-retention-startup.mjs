@@ -5,18 +5,24 @@ import { setTimeout as delay } from "node:timers/promises";
 import { StorageRetentionService } from "../../src/application/storage-retention-service.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
+import { RuntimeReleaseRetention } from "../../src/infrastructure/filesystem/runtime-release-retention.mjs";
 import { RuntimeTimerCoordinator } from "../../src/runtime/runtime-timer-coordinator.mjs";
 import { agentHubRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { RuntimeUpdateBackupRetention } from "../../src/infrastructure/persistence/runtime-update-backup-retention.mjs";
 
 const events = [], owners = [], schedules = [];
+const installedSubset = process.argv.includes("--installed-subset");
+const installedOwners = ["runtime-update-backup", "native-merge-transport", "runtime-release"];
+const historicalOwners = [...installedOwners, "release-generation-transport", "release-selected-repository", "task-git-artifact"];
 let service;
-const backupList = RuntimeUpdateBackupRetention.prototype.list;
-RuntimeUpdateBackupRetention.prototype.list = async function (...args) {
-  events.push(`list:${this.id}`);
-  return backupList.apply(this, args);
-};
-for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwner"], [TaskGitWorkspaceService, "artifactRetentionOwner"],
+for (const Owner of [RuntimeUpdateBackupRetention, RuntimeReleaseRetention]) {
+  const original = Owner.prototype.list;
+  Owner.prototype.list = async function (...args) {
+    events.push(`list:${this.id}`);
+    return original.apply(this, args);
+  };
+}
+for (const [Factory, method] of [[TaskGitWorkspaceService, "artifactRetentionOwner"],
   [TaskIntegrationGitService, "storageRetentionOwner"], [TaskIntegrationGitService, "selectedRepositoryRetentionOwner"]]) {
   const original = Factory.prototype[method];
   Factory.prototype[method] = function (options) {
@@ -41,9 +47,24 @@ for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwne
     return owner;
   };
 }
+const nativeOwner = TaskGitWorkspaceService.prototype.storageRetentionOwner;
+TaskGitWorkspaceService.prototype.storageRetentionOwner = function (options) {
+  assert.ok(options.taskBoard, "real Task board must reach the native merge owner");
+  const owner = nativeOwner.call(this, options);
+  const list = owner.list.bind(owner);
+  owner.list = async (...args) => {
+    events.push(`list:${owner.id}`);
+    return list(...args);
+  };
+  return owner;
+};
 const initial = StorageRetentionService.prototype.scheduleInitial;
 StorageRetentionService.prototype.scheduleInitial = function (...args) {
   service = this;
+  assert.deepEqual(this.owners.map(owner => owner.id), historicalOwners);
+  // Reproduce the published installed composition's existing three real owners
+  // in the same process, with the full future composition checked above.
+  if (installedSubset) this.owners = this.owners.filter(owner => installedOwners.includes(owner.id));
   events.push("initial");
   return initial.apply(this, args);
 };
@@ -68,7 +89,7 @@ try {
   let startupFailure;
   void server.startAgentHub().catch(error => { startupFailure = error; });
   const readyDeadline = Date.now() + 10_000;
-  while ((!service || !agentHubRuntimeHealth.snapshot().ready) && Date.now() < readyDeadline) {
+  while (!agentHubRuntimeHealth.snapshot().ready && Date.now() < readyDeadline) {
     if (startupFailure) throw startupFailure;
     await delay(10);
   }
@@ -76,12 +97,16 @@ try {
   process.send({ stage: "ready" });
   assert.equal(agentHubRuntimeHealth.snapshot().ready, true);
   assert.ok(service, "production bootstrap must schedule the constructed retention service");
-  assert.deepEqual(owners, ["native-merge-transport", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
-  assert.deepEqual(service.owners.map(owner => owner.id),
-    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
+  assert.deepEqual(owners, ["release-generation-transport", "release-selected-repository", "task-git-artifact"]);
+  assert.deepEqual(service.owners.map(owner => owner.id), installedSubset ? installedOwners : historicalOwners);
   assert.deepEqual(schedules, [5000]);
-  assert.equal(service.store.get("storage-retention:v1"), null,
-    "construction/readiness must not scan storage before the deferred timer");
+  const parent = service.store.get("storage-retention:v1");
+  const original = service.store.get("historical-selected-original");
+  if (installedSubset) assert.deepEqual(parent.metadata.ownerIds, historicalOwners);
+  if (installedSubset) assert.equal(parent.metadata.retainedHistoricalPending, undefined,
+    "construction/readiness must not begin migration before the deferred timer");
+  if (installedSubset) assert.equal(original.status, "reconciling");
+  if (!installedSubset) assert.equal(parent, null, "readiness must precede storage discovery");
   const deadline = Date.now() + 15_000;
   // Idle is published before lease cleanup and the timer callback's finally.
   // Await the observable installed timer too, not merely the cached run status.
@@ -89,12 +114,20 @@ try {
       || !service.timers.has("storage-retention")) && Date.now() < deadline) await delay(25);
   assert.equal(service.status().state, "idle");
   assert.equal(service.status().more, false);
-  assert.equal(service.status().pending, 0);
-  assert.deepEqual(service.store.get("storage-retention:v1").metadata.ownerIds,
-    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
-  assert.ok(events.includes("list:runtime-update-backup"));
-  assert.ok(events.includes("list:native-merge-transport"));
-  assert.ok(events.includes("list:release-generation-transport"));
+  const migrated = service.store.get("storage-retention:v1");
+  assert.deepEqual(migrated.metadata.ownerIds, historicalOwners);
+  assert.equal(service.status().pending, installedSubset ? 1 : 0);
+  if (installedSubset) {
+    assert.equal(service.status().retainedPending, 1);
+    assert.deepEqual(migrated.metadata.pending, parent.metadata.pending);
+    assert.deepEqual(migrated.metadata.retainedHistoricalPending, [original.operationId]);
+    assert.deepEqual(service.store.get(original.operationId), original);
+    assert.deepEqual(events.filter(event => event.startsWith("list:")), installedOwners.map(id => `list:${id}`));
+  } else {
+    assert.ok(events.includes("list:runtime-update-backup"));
+    assert.ok(events.includes("list:native-merge-transport"));
+    assert.ok(events.includes("list:release-generation-transport"));
+  }
   assert.equal(schedules.at(-1), 6 * 60 * 60_000);
   assert.equal(agentHubRuntimeHealth.snapshot().diagnostics.storageRetention.state, "idle");
   process.send({ stage: "first-cycle", events, schedules });

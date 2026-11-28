@@ -74,7 +74,10 @@ export class StorageRetentionService {
       void this.runOnce().catch(() => {
         this.#last = { state: "deferred", reason: "owner-unavailable", retry: true };
         this.logger.warn?.("Storage retention deferred; original owner intents are retained.");
-      }).finally(() => this.#schedule(this.#last.more ? 10_000 : this.#last.pending || this.#last.retry ? 60_000 : this.intervalMs));
+      }).finally(() => {
+        const pending = (this.#last.pending ?? 0) - (this.#last.retainedPending ?? 0);
+        this.#schedule(this.#last.more ? 10_000 : pending || this.#last.retry ? 60_000 : this.intervalMs);
+      });
     }, delay);
   }
 
@@ -183,7 +186,8 @@ export class StorageRetentionService {
     }
     await lease.assertOwned();
     let parent = this.store.get(ROOT_ID) ?? await this.#create(lease, { operationId: ROOT_ID, kind: KIND, ...SCOPE,
-      metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id), pending: [], summary: summary() } });
+      metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id),
+        pending: [], retainedHistoricalPending: [], summary: summary() } });
     const ownerIds = this.owners.map(o => o.id);
     const approvedSubset = approved && Array.isArray(parent.metadata.ownerIds) && ownerIds.every(id => parent.metadata.ownerIds.includes(id));
     const ownerListChanged = !approvedSubset && JSON.stringify(parent.metadata.ownerIds) !== JSON.stringify(ownerIds);
@@ -191,34 +195,48 @@ export class StorageRetentionService {
       return this.#last = { state: "deferred", reason: "retention-policy-incompatible" };
     }
     const oldOwners = ["native-merge-transport", "runtime-release", "release-generation-transport"];
-    const priorityOwners = ["runtime-update-backup", ...oldOwners];
-    const selectedOwners = [...priorityOwners, "release-selected-repository"];
-    const taskArtifactOwners = [...selectedOwners, "task-git-artifact"];
+    const installedOwners = ["runtime-update-backup", ...oldOwners.slice(0, 2)];
+    const generationOwners = ["runtime-update-backup", ...oldOwners];
+    const selectedOwners = [...generationOwners, "release-selected-repository"];
+    const artifactOwners = [...selectedOwners, "task-git-artifact"];
     const prior = parent.metadata.ownerIds;
     const historicalUpgrade = JSON.stringify(prior) === JSON.stringify(["runtime-update-backup"])
       && JSON.stringify(ownerIds) === JSON.stringify(["runtime-update-backup", "native-merge-transport", "runtime-release"])
       || Array.isArray(prior) && prior.length >= 1 && prior.length <= 3
       && JSON.stringify(prior) === JSON.stringify(oldOwners.slice(0, prior.length))
       && (JSON.stringify(ownerIds) === JSON.stringify(oldOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(priorityOwners)
+        || JSON.stringify(ownerIds) === JSON.stringify(generationOwners)
         || JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners));
+        || JSON.stringify(ownerIds) === JSON.stringify(artifactOwners));
     const selectedAppend = JSON.stringify(prior) === JSON.stringify(["runtime-update-backup", "native-merge-transport", "runtime-release"])
-      && JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners)
-      || JSON.stringify(prior) === JSON.stringify(priorityOwners)
+      && JSON.stringify(ownerIds) === JSON.stringify(artifactOwners)
+      || JSON.stringify(prior) === JSON.stringify(generationOwners)
       && (JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners))
+        || JSON.stringify(ownerIds) === JSON.stringify(artifactOwners))
       || JSON.stringify(prior) === JSON.stringify(selectedOwners)
-        && JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners);
+        && JSON.stringify(ownerIds) === JSON.stringify(artifactOwners);
     const knownUpgrade = historicalUpgrade || selectedAppend;
+    // Retain historical v4 pending originals. A reduced installed owner set
+    // can work against that canonical registry without rewriting its owners.
+    // The full composition keeps its established migration paths.
+    const historicalRegistry = parent.metadata.policyVersion === STORAGE_RETENTION_POLICY_VERSION
+      && [generationOwners, selectedOwners, artifactOwners].some(ids => JSON.stringify(prior) === JSON.stringify(ids));
+    const installedSubset = historicalRegistry && JSON.stringify(ownerIds) === JSON.stringify(installedOwners);
     if (TERMINAL.has(parent.status) || parent.metadata.version !== STORAGE_RETENTION_VERSION
         || ![undefined, 1, 2, 3, STORAGE_RETENTION_POLICY_VERSION].includes(parent.metadata.policyVersion)
-        || (ownerListChanged && !knownUpgrade)) {
+        || (ownerListChanged && !knownUpgrade && !installedSubset)) {
       return this.#last = { state: "deferred", reason: "retention-policy-incompatible" };
     }
     let state = bounded(parent.metadata);
-    if (historicalUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
-    else if (selectedAppend) state.ownerIds = ownerIds;
+    if (knownUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
+    if (selectedAppend && !historicalUpgrade) {
+      Object.assign(state, { ownerIndex: parent.metadata.ownerIndex, cursor: parent.metadata.cursor });
+    }
+    if (historicalRegistry && !approved && state.retainedHistoricalPending === undefined) {
+      state.retainedHistoricalPending = state.pending.map(record => record.operationId);
+    }
+    const retained = new Set(state.retainedHistoricalPending ?? []);
+    const canContinue = record => !retained.has(record.operationId) && (!installedSubset || ownerIds.includes(record.owner));
     state.policyVersion = STORAGE_RETENTION_POLICY_VERSION;
     const cycle = `${context.releaseId}:${Math.floor(this.now().getTime() / this.intervalMs)}`;
     if (!approved && state.cycle !== cycle) Object.assign(state, { cycle, ownerIndex: 0, cursor: null, summary: summary() });
@@ -247,12 +265,15 @@ export class StorageRetentionService {
       used += 1;
       const fresh = await this.readContext();
       if (!fresh?.ready || fresh.isolated || fresh.busy || fresh.releaseId !== context.releaseId || (this.#closed || this.isStopping())) return false;
+      if (!approved && state.pending.some(p => retained.has(p.operationId) && p.owner === owner.id && p.candidate.id === candidate.id)) {
+        return true;
+      }
       let step = await this.#unit(owner, candidate, fresh, lease, record, approvedBinding);
       if (step.prepared) {
         const admission = await this.readContext();
         if (!admission?.ready || admission.isolated || admission.busy || admission.releaseId !== context.releaseId
             || (this.#closed || this.isStopping())) return false;
-        if (state.pending.length >= 8 && !state.pending.some(p => p.operationId === step.child?.operationId)) {
+        if (state.pending.filter(canContinue).length >= 8 && !state.pending.some(p => p.operationId === step.child?.operationId)) {
           account({ status: "retained", reason: "pending-owner-budget" }); return true;
         }
         let child = step.child ?? await this.#create(lease, { kind: KIND, ...SCOPE, threadId: step.prepared.scope,
@@ -303,6 +324,7 @@ export class StorageRetentionService {
           await this.#write(lease, () => this.store.settle(step.child.operationId,
             { succeeded: true, phase: result.status, metadata: { result } }), step.child.operationId);
           state.pending = state.pending.filter(p => p.operationId !== step.child.operationId);
+          if (retained.delete(step.child.operationId)) state.retainedHistoricalPending = [...retained];
         }
       }
       account(result);
@@ -321,8 +343,10 @@ export class StorageRetentionService {
     }
     // One uncertain resource cannot starve all other artifact owners. Its SAME
     // original operation is reconciled; it is never submitted as a fresh effect.
-    if (state.pending.length && used < this.maxUnits && !(this.#closed || this.isStopping())) {
-      const record = state.pending.shift(); state.pending.push(record);
+    const nextPending = state.pending.findIndex(canContinue);
+    if (nextPending >= 0 && used < this.maxUnits && !(this.#closed || this.isStopping())) {
+      const [record] = state.pending.splice(nextPending, 1);
+      state.pending.push(record);
       const owner = this.owners.find(o => o.id === record.owner);
       if (!owner) throw new Error("retention-owner-missing");
       if (owner.reconcileInBackground !== false
@@ -352,7 +376,7 @@ export class StorageRetentionService {
     const more = state.ownerIndex < this.owners.length;
     if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
-      more, retry, pending: state.pending.length, ...state.summary };
+      more, retry, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
     return this.status();
   }
 }

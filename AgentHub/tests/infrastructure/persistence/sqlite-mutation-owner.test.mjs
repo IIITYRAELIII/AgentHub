@@ -15,11 +15,11 @@ import { HubMcpService } from "../../../src/application/hub-mcp-service.mjs";
 
 import { ProviderTaskCatalogBuilder } from "../../../src/providers/provider-task-catalog-builder.mjs";
 import { CodexSparkTaskClassifier } from "../../../src/providers/codex/codex-spark-task-classifier.mjs";
+import { isWorkspaceCatalogMutationOwner } from "../../../src/application/sqlite-mutation-owner.mjs";
 import {
   isTaskBoardMutationOwner,
   taskReadMethods,
   taskMutationMethods,
-  isWorkspaceCatalogMutationOwner,
 } from "../../../src/application/sqlite-mutation-owner.mjs";
 import { createPersistenceMutationCapabilities } from "../../../src/composition/persistence-mutation-composition.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";

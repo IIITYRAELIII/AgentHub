@@ -1714,7 +1714,7 @@ export class TaskGitWorkspaceService {
     };
   }
 
-  async #withDevLock(repoRoot, outerLease, operation) {
+  async #withDevLock(repoRoot, outerLease, operation, { timeoutMs } = {}) {
     const repoKey = taskRepositoryKey(repoRoot);
     if (outerLease?.repositoryLockKeys?.has?.(repoKey)) {
       await outerLease.assertOwned();
@@ -1727,7 +1727,7 @@ export class TaskGitWorkspaceService {
         : this.#guardedLease(`repository-${repoKey}`, devLease);
       if (!outerLease) lease.repositoryLockKeys = new Set([repoKey]);
       return operation(lease);
-    }, { signal: taskOperationExecution()?.signal });
+    }, { timeoutMs, signal: taskOperationExecution()?.signal });
   }
 
   async assertNoProcessTreeGuardOwned(taskId, { lease } = {}) {
@@ -1749,7 +1749,7 @@ export class TaskGitWorkspaceService {
     );
   }
 
-  async #withClearDevLock(repoRoot, outerLease, operation, { publishedSyncRecovery = false } = {}) {
+  async #withClearDevLock(repoRoot, outerLease, operation, { publishedSyncRecovery = false, timeoutMs } = {}) {
     const repositoryRootValue = canonicalPath(repoRoot);
     return this.#withDevLock(repositoryRootValue, outerLease, async (lease) => {
       await this.#assertRepositoryProcessTreeClear(repositoryRootValue);
@@ -1759,7 +1759,7 @@ export class TaskGitWorkspaceService {
         throw new Error("Published dev synchronization requires its original native effect readback");
       }
       return operation(lease);
-    });
+    }, { timeoutMs });
   }
 
   async claimAdmissionNoEffectEvidence(params = {}) {
@@ -4533,7 +4533,7 @@ export class TaskGitWorkspaceService {
 
   async nativeCaptureRetirementRecordOwned(params) {
     this.#assertAvailable("nativeCaptureRetirementRecordOwned");
-    const { taskId, root, state, lease } = params;
+    const { taskId, root, state, lease, bindSource = false } = params;
     await requiredGuardLease(lease).assertOwned();
     await this.#assertNoProcessTreeGuard(taskId);
     await this.#assertRepositoryProcessTreeClear(path.join(root, "repository"));
@@ -4552,19 +4552,96 @@ export class TaskGitWorkspaceService {
         // A prior intake for this same immutable capture is not its completed
         // result. Require its genuine terminal Task custody before retaining it
         // separately; never infer no effect or skip an UNKNOWN/orphan original.
-        nativeCaptureRetirementEvidence(this.dataDir, taskId, record.operationId);
+        nativeCaptureRetirementEvidence(this.dataDir, taskId, record.operationId, { retainStoppedUnknown: bindSource });
         const binding = { operationId: record.operationId, path: pathname,
           sha256: createHash("sha256").update(bytes).digest("hex") };
         if (["prepared", "failed"].includes(record.phase) && record.target == null && record.targetTree == null && record.stageRoot == null) {
           priorPreparedRecords.push(binding); continue;
         }
         if (record.target !== state.head || !samePath(record.stageRoot, path.join(root, "repository"))) throw new Error("Original native capture binding changed");
-        matches.push({ ...binding, tree: record.targetTree, taskBaseCommit: record.snapshot.baseCommit });
+        const source = record.snapshot.repositoryRoot;
+        if (bindSource && (!path.isAbsolute(source ?? "") || taskRepositoryKey(source) !== key.name)) {
+          throw new Error("Native capture source repository changed");
+        }
+        matches.push({ ...binding, tree: record.targetTree, taskBaseCommit: record.snapshot.baseCommit,
+          ...(bindSource ? { projectRoot: canonicalPath(source) } : {}) });
       }
     }
     if (matches.length !== 1) throw new Error("Native capture original is absent or ambiguous");
     return { ...matches[0], ...(priorPreparedRecords.length ? { priorPreparedRecords:
       priorPreparedRecords.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0) } : {}) };
+  }
+
+  async withOrphanNativeTransportSource({ task, root, state, lease }, operation) {
+    const input = { taskId: task.id, root, state, lease, bindSource: true };
+    const record = await this.nativeCaptureRetirementRecordOwned(input);
+    const { projectRoot } = record;
+    if (!task.gitReferences.some(ref => samePath(ref.projectRoot, projectRoot))) {
+      throw new Error("Native transport source is not a canonical Task repository");
+    }
+    return this.#withClearDevLock(projectRoot, lease, async owned => {
+      let gitTail = Promise.resolve();
+      const gitAt = (cwd, args, options = {}) => {
+        const next = gitTail.then(async () => {
+          await owned.assertOwned();
+          return runGit(["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+            "-c", "core.fsmonitor=false", ...args], {
+            ...options, cwd, signal: owned.signal, timeoutMs: 60_000,
+          });
+        });
+        gitTail = next.catch(() => {});
+        return next;
+      };
+      const git = (args, options) => gitAt(projectRoot, args, options);
+      const readAuthority = async () => {
+        await owned.assertOwned();
+        if (JSON.stringify(record) !== JSON.stringify(await this.nativeCaptureRetirementRecordOwned(input))) {
+          throw new Error("Orphan native transport original changed");
+        }
+        const publication = await this.readPublication();
+        const entries = publicationStateRepositories(publication ?? {});
+        const revision = entries.find(entry => samePath(entry.root, projectRoot))?.revision
+          ?? (entries.length === 0 ? publication?.revision : null);
+        if (!publication?.generation || !/^[a-f0-9]{40}$/u.test(revision ?? "")) {
+          throw new Error("Native transport publication is unavailable");
+        }
+        const origin = await git(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]);
+        let publishedRepository = null;
+        if (await git(["rev-list", "--max-count=1", revision, "--not", origin])) {
+          // The registered source can lag the standalone publication clone.
+          // Read the existing bound clone without fetching or changing refs.
+          try {
+            publishedRepository = await readManualPublishedRepository({
+              dataDir: this.dataDir, repositoryRoot: projectRoot, revision, gitAt, verifyOrigin: false,
+            });
+          } finally {
+            // The publication reader can schedule independent reads together.
+            // Join all of them before releasing the shared dev lease.
+            await gitTail;
+          }
+          if (!publishedRepository?.markerSha256) throw new Error("Native transport publication clone is unavailable");
+        }
+        await git(["merge-base", "--is-ancestor", state.identity.resultCommit, revision]);
+        const devRef = `refs/heads/${this.devBranch}`;
+        const dev = await git(["rev-parse", "--revs-only", `${devRef}^{commit}`]);
+        if (dev && !/^[a-f0-9]{40}$/u.test(dev)) throw new Error("Native transport dev ref is invalid");
+        const gitDir = path.resolve(await git(["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+        if (!samePath(projectRoot, await git(["rev-parse", "--show-toplevel"]))
+            || !samePath(gitDir, path.join(projectRoot, ".git"))) {
+          throw new Error("Native transport source is not the independent Task repository");
+        }
+        await assertPlainIsolationPath(path.join(gitDir, "objects"));
+        return { record, gitDir, publishedRevision: revision, publicationGeneration: publication.generation,
+          dev: dev || null, ...(publishedRepository ? { publishedRepository } : {}) };
+      };
+      const authority = await readAuthority();
+      const assertCurrent = async () => {
+        if (JSON.stringify(await readAuthority()) !== JSON.stringify(authority)) {
+          throw new Error("Orphan native transport anchors changed");
+        }
+      };
+      return operation({ authority, git, lease: owned, assertCurrent });
+    }, { timeoutMs: 250 });
   }
 
   async verifyNativeCaptureArchiveOwned(params) {
