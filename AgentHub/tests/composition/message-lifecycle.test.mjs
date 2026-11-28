@@ -2434,7 +2434,7 @@ test("authoritative provider acceptance moves one exact command into conversatio
   assert.equal(visible[0].turnId, "turn-1");
 });
 
-test("active run projection requires exact provider acceptance identity", () => {
+test("active or activity-unknown run requires exact provider acceptance identity", () => {
   const task = {
     running: true,
     provider: "codex",
@@ -2453,16 +2453,27 @@ test("active run projection requires exact provider acceptance identity", () => 
     },
   };
   assert.equal(lifecycle.runHasAuthoritativeProviderAcceptance(task.run), false);
-  assert.equal(lifecycle.authoritativeActiveRunMessageReceipts([task]).length, 0);
+  assert.equal(lifecycle.authoritativeRunMessageReceipts([task]).length, 0);
 
   task.run.providerStart = {
     state: "accepted-awaiting-first-event",
     turnId: "turn-1",
   };
-  const receipts = lifecycle.authoritativeActiveRunMessageReceipts([task]);
+  const receipts = lifecycle.authoritativeRunMessageReceipts([task]);
   assert.equal(receipts.length, 1);
   assert.equal(receipts[0].clientUserMessageId, "client-1");
   assert.equal(receipts[0].providerAccepted, true);
+
+  const idle = { ...task, running: false };
+  assert.equal(lifecycle.authoritativeRunMessageReceipts([idle]).length, 0);
+
+  const unknown = { ...idle, activityUnknown: true };
+  const unknownReceipts = lifecycle.authoritativeRunMessageReceipts([unknown]);
+  assert.equal(unknownReceipts.length, 1);
+  assert.deepEqual({ ...unknownReceipts[0] }, { ...receipts[0], unknown: true });
+
+  const mismatch = { ...unknown, run: { ...unknown.run, turnId: "other-turn" } };
+  assert.equal(lifecycle.authoritativeRunMessageReceipts([mismatch]).length, 0);
 });
 
 test("terminal history reload replaces an idle optimistic projection without a duplicate", () => {

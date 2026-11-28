@@ -220,7 +220,7 @@ const pendingStreamRotations = new Map();
 const activeMaintenanceByTask = new Map();
 const batchedMessageRenders = new Map();
 let deferredClientUserMessageIds = new Set();
-let acceptedActiveRunQueueKeys = new Set();
+let acceptedRunQueueKeys = new Set();
 let previousCanonicalCompletionKeys = new Set();
 let composerRecoveryReady = false;
 const composerRecoveryBarrier = agentHub.whenComposerRecoveryReady().then(() => {
@@ -247,7 +247,7 @@ const { isUserRunningProjection, projectCanonicalMessages, prependOlderHistory, 
 const {
   activeRunSubmissionTiming,
   activeRunMessageReceipts,
-  authoritativeActiveRunMessageReceipts,
+  authoritativeRunMessageReceipts,
   activeStageLabel,
   activeTaskRun,
   chronologicalMessages,
@@ -969,7 +969,7 @@ function deferredEntriesForTask(snapshot, taskIdValue) {
   ));
   return (snapshot?.deferredInputs ?? []).filter((item) => (
     queuedCommandUsesQueue(item, snapshot?.messageReceipts)
-    && !acceptedActiveRunQueueKeys.has(queueMessageIdentity(item))
+    && !acceptedRunQueueKeys.has(queueMessageIdentity(item))
     && !acceptedHistoryIds.has(String(item?.clientUserMessageId ?? item?.clientMessageId ?? "").trim())
     && !optimisticQueueSteerIds.has(String(item.id ?? ""))
     && !acknowledgedQueueRemovals.has(String(item.id ?? ""))
@@ -987,7 +987,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
   return [...outgoingMessages(taskIdValue).values()]
     .filter((message) => (
       !acceptedHistoryIds.has(String(message?.clientUserMessageId ?? "").trim())
-      && !acceptedActiveRunQueueKeys.has(queueMessageIdentity(message))
+      && !acceptedRunQueueKeys.has(queueMessageIdentity(message))
       && !acknowledgedQueueRemovals.has(String(message.queueAdmission?.id ?? message.itemId ?? "").trim())
       && !optimisticQueueSteerIds.has(String(message.queueAdmission?.id ?? ""))
       && (
@@ -3015,15 +3015,15 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
         acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now() });
       });
     }
-    const activeRunReceipts = authoritativeActiveRunMessageReceipts(snapshot.tasks);
-    const activeRunClientUserMessageIds = new Set(
-      activeRunReceipts.map((receipt) => receipt.clientUserMessageId),
+    const acceptedRunReceipts = authoritativeRunMessageReceipts(snapshot.tasks);
+    const acceptedRunClientUserMessageIds = new Set(
+      acceptedRunReceipts.map((receipt) => receipt.clientUserMessageId),
     );
     // A live provider acceptance can reach the client before the queue row
     // and receipt projections catch up. Both chat and queue use that proof.
-    acceptedActiveRunQueueKeys = new Set(activeRunReceipts.map(queueMessageIdentity));
+    acceptedRunQueueKeys = new Set(acceptedRunReceipts.map(queueMessageIdentity));
     const deferredInputs = (snapshot.deferredInputs ?? []).filter((item) => (
-      !acceptedActiveRunQueueKeys.has(queueMessageIdentity(item))
+      !acceptedRunQueueKeys.has(queueMessageIdentity(item))
     ));
     const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
       deferredInputs,
@@ -3037,7 +3037,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       }
       if (
         serverDeferredClientUserMessageIds.has(clientUserMessageId)
-        || activeRunClientUserMessageIds.has(clientUserMessageId)
+        || acceptedRunClientUserMessageIds.has(clientUserMessageId)
       ) optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
     }
     deferredClientUserMessageIds = new Set([

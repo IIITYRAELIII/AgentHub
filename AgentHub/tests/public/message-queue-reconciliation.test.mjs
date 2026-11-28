@@ -207,6 +207,15 @@ test("provider-accepted turn removes its stale queue row before message receipt 
     assert.equal(await row.count(), 0);
     await page.locator('[data-chat-pane] [data-turn-id="' + turnId + '"][data-role="user"]').waitFor({ timeout: 3000 });
     await otherRow.waitFor({ state: "visible" });
+
+    const unknown = structuredClone(running);
+    unknown.version = "activity-unknown-with-stale-queue";
+    unknown.tasks[0].running = false;
+    unknown.tasks[0].activityUnknown = true;
+    unknown.tasks[0].run.activityUnknown = true;
+    await applyFixtureSnapshot(page, unknown);
+    assert.equal(await row.count(), 0);
+    await otherRow.waitFor({ state: "visible" });
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);
   } finally { await browser.close(); }
 });
