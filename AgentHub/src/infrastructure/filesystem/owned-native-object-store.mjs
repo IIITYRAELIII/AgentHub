@@ -136,13 +136,14 @@ async function linkVerifiedObject(source, destination, identity) {
   await link(source, destination);
   const [from, to, ...after] = await readGroup([
     () => plain(source), () => plain(destination),
-    ...directories.map(directory => () => plain(directory, true).then(physical)),
+    ...directories.map(directory => () => plain(directory, true)),
   ], read => read());
   // Hardlink creation can change ctime on the shared inode.
   if (!sameObjectFile(from, to) || !equal(physical(identity), physical(from))
-      || identity.size !== from.size || identity.mtimeNs !== from.mtimeNs || !equal(before, after)) {
+      || identity.size !== from.size || identity.mtimeNs !== from.mtimeNs || !equal(before, after.map(physical))) {
     throw fail("Owned object hardlink identity changed");
   }
+  return [[source, from], [destination, to], ...directories.map((directory, index) => [directory, after[index]])];
 }
 
 // Same maintenance-operation owner as retention. Consumers own their HEAD,
@@ -197,8 +198,12 @@ export class OwnedNativeObjectStore {
     });
   }
   async #patch(row, phase, metadata, succeeded = false) {
-    const result = await this.#mutation(() => this.store.transition(row.operationId,
-      { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running", phase, metadata }, { expectedRevision: row.revision }));
+    const result = await this.#mutation(async () => {
+      const nextMetadata = typeof metadata === "function" ? await metadata() : metadata;
+      return this.store.transition(row.operationId,
+        { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running",
+          phase, metadata: nextMetadata }, { expectedRevision: row.revision });
+    });
     if (!result.applied) throw fail("Original object-storage revision changed");
     await this.afterCheckpoint(phase, result.operation);
     return result.operation;
@@ -386,7 +391,8 @@ export class OwnedNativeObjectStore {
     }
   }
 
-  async #linkObjects(repository, required, { exact = false } = {}) {
+  async #linkObjects(repository, required, identities = null) {
+    const exact = identities !== null;
     const sourceObjects = path.join(this.repository, "objects");
     const destObjects = path.join(repository, ".git", "objects");
     const inventory = await measureTaskOperation("native:object-inventory", async () => {
@@ -472,8 +478,13 @@ export class OwnedNativeObjectStore {
           directories.add(to);
         }
         const destination = path.join(to, file);
-        if (exact) await linkVerifiedObject(source, destination, identity);
-        else await immutableLink(source, destination, assertCurrent);
+        if (exact) {
+          for (const [file, info] of await linkVerifiedObject(source, destination, identity)) {
+            if (!identities.has(file)) identities.set(file, info);
+          }
+        } else {
+          await immutableLink(source, destination, assertCurrent);
+        }
         linked.add(path.relative(repository, destination).split(path.sep).join("/"));
       }
       return linked;
@@ -515,20 +526,37 @@ export class OwnedNativeObjectStore {
         // path policy before this independent consumer can serve its objects.
         if (process.platform === "win32") await this.#git(repository, ["config", "core.longpaths", "true"]);
         await this.#git(repository, ["config", "gc.auto", "0"]);
-        await this.#linkObjects(repository, new Set(objects), { exact: true });
+        const git = path.join(repository, ".git");
+        const identities = new Map(await readGroup(
+          [repository, git, path.join(git, "objects"), path.join(this.repository, "objects")],
+          async directory => [directory, await plain(directory, true)]));
+        await this.#linkObjects(repository, new Set(objects), identities);
         await measureTaskOperation("native:object-connectivity", async () => {
           if (!await hasExactGitCommitObjects((args, options) => this.#git(repository, args, options), inputs)) {
             throw fail("Object consumer is missing an exact input commit");
           }
           await this.#git(repository, ["fsck", "--connectivity-only", "--no-dangling", ...inputs]);
         });
-        row = await this.#patch(row, "linked", { physicalRepository: physical(await plain(repository, true)),
-          physicalGit: physical(await plain(path.join(repository, ".git"), true)) }, true);
+        await this.#guard();
+        if (!await absent(path.join(git, "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
+        // Check after the SQLite queue wait, also when a busy writer retries.
+        // The proof is local to provisioning: consumers can outlive a pool repack.
+        row = await this.#patch(row, "linked", async () => {
+          await measureTaskOperation("native:object-link-readback", () => readInventory([...identities], async ([file, before]) => {
+            const directory = before.isDirectory();
+            const after = await plain(file, directory);
+            if (!(directory ? equal(physical(before), physical(after)) : sameObjectFile(before, after))) {
+              throw fail("Owned object links changed before completion");
+            }
+          }));
+          return { physicalRepository: physical(identities.get(repository)), physicalGit: physical(identities.get(git)) };
+        }, true);
+      } else {
+        if (!equal(row.metadata.physicalRepository, physical(await plain(repository, true)))
+            || !equal(row.metadata.physicalGit, physical(await plain(path.join(repository, ".git"), true)))) throw fail("Native object consumer replaced");
+        if (!await absent(path.join(repository, ".git", "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
+        await this.#guard();
       }
-      if (!equal(row.metadata.physicalRepository, physical(await plain(repository, true)))
-          || !equal(row.metadata.physicalGit, physical(await plain(path.join(repository, ".git"), true)))) throw fail("Native object consumer replaced");
-      if (!await absent(path.join(repository, ".git", "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
-      await this.#guard();
       return { ...this.descriptor(), operationId: row.operationId, importOperationId: imported.operationId };
     });
   }

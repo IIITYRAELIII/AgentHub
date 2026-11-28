@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -113,6 +113,41 @@ test("a fresh consumer stops before linking when ownership changes", async t => 
   assert.equal(ready, true);
   assert.deepEqual(await readdir(path.join(consumer, ".git", "objects", "pack")), []);
 });
+
+for (const replacement of ["pack file", "pack directory"]) {
+  test("consumer refuses a replaced " + replacement + " before durable success", async t => {
+    let repository, replacedPath, originalPath, replacementIdentity;
+    const f = await fixture(t, { async gitAt(cwd, args, options) {
+      const output = await gitAt(cwd, args, options);
+      if (cwd === repository && args.includes("fsck") && !replacedPath) {
+        const packDir = path.join(repository, ".git", "objects", "pack");
+        const names = await readdir(packDir);
+        replacedPath = replacement === "pack directory"
+          ? packDir : path.join(packDir, names.find(name => name.endsWith(".pack")));
+        originalPath = path.join(f.root, "retained-original");
+        await rename(replacedPath, originalPath);
+        if (replacement === "pack directory") {
+          await mkdir(replacedPath);
+          for (const name of names) await link(path.join(originalPath, name), path.join(replacedPath, name));
+        } else {
+          await writeFile(replacedPath, await readFile(originalPath));
+        }
+        replacementIdentity = (await lstat(replacedPath, { bigint: true })).ino;
+        assert.notEqual(replacementIdentity, (await lstat(originalPath, { bigint: true })).ino);
+      }
+      return output;
+    } });
+    repository = path.join(f.root, "consumer");
+    const identityHash = "e".repeat(64);
+    const input = { repository, sourceRoot: f.source, inputs: [f.result], identityHash };
+    await assert.rejects(f.objects.provision(input), /object links changed before completion/u);
+    const receipt = f.store.getReadonly("native-object-consumer:" + identityHash);
+    assert.notEqual(receipt.status, "succeeded");
+    await assert.rejects(f.objects.provision(input), /requires its original recovery/u);
+    assert.equal((await lstat(replacedPath, { bigint: true })).ino, replacementIdentity);
+    if (replacement === "pack file") assert.deepEqual(await readFile(replacedPath), await readFile(originalPath));
+  });
+}
 
 test("two native consumers share one physical pack and retain independent metadata and history", async t => {
   let showIndexCalls = 0;
