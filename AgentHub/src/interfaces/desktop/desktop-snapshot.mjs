@@ -278,10 +278,11 @@ export function createDesktopSnapshotFactory({
       const clientUserMessageId = String(receipt?.clientUserMessageId ?? "").trim();
       const result = receipt?.result;
       if (!provider || !threadId || !clientUserMessageId || !result) return [];
-      const receiptOrigin = confirmedInterstreamOrigin(String(result.displayText ?? ""), {
-        origin: result.origin,
-        clientUserMessageId,
-      });
+      const displayText = String(result.displayText ?? "");
+      const identity = { origin: result.origin, clientUserMessageId };
+      // Older receipts stored the provider envelope in the display field.
+      const envelope = result.origin ? trustedInterstreamMessageDetails(displayText, identity) : null;
+      const receiptOrigin = envelope?.origin ?? confirmedInterstreamOrigin(displayText, identity);
       const receiptAuthor = receiptOrigin
         ? interstreamOriginAuthor(receiptOrigin) || String(result.author ?? "").trim()
         : "";
@@ -319,7 +320,7 @@ export function createDesktopSnapshotFactory({
         turnId: result.turnId ?? null,
         deliveredAt: result.deliveredAt ?? null,
         message: result.message ?? null,
-        displayText: String(result.displayText ?? ""),
+        displayText: envelope?.text ?? displayText,
         // The receipt leaves this owner already confirmed: a raw stored origin
         // that its own message cannot confirm never reaches the client, so every
         // surface downstream shares one trust rule instead of re-deriving it.

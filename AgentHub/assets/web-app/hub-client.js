@@ -998,6 +998,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
     ))
     .map((message) => {
       const admission = message.projectionState === "queued" ? message.queueAdmission : null;
+      const hasServerEntry = serverClientIds.has(message.clientUserMessageId);
       return {
         id: admission?.id ?? `local:${message.clientUserMessageId}`,
         state: message.deliveryState === "unconfirmed" ? "pending" : message.deliveryState === "steering"
@@ -1006,6 +1007,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
         clientUserMessageId: message.clientUserMessageId,
         text: message.responseAnnotationRequest
           || (message.responseAnnotations?.length ? "" : message.text),
+        ...(!hasServerEntry && message.kind === "interstream" ? { author: message.author } : {}),
         annotations: message.responseAnnotations ?? [],
         attachments: message.attachments ?? [],
         createdAt: admission?.createdAt ?? message.submittedAt ?? message.time,
@@ -1017,7 +1019,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
         remoteCommandId: message.remoteCommandId,
         cancellationAvailable: message.projectionAuthority === "canonical" && message.projectionState === "queued"
           && message.providerAccepted !== true && Boolean(message.itemId),
-        optimistic: !admission && !serverClientIds.has(message.clientUserMessageId),
+        optimistic: !admission && !hasServerEntry,
       };
     });
 }

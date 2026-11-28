@@ -2713,6 +2713,21 @@ test("a receipt reaches the client only with an origin its own message confirms"
   assert.equal(benignReceipt.author, author, "подтверждённый автор не дошёл до клиента");
   assert.equal(benignReceipt.origin?.requestId, origin.requestId);
   assert.equal(benignReceipt.origin?.streamName, origin.streamName);
+
+  const legacyEnvelope = createInterstreamMessage({ ...origin, text: "Old receipt body." });
+  const legacy = fixture();
+  legacy.state.receipts = receiptFor({ displayText: legacyEnvelope, author, origin });
+  const [legacyReceipt] = (await legacy.desktopSnapshot()).messageReceipts;
+  assert.equal(legacyReceipt.displayText, "Old receipt body.");
+  assert.equal(legacyReceipt.author, author);
+  assert.equal(legacyReceipt.origin?.requestId, origin.requestId);
+  assert.equal(legacy.state.receipts[0].result.displayText, legacyEnvelope);
+
+  const literal = fixture();
+  literal.state.receipts = [{ ...receiptFor({ displayText: legacyEnvelope })[0], clientUserMessageId: "own-message" }];
+  const [literalReceipt] = (await literal.desktopSnapshot()).messageReceipts;
+  assert.equal(literalReceipt.displayText, legacyEnvelope);
+  assert.equal(literalReceipt.author, undefined);
 });
 
 test("a restart failure invalidates the cache and survives disconnect until a later success", async (t) => {
