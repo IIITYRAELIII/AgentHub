@@ -1035,7 +1035,7 @@ export class TaskIntegrationGitService {
         ...(verified.changelogEntries ? { changelogEntries: verified.changelogEntries } : {}),
         adoptions: verified.adoptions ?? [] };
     }
-    const initial = primary ?? await primarySnapshot(projectRoot);
+    const initial = primary ?? await primarySnapshot(projectRoot, { includeDirty: false });
     const adoptions = await readNativeUpstreamAdoptions({
       git: (args, options = {}) => runGit(args, { ...options, cwd: initial.root }), tasks,
       repositoryRoot: initial.root, localMainCommit: initial.mainCommit });
@@ -1189,7 +1189,7 @@ export class TaskIntegrationGitService {
 
   async archivedNativeAwaitOriginal({ projectRoot, operationId } = {}) {
     this.#assertAvailable("archivedNativeAwaitOriginal");
-    const primary = await primarySnapshot(projectRoot), layout = this.#layout(primary.root);
+    const layout = this.#layout(await repositoryRoot(projectRoot));
     return withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`)], async () => {
       const journal = await readJson(path.join(layout.root, "native-preparation.json"));
       if (!journal?.publishedNotesArchive) return null;
@@ -2036,7 +2036,7 @@ export class TaskIntegrationGitService {
     const authority = this.#readPreparationAuthority(canonicalPath(projectRoot));
     if (authority && !preparationGitIsolationActive()) return withPreparationGitIsolation(authority.isolation.dataDir,
       () => this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent, metadataPreview }));
-    const primary = await primarySnapshot(projectRoot);
+    const primary = await primarySnapshot(projectRoot, { includeDirty: false });
     const layout = this.#layout(primary.root);
     const checkpoint = await readJson(layout.checkpointFile);
     if (allowAbsent && checkpoint === null) return null;
