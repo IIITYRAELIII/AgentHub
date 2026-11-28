@@ -3906,6 +3906,7 @@ function mergeHistoryLoadRequest(previous, next) {
     traceId: previous.traceId,
     queuedAt: previous.queuedAt,
     snapshotTraceId: previous.snapshotTraceId || next.snapshotTraceId,
+    terminalSnapshotTraceId: next.terminalSnapshotTraceId || previous.terminalSnapshotTraceId,
     refreshSource: previous.refreshSource || next.refreshSource,
     preserveScroll: previous.preserveScroll || next.preserveScroll,
     onlyWhenSelected: previous.onlyWhenSelected && next.onlyWhenSelected,
@@ -3918,6 +3919,7 @@ function enqueueTaskHistoryLoad(id, identity, {
   onlyWhenSelected = false,
   traceId = commandTrace.newId(),
   snapshotTraceId = "",
+  terminalSnapshotTraceId = "",
 } = {}) {
   let state = historyLoadStates.get(id);
   if (!state) {
@@ -3930,6 +3932,7 @@ function enqueueTaskHistoryLoad(id, identity, {
     traceId,
     queuedAt: performance.now(),
     snapshotTraceId,
+    terminalSnapshotTraceId,
     refreshSource,
     preserveScroll,
     onlyWhenSelected,
@@ -3960,7 +3963,8 @@ function enqueueTaskHistoryLoad(id, identity, {
           () => {
             controller?.signal.throwIfAborted();
             commandTrace.record("ui-control", "history-queue", performance.now() - pending.queuedAt,
-              pending.traceId, { ...pending.identity, requestTraceId: pending.snapshotTraceId,
+              pending.traceId, { ...pending.identity,
+                requestTraceId: pending.terminalSnapshotTraceId || pending.snapshotTraceId,
                 clientAssetRevision: "hub333.history.1" });
             return control("task-history", {
               ...pending.identity,
@@ -6415,6 +6419,7 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot, snapshotT
       refreshSource: historyRefreshSourceRequired({ answerTransition, catchUpPending }),
       preserveScroll: true,
       snapshotTraceId,
+      terminalSnapshotTraceId: answerTransition ? snapshotTraceId : "",
     });
   }));
 }

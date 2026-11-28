@@ -590,10 +590,15 @@ export function createDesktopTaskHistoryFactory({
       if (!source) throw new Error("Trace Thread does not belong to the Stream");
       const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
         ? params.clientTraceId : context?.commandId;
+      const traceSource = { provider, threadId: selectedThreadId, streamId: binding.streamId };
+      const traceTurnId = params.tracePage.turnId;
+      if (typeof traceTurnId === "string" && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,299}$/u.test(traceTurnId)) {
+        traceSource.turnId = traceTurnId;
+      }
       const traceTiming = exactTraceStarted !== null && commandId && commandTrace
         ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
           commandId, transport: context?.source ?? "desktop-control",
-          stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...metadata },
+          stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...traceSource, ...metadata },
         })
         : undefined;
       traceTiming?.("trace-history-binding", "succeeded", performance.now() - exactTraceStarted);
@@ -605,7 +610,9 @@ export function createDesktopTaskHistoryFactory({
       } catch (error) {
         if (traceTiming) {
           const decisions = {
+            "Trace source unavailable": "source-unavailable",
             "Trace source identity unavailable": "session-identity-unavailable",
+            "Invalid trace page identity": "invalid-page-identity",
             "Trace block is missing or ambiguous": "group-missing-or-ambiguous",
             "Trace source changed during read": "source-changed-during-read",
             "Trace source changed": "source-changed",

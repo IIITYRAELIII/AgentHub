@@ -158,7 +158,9 @@ test("real quote clicks acknowledge immediately and paint the exact card after l
     assert.deepEqual(serverEvents.map(event => event.stage), ["trace-history-binding", "trace-source-locate",
       "trace-worker-wait", "trace-source-read", "trace-worker-return", "trace-history-presentation"]);
     assert.ok(serverEvents.every(event => event.commandId === commandId && event.outcome === "succeeded"
-      && Number.isFinite(event.monotonicDurationMs)));
+      && Number.isFinite(event.monotonicDurationMs) && event.metadata.provider === binding.provider
+      && event.metadata.streamId === binding.streamId && event.metadata.threadId === binding.threadId
+      && event.metadata.turnId === turnId));
     const clientEvents = await page.evaluate(async id => {
       for (let i = 0; i < 30; i += 1) {
         await new Promise(resolve => requestAnimationFrame(resolve));
