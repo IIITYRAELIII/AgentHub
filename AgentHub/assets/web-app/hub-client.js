@@ -220,7 +220,7 @@ const pendingStreamRotations = new Map();
 const activeMaintenanceByTask = new Map();
 const batchedMessageRenders = new Map();
 let deferredClientUserMessageIds = new Set();
-let activeRunClientUserMessageIds = new Set();
+let acceptedActiveRunQueueKeys = new Set();
 let previousCanonicalCompletionKeys = new Set();
 let composerRecoveryReady = false;
 const composerRecoveryBarrier = agentHub.whenComposerRecoveryReady().then(() => {
@@ -958,12 +958,18 @@ function reconciledMessages(taskIdValue) {
   return chronologicalMessages([...canonical, searchHit], boundaries);
 }
 
+function queueMessageIdentity({ provider, threadId, streamId, clientUserMessageId, clientMessageId }) {
+  return JSON.stringify([provider, threadId, streamId, clientUserMessageId ?? clientMessageId]
+    .map((value) => String(value ?? "").trim()));
+}
+
 function deferredEntriesForTask(snapshot, taskIdValue) {
   const acceptedHistoryIds = new Set(providerAcceptedHistoryClientUserMessageIds(
     historyByTask.get(taskIdValue),
   ));
   return (snapshot?.deferredInputs ?? []).filter((item) => (
     queuedCommandUsesQueue(item, snapshot?.messageReceipts)
+    && !acceptedActiveRunQueueKeys.has(queueMessageIdentity(item))
     && !acceptedHistoryIds.has(String(item?.clientUserMessageId ?? item?.clientMessageId ?? "").trim())
     && !optimisticQueueSteerIds.has(String(item.id ?? ""))
     && !acknowledgedQueueRemovals.has(String(item.id ?? ""))
@@ -981,6 +987,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
   return [...outgoingMessages(taskIdValue).values()]
     .filter((message) => (
       !acceptedHistoryIds.has(String(message?.clientUserMessageId ?? "").trim())
+      && !acceptedActiveRunQueueKeys.has(queueMessageIdentity(message))
       && !acknowledgedQueueRemovals.has(String(message.queueAdmission?.id ?? message.itemId ?? "").trim())
       && !optimisticQueueSteerIds.has(String(message.queueAdmission?.id ?? ""))
       && (
@@ -3008,15 +3015,21 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
         acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now() });
       });
     }
-    const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
-      snapshot.deferredInputs,
-      snapshot.messageReceipts,
-    ));
     const activeRunReceipts = authoritativeActiveRunMessageReceipts(snapshot.tasks);
-    const nextActiveRunClientUserMessageIds = new Set(
+    const activeRunClientUserMessageIds = new Set(
       activeRunReceipts.map((receipt) => receipt.clientUserMessageId),
     );
-    activeRunClientUserMessageIds = nextActiveRunClientUserMessageIds;
+    // A live provider acceptance can reach the client before the queue row
+    // and receipt projections catch up. Both chat and queue use that proof.
+    acceptedActiveRunQueueKeys = new Set(activeRunReceipts.map(queueMessageIdentity));
+    const deferredInputs = (snapshot.deferredInputs ?? []).filter((item) => (
+      !acceptedActiveRunQueueKeys.has(queueMessageIdentity(item))
+    ));
+    const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
+      deferredInputs,
+      snapshot.messageReceipts,
+    ));
+    const previouslyDeferredClientUserMessageIds = deferredClientUserMessageIds;
     for (const clientUserMessageId of optimisticDeferredClientUserMessageIds) {
       for (const messages of outgoingByTask.values()) {
         const message = messages.get(clientUserMessageId);
@@ -3077,7 +3090,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     if (maintenanceChanged.has(effectiveSelectedId)) {
       renderTaskMessages(effectiveSelectedId, { preserveScroll: true });
     }
-    for (const deferred of snapshot.deferredInputs ?? []) {
+    for (const deferred of deferredInputs) {
       const clientUserMessageId = String(deferred.clientUserMessageId ?? "");
       const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
       if (!clientUserMessageId
@@ -3121,6 +3134,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
         providerAccepted: true,
         ...deliveryPatch("running"),
       });
+      if (previouslyDeferredClientUserMessageIds.has(clientUserMessageId)) {
+        renderTaskMessages(runTaskId, { preserveScroll: true });
+      }
     }
     const selected = representativeTasks.find(
       (task) => taskId(task.provider, task.threadId, task.streamId) === effectiveSelectedId,

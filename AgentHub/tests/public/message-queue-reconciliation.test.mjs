@@ -172,6 +172,45 @@ test("full client uses exact history evidence while preserving an unrelated unkn
   } finally { await browser.close(); }
 });
 
+test("provider-accepted turn removes its stale queue row before message receipt or history", async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const initial = snapshot();
+    const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+    const pending = { ...identity, id: "stale-server-row", clientUserMessageId: "starting-client",
+      state: "dispatching", text: "Queued submission with a live turn", clientProjectionIntent: "queue",
+      attachments: [] };
+    initial.deferredInputs = [pending, { ...pending, id: "other-server-row", clientUserMessageId: "other-client",
+      state: "queued", text: "Separate queued submission" }];
+    await openFixture(page, { fixtureSnapshot: initial });
+    const row = page.locator('.queue-item[data-queue-id="stale-server-row"]');
+    const otherRow = page.locator('.queue-item[data-queue-id="other-server-row"]');
+    await row.waitFor({ state: "visible" });
+    await otherRow.waitFor({ state: "visible" });
+
+    const starting = structuredClone(initial);
+    starting.version = "preparing-with-stale-queue";
+    const turnId = "live-provider-turn";
+    starting.tasks[0] = { ...starting.tasks[0], running: true, run: {
+      id: "live-run", operationKind: "user-turn", projectionState: "active", turnId,
+      clientUserMessageId: pending.clientUserMessageId, prompt: pending.text,
+      providerStart: { state: "observed", turnId: "different-turn" },
+    } };
+    await applyFixtureSnapshot(page, starting);
+    await row.waitFor({ state: "visible" });
+
+    const running = structuredClone(starting);
+    running.version = "accepted-with-stale-queue";
+    running.tasks[0].run.providerStart.turnId = turnId;
+    await applyFixtureSnapshot(page, running);
+    assert.equal(await row.count(), 0);
+    await page.locator('[data-chat-pane] [data-turn-id="' + turnId + '"][data-role="user"]').waitFor({ timeout: 3000 });
+    await otherRow.waitFor({ state: "visible" });
+    assert.equal((await bridgeCalls(page, "send-message")).length, 0);
+  } finally { await browser.close(); }
+});
+
 test("full client retires both cached same-turn steers and absorbs their late ACKs", async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
