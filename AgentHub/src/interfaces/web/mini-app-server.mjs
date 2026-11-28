@@ -1369,6 +1369,7 @@ export class MiniAppServer {
             ...(timing && action === "task-history" ? { historyTiming: timing } : {}),
           },
         });
+        const loopback = loopbackRequest(request);
         json(response, 200, {
           ok: true,
           result,
@@ -1379,9 +1380,10 @@ export class MiniAppServer {
           coldHistory: action === "task-history" && params.coldHistory === true
             && (params.limit === 30 || params.limit === 2) && params.before == null
             && params.refreshSource !== true && !params.tracePage,
-          interactive: (action === "task-history" && params.before == null && (!params.tracePage || Boolean(params.tracePage.groupId)))
+          interactive: (action === "task-history" && params.before == null
+            && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
             || (action === "snapshot" && params.compactSnapshot === true),
-          loopback: loopbackRequest(request),
+          loopback,
         });
       } catch (error) {
         const statusCode = Number(error?.statusCode) === 409 ? 409 : 400;

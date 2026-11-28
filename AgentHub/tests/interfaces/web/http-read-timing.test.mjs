@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import zlib from "node:zlib";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
 import { createDesktopMessageController } from "../../../src/interfaces/desktop/desktop-message-controller.mjs";
@@ -370,6 +372,57 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
       assert.deepEqual(await response.json(), result);
     }
   } finally { await server.close(); }
+});
+
+test("a forwarded exact quote keeps waiting for its selected gzip response", async () => {
+  let compressionStarted;
+  const compressed = new Promise(resolve => { compressionStarted = resolve; });
+  const nativeGzip = zlib.gzip;
+  let releaseCompression;
+  zlib.gzip = (body, done) => {
+    releaseCompression = () => {
+      releaseCompression = null;
+      done(null, zlib.gzipSync(body));
+    };
+    compressionStarted();
+  };
+  syncBuiltinESMExports();
+  let HeldGzipMiniAppServer;
+  try {
+    ({ MiniAppServer: HeldGzipMiniAppServer } = await import("../../../src/interfaces/web/mini-app-server.mjs?held-gzip"));
+  } finally {
+    zlib.gzip = nativeGzip;
+    syncBuiltinESMExports();
+  }
+  const result = { tracePage: { turnId: "exact-turn", groups: [
+    { id: "reasoning:exact", reasoning: "Exact reasoning ".repeat(4000) },
+  ] } };
+  const server = new HeldGzipMiniAppServer({ host: "127.0.0.1", port: 0,
+    journalDatabase: { subscribe: () => () => {} },
+    deviceStore: { resolveSession: async () => ({ id: "fixture-account", deviceId: "fixture-browser" }) },
+    controlHandler: async () => result });
+  try {
+    const { url } = await server.start();
+    let receivedHeaders = false;
+    const response = fetch(url + "api/control", {
+      method: "POST",
+      headers: { Authorization: "device forwarded-fixture", "X-Forwarded-For": "192.0.2.1",
+        "Content-Type": "application/json", "Accept-Encoding": "gzip" },
+      body: JSON.stringify({ action: "task-history",
+        params: { tracePage: { turnId: "exact-turn", groupId: "reasoning:exact" } } }),
+    }).then(reply => { receivedHeaders = true; return reply; });
+    await Promise.race([compressed, response.then(() => assert.fail("forwarded request skipped gzip"))]);
+    await delay(350);
+    assert.equal(receivedHeaders, false, "forwarded request fell back to identity while gzip was pending");
+    releaseCompression();
+    const reply = await response;
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get("content-encoding"), "gzip");
+    assert.deepEqual((await reply.json()).result, result);
+  } finally {
+    releaseCompression?.();
+    await server.close();
+  }
 });
 
 test("send timeline joins queue wake, controller return, and the durable HTTP receipt for the original", async () => {
