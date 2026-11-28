@@ -821,13 +821,36 @@ function patchOutgoing(taskIdValue, clientUserMessageId, patch) {
   renderTaskMessages(resolvedTaskId);
 }
 
-function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false } = {}) {
+function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, conversation = true } = {}) {
   try {
     if (queue) renderTaskQueue(taskIdValue);
-    renderTaskMessages(taskIdValue);
+    if (conversation) renderTaskMessages(taskIdValue);
   } catch (error) {
     console.error("Agent Hub outgoing message render failed", error);
   }
+}
+
+const firstResponsePaints = new Map();
+
+function observeFirstResponsePaint(taskIdValue, live, started) {
+  const commandId = liveUserMessagesByTask.get(taskIdValue)?.clientUserMessageId;
+  const turnId = live?.turnId;
+  if (!commandId || !turnId || !live?.text?.trim() || firstResponsePaints.get(taskIdValue) === turnId) return;
+  const showing = () => selectedTaskId === taskIdValue && document.documentElement.dataset.view === "chat";
+  if (!showing()) return;
+  firstResponsePaints.delete(taskIdValue);
+  firstResponsePaints.set(taskIdValue, turnId);
+  if (firstResponsePaints.size > 128) firstResponsePaints.delete(firstResponsePaints.keys().next().value);
+  const clear = () => {
+    if (firstResponsePaints.get(taskIdValue) === turnId) firstResponsePaints.delete(taskIdValue);
+  };
+  const scheduled = commandTrace.afterPaint("ui-render", "message-first-content-paint", started, commandId,
+    { turnId, clientAssetRevision, documentInstanceId }, () => {
+      const body = document.querySelector(".msg-live:not(.stream-chat-preview-live-card) [data-live-body]");
+      return { outcome: body?.textContent?.trim() && body.getClientRects().length ? "succeeded" : "failed" };
+    }, () => showing() && liveCardsByTask.get(taskIdValue)?.turnId === turnId,
+    outcome => { if (outcome !== "succeeded") clear(); });
+  if (!scheduled) clear();
 }
 
 function liveUserMessagesSignature(run) {
@@ -956,32 +979,37 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
     .filter((message) => (
       !acceptedHistoryIds.has(String(message?.clientUserMessageId ?? "").trim())
       && !acknowledgedQueueCancels.has(String(message.itemId ?? "").trim())
+      && !optimisticQueueSteerIds.has(String(message.queueAdmission?.id ?? ""))
       && (
         optimisticDeferredClientUserMessageIds.has(message.clientUserMessageId)
         || serverClientIds.has(message.clientUserMessageId)
         || messageAwaitsProviderAcceptance(message)
       )
     ))
-    .map((message) => ({
-      id: `local:${message.clientUserMessageId}`,
-      state: message.deliveryState === "unconfirmed" ? "pending" : message.deliveryState === "steering"
-        ? "steering"
-        : message.deliveryState === "sending" ? "dispatching" : "queued",
-      clientUserMessageId: message.clientUserMessageId,
-      text: message.responseAnnotationRequest
-        || (message.responseAnnotations?.length ? "" : message.text),
-      annotations: message.responseAnnotations ?? [],
-      attachments: message.attachments ?? [],
-      createdAt: message.submittedAt ?? message.time,
-      delivery: message.delivery,
-      deliveryState: message.deliveryState,
-      uploadState: message.uploadState,
-      admissionRetryAvailable: message.deliveryState === "unconfirmed" && Boolean(message.retryRequest),
-      remoteCommandId: message.remoteCommandId,
-      cancellationAvailable: message.projectionAuthority === "canonical" && message.projectionState === "queued"
-        && message.providerAccepted !== true && Boolean(message.itemId),
-      optimistic: !serverClientIds.has(message.clientUserMessageId),
-    }));
+    .map((message) => {
+      const admission = message.projectionState === "queued" ? message.queueAdmission : null;
+      return {
+        id: admission?.id ?? `local:${message.clientUserMessageId}`,
+        state: message.deliveryState === "unconfirmed" ? "pending" : message.deliveryState === "steering"
+          ? "steering"
+          : message.deliveryState === "sending" ? "dispatching" : "queued",
+        clientUserMessageId: message.clientUserMessageId,
+        text: message.responseAnnotationRequest
+          || (message.responseAnnotations?.length ? "" : message.text),
+        annotations: message.responseAnnotations ?? [],
+        attachments: message.attachments ?? [],
+        createdAt: admission?.createdAt ?? message.submittedAt ?? message.time,
+        ...(admission?.queueOrder !== undefined ? { queueOrder: admission.queueOrder } : {}),
+        delivery: message.delivery,
+        deliveryState: message.deliveryState,
+        uploadState: message.uploadState,
+        admissionRetryAvailable: message.deliveryState === "unconfirmed" && Boolean(message.retryRequest),
+        remoteCommandId: message.remoteCommandId,
+        cancellationAvailable: message.projectionAuthority === "canonical" && message.projectionState === "queued"
+          && message.providerAccepted !== true && Boolean(message.itemId),
+        optimistic: !admission && !serverClientIds.has(message.clientUserMessageId),
+      };
+    });
 }
 
 function renderTaskQueue(taskIdValue, snapshot = lastSnapshot) {
@@ -2269,7 +2297,10 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
   const activity = window.AgentHubMessageProjection.userRunActivity(projectedActiveUserRun(id, task));
   const running = activity.running;
   const unknown = activity.unknown || task.activityUnknown === true;
-  const unread = task.unread === true && !readMarker.cursorCovers(
+  const localView = acknowledgedFinalByTask.get(id);
+  const locallyViewed = localView?.locallyViewed === true
+    && localView.identity === readMarker.finalIdentity(task.latestFinal);
+  const unread = task.unread === true && !locallyViewed && !readMarker.cursorCovers(
     task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal)),
   );
   const serverSelected = id === serverSelectedId;
@@ -3087,7 +3118,10 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     rememberSelectedTaskId(effectiveSelectedId);
     for (const task of representativeTasks) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
-      agentHub.setLive(stableTaskId, updateLiveMessage(stableTaskId, task));
+      const liveStarted = commandTrace.now();
+      const live = updateLiveMessage(stableTaskId, task);
+      agentHub.setLive(stableTaskId, live);
+      if (stableTaskId === effectiveSelectedId) observeFirstResponsePaint(stableTaskId, live, liveStarted);
       agentHub.setRunning(stableTaskId, window.AgentHubMessageProjection.userRunActivity(
         projectedActiveUserRun(stableTaskId, task)).running);
     }
@@ -3570,11 +3604,12 @@ function displayedReadCard(id, final) {
   )) ?? null;
 }
 
-function projectReadReceipt(id, entry) {
+function projectReadReceipt(id, entry, tracePaint = true) {
   const current = snapshotTask(lastSnapshot, id);
   if (!current) return;
   const model = modelTask(current, lastSnapshot, selectedTaskId, selectedTaskId);
   agentHub.patchTask(id, { unread: model.unread, status: model.status, statusLabel: model.statusLabel });
+  if (!tracePaint) return;
   commandTrace.afterPaint("ui-render", "read-marker-clear", entry.viewedAt, entry.commandId,
     readMarkerMetadata(id, entry.final), () => {
       if (readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal) !== entry.identity) {
@@ -3602,7 +3637,7 @@ async function acknowledgeTaskFinal(id, entry) {
       retainReadMarker(confirmedReadCursorByThread, key,
         readMarker.newerReceipt(confirmedReadCursorByThread.get(key), { final: result.final, cursor: result.cursor }));
     }
-    projectReadReceipt(id, entry);
+    projectReadReceipt(id, entry, !entry.locallyViewed);
   } else if (result?.reason === "stale-final") void refresh();
   return result;
 }
@@ -3648,7 +3683,10 @@ function considerDisplayedFinal(id) {
       }
       entry.phase = "pending";
       entry.viewedAt = commandTrace.now();
+      const firstLocalView = !entry.locallyViewed;
+      entry.locallyViewed = true;
       const rect = card.getBoundingClientRect();
+      if (firstLocalView) projectReadReceipt(id, entry);
       void acknowledgeTaskFinal(id, entry).catch(() => { entry.phase = "retry"; });
       commandTrace.record("ui-render", "read-marker-view", commandTrace.now() - entry.paintStarted,
         entry.commandId, { ...readMarkerMetadata(id, final), render: "viewed",
@@ -4218,7 +4256,17 @@ function sendUserMessage(request, frozenParams = null) {
     optimisticDeferredClientUserMessageIds.add(request.requestId);
     deferredClientUserMessageIds.add(request.requestId);
   }
-  renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
+  const queueOnlyUpload = usesQueueOptimistically && requestAttachments.length > 0 && !previousAttempt;
+  renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically, conversation: !queueOnlyUpload });
+  if (queueOnlyUpload) {
+    const showing = () => selectedTaskId === request.taskId && document.documentElement.dataset.view === "chat";
+    if (showing()) commandTrace.afterPaint("ui-render", "message-upload-queue-paint",
+      Number.isFinite(request.submittedMonotonicMs) ? request.submittedMonotonicMs : commandTrace.now(),
+      request.requestId, { clientAssetRevision, documentInstanceId }, () => ({
+        outcome: [...document.querySelectorAll(".queue-item[data-queue-id]")].some(row =>
+          row.dataset.queueId === optimisticId && row.getClientRects().length) ? "succeeded" : "failed",
+      }), showing);
+  }
   return runAction(() => sendTransaction.run({
     send: async () => {
       if (frozenParams) {
@@ -4262,7 +4310,7 @@ function sendUserMessage(request, frozenParams = null) {
         let uploaded = 0;
         const project = (uploadState, delivery) => {
           updateOutgoing(request.taskId, request.requestId, { uploadState, delivery });
-          renderOutgoingWithoutBlockingSend(request.taskId, { queue: true });
+          renderOutgoingWithoutBlockingSend(request.taskId, { queue: true, conversation: !queueOnlyUpload });
         };
         attachmentSendSessions.set(request.requestId, session);
         try {
@@ -4319,6 +4367,10 @@ function sendUserMessage(request, frozenParams = null) {
         }
         assertCurrentSendTaskOperation(sendTaskOperation);
         updateOutgoing(request.taskId, request.requestId, { uploadedPaths: paths.slice() });
+        if (requestAttachments.length && Number.isFinite(request.submittedMonotonicMs)) {
+          commandTrace.record("ui-interaction", "message-upload-bytes-ready",
+            commandTrace.now() - request.submittedMonotonicMs, request.requestId, { render: clientProjectionIntent });
+        }
         renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
       }
       assertCurrentSendTaskOperation(sendTaskOperation);
@@ -4362,13 +4414,22 @@ function sendUserMessage(request, frozenParams = null) {
     receive: (result) => {
       const projection = queueHistoryReceiptProjection(result);
       const projectionStarted = commandTrace.now();
+      const admitted = result?.queueAdmission;
+      const exactQueuedAdmission = projection.ownsDeferredQueue && result?.queued === true
+        && result?.duplicate !== true && result?.remoteQueued !== true
+        && result?.clientUserMessageId === request.requestId
+        && result.provider === identity?.provider && result.threadId === identity?.threadId
+        && (result.streamId ?? "") === (identity?.streamId ?? "")
+        && typeof admitted?.id === "string" && admitted.id && admitted.id === result.id
+        && !admitted.id.startsWith("local:");
       agentHub.completeSend(request.requestId, { outcome: "accepted", taskId: request.taskId });
       updateOutgoing(request.taskId, request.requestId, {
         provider: identity?.provider ?? "",
         threadId: result?.threadId ?? identity?.threadId ?? "",
         streamId: result?.streamId ?? identity?.streamId ?? request.streamId,
         turnId: result?.turnId ?? "",
-        itemId: result?.itemId ?? request.requestId,
+        itemId: exactQueuedAdmission ? admitted.id : result?.itemId ?? request.requestId,
+        ...(exactQueuedAdmission ? { queueAdmission: { ...admitted, observedAt: performance.now() } } : {}),
         remoteQueued: result?.remoteQueued === true,
         remoteCommandId: result?.remoteCommandId ?? "",
         projectionAuthority: "canonical",
@@ -5213,7 +5274,8 @@ agentHub.on("queue:accept", ({ id, taskId: taskIdValue }) => runAction(() => run
   agentHub.toast(result?.message ?? "Сообщение будет отправлено после текущего хода");
 })));
 agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQueueAction(id, taskIdValue, async () => {
-  const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id);
+  const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
+    ?? [...(outgoingByTask.get(taskIdValue)?.values() ?? [])].find((item) => item.queueAdmission?.id === id);
   const clientUserMessageId = String(deferred?.clientUserMessageId ?? "").trim();
   optimisticQueueSteerIds.add(String(id ?? ""));
   if (clientUserMessageId) {
@@ -6373,6 +6435,7 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
     const previousSnapshot = lastSnapshot;
     await prepareSnapshotTransport();
     signal?.throwIfAborted();
+    const readStartedAt = performance.now();
     let snapshotResult = await control(
       "snapshot",
       window.AgentHubSnapshotTransport.requestParams(lastSnapshot),
@@ -6406,10 +6469,20 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
       }
     }
     void refreshConnectionLatency();
+    const settledAdmissionTasks = new Set();
+    for (const [id, messages] of outgoingByTask) {
+      for (const message of messages.values()) {
+        if (message.queueAdmission?.observedAt < readStartedAt) {
+          delete message.queueAdmission;
+          settledAdmissionTasks.add(id);
+        }
+      }
+    }
     if (snapshotResult?.notModified === true) {
       resetConnectionFailures();
       applySnapshotConnection(snapshot);
       considerDisplayedFinal(selectedTaskId);
+      for (const id of settledAdmissionTasks) renderTaskQueue(id);
     } else {
       applySnapshot(snapshot, { materialized: true });
     }

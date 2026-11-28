@@ -41,6 +41,31 @@ test("server controller composes live process, restart and autostart state", asy
   assert.deepEqual(snapshot.autostart, { supported: true, enabled: true });
 });
 
+test("chat projects resource state while independent settings reads are outstanding", async () => {
+  const autostart = Promise.withResolvers();
+  const github = Promise.withResolvers();
+  const calls = [], spans = [];
+  const controller = createController({
+    readAutostart: () => { calls.push("autostart"); return autostart.promise; },
+    githubAccount: { snapshot: () => { calls.push("github"); return github.promise; } },
+    setAutostart: async enabled => ({ supported: true, enabled }),
+  });
+  const refresh = controller.refreshSnapshotSettings((...args) => spans.push(args));
+  const anotherPoll = controller.refreshSnapshotSettings();
+  await Promise.resolve();
+  assert.deepEqual(calls, ["autostart", "github"]);
+  assert.equal(controller.projectSnapshot().process.pid, 42);
+  assert.equal(controller.projectSnapshot().githubAccount.status, "unavailable");
+  await controller.setAutostart({ enabled: true });
+  autostart.resolve({ supported: true, enabled: false });
+  github.resolve({ status: "connected", account: { id: 7, login: "fixture" } });
+  await Promise.all([refresh, anotherPoll]);
+  assert.deepEqual(controller.projectSnapshot().autostart, { supported: true, enabled: true });
+  assert.equal(controller.projectSnapshot().githubAccount.account.login, "fixture");
+  assert.deepEqual(spans.map(([key, outcome]) => [key, outcome]).sort(),
+    [["autostart", "succeeded"], ["githubAccount", "succeeded"]]);
+});
+
 test("server controller owns autostart installation and refreshed response", async () => {
   let invocation = null;
   const controller = createController({

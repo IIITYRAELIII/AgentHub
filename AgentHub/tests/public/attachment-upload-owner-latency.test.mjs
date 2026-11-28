@@ -93,3 +93,53 @@ test("public client ACK progress and failed owner observations survive the exist
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("one-part HTTP upload publishes once and resumes a lost receipt without retransmitting bytes", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-upload-single-"));
+  const secret = "p".repeat(43);
+  const server = new MiniAppServer({ port: 0, attachmentDirectory: path.join(root, "attachments"),
+    localAccessSecret: secret, journalDatabase: {
+      metadata: async () => ({ version: "isolated", revision: 0 }), subscribe: () => () => {},
+    } });
+  t.after(async () => { await server.close(); await rm(root, { recursive: true, force: true }); });
+  const address = await server.start();
+  const token = createLocalWebviewSession(secret).token;
+  const context = vm.createContext({ Blob, URL, crypto: webcrypto, Uint8Array, console });
+  context.window = context;
+  for (const file of ["composer-files.js", "upload.js"]) vm.runInContext(
+    await readFile(new URL(`../../assets/web-app/attachments/${file}`, import.meta.url), "utf8"), context);
+  const calls = [];
+  let accepted;
+  const uploader = context.AgentHubAttachmentUpload.create({ request: async (uri, init) => {
+    const target = new URL(uri, address.url);
+    calls.push([init.method, target.searchParams.get("id"), target.searchParams.get("single")]);
+    const response = await fetch(target, { ...init, headers: { ...init.headers, Authorization: `webview ${token}` } });
+    if (target.searchParams.has("single") && !accepted) {
+      assert.equal(response.ok, true);
+      accepted = await response.json();
+      return new Response("partial JSON", { status: 200 });
+    }
+    return response;
+  } });
+  const bytes = png().subarray(0, 256 * 1024);
+  const file = await context.AgentHubComposerFiles.prepare(new Blob([bytes]),
+    { name: "test.png", type: "image/png", size: bytes.length });
+  assert.equal((await uploader.capabilities()).supportsSingleRequest, true);
+  await assert.rejects(uploader.upload(file), { attachmentUploadReceiptUnconfirmed: true });
+  assert.equal(accepted.uploadId, file.uploadId);
+  assert.equal(accepted.sha256, sha(bytes));
+  assert.equal(await uploader.upload(file), accepted.path);
+  assert.deepEqual(calls, [["GET", null, null], ["POST", file.uploadId, "1"], ["GET", file.uploadId, null]]);
+  assert.deepEqual(await readFile(accepted.path), bytes);
+
+  const changed = Buffer.from(bytes);
+  changed[12] ^= 1;
+  const refused = await fetch(new URL(`/api/attachment-upload?id=${file.uploadId}&single=1&attemptedAt=${file.uploadAttemptedAt}`, address.url), {
+    method: "POST", headers: {
+      Authorization: `webview ${token}`, "Content-Type": "image/png",
+      "X-Agent-Hub-File-Name": "test.png", "X-Agent-Hub-Chunk-Sha256": sha(changed),
+    }, body: changed,
+  });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await readFile(accepted.path), bytes);
+});

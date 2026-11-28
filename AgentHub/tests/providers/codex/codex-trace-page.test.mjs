@@ -110,6 +110,21 @@ test("worker preview stays bounded; explicit pages recover every exact block wit
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test("exact trace resolves a complete first session record beyond the ordinary provenance window", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "agent-hub-long-trace-provenance-"));
+  const file = path.join(folder, "rollout.jsonl");
+  try {
+    const wideMeta = { ...meta, payload: { ...meta.payload, instructions: "Ж".repeat(150_000) } };
+    await writeFile(file, jsonl([wideMeta, row(1, "exact after long session metadata")]));
+    assert.equal((await readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-1" })).groups[0].reasoning,
+      "exact after long session metadata");
+    await writeFile(file, jsonl([wideMeta, row(1), { ...meta, payload: { id: "different-session" } }]));
+    await assert.rejects(readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-1" }), /identity unavailable/u);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
 test("trace lookup rejects duplicate identities, foreign turns and oversized blocks explicitly", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub239-trace-"));
   const file = path.join(directory, "rollout.jsonl");

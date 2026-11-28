@@ -1594,9 +1594,20 @@ export class MiniAppServer {
         let result;
         if (method === "GET") {
           result = id ? await measured("owner", () => this.#attachmentUploads.status(owner, id, timings))
-            : this.#attachmentUploads.capabilities();
+            : { ...this.#attachmentUploads.capabilities(), supportsSingleRequest: true };
         } else if (method === "POST" && id && url.searchParams.get("complete") === "1") {
           result = await measured("owner", () => this.#attachmentUploads.complete(owner, id, timings));
+        } else if (method === "POST" && id && url.searchParams.get("single") === "1") {
+          const attempt = url.searchParams.get("attemptedAt");
+          if (!/^\d{1,16}$/u.test(attempt ?? "")) throw new Error("Invalid upload attempt time");
+          const metadata = {
+            uploadId: id, attemptedAtMs: Number(attempt),
+            name: decodeURIComponent(String(request.headers["x-agent-hub-file-name"] ?? "")),
+            type: String(request.headers["content-type"] ?? ""),
+          };
+          const body = await measured("body", () => readBinaryBody(request, this.#attachmentUploadLimits.chunkBytes));
+          result = await measured("owner", () => this.#attachmentUploads.uploadSingle(owner, metadata, body,
+            String(request.headers["x-agent-hub-chunk-sha256"] ?? ""), timings));
         } else if (method === "POST" && !id) {
           const metadata = await measured("body", () => readJsonBody(request));
           result = await measured("owner", () => this.#attachmentUploads.begin(owner, metadata, timings));

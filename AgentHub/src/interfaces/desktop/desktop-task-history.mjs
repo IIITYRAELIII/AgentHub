@@ -591,15 +591,33 @@ export function createDesktopTaskHistoryFactory({
       const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
         ? params.clientTraceId : context?.commandId;
       const traceTiming = exactTraceStarted !== null && commandId && commandTrace
-        ? (stage, outcome, monotonicDurationMs) => commandTrace.recordBestEffort({
+        ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
           commandId, transport: context?.source ?? "desktop-control",
-          stage, outcome, monotonicDurationMs, metadata: { action: "task-history" },
+          stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...metadata },
         })
         : undefined;
       traceTiming?.("trace-history-binding", "succeeded", performance.now() - exactTraceStarted);
-      const tracePage = await historyReader.refresh(source, {
-        tracePage: params.tracePage, ...(traceTiming ? { traceTiming } : {}),
-      });
+      let tracePage;
+      try {
+        tracePage = await historyReader.refresh(source, {
+          tracePage: params.tracePage, ...(traceTiming ? { traceTiming } : {}),
+        });
+      } catch (error) {
+        if (traceTiming) {
+          const decisions = {
+            "Trace source identity unavailable": "session-identity-unavailable",
+            "Trace block is missing or ambiguous": "group-missing-or-ambiguous",
+            "Trace source changed during read": "source-changed-during-read",
+            "Trace source changed": "source-changed",
+            "Trace source prefix changed": "prefix-changed",
+            "Trace source contains an invalid record": "invalid-record",
+            "Trace source contains an incomplete record": "incomplete-record",
+          };
+          const decision = Object.hasOwn(decisions, error?.message) ? decisions[error.message] : "read-failed";
+          traceTiming("trace-source-refusal", "failed", 0, { decision });
+        }
+        throw error;
+      }
       const presentationStarted = performance.now();
       const groups = tracePage.groups.map(assistantTraceAnnotationPresentation);
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);

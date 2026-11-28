@@ -160,7 +160,9 @@ export function createDesktopReadSystemWiring({
       exchangeRates: services.exchangeRates,
       server: {
         snapshot: services.serverSnapshot,
+        refreshSettings: services.refreshServerSnapshotSettings,
       },
+      commandTrace: services.commandTrace,
       warn: services.warn,
     },
     readModel: {

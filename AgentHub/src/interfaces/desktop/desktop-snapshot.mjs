@@ -138,6 +138,7 @@ export function createDesktopSnapshotFactory({
   telemetry = {},
   board = {},
   server = {},
+  commandTrace = null,
   readState = null,
   revision = null,
   monotonicNow = () => performance.now(),
@@ -749,7 +750,8 @@ export function createDesktopSnapshotFactory({
     messageReceiptsVersion = "",
     messagePinsVersion = "",
     messageReceiptIds = [],
-  } = {}) {
+    clientTraceId = "",
+  } = {}, requestContext = null) {
     if (!Array.isArray(messageReceiptIds) || messageReceiptIds.some(id => typeof id !== "string" || !id.trim())) {
       throw new TypeError("messageReceiptIds must contain exact command identities");
     }
@@ -772,6 +774,14 @@ export function createDesktopSnapshotFactory({
       // known state now and let the following poll receive the refreshed list.
       scheduleCatalogRefresh(refresh);
     }
+    const settingsTraceId = traceId(clientTraceId) || traceId(requestContext?.commandId);
+    void server.refreshSettings?.(settingsTraceId && commandTrace ? (component, outcome, duration, loop) => {
+      commandTrace.recordBestEffort?.({
+        commandId: settingsTraceId, stage: "snapshot-server-setting", outcome,
+        transport: requestContext?.source || "desktop-control", monotonicDurationMs: duration,
+        metadata: { component, ...loop },
+      });
+    } : null);
     const cacheKey = versionCacheKey({ accountId, compactSnapshot, snapshotProtocol: protocol });
     const revisionParams = { accountId, compactSnapshot, snapshotProtocol: protocol };
     const requestedCollectionVersions = {

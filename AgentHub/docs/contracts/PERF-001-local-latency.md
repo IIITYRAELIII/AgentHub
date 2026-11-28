@@ -240,6 +240,7 @@ budget for agent evidence or change automatic preview reads
   rehashing the same bytes from the opened file. Any appended bytes in the
   requested snapshot still pass through the parser. The response carries the
   complete prefix hash and the same group and ambiguity checks (ADR-HUB-546).
+  Filesystem reads are batched independently of the bounded parser chunks.
   Creating a quote renders the complete selection on the first click while
   this exact read runs. The original client trace ID links provisional
   quote paint, source read, verified draft binding and confirmed paint.
@@ -252,6 +253,13 @@ pages; append does not shift that snapshot, and changed prefixes fail closed.
 The browser retains only the displayed page. This is an explicit detail-read
 exception to the automatic 16 MiB tail policy: each page scans its fixed prefix,
 so time is proportional to source size, not promised constant time (ADR-0077).
+
+Desktop chat snapshots project the latest observed Server Control settings.
+Autostart and GitHub-account reads are independent background operations with one
+outstanding read per source. Their results participate in the snapshot revision
+and a read started before an acknowledged settings change cannot replace that
+change. The request that starts a read records its wall time and event-loop
+window separately from the chat snapshot build.
 The 4 MiB bound describes retained record representations, not total process
 heap or RSS; input chunks, ordinary parsed records and the bounded page coexist.
 

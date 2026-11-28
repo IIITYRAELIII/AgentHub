@@ -53,7 +53,7 @@ export class DesktopReadModelService {
       accountId,
       // Apply canonical read/run state before collection hashes are calculated.
       projectTask: (task) => this.projectTask(task, accountId),
-    });
+    }, context);
   }
 
   latestFinal(entry) {

@@ -8,7 +8,8 @@ const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const PAGE_BYTES = 512 * 1024;
 const PAGE_ITEMS = 50;
 const PAGE_CHUNK_BYTES = 64 * 1024;
-const HASH_CHUNK_BYTES = 512 * 1024;
+const SOURCE_READ_BYTES = 1024 * 1024;
+const HASH_CHUNK_BYTES = 4 * 1024 * 1024;
 const EXACT_PREFIX_LIMIT = 4;
 const EXACT_PREFIX_GROUPS = 256;
 const EXACT_PREFIX_GROUP_BYTES = 1024 * 1024;
@@ -47,6 +48,14 @@ function retainExactPrefix(prefix) {
   if (exactPrefixes.size > EXACT_PREFIX_LIMIT) exactPrefixes.delete(exactPrefixes.keys().next().value);
 }
 
+async function* parserChunks(chunks) {
+  for await (const block of chunks) {
+    for (let offset = 0; offset < block.length; offset += PAGE_CHUNK_BYTES) {
+      yield block.subarray(offset, offset + PAGE_CHUNK_BYTES);
+    }
+  }
+}
+
 // Explicit detail reads run in the rollout worker, never during polling.
 export async function readCodexTracePage(rolloutPath, request = {}) {
   assertCodexRolloutReadAllowed("readCodexTracePage");
@@ -65,7 +74,8 @@ export async function readCodexTracePage(rolloutPath, request = {}) {
 
 async function readTracePrefix(file, rolloutPath, request, { turnId, offset, groupId }) {
   const before = await file.stat();
-  const generation = await rolloutObservationGeneration(rolloutPath, before);
+  const provenance = { handle: file, maxFirstRecordBytes: MAX_LINE_BYTES };
+  const generation = await rolloutObservationGeneration(rolloutPath, before, undefined, provenance);
   if (!generation) throw new Error("Trace source identity unavailable");
   const size = request.sourceSize ?? before.size;
   if (!Number.isSafeInteger(size) || size < 0 || size > before.size
@@ -104,10 +114,10 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
 
   prefix?.groups.forEach(({ group, bytes }, index) => collectGroup(group, index, bytes));
   const chunks = start < size ? file.createReadStream({
-    start, end: size - 1, highWaterMark: PAGE_CHUNK_BYTES, autoClose: false,
+    start, end: size - 1, highWaterMark: SOURCE_READ_BYTES, autoClose: false,
   }) : [];
   let scanned = start;
-  for await (const chunk of chunks) {
+  for await (const chunk of parserChunks(chunks)) {
     hash.update(chunk);
     scanned += chunk.length;
     endedAtNewline = chunk.at(-1) === 10;
@@ -172,7 +182,9 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
   const after = await stat(rolloutPath);
   if (after.size < before.size || !sameFile(after, before)
     || (after.size === before.size && after.mtimeMs !== before.mtimeMs)
-    || generation !== await rolloutObservationGeneration(rolloutPath, after)) throw new Error("Trace source changed during read");
+    || generation !== await rolloutObservationGeneration(rolloutPath, after, undefined, provenance)) {
+    throw new Error("Trace source changed during read");
+  }
   // Exact-ID lookups reject repeated provider IDs rather than guessing which
   // occurrence a citation meant. Ordinary browsing preserves both records.
   if (groupId && (groups.length !== 1 || nextOffset !== null)) throw new Error("Trace block is missing or ambiguous");

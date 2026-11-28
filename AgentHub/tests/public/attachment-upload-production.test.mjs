@@ -11,6 +11,62 @@ async function attach(page, size = 2 * 1024 * 1024 + 7) {
 }
 async function persisted(page) { return page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), draftKey); }
 
+test("an exact queue admission enables its controls before the next snapshot", { timeout: 20_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const current = snapshot();
+    Object.assign(current.tasks[0], { running: true, run: {
+      turnId: "running-turn", operationKind: "user-turn", projectionState: "active",
+    } });
+    await openFixture(page, { fixtureSnapshot: current });
+    await page.evaluate(() => {
+      const bridge = window.__agentHubVscode;
+      const post = bridge.postMessage;
+      const respond = (message, result) => queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "agenthub:control-result", id: message.id, ok: true, result },
+      })));
+      window.__queueControlCalls = [];
+      bridge.postMessage = (message) => {
+        if (message.action === "send-message") {
+          window.__queueControlCalls.push(message);
+          return;
+        }
+        if (message.action === "snapshot") return;
+        if (message.action === "deferred-input") {
+          window.__queueControlCalls.push(message);
+          respond(message, { accepted: true });
+          return;
+        }
+        post(message);
+      };
+      window.__confirmQueueAdmission = () => {
+        const send = window.__queueControlCalls[0];
+        const { provider, threadId, streamId, clientUserMessageId } = send.params;
+        const id = "exact-admitted-item";
+        respond(send, { accepted: false, deferred: true, queued: true, reason: "task-running",
+          provider, threadId, streamId, clientUserMessageId, id,
+          queueAdmission: { id, createdAt: new Date().toISOString(), queueOrder: 17 } });
+      };
+    });
+    await page.locator("[data-composer-input]").fill("Queue this before any refresh");
+    await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
+    await page.waitForFunction(() => window.__queueControlCalls.length === 1);
+    assert.equal(await page.locator(".queue-item [data-action='queue-pause']").count(), 0);
+    await page.evaluate(() => window.__confirmQueueAdmission());
+    const row = page.locator(".queue-item[data-queue-id='exact-admitted-item']");
+    await row.locator("[data-action='queue-edit']").waitFor({ state: "visible", timeout: 5_000 });
+    await row.locator("[data-action='queue-pause']").click();
+    await page.waitForFunction(() => window.__queueControlCalls.length === 2);
+    assert.deepEqual(await page.evaluate(() => {
+      const { id, action } = window.__queueControlCalls[1].params;
+      return { id, action };
+    }), { id: "exact-admitted-item", action: "pause" });
+  } finally {
+    await browser.close();
+  }
+});
+
 test("upload hides header actions only while active and keeps the separate queue", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });

@@ -1,6 +1,6 @@
 import { createReadStream } from "node:fs";
 import { mkdir, readFile, rename, rm, open, link, opendir, stat } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -197,37 +197,66 @@ export class AttachmentUploadService {
     return { records, record };
   }
   begin(userId, metadata, timings = null) {
-    return this.#run(this.#user(userId), async () => {
-      const user = this.#user(userId);
-      const uploadId = this.#id(metadata?.uploadId);
-      const name = String(metadata?.name ?? "");
-      const type = attachmentContentType(name, metadata?.type);
-      const size = Number(metadata?.size);
-      const attemptedAtMs = metadata?.attemptedAtMs;
-      if (!name || name.length > 1024 || !Number.isSafeInteger(size) || size < 1) throw failure("Invalid upload metadata");
-      if (size > this.#limits.maxBytes) throw failure("Attachment exceeds upload limit", 413);
-      const now = this.#now();
-      if (attemptedAtMs !== undefined && (!Number.isSafeInteger(attemptedAtMs) || attemptedAtMs < 1
-        || attemptedAtMs > now + 5 * 60_000)) throw failure("Invalid upload attempt time");
-      const records = await this.#expire(user, await this.#load(user));
-      const previous = records.find((record) => record.uploadId === uploadId);
-      if (previous) {
-        if (["expired", "cancelled"].includes(previous.status)) throw failure("Upload no longer available", 410, previous.status);
-        if (previous.name !== name || previous.type !== type || previous.size !== size) throw failure("Upload metadata conflict", 409);
-        if (previous.attemptedAtMs !== attemptedAtMs) throw failure("Upload attempt conflict", 409);
-        return this.#verifiedView(user, previous);
+    const user = this.#user(userId);
+    return this.#run(user, async () => {
+      const { record } = await this.#admit(user, metadata);
+      return this.#verifiedView(user, record);
+    }, timings);
+  }
+
+  async #admit(user, metadata, singleSha256 = null) {
+    const uploadId = this.#id(metadata?.uploadId);
+    const name = String(metadata?.name ?? "");
+    const type = attachmentContentType(name, metadata?.type);
+    const size = Number(metadata?.size);
+    const attemptedAtMs = metadata?.attemptedAtMs;
+    if (!name || name.length > 1024 || !Number.isSafeInteger(size) || size < 1) throw failure("Invalid upload metadata");
+    if (size > this.#limits.maxBytes) throw failure("Attachment exceeds upload limit", 413);
+    const now = this.#now();
+    if (attemptedAtMs !== undefined && (!Number.isSafeInteger(attemptedAtMs) || attemptedAtMs < 1
+      || attemptedAtMs > now + 5 * 60_000)) throw failure("Invalid upload attempt time");
+    const records = await this.#expire(user, await this.#load(user));
+    const previous = records.find((record) => record.uploadId === uploadId);
+    if (previous) {
+      if (["expired", "cancelled"].includes(previous.status)) throw failure("Upload no longer available", 410, previous.status);
+      if (previous.name !== name || previous.type !== type || previous.size !== size) throw failure("Upload metadata conflict", 409);
+      if (previous.attemptedAtMs !== attemptedAtMs) throw failure("Upload attempt conflict", 409);
+      if (singleSha256 && (previous.singleSha256 && previous.singleSha256 !== singleSha256
+        || previous.sha256 && previous.sha256 !== singleSha256
+        || previous.received.some(part => part.index !== 0 || part.sha256 !== singleSha256 || part.size !== size))) {
+        throw failure("Upload chunk conflict", 409);
       }
-      if (attemptedAtMs !== undefined && now >= attemptedAtMs + this.#limits.ttlMs) throw failure("Upload attempt expired", 410, "expired");
-      const active = records.filter((item) => item.status === "uploading" || item.status === "ready");
-      if (active.length >= this.#limits.maxUploads || active.reduce((total, item) => total + item.size, 0) + size > this.#limits.maxTotalBytes) {
-        throw failure("Upload quota exceeded", 429);
+      return { records, record: previous };
+    }
+    if (attemptedAtMs !== undefined && now >= attemptedAtMs + this.#limits.ttlMs) throw failure("Upload attempt expired", 410, "expired");
+    const active = records.filter((item) => item.status === "uploading" || item.status === "ready");
+    if (active.length >= this.#limits.maxUploads || active.reduce((total, item) => total + item.size, 0) + size > this.#limits.maxTotalBytes) {
+      throw failure("Upload quota exceeded", 429);
+    }
+    const record = { uploadId, name, type, size, status: "uploading", received: [], attemptedAtMs,
+      ...(singleSha256 ? { singleSha256 } : {}),
+      expiresAt: Math.min(now + this.#limits.ttlMs,
+        attemptedAtMs === undefined ? Infinity : attemptedAtMs + this.#limits.ttlMs) };
+    records.push(record);
+    await this.#save(user, records);
+    return { records, record };
+  }
+
+  uploadSingle(userId, metadata, body, sha256, timings = null) {
+    const user = this.#user(userId);
+    return this.#run(user, async () => {
+      if (body.length < 1 || body.length > this.#limits.chunkBytes || !HASH.test(sha256) || digest(body) !== sha256) {
+        throw failure("Invalid upload chunk or hash");
       }
-      const record = { uploadId, name, type, size, status: "uploading", received: [], attemptedAtMs,
-        expiresAt: Math.min(now + this.#limits.ttlMs,
-          attemptedAtMs === undefined ? Infinity : attemptedAtMs + this.#limits.ttlMs) };
-      records.push(record);
-      await this.#save(user, records);
-      return this.#view(record);
+      const { records, record } = await this.#admit(user, { ...metadata, size: body.length }, sha256);
+      if (record.status === "ready") return this.#verifiedView(user, record);
+      this.#assertImage(record, body.subarray(0, 12));
+      const directory = path.join(this.#directory(user), record.uploadId);
+      await mkdir(directory, { recursive: true });
+      const temporary = path.join(directory, `single-${randomUUID()}.tmp`);
+      await durableWrite(temporary, body);
+      record.received = [{ index: 0, size: body.length, sha256 }];
+      return this.#publishReady(user, records, record, directory, temporary, sha256);
     }, timings);
   }
   status(userId, uploadId, timings = null) {
@@ -241,6 +270,7 @@ export class AttachmentUploadService {
       if (record.status !== "uploading") throw failure("Upload is not writable", 409);
       const expected = Math.min(this.#limits.chunkBytes, record.size - index * this.#limits.chunkBytes);
       if (!Number.isSafeInteger(index) || index < 0 || expected < 1 || body.length !== expected || !HASH.test(sha256) || digest(body) !== sha256) throw failure("Invalid upload chunk or hash");
+      if (record.singleSha256 && record.singleSha256 !== sha256) throw failure("Upload chunk conflict", 409);
       const previous = record.received.find((part) => part.index === index);
       if (previous) {
         if (previous.sha256 !== sha256 || previous.size !== body.length) throw failure("Upload chunk conflict", 409);
@@ -282,23 +312,30 @@ export class AttachmentUploadService {
           if (partSize !== part.size || partHash.digest("hex") !== part.sha256) throw failure("Upload part is corrupt", 409);
         }
         if (size !== record.size) throw failure("Upload size mismatch", 409);
-        if (record.type.startsWith("image/") && !imageMatchesContentType(prefix, record.type)) {
-          throw failure("Attachment content does not match its image type", 400);
-        }
+        this.#assertImage(record, prefix);
         await measured("storageSync", () => output.sync());
       } finally { await measured("storageClose", () => output.close()); }
-      const sha256 = hash.digest("hex");
-      const target = this.#target(user, record);
-      try { await measured("storagePublish", () => link(temporary, target)); }
-      catch (error) {
-        if (error.code !== "EEXIST") throw error;
-        await this.#verifiedView(user, { ...record, status: "ready", path: target, sha256 });
-      }
-      record.status = "ready"; record.path = target; record.sha256 = sha256;
-      await this.#save(user, records);
-      await measured("storageCleanup", () => rm(directory, { recursive: true, force: true }));
-      return this.#view(record);
+      return this.#publishReady(user, records, record, directory, temporary, hash.digest("hex"));
     }, timings);
+  }
+
+  #assertImage(record, prefix) {
+    if (record.type.startsWith("image/") && !imageMatchesContentType(prefix, record.type)) {
+      throw failure("Attachment content does not match its image type", 400);
+    }
+  }
+
+  async #publishReady(user, records, record, directory, temporary, sha256) {
+    const target = this.#target(user, record);
+    try { await measured("storagePublish", () => link(temporary, target)); }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      await this.#verifiedView(user, { ...record, status: "ready", path: target, sha256 });
+    }
+    record.status = "ready"; record.path = target; record.sha256 = sha256;
+    await this.#save(user, records);
+    await measured("storageCleanup", () => rm(directory, { recursive: true, force: true }));
+    return this.#view(record);
   }
   cancel(userId, uploadId, timings = null) {
     return this.#run(this.#user(userId), async () => {

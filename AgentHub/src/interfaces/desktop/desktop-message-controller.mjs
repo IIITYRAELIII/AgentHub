@@ -239,6 +239,7 @@ export function createDesktopMessageController({
           clientUserMessageId,
           clientProjectionIntent,
           followUpMode,
+          ...(usesDurableIntake ? { messageFingerprint: fingerprint } : {}),
         });
         submission?.finish({ outcome: "succeeded" });
       } catch (error) {
@@ -252,7 +253,7 @@ export function createDesktopMessageController({
         await persistReceipts();
         throw error;
       }
-      const { snapshot: _snapshot, ...admissionResult } = result;
+      const { snapshot: _snapshot, queueAdmission, ...admissionResult } = result;
       const storedResult = {
         ...admissionResult,
         streamId: target.streamId,
@@ -280,7 +281,7 @@ export function createDesktopMessageController({
         }
       }
       if (!usesDurableIntake) await persistReceipts();
-      return storedResult;
+      return queueAdmission ? { ...storedResult, queueAdmission } : storedResult;
     })();
     inflightReceipts.set(receiptKey, { fingerprint, promise, attachments: [...attachments] });
     try {

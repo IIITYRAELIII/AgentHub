@@ -16,6 +16,43 @@ import { TaskIdentityResolver } from "../../src/application/task-identity-resolv
 import { ClientTaskSelectionService } from "../../src/application/client-task-selection-service.mjs";
 import { HubSessionState } from "../../src/runtime/hub-session-state.mjs";
 
+test("explicit queue admission into an active Thread survives a lost reply without a runtime snapshot", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-addressed-queue-"));
+  let state;
+  try {
+    state = new RuntimeStateStore({ dataDir: root });
+    const target = { provider: "codex", threadId: "thread-1", streamId: "stream-1", clientSource: "local-mini-app" };
+    const messageId = "queue-while-running";
+    const queue = new DeferredInputStore();
+    const receipt = new MessageReceiptRegistry();
+    const failFullSave = async () => assert.fail("queue admission must not wait for a full runtime save");
+    const intake = new DeferredInputService({ store: queue, persist: failFullSave, removeFiles: async () => {},
+      notify: async () => null, persistIntake: (item, destination, fallbackReceipt) =>
+        state.saveDeferredIntake({ item, destination, receipt: receipt.get(item) ?? fallbackReceipt }) });
+    const unexpected = async () => assert.fail("explicit queue admission must not touch the provider");
+    const coordinator = new RunCoordinator({ taskRuns: { forTask: () => ({ id: "active", status: "running" }) },
+      providers: { call: unexpected }, externalActivity: unexpected, repositoryConflict: unexpected,
+      beginRun: unexpected, rollbackAdmission: unexpected, launchTurn: unexpected,
+      deferInput: (...args) => intake.defer(...args) });
+    const controller = createDesktopMessageController({ runCoordinator: coordinator, durableIntake: true,
+      attachmentPaths: async () => [], resolveTarget: async () => target,
+      receipts: receipt, persistReceipts: failFullSave });
+    const result = await controller.sendMessage({ text: "Exact original", ...target, clientUserMessageId: messageId,
+      clientProjectionIntent: "queue", followUpMode: "queue" });
+    assert.equal(result.reason, "task-running");
+    assert.equal(result.queueAdmission.id, result.id);
+    await state.close();
+    state = new RuntimeStateStore({ dataDir: root });
+    const stored = state.messageCommand(messageId);
+    assert.equal(stored.state, "queued");
+    assert.equal(stored.item.id, result.id);
+    assert.equal(stored.item.clientProjectionIntent, "queue");
+  } finally {
+    await state?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "contour-wiring-"));
   const dataDir = path.join(root, "data"); const recording = path.join(root, "recording");
