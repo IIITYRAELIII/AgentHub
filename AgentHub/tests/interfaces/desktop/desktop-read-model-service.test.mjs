@@ -175,6 +175,21 @@ test("Desktop read model keeps a legacy final read after revision migration", as
   assert.equal(task.unread, false);
 });
 
+test("the indexed origin overrides the saved title for the same final and retains a legacy read", async () => {
+  const task = { provider: "codex", threadId: "thread-1" };
+  const { service } = serviceFixture({ snapshot: { tasks: [task] } });
+  const saved = { ...task, turnId: "turn-1", updatedAt: "2026-08-05T10:00:00Z", text: "Old heading" };
+  service.lastTaskMessage = () => saved;
+  service.readStateStore.readyAnswers = () => [{ ...task, turnId: saved.turnId,
+    revision: 1, completedAt: saved.updatedAt, interstreamOnly: true }];
+  const before = service.projectTask(task, "owner");
+  assert.equal(before.latestFinal.interstreamOnly, true);
+  assert.equal(before.readyAnswers[0].title, undefined);
+  service.readStateStore.get = () => ({ answerAtMs: Date.parse(saved.updatedAt),
+    answerTurnId: saved.turnId, answerRevision: 0 });
+  assert.deepEqual(service.projectTask(task, "owner").readyAnswers, []);
+});
+
 test("Desktop read model does not revive stale unread without a canonical final", async () => {
   const { service } = serviceFixture({
     snapshot: { tasks: [{

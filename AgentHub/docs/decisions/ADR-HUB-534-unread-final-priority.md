@@ -11,8 +11,9 @@ The terminal transaction indexes the turn identity, terminal revision, completio
 and verified answer origin. The read model selects entries at the account cursor using
 the chronology index. Legacy last-message identities seed the transition. Pre-index
 answers already overwritten in a legacy projection do not require a history scan.
-Selecting an answer acknowledges its chronological prefix. Selecting the running turn
-acknowledges the observed tail. Clearing dotted marks skips a solid mark.
+Selecting an answer acknowledges its chronological prefix. Clicking the tail button in either an idle or running Thread
+acknowledges the observed tail. New arrivals retain their own marker. The selected
+Thread’s current run projection owns the button label through tab changes and history completion. Clearing dotted marks skips a solid mark.
 
 Each document keeps a scalar viewport anchor and offset per catalog binding. Ordinary
 switching restores it, including after a newer answer. A fresh document or missing
@@ -26,3 +27,11 @@ A same-status terminal revision can omit its completion time. The existing
 terminal store supplies its verified completion time to the ready-answer projection while keeping the current revision, answer,
 and classification. Commit and exact recovery ACK maintain the same index.
 The raw terminal revisions are retained. A late ACK cannot move a newer answer.
+
+An observed Codex turn may retain its accepted root alias in providerStart and its
+history item while losing the origin on completion. For this historical shape,
+the ready index requires the exact turn, the matching root alias, and the
+successful send audit covering both the envelope and the stored message body.
+A direct user follow-up keeps the mixed turn direct. Older ready entries recover
+this classification in the post-Ready title pass. The regular projection timer
+retries a failed pass until it succeeds.

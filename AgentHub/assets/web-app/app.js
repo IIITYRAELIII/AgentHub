@@ -4635,8 +4635,7 @@ function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
-    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId,
-      working: button.hasAttribute("data-working") }),
+    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
 }
 
@@ -6090,6 +6089,7 @@ function renderChat({ preserveStreamTabs = false } = {}) {
 function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
   const historyBinding = chatBinding(task);
+  chatScrollControllers.get(chatScroll)?.setWorking(task?.running === true);
   renderAnswerQueue(document.querySelector("[data-chat-answer-list]"), task);
   const hasTask = Boolean(task);
   if (!hasTask) {
@@ -12592,7 +12592,6 @@ const AgentHub = {
   /** running=true подсвечивает индикатор и показывает «Стоп». */
   setRunning(taskId, running) {
     this.patchTask(taskId, { running: Boolean(running) });
-    if (taskId === state.selectedId) chatScrollControllers.get(chatScroll)?.setWorking(Boolean(running));
   },
   setApprovals(taskId, approvals) {
     const next = Array.isArray(approvals) ? approvals : [];

@@ -8,15 +8,15 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot } from "./composer-production.fixture.mjs";
 
-test("the oldest queued answer opens without reading; clicked answers and the running turn consume only their observed prefix", async t => {
+for (const running of [false, true]) test(`queued answers and the ${running ? "running" : "idle"} chat tail consume only their observed prefix`, async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "hub-ready-queue-"));
   const terminals = new ProviderTurnTerminalStore({ dataDir });
   const store = new TaskReadStateStore({ dataDir });
   await store.initialize();
   const browser = await launchBrowser();
   t.after(async () => { await browser.close(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
-  const entry = { ...snapshot().tasks[1], running: true, run: { operationKind: "user-turn", turnId: "working",
-    prompt: "in progress", startedAt: "2026-11-24T08:05:00Z", projectionState: "active" } };
+  const entry = { ...snapshot().tasks[1], running, run: running ? { operationKind: "user-turn", turnId: "working",
+    prompt: "in progress", startedAt: "2026-11-24T08:05:00Z", projectionState: "active" } : null };
   const turnIds = ["mine", "mine-next", "sub-one", "sub-two"];
   let last;
   const items = [];
@@ -42,7 +42,12 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
     end: items.length, total: items.length, version: "queued", items };
   const page = await browser.newPage();
   const reads = [];
-  await page.exposeFunction("__queueRead", p => { reads.push(p); return service.markTaskRead(p); });
+  let holdRead;
+  await page.exposeFunction("__queueRead", async p => {
+    reads.push(p);
+    if (holdRead) await holdRead;
+    return service.markTaskRead(p);
+  });
   const errors = await openFixture(page, {fixtureSnapshot: first});
   await page.evaluate(history => {
     const bridge = window.__agentHubVscode, original = bridge.postMessage;
@@ -85,6 +90,30 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
   assert.equal(await visible("mine"), true);
   assert.equal(await list.locator("button").first().getAttribute("data-ready-turn"), "mine-next");
   assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
+  if (!running) {
+    const down = page.getByRole("button", { name: "Прокрутить чат вниз", exact: true });
+    assert.equal(await down.innerText(), "Вниз");
+    let releaseRead;
+    holdRead = new Promise(resolve => { releaseRead = resolve; });
+    t.after(releaseRead);
+    await down.click();
+    await page.waitForFunction(() => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 2;
+    });
+    assert.deepEqual(reads.map(read => read.final.turnId), ["mine", "sub-two"]);
+    const updatedAt = "2026-11-24T08:06:00Z";
+    await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId: "late",
+      status: "completed", finalAnswer: "New answer", lastMessage: { text: "New answer", updatedAt }, payload: {} });
+    await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "answer-after-down" });
+    await list.locator("[data-ready-turn=late]").waitFor();
+    releaseRead();
+    await list.locator("[data-ready-turn=sub-two]").waitFor({state: "detached"});
+    assert.deepEqual(await list.locator("button").allTextContents(), ["New answer"]);
+    assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(final => final.turnId), ["late"]);
+    assert.deepEqual(errors, []);
+    return;
+  }
   await list.getByRole("button", { name: "Второй ответ?", exact: true }).click();
   await list.locator("[data-ready-turn=mine-next]").waitFor({state:"detached"});
   assert.equal(await visible("mine-next"), true);

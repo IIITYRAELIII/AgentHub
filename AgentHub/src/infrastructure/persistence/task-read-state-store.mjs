@@ -98,7 +98,8 @@ export class TaskReadStateStore {
   #revision = 0;
   #mutations = new AsyncSqliteMutationQueue();
 
-  constructor({ dataDir, now = () => Date.now() } = {}) {
+  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin } = {}) {
+    this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("TaskReadStateStore dataDir is required");
     this.#dataDir = dataDir;
     this.#now = now;
@@ -175,11 +176,11 @@ export class TaskReadStateStore {
     if (!row) return null;
     const payload = JSON.parse(row.payload_json);
     const message = JSON.parse(row.last_message_json);
-    const fields = readyAnswerFields(this.#database, { provider, threadId, turnId, terminalRevision: row.revision }, message, payload);
+    const fields = readyAnswerFields(this.#database, { provider, threadId, turnId, terminalRevision: row.revision }, message, payload, this.lookupInterstreamOrigin);
     if (!fields) return null;
     const completion = payload.completion ?? {};
     const history = payload.history ?? {};
-    return { ...message, provider, threadId, turnId, terminalRevision: row.revision, updatedAt: new Date(fields.completed_ms).toISOString(),
+    return { ...message, ...(fields.interstream ? { interstreamOnly: true } : {}), provider, threadId, turnId, terminalRevision: row.revision, updatedAt: new Date(fields.completed_ms).toISOString(),
       taskThreadId: completion.taskThreadId || threadId, projectRoot: history.projectRoot || completion.projectRoot,
       prompt: history.promptPreview || completion.prompt, clientUserMessageId: history.clientUserMessageId,
       messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt };
@@ -212,7 +213,7 @@ export class TaskReadStateStore {
       const key = { provider, threadId, turnId: row.turn_id, terminalRevision: row.revision };
       const message = row.last_message_json ? JSON.parse(row.last_message_json) : null;
       const fields = row.completed_ms == null ? readyAnswerFields(this.#database, key,
-        message, JSON.parse(row.payload_json)) : row;
+        message, JSON.parse(row.payload_json), this.lookupInterstreamOrigin) : row;
       if (!fields) continue;
       const title = fields.interstream ? "" : readyAnswerTitle(row.prefix ?? message?.text);
       answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,

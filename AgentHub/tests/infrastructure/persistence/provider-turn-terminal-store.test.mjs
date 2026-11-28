@@ -20,6 +20,8 @@ import {
   scanCodexHistoricalRollout,
 } from "../../../src/providers/codex/codex-turn-usage.mjs";
 
+import { createInterstreamMessage, interstreamAuditContentHash } from "../../../src/domain/interstream-message.mjs";
+
 function completion(overrides = {}) {
   return {
     provider: "codex",
@@ -34,6 +36,58 @@ function completion(overrides = {}) {
     ...overrides,
   };
 }
+
+test("queued observed Codex answers restore the audited root for new and migrated exact revisions", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-ready-origin-"));
+  const origin = { workspaceId: "w", workspaceName: "Hub", streamId: "s", streamName: "Sender",
+    provider: "codex", sourceThreadId: "other", requestId: "review" };
+  const prompt = createInterstreamMessage({ ...origin, text: "Review this" });
+  const clientUserMessageId = "mcp:review";
+  const evidence = { origin, toolName: "hub_stream_message_send", argumentsHash: "1".repeat(64),
+    contentHash: interstreamAuditContentHash(prompt) };
+  const lookupInterstreamOrigin = id => id === clientUserMessageId ? evidence : null;
+  const store = new ProviderTurnTerminalStore({ dataDir, lookupInterstreamOrigin, mutationTimeoutMs: 100 });
+  const reader = new TaskReadStateStore({ dataDir, lookupInterstreamOrigin });
+  await reader.initialize();
+  t.after(async () => { await reader.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const root = { role: "user", itemId: clientUserMessageId, kind: "interstream", text: "Review this" };
+  const save = (turnId, messages, startTurnId = turnId) => store.commit({
+    ...completion({ turnId }), lastMessage: { text: "Heading", updatedAt: "2026-08-25T12:00:00Z" },
+    payload: { history: { promptPreview: prompt, userMessages: messages,
+      providerStart: { turnId: startTurnId, clientUserMessageId } } },
+  });
+  await save("observed", [root]);
+  await save("mixed", [root, { role: "user", text: "Another question" }]);
+  await save("foreign", [root], "wrong");
+  await save("changed", [{ ...root, text: "Different body" }]);
+  const ready = () => reader.readyAnswers("codex", "thread-1", null);
+  const labels = () => Object.fromEntries(ready().map(row => [row.turnId, row.interstreamOnly || row.title]));
+  const expected = { observed: true, mixed: "Heading", changed: "Heading", foreign: "Heading" };
+  assert.deepEqual(labels(), expected);
+  assert.equal(reader.committedAnswer({ provider: "codex", threadId: "thread-1", turnId: "observed" }).interstreamOnly, true);
+  const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    db.exec("UPDATE ready_answer_index SET interstream=0; UPDATE ready_answer_title SET prefix=NULL");
+    const terminal = new TerminalTurnCommitService({ store });
+    const service = new TurnEndDeliveryService({ terminalCommits: terminal, notifications: { values: () => [] },
+      taskRuns: { forEvent: () => null }, logger: { error() {} } });
+    db.exec("UPDATE provider_turn_terminal_outbox SET state='delivered'");
+    let attempts = 0;
+    terminal.backfillReadyAnswerTitles = async options => {
+      if (++attempts > 1) return store.backfillReadyAnswerTitles(options);
+      db.exec("BEGIN IMMEDIATE");
+      try { return await store.backfillReadyAnswerTitles(options); }
+      finally { db.exec("ROLLBACK"); }
+    };
+    await assert.rejects(service.retryPendingProjections({ recoverProjecting: true }), /busy|locked/iu);
+    await service.retryPendingProjections();
+    assert.deepEqual(labels(), expected);
+    const version = reader.readyAnswerRevision;
+    await service.retryPendingProjections();
+    assert.equal(reader.readyAnswerRevision, version);
+    assert.equal(attempts, 2);
+  } finally { db.close(); }
+});
 
 test("terminal store strips oversized client identity before serializing payload", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-terminal-bounded-id-"));

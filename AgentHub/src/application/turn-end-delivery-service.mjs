@@ -95,6 +95,7 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
+  #readyAnswerBackfillPending = false;
   #telegramDeliveryLanes = new Map();
 
   constructor({
@@ -545,6 +546,7 @@ export class TurnEndDeliveryService {
 
   async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal } = {}) {
     signal?.throwIfAborted();
+    if (recoverProjecting) this.#readyAnswerBackfillPending = true;
     if (this.#projectionDrain) {
       if (!recoverProjecting || this.recoveredOutbox) return this.#projectionDrain;
       // An ordinary timer may have started first. Restore abandoned claims once
@@ -554,9 +556,10 @@ export class TurnEndDeliveryService {
     }
     const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId, signal })
       .then(async result => {
-        if (recoverProjecting && this.terminalCommits?.backfillReadyAnswerTitles) {
+        if (this.#readyAnswerBackfillPending && this.terminalCommits?.backfillReadyAnswerTitles) {
           await this.#measure("terminal-ready-title-backfill", null,
             () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId });
+          this.#readyAnswerBackfillPending = false;
         }
         return result;
       })

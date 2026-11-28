@@ -4728,8 +4728,8 @@ agentHub.on("answer:open", ({ id, final }) => runAction(async () => {
   if (selectedTaskId === id && agentHub.hasVisibleAnswer(final)) await acknowledgeQueueThrough(id, final);
 }));
 
-agentHub.on("history:return-bottom", ({ taskId: id, working }) => runAction(async () => {
-  const final = working && unreadAnswerQueue(snapshotTask(lastSnapshot, id))?.at(-1);
+agentHub.on("history:return-bottom", ({ taskId: id }) => runAction(async () => {
+  const final = unreadAnswerQueue(snapshotTask(lastSnapshot, id))?.at(-1);
   if (id === selectedTaskId) beginNavigation(taskIdentity(id));
   if (clearFocusedHistoryWindow(id)) renderTaskMessages(id);
   if (final) await acknowledgeQueueThrough(id, final);

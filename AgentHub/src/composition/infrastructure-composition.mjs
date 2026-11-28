@@ -583,7 +583,8 @@ export async function createHubInfrastructure({
     legacyBackupFile: stateBackupFile,
     commandTrace: commandTrace.service,
   });
-  const taskReadStateStore = new TaskReadStateStore({ dataDir: config.dataDir });
+  const taskReadStateStore = new TaskReadStateStore({ dataDir: config.dataDir,
+    lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id) });
   await taskReadStateStore.initialize();
   const bindingsMigration = await migrateMessageBindings(config.dataDir);
   if (bindingsMigration.imported || bindingsMigration.archived.length) {

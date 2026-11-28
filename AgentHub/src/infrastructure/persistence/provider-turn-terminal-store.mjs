@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
-import { configureReadyAnswers, indexReadyAnswer } from "./ready-answer-index.mjs";
+import { configureReadyAnswers, indexReadyAnswer, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
@@ -309,7 +309,8 @@ export class ProviderTurnTerminalStore {
   #mutationTimeoutMs;
   #configured = false;
 
-  constructor({ dataDir, mutationTimeoutMs = 5_000 }) {
+  constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin }) {
+    this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("ProviderTurnTerminalStore dataDir is required");
     this.#dataDir = dataDir;
     this.#mutationTimeoutMs = Math.max(1, Number(mutationTimeoutMs) || 5_000);
@@ -344,6 +345,13 @@ export class ProviderTurnTerminalStore {
         const db = this.#database();
         try {
           db.exec("BEGIN IMMEDIATE");
+          // Old index entries predate both the title and recovery of audited root messages.
+          // Only inspect terminal payloads off the Ready path, in the same bounded page.
+          const candidates = this.lookupInterstreamOrigin ? db.prepare(`WITH pending AS (
+              SELECT provider,thread_id,turn_id,revision FROM ready_answer_title WHERE prefix IS NULL LIMIT 8
+            ) SELECT p.provider,p.thread_id AS threadId,p.turn_id AS turnId,t.payload_json FROM pending p
+              JOIN provider_turn_terminals t USING(provider,thread_id,turn_id)
+              WHERE p.revision=t.terminal_revision AND json_extract(t.payload_json,'$.history.providerStart.clientUserMessageId') LIKE 'mcp:%'`).all() : [];
           const result = db.prepare(`UPDATE ready_answer_title AS h SET prefix=COALESCE((
               SELECT substr(json_extract(t.last_message_json,'$.text'),1,512) FROM provider_turn_terminals t
               WHERE t.provider=h.provider AND t.thread_id=h.thread_id AND t.turn_id=h.turn_id
@@ -351,6 +359,12 @@ export class ProviderTurnTerminalStore {
             WHERE (provider,thread_id,turn_id) IN (
               SELECT provider,thread_id,turn_id FROM ready_answer_title WHERE prefix IS NULL LIMIT 8
             )`).run();
+          for (const candidate of candidates) {
+            if (readyAnswerIsInterstream(candidate, JSON.parse(candidate.payload_json), this.lookupInterstreamOrigin)) {
+              db.prepare(`UPDATE ready_answer_index SET interstream=1 WHERE provider=? AND thread_id=? AND turn_id=? AND interstream=0`)
+                .run(candidate.provider, candidate.threadId, candidate.turnId);
+            }
+          }
           if (result.changes) db.exec("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1");
           db.exec("COMMIT");
           return result.changes;
@@ -537,7 +551,7 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
-        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true });
+        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
           SET state = CASE
@@ -874,11 +888,11 @@ export class ProviderTurnTerminalStore {
               UPDATE provider_turn_terminals SET last_message_json = ?
               WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
             `).run(JSON.stringify(lastMessage), key.provider, key.threadId, key.turnId, key.terminalRevision);
-            indexReadyAnswer(database, key, lastMessage, terminal.payload);
+            indexReadyAnswer(database, key, lastMessage, terminal.payload, { lookupOrigin: this.lookupInterstreamOrigin });
           } else if (outbox && !database.prepare(`SELECT 1 FROM ready_answer_index
             WHERE provider=? AND thread_id=? AND turn_id=? AND revision=?`)
             .get(key.provider, key.threadId, key.turnId, key.terminalRevision)) {
-            indexReadyAnswer(database, key, outbox.payload.lastMessage, outbox.payload);
+            indexReadyAnswer(database, key, outbox.payload.lastMessage, outbox.payload, { lookupOrigin: this.lookupInterstreamOrigin });
           }
           database.exec("COMMIT");
         }

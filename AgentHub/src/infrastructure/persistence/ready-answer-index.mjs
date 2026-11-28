@@ -1,5 +1,5 @@
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
-import { isInterstreamOnlyTurn } from "../../domain/interstream-message.mjs";
+import { isInterstreamOnlyTurn, sameInterstreamOrigin, trustedAuditedInterstreamBodyDetails, trustedInterstreamMessageDetails } from "../../domain/interstream-message.mjs";
 
 // Scalar projection of a committed terminal. Written in the terminal transaction.
 export function configureReadyAnswers(database) {
@@ -16,7 +16,7 @@ export function configureReadyAnswers(database) {
     CREATE INDEX IF NOT EXISTS ready_answer_order
       ON ready_answer_index(provider, thread_id, completed_ms, turn_id);
   `);
-  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title'").get()) return;
+  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_pending_origin'").get()) return;
   // Keep the original ready index writable by releases that insert all six columns.
   database.exec("SAVEPOINT ready_title_schema");
   try {
@@ -26,8 +26,13 @@ export function configureReadyAnswers(database) {
         revision INTEGER NOT NULL, prefix TEXT,
         PRIMARY KEY (provider, thread_id, turn_id)
       ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS ready_answer_title_pending
+      DROP INDEX IF EXISTS ready_answer_title_pending;
+      CREATE INDEX IF NOT EXISTS ready_answer_title_pending_origin
         ON ready_answer_title(provider,thread_id,turn_id) WHERE prefix IS NULL;
+      UPDATE ready_answer_title SET prefix=NULL WHERE EXISTS (
+        SELECT 1 FROM ready_answer_index i WHERE i.provider=ready_answer_title.provider
+          AND i.thread_id=ready_answer_title.thread_id AND i.turn_id=ready_answer_title.turn_id AND i.interstream=0
+      );
       INSERT OR IGNORE INTO ready_answer_title(provider,thread_id,turn_id,revision)
         SELECT provider,thread_id,turn_id,revision FROM ready_answer_index WHERE interstream=0;
       CREATE TRIGGER IF NOT EXISTS ready_answer_title_delete AFTER DELETE ON ready_answer_index BEGIN
@@ -51,7 +56,39 @@ export function configureReadyAnswers(database) {
   }
 }
 
-export function readyAnswerFields(database, key, lastMessage, payload) {
+export function readyAnswerIsInterstream(key, payload, lookupOrigin) {
+  const history = payload.history ?? {};
+  const completion = payload.completion ?? {};
+  const run = {
+    prompt: history.promptPreview || completion.prompt,
+    clientUserMessageId: history.clientUserMessageId ?? completion.clientUserMessageId,
+    messageOrigin: history.messageOrigin ?? completion.messageOrigin,
+    userMessages: [...(completion.userMessages ?? []), ...(history.userMessages ?? [])],
+  };
+  if (isInterstreamOnlyTurn(run)) return true;
+
+  // A restored Codex turn can retain the accepted command only in providerStart
+  // and the canonical history item. Require both bindings and the audited send.
+  const start = history.providerStart;
+  const id = start?.clientUserMessageId;
+  if (!lookupOrigin || key.provider !== "codex" || start?.turnId !== key.turnId
+    || typeof id !== "string" || !id.startsWith("mcp:")) return false;
+  const root = history.userMessages?.find(message => message.role === "user");
+  if (root?.itemId !== id || [history.clientUserMessageId, completion.clientUserMessageId,
+    root.clientUserMessageId].some(alias => alias && alias !== id)) return false;
+  const evidence = lookupOrigin(id);
+  const identity = { origin: evidence, clientUserMessageId: id, audited: true };
+  const verified = trustedInterstreamMessageDetails(run.prompt, identity);
+  if (!verified || [history.messageOrigin, completion.messageOrigin, root.origin, root.messageOrigin]
+    .some(origin => origin && !sameInterstreamOrigin(origin, verified.origin))) return false;
+  const body = trustedInterstreamMessageDetails(root.text, identity) ?? trustedAuditedInterstreamBodyDetails(root.text, identity);
+  if (!body) return false;
+  return isInterstreamOnlyTurn({ ...run, messageOrigin: verified.origin, clientUserMessageId: id,
+    userMessages: run.userMessages.map(message => message === root
+      ? { ...root, origin: verified.origin, clientUserMessageId: id } : message) });
+}
+
+export function readyAnswerFields(database, key, lastMessage, payload, lookupOrigin) {
   const history = payload.history ?? {};
   const completion = payload.completion ?? {};
   const time = lastMessage?.updatedAt || (lastMessage?.text && completion.completedAt == null && key.terminalRevision > 1
@@ -62,17 +99,12 @@ export function readyAnswerFields(database, key, lastMessage, payload) {
     || completion.aggregateOnly || completion.serviceUsageKind) {
     return null;
   }
-  const interstream = isInterstreamOnlyTurn({
-    prompt: history.promptPreview || completion.prompt,
-    clientUserMessageId: history.clientUserMessageId ?? completion.clientUserMessageId,
-    messageOrigin: history.messageOrigin ?? completion.messageOrigin,
-    userMessages: [...(completion.userMessages ?? []), ...(history.userMessages ?? [])],
-  });
+  const interstream = readyAnswerIsInterstream(key, payload, lookupOrigin);
   return { completed_ms: completed, interstream: Number(interstream) };
 }
 
-export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false } = {}) {
-  const fields = readyAnswerFields(database, key, lastMessage, payload);
+export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false, lookupOrigin } = {}) {
+  const fields = readyAnswerFields(database, key, lastMessage, payload, lookupOrigin);
   const args = [key.provider, key.threadId, key.turnId];
   const result = fields
     ? database.prepare(`INSERT INTO ready_answer_index VALUES (?, ?, ?, ?, ?, ?)

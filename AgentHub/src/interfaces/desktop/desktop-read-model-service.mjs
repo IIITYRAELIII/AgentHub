@@ -101,14 +101,25 @@ export class DesktopReadModelService {
       ? this.readStateStore.get({ accountId, provider, threadId }) : null;
     const indexed = identified ? this.readStateStore.readyAnswers?.(provider, threadId, cursor) ?? [] : [];
     const direct = record?.lastDirectFinal ? retained(record.lastDirectFinal) : null;
-    let latestFinal = saved ?? direct;
-    for (const final of indexed) {
-      if (!latestFinal || (final.turnId === latestFinal.turnId ? final.revision > latestFinal.revision
-        : Date.parse(final.completedAt) > Date.parse(latestFinal.completedAt)
-          || (Date.parse(final.completedAt) === Date.parse(latestFinal.completedAt) && final.turnId > latestFinal.turnId))) {
-        latestFinal = final;
+    const byTurn = new Map();
+    for (const final of [direct, saved, ...indexed]) {
+      if (!final) continue;
+      const previous = byTurn.get(final.turnId);
+      if (previous && previous.revision > final.revision) continue;
+      if (previous?.revision === final.revision) {
+        // Keep the legacy cursor guard and a saved direct title while the
+        // background fills the index. The exact index owns classification.
+        byTurn.set(final.turnId, { ...final,
+          ...(previous.migrationGuard ? { migrationGuard: previous.migrationGuard } : {}),
+          ...(!final.interstreamOnly && !final.title && previous.title ? { title: previous.title } : {}),
+        });
+      } else {
+        byTurn.set(final.turnId, final);
       }
     }
+    const ordered = [...byTurn.values()].sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt)
+      || (a.turnId < b.turnId ? -1 : a.turnId > b.turnId ? 1 : 0));
+    const latestFinal = ordered.at(-1) ?? null;
     const run = task?.run;
     const operation = this.projectedOperation(run, task?.context);
     const terminalAbsorbsRun = Boolean(
@@ -123,22 +134,7 @@ export class DesktopReadModelService {
       provider: final.provider, threadId: final.threadId, answerAt: final.completedAt,
       answerTurnId: final.turnId, answerRevision: final.revision, migrationGuard: final.migrationGuard,
     }, cursor);
-    const byTurn = new Map();
-    if (latestFinal) {
-      for (const final of [direct, saved, ...indexed, latestFinal]) {
-        if (!final) continue;
-        const current = byTurn.get(final.turnId);
-        if (!current || final.revision > current.revision) byTurn.set(final.turnId, final);
-        else if (final.revision === current.revision && final.title && !current.title && !current.interstreamOnly) {
-          byTurn.set(final.turnId, { ...current, title: final.title });
-        }
-      }
-      for (const final of byTurn.values()) {
-        if (!isUnread(final)) byTurn.delete(final.turnId);
-      }
-    }
-    const readyAnswers = [...byTurn.values()].sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt)
-      || (a.turnId < b.turnId ? -1 : a.turnId > b.turnId ? 1 : 0));
+    const readyAnswers = ordered.filter(isUnread);
     const unread = readyAnswers.length > 0;
     const priority = latestFinal?.interstreamOnly && readyAnswers.findLast(answer => !answer.interstreamOnly);
     return {
