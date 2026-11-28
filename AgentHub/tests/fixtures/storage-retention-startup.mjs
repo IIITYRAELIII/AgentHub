@@ -4,16 +4,21 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { StorageRetentionService } from "../../src/application/storage-retention-service.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { ReleaseGitWorkspaceService } from "../../src/infrastructure/filesystem/release-git-workspace.mjs";
+import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { RuntimeTimerCoordinator } from "../../src/runtime/runtime-timer-coordinator.mjs";
 import { agentHubRuntimeHealth } from "../../src/application/runtime-health.mjs";
+import { RuntimeUpdateBackupRetention } from "../../src/infrastructure/persistence/runtime-update-backup-retention.mjs";
 
 const events = [], owners = [], schedules = [];
 let service;
-for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwner"], [TaskGitWorkspaceService, "artifactRetentionOwner"],
-  [ReleaseGitWorkspaceService, "storageRetentionOwner"], [ReleaseGitWorkspaceService, "selectedRepositoryRetentionOwner"]]) {
-  const original = Factory.prototype[method];
-  Factory.prototype[method] = function (options) {
+const backupList = RuntimeUpdateBackupRetention.prototype.list;
+RuntimeUpdateBackupRetention.prototype.list = async function (...args) {
+  events.push(`list:${this.id}`);
+  return backupList.apply(this, args);
+};
+for (const Factory of [TaskGitWorkspaceService, TaskIntegrationGitService]) {
+  const original = Factory.prototype.storageRetentionOwner;
+  Factory.prototype.storageRetentionOwner = function (options) {
     if (Factory === TaskGitWorkspaceService) {
       assert.ok(options.taskBoard, "real Task board must reach the native merge owner");
     } else {
@@ -21,11 +26,6 @@ for (const [Factory, method] of [[TaskGitWorkspaceService, "storageRetentionOwne
         "real ReleaseOperationService must resolve the retention proof");
     }
     const owner = original.call(this, options);
-    if (method === "selectedRepositoryRetentionOwner") {
-      assert.ok(options.taskBoard);
-      assert.equal(typeof options.recordTiming, "function");
-      assert.equal(owner.reconcileInBackground, false);
-    }
     const list = owner.list.bind(owner);
     owner.list = async (...args) => {
       events.push(`list:${owner.id}`);
@@ -62,7 +62,7 @@ try {
   let startupFailure;
   void server.startAgentHub().catch(error => { startupFailure = error; });
   const readyDeadline = Date.now() + 10_000;
-  while ((!service || !agentHubRuntimeHealth.snapshot().ready) && Date.now() < readyDeadline) {
+  while (!agentHubRuntimeHealth.snapshot().ready && Date.now() < readyDeadline) {
     if (startupFailure) throw startupFailure;
     await delay(10);
   }
@@ -70,9 +70,9 @@ try {
   process.send({ stage: "ready" });
   assert.equal(agentHubRuntimeHealth.snapshot().ready, true);
   assert.ok(service, "production bootstrap must schedule the constructed retention service");
-  assert.deepEqual(owners, ["native-merge-transport", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
+  assert.deepEqual(owners, ["native-merge-transport", "release-generation-transport"]);
   assert.deepEqual(service.owners.map(owner => owner.id),
-    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
+    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport"]);
   assert.deepEqual(schedules, [5000]);
   assert.equal(service.store.get("storage-retention:v1"), null,
     "construction/readiness must not scan storage before the deferred timer");
@@ -85,7 +85,8 @@ try {
   assert.equal(service.status().more, false);
   assert.equal(service.status().pending, 0);
   assert.deepEqual(service.store.get("storage-retention:v1").metadata.ownerIds,
-    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository", "task-git-artifact"]);
+    ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport"]);
+  assert.ok(events.includes("list:runtime-update-backup"));
   assert.ok(events.includes("list:native-merge-transport"));
   assert.ok(events.includes("list:release-generation-transport"));
   assert.equal(schedules.at(-1), 6 * 60 * 60_000);

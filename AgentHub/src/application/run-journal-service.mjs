@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
+import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 import { stat } from "node:fs/promises";
 
 import { legacyTaskRunKeys, taskRunKey } from "../domain/task-runs.mjs";
-import { normalizeInterstreamClientUserMessageId } from "../domain/interstream-message.mjs";
+import { isInterstreamOnlyTurn, normalizeInterstreamClientUserMessageId } from "../domain/interstream-message.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
 import { conciseTurnTitle } from "./turn-title.mjs";
 
@@ -100,6 +101,9 @@ export class RunJournalService {
     ) return false;
     const next = {
       text: value,
+      ...(isInterstreamOnlyTurn(run)
+        || (sameTurn && !run.messageOrigin && !run.userMessages && current?.interstreamOnly)
+        ? { interstreamOnly: true } : {}),
       ...(terminalStatus ? { status: terminalStatus } : {}),
       provider: String(run.provider ?? "").trim() || null,
       threadId: String(run.threadId ?? "").trim(),
@@ -115,6 +119,7 @@ export class RunJournalService {
     };
     if (
       current
+      && current.interstreamOnly === next.interstreamOnly
       && current.text === next.text
       && current.status === next.status
       && current.provider === next.provider
@@ -215,7 +220,8 @@ export class RunJournalService {
       mcpCalls: completion.mcpCalls,
       toolMetricsKnown: completion.toolMetricsKnown,
       startedAt: completion.startedAt,
-      completedAt: completion.completedAt,
+      completedAt: completion.provider === "codex" && Number.isSafeInteger(completion.terminalRevision)
+        ? terminalCompletionTime(completion.completedAt, completion.startedAt) : completion.completedAt,
       status: completion.status,
       deferProjection,
       projectRoot: project.path,
@@ -266,6 +272,21 @@ export class RunJournalService {
       projectionProjectRoots: projectRoots,
       traceCommandId: completions[0]?.clientUserMessageId || "",
     });
+  }
+
+  async recoverTurnCompletion(evidence, options) {
+    const recovery = await this.usageStore.recoverTurnCompletion(evidence, options);
+    if (!options.apply || !recovery.eligible) return recovery;
+    await this.ensureTurnUsageFact(evidence);
+    const projection = await this.flushTurnProjections([{ projectRoot: recovery.projectRoot }]);
+    if (projection?.projectionError || (!projection?.projected && projection?.reason !== "unchanged")) {
+      throw new Error(`journal completion repair projection incomplete: ${projection?.projectionError || projection?.reason || "unconfirmed"}`);
+    }
+    const readback = await this.turnProjectionStatus(evidence);
+    if (!readback?.current || readback.record?.completedAt !== evidence.completedAt) {
+      throw new Error("journal completion repair readback incomplete");
+    }
+    return { ...recovery, projectionPending: false };
   }
 
   ensureTurnUsageFact(completion) {

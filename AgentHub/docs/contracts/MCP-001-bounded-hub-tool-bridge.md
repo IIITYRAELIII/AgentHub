@@ -1,18 +1,28 @@
 # MCP-001 — Bounded Agent Hub tool bridge
 
-## Interrupted first-compose continuation admission
+`hub_task_complete` supports explicit `manual_delivery` with exact
+revision/release/manifest hash and the configured installation root. Existing
+authenticated mutation, original receipt, preview token and Task CAS remain
+owners. It removes the previewed clean published Task branches/worktrees before
+closing a verified Done card. Local/ignored/unpublished/later work blocks cleanup;
+card/history/publication evidence remain (ADR-HUB-466). An already closed card
+can preview and confirm its remaining cleanup without a new workflow transition
+or completion timestamp. Optional completed_operation_request_id in this mode
+binds an old canonical manual Complete's exact source. No old completed operation
+is replayed. A partial new cleanup uses its admitted original and the existing
+addressed reconciliation; a changed source or remaining artifact set refuses.
+Exact `retained_repositories` pins preserve unrepresented historical worktrees
+without claiming them delivered. Done may accept the same `manual_delivery`
+proof plus exact Task/status CAS for owned source without a Test reference.
+The original Test history is unchanged. `manual_preview_arguments` on existing
+reconciliation binds the exact old read-only manual Complete preview hash;
+only that form may be classified without a lifecycle mutation. A confirmed
+Complete cannot use preview classification or an absence-only inference.
 
-An exact ordinary `hub_release_continue` with generation-zero and revision CAS
-may reconcile its retained pending/UNKNOWN receipt through the existing failed
-first-compose owner. Original actor, tool, arguments hash and RM authority still
-match. The owner repeats definite failed-receipt/input/CAS and complete prepared
-authority plus physical uncaptured-custody checks under the Workspace Await lease.
-Only its durable same-request recovery admission can complete the outer receipt.
-A lost acknowledgement reads that exact stored recovery binding without another
-capture. The completed receipt retains the prior receipt diagnostic and identity.
-Foreign, partial, changed, occupied or unproven input stays UNKNOWN. Amendments,
-later generations and unrelated UNKNOWN commands retain their existing refusal.
-See ADR-HUB-422-uncaptured-first-compose.
+Release-only tools and their HTTP/CLI adapters are removed by ADR-HUB-463.
+No `hub_release_*` request is admitted. Historical receipts are preserved; no
+release worker resumes them. The Task and generic original-receipt invariants
+below remain applicable. See REL-001 for the retained Task-only integration.
 
 ## Bounded Task intake before a durable receipt
 
@@ -48,7 +58,7 @@ the lifecycle owner. Its private input error terminalizes the existing admitted
 receipt as failed; identical replay returns that failure without dispatch.
 A downstream error with similar text/name remains potentially partial/unknown.
 
-The existing RM reconciliation owner has a finite protocol-v1 compatibility
+The existing reconciliation owner has a finite protocol-v1 compatibility
 boundary for an ordinary malformed status original: exactly request/Task/status
 and both original CAS fields, with an invalid nonempty enum and no special
 cutover, selected, squash or review arguments. The stored execution binding and
@@ -66,7 +76,7 @@ permission. Changed/missing/foreign/undrained evidence stays unknown. Receipt
 persistence failure stays ambiguous. Remove this historical branch only after
 all addressed protocol-v1 malformed originals are terminal and migrated.
 The existing local operation-reconcile CLI accepts --reconcile-arguments for
-the same authenticated RM tool; it grants no separate writer authority.
+the same authenticated tool; it grants no separate writer authority.
 See ADR-HUB-408-malformed-workflow-status.md.
 
 The existing retained native witness may read a primary lock while the instance
@@ -87,12 +97,24 @@ messages are never repeated. Explicit `mode=queue`, immutable request/origin/bod
 binding and direct exact-target service guards retain their contracts. See
 MSG-001 and ADR-0136. This changes routing policy, not MCP mutation ownership.
 
+## Requested Git cancellation after service exit (HUB-524)
+
+The existing cancellation owner can continue the original requested cancellation
+after service exit using matching Windows Git Job retirement evidence or an exact launch permit
+taken before execution. An authenticated reconciliation can address this original
+even while its workflow receipt is
+pending. The exact Task, arguments hash and current Task revision remain
+required. Without proof, the stop remains requested. With proof, it retains the
+original cancellation and observed Git effects and stops the original execution
+without repeating it. Historical guards without Job evidence require the
+existing exact positive recovery path. See ADR-HUB-524.
+
 ## Explicit Task operation interruption
 
 `hub_task_operation_cancel` is an explicit audited mutation of future execution,
 not reconciliation of past effects. Exact original ID/hash/Task arguments and
-current Task CAS are required. The original Stream, a genuine RM, or the
-authenticated desktop user uses the same existing receipt owner. Caller scope
+current Task CAS are required. Authenticated MCP and Desktop calls use the same
+existing receipt owner. Caller scope
 and target Task scope remain distinct. Cancellation commands retain their own
 receipt; current original execution disposition is read independently.
 
@@ -102,10 +124,15 @@ service has no active worker for the cancel ID. Workspace/Stream/provider/audit
 Thread/actor kind, tool and canonical argument hash must still match the original
 cancel receipt. The owner rechecks original Task identity/CAS, execution fence,
 retirement evidence and recovery lease before any effect. A live same-ID worker
-is only read; all other UNKNOWN submissions remain read-only. This continues the
-cancel command, never the interrupted claim/Test/Await. Requested is not stopped;
-past effects and the interrupted UNKNOWN remain retained. No new ID, direct
-internal invocation or timeout-derived no-effect authority is introduced.
+is only read. This continues the cancel command; the interrupted claim, Test or
+Await is never rerun. Requested is not stopped; past effects and the interrupted
+UNKNOWN remain retained.
+
+An addressed `hub_task_operation_reconcile` whose own receipt is UNKNOWN may
+resume with the same control ID and exact authenticated actor and arguments
+when that control has no active worker. The control ID is distinct from the
+target operation ID. Continuation enters the existing reconciliation owner,
+which rechecks the original evidence and cannot replay the original effect.
 
 The existing MCP ledger retains the exact original receipt snapshot, result,
 error and timestamps with separate requested/stopped execution metadata.
@@ -118,7 +145,7 @@ PID absence, error text and elapsed time do not suffice. No original claim/Git
 replay, dirty-source removal or NO_EFFECT inference is authorized.
 
 For an exact UNKNOWN/STOPPED workflow with a failed lifecycle transition, the
-existing RM reconciliation owner reports a read-only stopped disposition under
+existing reconciliation owner reports a read-only stopped disposition under
 the existing Task/repository/Await leases and process guard. It rechecks original
 arguments/CAS/root, the whole retained receipt snapshot and bound stopped
 retirement metadata. The original receipt, error, result, timestamps and stop
@@ -132,24 +159,20 @@ The existing operation-reconcile CLI exposes the same cancel command via
 request waiting for legacy retirement is not silently restarted or published.
 See [Task operation interruption](../decisions/ADR-HUB-368-task-operation-interruption.md).
 
-## Manual public release version (ADR-HUB-371)
+## Archive the service card of an abandoned attempt
 
-`hub_release_run` optionally accepts `release_version`, a complete stable public
-`X.Y.Z` string. The same durable authorization stores it as `releaseVersion` and
-includes it in its existing fingerprint; changing it under the same request ID
-refuses. Omission adds no field and preserves legacy authorization fingerprints
-and automatic patch selection. The existing RM authorization remains required.
-Continuation/readback use the original operation and its frozen version; this
-field is not an amendment or a way to re-version admitted generations.
-
-The existing source `release.mjs run` accepts this business argument in its
-`--request-file` JSON. The operator `publish:changed -- --version X.Y.Z` forwards
-the same intent through its existing Desktop release command. Neither entry
-writes package metadata directly or creates another publisher.
+`hub_task_complete completion_mode=abandoned_release_service`
+requires `abandoned_release` with the exact original operation ID, revision and
+generation. Its preview binds the original release actor, Task, custody and
+selection. The receipt separately records the authenticated caller. It archives the
+service card with its existing workflow status. Original release outcomes,
+member Tasks and any retained source are preserved. Confirmed reconciliation
+requires the same admitted original and lifecycle evidence; unproven historical
+outcomes remain unknown.
 
 ## Historical direct publication cleanup
 
-Release Manager-only `hub_task_complete completion_mode=published_delivery`
+`hub_task_complete completion_mode=published_delivery`
 uses the existing cleanup preview/confirm. Its `published_delivery` binds the
 original runtime journal SHA-256, prepared artifact SHA-256, source base/result
 and immediate publication parent. The owner verifies terminal published Task
@@ -175,7 +198,7 @@ Git edit of the original from-to-terminal delta, including its removed and added
 line ranges. Retained context lines must map unchanged to their exact after
 positions. This is read-only; source objects, refs and index remain unchanged.
 
-Partial deletion retains its exact admitted lifecycle intent. Existing RM
+Partial deletion retains its exact admitted lifecycle intent. Existing
 `hub_task_operation_reconcile`, addressed to the original Complete request,
 may finish its remaining pinned cleanup or settle its canonical outcome.
 It cannot retrofit an unsealed historical UNKNOWN, replace the source pin,
@@ -183,7 +206,7 @@ discard ignored/dirty data or infer publication from a generic failure.
 Ordinary completion and the existing preserve-only absorption modes retain
 their previous contracts. See ADR-HUB-369-direct-published-cleanup.
 
-For an explicitly completed non-product operation, RM may select
+For an explicitly completed non-product operation, the caller may select
 `completion_mode=operational` without a delivery envelope. This attests the
 operational outcome, not product publication. The same owner proves no result,
 adoption or squash evidence, HEAD exactly equal to the immutable Task base,
@@ -197,9 +220,9 @@ today's publication. The owner binds that exact Task's existing release-service
 outcome, preserved source HEAD and published revision; it does not reconstruct
 or insert a publication. The archived card and completion time stay unchanged.
 
-For an already admitted failed/partial Delete, the existing RM reconciliation
+For an already admitted failed/partial Delete, reconciliation
 accepts `cleanup_preview_request_id` and optional `cleanup_preserved_files`.
-The original successful preview must have the same actor/Task and reproduce
+The original successful preview must match the Task and reproduce
 the confirmed original's complete arguments hash. The existing Delete
 transition, prior/current Task revision, workflow, executor and results must
 match. Ignored artifacts must be retired first. Every remaining dirty or
@@ -214,231 +237,15 @@ before native cleanup. Partial deletion and lost replies retain that identity;
 terminal readback settles only that original. No no-effect claim, new Delete
 ID, raw receipt replacement or transfer of a separate claim's UNKNOWN occurs.
 
-## Original published dev synchronization
+## Native Git Task integration (ADR-HUB-463)
 
-`hub_release_continue` optionally carries exclusive `published_dev_sync` with
-`projectRoot` and `expectedDevCommit`, without a native approval input.
-Positive `expected_revision`/`expected_generation` and original `request_id` are
-required. Existing genuine RM/Workspace authorization and canonical MCP receipt
-apply; it cannot be combined with selection, notes or reviewed-main amendments.
-The release owner acquires its existing original lease and permits only an
-applied generation waiting at finalize. It returns isolated conflict
-evidence or exact dev effect; it neither schedules nor drains the pipeline.
-Unknown delivery retains the original native journal; a fresh addressed recovery
-with current operation CAS reads that effect, while the old ambiguous MCP receipt
-stays immutable. A completed same-request replay returns its original receipt.
-No Task is reopened and publication/Task-finalization effects are not repeated.
-
-## Normal release continuation (ADR-0132)
-
-`hub_release_run` authorizes and captures the whole existing prepared PreRelease
-(every current accepted Await Task), without calling ordinary Await preparation
-or the native Task sequencer. `task_ids` is optional expected-whole membership;
-a subset or Test-only inclusion refuses. New immutable authorization includes
-`taskScope=all_await`. Current generations bind actual complete membership,
-then native/history/content/import-closure/base/authority guards and the existing
-freeze owner materialize exact prepared bytes plus version/consolidated notes.
-Missing/stale preparation waits on the same original for normal Test/Await;
-release does not rebuild it. Publication already admitted remains immutable.
-
-Legacy authorization and receipts are not reinterpreted. Optional explicit
-`hub_release_continue task_scope=all_await` activates this scope through the
-existing amendment/not-applied/revision/generation owner. Omission retains the
-previous scope; original replay retains exact explicit/omitted arguments.
-`task_ids`, when supplied, asserts the entire current set. No new tool, approval
-gate, cache, writer or timeout is introduced. See REL-001 and
-ADR-HUB-364-whole-prepared-release.
-Native Git continuation does not expose an approval-envelope input. The
-Auto-review setting governs agent instructions, not a machine permission gate.
-
-`hub_release_prepare_resume` may continue an already established isolated forward
-segment using its saved original envelope/custody and exact revision. The owner regenerates the exact isolation plan under existing leases, validates
-the stored proof and reads actual Git before effects. An untransferred legacy
-UNKNOWN, missing isolation or changed proof still refuses. Terminal repetition
-is read-only. The existing local consumer supports `--resume-preparation`; no
-new one-shot entry/driver/config is needed. Historical UNKNOWN is retained.
-
-`hub_release_continue` optionally carries `reviewed_main` with exact positive
-integer `expectedRevision` and bounded original-repository primitive-string Git
-pins. Under the existing genuine RM authorization and original MCP request
-identity, the same release owner verifies and persists ADR-0128 recovery. This
-does not mutate original authorization or add a release/tool/status writer.
-Ordinary terminal continuation remains refused; ambiguous original effects
-cannot receive not-applied credit from the caller envelope.
-
-Task cleanup previews include ignored local data separately from ordinary Git
-dirty state. Confirmed Complete/Delete cannot discard those paths merely because
-Git status is clean or a dirty-worktree option is set; the owning artifact must
-first prove retirement (ADR-0126). Background storage policy adds no public MCP
-mutation or fresh receipt replay route and cannot close Tasks, publish results,
-or reinterpret UNKNOWN operations as no effect.
-
-An explicitly selected completed-Task private Git child may first be retired by
-the canonical Task artifact owner after full recoverable custody, as described
-by ADR-HUB-425-task-git-artifact-retirement. This uses the existing internal
-retention input and maintenance original, not a new public MCP mutation. The
-archived Task and its source/reference/originals remain untouched. Remaining
-ignored data still blocks ordinary Task cleanup.
-
-`hub_release_run` optionally accepts `release_metadata` with the existing
-`sourcePath`, `byteLength`, `rawSha256` and `canonicalSha256` artifact identity.
-It forwards this unchanged as authorization `releaseMetadata` to the same durable
-release owner. The existing domain bound and composition byte/digest checks apply;
-omitting the field preserves the existing authorization. It grants no additional
-publication authority and does not introduce another operation or publisher.
-
-## Current corrected candidates and historical release facts (2026-10-14)
-
-A new candidate is admitted from the exact CURRENT normally accepted results.
-Historical `selectedResults`, terminal predecessor state, reserved startup
-selection or generation number do not authorize or veto the new selection.
-The ordinary preparation/compose/reservation owners bind the current exact set,
-version, entry and candidate. A later accepted correction uses that same normal
-lifecycle. Terminal attempts remain immutable history; a normal next operation
-needs reconciled actual effects and one publisher, not another manual release GO.
-
-An observed OWN published commit is a historical fact: the immutable original
-Workspace/authorization, validated generation, descriptor and exact observed
-commit prove it independently of the operation's later state or selected result.
-This read grants no acquisition, readiness or target-effect credit. Actual
-publication readback precedes a new attempt; UNKNOWN or live custody cannot be
-reclassified as no effect. Foreign origin commits still require explicit review.
-The previous version and consolidated entry may be retained from archived freeze
-evidence; the new artifact has its own immutable identity and current acceptance.
-Special predecessor-selection equality and stopped/startup successor admission
-routes in ADR-0108–0110 do not govern new ordinary attempts after this correction.
-Their old immutable records/receipts remain supported historical readback only.
-
-A denied native/execution acquisition stops that worker; temporary owned refusal
-uses a bounded timer and normal wake. SQL writer fences remain in force. Exact
-published/healthy Task delivery is persisted before optional dev synchronization;
-unpublished foreign dev is preserved. Pending sync/cleanup remains explicit and
-prevents the release service operation from being called fully complete.
-
-Optional malformed/missing archive entries are diagnosed per entry, including the
-startup Git-reconciliation read before legacy import. Their evidence is preserved
-and never credited as readiness. Unrelated database/admission errors propagate.
-Installed Task Test capability is not publication authority and cannot veto an
-independently accepted source publication owner. Current authorization, runtime
-identity, candidate and exclusive publication lease still determine execution.
-
-The user explicitly authorized immediate direct production hotfix of these
-confirmed defects outside the broken release lifecycle. This exception permits
-normal install/start and restart for the exact independently reviewed hotfix;
-it does not falsify old receipts or claim the main logical release complete.
-
-
-## Preparation-only release admission
-
-The repository envelope also admits the bounded optional localSourceBaseline
-fields specified by REL-001/ADR-0115. They remain
-inside the same genuine RM authority, exact original argument hash, complete
-selected-row CAS, source closure, existing candidate rollback and terminal
-receipt. No new public command, approval flag, status writer or retry route is
-created. Other unknown fields still reject; old receipts retain their old hashes.
-
-The explicit exception `hub_release_prepare` and original-addressed
-`hub_release_prepare_get` follow REL-001 and ADR-0104. Both require genuine RM
-context; non-RM fails before mutation intake. The preparation original is
-separate from succeeded Task Await and is canonically argument-bound by the
-existing MCP ledger. Terminal persistence occurs inside existing candidate
-rollback ownership, through that same receipt owner, with all selected row CAS
-checked in its SQLite transaction. The exact preparation terminal result is retained
-in full by that original receipt owner; generic response compaction cannot discard
-candidate/source/request binding. Internal preparation data has no extra byte budget.
-
-This command performs bounded explicit composition without validation,
-publication or installation. UNKNOWN cannot automatically replay Git.
-Readback returns only the exact original outcome, hash, caller and candidate
-binding; a later checkpoint is never original terminal evidence. Existing
-original-ID tracing covers admission, lock wait, composition, precommit checks,
-terminal persistence and readback without arguments, file contents or secrets.
-
-Native preparation uses the exact agreed-main composition and verified ordered merge history. The prior approved tree, checkpoint/ref/manifest, source closure, Task CAS and immutable terminal receipt remain mandatory. Legacy per-file owned-union projection is not a native composition authority. Existing timing is injected by composition into the application owners.
-
-The explicit local-source forward consumer in ADR-0131 retains the original
-UNKNOWN and appends its current custody/effects/completion to that same row.
-It requires a non-serializable authoritative invocation/children terminal
-observer, or separately authorized `preparation-effects-isolated-v1` evidence
-binding the exact original and finite future write-target plan, plus existing
-leases/CAS. Isolation never supplies `joinedChildren=true` or settles UNKNOWN.
-Ordinary MCP resume and serialized arguments cannot manufacture either proof. Readback reports forward completion separately
-from the retained legacy outcome; no automatic initial prepare replay occurs.
-
-The optional exact `historicalChangelog` candidate-provenance binding in
-ADR-0131 does not add an MCP command or replace original custody evidence. It
-uses the existing original operation reader and exact original argument hash;
-before transfer, the local forward owner checks the original installed manifest
-and selection independently of current installed authority. It admits only the
-bound root notes path/mode/blob for that selected result, never package versions
-or unselected history, and remains bound through normal candidate readback/freeze.
-
-## Native Git Task/release cutover (HUB-303)
-
-The existing local task-await-cutover entry admits one explicitly reviewed
-initial native Test from Progress with empty accepted refs. It inspects the clean
-managed source commit/tree/branch before opening stores. The canonical status
-receipt binds initial_native_test (source, main/dev, publication/candidate/plan
-and installed-runtime pins), Task CAS and authenticated caller. Only this narrow
-local entry admits that family; ordinary public Test has no launcher dependency.
-Existing Await/Task/dev leases, native original intent and SQLite admission and
-terminal transactions recheck current assignment, active Thread, repository,
-source and selected evidence. New bootstrap admission closes when the verified
-active installed owner advertises native Task status; this does not close exact
-original readback or recovery. Same-ID UNKNOWN uses the existing reconciliation
-owner with the complete original argument family. Pending recovery still needs
-its exact native intent/source authority; terminal readback never replays Git.
-Startup recovery of unrelated originals remains disabled in this local process.
-
-The existing public ordinary Test/Await lifecycle and durable release run/get/
-continue owner remain authoritative. New selected-composition preview/materializer
-admission refuses with TASK_NATIVE_GIT_REQUIRED before a legacy intent is created.
-An isolated native conflict returns its exact conflictRoot and paths; the original
-is failed only after dev is proved unchanged and the lifecycle failure is durable.
-Its retry returns that failure. A reviewed ordinary resolution uses a fresh Test
-original. A lost native Git/SQLite terminal reply remains UNKNOWN; same-ID reopen
-uses its exact journal and source/dev fences, not a replacement request. The
-existing reconciliation owner may read this pending native original without a
-live process guard only after matching the exact pending lifecycle transition
-and original native intent under their leases. Foreign/missing bindings refuse.
-
-Ordinary native absorption Test supports the existing selected_absorption_handoff
-argument with exact survivor revision and Progress status, without selected proof
-bundle/preview fields. Its source-executor inter-Stream receipt is authenticated
-by the existing catalog, and source/survivor transfer/ownership/Git are fenced
-under both Task leases. The native original and successful required descriptor
-retain that identity. Reconciliation requires the exact original handoff/CAS;
-it cannot change the binding or repeat a committed Git CAS. Existing combined
-closure preview/confirm remains the only combined Task closure route.
-Prior accepted refs are preserved after normal return. Their exact successful
-Test and return outcomes are bound internally by the existing lifecycle owner;
-the caller cannot supply prior-result authority. Current refs, immutable outcomes
-and ancestry to the declared merge parents must agree through terminal and recovery.
-
-No public preflight/freeze/reconcile/complete writer is restored. Immutable release
-generations coexist with Task edits; authored stored rules remain opaque. Legacy
-v1/v2 originals retain explicit pinned recovery and sealed historical readback;
-version downgrade cannot turn v2 evidence into an unsealed v1 capture. See REL-001
-and ADR-0106. Source delivery/publication authorization remains separate.
-
-Publication generation imports the exact prepared native candidate, retaining
-its resolution ancestry. RELEASE_PREPARED_CANDIDATE_STALE leaves the original
-release waiting at compose for normal candidate preparation; continue wakes
-that same operation. It never silently rebuilds the candidate or changes the
-immutable authorization. See REL-001 for metadata and original capture fences.
-
-
-Test/Await, release authorization and preparation continuation do not require
-or expose native_resolution_review/nativeResolutionReview approval inputs.
-The ordinary source release consumer forwards the same business Task/CAS
-arguments, without a native review token. Git ownership, current selection,
-ordered parents/tree/index, history, source and CAS checks remain mandatory.
-Historical reconciliation may reproduce an old original's review argument solely
-to match its immutable argument hash; it grants no approval or new effect.
-Historical preparation metadata likewise remains inert. No review receipt,
-sender/receiver, content hash or ACCEPT envelope authorizes Git continuation.
-See ADR-HUB-416. Auto-review enabled still instructs the agent to obtain review;
-disabled leaves no separate mandatory machine confirmation.
+The public Task claim/Test/Await/conflict/return/cleanup and original-operation
+readback remain. Their Task-only owners retain current selected content, native
+Git history, source/custody/actor/revision bindings and CAS. Await prepares the
+prospective PreRelease before committing acceptance. A failed or partial
+composition cannot advance the Task or replace the last accepted candidate.
+No release operation, release API, worker or automatic finalization is present.
+See REL-001 for exact Task integration and historical read-only proof boundaries.
 
 ## Failed validation receipt reconciliation
 
@@ -497,14 +304,13 @@ automatic consequence of starting a turn. Claim/launch preserve Test/Await/Block
 workflow status.
 
 `hub_task_complete` additionally accepts the exact enum
-`absorption_mode=published_duplicate` only with `absorbed_into_task_id` and only
-from a Release Manager Stream. This mode is for an open Task whose own managed
+`absorption_mode=published_duplicate` with `absorbed_into_task_id`. This mode is for an open Task whose own managed
 checkout is exactly current durable published main while the named survivor is
 already Done with an exact published result. It does not infer delivery from an
 ancestor relation, a clean checkout, response text or manual history. The
 preview/confirmation token binds source and survivor revisions, repository Git
-identities, publication generation and a preserve-only cleanup plan. Ordinary
-callers cannot select the mode, unknown modes are rejected, and omission retains
+identities, publication generation and a preserve-only cleanup plan. Unknown
+modes are rejected, and omission retains
 the existing open/tested-survivor contract.
 
 The published-duplicate result records durable `absorbedInto` evidence without
@@ -540,12 +346,12 @@ Task rows or copying their files again.
 
 ## Deadline ownership
 
-`hub_release_plan_get` reads Git evidence only for open Await Tasks (including
+The internal Task composition planner reads Git evidence only for open Await Tasks (including
 the one prospective acceptance when invoked by that lifecycle owner). Archived,
 draft and done-audit metadata cannot trigger Git scans. Its dev projection is an
 observation of the existing ref/worktree, not preparation, repair, adoption or
 integration evidence; a missing dev is reported without creating it or waiting
-for a mutation lease. Exact release validation remains with its existing owner.
+for a mutation lease. Task integration validation remains with its existing owner.
 
 The Codex MCP client owns a finite `agent_hub` tool deadline outside
 `HubMcpServer`. It is longer than the server dispatch deadline, so ordinary
@@ -589,7 +395,15 @@ readback:
 - `unknown` is an explicit terminal receipt state when authoritative readback is
   unavailable or an effect completed but its receipt could not be committed.
 
-Release Manager workflow reconciliation reconstructs the exact original
+`hub_task_operation_reconcile` accepts `operation_request_id` and the caller's
+ordinary authenticated context. It creates a control receipt for the actual
+caller. The original receipt and lifecycle records establish the target Workspace,
+Task, argument hash, CAS, repository, process guard and cleanup preview where
+available. A caller can address an original from another Stream or Workspace.
+Optional legacy arguments are checked against the original. Unproved outcomes
+return UNKNOWN with the missing evidence.
+
+Workflow reconciliation reconstructs the exact original
 `hub_task_status_update` argument family before inspecting terminal state:
 plain status, ordinary status with either or both optional Task revision/current
 workflow CAS fields, or a complete cutover identity. An ordinary CAS is checked
@@ -613,12 +427,12 @@ The MCP receipt records `failed` with structural `NO_EFFECT` evidence. A crash
 after outcome commit but before receipt settlement is recovered by pending-startup
 readback or canonical original-ID reconciliation of an unknown receipt, without
 Git/status replay. Reconciliation retains the exact optional CAS argument shape
-and original identity. Its own identity/confirmation/active-worker refusal before
+and original identity. Its own identity or active-worker refusal before
 effects terminalizes only its own receipt; the ambiguous original remains unknown.
 An exact immutable admission refusal settles through the existing SQLite receipt
 CAS only, before release/Git reconciliation locks: database-only workspaces are
-supported with release workflow disabled. `project_root` may be omitted only when
-that owner proof records a null root; a supplied locator in that case grants no
+supported with release workflow disabled. A uniquely recorded root is used when
+`project_root` is omitted. A supplied locator for a null-root proof grants no
 Git authority. A recorded non-null root still requires an exact locator. Ordinary
 Git recovery still requires its configured root, enabled workflow and owner locks.
 Failures once recovery/settlement begins retain ordinary unknown semantics.
@@ -659,7 +473,7 @@ fatal text, forged typed errors, lost ownership, post-prepare failures and old
 unsealed originals remain insufficient. Existing UNKNOWN/forward-custody rules
 are unchanged. See ADR-HUB-367-source-discovery-refusal.
 
-The existing RM `hub_task_operation_reconcile` can read or settle this sealed
+The existing `hub_task_operation_reconcile` can read or settle this sealed
 claim refusal using the original operation ID and exact recorded repository
 locator, without workflow/Git recovery or new assignment. Active original workers,
 foreign identities and admitted claims refuse. Same-ID retry and startup readback
@@ -679,8 +493,8 @@ finish after a metadata-only Task revision advance. Its original argument hash
 must match its original explicit CAS and optional authenticated single native
 review exactly; cutover, absorption and initial-source families stay excluded.
 The original revision identifies admission, never the current metadata revision.
-Review custody must belong to the original RM actor; the existing native
-composition verifier repeats receipt authentication and full Git binding checks.
+The existing native composition verifier repeats review receipt authentication
+and exact recipient, content and Git binding checks.
 Recovery
 compares the unchanged Task/Workspace/executor/status/workflow/result state,
 the original native intent, ordered merge parents, source and dev trees and
@@ -708,32 +522,7 @@ reconciliation reproduces those durable arguments and does not consult a newer
 source Task state or replay the target lifecycle. The transition records the
 accepted result. An ordinary Await transition composes that result into the
 prospective `PreRelease` first and commits only after the composition succeeded;
-a conflict leaves the Task in Test with the last good candidate intact. There is
-`hub_release_prepare` is the explicit RM-only preparation exception described
-below. Active release generations retain their own
-exact membership. A corrected result creates a later generation without removing
-historical dev integration. Internal preflight reads and audits a prepared
-candidate; it is not a public tool and does not refresh the rolling contour.
-
-`hub_release_run` is the public release execution entrypoint. It requires a
-stable request ID, exact Task IDs, validation mode and approved publication
-targets. It commits the durable operation and returns `{accepted, operationId,
-state, revision}` before long work. Same-ID replay with identical authorization
-returns the same operation; changed identity fails closed. `hub_release_get`
-returns the operation, immutable generations, receipts and target effects without
-writing. `hub_release_continue` only wakes the same waiting operation; automatic
-Task acceptance and durable retry timers normally perform that wakeup. A
-`validation_failed` wait is the ADR-HUB-391 exception: Task acceptance and
-unamended continue preserve it without scheduling. The existing RM amendment
-below supplies the exact retry scope/current metadata under its original guards;
-this is not another user approval or public method.
-
-The former public `hub_release_preflight`, `hub_release_preflight_reconcile` and
-`hub_release_complete` writers are removed at cutover rather than retained as a
-second state machine. Legacy checkpoint/status decoding is startup migration
-evidence owned by the new operation store. A matching legacy nonterminal run is
-continued by the same operation owner; unmatched snapshots stay read-only.
-Transport timeout never authorizes a new request ID or an external replay.
+a conflict leaves the Task in Test with the last good candidate intact.
 
 Receipt creation is atomic `INSERT OR IGNORE` under the exact identity. Success
 stores a bounded structural result projection rather than arbitrary response
@@ -784,12 +573,22 @@ The owners expose explicit read, short-mutation and internally managed-effect
 allowlists only; an unclassified raw member is not bound into application code.
 The existing checklist `link` operation additionally accepts `release_reference`
 with the exact accepted Task revision and full canonical Git references
-(ADR-HUB-415). This is a Release Manager-only reference in the same release-enabled
-Workspace, rechecked inside the queued Task transaction. It preserves the unique
+(ADR-HUB-415). The linked Task and parent must belong to the same Workspace.
+Evidence is rechecked inside the queued Task transaction. It preserves the unique
 decomposition owner and all archived rows. The existing request hash includes
 this binding only when supplied; old receipt identities remain unchanged.
 No alternate CLI, historical UNKNOWN replay, publication or absorption credit is
-introduced. Desktop checklist mutations cannot author or change this RM relation.
+introduced. Desktop checklist commands route through the same reference checks.
+For an already canonical manual Done without Test refs, the same reference may
+instead name `manualDelivery: { requestId, argumentsHash }` with the fresh Task
+revision. The existing successful status-operation receipt and workflow outcome
+must prove verified manual delivery of that Task's exact owned source. The Task
+owner freshly verifies unchanged clean managed heads under its lock before the
+short checklist transaction rechecks the receipt, Done state,
+empty refs, revision and Workspace. Empty refs or analysis Done alone never supply
+membership authority. The accepted outcome retains its actual publication proof;
+a later runtime or publication does not have to remain that historical release.
+The ordinary full-Git-reference form stays unchanged.
 
 Checklist event delivery is an internally managed effect (ADR-0029): its
 single-flight durable outbox drain invokes delivery outside SQL retry and queues
@@ -852,11 +651,9 @@ origin recovery requires the successful tool, exact `mcp:<request_id>`, stored
 arguments hash and stored content hash; absent pre-migration content hashes fail
 closed and are not reconstructed from message text or ordering.
 
-`hub_task_launch_cancel` is a Release Manager-only terminal reconciliation, not a
-replay lease. It may change an original start receipt from `pending`,
+`hub_task_launch_cancel` reconciles a prepared launch. It may change an original start receipt from `pending`,
 `reconciling` or `unknown` to a structured failed/cancelled result only when the
-same caller Workspace, Stream, provider and provider Thread presents the exact
-Task/start-request owner and Task revision, the Task is still `starting`, the
+call addresses the exact Task/start request and Task revision, the Task is still `starting`, the
 planned destination Stream is absent and no inter-Stream content hash was ever
 admitted. The original receipt is terminalized before Task launch ownership is
 cleared. Before either write, cancellation must win the Task-row
@@ -885,7 +682,7 @@ are not an in-flight attempt or provider acceptance.
 
 ## Exact squash transfer
 
-`hub_task_status_update` exposes the Release Manager-only Test-to-Test squash
+`hub_task_status_update` exposes the Test-to-Test squash
 transfer through `squash_*` fields. All identity fields are supplied together.
 The first request omits `expected_squash_transfer_hash` and returns a read-only
 preview. A later request uses a new request ID and the exact returned hash to
@@ -960,23 +757,33 @@ publication/remote, materialization and original-ID receipt rules apply.
 Preview refusals and legacy UNKNOWN settlement retain their existing owners;
 this classification does not itself prove that an old operation had no effect.
 
-For exact saved/stopped Progress absorption (REL-001, ADR-0105), the same tools
-accept optional `selected_absorption_handoff: {requestId,text}`. The text is
+Ordinary branch merges are part of the final Task commit tested in dev and
+accepted into PreRelease. Existing explicit legacy absorption operations
+(REL-001, ADR-0105) accept optional `selected_absorption_handoff: {requestId,text}`. The text is
 the exact JSON body of a successful authenticated source-executor
 `hub_stream_message_send` receipt targeted to the survivor executor:
 `version=1`, `kind=task-absorption-handoff-v1`, `workspaceId`,
 `sourceTaskId`, `sourceTaskRevision`, `survivorTaskId`, `baseCommit`,
 `sourceCommit`, `sourceTree`, `survivorParentCommit`, `absorptionCommit`,
-`saved=true`, `stopped=true`. Unknown fields are refused. The receipt's
+`saved=true`, `stopped=true`. An optional `preservedSourceHead` pins a
+different current source branch HEAD when `sourceCommit` is the saved
+first-parent cut to absorb. It requires an exact retained Test and normal
+return for the source. Test and combined closure recheck that same clean
+branch and use only the selected commit in their composition. Unknown fields
+are refused. The receipt's
 original ID includes any actual `mcp:` prefix; no inferred/stripped identity
 is accepted. Its durable author/origin/content hash is verified against the
 exact body, current Task/transfer/source state and bounded ordered Git histories.
 No new ledger, handoff writer, composer or completion interface is introduced.
 Both Tasks are reserved through the existing lifecycle intent and recovery
 locks; the same proof is persisted and compared at terminal CAS.
+To absorb another source, submit a subsequent ordinary Test with its own
+handoff. A successful Test retains the already committed native absorption
+history. When closing a source against the survivor, the same completion
+command selects that source's handoff from the exact tested history.
 
 For a Task based on accepted local main that diverges from an already published
-repository history, the Release Manager may use the `selected_*` argument family
+repository history, the historical receipt may contain the `selected_*` argument family
 of `hub_task_status_update` with status `testing`, exact Task revision and
 expected status `in_progress`. The caller supplies one reviewed Git bundle path,
 its SHA-256 and the exact ordered-parent proof commit. A request without
@@ -1037,18 +844,25 @@ reason, state age and a stalled marker after sixty seconds in `dispatching` or
 `reconciling`. A deferred command never
 becomes a synthetic live run merely to make blocked admission observable.
 
-Original native Await recovery (ADR-0116) uses the existing RM reconciliation
+Original native Await recovery (ADR-0116) uses the existing reconciliation
 operation/CLI and the exact original arguments hash and workflow CAS. It adds no
 public approval flag, second receipt or replay identity. An owning proof of the
-bounded already-published-notes archive can substitute for a nonexistent process
-guard; every real guard still refuses. Drift remains UNKNOWN. The same durable
-workflow outcome settles the same receipt; repeated terminal reconciliation
-performs a read without re-composing or re-archiving.
+bounded already-published-notes archive or an exact interrupted native
+promotion can substitute for a nonexistent process guard; every real guard
+still refuses. Drift remains UNKNOWN. The same durable workflow outcome
+settles the same receipt; repeated terminal reconciliation performs a read.
+The exact promotion permit and durable cancellation serialize in the
+existing Task/receipt database. Cancellation before the permit prevents
+promotion. After admission, the original journal retains any written
+effects and the terminal Task CAS still observes cancellation.
+An interrupted promotion records the first failure with its phase separately
+from rollback/readback failure. Successful reconciliation retains the original
+error text as diagnostic evidence. See [ADR-HUB-530](../decisions/ADR-HUB-530-interrupted-await.md).
 
 
 ## Explicit forward custody of an unsealed claim
 
-An explicitly authorized RM may use the existing `hub_task_operation_reconcile`
+An authenticated caller may use the existing `hub_task_operation_reconcile`
 with `claim_custody` to prepare and then fence one exact unsealed claim. This is
 withdrawal of future continuation, never historical NO_EFFECT. The old receipt,
 error, argument identity and UNKNOWN remain unchanged. Dedicated immutable stage
@@ -1064,7 +878,7 @@ nonce-bound pipe, not caller-supplied retirement flags. A lost witness before th
 fence commit refuses; the committed positive certificate survives later collector
 exit. There is no forced stop or automatic independent launch mechanism.
 
-An explicitly scoped RM authorization may instead select
+An explicit prepare envelope may instead select
 `claim_custody.admission=isolated-source-v1` in the prepare envelope. The existing
 Task Git owner stages full independent Git objects and hash-verified WIP under a
 new custody epoch outside legacy source/ref/cleanup paths. The existing catalog
@@ -1077,13 +891,34 @@ late supported legacy writes are rejected or confined to the old checkout.
 The historical UNKNOWN is unchanged. This is the exact authorized historical
 claim scope in ADR-0131, not a default substitute for missing retirement proof.
 
-Only ordinary successor `hub_task_claim` with the declared ID and
-`forward_custody_request_id` assigns the Task. It retains the current executor's
+The addressed successor `hub_task_claim` continues with the declared ID and
+`forward_custody_request_id`. It retains the current executor's
 active/queued-work guard through the SQL commit and uses the existing managed
 Git owner for read-only source reuse. Original dependency preparation is not
 replayed, and its response says so. Late originals are fenced before any binding
 or baseline update, including receipt writes; exact post-commit retry reuses the
-same binding and assignment. See [ADR-0131](../decisions/ADR-0131-claim-forward-custody.md).
+same binding and assignment. An ordinary claim can use the established Task
+checkout even when that successor has not bound. It uses the ordinary Task
+access and busy checks, independent of the fence's historical actor or Task
+revision. The binding transaction checks the claimant's captured run is still
+current. Its new binding prevents an unconsumed declared successor from later
+assigning the Task. See [ADR-0131](../decisions/ADR-0131-claim-forward-custody.md).
+
+If the pinned current executor is already the successor Stream, only the exact
+current claimant run is excluded from that busy check. Its nonempty run ID,
+Workspace, Stream, provider, Thread and turn must match the genuine active run;
+object and identity are rechecked before the SQL assignment commit. Other runs,
+ambiguous/old runs and queued inputs remain blocking, including in that Stream.
+The first fenced binding advances the Task revision once even when its assigned
+Stream is unchanged; exact committed readback does not advance it again.
+The active-run authority comes from the running Hub's RunCoordinator through
+its existing MCP composition. A source release runtime/caller token alone has
+no active-run authority. Correct owners must be delivered to that runtime before
+the genuine actor resumes the same addressed UNKNOWN successor through live MCP.
+The existing receipt-first MCP submit owner permits this exact fenced UNKNOWN
+continuation after unchanged actor/tool/argument-hash validation, then invokes
+the existing custody owner. Generic UNKNOWN operations remain read-only; an
+already active local invocation is joined/read, never dispatched a second time.
 
 An independently authorized unassigned original may explicitly pin
 `expected_owner_stream_id=null` only with `isolated-source-v1`. Missing/empty
@@ -1104,39 +939,15 @@ insert/replace/rekey paths. An occupied ID refuses custody preparation rather
 than replacing a receipt or selecting another ID. Exact genuine replay remains
 readback of that same assignment and receipt.
 
-## Explicit release test-selection amendment
-
-`hub_release_run` optionally carries typed `test_selection` (`mode`, exact `ids`).
-`hub_release_continue` carries it with `expected_revision`, `expected_generation`
-and the existing original `request_id`. Existing genuine RM/Workspace checks and
-mutation receipts apply. The same release owner appends the ADR-HUB-351 amendment
-by CAS and composes a new immutable generation; original authorization, failed
-validation and receipts remain history. Same request with changed arguments
-refuses; same request replay reads its amendment without scheduling another run.
-Missing/stale CAS, active owner and unknown/partial/applied effects refuse. The
-reviewed-main recovery and selection amendment are separate original decisions,
-not combined unauthenticated approval flags.
-
-The same optional amendment can carry explicit `task_ids` (CLI `--task-ids=<JSON array>`).
-Only the existing Await/preflight owner verifies those exact IDs and accepted
-result/composition identities under its transition boundary, then rechecks them
-after publication readback and immediately before the operation CAS. Unknown,
-foreign, unaccepted, missing or changed membership refuses. Initial authorization
-is retained. Composition/reservation use the effective IDs; the next generation
-freezes `authorizedTaskIds` and must contain exactly those selected results. The
-existing Task-operation index retains historical membership for retrospective
-proof, while active correction wake filters by the effective set. No all-Await
-expansion, absorption, hidden source import or new publisher is implied.
-
-The same `hub_release_continue` amendment optionally carries `release_metadata`
-with the existing initial-authorization artifact schema. It is forwarded through
-the same RM command/service owner with `expected_revision`, `expected_generation`
-and original request ID; no separate publisher or metadata writer is introduced.
-Captured argument identity includes whether it was supplied. Omitting, changing
-or adding it on replay cannot retarget an existing amendment. Composition verifies
-the full effective artifact bytes before preparing the next generation. Initial
-authorization and old generations remain immutable. See REL-001 and
-ADR-HUB-351-release-metadata-amendment.
+An existing clean managed source may explicitly declare `source.wipPaths: []`
+with SHA-256 of the JSON empty inventory. The same filesystem owner must prove
+absence of WIP throughout the bounded source directory inventory, including
+case variants on Windows. Known Git/dependency namespaces remain separate;
+other aliases cannot establish absence. Missing declaration is invalid.
+The existing repeated prepare/stage/fence/initial-successor reads must all
+observe the declared inventory. These are bounded observations, not a freeze
+of the legacy source or a historical NO_EFFECT claim. Nonempty WIP keeps its
+existing declared-path copy/hash safeguards and budget.
 
 ## Pending stop and authenticated Desktop admission (HUB-368 R1/R2)
 
@@ -1156,6 +967,38 @@ The existing Desktop controller and cancellation owner read and stop this exact
 operation before the next ordinary action, without changing Task assignment.
 
 ## Task admission and original result readback
+
+An ordinary Await original with its canonical execution binding and exact five
+business arguments may fail before lifecycle admission. A genuine low-level
+Await-lock admission refusal is recorded by the existing lifecycle/outcome owner
+only when its callback was not entered; an error code or message is not proof.
+For an already UNKNOWN original without lifecycle state, reconciliation
+uses the existing Await/Task/repository leases and process guard. In one existing
+Task-store transaction it rechecks the canonical MCP identity, complete arguments,
+current Task CAS and absence of a transition/outcome, then records its terminal
+admission refusal. The existing lifecycle BEGIN checks that outcome before Git:
+a concurrent BEGIN either won first and reconciliation refuses, or cannot start
+after the refusal. This atomic fence, not unchanged Task fields or a missing PID,
+establishes the unadmitted disposition. The complete previous UNKNOWN receipt is
+retained in the outcome. This refusal proof applies only before admission with
+no guarded execution. No Git action or original mutation is replayed.
+
+The external source API host exposes the existing `hub_task_operation_reconcile`
+through the same capability and addressed-worker close/join. The external CLI
+`task-reconcile` reads its own control receipt by exact request/arguments identity;
+the addressed old Await and the reconciliation command have separate outcomes.
+
+If that ordinary reconciliation control itself is UNKNOWN, an explicit SAME
+control invocation with its unchanged actor, arguments hash and target request
+re-enters only the existing reconciliation owner. The owner repeats its
+normal leases and exact original validation;
+an already settled admission refusal is read only from its matching durable
+outcome and canonical failure receipt. The control retains its previous UNKNOWN
+receipt when completed. A refusal during this continuation leaves that earlier
+UNKNOWN intact; it cannot disprove effects of the previous invocation. A fresh
+control that never entered the recovery lease callback fails before effects
+instead of creating another ambiguous original. Other reconciliation families
+retain their existing continuation rules.
 
 A local live invocation is reported as active, an explicit UNKNOWN receipt as
 unknown, and a nonterminal receipt without observed local execution as unresolved.
@@ -1194,12 +1037,14 @@ Public MCP Task mutations return a `taskOperation` admission/readback envelope
 from the existing MCP ledger once the same worker is registered. Admission is
 not successful business completion. `hub_task_operation_get` reads that exact
 original ID, canonical argument hash, actual live-worker observation, lifecycle
-phase, cancellation, error and terminal result. Same original caller or genuine
-RM authority is required; supplied original arguments/hash must match. Reading
+phase, cancellation, error and terminal result. The call requires an authenticated
+context. Supplied original arguments/hash must match. Reading
 never resumes or settles an operation. Same-ID mutation submissions read the
 existing receipt without starting another worker; changed arguments refuse.
-The sole UNKNOWN-cancel continuation exception above uses the existing canonical
-interruption owner and its unchanged guards, not general mutation replay.
+The addressed UNKNOWN cancellation, reconciliation and fenced custody
+continuations above use their existing owners and exact receipt identities.
+For cancellation and reconciliation, a retry continues the control command
+and never repeats the original operation's effect.
 
 Long valid work has no transport-derived terminal deadline. A disconnected
 caller reads the original ID instead of submitting another mutation. A real
@@ -1218,73 +1063,68 @@ may acknowledge this admission envelope; only the inner canonical Task receipt
 establishes business completion. Existing domain, source, actor, CAS, Task/repo
 lease, cleanup and publication guards remain mandatory.
 
-## Existing release CLI persistence lifetime (HUB-368)
+## Durable cleanup confirmation capsules (ADR-HUB-434)
 
-The source release CLI and Hub share the same durable release service/store.
-Owned SQLite contention does not turn an admitted original into a completed
-command or close its runtime before its retained persistence continuation. The
-CLI still returns at a legitimate external waiting boundary and never waits for
-a foreign owner's lease. Public arguments, authorization, original request IDs
-and generation/recovery policy are unchanged.
+Task Complete in explicit archive mode uses the same preview and receipt
+protocol. The receipt distinguishes card closure from a confirmation describing
+leftovers after an incomplete cleanup. An exact original reconciles by
+readback and cannot rerun its deletion. The agent result includes the remaining
+artifacts and "УДАЛИ ФАЙЛЫ САМ, ОБЯЗАТЕЛЬНО И ПРЯМО СЕЙЧАС".
+This instruction is projected after receipt lookup and is absent from
+authenticated Desktop results and stored outcomes. If a full archive preview
+or archived artifact list exceeds the receipt cap, the original Task outcome
+keeps it. Desktop Task read or MCP operation get reads bounded pages under the
+same Task, original arguments hash, confirmation token and preview digest.
+Dashboard verifies the complete digest before rendering the confirmation.
+A compacted reconciliation keeps its business outcome and the original
+operation ID and arguments hash for the same page reads.
 
-The committed custody readback path retains its original request/hash and execution
-metadata across service reopen. It uses the same canonical binding and custody
-proof, never new prepare/assignment or an execution owner transfer. Missing or
-changed committed proof refuses. Shared execution context is a port capability
-observed by both application and process/SQL adapters, with one async-local
-instance; application code does not import a process implementation.
+### Batch Task archive (ADR-HUB-466)
 
-When the same original is waiting with `release_inputs_changed` after an
-explicit amendment, ordinary unamended continue remains readback-only with
-`test-selection-required`. The existing amendment must explicitly supply whole
-`task_ids`, `test_selection` and, when prior effective notes exist,
-`release_metadata`; otherwise it returns `release-inputs-required`. Exact captured
-request replay is resolved first and never resumes the stale-input wait. This
-adds no tool, approval, ledger or automatic coverage policy; all existing idle,
-original readback, membership/source and CAS guards still apply.
+`hub_task_complete_batch` archives the unique Task IDs in supplied order.
+Each item reports its own outcome and exact child receipt when one exists.
+Explicit batch archive retains artifacts and history. It uses the same
+single-card preview, token, Task lease and CAS internally. Optional
+`manual_delivery` invokes the existing Done transition with its real proof
+before archive, leaving each failed or unresolved item visible in the result.
+A bounded batch preserves the full index of item outcomes in the outer receipt.
 
-## External release client (ADR-HUB-419)
+An exact aggregate repeat may read existing child receipts and admit only
+missing stages under deterministic child IDs. An unresolved archive can
+settle through the single-card reconciler when its exact admitted evidence
+exists. A missing or unresolved effect is never labeled an archived Task.
+Terminal child receipts are not replayed. Terminal aggregate readback is
+immutable; an unresolved child has its own canonical readback.
 
-The independent release CLI calls the existing HTTP MCP service; it does not
-open stores or create another lifecycle owner. `hub_release_get` retains its
-operation-ID read and additionally accepts an exclusive original run/continue
-request ID plus exact original business arguments. Workspace/caller authority
-and the stored command argument hash must agree. Lookup uses the original
-release store's existing unique Workspace/request index, creates no operation,
-and leaves its MCP status/error/receipts unchanged even if release state is
-already readable. A missing original row grants no no-effect or replay credit.
+Successful complete/delete preview compaction preserves action, token, exact
+Task identity/revision and the complete preview digest/length within 64 KiB.
+Combined-closure capsules also retain the survivor identity/revision, including
+when their full Git/composition plan is omitted.
+Editorial text is omitted first. A larger plan has explicit previewOmitted;
+that capsule is not full forward-delete preservation evidence. Confirmation
+still revalidates the full live plan through the existing lifecycle owner.
 
-A coherent Hub source API host retains addressed local worker lifetime after
-HTTP acknowledgement. Its local join validates the original receipt and awaits
-only the already existing promise; it does not invoke a mutation or settle it.
-Worker/persistence/readback exceptions remain observable before stores close.
-Credentials remain separate from business JSON and exported tool/package data.
+An exact protocol-v1 ordinary original preview with an already compacted token
+may explicitly re-enter the same tool/arguments to obtain a fresh current
+preview. The existing Task lease and receipt/Task CAS preserve the old receipt
+inside previewRecovery and keep its original completion timestamp. Original get
+remains read-only; changed or foreign authority still refuses.
 
-## First frozen compose continuation (HUB-424)
+The same explicit recovery supports only the ordinary combined-closure preview
+family with its immutable absorbed_into_task_id. The existing combined owner
+acquires Workspace Await, both Task and repository leases once, recomputes the
+complete composition/Git preview and holds that scope through the receipt CAS.
+Source and survivor revisions and lifecycle absence are rechecked inside that
+transaction. A changed target, special mode or unproved original refuses. This
+recovers a fresh preview under the same original; it never closes either Task.
 
-The existing release continue arguments and original actor/authorization/CAS
-remain authoritative. A positively proven failed FIRST compose at generation
-zero may admit recovery of its already frozen local generation one through the
-same durable owner. Its failed receipt stays unchanged; a new attempt is appended.
-No client repair parameters, new API, release original or UNKNOWN conversion are
-introduced. Changed accepted membership waits for the existing explicit amendment
-before validation/publication of the corrected next generation. See REL-001 and
-ADR-HUB-424-first-freeze-recovery.
-
-## Explicit consumable technical disposal (ADR-HUB-425)
-
-The user-authorized no-archive exception is a distinct typed disposition in the
-canonical Task artifact owner, described by
-ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
-regenerable historical audit/private-validation/WIP/transport/synthetic fixture
-results only for those explicitly admitted consumable groups. Canonical source,
-open-Task uncommitted work, actual live readers/donors/recursive alternates,
-installed services and their files, user configuration/DB/history/attachments,
-Task cards and original ledgers remain protected. Previous archive-preserving
-retirement kinds are unchanged. The exact live-set input plus canonical census,
-existing owning leases/process guards, handle-bound identity/hash checks, SAME
-per-native durable progress, UNKNOWN stop/final join, finite approved input and
-physical-ID/net accounting remain mandatory. No new archive of disposable bodies
-is required; no background discovery, ordinary Task completion bypass, generic
-user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
-applicability keeps a group; other positive groups remain independent.
+An owning typed token mismatch before admission is failed validation. An exact
+ordinary UNKNOWN original whose immutable args omitted the token may settle
+through that same validation owner after Task-lease, original/hash/actor,
+canonical lifecycle absence and in-transaction Task/receipt checks. The prior
+UNKNOWN/history/execution binding remain retained. This performs no cleanup,
+new lifecycle admission or effect replay and supplies no general NO_EFFECT.
+Special UNKNOWN confirmations, admitted, changed, foreign or unproven originals stay refused.
+Downstream message/code lookalikes retain ordinary UNKNOWN semantics. Public
+submission waits for this addressed recovery's result rather than returning the
+old compacted success as if the recovery had finished. See ADR-HUB-434.

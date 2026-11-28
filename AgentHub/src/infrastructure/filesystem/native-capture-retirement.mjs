@@ -179,14 +179,7 @@ export class NativeCaptureRetirement {
         // after the complete live source proves the SAME original binding;
         // partial or changed source cannot acquire a replacement intake.
         const preview = await this.#preview(owned);
-        // A completed SAME archive retains its historical publication digest.
-        // Fresh preview still proves publication independently, with every
-        // other captured field exact. No original or archive binding is changed.
-        const archivedPublicationAdvance = archived && preview.status === "eligible"
-          && archived.archive.operationId === row.metadata.captureArchiveIntent.operationId
-          && same(archived.manifest.binding.retirement, input.binding)
-          && same({ ...preview.binding, publicationSha256: input.binding.publicationSha256 }, input.binding);
-        if (preview.status !== "eligible" || (!same(preview.binding, input.binding) && !archivedPublicationAdvance)) return retained("native-capture-preview-changed");
+        if (preview.status !== "eligible" || !same(preview.binding, input.binding)) return retained("native-capture-preview-changed");
         const request = { sourceRoot: owned.repository, binding: { retirement: input.binding,
           state: owned.state, stateHash: owned.stateHash }, inventory: preview.inventory, assertCurrent: owned.resourceCurrent };
         const intent = owned.objects.archiveIntent(request);

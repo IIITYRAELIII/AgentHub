@@ -112,15 +112,10 @@ public static class AgentHubSealedNativeCapture {
 
   public static string Retire(string selectedRoot,string planPath,string planHash,bool allowPartial) {
     var timing=new RetirementTiming();lastRetirementTimings="{}";
-    try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,false);}
+    try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing);}
     finally{lastRetirementTimings=timing.Finish();}
   }
-  public static string DisposeConsumable(string selectedRoot,string planPath,string planHash,bool allowPartial) {
-    var timing=new RetirementTiming();lastRetirementTimings="{}";
-    try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,true);}
-    finally{lastRetirementTimings=timing.Finish();}
-  }
-  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing,bool disposal) {
+  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing) {
     Mode();string root=Full(selectedRoot);var ancestors=Ancestors(root);var dirs=new List<Dir>();
     try {
       Dictionary<string,object> plan;
@@ -130,8 +125,6 @@ public static class AgentHubSealedNativeCapture {
       using(var ps=new FileStream(ph,FileAccess.Read)) {
         if(Hash(ps)!=planHash)throw new IOException("capture-plan-hash-changed");ps.Position=0;
         using(var reader=new StreamReader(ps,new UTF8Encoding(false,true),true,4096,true))plan=Map(Serializer().DeserializeObject(reader.ReadToEnd()));
-        bool disposalPlan=plan.ContainsKey("kind")&&Convert.ToString(plan["kind"])=="explicit-consumable-disposal-plan-v1";
-        if(disposal!=disposalPlan)throw new IOException("capture-disposal-authority-mismatch");
         if(!Case.Equals(Path.GetFullPath((string)plan["repository"]),Path.GetFullPath(selectedRoot)))throw new IOException("capture-plan-root-mismatch");
         timing.Next("prevalidateMs");
         var rh=Open(root,true,true,false);dirs.Add(new Dir{Path=root,Relative="",Handle=rh});Match(Information(rh),Map(plan["root"]));
@@ -141,12 +134,10 @@ public static class AgentHubSealedNativeCapture {
           var f=Map(value);var id=Map(f["identity"]);string relative=Relative((string)f["path"]);
           string hash=(string)id["sha256"];if(hash.Length!=64)throw new IOException("capture-hash-malformed");
           bool shared=f.ContainsKey("sharedObject")&&Convert.ToBoolean(f["sharedObject"]);
-          bool disposableLink=f.ContainsKey("disposableSharedLink")&&Convert.ToBoolean(f["disposableSharedLink"]);
-          if(disposableLink&&!disposal)throw new IOException("capture-disposal-link-refused");
           if(shared&&(!f.ContainsKey("objectFile")||!Convert.ToBoolean(f["objectFile"])||!relative.StartsWith(".git/objects/",StringComparison.Ordinal)))throw new IOException("capture-shared-object-refused");
           bool objectFile=f.ContainsKey("objectFile")&&Convert.ToBoolean(f["objectFile"]);
-          files.Add(relative,new Asset{Path=relative,Hash=hash,Volume=U(id["dev"]),Index=U(id["ino"]),Birth=Birth(id),Bytes=L(id["bytes"]),Shared=shared||disposableLink,
-            EnforceTimes=disposal?!disposableLink:!objectFile,Write=objectFile&&!disposal?0:Time(f["writeTimeNs"]),Change=objectFile&&!disposal?0:Time(f["changeTimeNs"])});
+          files.Add(relative,new Asset{Path=relative,Hash=hash,Volume=U(id["dev"]),Index=U(id["ino"]),Birth=Birth(id),Bytes=L(id["bytes"]),Shared=shared,
+            EnforceTimes=!objectFile,Write=objectFile?0:Time(f["writeTimeNs"]),Change=objectFile?0:Time(f["changeTimeNs"])});
         }
         foreach(object value in (object[])plan["directories"]){var d=Map(value);string relative=(string)d["path"];if(relative!="")expectedDirs.Add(Relative(relative),Map(d["identity"]));}
         timing.Values["planFiles"]=files.Count;timing.Values["planDirectories"]=expectedDirs.Count+1;

@@ -15,6 +15,9 @@ installed. Exclude them from the active pending budget and prevent their
 readmission through discovery. Exact approved requests retain the existing
 binding and original-operation checks.
 
+The current published runtime retains the separate foreground approved-subset
+admission, and leaves the automatic cursor unchanged on that path.
+
 Fresh artifacts still require the owner's own proof, bounded discovery, fresh
 effect validation, durable intent and the existing lease. This restores the
 configured cleanup on normal installed startup. An arbitrary WIP or audit

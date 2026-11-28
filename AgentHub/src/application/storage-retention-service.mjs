@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { MAINTENANCE_OPERATION_KINDS } from "../domain/maintenance-operation.mjs";
-import { AsyncSqliteMutationQueue } from "../infrastructure/persistence/async-sqlite-mutation-queue.mjs";
 
 export const STORAGE_RETENTION_VERSION = 1;
 export const STORAGE_RETENTION_POLICY_VERSION = 4;
@@ -37,12 +36,11 @@ export class StorageRetentionService {
   #stopped = true;
   #closed = false;
   #last = { state: "not-run" };
-  #mutations = new AsyncSqliteMutationQueue();
 
   constructor({ store, owners, readContext, withLease, timers = null,
     isStopping = () => false, now = () => new Date(), clock = () => performance.now(),
     intervalMs = 6 * 60 * 60_000, budgetMs = 20_000, maxUnits = 3, logger = console } = {}) {
-    for (const name of ["get", "create", "transition", "activeFor", "settle"]) {
+    for (const name of ["get", "create", "transition", "activeFor", "settle", "runMaintenanceMutation"]) {
       if (typeof store?.[name] !== "function") throw new TypeError(`Retention store requires ${name}`);
     }
     if (!Array.isArray(owners) || owners.length > 16 || new Set(owners.map(o => o.id)).size !== owners.length
@@ -119,7 +117,7 @@ export class StorageRetentionService {
   // Retry only canonical SQL bookkeeping, never owner preview/effect/reconcile.
   // A contended create keeps its original identity throughout the bounded wait.
   #write(lease, operation, requestId) {
-    return this.#mutations.run(async () => {
+    return this.store.runMaintenanceMutation(async () => {
       await lease.assertOwned();
       return operation();
     }, { requestId });
@@ -191,40 +189,33 @@ export class StorageRetentionService {
       metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id),
         pending: [], retainedHistoricalPending: [], summary: summary() } });
     const ownerIds = this.owners.map(o => o.id);
-    const ownerListChanged = JSON.stringify(parent.metadata.ownerIds) !== JSON.stringify(ownerIds);
+    const approvedSubset = approved && Array.isArray(parent.metadata.ownerIds) && ownerIds.every(id => parent.metadata.ownerIds.includes(id));
+    const ownerListChanged = !approvedSubset && JSON.stringify(parent.metadata.ownerIds) !== JSON.stringify(ownerIds);
     const oldOwners = ["native-merge-transport", "runtime-release", "release-generation-transport"];
-    const priorityOwners = ["runtime-update-backup", ...oldOwners];
-    const selectedOwners = [...priorityOwners, "release-selected-repository"];
-    const taskArtifactOwners = [...selectedOwners, "task-git-artifact"];
+    const installedOwners = ["runtime-update-backup", ...oldOwners.slice(0, 2)];
+    const generationOwners = ["runtime-update-backup", ...oldOwners];
+    const selectedOwners = [...generationOwners, "release-selected-repository"];
+    const artifactOwners = [...selectedOwners, "task-git-artifact"];
     const prior = parent.metadata.ownerIds;
-    const historicalUpgrade = Array.isArray(prior) && prior.length >= 1 && prior.length <= 3
+    const knownUpgrade = JSON.stringify(prior) === JSON.stringify(["runtime-update-backup"])
+      && JSON.stringify(ownerIds) === JSON.stringify(installedOwners)
+      || Array.isArray(prior) && prior.length >= 1 && prior.length <= 3
       && JSON.stringify(prior) === JSON.stringify(oldOwners.slice(0, prior.length))
       && (JSON.stringify(ownerIds) === JSON.stringify(oldOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(priorityOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners));
-    const selectedAppend = JSON.stringify(prior) === JSON.stringify(priorityOwners)
-      && (JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners))
-      || JSON.stringify(prior) === JSON.stringify(selectedOwners)
-        && JSON.stringify(ownerIds) === JSON.stringify(taskArtifactOwners);
-    // The public runtime kept the backup, native merge and runtime body owners
-    // after removing legacy release orchestration. Read only that known prefix
-    // without rewriting the old registry or adopting its suspended originals.
+        || JSON.stringify(ownerIds) === JSON.stringify(generationOwners));
+    // Only the known v4 registries can carry original children from owners
+    // removed from the installed composition. Keep the durable registry.
     const historicalRegistry = parent.metadata.policyVersion === STORAGE_RETENTION_POLICY_VERSION
-      && [priorityOwners, selectedOwners, taskArtifactOwners].some(ids => JSON.stringify(prior) === JSON.stringify(ids));
-    const installedSubset = historicalRegistry
-      && JSON.stringify(ownerIds) === JSON.stringify(priorityOwners.slice(0, 3));
-    const knownUpgrade = historicalUpgrade || selectedAppend;
+      && [generationOwners, selectedOwners, artifactOwners].some(ids => JSON.stringify(prior) === JSON.stringify(ids));
+    const installedSubset = historicalRegistry && JSON.stringify(ownerIds) === JSON.stringify(installedOwners);
     if (TERMINAL.has(parent.status) || parent.metadata.version !== STORAGE_RETENTION_VERSION
         || ![undefined, 1, 2, 3, STORAGE_RETENTION_POLICY_VERSION].includes(parent.metadata.policyVersion)
         || (ownerListChanged && !knownUpgrade && !installedSubset)) {
       return this.#last = { state: "deferred", reason: "retention-policy-incompatible" };
     }
     let state = bounded(parent.metadata);
-    if (historicalUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
-    else if (selectedAppend) state.ownerIds = ownerIds;
-    if (historicalRegistry && (installedSubset || !ownerListChanged) && !approved && state.retainedHistoricalPending === undefined) {
+    if (knownUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
+    if (historicalRegistry && !approved && state.retainedHistoricalPending === undefined) {
       state.retainedHistoricalPending = state.pending.map(record => record.operationId);
     }
     const retained = new Set(state.retainedHistoricalPending ?? []);
@@ -341,15 +332,15 @@ export class StorageRetentionService {
       state.pending.push(record);
       const owner = this.owners.find(o => o.id === record.owner);
       if (!owner) throw new Error("retention-owner-missing");
-      if (owner.reconcileInBackground !== false
-          && !await settle(owner, record.candidate, record)) return this.#last = { state: "deferred", more: true };
+      if (!await settle(owner, record.candidate, record)) return this.#last = { state: "deferred", more: true };
       await save();
     }
-    let deferred = false;
+    let deferred = false, retry = false;
     while (state.ownerIndex < this.owners.length && used < this.maxUnits
         && this.clock() - started < this.budgetMs && !(this.#closed || this.isStopping())) {
       const owner = this.owners[state.ownerIndex];
       const page = await owner.list({ after: state.cursor, limit: this.maxUnits - used, context });
+      retry ||= page.retry === true;
       if (!Array.isArray(page?.items) || page.items.length > this.maxUnits - used || typeof page.done !== "boolean") throw new Error("retention-discovery-budget");
       if (!page.items.length && !page.done) throw new Error("retention-discovery-no-progress");
       for (const candidate of page.items) {
@@ -364,8 +355,10 @@ export class StorageRetentionService {
         state.ownerIndex += 1; state.cursor = null; await save();
       } else if ((this.#closed || this.isStopping()) || deferred) break;
     }
+    const more = state.ownerIndex < this.owners.length;
+    if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
-      more: state.ownerIndex < this.owners.length, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
+      more, retry, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
     return this.status();
   }
 }

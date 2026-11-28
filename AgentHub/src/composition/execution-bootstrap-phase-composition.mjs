@@ -10,7 +10,6 @@ import { catalogEntryIsSelected } from "../domain/task-catalog-identity.mjs";
 import { taskRunKey } from "../domain/task-runs.mjs";
 import { readCodexRolloutActivity } from "../providers/codex/codex-rollout-activity.mjs";
 import { markProgressHeartbeat, PROGRESS_STALLED_AFTER_MS } from "../runtime/progress-heartbeat.mjs";
-import { publicationAwareReadiness } from "../runtime/runtime-publication-completion.mjs";
 import { delay } from "./runtime-timers-composition.mjs";
 import { createAgentHubBootstrapComposition } from "./agent-hub-bootstrap-composition.mjs";
 import { createRuntimeOrchestrationComposition } from "./runtime-orchestration-composition.mjs";
@@ -33,7 +32,6 @@ export function createExecutionBootstrapPhase({
   const runtime = createRuntimeOrchestrationComposition({
     config,
     constants: {
-      selectedTaskWatchIntervalMs: 2_000,
       terminalAuditIntervalMs: 30_000,
       externalPollIntervalMs: 1_500,
       managedPollIntervalMs: 5_000,
@@ -157,6 +155,7 @@ export function createExecutionBootstrapPhase({
       workLogUsageStore: infrastructure.workLogUsageStore,
       rateLimitHistoryStore: infrastructure.rateLimitHistoryStore,
       providerTurnTelemetryStore: infrastructure.providerTurnTelemetryStore,
+      githubAccount: infrastructure.githubAccount,
       fileTransferService: infrastructure.fileTransferService,
       taskReadStateStore: infrastructure.taskReadStateStore,
       runtimeStateStore: infrastructure.runtimeStateStore,
@@ -344,7 +343,22 @@ export function createExecutionBootstrapPhase({
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,
-    handleDesktopControl: api.handleDesktopControl,
+    handleDesktopControl: async (request) => {
+      // This handler is installed only on the authenticated Desktop socket.
+      // The browser, Telegram and ordinary user send do not reach this port.
+      if (request.action !== "release-continuation") return api.handleDesktopControl(request);
+      const health = await api.handleDesktopControl({
+        action: "runtime-health", params: {}, context: request.context,
+      });
+      const { contextToken, requestId, streamId, text, expectedReleaseId } = request.params ?? {};
+      if (selection.hostState.stopping || !health.live || !health.ready
+          || health.installerCutover?.admissionClosed
+          || (expectedReleaseId && health.process?.releaseId !== expectedReleaseId)) return { retry: true };
+      return infrastructure.hubMcpService.call("hub_stream_message_send", {
+        context_token: contextToken, request_id: requestId, stream_id: streamId, text,
+        mode: "steer", confirm_send: true,
+      });
+    },
     forgetDesktopControl: api.forgetDesktopControl,
     runtimeCommandServer: infrastructure.runtimeCommandServer,
     hubMcpServer: infrastructure.hubMcpServer,
@@ -367,20 +381,18 @@ export function createExecutionBootstrapPhase({
       signal?.throwIfAborted();
       return measure("startup-pricing-backfill", () => api.backfillWorkLogPricingMetadata(threads, { signal, propagateErrors: true }));
     },
-    recoverRuns: (...args) => runtime.runRecovery.recoverAll(...args),
-    retryTerminalProjections: () => api.retryPendingTurnEndProjections({ recoverProjecting: true }),
+    prepareStartupCommandAdmission: (options) => api.prepareStartupCommandAdmission(options),
+    retryTerminalProjections: (options = {}) =>
+      api.retryPendingTurnEndProjections({ ...options, recoverProjecting: true }),
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
     startRuntimeTimers: runtime.startRuntimeTimers,
-    registerTelegramCommands: () => clients.telegram("setMyCommands", {
+    registerTelegramCommands: ({ signal } = {}) => clients.telegram("setMyCommands", {
       commands: settings.botCommands,
-    }),
+    }, { signal, timeoutMs: 5_000 }),
     hasPendingRestart: () => Boolean(selection.hostState.restartRequest),
     finalizeRestart: api.finalizeRestartMessage,
-    markReady: publicationAwareReadiness({
-      markReady: () => infrastructure.instanceGuard.markReady(),
-      runtimeRoot: runtimeCommandRoot,
-    }),
+    markReady: () => infrastructure.instanceGuard.markReady(),
     readyMessage: () => (
       `Agent Hub ready; components: ${Object.entries(config.components).filter(([, enabled]) => enabled).map(([name]) => name).join(", ") || "core"}; provider: ${selection.providerTitle()}; project: ${selection.selectedProjectRoot()}`
     ),
@@ -390,6 +402,7 @@ export function createExecutionBootstrapPhase({
     sqliteRecovery: infrastructure.sqliteRecovery,
     acknowledgeSqliteRecovery: infrastructure.acknowledgeSqliteRecovery,
     commandTrace: infrastructure.commandTraceService,
+    startupTraceId: infrastructure.startupTraceId,
   });
   ports.bootstrap.bind(bootstrap);
 

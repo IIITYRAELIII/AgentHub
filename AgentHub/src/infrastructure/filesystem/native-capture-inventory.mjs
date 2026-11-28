@@ -9,7 +9,7 @@ async function plain(file, directory) {
   if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) throw new Error("Native capture contains a non-plain entry");
   return info;
 }
-export async function inventoryNativeCapture(repository, { allowSharedObjects = false, explicitDisposal = false } = {}) {
+export async function inventoryNativeCapture(repository, { allowSharedObjects = false } = {}) {
   const root = nativePhysicalIdentity(await plain(repository, true)), files = [], directories = [], stack = [""];
   while (stack.length) {
     const relative = stack.pop(), full = path.join(repository, ...relative.split("/"));
@@ -19,7 +19,7 @@ export async function inventoryNativeCapture(repository, { allowSharedObjects = 
       if (entry.isSymbolicLink()) throw new Error("Native capture reparse retained");
       if (entry.isDirectory()) { stack.push(name); continue; }
       const file = path.join(repository, ...name.split("/")), before = await plain(file, false), obj = objectFile(name);
-      if (before.nlink !== 1n && !explicitDisposal && (!obj || !allowSharedObjects)) throw new Error("Native capture foreign hardlink retained");
+      if (before.nlink !== 1n && (!obj || !allowSharedObjects)) throw new Error("Native capture foreign hardlink retained");
       const hash = createHash("sha256"), blob = createHash("sha1").update("blob " + before.size + "\0"), h = await open(file, "r");
       try {
         if (!same(nativePhysicalIdentity(await h.stat({ bigint: true })), nativePhysicalIdentity(before))) throw new Error("Native capture file replaced");
@@ -30,12 +30,10 @@ export async function inventoryNativeCapture(repository, { allowSharedObjects = 
       } finally { await h.close(); }
       files.push({ path: name, identity: { ...nativePhysicalIdentity(before), bytes: String(before.size), sha256: hash.digest("hex") },
         rawBlobOid: blob.digest("hex"), objectFile: obj, sharedObject: obj && before.nlink > 1n && allowSharedObjects,
-        ...(explicitDisposal ? { disposableSharedLink: before.nlink > 1n } : {}),
-        ...(obj && !explicitDisposal ? {} : { writeTimeNs: String(before.mtimeNs), changeTimeNs: String(before.ctimeNs) }) });
+        ...(obj ? {} : { writeTimeNs: String(before.mtimeNs), changeTimeNs: String(before.ctimeNs) }) });
     }
   }
   files.sort((a, b) => a.path.localeCompare(b.path)); directories.sort((a, b) => a.path.localeCompare(b.path));
   if (!same(root, nativePhysicalIdentity(await plain(repository, true)))) throw new Error("Native capture root changed");
-  return { repository: path.resolve(repository), root, files, directories,
-    ...(explicitDisposal ? { kind: "explicit-consumable-disposal-plan-v1" } : {}) };
+  return { repository: path.resolve(repository), root, files, directories };
 }

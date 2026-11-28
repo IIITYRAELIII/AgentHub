@@ -147,6 +147,10 @@ async function openStreamTabsDomFixture(page, {
         body: JSON.stringify(typeof snapshot === "function" ? snapshot() : snapshot ?? initialSnapshot) });
       return;
     }
+    if (requestUrl.pathname === "/health") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: '{"ok":true}' });
+      return;
+    }
     if (requestUrl.pathname === "/api/control" && route.request().method() === "POST") {
       const request = route.request().postDataJSON();
       const response = await control?.(request) ?? { status: 200, body: { ok: true, result: initialSnapshot } };
@@ -1359,12 +1363,92 @@ test("task list keeps unassigned Tasks beside Workspace groups", async () => {
   assert.deepEqual(Array.from(sections.unassignedTasks, (task) => task.id), ["legacy-task", "missing-workspace"]);
 });
 
+test("dialog list previews use canonical content and never infer lifecycle from missing answers", async () => {
+  const { dialogListPresentation: present } = await streamTabsApi();
+  const value = (task, evidence) => JSON.parse(JSON.stringify(present(task, evidence)));
+  const empty = { preview: "", status: "" };
+  assert.deepEqual(value({}), empty);
+  assert.deepEqual(value({ draftStream: true }), empty);
+  assert.deepEqual(value({}, { messages: [] }), empty);
+  assert.deepEqual(value({}, { messages: [{ role: "system", text: "maintenance" }] }), empty);
+  assert.deepEqual(value({}, { messages: [{ role: "user", text: "Первый\nвопрос" }] }),
+    { preview: "Вы: Первый вопрос", status: "" });
+  assert.deepEqual(value({ lastAnswer: { text: "Последний ответ" }, unread: true }),
+    { preview: "Последний ответ", status: "" });
+  assert.deepEqual(value({ lastAnswer: "Snapshot final" }, { messages: [{ role: "user", text: "Old user" }] }),
+    { preview: "Snapshot final", status: "" });
+  assert.deepEqual(value({ running: true }), { preview: "", status: "Готовит ответ" });
+  const task = { provider: "codex", threadId: "thread-1", running: true, lastAnswer: "Previous answer" };
+  const live = { provider: "codex", threadId: "thread-1", turnId: "turn-2",
+    operationKind: "user-turn", projectionState: "active", text: "New content" };
+  const messages = [{ role: "user", turnId: "turn-2", text: "Current prompt" }];
+  assert.deepEqual(value(task, { live, messages }), { preview: "Вы: Current prompt", status: "Отвечает" });
+  assert.deepEqual(value(task, { live: { ...live, threadId: "old-thread" } }),
+    { preview: "Previous answer", status: "Готовит ответ" });
+  assert.deepEqual(value(task, { messages: [{ role: "user", text: "Old prompt" }, { role: "agent", text: "Old final" }] }),
+    { preview: "Previous answer", status: "Готовит ответ" });
+  assert.deepEqual(value({ status: "unknown" }), { preview: "", status: "Статус неизвестен" });
+  assert.deepEqual(value({ status: "failed" }), { preview: "Ответ не получен", status: "Ошибка" });
+  assert.deepEqual(value({ status: "cancelled" }), { preview: "Ответ не получен", status: "Отменено" });
+});
+
 test("an active Stream preserves its answer-ready state", async () => {
   const { streamStatusPresentation } = await streamTabsApi();
   assert.deepEqual(
     JSON.parse(JSON.stringify(streamStatusPresentation({ running: true, unread: true }))),
     { running: true, answerReady: true, statusLabel: "Ход выполняется · Ответ готов" },
   );
+});
+
+async function openPopulatedStreamSettings(page) {
+  await page.evaluate(() => {
+    window.AgentHub.setWorkspaces([{ id: "rail-workspace", name: "Panel preview", settings: {} }]);
+    window.AgentHub.setTasks([{
+      id: "rail-task", threadId: "rail-thread", workspaceId: "rail-workspace",
+      workspaceName: "Panel preview", streamId: "rail-stream", streamName: "Preview",
+      streamOrdinal: 1, provider: "codex", agentLabel: "Codex", status: "ready",
+      statusLabel: "Готов", lastActivity: new Date().toISOString(),
+      running: false, unread: true, selected: true, streamSettings: {},
+    }]);
+  });
+  await page.locator("[data-stream-card-settings-toggle]").click();
+}
+
+test("stream effect buttons apply one mode and restore it after reload", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchDomBrowser(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await openStreamTabsDomFixture(page);
+    await openPopulatedStreamSettings(page);
+    const menu = page.getByRole("dialog", { name: "Настройки потоков" });
+    const effect = menu.getByRole("group", { name: "Эффект активности и готового ответа потока" });
+    const still = effect.getByRole("button", { name: "Статичный", exact: true });
+    const dynamic = effect.getByRole("button", { name: "Динамичный", exact: true });
+    const assertMode = async (mode) => {
+      assert.equal(await page.locator("html").getAttribute("data-stream-status-effect"), mode);
+      assert.equal(await still.getAttribute("aria-pressed"), String(mode === "static"));
+      assert.equal(await dynamic.getAttribute("aria-pressed"), String(mode === "dynamic"));
+    };
+    await assertMode("dynamic");
+    const order = menu.getByRole("group", { name: "Порядок потоков" });
+    const fixed = await order.getByRole("button", { name: "Фикс" }).boundingBox();
+    const dynamicBox = await dynamic.boundingBox();
+    assert.ok(Math.abs(dynamicBox.x - fixed.x) <= 1);
+    assert.ok(Math.abs(dynamicBox.width - fixed.width) <= 1);
+    const screenshotDir = process.env.HUB157_QA_SCREENSHOT_DIR;
+    if (screenshotDir) await menu.screenshot({ path: path.join(screenshotDir, "effect-dynamic.png") });
+    await still.click();
+    await assertMode("static");
+    await page.reload();
+    await openPopulatedStreamSettings(page);
+    await assertMode("static");
+    if (screenshotDir) await menu.screenshot({ path: path.join(screenshotDir, "effect-static.png") });
+    await dynamic.press("Space");
+    await assertMode("dynamic");
+  } finally {
+    await browser.close();
+  }
 });
 
 test("right panel visibility defaults on and its header switch preserves hidden options across reload", async () => {
@@ -1375,26 +1459,13 @@ test("right panel visibility defaults on and its header switch preserves hidden 
       const page = await browser.newPage({ viewport: { width, height: 1000 } });
       const errors = [];
       page.on("pageerror", (error) => errors.push(error.message));
-      const populate = async () => {
-        await page.evaluate(() => {
-          window.AgentHub.setWorkspaces([{ id: "rail-workspace", name: "Panel preview", settings: {} }]);
-          window.AgentHub.setTasks([{
-            id: "rail-task", threadId: "rail-thread", workspaceId: "rail-workspace",
-            workspaceName: "Panel preview", streamId: "rail-stream", streamName: "Preview",
-            streamOrdinal: 1, provider: "codex", agentLabel: "Codex", status: "ready",
-            statusLabel: "Готов", lastActivity: new Date().toISOString(),
-            running: false, unread: true, selected: true, streamSettings: {},
-          }]);
-        });
-        await page.locator("[data-stream-card-settings-toggle]").click();
-      };
       await openStreamTabsDomFixture(page);
-      await populate();
+      await openPopulatedStreamSettings(page);
       const group = page.getByRole("region", { name: "Правая панель", exact: true });
       const toggle = group.getByRole("switch", { name: "Отображать правую панель", exact: true });
       const options = group.locator("[data-activity-rail-settings]");
-      const recent = group.getByRole("spinbutton", { name: "Часы для недавних Streams" });
-      const detailed = group.getByRole("switch", { name: "Подробные карточки Streams" });
+      const recent = group.getByRole("spinbutton", { name: "Часы для недавних потоков" });
+      const detailed = group.getByRole("switch", { name: "Подробные карточки потоков" });
       assert.equal(await toggle.getAttribute("aria-checked"), "true");
       assert.equal(await page.locator("[data-activity-rail]").isVisible(), true);
       assert.equal(await options.isVisible(), true);
@@ -1430,7 +1501,7 @@ test("right panel visibility defaults on and its header switch preserves hidden 
       await toggle.click();
       await page.reload();
       await page.waitForFunction(() => typeof window.AgentHub === "object");
-      await populate();
+      await openPopulatedStreamSettings(page);
       assert.equal(await toggle.getAttribute("aria-checked"), "false");
       assert.equal(await options.isVisible(), false);
       assert.equal(await page.locator("[data-activity-rail]").isVisible(), false);
@@ -1605,8 +1676,8 @@ test("background status changes rerender visible top Stream tabs", async () => {
       const releaseManagerTab = document.querySelector(
         '.stream-tabs-track .stream-tab[data-stream-name="Release Manager"]',
       );
-      const effect = topS2?.querySelector(".stream-tab-status-layer")
-        ? getComputedStyle(topS2.querySelector(".stream-tab-status-layer"), "::after")
+      const effect = topS2?.querySelector(".stream-run-track")
+        ? getComputedStyle(topS2.querySelector(".stream-run-track"))
         : null;
       const setTasksAfter = {
         topRunning: topS2?.hasAttribute("data-running") ?? null,
@@ -1652,8 +1723,8 @@ test("background status changes rerender visible top Stream tabs", async () => {
         rightRunning: true,
         rightCurrent: false,
         releaseManagerCurrent: true,
-        effectAnimation: "stream-running-wave",
-        effectDisplay: "block",
+        effectAnimation: "stream-track-clockwise",
+        effectDisplay: "inline",
       },
       patchTaskAfter: {
         topRunning: true,
@@ -1789,8 +1860,8 @@ test("Workspace and Stream cards expose behavioral editing and quick reply contr
     await codexTab.focus();
     await codexTab.dblclick();
     assert.equal(await page.locator("[data-dialog-settings]").evaluate((node) => node.open), true);
-    assert.equal(await page.locator("[data-dialog-settings]").getAttribute("aria-label"), "Карточка Stream");
-    assert.equal(await page.getByText("Карточка Stream", { exact: true }).count(), 0);
+    assert.equal(await page.locator("[data-dialog-settings]").getAttribute("aria-label"), "Карточка потока");
+    assert.equal(await page.getByText("Карточка потока", { exact: true }).count(), 0);
     assert.equal(await page.locator("[data-dialog-settings] input").first().getAttribute("data-dialog-stream-name"), "");
     assert.equal(await page.locator("[data-dialog-stream-name]").inputValue(), "Codex Stream");
     await page.locator("[data-dialog-stream-name]").fill("Renamed Stream");
@@ -2496,6 +2567,16 @@ test("prompt template drafts stay isolated by owner across rejected and pending 
         const editor = page.locator(editorSelector);
         const title = () => editor.locator("[data-quick-message-title]");
         const openWorkspace = async (workspaceId) => {
+          if (viewport.width < 860) {
+            if (await page.locator("[data-workspace-card-modal]").evaluate((n) => n.open)) {
+              await page.locator("[data-workspace-card-close]").click();
+            }
+            if (!await page.locator("[data-mobile-workspace-drawer]").evaluate((n) => n.open)) {
+              await page.locator("[data-mobile-workspaces-open]").click();
+            }
+            await page.locator(`[data-workspace-select="${workspaceId}"] [data-mobile-workspace-edit]`).click();
+            return;
+          }
           await page.locator(`[data-workspace-select="${workspaceId}"]`).evaluate((node) => {
             node.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
             node.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
@@ -2652,8 +2733,10 @@ test("prompt template action setting stays compact on Web, narrow WebView and Mo
           streams: {},
         },
       }));
-      await page.locator(surface === "mobile-web"
-        ? '.mobile-dialogs-top [aria-label="Настройки AgentHub"]' : '[data-panel-open="settings"]').click();
+      if (surface === "mobile-web") {
+        await page.locator('[data-mobile-dialogs-tab="more"]').click();
+        await page.locator('[data-mobile-more-sheet]').getByRole("button", { name: "Настройки AgentHub", exact: true }).click();
+      } else await page.locator('[data-panel-open="settings"]').click();
       await openPromptTemplatesForm(page, "global");
       const layout = await page.locator(".prompt-template-action-row").evaluate((row) => {
         const panel = row.closest("[data-prompt-templates-modal]");
@@ -2784,8 +2867,10 @@ test("shared prompt template editor stays responsive across every scope and surf
         }
       };
 
-      await page.locator(surface === "mobile-web"
-        ? '.mobile-dialogs-top [aria-label="Настройки AgentHub"]' : '[data-panel-open="settings"]').click();
+      if (surface === "mobile-web") {
+        await page.locator('[data-mobile-dialogs-tab="more"]').click();
+        await page.locator('[data-mobile-more-sheet]').getByRole("button", { name: "Настройки AgentHub", exact: true }).click();
+      } else await page.locator('[data-panel-open="settings"]').click();
       await verifyEditor("global", await openPromptTemplatesForm(page, "global"));
       await closePromptTemplatesForm(page);
       await page.locator("[data-panel-close]").click();
@@ -2804,7 +2889,6 @@ test("shared prompt template editor stays responsive across every scope and surf
 
       const streamTab = page.locator('.stream-tabs-track [data-stream-tab-id="stream-1"]');
       if (surface === "mobile-web") {
-        await page.locator('[data-mobile-stream-list] [data-mobile-stream-id="stream-1"]').first().click();
         await page.locator("[data-dialog-settings-toggle]").click();
       } else {
         await streamTab.dispatchEvent("click", { detail: 1 });
@@ -3032,7 +3116,7 @@ test("mobile drawer selection and explicit Workspace settings preserve identity 
       cardOpen: document.querySelector("[data-workspace-card-modal]")?.open,
     })), {
       surface: "mobile",
-      pane: "tasks",
+      pane: "chat",
       selected: "true",
       cardOpen: false,
     });
@@ -3420,7 +3504,7 @@ test("Stream card opens on 20 repeated native dblclicks per viewport without con
       page.on("pageerror", (error) => problems.push(`pageerror: ${error.message}`));
       await openStreamTabsDomFixture(page);
       await installFixture(page);
-      if (surface.startsWith("mobile")) await page.locator('[data-mobile-button="chat"]').click();
+      if (surface.startsWith("mobile")) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
       for (let attempt = 0; attempt < 20; attempt += 1) {
         const tab = page.locator('.stream-tabs-track .stream-tab[data-stream-tab-id="stream-one"]');
         await tab.dblclick();
@@ -3862,8 +3946,8 @@ test("Workspace and Stream cards survive logical-identity rerenders while stale 
 test("Stream display identity never exposes a blank name", async () => {
   const { streamDisplayName } = await streamTabsApi();
   assert.equal(streamDisplayName({ name: " Release Manager ", ordinal: 2 }, 3), "Release Manager");
-  assert.equal(streamDisplayName({ name: "", ordinal: 2 }, 3), "Stream 2");
-  assert.equal(streamDisplayName({ name: "", ordinal: 7 }, 1), "Stream");
+  assert.equal(streamDisplayName({ name: "", ordinal: 2 }, 3), "Поток 2");
+  assert.equal(streamDisplayName({ name: "", ordinal: 7 }, 1), "Поток");
 });
 
 test("overflow visibility mutations do not rebuild Stream settings", async () => {

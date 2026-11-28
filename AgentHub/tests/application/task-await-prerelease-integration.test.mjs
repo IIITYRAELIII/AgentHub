@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { createHash } from "node:crypto";
+
 import { TaskBoardService } from "../../src/application/task-board-service.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
-import { TaskReleasePlanService } from "../../src/application/task-release-plan-service.mjs";
-import { WorkspaceReleasePreflightService } from "../../src/application/workspace-release-preflight-service.mjs";
+import { TaskCompositionPlanService } from "../../src/application/task-composition-plan-service.mjs";
+import { TaskIntegrationService } from "../../src/application/task-integration-service.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { ReleaseGitWorkspaceService } from "../../src/infrastructure/filesystem/release-git-workspace.mjs";
-import { taskGitIdentityHash } from "../../src/domain/task-git-reference.mjs";
+import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
+
 
 const exec = promisify(execFile);
 async function git(cwd, ...args) {
@@ -63,10 +63,10 @@ async function fixture(t, { recordTiming = () => {} } = {}) {
   };
   const taskBoard = new TaskBoardService({ store, workspaceCatalog });
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, recordTiming });
-  const releaseGitWorkspaces = new ReleaseGitWorkspaceService({ dataDir });
-  const releasePlanner = new TaskReleasePlanService({ taskBoard, taskGitWorkspaces });
+  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir });
+  const releasePlanner = new TaskCompositionPlanService({ taskBoard, taskGitWorkspaces });
   const forbidden = () => assert.fail("Await must not start publication, production validation or the test contour");
-  const releasePreflight = new WorkspaceReleasePreflightService({
+  const releasePreflight = new TaskIntegrationService({
     releasePlanner, taskGitWorkspaces, releaseGitWorkspaces,
     resolveReleaseValidationSource: forbidden, refreshTestContour: forbidden,
     readTestContourStatus: forbidden, validateProductionCandidate: forbidden,
@@ -193,68 +193,101 @@ test("Await refuses a missing native runtime import before promotion and accepts
   assert.equal(await git(f.primary, "status", "--porcelain=v1"), primaryBefore);
 });
 
-test("editorial Task changes reuse prepared and frozen candidate identities", { timeout: 90000 }, async (t) => {
-  const f = await fixture(t);
-  const task = await f.testedTask("Accepted", "accepted.txt", "accepted\n");
-  const { candidate } = await acceptAndPrepare(f, task, "accept-editorial");
-  const plan = await f.releasePlanner.plan(f.workspace.id);
-  f.store.updatePresentation(task.id, { title: "Clarified accepted Task", description: "More detail" });
-  await f.store.updateChecklist({ id: task.id, operation: "add", text: "Checked",
-    expectedRevision: f.store.task(task.id).revision, requestId: "editorial-checklist" });
-  const retry = await f.releasePreflight.prepareAwaitSet({ workspaceId: f.workspace.id });
-  assert.equal(retry.planRevision, plan.revision);
-  assert.equal(retry.releaseCandidates[0].reused, true);
-  assert.equal(retry.releaseCandidates[0].preReleaseHead, candidate.preReleaseHead);
-  assert.equal(retry.releaseCandidates[0].manifestHash, candidate.manifestHash);
-  await writeFile(path.join(candidate.releaseRoot, "CHANGELOG.md"), "release\n");
-  const frozen = await f.releaseGitWorkspaces.freezePublicationCandidate({
-    projectRoot: f.primary, workspaceId: f.workspace.id, expectedPlanRevision: plan.revision,
-    expectedPreparedHead: candidate.preReleaseHead, changelogContent: Buffer.from("release\n") });
-  f.store.updatePresentation(task.id, { title: "Edited during frozen release" });
-  assert.equal((await f.releasePlanner.plan(f.workspace.id)).revision, plan.revision);
-  const readback = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
-  assert.equal(readback.preReleaseHead, frozen.preReleaseHead);
-  assert.equal(readback.manifestHash, frozen.manifestHash);
-  f.store.completeRelease(f.workspace.id, { expectedPlanRevision: plan.revision, plan,
-    verificationEvidence: { publishedRevision: frozen.preReleaseHead },
-    awaitRebuild: { planRevision: plan.revision, fallbackProjectRoots: [f.primary] } });
-  assert.equal(f.store.task(task.id).workflowStatus, "done");
-});
 
-test("Task work advances live PreRelease while the prior frozen commit remains immutable", async (t) => {
-  const f = await fixture(t);
-  const accepted = await f.testedTask("Release", "release.txt", "release\n");
-  const { response, prepared, candidate } = await acceptAndPrepare(f, accepted, "accept-release");
-  await writeFile(path.join(candidate.releaseRoot, "CHANGELOG.md"), "release\n");
-  const frozen = await f.releaseGitWorkspaces.freezePublicationCandidate({
-    projectRoot: f.primary, workspaceId: f.workspace.id,
-    expectedPlanRevision: prepared.planRevision,
-    expectedPreparedHead: candidate.preReleaseHead, changelogContent: Buffer.from("release\n"),
-  });
-  const checkpointFile = path.join(path.dirname(candidate.releaseRoot), "checkpoint.json");
-  const frozenTree = await git(candidate.releaseRoot, "rev-parse", `${frozen.preReleaseHead}^{tree}`);
-  const next = await f.testedTask("Next", "next.txt", "next\n");
-  const acceptedNext = await f.lifecycle.updateWorkflowStatus({
-    taskId: next.id, status: "awaiting_implementation", operationId: "accept-next",
-  });
-  assert.equal(acceptedNext.task.workflowStatus, "awaiting_implementation");
-  assert.equal(acceptedNext.releaseCandidate.status, "prepared");
-  assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:next.txt"), "next");
-  assert.equal(await git(candidate.releaseRoot, "rev-parse", `${frozen.preReleaseHead}^{tree}`), frozenTree);
-  await git(candidate.releaseRoot, "push", "origin", "main");
-  const returned = await f.lifecycle.updateWorkflowStatus({
-    taskId: accepted.id, status: "in_progress", operationId: "return-frozen",
-  });
-  assert.equal(returned.task.workflowStatus, "in_progress");
-  assert.equal(returned.acceptedResultPreserved, true);
-  assert.equal(returned.releaseCandidate.status, "preserved");
-  assert.notEqual(await readFile(checkpointFile, "utf8"), "");
-  assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:next.txt"), "next");
-  assert.equal(await git(candidate.releaseRoot, "rev-parse", `${frozen.preReleaseHead}^{tree}`), frozenTree);
-});
+
+
 
 // Await, return and re-acceptance exercise finite Git/SQLite transitions. Await
 // their assertions and cleanup instead of cancelling the scenario by wall time.
+test("ordinary Await reuses an exact accepted prefix and falls back if its durable proof differs", async t => {
+  const timings = [];
+  const f = await fixture(t, { recordTiming: value => timings.push(value) });
+  const accept = async (name, file, operationId) => {
+    const task = await f.testedTask(name, file, name + "\n");
+    const result = await f.lifecycle.updateWorkflowStatus({ taskId: task.id,
+      status: "awaiting_implementation", operationId });
+    assert.equal(result.releaseCandidate.status, "prepared");
+    return { task, proof: f.taskBoard.lifecycleOutcome(operationId).result.evidence.nativeAwaitProof };
+  };
+  const first = await accept("first", "first.txt", "first-accepted");
+  assert.ok(first.proof.manifestHash);
+  const second = await accept("second", "second.txt", "second-accepted");
+  assert.ok(second.proof.manifestHash);
+  assert.equal(timings.filter(event => event.operationId === "second-accepted"
+    && event.stage === "native:promotion-authority" && event.phase === "end").length, 3);
+  assert.equal(timings.find(event => event.operationId === "second-accepted"
+    && event.stage === "native:accepted-prefix-size")?.count, 1);
+  const read = f.taskBoard.lifecycleOutcome.bind(f.taskBoard);
+  f.taskBoard.lifecycleOutcome = id => {
+    const original = read(id);
+    if (id === "second-accepted") original.result.evidence.nativeAwaitProof.manifestHash = "f".repeat(64);
+    return original;
+  };
+  const third = await accept("third", "third.txt", "third-accepted");
+  assert.ok(third.proof.manifestHash);
+  assert.equal(timings.some(event => event.operationId === "third-accepted"
+    && event.stage === "native:accepted-prefix-size"), false);
+  assert.equal(timings.find(event => event.operationId === "third-accepted"
+    && event.stage === "native:prefix-reused")?.count, 2);
+});
+
+for (const changedAuthority of ["publication", "primary", "PreRelease"]) test(`ordinary Await handles a change to ${changedAuthority} during its final plan`, async t => {
+  const timings = [];
+  const f = await fixture(t, { recordTiming: event => timings.push(event) });
+  const first = await f.testedTask("First", "first.txt", "first\n");
+  const { candidate } = await acceptAndPrepare(f, first, "keep-first");
+  const checkpointFile = path.join(path.dirname(candidate.releaseRoot), "checkpoint.json");
+  const checkpoint = await readFile(checkpointFile);
+  const next = await f.testedTask("Next", "next.txt", "next\n");
+  const readPlan = f.releasePlanner.planAcceptance.bind(f.releasePlanner);
+  const newPublication = f.taskBoard.task(first.id).gitReferences[0].resultCommit;
+  const app = path.join(changedAuthority === "PreRelease" ? candidate.releaseRoot : f.primary, "app.txt");
+  const changedContent = `${changedAuthority} changed during final plan\n`;
+  const operationId = `late-${changedAuthority}-change`;
+  let preparedHead;
+  let changed = false;
+  f.releasePlanner.planAcceptance = async (...args) => {
+    const result = await readPlan(...args);
+    const head = await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease");
+    if (!changed && head !== candidate.preReleaseHead) {
+      changed = true;
+      preparedHead = head;
+      if (changedAuthority === "publication") f.publication.repositories[0].revision = newPublication;
+      else {
+        await writeFile(app, changedContent);
+        if (changedAuthority === "primary") await git(f.primary, "add", "--", "app.txt");
+      }
+    }
+    return result;
+  };
+  const acceptance = f.lifecycle.updateWorkflowStatus({
+    taskId: next.id, status: "awaiting_implementation", operationId,
+  });
+  if (changedAuthority === "primary") {
+    await acceptance;
+    assert.equal(changed, true);
+    assert.equal(f.taskBoard.task(next.id).workflowStatus, "awaiting_implementation");
+    assert.equal(await readFile(app, "utf8"), changedContent);
+    assert.equal(await git(f.primary, "show", ":app.txt"), changedContent.trim());
+    assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:app.txt"), "main");
+    assert.equal(timings.some(event => event.operationId === operationId && event.stage === "release:primary-dirty"), false);
+    return;
+  }
+  if (changedAuthority === "PreRelease") {
+    await assert.rejects(acceptance, { code: "AWAIT_PREPARATION_UNKNOWN", message: /Native release checkout changed/u });
+    assert.equal(await readFile(app, "utf8"), changedContent);
+    assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), preparedHead);
+    assert.equal(JSON.parse(await readFile(checkpointFile, "utf8")).preReleaseHead, preparedHead);
+  } else {
+    await assert.rejects(acceptance, { code: "TASK_AWAIT_INTEGRATION_FAILED", message: /accepted release base changed/u });
+    assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
+    assert.deepEqual(await readFile(checkpointFile), checkpoint);
+  }
+  assert.equal(changed, true);
+  assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
+  assert.equal(f.taskBoard.lifecycleOutcome(operationId), null);
+});
+
 test("Await membership prepares the candidate and fences changed agreed-main evidence before acceptance", async (t) => {
   const { root, origin, taskBoard, taskGitWorkspaces, lifecycle, testedTask, primary } = await fixture(t);
   const unaccepted = await testedTask("Unaccepted", "unaccepted.txt", "not accepted\n");
@@ -394,50 +427,6 @@ test("Await leaves PreRelease unchanged after SQLite rejection and rebuilds it a
   )), []);
 });
 
-test("concurrent Await acceptances serialize in existing PreRelease without cloning a hooked primary", async (t) => {
-  const f = await fixture(t);
-  const seed = await f.testedTask("Seed", "seed.txt", "seed\n");
-  const { candidate } = await acceptAndPrepare(f, seed, "seed");
-  const first = await f.testedTask("Concurrent first", "first.txt", "first\n");
-  const second = await f.testedTask("Concurrent second", "second.txt", "second\n");
-  // Fresh local clone would hit Git protection; reuse the existing repository.
-  const hooks = path.join(f.root, "hooks");
-  await mkdir(hooks);
-  await git(f.primary, "config", "core.hooksPath", hooks);
-  const primaryBefore = await git(f.primary, "rev-parse", "HEAD");
-  f.releaseGitWorkspaces.prepareGeneration = async () => assert.fail("No Await generation");
-  f.releaseGitWorkspaces.promoteGenerationCandidate = async () => assert.fail("No generation promotion");
-  const original = f.releaseGitWorkspaces.prepareCandidate.bind(f.releaseGitWorkspaces);
-  const roots = [];
-  let active = 0;
-  let peak = 0;
-  f.releaseGitWorkspaces.prepareCandidate = async (options) => {
-    active += 1;
-    peak = Math.max(peak, active);
-    try {
-      const result = await original(options);
-      roots.push(result.releaseRoot);
-      return result;
-    } finally { active -= 1; }
-  };
-  const results = await Promise.all([
-    f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "concurrent-first" }),
-    f.lifecycle.updateWorkflowStatus({ taskId: second.id, status: "awaiting_implementation", operationId: "concurrent-second" }),
-  ]);
-  for (const result of results) assert.equal(result.task.workflowStatus, "awaiting_implementation");
-  assert.equal(peak, 1);
-  assert.deepEqual(roots, [candidate.releaseRoot, candidate.releaseRoot]);
-  assert.deepEqual(await readdir(path.join(f.root, "data", "release-gens")).catch((error) => (
-    error.code === "ENOENT" ? [] : Promise.reject(error)
-  )), []);
-  for (const name of ["seed", "first", "second"]) {
-    assert.equal(await git(candidate.releaseRoot, "show", `PreRelease:${name}.txt`), name);
-  }
-  assert.equal(await git(candidate.releaseRoot, "status", "--porcelain"), "");
-  assert.equal(await git(f.primary, "rev-parse", "HEAD"), primaryBefore);
-  assert.equal(await git(f.primary, "config", "--local", "--get", "core.hooksPath"), hooks);
-});
-
 test("ambiguous Await preserves its pending operation and rebuilds the candidate during recovery", async (t) => {
   const f = await fixture(t);
   const task = await f.testedTask("Recover", "recover.txt", "recover\n");
@@ -514,32 +503,4 @@ test("same-status Await refuses an unrecognized native candidate ref rewind", as
   assert.equal(f.taskBoard.task(accepted.id).releaseRevision, acceptanceIdentity);
   assert.equal(f.taskBoard.task(accepted.id).gitReferences[0].resultCommit, acceptedTask.gitReferences[0].resultCommit);
   assert.equal(await git(candidate.releaseRoot, "rev-parse", "PreRelease"), candidate.baseCommit);
-});
-
-test("a frozen candidate keeps its identity while a later Await enters the next generation", async (t) => {
-  const f = await fixture(t);
-  const accepted = await f.testedTask("Accepted", "accepted.txt", "accepted\n");
-  const { prepared, candidate } = await acceptAndPrepare(f, accepted, "accept-freeze-retry");
-  await writeFile(path.join(candidate.releaseRoot, "CHANGELOG.md"), "release\n");
-  const frozen = await f.releaseGitWorkspaces.freezePublicationCandidate({
-    projectRoot: f.primary, workspaceId: f.workspace.id,
-    expectedPlanRevision: prepared.planRevision,
-    expectedPreparedHead: candidate.preReleaseHead, changelogContent: Buffer.from("release\n"),
-  });
-  const next = await f.testedTask("Next", "next.txt", "next\n");
-  const checkpointFile = path.join(path.dirname(candidate.releaseRoot), "checkpoint.json");
-  const checkpointBefore = JSON.parse(await readFile(checkpointFile, "utf8"));
-  const frozenManifestFile = path.join(path.dirname(candidate.releaseRoot), "evidence", `${checkpointBefore.manifestHash}.json`);
-  const frozenManifestBefore = await readFile(frozenManifestFile, "utf8");
-
-  const acceptedNext = await f.lifecycle.updateWorkflowStatus({
-    taskId: next.id, status: "awaiting_implementation", operationId: "accept-into-frozen",
-  });
-  assert.equal(acceptedNext.task.workflowStatus, "awaiting_implementation");
-  assert.equal(acceptedNext.releaseCandidate.status, "prepared");
-  const checkpointAfter = JSON.parse(await readFile(checkpointFile, "utf8"));
-  assert.equal(checkpointAfter.phase, "prepared");
-  assert.notEqual(checkpointAfter.manifestHash, frozen.manifestHash);
-  assert.equal(await readFile(frozenManifestFile, "utf8"), frozenManifestBefore);
-  assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:next.txt"), "next");
 });

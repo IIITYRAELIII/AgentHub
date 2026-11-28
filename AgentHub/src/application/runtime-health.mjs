@@ -78,6 +78,14 @@ export class RuntimeHealth {
     return this;
   }
 
+  readDiagnostic(name) {
+    try {
+      return this.#diagnosticSources.get(name)?.();
+    } catch (error) {
+      return { error: String(error?.message ?? error) };
+    }
+  }
+
   begin({ operations = [] } = {}) {
     this.#capabilities.clear();
     this.#phase = "starting";
@@ -92,6 +100,7 @@ export class RuntimeHealth {
         id,
         label,
         state,
+        background: entry.background === true,
         startedAtMs: state === "pending" ? 0 : startedAtMs,
         completedAtMs: settled ? startedAtMs : 0,
         error: state === "failed" ? String(entry?.error ?? "").trim() : "",
@@ -213,12 +222,8 @@ export class RuntimeHealth {
     const ready = this.#phase === "complete" && required.every((capability) => capability.state === "ready");
     const degraded = impaired.length > 0;
     const diagnostics = {};
-    for (const [name, source] of this.#diagnosticSources) {
-      try {
-        diagnostics[name] = source();
-      } catch (error) {
-        diagnostics[name] = { error: String(error?.message ?? error) };
-      }
+    for (const name of this.#diagnosticSources.keys()) {
+      diagnostics[name] = this.readDiagnostic(name);
     }
     const workerMemory = runtimeWorkerMemorySnapshot();
     if (this.#diagnosticSources.size || Object.keys(workerMemory).length) {
@@ -228,8 +233,10 @@ export class RuntimeHealth {
         heapUsedBytes: memory.heapUsed,
         heapTotalBytes: memory.heapTotal,
         externalBytes: memory.external,
-        eventLoopDelayP95Ms: Number(this.#eventLoopDelay.percentile(95)) / 1e6,
-        eventLoopDelayMaxMs: Number(this.#eventLoopDelay.max) / 1e6,
+        ...(this.#eventLoopDelay ? {
+          eventLoopDelayP95Ms: Number(this.#eventLoopDelay.percentile(95)) / 1e6,
+          eventLoopDelayMaxMs: Number(this.#eventLoopDelay.max) / 1e6,
+        } : {}),
       };
     }
     if (Object.keys(workerMemory).length) diagnostics.workerMemory = workerMemory;

@@ -3,8 +3,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { taskGitIdentityHash } from "../../../src/domain/task-git-reference.mjs";
 import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { ReleaseGitWorkspaceService } from "../../../src/infrastructure/filesystem/release-git-workspace.mjs";
+import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { assertNativeMergedResults, assertNativePreparedComposition, mergeSelectedResults, NATIVE_RELEASE_POLICY }
   from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 
@@ -102,7 +103,26 @@ test("ordinary selected replay refuses unbound publication ancestry", async t =>
   assert.equal(await gitAt(f.sourceRoot, ["rev-parse", "HEAD"]), f.moved);
 });
 
-test("published ordinary Test replay binds its original identity without changing other selection policies", async t => {
+test("a newer publication does not make an earlier release's content belong to a Task", async t => {
+  const f = await publishedReplayFixture(t);
+  await gitAt(f.sourceRoot, ["checkout", "--detach", f.published]);
+  await writeFile(path.join(f.sourceRoot, "new-release.txt"), "another publication\n");
+  const currentPublication = await commit(f.sourceRoot, "next publication on the release branch");
+  const value = await f.compose(currentPublication, f.tasks);
+  const expected = f.body({ published: true, moved: true, selected: true, mode: "current" });
+  assert.equal(await readFile(path.join(value.root, "selection.txt"), "utf8"), expected);
+  assert.match(await readFile(path.join(value.root, "new-release.txt"), "utf8"), /another publication/u);
+  const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: currentPublication, tasks: f.tasks };
+  await assertNativeMergedResults({ git: (args, options) => gitAt(value.root, args, options),
+    baseCommit: currentPublication, tasks: f.tasks, merges: value.merges, head: value.head, tree: value.tree, identity });
+  const lostGuardResult = await f.create("later Task drops the selected guard",
+    expected.replace("guard selected\n", "guard baseline\n"), f.selected);
+  const losingTasks = [f.tasks[0], { ...f.tasks[1], resultCommit: lostGuardResult }];
+  await assert.rejects(f.compose(currentPublication, losingTasks, {}, "lost-guard"),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+});
+
+test("published Test replay validates metadata and retains exact automatic selected content", async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.sourceRoot, "inherited.txt"), "header\n\nmiddle\n\nfooter\n");
   const main = await commit(f.sourceRoot, "agreed base");
@@ -131,9 +151,13 @@ test("published ordinary Test replay binds its original identity without changin
     { ...identity, nativeHistoryAuthority: { ...identity.nativeHistoryAuthority,
       sourcePublication: { revision: main } } },
   ]) await assert.rejects(verify(changed), { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  // This complete automatic tree also proves preservation without publication
+  // replay credit; removing that optional credit does not imply lost content.
+  const automaticTree = (await gitAt(value.root, ["merge-tree", "--write-tree", dev, result])).split(/\r?\n/u)[0];
+  assert.equal(automaticTree, value.tree);
   for (const changed of [{ ...identity, nativeHistoryAuthority: { baseline: null, adoptions: [] } },
     { ...identity, policy: NATIVE_RELEASE_POLICY }]) {
-    await assert.rejects(verify(changed), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+    await verify(changed);
   }
   assert.equal(await gitAt(value.root, ["show", "HEAD:own.txt"]), "exact own delta");
   assert.equal(await gitAt(value.root, ["show", "HEAD:inherited.txt"]), "header\npublished once\nmiddle\n\nfooter");
@@ -166,7 +190,7 @@ test("canonical preparation refuses missing selected content before promotion an
   await gitAt(f.root, ["init", "--bare", "--initial-branch=main", origin]);
   await gitAt(f.sourceRoot, ["remote", "add", "origin", origin]);
   await gitAt(f.sourceRoot, ["push", "origin", "main"]);
-  const service = new ReleaseGitWorkspaceService({ dataDir: path.join(f.root, "release-data"),
+  const service = new TaskIntegrationGitService({ dataDir: path.join(f.root, "release-data"),
     environment: { ...process.env, LOCALAPPDATA: path.join(f.root, "state"), XDG_STATE_HOME: path.join(f.root, "state") } });
   const task = { taskId: "selected", taskRevision: 1, baseCommit: f.base, resultCommit: result };
   let callbacks = 0;

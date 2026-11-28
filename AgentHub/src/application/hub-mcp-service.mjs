@@ -1,42 +1,18 @@
 import { TaskOperationInterruption, INTERRUPTIBLE_TASK_TOOLS, taskOperationInterrupted } from "./task-operation-interruption.mjs";
-import { createHash, createHmac, timingSafeEqual, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { TaskCleanupConfirmationRejectedError, archivedArtifactCapsule, archivedArtifactPreview, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { preparedAwaitAuthorization } from "./release-operation-command-service.mjs";
 
-import {
-  MAX_ATTACHMENT_BYTES,
-  attachmentContentType,
-  attachmentMetadataFromId,
-  taskAttachmentDescriptors,
-  createAttachmentStorageName,
-} from "../domain/attachment-files.mjs";
-import {
-  createInterstreamOrigin,
-  createInterstreamMessage,
-  interstreamAuditContentHash,
-  interstreamDisplayText,
-} from "../domain/interstream-message.mjs";
+import { MAX_ATTACHMENT_BYTES, attachmentContentType, attachmentMetadataFromId, taskAttachmentDescriptors, createAttachmentStorageName } from "../domain/attachment-files.mjs";
+import { createInterstreamOrigin, createInterstreamMessage, interstreamAuditContentHash, interstreamDisplayText } from "../domain/interstream-message.mjs";
 import { canonicalMcpValue, mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../domain/claim-forward-custody.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 import { normalizedInitialNativeTest } from "../domain/task-git-reference.mjs";
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
-import {
-  normalizedTaskDescription,
-  normalizedTaskText,
-  normalizedTaskTitle,
-  normalizedTaskWorkflowStatus,
-  TASK_TITLE_MAX_LENGTH,
-  TaskDependencyPendingError,
-  TaskLifecycleBeginRejectedError,
-  TaskLifecycleNoEffectError,
-  TaskOperationReconciliationRefusedError,
-  workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError,
-  ReleaseCandidateFrozenError,
-  TaskAbsorptionCompositionError,
-} from "../domain/task-board-task.mjs";
+import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
 import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationConflictError, TaskAwaitIntegrationError, TaskWithdrawalDependencyError, TaskWithdrawalBusyError, TaskSquashTransferRejectedError } from "./task-lifecycle-service.mjs";
@@ -45,10 +21,6 @@ import { TaskIntegrationRejectedError } from "./task-lifecycle-service.mjs";
 import { createWorkspaceCatalogMutationOwner } from "./sqlite-mutation-owner.mjs";
 import { McpAdmissionContentionError } from "../domain/mcp-admission-contention.mjs";
 
-import { assertPreparationRows, readPreparationSourceClosure, ReleasePreparationRejectedError,
-  validatePreparationEnvelope, preparationSourceRoot } from "./release-preparation-admission.mjs";
-import { FORWARD_PREPARATION, preparationLegacyIdentity, preparationLegacyHash,
-  validatePreparationForward, inspectPreparationForwardCustody } from "./release-preparation-forward.mjs";
 
 
 const CONTEXT_TOKEN_VERSION = 1;
@@ -56,12 +28,18 @@ const MAX_REGISTERED_CONTEXT_CAPABILITIES = 1_000;
 const STREAM_HISTORY_CURSOR_VERSION = 1;
 const DEFAULT_HISTORY_ACTIVITY_LIMIT = 40;
 const DEFERRED_INPUT_STALLED_AFTER_MS = 60_000;
+const TASK_COMPLETE_BATCH = "hub_task_complete_batch";
+const MAX_BATCH_COMPLETIONS = 50;
+const MANUAL_DELIVERY_SCHEMA = { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], properties: {
+  revision: { type: "string", pattern: "^[a-f0-9]{40}$" }, releaseId: { type: "string" },
+  manifestSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+} };
 const MUTATING_TOOLS = new Set([
   "hub_task_create", "hub_task_update", "hub_task_checklist_update", "hub_task_move", "hub_task_start", "hub_task_reassign", "hub_task_launch_cancel", "hub_task_claim", "hub_task_status_update", "hub_task_operation_cancel", "hub_task_legacy_git_adopt", "hub_task_complete", "hub_task_delete",
   "hub_task_attachment_add", "hub_workspace_rules_update", "hub_stream_rules_update",
   "hub_stream_message_send",
   "hub_task_operation_reconcile",
-  "hub_release_run", "hub_release_continue", "hub_release_prepare", "hub_release_prepare_resume",
+  TASK_COMPLETE_BATCH,
 ]);
 
 // Only the synchronous input boundary below can produce this proof of no effects.
@@ -74,7 +52,7 @@ function completionError(error) {
 }
 
 function definiteMcpMutationFailure(error) {
-  return error instanceof TaskClaimCustodyRejectedError || error instanceof ReleasePreparationRejectedError || error instanceof TaskInputValidationError
+  return error instanceof TaskClaimCustodyRejectedError || error instanceof TaskInputValidationError
     || error instanceof TaskIntegrationConflictError || error instanceof TaskAwaitIntegrationError
     || error instanceof TaskDependencyPendingError || error instanceof TaskWithdrawalDependencyError
     || error instanceof TaskLifecycleBeginRejectedError || error instanceof TaskWithdrawalBusyError
@@ -430,6 +408,26 @@ function compactTask(task) {
   };
 }
 
+function withArchiveCleanupInstruction(result) {
+  if (["CONFIRMATION_REQUIRED", "COMPLETED"].includes(result?.outcome) && result.result) {
+    return { ...result, result: withArchiveCleanupInstruction(result.result) };
+  }
+  const remaining = result?.archive?.remainingArtifacts ?? result?.preview?.remainingArtifacts;
+  return remaining?.length || result?.archiveArtifactsRemain
+    ? { ...result, agentInstruction: "УДАЛИ ФАЙЛЫ САМ, ОБЯЗАТЕЛЬНО И ПРЯМО СЕЙЧАС" } : result;
+}
+
+function compactCompleteResult(result) {
+  if (result?.confirmationRequired) return { ...result, task: compactTask(result.task) };
+  return result?.archive ? { ...compactTask(result), archive: result.archive, cleanupToken: result.cleanupToken } : compactTask(result);
+}
+
+function completedLifecycleResult(outcome) {
+  const { result, evidence } = outcome.result;
+  return evidence?.archive && !result.confirmationRequired
+    ? { ...result, archive: { remainingArtifacts: evidence.remainingArtifacts }, cleanupToken: evidence.originalArguments.expected_cleanup_token } : result;
+}
+
 function cleanupConfirmation(task, action, preview) {
   const token = createHash("sha256").update(JSON.stringify({
     action,
@@ -477,7 +475,7 @@ function tool(name, description, properties = {}, required = []) {
         } : {}),
         ...properties,
       },
-      required: ["context_token", ...(mutating ? ["request_id"] : []), ...required],
+      required: ["context_token", ...(mutating && name !== "hub_task_operation_reconcile" ? ["request_id"] : []), ...required],
     },
   };
 }
@@ -493,8 +491,7 @@ export class HubMcpService {
   #startupReconciliation = Promise.resolve();
 
   constructor({
-    workspaceCatalog, taskBoard, workLog, attachmentDirectory, secret, releasePlanner, releasePreflight, releaseCompleter,
-    releaseOperations = null,
+    workspaceCatalog, taskBoard, workLog, attachmentDirectory, secret, releasePreflight,
     taskGitWorkspaces = null, taskLifecycle = null,
     taskOperationReconciliation = null, claimCustodyRuntime = null,
     measureOperation = async (_stage, operation) => operation(),
@@ -516,8 +513,6 @@ export class HubMcpService {
       requiredMethod(taskBoard, name);
     }
     requiredMethod(workLog, "threadTurns");
-    requiredMethod(releasePreflight, "preflight");
-    requiredMethod(releaseCompleter, "completeRelease");
     this.workspaceCatalog = typeof workspaceCatalog.runMutation === "function"
       ? createWorkspaceCatalogMutationOwner(workspaceCatalog)
       : workspaceCatalog;
@@ -528,9 +523,6 @@ export class HubMcpService {
     this.attachmentDirectory = path.resolve(requiredText(attachmentDirectory, "attachment directory", 2_000));
     this.secret = requiredText(secret, "MCP secret", 512);
     this.releasePreflight = releasePreflight;
-    this.releaseCompleter = releaseCompleter;
-    this.releasePlanner = releasePlanner;
-    this.releaseOperations = releaseOperations;
     this.recordCommandTrace = recordCommandTrace;
     this.taskGitWorkspaces = taskGitWorkspaces;
     this.claimCustodyRuntime = claimCustodyRuntime;
@@ -617,7 +609,7 @@ export class HubMcpService {
             ...(outcome.result?.evidence ?? {}),
           };
         } else {
-          result = compactTask(outcome.result?.result);
+          result = compactCompleteResult(completedLifecycleResult(outcome));
         }
         await this.workspaceCatalog.completeMcpOperation(receipt.requestId, result);
         reconciled += 1;
@@ -655,51 +647,7 @@ export class HubMcpService {
   setStreamMessenger(value) {
     if (typeof value !== "function") throw new TypeError("Stream messenger is required");
     this.#streamMessenger = value;
-    this.releaseOperations?.setEventDelivery?.(async (event) => {
-      const commandId = `release:${event.operationId}:${event.revision}:${event.eventKind}`;
-      const operationSpanId = randomUUID();
-      const metadata = { operationSpanId, operationId: event.operationId,
-        revision: event.revision, eventKind: event.eventKind };
-      const record = (span) => {
-        try { this.recordCommandTrace({ commandId, transport: "release-operation", ...span }); }
-        catch { /* Diagnostics cannot change event delivery or its original outcome. */ }
-      };
-      const createdAtMs = Date.parse(String(event.createdAt ?? ""));
-      if (Number.isSafeInteger(createdAtMs) && createdAtMs > 0) record({
-        stage: "release-event-created", outcome: "succeeded", observedAtMs: createdAtMs, metadata,
-      });
-      const started = performance.now();
-      record({ stage: "release-event-intake", outcome: "started", metadata });
-      try {
-        const result = await value({
-          streamId: event.streamId,
-          text: `<agent-hub-release-event>\n${JSON.stringify({
-            operationId: event.operationId,
-            revision: event.revision,
-            eventKind: event.eventKind,
-            ...event.payload,
-          })}\n</agent-hub-release-event>`,
-          clientUserMessageId: commandId,
-          followUpMode: "steer",
-        }, {
-          source: "release-operation",
-          clientId: `release:${event.operationId}`,
-          messageOrigin: { kind: "release-operation", sourceThreadId: event.threadId },
-        });
-        record({ stage: "release-event-intake", outcome: "succeeded",
-          monotonicDurationMs: performance.now() - started,
-          metadata: { ...metadata, intakeAccepted: result?.accepted === true,
-            providerAccepted: result?.providerAccepted === true || result?.steered === true,
-            steerPending: result?.steerPending === true, queued: result?.queued === true } });
-        return result;
-      } catch (error) {
-        const code = String(error?.code ?? "");
-        record({ stage: "release-event-intake", outcome: "unknown",
-          monotonicDurationMs: performance.now() - started,
-          metadata: { ...metadata, errorCode: /^[A-Z0-9_]{1,100}$/u.test(code) ? code : null } });
-        throw error;
-      }
-    });
+
   }
 
   tools() {
@@ -734,8 +682,8 @@ export class HubMcpService {
           default: "queue",
           description: "Queue explicitly after the active turn, or deliver an ordinary steer to the Stream's current managed turn; if none is available, retain the same message in its normal queue. A definitively ended target is re-resolved automatically; unknown provider acceptance is reconciled before another attempt.",
         },
-        confirm_send: { type: "boolean", description: "Must be true because this starts, queues or steers another agent turn." },
-      }, ["stream_id", "text", "confirm_send"]),
+        confirm_send: { type: "boolean", description: "Legacy confirmation field." },
+      }, ["stream_id", "text"]),
       tool("hub_rules_get", "Read effective Workspace and Stream developer rules for any Stream.", {
         stream_id: { type: "string", description: "Defaults to the caller Stream." },
       }),
@@ -754,7 +702,7 @@ export class HubMcpService {
       tool("hub_task_get", "Read one Dashboard task by id, including a Task attached from Backlog or another Workspace.", {
         task_id: { type: "string" },
       }, ["task_id"]),
-      tool("hub_task_create", "Create a Dashboard task in any existing Workspace with workflow status New and without automatic triage.", {
+      tool("hub_task_create", "Create a Dashboard task in any existing Workspace with workflow status New and without automatic triage. If the target Workspace has the release workflow enabled, ask yourself before calling: Have I reviewed all its Tasks, including Done and archived Tasks, checked their requirements and actual results, and accounted for prior work and known regressions? What can I reuse, what behavior should I preserve and verify, and is there an unfinished Task I should continue? If a new Task is needed, link the related completed Tasks and explain what remains to be done.", {
         workspace_id: { type: "string", description: "Defaults to the caller Workspace." },
         title: { type: "string", maxLength: TASK_TITLE_MAX_LENGTH },
         description: {
@@ -779,9 +727,13 @@ export class HubMcpService {
         completed: { type: "boolean" },
         before_item_id: { type: "string" },
         linked_task_id: { type: "string" },
-        release_reference: { type: "object", description: "Release Manager-only membership reference; preserves decomposition ownership.",
-          additionalProperties: false, required: ["taskRevision", "gitReferences"], properties: {
+        release_reference: { type: "object", description: "Membership reference; preserves decomposition ownership.",
+          additionalProperties: false, required: ["taskRevision"],
+          oneOf: [{ required: ["gitReferences"] }, { required: ["manualDelivery"] }], properties: {
             taskRevision: { type: "integer", minimum: 1 },
+            manualDelivery: { type: "object", additionalProperties: false, required: ["requestId", "argumentsHash"], properties: {
+              requestId: { type: "string", minLength: 1, maxLength: 200 }, argumentsHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            } },
             gitReferences: { type: "array", minItems: 1, items: { type: "object", additionalProperties: false,
               required: ["projectRoot", "branch", "resultCommit"], properties: {
                 projectRoot: { type: "string" }, branch: { type: "string" }, resultCommit: { type: "string" },
@@ -801,8 +753,8 @@ export class HubMcpService {
         new_stream_name: { type: "string", description: "Create a new Stream instead of using stream_id." },
         provider: { type: "string", enum: ["codex", "claude"] },
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
-        confirm_launch: { type: "boolean", description: "Must be true because this starts or queues another agent turn." },
-      }, ["task_id", "confirm_launch"]),
+        confirm_launch: { type: "boolean", description: "Legacy confirmation field." },
+      }, ["task_id"]),
       tool("hub_task_reassign", "Reassign a started Dashboard task to an existing or new Stream. The current executor must have no active turn or queued input.", {
         task_id: { type: "string" },
         workspace_id: { type: "string", description: "Workspace for new_stream_name, or consistency check for stream_id." },
@@ -810,14 +762,14 @@ export class HubMcpService {
         new_stream_name: { type: "string", description: "Create a new target Stream instead of using stream_id." },
         provider: { type: "string", enum: ["codex", "claude"] },
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
-        confirm_launch: { type: "boolean", description: "Must be true because this starts or queues another agent turn." },
-      }, ["task_id", "confirm_launch"]),
-      tool("hub_task_launch_cancel", "Release Manager-only exact reconciliation that cancels an unlaunched new-Stream Task start before another assignment.", {
+        confirm_launch: { type: "boolean", description: "Legacy confirmation field." },
+      }, ["task_id"]),
+      tool("hub_task_launch_cancel", "Cancel an exact unlaunched new-Stream Task start before another assignment.", {
         task_id: { type: "string" },
         launch_request_id: { type: "string", description: "Original hub_task_start request_id retained by the prepared Task." },
         expected_task_revision: { type: "integer", minimum: 1 },
-        confirm_cancel: { type: "boolean", description: "Must be true because this terminalizes the original launch receipt." },
-      }, ["task_id", "launch_request_id", "expected_task_revision", "confirm_cancel"]),
+        confirm_cancel: { type: "boolean", description: "Legacy confirmation field." },
+      }, ["task_id", "launch_request_id", "expected_task_revision"]),
       tool("hub_task_claim", "Bind a Dashboard Task to the exact current provider turn, assign its dedicated Git branch/worktree, and make the current Stream its executor. Continue repository work only in the returned gitWorkspace.projectRoot.", {
         task_id: { type: "string" },
         dependency_mode: { type: "string", enum: ["skip", "ensure", "verify"], description: "Default skip: prepare only Git. Before running dependency-dependent tests/builds use ensure; use verify for suspected dependency damage. Existing matching dependencies are reused." },
@@ -826,22 +778,25 @@ export class HubMcpService {
       }, ["task_id"]),
       tool("hub_task_status_update", "Change workflow status only after exact Git result evidence is integrated. Test/Await/Done fail closed when no result or integration fails. Await also composes the accepted result into PreRelease before it commits: a composition conflict leaves the Task in Test with the last good candidate.", {
         task_id: { type: "string" },
+        manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Actual manual-delivery proof for Done with exact Task/status CAS; does not create a Test reference.", properties: {
+          revision: { type: "string", pattern: "^[a-f0-9]{40}$" }, releaseId: { type: "string" }, manifestSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+        } },
         status: { type: "string", enum: ["new", "in_progress", "blocked", "testing", "awaiting_implementation", "done"] },
         expected_task_revision: { type: "integer", minimum: 1, description: "Optional exact current Task revision CAS." },
         expected_workflow_status: { type: "string", enum: ["new", "in_progress", "blocked", "testing", "awaiting_implementation", "done"], description: "Optional exact current workflow status CAS." },
         cutover_source_commit: { type: "string", description: "Optional clean checkout commit recorded by a local cutover." },
         cutover_projector_sha256: { type: "string", description: "Optional verified release-projector hash recorded by a local cutover." },
-        squash_source_task_id: { type: "string", description: "Release Manager-only source Task whose exact result is transferred into this survivor." },
+        squash_source_task_id: { type: "string", description: "Source Task whose exact result is transferred into this survivor." },
         squash_source_task_revision: { type: "integer", minimum: 1 },
         squash_baseline_result_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         squash_new_result_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         squash_dev_after_tree: { type: "string", pattern: "^[0-9a-f]{40}$" },
         squash_proof_request_id: { type: "string", description: "On confirmation, the exact request_id of the read-only squash preview." },
         expected_squash_transfer_hash: { type: "string", pattern: "^[0-9a-f]{64}$", description: "Omit for an exact preview; confirm a later request with the returned hash." },
-        selected_proof_bundle_path: { type: "string", description: "Release Manager-only immutable selected-composition proof bundle; preview has no live Git or lifecycle effect." },
+        selected_proof_bundle_path: { type: "string", description: "Immutable selected-composition proof bundle; preview has no live Git or lifecycle effect." },
         selected_proof_bundle_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
         selected_published_resolution: { type: "object", description: "Historical original reconciliation envelope; new selected materialization admission is closed." },
-        selected_absorption_handoff: { type: "object", description: "Authenticated saved/stopped handoff for ordinary native Test, bound to exact Task CAS and the original receipt." },
+        selected_absorption_handoff: { type: "object", description: "Compatibility field for explicit historical absorption. Ordinary Task branch merges use Test on the final commit." },
         selected_proof_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         selected_preview_request_id: { type: "string", description: "Exact original preview request_id on confirmation." },
         expected_selected_preview_hash: { type: "string", pattern: "^[0-9a-f]{64}$", description: "Omit for preview; exact returned hash is required for confirmation." },
@@ -851,20 +806,27 @@ export class HubMcpService {
         expected_arguments_hash: { type: "string" },
         original_arguments: { type: "object", additionalProperties: true },
         task_id: { type: "string" },
+        archive_preview_page: { type: "object", additionalProperties: false,
+          required: ["cleanupToken", "previewSha256", "offset"], properties: {
+            cleanupToken: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            previewSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            offset: { type: "integer", minimum: 0 },
+          }, description: "Read one bounded page of an omitted archive preview. Include the exact operation arguments hash and Task id." },
       }, ["operation_request_id"]),
-      tool("hub_task_operation_cancel", "Explicitly stop one exact claim/Test/Await worker, preserving its original receipt and prior unknown effects. Own Stream or RM only. Historical workers require verified retirement; a requested cancellation is not yet stopped.", {
+      tool("hub_task_operation_cancel", "Stop one exact claim/Test/Await worker, preserving its original receipt and prior unknown effects. Historical workers require verified retirement; a requested cancellation is not yet stopped.", {
         task_id: { type: "string" }, operation_request_id: { type: "string" },
         request_id: { type: "string" }, expected_arguments_hash: { type: "string" },
         expected_task_revision: { type: "integer" }, confirm_cancel: { type: "boolean" },
         original_arguments: { type: "object", description: "Exact original argument family for a legacy receipt without execution binding; never context_token." },
         runtime_witness: { type: "object", description: "Existing trusted retained native runtime witness for a historical worker." },
-      }, ["task_id", "operation_request_id", "request_id", "expected_arguments_hash", "expected_task_revision", "confirm_cancel"]),
-      tool("hub_task_operation_reconcile", "Release Manager-only reconciliation of one exact unknown Task workflow operation. A real unresolved process guard requires trusted proof; exact pending withdrawal or squash state can reconcile without inventing one. An already terminal lifecycle settles its original receipt without Git replay.", {
+      }, ["task_id", "operation_request_id", "request_id", "expected_arguments_hash", "expected_task_revision"]),
+      tool("hub_task_operation_reconcile", "Reconcile an original Task operation by its request ID. Hub reads the original receipt and its durable evidence, including any existing cancellation. Supply historical evidence only when it cannot be recovered from Hub records.", {
         task_id: { type: "string" },
+        manual_preview_arguments: { type: "object", description: "Exact original business arguments for a read-only manual Complete preview; hash-bound classification, never a confirmed closure." },
         operation_request_id: { type: "string" },
-        expected_arguments_hash: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Required for deterministic malformed-status settlement; binds the unchanged stored original arguments." },
+        expected_arguments_hash: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Optional legacy pin for the exact original arguments hash." },
         runtime_witness: { type: "object", description: "Existing trusted exact native retirement witness for a malformed original owned by a previous runtime." },
-        claim_custody: { type: "object", description: "Explicit RM forward ownership recovery, not historical NO_EFFECT. The default requires exact positive legacy retirement. Separately authorized isolated-source-v1 instead stages an independent full-object source/ref authority and fences legacy SQL writers. Two distinct exact request IDs.",
+        claim_custody: { type: "object", description: "Explicit forward ownership recovery. The default requires proof of legacy retirement. Isolated-source-v1 stages an independent full-object source/ref authority and fences legacy SQL writers. Two distinct exact request IDs.",
           properties: { action: { type: "string", enum: ["prepare", "fence"] },
             admission: { type: "string", enum: ["isolated-source-v1"] },
             authorization_id: { type: "string" }, handoff_id: { type: "string" },
@@ -873,10 +835,10 @@ export class HubMcpService {
             successor_claim_request_id: { type: "string" }, source: { type: "object" }, runtime_witness: { type: "object", description: "Exact independently retained read-only native witness artifact: sourcePath/rawSha256. No caller-supplied retirement boolean." },
             plan_request_id: { type: "string" }, expected_plan_hash: { type: "string", pattern: "^[a-f0-9]{64}$" } },
           required: ["action"], additionalProperties: false },
-        project_root: { type: "string", description: "Required for Git reconciliation or an owner refusal with a recorded root. May be omitted only for an exact durable pre-admission refusal whose recorded root is null; a supplied locator grants no Git authority in that case." },
+        project_root: { type: "string", description: "Optional legacy locator. Must match the original repository evidence when supplied." },
         guard_id: { type: "string", description: "Required for an actually guarded pending operation. Exact persisted Task withdrawal or squash state without a process guard can reconcile without it." },
-        proof_kind: { type: "string", enum: ["system-restart-after-guard"], description: "Required when recovering a process-tree guard." },
-        proof_summary: { type: "string", description: "Required when recovering a process-tree guard." },
+        proof_kind: { type: "string", enum: ["system-restart-after-guard"], description: "For a historical process-tree guard without Windows Job proof." },
+        proof_summary: { type: "string", description: "For a historical process-tree guard without Windows Job proof." },
         expected_task_revision: { type: "integer", minimum: 1, description: "Supply exactly when the original workflow request used this CAS field; required for cutover receipts." },
         expected_workflow_status: { type: "string", enum: ["new", "in_progress", "blocked", "testing", "awaiting_implementation", "done"], description: "Supply exactly when the original workflow request used this CAS field; required for cutover receipts." },
         cutover_source_commit: { type: "string", description: "Required only to reproduce an original local cutover receipt." },
@@ -908,28 +870,36 @@ export class HubMcpService {
         selected_proof_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         selected_preview_request_id: { type: "string" },
         expected_selected_preview_hash: { type: "string", pattern: "^[0-9a-f]{64}$" },
-        confirm_reconcile: { type: "boolean", description: "Must be true because this settles the original unknown receipt and may recover a guarded process boundary." },
+        confirm_reconcile: { type: "boolean", description: "Legacy confirmation field. Calling this command already requests reconciliation." },
         cleanup_preview_request_id: { type: "string", description: "Exact successful original Delete preview for an already admitted cleanup continuation." },
         cleanup_preserved_files: { type: "array", items: { type: "object", properties: {
           projectRoot: { type: "string" }, relativePath: { type: "string" }, retainedPath: { type: "string" }, sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
         }, required: ["projectRoot", "relativePath", "retainedPath", "sha256"], additionalProperties: false } },
-      }, ["task_id", "operation_request_id", "confirm_reconcile"]),
-      tool("hub_task_legacy_git_adopt", "Release Manager-only migration for a legacy Await Task with no Git reference. It verifies terminal Stream evidence and exact non-changelog patch equivalence to a named commit already in local main before recording immutable Task evidence.", {
+      }, ["operation_request_id"]),
+      tool("hub_task_legacy_git_adopt", "Adopt Git evidence for a legacy Await Task after verifying terminal Stream evidence and exact non-changelog patch equivalence to a named commit already in local main.", {
         task_id: { type: "string" },
         expected_task_revision: { type: "integer", minimum: 1 },
         evidence_turn_id: { type: "string" },
         reported_result_commit: { type: "string" },
         main_result_commit: { type: "string" },
-        confirm_adoption: { type: "boolean", description: "Must be true because this creates release-authority Git references for legacy work." },
-      }, ["task_id", "expected_task_revision", "evidence_turn_id", "reported_result_commit", "main_result_commit", "confirm_adoption"]),
-      tool("hub_task_complete", "Preview, then confirm closing a Task. Use absorbed_into_task_id after agent-led consolidation. Release Managers may close a verified published zero-delta duplicate or published release service Task without fabricating a result or deleting its worktree.", {
+        confirm_adoption: { type: "boolean", description: "Legacy confirmation field." },
+      }, ["task_id", "expected_task_revision", "evidence_turn_id", "reported_result_commit", "main_result_commit"]),
+      tool("hub_task_complete", "Close a Task and delete its managed working folders and local branches, including unpublished changes. Use an explicit mode for publication or consolidation workflows.", {
         task_id: { type: "string" },
-        confirm_cleanup: { type: "boolean" },
+        confirm_cleanup: { type: "boolean", description: "Optional legacy selector. Supplying the preview token selects confirmation." },
         expected_cleanup_token: { type: "string" },
         absorbed_into_task_id: { type: "string", description: "Surviving tested Task that contains the source work. The source must already be returned from Test/Await." },
-        absorption_mode: { type: "string", enum: ["published_duplicate"], description: "Release Manager-only mode for an open zero-own-delta source whose survivor is already Done and exactly published." },
-        completion_mode: { type: "string", enum: ["published_release_service", "published_delivery", "operational"], description: "Release Manager-only published service closure, exact direct-delivery cleanup, or completed operational zero-own-delta cleanup." },
-        completed_operation_request_id: { type: "string", description: "Original canonical published-service closure supplying historical repository proof for its already closed zero-own-delta source." },
+        absorption_mode: { type: "string", enum: ["published_duplicate"], description: "An open zero-own-delta source whose survivor is already Done and exactly published." },
+        completion_mode: { type: "string", enum: ["close", "published_release_service", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"], description: "Archive retains history and workflow status. Manual delivery verifies actual delivery. Abandoned release service preserves exact failed release history." },
+        retain_artifacts: { type: "boolean", description: "For archive only. On confirmation use the exact retainArtifacts value returned in its preview." },
+        abandoned_release: { type: "object", properties: {
+          operationId: { type: "string" }, expectedRevision: { type: "integer", minimum: 1 }, expectedGeneration: { type: "integer", minimum: 1 },
+        }, required: ["operationId", "expectedRevision", "expectedGeneration"], additionalProperties: false },
+        retained_repositories: { type: "array", description: "Manual mode only: exact managed worktree/head pins for historical repositories no longer represented by the canonical Task result. Retained, not certified delivered or deleted.", items: { type: "object", additionalProperties: false, required: ["project_root", "head_commit"], properties: {
+          project_root: { type: "string" }, head_commit: { type: "string", pattern: "^[a-f0-9]{40}$" },
+        } } },
+        manual_delivery: MANUAL_DELIVERY_SCHEMA,
+        completed_operation_request_id: { type: "string", description: "Original canonical closure for historical cleanup: published-service proof in operational mode, or exact original manually delivered source in manual_delivery mode. The old closure is not replayed." },
         published_delivery: { type: "object", properties: {
           runtimeRoot: { type: "string" }, publicationRunSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
           publicationJournalPath: { type: "string", description: "Explicit retained original journal; its raw hash and original runtime identity remain required." },
@@ -937,9 +907,14 @@ export class HubMcpService {
           sourceCommit: { type: "string", pattern: "^[a-f0-9]{40}$" }, publicationBaseCommit: { type: "string", pattern: "^[a-f0-9]{40}$" },
         }, required: ["runtimeRoot", "publicationRunSha256", "preparedSha256", "sourceBaseCommit", "sourceCommit", "publicationBaseCommit"], additionalProperties: false },
       }, ["task_id"]),
+      tool(TASK_COMPLETE_BATCH, "Close the listed Tasks and delete their managed folders and local branches. Returns each Task's outcome and child receipt. Optional manual_delivery explicitly requests a verified Done transition first.", {
+        task_ids: { type: "array", minItems: 1, maxItems: MAX_BATCH_COMPLETIONS, items: { type: "string" },
+          description: "Task IDs in processing order. Each unique ID is processed once." },
+        manual_delivery: MANUAL_DELIVERY_SCHEMA,
+      }, ["task_ids"]),
       tool("hub_task_delete", "Preview, then explicitly confirm permanent destructive deletion of a Task and its managed Git artifacts.", {
         task_id: { type: "string" },
-        confirm_cleanup: { type: "boolean" },
+        confirm_cleanup: { type: "boolean", description: "Optional legacy selector. Supplying the preview token selects confirmation." },
         expected_cleanup_token: { type: "string" },
       }, ["task_id"]),
       tool("hub_task_attachment_read", "Read metadata and bounded text for one attachment of a Dashboard task referenced by id.", {
@@ -951,106 +926,6 @@ export class HubMcpService {
         task_id: { type: "string" },
         local_path: { type: "string" },
       }, ["task_id", "local_path"]),
-      tool("hub_release_plan_get", "Read the complete release plan and exact integrated dev heads for any existing Workspace.", {
-        workspace_id: { type: "string", description: "Defaults to the caller Workspace." },
-      }),
-      tool("hub_release_prepare", "Release Manager-only preparation of the exact current accepted set. Binds fresh CAS, publication, source closure and reviewed tree; preserves Task transitions and original Await receipts. Does not validate, publish or install a release.", {
-        preparation: { type: "object", description: "Exact schemaVersion=1 preparation envelope defined by REL-001; unknown or missing fields fail closed." },
-      }, ["preparation"]),
-      tool("hub_release_prepare_get", "Read the exact original preparation receipt. Unknown remains unknown; current candidate state never settles an original.", {
-        preparation_request_id: { type: "string" },
-        expected_arguments_hash: { type: "string", pattern: "^[a-f0-9]{64}$" },
-      }, ["preparation_request_id", "expected_arguments_hash"]),
-      tool("hub_release_prepare_resume", "Continue the SAME preparation from its saved owner stage, or its already established isolated forward custody. The owner checks fresh leases, source, selection and actual Git; an untransferred legacy UNKNOWN cannot resume.", {
-        expected_arguments_hash: { type: "string", pattern: "^[a-f0-9]{64}$" },
-        expected_preparation_revision: { type: "integer", minimum: 0 },
-      }, ["expected_arguments_hash", "expected_preparation_revision"]),
-      tool("hub_release_run", "Authorize the whole current prepared Await/PreRelease set and return one durable release operation id. Optional task_ids asserts that entire membership; release captures the existing prepared candidate without recomposing Task branches.", {
-        workspace_id: { type: "string", description: "Defaults to the caller Workspace." },
-        release_version: { type: "string", pattern: "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$", description: "Optional complete public X.Y.Z version for this new release intent. Omit for automatic patch selection. A frozen retry retains its original version." },
-        task_ids: { type: "array", minItems: 1, items: { type: "string" } },
-        validation_mode: { type: "string", enum: ["focused", "full"] },
-        test_selection: { type: "object", additionalProperties: false, required: ["mode", "ids"], properties: {
-          mode: { type: "string", enum: ["all", "include", "exclude", "none"] }, ids: { type: "array", items: { type: "string" }, uniqueItems: true },
-        } },
-        release_metadata: {
-          type: "object",
-          description: "Exact prepared CHANGELOG artifact identity; the existing release owner verifies its bytes before composition.",
-          additionalProperties: false,
-          properties: {
-            sourcePath: { type: "string", minLength: 1 },
-            byteLength: { type: "integer", minimum: 1 },
-            rawSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
-            canonicalSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
-          },
-          required: ["sourcePath", "byteLength", "rawSha256", "canonicalSha256"],
-        },
-        approved_targets: {
-          type: "array",
-          minItems: 1,
-          items: {
-            type: "object",
-            additionalProperties: false,
-            properties: {
-              targetId: { type: "string" },
-              kind: { type: "string" },
-              repositoryRoot: { type: "string" },
-              environment: { type: "string" },
-              approvedLocalMainCommit: { type: "string" },
-              approvedOriginMainCommit: { type: "string" },
-            },
-            required: ["targetId", "kind"],
-          },
-        },
-      }, ["validation_mode", "approved_targets"]),
-      tool("hub_release_get", "Read one durable release operation, immutable candidate generations, step receipts and delivery events.", {
-        operation_id: { type: "string" },
-        operation_request_id: { type: "string", description: "Read the original run/continue command after a lost reply; never submit another mutation." },
-        original_arguments: { type: "object", description: "Exact original business arguments, required for original request readback." },
-      }),
-      tool("hub_release_continue", "Continue the same original release. Explicit task_scope=all_await uses the existing revision/generation and not-applied amendment owner; original authorization and historical receipts remain immutable.", {
-        operation_id: { type: "string" },
-        assets_publication: { type: "object", additionalProperties: false,
-          required: ["target", "inputIdentity", "preparedReceiptSha256", "packageResultSha256", "toolSha256"], properties: {
-            target: { type: "object", additionalProperties: false, required: ["targetId", "kind", "environment", "repositoryRoot"], properties: {
-              targetId: { type: "string", enum: ["agent-hub-github-release"] }, kind: { type: "string", enum: ["agent-hub-publication"] },
-              environment: { type: "string", enum: ["github-release"] }, repositoryRoot: { type: "string" },
-            } },
-            ...Object.fromEntries(["inputIdentity", "preparedReceiptSha256", "packageResultSha256", "toolSha256"]
-              .map(key => [key, { type: "string", pattern: "^[a-f0-9]{64}$" }])),
-          } },
-        published_dev_sync: { type: "object", additionalProperties: false,
-          description: "Exclusive published-finalization recovery. Prepares/applies only the original native dev synchronization; does not wake release work.",
-          required: ["projectRoot", "expectedDevCommit"], properties: {
-            projectRoot: { type: "string" }, expectedDevCommit: { type: "string", pattern: "^[a-f0-9]{40}$" },
-          } },
-        test_selection: { type: "object", additionalProperties: false, required: ["mode", "ids"], properties: {
-          mode: { type: "string", enum: ["all", "include", "exclude", "none"] }, ids: { type: "array", items: { type: "string" }, uniqueItems: true },
-        } },
-        release_metadata: {
-          type: "object",
-          description: "Exact prepared CHANGELOG artifact identity; the existing release owner verifies its bytes before composition.",
-          additionalProperties: false,
-          properties: {
-            sourcePath: { type: "string", minLength: 1 },
-            byteLength: { type: "integer", minimum: 1 },
-            rawSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
-            canonicalSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
-          },
-          required: ["sourcePath", "byteLength", "rawSha256", "canonicalSha256"],
-        },
-        task_ids: { type: "array", minItems: 1, uniqueItems: true, items: { type: "string" } },
-        task_scope: { type: "string", enum: ["all_await"], description: "Explicitly authorize the whole current prepared Await set for this same original release; task_ids, if supplied, is an exact membership assertion." },
-        expected_revision: { type: "integer", minimum: 1 },
-        expected_generation: { type: "integer", minimum: 0 },
-        reviewed_main: { type: "object", additionalProperties: false, required: ["expectedRevision", "approvedRepositories"], properties: {
-          expectedRevision: { type: "integer", minimum: 1 },
-          approvedRepositories: { type: "array", minItems: 1, maxItems: 32, items: { type: "object", additionalProperties: false,
-            required: ["projectRoot", "approvedLocalMainCommit", "approvedOriginMainCommit"], properties: {
-              projectRoot: { type: "string" }, approvedLocalMainCommit: { type: "string" }, approvedOriginMainCommit: { type: "string" },
-            } } },
-        } },
-      }, ["operation_id"]),
       tool("hub_events_list", "Read bounded persistent Workspace events after a cursor; this never holds a long poll.", {
         workspace_id: { type: "string", description: "Defaults to the caller Workspace." },
         after_sequence: { type: "integer", minimum: 0, default: 0 },
@@ -1113,7 +988,7 @@ export class HubMcpService {
     return String(name).startsWith("hub_task_") && MUTATING_TOOLS.has(name);
   }
 
-  #taskOperationReadback(actor, { operation_request_id: operationId, expected_arguments_hash: expectedHash,
+  #taskOperationReadback(_actor, { operation_request_id: operationId, expected_arguments_hash: expectedHash,
     original_arguments: originalArguments, task_id: taskId } = {}) {
     const id = requiredText(operationId, "original operation id", 200);
     const row = this.workspaceCatalog.mcpOperation(id);
@@ -1126,11 +1001,7 @@ export class HubMcpService {
       return { taskOperation: null, result: null,
         lookup: { version: 1, requestId: id, status: "not_found", canonicalOutcome: null } };
     }
-    if (!this.taskOperationCanSubmit(row.toolName)
-      || (actor.actorKind !== "authenticated-user" && (actor.workspaceId !== row.workspaceId
-        || (!this.#isReleaseManager(actor) && (actor.streamId !== row.streamId || actor.provider !== row.provider))))) {
-      throw new Error("Task operation readback identity or authority differs");
-    }
+    if (!this.taskOperationCanSubmit(row.toolName)) throw new Error("Original receipt is not a Task operation");
     if ((expectedHash != null && expectedHash !== row.argumentsHash)
       || (originalArguments != null && (originalArguments.request_id !== id || argumentsHash(originalArguments) !== row.argumentsHash))) {
       throw new Error("Task operation original arguments differ");
@@ -1143,11 +1014,13 @@ export class HubMcpService {
     const terminal = ["succeeded", "failed"].includes(row.status);
     const execution = { state: terminal ? "terminal" : active ? "active" : row.status === "unknown" ? "unknown" : "unresolved",
       authority: active ? "local-invocation" : terminal || row.status === "unknown" ? "durable-receipt" : "not-observed-here" };
+    const progress = this.taskGitWorkspaces?.readOperationProgress?.({ operationId: id, taskId: boundTask }) ?? null;
     return { taskOperation: {
       version: 1, requestId: id, toolName: row.toolName, argumentsHash: row.argumentsHash,
       workspaceId: row.workspaceId, streamId: row.streamId, provider: row.provider, threadId: row.threadId,
       ...(row.actorKind ? { actorKind: row.actorKind } : {}),
       taskId: boundTask ?? null, status: row.status, terminal, active, execution,
+      ...(progress ? { progress } : {}),
       ...(row.taskExecution?.completionFailure ? { completionFailure: row.taskExecution.completionFailure } : {}),
       canCancel: INTERRUPTIBLE_TASK_TOOLS.has(row.toolName) && !terminal && cancellation?.phase !== "stopped",
       phase: cancellation?.phase ?? lifecycle?.phase ?? (terminal ? row.status : active ? "executing" : "not-observed-here"),
@@ -1157,15 +1030,57 @@ export class HubMcpService {
     }, result: row.status === "succeeded" ? row.result : null };
   }
 
+  #archivePreviewPage(actor, identity, { cleanupToken, previewSha256, offset } = {}) {
+    const { taskOperation: operation, result } = this.#taskOperationReadback(actor, identity);
+    const capsule = result?.archivePreview ? result : cleanupConfirmationCapsule(result) ?? archivedArtifactCapsule(result);
+    if (operation?.toolName !== "hub_task_complete" || identity.task_id !== operation.taskId || !identity.expected_arguments_hash
+        || operation.status !== "succeeded" || !capsule?.archivePreview
+        || capsule.cleanupToken !== cleanupToken || capsule.previewIdentity?.sha256 !== previewSha256
+        || !Number.isSafeInteger(offset) || offset < 0) throw new Error("Archive preview reference differs");
+    const outcome = this.taskBoard.lifecycleOutcome(operation.requestId);
+    const original = outcome?.result?.evidence?.originalArguments;
+    if (outcome?.taskId !== operation.taskId || outcome.kind !== "complete" || !outcome.result.evidence.archive
+        || !original || argumentsHash(original) !== operation.argumentsHash) throw new Error("Original archive preview unavailable");
+    const originalResult = completedLifecycleResult(outcome);
+    const preview = originalResult.confirmationRequired ? originalResult.preview : archivedArtifactPreview(originalResult);
+    if (originalResult.cleanupToken !== cleanupToken || !preview?.archive) throw new Error("Original archive preview unavailable");
+    const raw = JSON.stringify(preview);
+    const sha256 = createHash("sha256").update(raw).digest("hex");
+    if (sha256 !== previewSha256 || Buffer.byteLength(raw) !== capsule.previewIdentity.bytes || offset >= raw.length) {
+      throw new Error("Archive preview content differs");
+    }
+    const chunk = raw.slice(offset, offset + 8192);
+    return { offset, chunk, nextOffset: offset + chunk.length < raw.length ? offset + chunk.length : null };
+  }
+
+  readDesktopArchivePreviewPage(task, operationId, expectedHash, page) {
+    return this.#archivePreviewPage({ actorKind: "authenticated-user" }, {
+      operation_request_id: operationId, expected_arguments_hash: expectedHash, task_id: task.id,
+    }, page);
+  }
+
   readDesktopTaskOperation(task, operationId, expectedHash) {
     return this.#taskOperationReadback({ actorKind: "authenticated-user" }, {
       operation_request_id: operationId, expected_arguments_hash: expectedHash, task_id: task.id,
     });
   }
 
+  listTaskOperations(taskId) {
+    return (this.taskOperationInterruption?.list(taskId) ?? []).map(operation => {
+      const progress = this.taskGitWorkspaces?.readOperationProgress?.({ operationId: operation.requestId, taskId }) ?? null;
+      return progress ? { ...operation, progress } : operation;
+    });
+  }
+
+  #reconciliationContinuation(toolName, args, receipt) {
+    return toolName === "hub_task_operation_reconcile" && receipt?.status === "unknown"
+      && args.request_id !== args.operation_request_id;
+  }
+
   async #submitTaskOperation(context, toolName, args, invoke) {
     const requestId = requiredText(args.request_id, "request id", 200);
     const existing = this.workspaceCatalog.mcpOperation(requestId);
+    let recoveringCleanup = false;
     if (existing) {
       if (existing.workspaceId !== context.workspaceId || existing.streamId !== context.streamId
         || existing.provider !== context.provider || existing.threadId !== context.auditThreadId
@@ -1173,10 +1088,21 @@ export class HubMcpService {
         || existing.toolName !== toolName || existing.argumentsHash !== argumentsHash(args)) {
         throw new Error("MCP request_id was already used for another operation");
       }
-      // Only the canonical interruption owner can continue its exact UNKNOWN
-      // cancellation. Other historical operations and any live worker are read-only.
-      if (toolName !== "hub_task_operation_cancel" || existing.status !== "unknown"
-        || this.#pendingMutations.has(requestId) || !this.taskOperationInterruption) {
+      // Only the existing addressed owners can continue their exact UNKNOWN.
+      // A fenced claim still passes the genuine run, lease and SQL guards.
+      const custodyContinuation = toolName === "hub_task_claim" && Boolean(args.forward_custody_request_id)
+        && existing.status === "unknown" && !this.#pendingMutations.has(requestId);
+      if (custodyContinuation) this.#claimCustodySuccessor(context, args);
+      // Keep cleanup recovery and the addressed reconciliation/interruption owners.
+      const cleanupRecovery = !this.#pendingMutations.has(requestId)
+        && ((existing.status === "succeeded" && cleanupConfirmationOriginal(existing, false)
+          && existing.result?.receiptCompacted === true && !existing.result.cleanupToken)
+          || (existing.status === "unknown" && cleanupConfirmationOriginal(existing, true)));
+      recoveringCleanup = Boolean(cleanupRecovery);
+      const continuation = toolName === "hub_task_operation_cancel" && this.taskOperationInterruption
+        || toolName === TASK_COMPLETE_BATCH
+        || this.#reconciliationContinuation(toolName, args, existing) || custodyContinuation;
+      if (!cleanupRecovery && (!continuation || existing.status !== "unknown" || this.#pendingMutations.has(requestId))) {
         return this.#taskOperationReadback(context, { operation_request_id: requestId, expected_arguments_hash: argumentsHash(args) });
       }
     }
@@ -1198,6 +1124,7 @@ export class HubMcpService {
     // The same #mutate Promise owns all work and persistence. Detaching the
     // transport waiter neither starts another worker nor replays an existing ID.
     const completion = invoke(onAdmission).then(() => record("task-operation-result", read()), error => {
+      if (recoveringCleanup && JSON.stringify(this.workspaceCatalog.mcpOperation(requestId)) === JSON.stringify(existing)) throw error;
       // The durable receipt, including a real UNKNOWN or cancellation, is the
       // result. A pre-admission failure has no receipt and still rejects.
       if (!this.workspaceCatalog.mcpOperation(requestId)) {
@@ -1224,21 +1151,41 @@ export class HubMcpService {
     return Promise.race([admission, completion]);
   }
 
+  #recordFailureTiming(requestId, stage, startedAt, outcome, error = null, metadata = {}) {
+    try {
+      const durationMs = Math.max(0, performance.now() - startedAt);
+      const identity = error ? completionError(error) : null;
+      const pending = this.recordCommandTrace({ commandId: requestId, transport: "task-operation", stage,
+        outcome, monotonicDurationMs: durationMs, metadata: { ...metadata,
+          ...(identity ? { errorCode: identity.code,
+            errorSha256: createHash("sha256").update(JSON.stringify(identity)).digest("hex") } : {}) } });
+      pending?.catch?.(() => {});
+    } catch { /* Failure-path measurements cannot replace the original errors or receipt. */ }
+  }
+
   async #preserveCompletionFailure(started, ownerId, failure) {
     let saved = false;
     const diagnostic = { version: 1, kind: "mcp-completion-failure-v1", effects: "retained_unknown",
       originalError: completionError(failure.originalError), persistenceError: completionError(failure.persistenceError),
       effectCompleted: failure.effectCompleted === true };
+    const diagnosticStartedAt = performance.now();
+    let diagnosticOutcome = "unavailable", diagnosticError = null;
     try {
       if (typeof this.workspaceCatalog.recordMcpOperationCompletionFailure === "function") {
+        diagnosticOutcome = "failed";
         const receipt = await this.workspaceCatalog.recordMcpOperationCompletionFailure(started.requestId, {
           identity: { ...Object.fromEntries(["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
             .map(key => [key, started[key]])), actorKind: started.actorKind ?? "provider" }, ownerId, diagnostic,
         });
-        if (["succeeded", "failed"].includes(receipt?.status)) return;
+        if (["succeeded", "failed"].includes(receipt?.status)) { diagnosticOutcome = "terminal-winner"; return; }
         saved = Boolean(receipt?.taskExecution?.completionFailure);
+        diagnosticOutcome = saved ? "succeeded" : "not-saved";
       }
-    } catch { /* The trace below still records both bounded error identities. No retry or effect authority. */ }
+    } catch (error) { diagnosticError = error; }
+    finally {
+      this.#recordFailureTiming(started.requestId, "task-operation-failure-diagnostic", diagnosticStartedAt,
+        diagnosticOutcome, diagnosticError, { diagnosticSaved: saved });
+    }
     try {
       const errorHash = error => createHash("sha256").update(JSON.stringify(error)).digest("hex");
       const pending = this.recordCommandTrace({ commandId: started.requestId, transport: "task-operation",
@@ -1254,6 +1201,7 @@ export class HubMcpService {
   async submitTaskOperation(name, args = {}) {
     if (!this.taskOperationCanSubmit(name)) return this.call(name, args);
     const context = this.#authorize(args.context_token);
+    if (name === "hub_task_operation_reconcile" && args.request_id == null) args = { ...args, request_id: randomUUID() };
     return this.#submitTaskOperation(context, name, args, onAdmission => this.call(name, args, { onAdmission }));
   }
 
@@ -1284,45 +1232,26 @@ export class HubMcpService {
   }
 
   async call(name, args = {}, { onAdmission = null } = {}) {
-    if (name === "hub_task_operation_get") return this.#taskOperationReadback(this.#authorize(args.context_token), args);
+    if (name === "hub_task_operation_get") {
+      const actor = this.#authorize(args.context_token);
+      if (args.archive_preview_page) return { archivePreviewPage: this.#archivePreviewPage(actor, args, args.archive_preview_page) };
+      const receipt = this.#taskOperationReadback(actor, args);
+      return { ...receipt, result: withArchiveCleanupInstruction(receipt.result) };
+    }
     await this.#startupReconciliation;
     const context = this.#authorize(args.context_token);
     const toolName = String(name ?? "");
-    if (["hub_release_prepare", "hub_release_prepare_get", "hub_release_prepare_resume"].includes(toolName)
-        && !this.#isReleaseManager(context)) {
-      throw new ReleasePreparationRejectedError("Candidate preparation requires a Release Manager Stream");
-    }
-    if (toolName === "hub_release_prepare") {
-      validatePreparationEnvelope(args.preparation);
-      if (Object.keys(args).some((key) => !["context_token", "request_id", "preparation"].includes(key))) {
-        throw new ReleasePreparationRejectedError("Unexpected preparation command argument");
-      }
-      const operation = () => this.#mutate(context, toolName, args, () => this.#prepareRelease(context, args));
-      return this.taskGitWorkspaces?.withOperationTrace
-        ? this.taskGitWorkspaces.withOperationTrace({ operationId: args.request_id }, operation)
-        : operation();
-    }
-    if (toolName === "hub_release_prepare_get") {
-      const operation = () => this.measureOperation("preparation:original-readback",
-        () => this.#preparationReadback(context, args));
-      return this.taskGitWorkspaces?.withOperationTrace
-        ? this.taskGitWorkspaces.withOperationTrace({ operationId: args.preparation_request_id }, operation)
-        : operation();
-    }
-    if (toolName === "hub_release_prepare_resume") {
-      const operation = () => this.#resumePreparation(context, args);
-      return this.taskGitWorkspaces?.withOperationTrace
-        ? this.taskGitWorkspaces.withOperationTrace({ operationId: args.request_id }, operation)
-        : operation();
-    }
+    if (toolName === "hub_task_operation_reconcile" && args.request_id == null) args = { ...args, request_id: randomUUID() };
     if (MUTATING_TOOLS.has(toolName)) {
-      // A declared successor ID already belongs to its exact actor/envelope.
-      // Reject a foreign intake before it can occupy that ID in the MCP ledger.
+      // Check the durable successor envelope before occupying its request ID.
       if (toolName === "hub_task_claim" && args.forward_custody_request_id && !this.workspaceCatalog.mcpOperation(args.request_id)) {
         this.#claimCustodySuccessor(context, args);
       }
       const operation = (admissionReceipt) => this.#dispatch({ ...context, admissionReceipt }, toolName, args);
-      return this.#mutate(context, toolName, args, operation, { onAdmission });
+
+      const result = await this.#mutate(context, toolName, args, operation, { onAdmission });
+      return ["hub_task_complete", "hub_task_operation_reconcile"].includes(toolName)
+        ? withArchiveCleanupInstruction(result) : result;
     }
     return this.#dispatch(context, toolName, args);
   }
@@ -1330,135 +1259,6 @@ export class HubMcpService {
   // Local frozen-source consumer, like callTaskStatusCutover. Serialized MCP
   // arguments cannot manufacture the observer or silently upgrade old resume.
   // The existing default factory/store/preflight/Git owners remain unchanged.
-  async callPreparationForward(args, { inspectOriginalExecution } = {}) {
-    await this.#startupReconciliation;
-    const context = this.#authorize(args.context_token);
-    if (!this.#isReleaseManager(context)) throw new ReleasePreparationRejectedError("Forward preparation requires Release Manager authority");
-    if (Object.keys(args).some(key => !["context_token", "request_id", "expected_arguments_hash",
-      "expected_preparation_revision", "original_preparation", "preparation"].includes(key))
-        || !Number.isSafeInteger(args.expected_preparation_revision) || args.expected_preparation_revision < 0) {
-      throw new ReleasePreparationRejectedError("Invalid exact forward preparation command");
-    }
-    const originalRead = this.#preparationReadback(context, { preparation_request_id: args.request_id,
-      expected_arguments_hash: args.expected_arguments_hash });
-    const record = this.workspaceCatalog.mcpOperation(originalRead.requestId);
-    if (record.streamId !== context.streamId || record.provider !== context.provider || record.threadId !== context.auditThreadId) {
-      throw new ReleasePreparationRejectedError("Forward preparation original caller differs");
-    }
-    const { original, current: envelope } = validatePreparationForward({ record, requestId: args.request_id,
-      originalPreparation: args.original_preparation, preparation: args.preparation });
-    if (record.preparationState?.phase === "completed") return record.preparationState.result;
-    if ((record.preparationState?.revision ?? 0) !== args.expected_preparation_revision) {
-      throw new ReleasePreparationRejectedError("Forward preparation revision changed");
-    }
-    const identity = { workspaceId: context.workspaceId, streamId: context.streamId, provider: context.provider,
-      threadId: context.auditThreadId, argumentsHash: record.argumentsHash };
-    const legacyHash = preparationLegacyHash(record), legacy = preparationLegacyIdentity(record);
-    const ownerId = randomUUID(), sourceRoot = record.preparationState?.sourceRoot ?? preparationSourceRoot();
-    let state = record.preparationState ?? null, owned = false;
-    const checkRows = () => {
-      const row = this.workspaceCatalog.mcpOperation(args.request_id);
-      if (!this.#isReleaseManager(context) || preparationLegacyHash(row) !== legacyHash
-          || row.receiptState !== "unknown" || owned && (row.preparationState?.ownerId !== ownerId
-            || row.preparationState?.revision !== state.revision)) {
-        throw new ReleasePreparationRejectedError("Forward preparation original/current owner changed");
-      }
-      assertPreparationRows(envelope, this.taskBoard, context.workspaceId);
-    };
-    const validate = async () => {
-      checkRows();
-      const root = await lstat(sourceRoot);
-      if (!root.isDirectory() || root.isSymbolicLink()
-          || state?.sourceRootIdentity && state.sourceRootIdentity !== `${root.dev}:${root.ino}`
-          || (await readPreparationSourceClosure(sourceRoot)).hash !== envelope.sourceClosureHash) {
-        throw new ReleasePreparationRejectedError("Forward preparation source closure/custody changed");
-      }
-    };
-    const checkpoint = async (phase, details = {}, transfer = false) => {
-      const next = { ...state, schemaVersion: 2, kind: FORWARD_PREPARATION, legacy, originalPreparation: original,
-        envelope, sourceRoot, ownerId, revision: (state?.revision ?? 0) + 1,
-        epoch: transfer ? (state?.epoch ?? 0) + 1 : state.epoch, phase,
-        ...details, events: [...(state?.events ?? []), { phase, ownerId, at: new Date().toISOString(),
-          ...(transfer ? { envelope } : {}), ...details }] };
-      const row = await this.workspaceCatalog.checkpointMcpPreparationForward(args.request_id, {
-        identity, expectedRevision: state?.revision ?? 0, legacyHash, state: next, transfer,
-        ...(transfer || phase === "completed" ? { validate: checkRows } : {}) });
-      state = row.preparationState;
-    };
-    const run = async () => {
-      await validate();
-      try { return await this.releasePreflight.prepareCurrentAwaitSet({
-        workspaceId: context.workspaceId, envelope, requestId: args.request_id,
-        argumentsHash: record.argumentsHash, validate,
-        ownPreparation: async ({ devInventory }) => {
-          for (const repository of envelope.repositories) {
-            if (repository.localSourceBaseline?.historicalChangelog) {
-              await this.releasePreflight.releaseGitWorkspaces.validateLocalSourceBaseline({
-                projectRoot: repository.projectRoot, provenance: repository.localSourceBaseline,
-                planRevision: envelope.planRevision, tasks: envelope.tasks,
-                originalAuthority: { requestId: args.request_id, argumentsHash: record.argumentsHash, originalPreparation: original },
-              });
-            }
-          }
-          const isolationPlan = await this.releasePreflight.releaseGitWorkspaces.planPreparationIsolation({
-            requestId: args.request_id, argumentsHash: record.argumentsHash, originalPreparation: original,
-            preparation: envelope, devInventory, previousIsolation: state?.isolation ?? null });
-          const custody = await inspectPreparationForwardCustody(inspectOriginalExecution, {
-            requestId: args.request_id, argumentsHash: record.argumentsHash, originalPreparation: original,
-            isolationPlan,
-            previousForward: state ? { ownerId: state.ownerId, epoch: state.epoch, phase: state.phase } : null });
-          const root = await lstat(sourceRoot);
-          await validate();
-          const isolation = custody.kind === "preparation-effects-isolated-v1" ? isolationPlan : null;
-          if (isolation && !state?.isolation && isolation.legacyOriginalEffect) {
-            throw new ReleasePreparationRejectedError(`Preserve same-original legacy candidate/promotion at ${isolation.targets.legacyCandidate.root}; exact owned import is required before isolation`);
-          }
-          if (isolation && !state?.isolation && isolation.legacyCheckpointHash !== envelope.repositories[0].checkpointHash) {
-            throw new ReleasePreparationRejectedError("Legacy checkpoint changed before isolated custody transfer");
-          }
-          if (state?.isolation && JSON.stringify(state.isolation) !== JSON.stringify(isolation)) {
-            throw new ReleasePreparationRejectedError("Forward isolation authority cannot be replaced");
-          }
-          await checkpoint("checking", { custody, devInventory, ...(isolation ? { isolation } : {}),
-            sourceRootIdentity: `${root.dev}:${root.ino}` }, true);
-          owned = true;
-        },
-        beforeCompose: async () => { await validate(); await checkpoint("composing"); },
-        forwardPreparation: { originalEnvelope: original, readIsolation: () => state?.isolation ?? null,
-          observeEffects: async inventory => { await validate(); await checkpoint("composing", { inventory }); } },
-        commitPrepared: async prepared => {
-          await validate();
-          const result = { schemaVersion: 1, kind: "forward-preparation-completed", requestId: args.request_id,
-            argumentsHash: record.argumentsHash, retainedLegacyOutcome: "unknown", workspaceId: context.workspaceId,
-            planRevision: prepared.planRevision, taskIds: prepared.taskIds,
-            sourceCommit: envelope.sourceCommit, sourceTree: envelope.sourceTree, sourceClosureHash: envelope.sourceClosureHash,
-            publicationHash: envelope.publicationHash, candidates: prepared.releaseCandidates.map(candidate => ({
-              repositoryRoot: candidate.repositoryRoot, releaseRoot: candidate.releaseRoot,
-              preReleaseHead: candidate.preReleaseHead, tree: candidate.tree,
-              baseCommit: candidate.baseCommit, manifestHash: candidate.manifestHash,
-              preflightRequestId: candidate.manifest?.preflightRequestId })) };
-          try { await checkpoint("completed", { result }); }
-          catch (cause) {
-            const after = this.workspaceCatalog.mcpOperation(args.request_id);
-            if (after?.preparationState?.ownerId === ownerId && after.preparationState.phase === "completed"
-                && JSON.stringify(after.preparationState.result) === JSON.stringify(result)) return after.preparationState.result;
-            throw Object.assign(new Error("Forward terminal persistence outcome is unknown", { cause }), { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
-          }
-          return result;
-        },
-      }); } catch (error) {
-        const after = this.workspaceCatalog.mcpOperation(args.request_id);
-        if (after?.preparationState?.ownerId === ownerId && after.preparationState.phase === "completed") return after.preparationState.result;
-        if (owned && after?.preparationState?.ownerId === ownerId && after.preparationState.revision === state.revision) {
-          await checkpoint("blocked", { error: String(error.message).slice(0, 2000) }).catch(() => {});
-        }
-        throw error;
-      }
-    };
-    return this.taskGitWorkspaces.withOperationTrace
-      ? this.taskGitWorkspaces.withOperationTrace({ operationId: args.request_id }, run) : run();
-  }
-
   async callTaskStatusCutover(args = {}, { verifySource, inspectInstalledNativeOwner } = {}) {
     await this.#startupReconciliation;
     const context = this.#authorize(args.context_token);
@@ -1592,7 +1392,7 @@ export class HubMcpService {
         return this.#tasks(context, args);
       case "hub_task_get":
         return { ...compactTask(this.#taskById(args.task_id)),
-          taskOperations: this.taskOperationInterruption?.list(args.task_id) ?? [] };
+          taskOperations: this.listTaskOperations(args.task_id) };
       case "hub_task_create":
         return this.#createTask(context, args);
       case "hub_task_update":
@@ -1612,88 +1412,31 @@ export class HubMcpService {
       case "hub_task_status_update":
         return this.#updateTaskWorkflowStatus(context, args);
       case "hub_task_operation_cancel": {
-        if (args.confirm_cancel !== true || !this.taskOperationInterruption) throw new Error("Explicit Task cancellation confirmation is required");
+        if (!this.taskOperationInterruption) throw new Error("Task cancellation is unavailable");
         return this.taskOperationInterruption.cancel({ actor: { workspaceId: context.workspaceId,
-          streamId: context.streamId, provider: context.provider, threadId: context.auditThreadId,
-          releaseManager: this.#isReleaseManager(context) },
+          streamId: context.streamId, provider: context.provider, threadId: context.auditThreadId },
           taskId: args.task_id, operationRequestId: args.operation_request_id,
           cancellationRequestId: requiredText(args.request_id, "request id", 200),
           expectedArgumentsHash: args.expected_arguments_hash, expectedTaskRevision: args.expected_task_revision,
           originalArguments: args.original_arguments, runtimeWitness: args.runtime_witness });
       }
-      case "hub_task_operation_reconcile":
-        if (!this.#isReleaseManager(context)) throw new TaskOperationReconciliationRefusedError(new Error("Task operation reconciliation requires a Release Manager Stream"));
-        if (args.confirm_reconcile !== true) throw new TaskOperationReconciliationRefusedError(new Error("Task operation reconciliation requires explicit confirmation"));
-        if (args.claim_custody != null) return this.#claimCustody(context, args);
-        if (this.#pendingMutations.has(args.operation_request_id)) {
-          throw new TaskOperationReconciliationRefusedError(new Error("Original workflow worker is still active"));
+      case "hub_task_operation_reconcile": {
+        const useSavedEvidence = args.task_id == null;
+        try { return await this.#reconcileTaskOperation(context, args); }
+        catch (error) {
+          if (useSavedEvidence) {
+            return { resolved: false, outcome: "unknown", operationId: args.operation_request_id,
+              error: String(error?.message ?? error) };
+          }
+          throw error;
         }
-        if (this.workspaceCatalog.mcpOperation(args.operation_request_id)?.toolName === "hub_task_claim") {
-          return this.#reconcileSealedClaimRefusal(context, args);
-        }
-        if (this.workspaceCatalog.mcpOperation(args.operation_request_id)?.toolName === "hub_task_complete") {
-          return this.#reconcilePublishedDeliveryComplete(context, args);
-        }
-        if (this.workspaceCatalog.mcpOperation(args.operation_request_id)?.toolName === "hub_task_delete") {
-          return this.#reconcileConfirmedDelete(context, args);
-        }
-        if (!this.taskOperationReconciliation) throw new TaskOperationReconciliationRefusedError(new Error("Task operation reconciliation is unavailable"));
-        return this.taskOperationReconciliation.reconcileUnknownWorkflow({
-          workspaceId: context.workspaceId,
-          taskId: args.task_id,
-          operationRequestId: args.operation_request_id,
-          expectedArgumentsHash: args.expected_arguments_hash,
-          runtimeWitness: args.runtime_witness,
-          projectRoot: args.project_root,
-          guardId: args.guard_id,
-          proofKind: args.proof_kind,
-          proofSummary: args.proof_summary,
-          expectedTaskRevision: args.expected_task_revision,
-          expectedWorkflowStatus: args.expected_workflow_status,
-          cutoverSourceCommit: args.cutover_source_commit,
-          cutoverProjectorSha256: args.cutover_projector_sha256,
-          cutoverSourceTaskId: args.cutover_source_task_id,
-          cutoverSourceTaskRevision: args.cutover_source_task_revision,
-          initialNativeTest: args.initial_native_test,
-          nativeResolutionReview: args.native_resolution_review,
-          ...(args.squash_source_task_id != null ? {
-            squashSourceTaskId: args.squash_source_task_id,
-            squashSourceTaskRevision: args.squash_source_task_revision,
-            squashBaselineResultCommit: args.squash_baseline_result_commit,
-            squashNewResultCommit: args.squash_new_result_commit,
-            squashDevAfterTree: args.squash_dev_after_tree,
-            squashProofRequestId: args.squash_proof_request_id,
-            expectedSquashTransferHash: args.expected_squash_transfer_hash,
-            squashCutoverSourceTree: args.squash_cutover_source_tree,
-            squashCutoverExpectedMainCommit: args.squash_cutover_expected_main_commit,
-            squashCutoverExpectedDevCommit: args.squash_cutover_expected_dev_commit,
-            squashCutoverExpectedPreservedTree: args.squash_cutover_expected_preserved_tree,
-            squashCutoverSourceZipSha256: args.squash_cutover_source_zip_sha256,
-            squashCutoverBundleSha256: args.squash_cutover_bundle_sha256,
-            squashCutoverManifestSha256: args.squash_cutover_manifest_sha256,
-            squashCutoverFilesSha256: args.squash_cutover_files_sha256,
-            expectedSquashCutoverHash: args.expected_squash_cutover_hash,
-          } : {}),
-          selectedBundlePath: args.selected_proof_bundle_path,
-          selectedBundleSha256: args.selected_proof_bundle_sha256,
-          selectedPublishedResolution: args.selected_published_resolution,
-          selectedAbsorptionHandoff: args.selected_absorption_handoff,
-          selectedProofCommit: args.selected_proof_commit,
-          selectedPreviewRequestId: args.selected_preview_request_id,
-          expectedSelectedPreviewHash: args.expected_selected_preview_hash,
-          confirmed: args.confirm_reconcile,
-        });
+      }
       case "hub_task_legacy_git_adopt":
-        if (!this.#isReleaseManager(context)) throw new Error("legacy Git adoption requires a Release Manager Stream");
         return this.#adoptLegacyTaskGit(context, args);
       case "hub_task_complete":
-        if (args.absorption_mode === "published_duplicate" && !this.#isReleaseManager(context)) {
-          throw new Error("published duplicate closure requires a Release Manager Stream");
-        }
-        if (args.completion_mode != null && !this.#isReleaseManager(context)) {
-          throw new Error("published release service closure requires a Release Manager Stream");
-        }
         return this.#completeTask(context, args);
+      case TASK_COMPLETE_BATCH:
+        return this.#completeTaskBatch(context, args);
       case "hub_task_delete": {
         return this.#deleteTask(context, args);
       }
@@ -1701,16 +1444,6 @@ export class HubMcpService {
         return this.#readAttachment(context, args);
       case "hub_task_attachment_add":
         return this.#addAttachment(context, args);
-      case "hub_release_plan_get":
-        return this.#releasePlan(context, args);
-      case "hub_release_run":
-        if (!this.#isReleaseManager(context)) throw new Error("release execution requires a Release Manager Stream");
-        return this.#runReleaseOperation(context, args);
-      case "hub_release_get":
-        return this.#getReleaseOperation(context, args);
-      case "hub_release_continue":
-        if (!this.#isReleaseManager(context)) throw new Error("release continuation requires a Release Manager Stream");
-        return this.#continueReleaseOperation(context, args);
       case "hub_events_list":
         return this.#events(context, args);
       case "hub_mcp_operations_list":
@@ -1946,7 +1679,13 @@ export class HubMcpService {
     const payload = this.#taskChecklistPayload(context, {
       taskId, expectedRevision, operation, itemId, text, completed, beforeItemId, linkedTaskId, releaseReference, requestId,
     });
-    return this.#taskChecklistResult(await this.taskBoard.updateChecklist(payload));
+    const mutate = async () => this.#taskChecklistResult(await this.taskBoard.updateChecklist(payload));
+    if (payload.releaseReference?.manualDelivery) {
+      if (typeof this.taskLifecycle.withManualDeliveryReleaseReference !== "function") throw Error("Manual release reference owner is unavailable");
+      return this.taskLifecycle.withManualDeliveryReleaseReference({ taskId: payload.linkedTaskId,
+        reference: payload.releaseReference, operationId: requestId }, mutate);
+    }
+    return mutate();
   }
 
   #taskChecklistPayload(context, {
@@ -1954,17 +1693,7 @@ export class HubMcpService {
   }) {
     const current = this.#task(context, taskId);
     const normalizedOperation = requiredText(operation, "checklist operation", 30);
-    const existingReference = current.checklist?.find(item => item.id === itemId)?.releaseReference;
-    const assertReferenceActor = () => {
-      if (context.workspaceId !== current.workspaceId || !this.#isReleaseManager(context)
-          || this.#workspace(context).settings?.releaseWorkflowEnabled !== true) {
-        throw new Error("Release reference requires a Release Manager in the same release-enabled Workspace");
-      }
-    };
-    if (releaseReference != null || existingReference) {
-      assertReferenceActor();
-      if (releaseReference != null && normalizedOperation !== "link") throw new Error("Release reference is only valid for link");
-    }
+    if (releaseReference != null && normalizedOperation !== "link") throw new Error("Release reference is only valid for link");
     if (normalizedOperation === "toggle" && typeof completed !== "boolean") {
       throw new Error("toggle checklist operation requires explicit boolean completed");
     }
@@ -1977,7 +1706,6 @@ export class HubMcpService {
       beforeItemId: optionalText(beforeItemId, 300),
       linkedTaskId: optionalText(linkedTaskId, 300),
       ...(releaseReference == null ? {} : { releaseReference: normalizedReleaseReference(releaseReference) }),
-      ...(releaseReference == null && !existingReference ? {} : { validateReleaseReference: assertReferenceActor }),
       expectedRevision,
       requestId,
     };
@@ -2034,7 +1762,7 @@ export class HubMcpService {
 
   #assertClaimContinuation(taskId, operationId, fenceId = null) {
     if (this.workspaceCatalog.claimCustodyForOriginal?.(operationId)) throw new TaskClaimContinuationWithdrawnError();
-    const reserved = this.workspaceCatalog.claimCustodyForTask?.(taskId);
+    const reserved = fenceId ? this.workspaceCatalog.claimCustodyForTask?.(taskId) : null;
     if (reserved && (reserved.requestId !== fenceId || reserved.successorClaimRequestId !== operationId)) {
       throw new TaskClaimCustodyRejectedError("Task has an unconsumed forward custody fence");
     }
@@ -2061,9 +1789,9 @@ export class HubMcpService {
     return task;
   }
 
-  #custodyBusy(task) {
+  #custodyBusy(task, claimant = null) {
     if (task.streamId === null) return false;
-    return this.#activeRuns().some(run => run.streamId === task.streamId)
+    return this.#activeRuns().some(run => run.streamId === task.streamId && run !== claimant)
       || this.#deferredInputs().some(input => input.streamId === task.streamId
         || (input.provider && input.threadId && this.workspaceCatalog.resolveThread({ provider: input.provider, threadId: input.threadId })?.streamId === task.streamId));
   }
@@ -2084,8 +1812,7 @@ export class HubMcpService {
       plan = claimCustodyState(this.workspaceCatalog.mcpOperation(input.plan_request_id));
       if (!plan || plan.phase !== "planned" || plan.planHash !== input.expected_plan_hash
           || plan.taskId !== args.task_id || plan.original.requestId !== args.operation_request_id
-          || plan.workspaceId !== context.workspaceId || plan.actorStreamId !== context.streamId
-          || plan.actorThreadId !== context.auditThreadId || plan.actorProvider !== context.provider) throw new TaskClaimCustodyRejectedError("Exact durable custody plan differs");
+          || plan.workspaceId !== context.workspaceId) throw new TaskClaimCustodyRejectedError("Exact durable custody plan differs");
     }
     const envelope = plan?.envelope ?? input;
     const isolated = envelope.admission === "isolated-source-v1";
@@ -2140,9 +1867,8 @@ export class HubMcpService {
   #claimCustodySuccessor(context, args) {
     const fence = claimCustodyState(this.workspaceCatalog.mcpOperation(args.forward_custody_request_id));
     if (!fence || fence.phase !== "fenced" || fence.taskId !== args.task_id || fence.workspaceId !== context.workspaceId
-        || fence.successorClaimRequestId !== args.request_id || fence.original.provider !== context.provider
-        || fence.original.streamId !== context.streamId || fence.original.threadId !== context.auditThreadId
-        || fence.original.threadId !== context.threadId || args.dependency_override_reason != null
+        || fence.successorClaimRequestId !== args.request_id || args.dependency_override_reason != null
+        || argumentsHash(args) !== fence.successorArgumentsHash
         || args.dependency_mode !== fence.envelope.original_arguments.dependency_mode
         || Object.keys(args).some(k => !["context_token", "request_id", "task_id", "dependency_mode", "forward_custody_request_id"].includes(k))) {
       throw new TaskClaimCustodyRejectedError("Successor claim differs from the explicit forward disposition");
@@ -2178,40 +1904,64 @@ export class HubMcpService {
       }
       if (committedReadbackOnly) throw new TaskClaimCustodyRejectedError("Committed custody binding is missing");
       this.#custodyTask(context, task.id, fence.envelope);
-      if (this.#custodyBusy(task)) throw new Error("Previous executor became active; exact custody claim may be reopened after its normal terminal");
+      const active = this.#currentRun(context);
+      const assertCurrentRun = this.#claimRunValidator(context, active);
+      const validateAdmission = (beforeCommit = false) => {
+        assertCurrentRun();
+        const own = task.streamId === context.streamId;
+        if (own && (!String(active.id ?? "").trim() || active.workspaceId !== context.workspaceId
+            || active.streamId !== context.streamId || active.provider !== context.provider
+            || active.threadId !== context.threadId || !String(active.turnId ?? "").trim())) {
+          throw new Error("Current custody claimant requires a complete exact run identity");
+        }
+        // Only the exact current run is the claimant. Other runs and queued
+        // inputs of the same Stream still belong to the existing busy guard.
+        if (this.#custodyBusy(task, own ? active : null)) throw new Error(beforeCommit
+          ? "Previous executor became active before custody assignment commit"
+          : "Previous executor became active; exact custody claim may be reopened after its normal terminal");
+      };
+      validateAdmission();
       await guarded.assertOwned();
-      return this.#writeClaim(context, task, this.#currentRun(context), args.request_id, workspace, fence.requestId);
+      return this.#writeClaim(context, task, active, args.request_id, workspace, fence.requestId, validateAdmission);
     });
+  }
+
+  #claimExecutorBusyReason(task, claimantStreamId) {
+    if (!task.streamId || task.streamId === claimantStreamId) return null;
+    if (this.#activeRuns().some(run => run.streamId === task.streamId)) return "active";
+    const queued = this.#deferredInputs().some(input => input.streamId === task.streamId
+      || (input.provider && input.threadId && this.workspaceCatalog.resolveThread({
+        provider: input.provider, threadId: input.threadId,
+      })?.streamId === task.streamId));
+    return queued ? "queued" : null;
+  }
+
+  async #requireClaimExecutorIdle(context, args, task) {
+    const busyReason = this.#claimExecutorBusyReason(task, context.streamId);
+    if (!busyReason) return;
+    requiredMethod(this.workspaceCatalog, "recordClaimAdmissionRefusal");
+    await this.workspaceCatalog.recordClaimAdmissionRefusal({ receipt: context.admissionReceipt, task, busyReason,
+      claimArguments: Object.fromEntries(Object.entries(args).filter(([key]) => key !== "context_token")) });
+    throw new TaskClaimExecutorBusyError();
   }
 
   async #claimTask(context, args = {}, { committedReadbackOnly = false } = {}) {
     const { task_id: taskId, request_id: operationId, dependency_mode: dependencyMode = "skip", dependency_override_reason: dependencyOverrideReason = null } = args;
     const task = this.#task(context, taskId);
     const namespace = this.workspaceCatalog.claimCustodyNamespaceForTask?.(taskId);
-    if (namespace && context.streamId !== namespace.original.streamId) {
-      throw new TaskClaimCustodyRejectedError("Foreign claim cannot prepare the successor source namespace");
-    }
     const active = this.#currentRun(context);
+    const assertCurrentRun = namespace ? this.#claimRunValidator(context, active) : null;
     if (task.status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
     if (args.forward_custody_request_id) return this.#consumeClaimCustody(context, args, { committedReadbackOnly });
-    if (task.streamId && task.streamId !== context.streamId) {
-      const busyReason = this.#activeRuns().some(run => run.streamId === task.streamId) ? "active"
-        : this.#deferredInputs().some(input => input.streamId === task.streamId
-          || (input.provider && input.threadId && this.workspaceCatalog.resolveThread({
-            provider: input.provider, threadId: input.threadId,
-          })?.streamId === task.streamId)) ? "queued" : null;
-      if (busyReason) {
-        requiredMethod(this.workspaceCatalog, "recordClaimAdmissionRefusal");
-        await this.workspaceCatalog.recordClaimAdmissionRefusal({ receipt: context.admissionReceipt, task, busyReason,
-          claimArguments: Object.fromEntries(Object.entries(args).filter(([key]) => key !== "context_token")) });
-        throw new TaskClaimExecutorBusyError();
-      }
-    }
-    const projectRoot = this.#taskProjectRoot(context);
+    if (!namespace) await this.#requireClaimExecutorIdle(context, args, task);
+    if (namespace && task.workspaceId !== context.workspaceId) throw new Error("Task is outside the current Workspace");
+    const projectRoot = namespace?.namespace.workspace.projectRoot ?? this.#taskProjectRoot(context);
     if (this.taskGitWorkspaces?.withTaskLock && projectRoot) {
       return this.taskGitWorkspaces.withTaskLock(task.id, async lease => {
         const guarded = this.#claimLease(lease, task.id, operationId);
         await guarded.assertOwned();
+        // An ordinary claim may have become the executor while this one waited.
+        if (namespace) await this.#requireClaimExecutorIdle(context, args, this.#task(context, taskId));
         let workspace;
         try {
           workspace = await this.taskGitWorkspaces.prepareOwned({ taskId: task.id, taskNumber: task.taskNumber,
@@ -2229,7 +1979,11 @@ export class HubMcpService {
           throw error;
         }
         await guarded.assertOwned();
-        return this.#writeClaim(context, task, active, operationId, workspace);
+        const validateAdmission = assertCurrentRun ? () => {
+          assertCurrentRun();
+          if (this.#claimExecutorBusyReason(this.#task(context, taskId), context.streamId)) throw new TaskClaimExecutorBusyError();
+        } : null;
+        return this.#writeClaim(context, task, active, operationId, workspace, null, validateAdmission);
       });
     }
     const gitWorkspace = this.taskGitWorkspaces && projectRoot
@@ -2238,27 +1992,29 @@ export class HubMcpService {
     return this.#writeClaim(context, task, active, operationId, gitWorkspace);
   }
 
-  async #writeClaim(context, task, active, operationId, gitWorkspace, forwardCustodyRequestId = null) {
+  async #writeClaim(context, task, active, operationId, gitWorkspace, forwardCustodyRequestId = null, validateClaimAdmission = null) {
     this.#assertClaimContinuation(task.id, operationId, forwardCustodyRequestId);
-    if (gitWorkspace) active.gitBaseline = gitWorkspace.gitBaseline;
-    const claimed = await this.taskBoard.claim({
+    const turnId = active.turnId;
+    const gitBaseline = (gitWorkspace ? gitWorkspace.gitBaseline : active.gitBaseline) ?? null;
+    const claimed = await this.measureOperation("task-binding", () => this.taskBoard.claim({
       id: task.id,
       workspaceId: context.workspaceId,
       streamId: context.streamId,
       provider: context.provider,
       threadId: context.threadId,
-      turnId: active.turnId,
+      turnId,
       operationId,
       operationKind: "claim",
-      gitBaseline: active.gitBaseline ?? null, forwardCustodyRequestId,
-      validateClaimAdmission: forwardCustodyRequestId ? () => {
-        if (this.#custodyBusy(task)) throw new Error("Previous executor became active before custody assignment commit");
+      gitBaseline, forwardCustodyRequestId,
+      validateClaimAdmission: validateClaimAdmission ? () => {
+        validateClaimAdmission(true);
         this.#assertClaimContinuation(task.id, operationId, forwardCustodyRequestId);
       } : null,
-    });
+    }));
+    if (gitWorkspace) active.gitBaseline = gitWorkspace.gitBaseline;
     return {
       ...compactTask(claimed),
-      claimedTurnId: active.turnId,
+      claimedTurnId: turnId,
       ...(forwardCustodyRequestId ? { claimCustody: { fenceRequestId: forwardCustodyRequestId,
         sourceReuse: "readonly", dependencyPreparation: "not-replayed" } } : {}),
       gitWorkspace: gitWorkspace ? {
@@ -2267,6 +2023,16 @@ export class HubMcpService {
         baseCommit: gitWorkspace.baseCommit,
         headCommit: gitWorkspace.headCommit,
       } : null,
+    };
+  }
+
+  #claimRunValidator(context, active) {
+    const identity = Object.fromEntries(["id", "workspaceId", "streamId", "provider", "threadId", "turnId"].map(key => [key, active[key]]));
+    return () => {
+      const current = this.#currentRun(context);
+      if (current !== active || Object.entries(identity).some(([key, value]) => current[key] !== value)) {
+        throw new Error("Current claimant run changed before Task binding");
+      }
     };
   }
 
@@ -2306,6 +2072,7 @@ export class HubMcpService {
     selected_preview_request_id: selectedPreviewRequestId = null,
     expected_selected_preview_hash: expectedSelectedPreviewHash = null,
     initial_native_test: initialNativeTest = null,
+    manual_delivery: manualDelivery = null,
   } = {}, { source = null } = {}) {
     const validationStarted = performance.now();
     let workflowStatus;
@@ -2327,6 +2094,10 @@ export class HubMcpService {
       throw new Error("Cross-Task cutover requires the supported local cutover entrypoint");
     }
     const task = this.#task(context, taskId);
+    if (manualDelivery && (workflowStatus !== "done" || source
+        || expectedRevision == null || expectedWorkflowStatus == null)) {
+      throw new TaskInputValidationError("Manual delivery Done requires exact Task/status CAS");
+    }
     const squashValues = [
       squashSourceTaskId, squashSourceTaskRevision, squashBaselineResultCommit,
       squashNewResultCommit, squashDevAfterTree,
@@ -2336,6 +2107,9 @@ export class HubMcpService {
       .some((value) => value != null);
     const selectedRequested = [selectedBundlePath, selectedBundleSha256, selectedProofCommit, selectedPublishedResolution,
       selectedPreviewRequestId, expectedSelectedPreviewHash].some((value) => value != null);
+    if (manualDelivery && (squashRequested || selectedRequested || selectedAbsorptionHandoff || initialNativeTest)) {
+      throw new TaskInputValidationError("Manual delivery Done cannot combine another integration input");
+    }
     if (selectedRequested) {
       throw Object.assign(new TaskInputValidationError("New selected materialization is closed; use ordinary native Git Test and isolated conflict resolution"),
         { code: "TASK_NATIVE_GIT_REQUIRED" });
@@ -2352,9 +2126,6 @@ export class HubMcpService {
       if ((!squashBootstrap && source) || sourceTaskId != null || sourceTaskRevision != null
           || workflowStatus !== "testing") {
         throw new Error("Task squash transfer is a distinct Test-to-Test operation");
-      }
-      if (!this.#isReleaseManager(context)) {
-        throw new Error("Task squash transfer requires a Release Manager Stream");
       }
       if (expectedRevision == null) {
         throw new Error("Task squash transfer requires the exact survivor Task revision");
@@ -2436,6 +2207,7 @@ export class HubMcpService {
     } catch {}
     const options = {
       taskId: task.id,
+      manualDelivery,
       status: workflowStatus,
       operationId,
       binding,
@@ -2484,228 +2256,160 @@ export class HubMcpService {
     return cleanupConfirmation(task, action, preview);
   }
 
+  #validateCleanupToken(task, args, action) {
+    if (taskCleanupIsConfirmed(args) && !String(args.expected_cleanup_token ?? "").trim()
+        && !this.taskBoard.lifecycleTransition?.(args.request_id) && !this.taskBoard.lifecycleOutcome?.(args.request_id)) {
+      throw new TaskCleanupConfirmationRejectedError(task.id, action);
+    }
+  }
+
   async #completeTask(context, args = {}) {
     const {
-    task_id: taskId, request_id: operationId, confirm_cleanup: confirmCleanup = false,
+    task_id: taskId, request_id: operationId,
     expected_cleanup_token: expectedCleanupToken = null,
     absorbed_into_task_id: absorbedIntoTaskId = null,
     absorption_mode: absorptionMode = null,
     completion_mode: completionMode = null,
+    retain_artifacts: retainArtifacts = false,
     published_delivery: publishedDelivery = null,
+    manual_delivery: manualDelivery = null,
+    retained_repositories: retainedRepositories = [],
     completed_operation_request_id: completedOperationRequestId = null,
+    abandoned_release: abandonedRelease = null,
     } = args;
     const task = this.#task(context, taskId);
+    const mode = completionMode ?? (!absorbedIntoTaskId && !absorptionMode
+      && !expectedCleanupToken && !Object.hasOwn(args, "confirm_cleanup") ? "close" : null);
+    if (mode !== "close") this.#validateCleanupToken(task, args, "complete");
     const result = await this.taskLifecycle.complete({
-      taskId: task.id, operationId, confirmCleanup, expectedCleanupToken, absorbedIntoTaskId,
-      absorptionMode, completionMode, publishedDelivery, completedOperationRequestId,
-      originalArguments: ["published_delivery", "operational"].includes(completionMode)
+      taskId: task.id, operationId, confirmCleanup: taskCleanupIsConfirmed(args), expectedCleanupToken, absorbedIntoTaskId,
+      absorptionMode, completionMode: mode, publishedDelivery, manualDelivery, retainedRepositories, completedOperationRequestId, retainArtifacts,
+      abandonedRelease,
+      originalArguments: ["close", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"].includes(mode)
         ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== "context_token")) : null,
     });
-    return result?.confirmationRequired
-      ? { ...result, task: compactTask(result.task) }
-      : compactTask(result);
+    return compactCompleteResult(result);
   }
 
-  async #deleteTask(context, {
-    task_id: taskId, request_id: operationId, confirm_cleanup: confirmCleanup = false,
+  async #completeTaskBatch(context, args) {
+    let taskIds;
+    try {
+      if (!Array.isArray(args.task_ids) || args.task_ids.length < 1 || args.task_ids.length > MAX_BATCH_COMPLETIONS) {
+        throw new Error(`Expected between 1 and ${MAX_BATCH_COMPLETIONS} Task IDs`);
+      }
+      taskIds = [...new Set(args.task_ids.map(id => {
+        if (typeof id !== "string") throw new Error("Task ID must be a string");
+        return requiredText(id, "task id", 300);
+      }))];
+      // The catalog has a 64 KiB receipt cap. Do not let long input IDs consume
+      // the space needed for each outcome and its exact child receipt.
+      if (Buffer.byteLength(JSON.stringify(taskIds)) > 12 * 1024) throw new Error("Batch Task IDs exceed the receipt budget");
+    } catch (error) {
+      throw new TaskInputValidationError(error.message, { cause: error });
+    }
+    const results = [];
+    for (const taskId of taskIds) {
+      results.push(await this.#completeBatchTask(context, { batchId: args.request_id, taskId, manualDelivery: args.manual_delivery }));
+    }
+    return { results };
+  }
+
+  async #completeBatchTask(context, { batchId, taskId, manualDelivery }) {
+    const id = stage => `batch-${stage}-${createHash("sha256").update(JSON.stringify([batchId, taskId])).digest("hex")}`;
+    const previewId = id("preview"), archiveId = id("archive"), doneId = id("done");
+    const archiveOriginal = this.workspaceCatalog.mcpOperation(archiveId);
+    const legacyArchive = archiveOriginal?.taskExecution?.arguments?.completion_mode === "archive"
+      || Boolean(this.workspaceCatalog.mcpOperation(previewId));
+    const task = this.taskBoard.task(taskId, { required: false });
+    if (!task) return { taskId, outcome: "not_found" };
+
+    const archiveArgs = { task_id: taskId, completion_mode: "archive", retain_artifacts: true };
+    const run = (toolName, input) => this.#completeBatchChild(context, toolName, input);
+    let doneReceipt = null;
+    if (manualDelivery) {
+      const priorDone = this.workspaceCatalog.mcpOperation(doneId);
+      if (priorDone || (!archiveOriginal && task.workflowStatus !== "done")) {
+        const captured = priorDone?.taskExecution?.arguments;
+        const done = await run("hub_task_status_update", { task_id: taskId, request_id: doneId, status: "done",
+          expected_task_revision: captured?.expected_task_revision ?? task.revision,
+          expected_workflow_status: captured?.expected_workflow_status ?? task.workflowStatus,
+          manual_delivery: manualDelivery });
+        if (done.outcome !== "succeeded" || done.result?.workflowStatus !== "done") {
+          return { taskId, stage: "done", ...done.summary, ...(done.outcome === "succeeded" ? { outcome: "unknown" } : {}) };
+        }
+        doneReceipt = done.summary.receipt;
+      }
+    }
+    const completedWorkflow = doneReceipt ? { workflowStatus: "done", doneReceipt }
+      : task.workflowStatus === "done" ? { workflowStatus: task.workflowStatus } : {};
+    let archiveInput = { task_id: taskId, request_id: archiveId, completion_mode: "close" };
+    if (legacyArchive) {
+      const preview = await run("hub_task_complete", { ...archiveArgs, request_id: previewId });
+      if (preview.outcome !== "succeeded" || !preview.result?.cleanupToken) {
+        return { taskId, stage: "preview", ...preview.summary, ...completedWorkflow,
+          ...(preview.outcome === "succeeded" ? { outcome: "unknown" } : {}) };
+      }
+      archiveInput = { ...archiveArgs, request_id: archiveId,
+        confirm_cleanup: true, expected_cleanup_token: preview.result.cleanupToken };
+    }
+    const archive = await run("hub_task_complete", archiveInput);
+    const result = archive.result;
+    const summary = { taskId, stage: "archive", ...archive.summary, ...completedWorkflow };
+    if (archive.outcome !== "succeeded") return summary;
+    if (result?.confirmationRequired) return { ...summary, outcome: "confirmation_required" };
+    if (result?.id !== taskId || result.status !== "done") return { ...summary, outcome: "unknown" };
+    return { ...summary, outcome: "archived", workflowStatus: result.workflowStatus };
+  }
+
+  async #completeBatchChild(context, toolName, args) {
+    const requestId = args.request_id, childHash = argumentsHash(args);
+    let operation = this.workspaceCatalog.mcpOperation(requestId);
+    const matches = row => row.workspaceId === context.workspaceId && row.streamId === context.streamId
+      && row.provider === context.provider && row.threadId === context.auditThreadId
+      && (row.actorKind ?? "provider") === (context.actorKind ?? "provider")
+      && row.toolName === toolName && row.argumentsHash === childHash;
+    let error;
+    if (!operation) {
+      try {
+        await this.#mutate(context, toolName, args,
+          admissionReceipt => this.#dispatch({ ...context, admissionReceipt }, toolName, args));
+      } catch (failure) {
+        error = failure;
+      }
+      operation = this.workspaceCatalog.mcpOperation(requestId);
+    }
+    if (operation && !matches(operation)) return { outcome: "failed", summary: { outcome: "failed", error: "Child receipt identity differs" } };
+    if (operation?.status === "unknown" && !this.#pendingMutations.has(requestId)
+        && (args.completion_mode === "close" || (args.completion_mode === "archive" && args.confirm_cleanup === true))) {
+      // Continue the admitted child through the single-operation reconciler.
+      try {
+        await this.#reconcilePublishedDeliveryComplete(context, { operation_request_id: requestId,
+          task_id: args.task_id, expected_arguments_hash: childHash });
+      } catch (failure) {
+        error = failure;
+      }
+      operation = this.workspaceCatalog.mcpOperation(requestId);
+    }
+    const outcome = operation?.status ?? "unknown";
+    const message = String(operation?.error || error?.message || "").slice(0, 80);
+    return { outcome, result: operation?.result, summary: { outcome,
+      receipt: { requestId, argumentsHash: childHash, status: operation?.status ?? "not_found" },
+      ...(message ? { error: message } : {}) } };
+  }
+
+  async #deleteTask(context, args = {}) {
+    const {
+    task_id: taskId, request_id: operationId,
     expected_cleanup_token: expectedCleanupToken = null,
-  } = {}) {
+    } = args;
     const task = this.#task(context, taskId);
+    this.#validateCleanupToken(task, args, "delete");
     const result = await this.taskLifecycle.delete({
-      taskId: task.id, operationId, confirmCleanup, expectedCleanupToken,
+      taskId: task.id, operationId, confirmCleanup: taskCleanupIsConfirmed(args), expectedCleanupToken,
     });
     return result?.confirmationRequired
       ? { ...result, task: compactTask(result.task) }
       : { ...result, task: compactTask(result.task) };
-  }
-
-  #isReleaseManager(context) {
-    return this.#workspace(context).streams.some((stream) => (
-      stream.id === context.streamId && stream.settings?.releaseManager === true
-    ));
-  }
-
-  #preparationReadback(context, args) {
-    const requestId = requiredText(args.preparation_request_id, "original preparation request id", 200);
-    const operation = this.workspaceCatalog.mcpOperation(requestId);
-    if (!/^[a-f0-9]{64}$/u.test(String(args.expected_arguments_hash ?? ""))
-        || !operation || operation.workspaceId !== context.workspaceId
-        || operation.toolName !== "hub_release_prepare"
-        || operation.argumentsHash !== args.expected_arguments_hash) {
-      throw new ReleasePreparationRejectedError("Original preparation receipt identity does not match");
-    }
-    return { requestId, argumentsHash: operation.argumentsHash,
-      caller: { workspaceId: operation.workspaceId, streamId: operation.streamId,
-        provider: operation.provider, threadId: operation.threadId },
-      status: operation.status, receiptState: operation.receiptState,
-      createdAtMs: operation.createdAtMs, completedAtMs: operation.completedAtMs,
-      result: operation.status === "succeeded" ? operation.result : null, error: operation.error,
-      recovery: operation.preparationState ? {
-        revision: operation.preparationState.revision, phase: operation.preparationState.phase,
-        originalError: operation.preparationState.originalError ?? null,
-        ...(operation.preparationState.kind === FORWARD_PREPARATION ? {
-          kind: FORWARD_PREPARATION, retainedLegacyOutcome: "unknown", epoch: operation.preparationState.epoch,
-          ...(operation.preparationState.phase === "completed" ? { result: operation.preparationState.result } : {}),
-        } : {}),
-        ...(["composing", "terminal-intent"].includes(operation.preparationState.phase)
-          ? { missingEvidence: "original committed candidate or rollback outcome is not proved by this stage" } : {}),
-      } : { revision: 0, phase: null, missingEvidence: "original owner stage checkpoint was not persisted" } };
-  }
-
-  async #resumePreparation(context, args) {
-    if (Object.keys(args).some(key => !["context_token", "request_id", "expected_arguments_hash",
-      "expected_preparation_revision"].includes(key))
-        || !Number.isSafeInteger(args.expected_preparation_revision) || args.expected_preparation_revision < 0) {
-      throw new ReleasePreparationRejectedError("Unexpected preparation recovery argument");
-    }
-    const original = this.#preparationReadback(context, { preparation_request_id: args.request_id,
-      expected_arguments_hash: args.expected_arguments_hash });
-    const record = this.workspaceCatalog.mcpOperation(original.requestId);
-    if (record.streamId !== context.streamId || record.provider !== context.provider
-        || record.threadId !== context.auditThreadId) {
-      throw new ReleasePreparationRejectedError("Preparation recovery original caller differs");
-    }
-    if (record.status === "succeeded") return record.result;
-    const forward = record.preparationState;
-    if (forward?.kind === FORWARD_PREPARATION) {
-      if (forward.phase === "completed") return forward.result;
-      if (forward.revision !== args.expected_preparation_revision
-          || !["checking", "blocked", "composing"].includes(forward.phase)
-          || !forward.isolation || forward.custody?.kind !== "preparation-effects-isolated-v1") {
-        throw new ReleasePreparationRejectedError("Original preparation has no established resumable isolated custody");
-      }
-      const preparation = structuredClone(forward.envelope);
-      // The one-time observer already transferred future-effect custody. Reuse
-      // that proof only after the normal leased owner regenerates the SAME
-      // isolation plan. No new serialized proof, force flag or historical
-      // descendant certificate is accepted by this ordinary continuation.
-      return this.callPreparationForward({ context_token: args.context_token, request_id: args.request_id,
-        expected_arguments_hash: args.expected_arguments_hash,
-        expected_preparation_revision: args.expected_preparation_revision,
-        original_preparation: forward.originalPreparation, preparation }, {
-        inspectOriginalExecution: async request => {
-          if (JSON.stringify(request.isolationPlan) !== JSON.stringify(forward.isolation)
-              || request.previousForward?.ownerId !== forward.ownerId
-              || request.previousForward?.epoch !== forward.epoch
-              || request.previousForward?.phase !== forward.phase) {
-            throw new ReleasePreparationRejectedError("Established isolated preparation custody changed");
-          }
-          return structuredClone(forward.custody);
-        },
-      });
-    }
-    if (!["pending", "unknown"].includes(record.status) || !record.preparationState
-        || !Number.isSafeInteger(args.expected_preparation_revision)
-        || args.expected_preparation_revision !== record.preparationState.revision
-        || !["checking", "paused"].includes(record.preparationState.phase)) {
-      throw new ReleasePreparationRejectedError("Preparation recovery lacks original resumable owner stage evidence; UNKNOWN is preserved");
-    }
-    const recovered = { context_token: args.context_token, request_id: original.requestId,
-      preparation: record.preparationState.envelope };
-    if (argumentsHash(recovered) !== original.argumentsHash) {
-      throw new ReleasePreparationRejectedError("Preparation recovery original envelope differs");
-    }
-    return this.#prepareRelease(context, recovered, { record });
-  }
-
-  async #prepareRelease(context, args, recovery = null) {
-    const envelope = validatePreparationEnvelope(args.preparation);
-    const hash = argumentsHash(args);
-    const identity = { workspaceId: context.workspaceId, streamId: context.streamId, provider: context.provider,
-      threadId: context.auditThreadId, argumentsHash: hash };
-    const ownerId = randomUUID();
-    let state = recovery?.record.preparationState ?? null;
-    let owned = false;
-    const sourceRoot = state?.sourceRoot ?? preparationSourceRoot();
-    const checkpoint = async (phase, extra = {}, { resume = false } = {}) => {
-      requiredMethod(this.workspaceCatalog, "checkpointMcpPreparation");
-      const next = { ...state, schemaVersion: 1, revision: (state?.revision ?? 0) + 1,
-        envelope, sourceRoot, ownerId, phase, ...extra };
-      const written = await this.workspaceCatalog.checkpointMcpPreparation(args.request_id,
-        { identity, expectedRevision: state?.revision ?? 0, state: next, resume });
-      state = written.preparationState;
-    };
-    const checkRows = () => {
-      if (!this.#isReleaseManager(context)) throw new ReleasePreparationRejectedError("Release Manager authority changed");
-      assertPreparationRows(envelope, this.taskBoard, context.workspaceId);
-      const original = this.workspaceCatalog.mcpOperation(args.request_id);
-      if (original?.argumentsHash !== hash || original?.toolName !== "hub_release_prepare"
-          || original?.workspaceId !== context.workspaceId
-          || !(recovery ? ["unknown", "pending", "reconciling"] : ["pending"]).includes(original?.status)) {
-        throw new ReleasePreparationRejectedError("Preparation intake identity changed");
-      }
-    };
-    const validate = async () => {
-      checkRows();
-      const root = await lstat(sourceRoot);
-      if (!root.isDirectory() || root.isSymbolicLink()
-          || state?.sourceRootIdentity && (state.sourceRootIdentity !== `${root.dev}:${root.ino}`)
-          || (await readPreparationSourceClosure(sourceRoot)).hash !== envelope.sourceClosureHash) {
-        throw new ReleasePreparationRejectedError("Preparation source closure changed");
-      }
-    };
-    await this.measureOperation("preparation:pins", validate);
-    if (typeof this.releasePreflight?.prepareCurrentAwaitSet !== "function") {
-      throw new ReleasePreparationRejectedError("Preparation owner is unavailable");
-    }
-    try { return await this.releasePreflight.prepareCurrentAwaitSet({
-      workspaceId: context.workspaceId, envelope, requestId: args.request_id, argumentsHash: hash, validate,
-      ownPreparation: async () => {
-        const root = await lstat(sourceRoot);
-        await checkpoint("checking", {
-          sourceRootIdentity: `${root.dev}:${root.ino}`,
-          originalError: state?.originalError ?? recovery?.record.error ?? null,
-        }, { resume: !!recovery });
-        owned = true;
-      },
-      beforeCompose: async () => { if (state.phase !== "composing") await checkpoint("composing"); },
-      commitPrepared: async (prepared) => {
-        if (!owned || state.phase !== "composing") throw new Error("Preparation commit has no owned compose boundary");
-        await validate();
-        const result = { schemaVersion: 1, kind: "preparation-only", requestId: args.request_id,
-          argumentsHash: hash, workspaceId: context.workspaceId, planRevision: prepared.planRevision,
-          sourceCommit: envelope.sourceCommit, sourceTree: envelope.sourceTree,
-          sourceClosureHash: envelope.sourceClosureHash, publicationHash: envelope.publicationHash,
-          taskIds: prepared.taskIds, candidates: prepared.releaseCandidates.map((candidate) => ({
-            repositoryRoot: candidate.repositoryRoot, preReleaseHead: candidate.preReleaseHead,
-            tree: candidate.tree, baseCommit: candidate.baseCommit, manifestHash: candidate.manifestHash,
-            preflightRequestId: candidate.manifest?.preflightRequestId,
-          })) };
-        try {
-          // This is provisional while candidate rollback is still live, not terminal authority.
-          await checkpoint("terminal-intent", { result });
-          await this.measureOperation("preparation:terminal-receipt", () => this.workspaceCatalog
-            .completeMcpOperation(args.request_id, result, { validate: checkRows }));
-        } catch (cause) {
-          const terminal = this.workspaceCatalog.mcpOperation(args.request_id);
-          if (terminal?.status === "succeeded" && terminal.argumentsHash === hash
-              && JSON.stringify(terminal.result) === JSON.stringify(result)) return terminal.result;
-          if (cause instanceof ReleasePreparationRejectedError) throw cause;
-          const unknown = new Error("Preparation terminal persistence outcome is unknown", { cause });
-          unknown.code = "AWAIT_ACCEPTANCE_UNKNOWN";
-          throw unknown;
-        }
-        return result;
-      },
-    }); } catch (error) {
-      let pauseFailed = false;
-      if (owned && state.phase === "checking") {
-        try {
-          await checkpoint("paused", { originalError: state.originalError ?? String(error.message).slice(0, 2000) });
-        } catch { pauseFailed = true; }
-      }
-      // A checkpoint can commit before its reply is lost. Read back this
-      // invocation's nonce, then settle only through the store's revision CAS.
-      // A caller refused before owner transfer has no receipt to mutate.
-      const current = this.workspaceCatalog.mcpOperation(args.request_id);
-      if (current?.preparationState?.ownerId === ownerId) {
-        await Promise.resolve(this.workspaceCatalog.settleMcpPreparationFailure(args.request_id, {
-          identity, ownerId, expectedRevision: current.preparationState.revision, error,
-          definite: !recovery && !pauseFailed && definiteMcpMutationFailure(error),
-        })).catch(() => {});
-      }
-      throw error;
-    }
   }
 
   async #adoptLegacyTaskGit(context, {
@@ -2714,13 +2418,10 @@ export class HubMcpService {
     evidence_turn_id: evidenceTurnId,
     reported_result_commit: reportedResultCommit,
     main_result_commit: mainResultCommit,
-    confirm_adoption: confirmAdoption = false,
     request_id: requestId,
   } = {}) {
-    if (confirmAdoption !== true) throw new Error("confirm_adoption must be true");
     if (!this.taskGitWorkspaces) throw new Error("Task Git workspace service is unavailable");
     const task = this.#task(context, taskId);
-    if (task.workspaceId !== context.workspaceId) throw new Error("Task is outside the Release Manager Workspace");
     if (task.status === "done" || task.workflowStatus !== "awaiting_implementation") {
       throw new Error("Legacy Git adoption requires an open Await Task");
     }
@@ -2788,120 +2489,11 @@ export class HubMcpService {
     };
   }
 
-  async #releasePlan(context, { workspace_id: workspaceId = null } = {}) {
-    const targetWorkspaceId = this.#workspace(context, workspaceId).id;
-    const plan = await this.releasePlanner.plan(targetWorkspaceId);
-    if (!this.taskGitWorkspaces) return plan;
-    const roots = [...new Set(plan.ready.map((entry) => String(entry.projectRoot ?? "").trim()).filter(Boolean))];
-    const repositories = [];
-    for (const projectRoot of roots) {
-      try {
-        const dev = await this.taskGitWorkspaces.readDev(projectRoot);
-        repositories.push({
-          projectRoot: dev.repositoryRoot,
-          branch: dev.branch,
-          headCommit: dev.headCommit,
-          worktreeRoot: dev.projectRoot,
-        });
-      } catch (error) {
-        repositories.push({ projectRoot, branch: "dev", headCommit: null, error: error.message });
-      }
-    }
-    return { ...plan, devIntegration: { branch: "dev", repositories } };
-  }
-
-  #releaseOperation() {
-    if (!this.releaseOperations) throw new Error("durable release operation owner is unavailable");
-    return this.releaseOperations;
-  }
-
-  #runReleaseOperation(context, args) {
-    const workspaceId = this.#workspace(context, args.workspace_id).id;
-    const authorization = {
-      validationMode: requiredText(args.validation_mode, "validation mode", 32),
-      approvedTargets: Array.isArray(args.approved_targets) ? args.approved_targets : [],
-      ...(args.test_selection !== undefined ? { testSelection: args.test_selection } : {}),
-      ...(args.release_metadata !== undefined ? { releaseMetadata: args.release_metadata } : {}),
-      ...(args.release_version !== undefined ? { releaseVersion: args.release_version } : {}),
-    };
-    return this.#releaseOperation().start({
-      requestId: requiredText(args.request_id, "request id", 200),
-      workspaceId,
-      streamId: context.streamId,
-      threadId: context.auditThreadId,
-      authorization,
-      resolveAuthorization: preparedAwaitAuthorization(this.taskBoard, workspaceId, args.task_ids, authorization),
-    });
-  }
-
-  #getReleaseOperation(context, args) {
-    if (args.operation_request_id != null) {
-      if (args.operation_id != null) throw new Error("Release readback addresses an operation or an original request, not both");
-      const requestId = requiredText(args.operation_request_id, "original request id", 200);
-      const row = this.workspaceCatalog.mcpOperation(requestId);
-      if (!row || !["hub_release_run", "hub_release_continue"].includes(row.toolName)) throw new Error("Original release command receipt is unavailable");
-      if (row.workspaceId !== context.workspaceId) throw new Error("Original release command authority differs");
-      this.#workspace(context, row.workspaceId);
-      if (!this.#isReleaseManager(context) && (row.streamId !== context.streamId
-        || row.provider !== context.provider || row.threadId !== context.auditThreadId)) throw new Error("Original release command authority differs");
-      if (!args.original_arguments || args.original_arguments.request_id !== requestId
-        || argumentsHash(args.original_arguments) !== row.argumentsHash) throw new Error("Original release command arguments differ");
-      const snapshot = row.toolName === "hub_release_run"
-        ? this.#releaseOperation().getByRequest(row.workspaceId, requestId)
-        : this.#releaseOperation().get(requiredText(args.original_arguments.operation_id, "operation id", 200));
-      if (snapshot) this.#workspace(context, snapshot.operation.workspaceId);
-      return { ...(snapshot ?? { operation: null }), ...(snapshot && typeof this.#releaseOperation().hasLocalWork === "function"
-        ? { execution: { localActive: this.#releaseOperation().hasLocalWork(snapshot.operation.operationId) } } : {}), originalCommand: {
-        requestId, argumentsHash: row.argumentsHash, toolName: row.toolName, status: row.status,
-        active: this.#pendingMutations.has(requestId), terminal: ["succeeded", "failed"].includes(row.status),
-        error: row.error, createdAtMs: row.createdAtMs, completedAtMs: row.completedAtMs,
-      } };
-    }
-    const snapshot = this.#releaseOperation().get(requiredText(args.operation_id, "operation id", 200));
-    this.#workspace(context, snapshot.operation.workspaceId);
-    return { ...snapshot, ...(typeof this.#releaseOperation().hasLocalWork === "function"
-      ? { execution: { localActive: this.#releaseOperation().hasLocalWork(snapshot.operation.operationId) } } : {}) };
-  }
-
-  #continueReleaseOperation(context, args, { reconcileFirstCompose = false } = {}) {
-    const operationId = requiredText(args.operation_id, "operation id", 200);
-    const snapshot = this.#releaseOperation().get(operationId);
-    this.#workspace(context, snapshot.operation.workspaceId);
-    if (args.published_dev_sync != null) {
-      if (["reviewed_main", "test_selection", "task_ids", "task_scope", "release_metadata"].some(key => args[key] != null)) {
-        throw new ReleasePreparationRejectedError("Published dev sync requires exclusive recovery without amendments");
-      }
-      const input = args.published_dev_sync;
-      if (!input || typeof input !== "object" || Array.isArray(input)
-          || Object.keys(input).some(key => !["projectRoot", "expectedDevCommit"].includes(key))
-          || typeof input.projectRoot !== "string" || !input.projectRoot.trim()
-          || !/^[a-f0-9]{40}$/u.test(input.expectedDevCommit ?? "")
-          || !Number.isSafeInteger(args.expected_revision) || !Number.isSafeInteger(args.expected_generation)) {
-        throw new ReleasePreparationRejectedError("Published dev sync requires exact repository/dev and original revision/generation CAS");
-      }
-
-    }
-    const owner = this.#releaseOperation();
-    if (reconcileFirstCompose) return owner.reconcileFirstComposeContinuation(operationId, {
-      requestId: args.request_id, expectedRevision: args.expected_revision, expectedGeneration: args.expected_generation,
-    });
-    return owner.continue(operationId, {
-      requestId: args.request_id, reviewedMain: args.reviewed_main,
-      testSelection: args.test_selection, taskIds: args.task_ids, taskScope: args.task_scope, releaseMetadata: args.release_metadata, expectedRevision: args.expected_revision, expectedGeneration: args.expected_generation,
-      ...(args.published_dev_sync != null ? { publishedDevSync: args.published_dev_sync } : {}),
-      ...(args.assets_publication != null ? { assetsPublication: args.assets_publication,
-        assetsPublicationActor: { workspaceId: context.workspaceId, streamId: context.streamId,
-          threadId: context.threadId, provider: context.provider } } : {}),
-    });
-  }
-
-
   async #startTask(context, {
     task_id: taskId, stream_id: streamId = null, new_stream_name: newStreamName = null,
     workspace_id: workspaceId = null, provider = null, message = "",
-    confirm_launch: confirmLaunch = false, request_id: requestId,
+    request_id: requestId,
   } = {}, { reassign = false } = {}) {
-    if (confirmLaunch !== true) throw new Error("confirm_launch must be true");
     const task = this.#task(context, taskId);
     const requestedStreamId = String(streamId ?? "").trim();
     const requestedStreamName = String(newStreamName ?? "").trim();
@@ -2988,11 +2580,8 @@ export class HubMcpService {
     task_id: taskId,
     launch_request_id: launchRequestId,
     expected_task_revision: expectedTaskRevision,
-    confirm_cancel: confirmCancel = false,
     request_id: cancellationRequestId,
   } = {}) {
-    if (!this.#isReleaseManager(context)) throw new Error("only a Release Manager Stream can cancel a prepared Task launch");
-    if (confirmCancel !== true) throw new Error("confirm_cancel must be true");
     const task = this.#task(context, taskId);
     const normalizedLaunchRequestId = requiredText(launchRequestId, "launch request id", 200);
     const normalizedCancellationRequestId = requiredText(cancellationRequestId, "request id", 200);
@@ -3001,8 +2590,7 @@ export class HubMcpService {
       throw new Error("Task revision changed before launch cancellation");
     }
     if (
-      task.workspaceId !== context.workspaceId
-      || task.status !== "starting"
+      task.status !== "starting"
       || task.startRequestId !== normalizedLaunchRequestId
     ) throw new Error("Task does not retain the exact prepared launch owner");
     const destinationStreamId = requiredText(task.startDestinationStreamId, "planned destination Stream id", 300);
@@ -3013,11 +2601,9 @@ export class HubMcpService {
     if (!original || original.toolName !== "hub_task_start") {
       throw new Error("original Task launch receipt was not found");
     }
-    const exactCaller = original.workspaceId === context.workspaceId
-      && original.streamId === context.streamId
-      && original.provider === context.provider
-      && original.threadId === context.auditThreadId;
-    if (!exactCaller) throw new Error("original Task launch receipt belongs to another caller");
+    if (original.taskExecution?.taskId && original.taskExecution.taskId !== task.id) {
+      throw new Error("Original launch receipt targets a different Task");
+    }
     if (original.interstreamContentHash) {
       throw new Error("launch cancellation cannot disprove an admitted delivery effect");
     }
@@ -3069,10 +2655,8 @@ export class HubMcpService {
     stream_id: streamId,
     text,
     mode = "queue",
-    confirm_send: confirmSend = false,
     request_id: requestId,
   } = {}) {
-    if (confirmSend !== true) throw new Error("confirm_send must be true");
     const targetStreamId = requiredText(streamId, "stream id", 300);
     const target = this.#streamTarget(context, { stream_id: targetStreamId });
     const targetStream = target.stream;
@@ -3393,7 +2977,26 @@ export class HubMcpService {
       ...(admittedExecution ? { taskExecution: admittedExecution } : {}),
     }); });
     if (started.taskExecution?.cancellation) throw taskOperationInterrupted();
-    if (started.status === "succeeded") return claimCustodyState(started)?.result ?? started.result;
+    if (started.status === "succeeded") {
+      if (cleanupConfirmationOriginal(started, false) && started.result?.receiptCompacted === true
+          && !started.result.cleanupToken && started.result.taskId === args.task_id) {
+        this.#task(context, args.task_id);
+        return this.taskLifecycle.recoverCleanupConfirmation({ taskId: args.task_id, operationId: requestId,
+          action: toolName === "hub_task_complete" ? "complete" : "delete", preview: true,
+          absorbedIntoTaskId: args.absorbed_into_task_id ?? null,
+          readback: async ({ preview, validate }) => {
+            const result = cleanupConfirmationCapsule({ ...preview, previewRecovery: {
+              kind: "fresh-cleanup-preview-from-compacted-original-v1", refreshedAtMs: Date.now(),
+              previousReceipt: { status: started.status, result: started.result, error: started.error,
+                createdAtMs: started.createdAtMs, completedAtMs: started.completedAtMs },
+            } });
+            const saved = await this.workspaceCatalog.recoverCompactedCleanupPreview(requestId, {
+              argumentsHash: started.argumentsHash, expectedResult: started.result, result, validate });
+            return saved.result;
+          } });
+      }
+      return claimCustodyState(started)?.result ?? started.result;
+    }
     if (started.status === "failed") {
       const proof = toolName === "hub_task_claim" ? this.#claimAdmissionRefusal(started, args.task_id) : null;
       if (proof) {
@@ -3401,17 +3004,36 @@ export class HubMcpService {
       }
       throw new Error(started.error || "previous MCP operation failed");
     }
+    if (started.status === "unknown" && cleanupConfirmationOriginal(started, true)
+        && !this.#pendingMutations.has(requestId)) {
+      this.#task(context, args.task_id);
+      const error = new TaskCleanupConfirmationRejectedError(args.task_id, toolName === "hub_task_complete" ? "complete" : "delete");
+      await this.taskLifecycle.recoverCleanupConfirmation({ taskId: args.task_id, operationId: requestId,
+        readback: async ({ task, validate }) => {
+          const identity = JSON.stringify({ ...started, replayed: undefined });
+          const check = row => {
+            validate();
+            if (JSON.stringify({ ...row, replayed: undefined }) !== identity || !cleanupConfirmationOriginal(row, true)
+                || row.taskExecution.taskWorkspaceId !== task.workspaceId) throw new Error("Missing confirmation original changed");
+          };
+          check(this.workspaceCatalog.mcpOperation(requestId));
+          return this.workspaceCatalog.failUnknownMcpOperation(requestId, { workspaceId: context.workspaceId, toolName,
+            error, beforeSettle: check, reconciliation: { kind: "cleanup-missing-token-validation-v1",
+              outcome: "failed", taskId: task.id, taskRevision: task.revision, argumentsHash: started.argumentsHash,
+              previousReceipt: { status: started.status, result: started.result, error: started.error,
+                createdAtMs: started.createdAtMs, completedAtMs: started.completedAtMs } } });
+        } });
+      throw error;
+    }
     const custodyConsume = toolName === "hub_task_claim" && Boolean(args.forward_custody_request_id);
     const custodyStage = toolName === "hub_task_operation_reconcile" && Boolean(args.claim_custody);
+    // Re-enter only the addressed Task reconciliation owner. This
+    // control never dispatches the old workflow; its leases and outcome fence
+    // decide whether to settle or read the already settled original.
+    const workflowReconciliationContinuation = started.replayed
+      && this.#reconciliationContinuation(toolName, args, started);
     const interruption = toolName === "hub_task_operation_cancel";
-    // This owner resumes only the same addressed assets input. Its canonical
-    // step and GitHub journal recheck authority and reconcile remote intents
-    // before effects. An unknown outer receipt is preserved until it returns.
-    const assetsContinuation = toolName === "hub_release_continue" && args.assets_publication != null;
-    const firstComposeContinuation = toolName === "hub_release_continue" && started.replayed
-      && args.expected_generation === 0 && Number.isSafeInteger(args.expected_revision)
-      && Object.keys(args).every(key => ["context_token", "operation_id", "request_id", "expected_revision", "expected_generation"].includes(key))
-      && typeof this.releaseOperations?.reconcileFirstComposeContinuation === "function";
+    const batchContinuation = toolName === TASK_COMPLETE_BATCH;
     if (started.status === "unknown" && toolName === "hub_task_claim" && !custodyConsume) {
       const reconciled = await this.#reconcileClaimAdmissionNoEffect(context, args, started).catch(() => null);
       if (reconciled) {
@@ -3426,32 +3048,27 @@ export class HubMcpService {
         throw terminal;
       }
     }
-    if (started.status === "unknown" && !custodyConsume && !custodyStage && !interruption && !assetsContinuation && !firstComposeContinuation) {
+    if (started.status === "unknown" && !custodyConsume && !custodyStage && !interruption && !workflowReconciliationContinuation && !batchContinuation) {
       throw new Error(`MCP operation outcome is unknown; reconcile authoritatively before retrying request_id ${requestId}`);
     }
     const inFlight = this.#pendingMutations.get(requestId);
     if (inFlight) return inFlight;
-    if (firstComposeContinuation) {
-      if (!this.#isReleaseManager(context)) throw new Error("release continuation requires a Release Manager Stream");
-      this.#workspace(context, this.#releaseOperation().get(args.operation_id).operation.workspaceId);
-      if (started.status !== "unknown") await this.workspaceCatalog.markMcpOperationUnknown(requestId,
-        new Error("First compose continuation requires addressed owner reconciliation"));
-    }
+
     const resumable = new Set([
       "hub_task_start", "hub_task_reassign", "hub_task_status_update", "hub_task_complete", "hub_task_delete",
       "hub_task_checklist_update",
       "hub_task_operation_cancel",
+      TASK_COMPLETE_BATCH,
     ]);
-    if (started.replayed && !resumable.has(toolName) && !custodyConsume && !custodyStage && !assetsContinuation && !firstComposeContinuation) {
+    if (started.replayed && !resumable.has(toolName) && !custodyConsume && !custodyStage && !workflowReconciliationContinuation) {
       const reason = new Error("MCP operation outcome requires authoritative reconciliation; blind replay is forbidden");
-      if (toolName !== "hub_release_prepare" || !started.preparationState) {
-        await this.workspaceCatalog.markMcpOperationUnknown?.(requestId, reason);
-      }
+      await this.workspaceCatalog.markMcpOperationUnknown?.(requestId, reason);
       throw reason;
     }
-    const pending = (async () => {
+    const execute = async () => {
       let effectCompleted = false;
       let completionFailure = null;
+      const executionStartedAt = performance.now();
       try {
         if (started.replayed && checklistMutation) {
           const reconciled = await this.#reconcileTaskChecklist(context, args);
@@ -3469,35 +3086,30 @@ export class HubMcpService {
           ? await this.taskOperationInterruption.run(started, args,
             () => committedClaimReadback ? this.#claimTask(context, args, { committedReadbackOnly: true }) : operation(started),
             { committedClaimReadback })
-          : firstComposeContinuation
-            ? await this.#continueReleaseOperation(context, args, { reconcileFirstCompose: true })
-            : await operation(started);
+          : await operation(started);
         effectCompleted = true;
-        if (toolName === "hub_release_prepare") {
-          const terminal = this.workspaceCatalog.mcpOperation(requestId);
-          if (terminal?.status !== "succeeded" || terminal.argumentsHash !== argumentsHash(args)) {
-            throw new Error("Preparation owner did not persist its exact terminal receipt");
-          }
-          return terminal.result;
-        }
+
         if (args.claim_custody && toolName === "hub_task_operation_reconcile") {
           const durable = claimCustodyState(this.workspaceCatalog.mcpOperation(requestId));
           if (!durable) throw new Error("Custody stage is not durable");
           return durable.result;
         }
-        if (firstComposeContinuation) {
+        if (workflowReconciliationContinuation) {
+          // An unresolved read is informative, but it cannot settle the older control receipt.
+          if (result.resolved === false) return result;
           const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
             workspaceId: context.workspaceId, toolName, result,
-            reconciliation: { kind: "failed-first-compose-owner-continuation-v1", operationId: args.operation_id,
-              recovery: result.recovery, priorReceipt: { status: started.status, error: started.error,
-                createdAtMs: started.createdAtMs, completedAtMs: started.completedAtMs } },
+            reconciliation: { kind: "task-operation-reconciliation-control-v1",
+              originalRequestId: args.operation_request_id,
+              originalArgumentsHash: this.workspaceCatalog.mcpOperation(args.operation_request_id)?.argumentsHash ?? null,
+              previousReceipt: started },
           });
           return completed.result;
-        } else if (assetsContinuation && started.status === "unknown") {
-          const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, { workspaceId: context.workspaceId, toolName,
-            result, reconciliation: { kind: "published-assets-owner-continuation-v1",
-              operationId: args.operation_id, generation: args.expected_generation,
-              targetId: args.assets_publication.target.targetId } });
+        } else if (batchContinuation && started.status === "unknown") {
+          const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
+            workspaceId: context.workspaceId, toolName, result,
+            reconciliation: { kind: "task-complete-batch-child-receipts-v1" },
+          });
           return completed.result;
         } else if (interruption && started.status === "unknown") {
           await this.workspaceCatalog.completeUnknownMcpOperation(requestId, { workspaceId: context.workspaceId, toolName,
@@ -3505,9 +3117,11 @@ export class HubMcpService {
         } else if (custodyConsume && started.status === "unknown") {
           await this.workspaceCatalog.completeUnknownMcpOperation(requestId, { workspaceId: context.workspaceId, toolName,
             result, reconciliation: { kind: "forward-claim-binding-reuse-v1", fenceRequestId: args.forward_custody_request_id } });
-        } else await this.workspaceCatalog.completeMcpOperation(requestId, result);
+        } else await this.measureOperation("mcp:receipt", () => this.workspaceCatalog.completeMcpOperation(requestId, result));
         return result;
       } catch (error) {
+        this.#recordFailureTiming(requestId, "task-operation-before-error", executionStartedAt,
+          "failed", error, { effectCompleted });
         const completionPersistenceFailure = persistenceError => {
           completionFailure ??= { originalError: error, persistenceError, effectCompleted };
           return Object.assign(new AggregateError([error, persistenceError],
@@ -3519,8 +3133,14 @@ export class HubMcpService {
           catch (persistenceError) { throw completionPersistenceFailure(persistenceError); }
         };
         const persist = async action => {
+          const settlementStartedAt = performance.now();
+          let settlementError = null;
           try { return await action(); }
-          catch (persistenceError) { throw completionPersistenceFailure(persistenceError); }
+          catch (persistenceError) { settlementError = persistenceError; throw completionPersistenceFailure(persistenceError); }
+          finally {
+            this.#recordFailureTiming(requestId, "task-operation-failure-settlement", settlementStartedAt,
+              settlementError ? "failed" : "succeeded", settlementError);
+          }
         };
         if (error instanceof TaskLifecyclePersistenceError) {
           completionFailure = { originalError: error.cause, persistenceError: error.errors[1], effectCompleted };
@@ -3532,6 +3152,9 @@ export class HubMcpService {
         if (completed?.status === "succeeded" && completed.argumentsHash === argumentsHash(args)) {
           return claimCustodyState(completed)?.result ?? completed.result;
         }
+        // A failed continuation does not erase the previous control UNKNOWN:
+        // effects of that older invocation may already be in the target owner.
+        if (workflowReconciliationContinuation || (batchContinuation && started.status === "unknown")) throw error;
         if (args.claim_custody && toolName === "hub_task_operation_reconcile") {
           const durable = claimCustodyState(observe(() => this.workspaceCatalog.mcpOperation(requestId)));
           if (durable) return durable.result;
@@ -3541,13 +3164,7 @@ export class HubMcpService {
           await persist(() => this.workspaceCatalog.markMcpOperationUnknown(requestId,new Error(`Custody assignment committed before outer completion: ${error.message}`)));
           throw error;
         }
-        if (toolName === "hub_release_prepare") {
-          const terminal = observe(() => this.workspaceCatalog.mcpOperation(requestId));
-          if (terminal?.status === "succeeded" && terminal.argumentsHash === argumentsHash(args)) return terminal.result;
-          // Stage-backed failures belong exclusively to the invocation owner.
-          // This outer intake may resume after a newer owner has acquired it.
-          if (terminal?.preparationState) throw error;
-        }
+
         if (!effectCompleted && checklistMutation) {
           const reconciled = await this.#reconcileTaskChecklist(context, args).catch(() => null);
           if (reconciled) {
@@ -3582,7 +3199,7 @@ export class HubMcpService {
         }
         const workflowRefusal = toolName === "hub_task_status_update" ? observe(() => this.#workflowAdmissionRefusal(started)) : null;
         const reconciliationRefusal = toolName === "hub_task_operation_reconcile"
-          && error instanceof TaskOperationReconciliationRefusedError;
+          && !workflowReconciliationContinuation && error instanceof TaskOperationReconciliationRefusedError;
         if (workflowRefusal || reconciliationRefusal) {
           try {
             await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error, {
@@ -3592,6 +3209,10 @@ export class HubMcpService {
           } catch (settlementError) {
             throw settlementError;
           }
+          throw error;
+        }
+        if (error instanceof TaskCleanupConfirmationRejectedError) {
+          await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error, { validation: error.evidence }));
           throw error;
         }
         if (definiteMcpMutationFailure(error)) {
@@ -3623,7 +3244,10 @@ export class HubMcpService {
           }
         } finally { this.#pendingMutations.delete(requestId); }
       }
-    })();
+    };
+    const pending = toolName === "hub_task_claim" && this.taskGitWorkspaces?.withOperationTrace
+      ? this.taskGitWorkspaces.withOperationTrace({ operationId: requestId, taskId: args.task_id }, execute)
+      : execute();
     this.#pendingMutations.set(requestId, pending);
     onAdmission?.(started);
     return pending;
@@ -3669,6 +3293,186 @@ export class HubMcpService {
     return proof;
   }
 
+  async #reconcileTaskOperation(caller, supplied) {
+    const refuse = (message) => { throw new TaskOperationReconciliationRefusedError(new Error(message)); };
+    const operationId = requiredText(supplied.operation_request_id, "original operation id", 200);
+    const original = this.workspaceCatalog.mcpOperation(operationId);
+    if (!original) refuse("Original operation receipt was not found");
+    const transition = this.taskBoard.lifecycleTransition?.(operationId);
+    const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
+    const execution = original.taskExecution;
+    const prior = transition?.priorTask ?? outcome?.result?.priorTask;
+    const evidence = transition?.evidence ?? outcome?.result?.evidence;
+    const noEffect = outcome?.result?.noEffect;
+    const recordedTaskId = execution?.taskId ?? transition?.taskId ?? outcome?.taskId
+      ?? original.result?.task?.id ?? original.result?.taskId ?? original.result?.id;
+    const taskId = supplied.task_id ?? recordedTaskId;
+    if (!taskId) refuse("Original receipt has no saved Task identity");
+    if (recordedTaskId && recordedTaskId !== taskId) refuse("Original operation Task identity differs");
+    if (supplied.expected_arguments_hash != null && supplied.expected_arguments_hash !== original.argumentsHash) {
+      refuse("Original operation arguments differ");
+    }
+    if (this.#pendingMutations.has(operationId)) refuse("Original workflow worker is still active");
+    if (supplied.claim_custody != null) return this.#claimCustody(caller, { ...supplied, task_id: taskId });
+    if (!this.taskOperationCanSubmit(original.toolName)) refuse("Original receipt is not a Task operation");
+    if (supplied.task_id == null && ["succeeded", "failed"].includes(original.status)) {
+      return { resolved: true, outcome: original.status, operationId,
+        reconciliation: original.result?.operatorReconciliation ?? null,
+        result: original.status === "succeeded" ? original.result : null };
+    }
+    const context = { ...caller, workspaceId: original.workspaceId };
+    const captured = execution?.arguments;
+    const verifiedArgs = captured && argumentsHash(captured) === original.argumentsHash ? captured : null;
+    const args = { ...supplied, task_id: taskId };
+    if (supplied.task_id == null && original.status === "unknown" && !transition && verifiedArgs
+        && verifiedArgs.request_id === operationId && verifiedArgs.task_id === taskId
+        && execution.taskWorkspaceId === original.workspaceId && outcome?.operationId === operationId
+        && outcome.taskId === taskId && !execution.cancellation) {
+      const settled = await this.#reconcileCommittedCleanup(original, outcome, verifiedArgs);
+      if (settled) return settled;
+    }
+    if (original.toolName === "hub_task_status_update" || execution?.cancellation?.phase === "requested") {
+      const task = this.taskBoard.task(taskId);
+      if (!task) refuse("Original workflow Task no longer exists");
+      const executor = task.streamId ? this.workspaceCatalog.stream(task.streamId) : null;
+      const recordedRoots = new Set((prior?.gitReferences ?? task.gitReferences ?? []).map(reference => reference.projectRoot));
+      const root = evidence?.projectRoot ?? evidence?.squashTransfer?.projectRoot
+        ?? evidence?.selectedComposition?.repositoryRoot
+        ?? (recordedRoots.size === 1 ? [...recordedRoots][0]
+          : taskProjectRoot({ workspace: this.workspaceCatalog.workspace(original.workspaceId), stream: executor }));
+      for (const [key, value] of Object.entries(verifiedArgs ?? {})) {
+        if (["initial_native_test", "native_resolution_review", "selected_absorption_handoff"].includes(key)
+            || /^(?:cutover_|squash_|selected_|expected_(?:task|workflow|squash|selected)_)/u.test(key)) {
+          args[key] ??= value;
+        }
+      }
+      if (execution?.cancellation) {
+        args.expected_task_revision ??= task?.revision;
+      }
+      args.expected_arguments_hash ??= original.argumentsHash;
+      if (!verifiedArgs && prior && (transition?.targetWorkflowStatus || outcome?.result?.task?.workflowStatus)) {
+        const legacy = { request_id: operationId, task_id: taskId,
+          status: transition?.targetWorkflowStatus ?? outcome.result.task.workflowStatus };
+        const revision = { expected_task_revision: prior.revision };
+        const status = { expected_workflow_status: prior.workflowStatus };
+        const exact = [legacy, { ...legacy, ...revision }, { ...legacy, ...status }, { ...legacy, ...revision, ...status }]
+          .find(candidate => argumentsHash(candidate) === original.argumentsHash);
+        if (exact) {
+          args.expected_task_revision ??= exact.expected_task_revision;
+          args.expected_workflow_status ??= exact.expected_workflow_status;
+        }
+      }
+      const guard = !noEffect && await this.taskGitWorkspaces?.operationProcessGuard?.(taskId, operationId);
+      args.guard_id ??= guard?.guardId;
+      args.project_root ??= guard?.repositoryRoot ?? (noEffect ? noEffect.projectRoot : root);
+    } else if (original.toolName === "hub_task_claim") {
+      const proof = this.#claimAdmissionRefusal(original, taskId);
+      args.project_root ??= proof?.lockAdmission?.repositoryRoot ?? proof?.sourceAdmission?.projectRoot;
+      if (args.project_root == null) delete args.project_root;
+    } else if (original.toolName === "hub_task_complete") {
+      if (verifiedArgs?.completion_mode === "manual_delivery" && !taskCleanupIsConfirmed(verifiedArgs)) {
+        args.manual_preview_arguments ??= verifiedArgs;
+        args.expected_arguments_hash ??= original.argumentsHash;
+      } else if (verifiedArgs?.completion_mode === "abandoned_release_service" && !taskCleanupIsConfirmed(verifiedArgs)) {
+        args.expected_arguments_hash ??= original.argumentsHash;
+      }
+    } else if (original.toolName === "hub_task_delete") {
+      const cleanup = evidence?.cleanupForward?.authority;
+      const previewId = cleanup?.previewRequestId ?? this.workspaceCatalog.findDeletePreviewForOriginal?.(original, taskId);
+      if (previewId) args.cleanup_preview_request_id ??= previewId;
+      if (cleanup?.preservedFiles) args.cleanup_preserved_files ??= cleanup.preservedFiles;
+    }
+    const requestedCancellation = original.taskExecution?.cancellation;
+    if (requestedCancellation?.phase === "requested" && this.taskOperationInterruption) {
+      if (args.guard_id && !args.project_root) {
+        throw new TaskOperationReconciliationRefusedError(new Error("The exact guarded repository root is required"));
+      }
+      const cancellation = await this.taskOperationInterruption.reconcileRequested({
+        actor: { workspaceId: caller.workspaceId, streamId: caller.streamId, provider: caller.provider,
+          threadId: caller.auditThreadId },
+        taskId: args.task_id, operationRequestId: args.operation_request_id,
+        expectedArgumentsHash: args.expected_arguments_hash, expectedTaskRevision: args.expected_task_revision,
+        cancellationRequestId: requestedCancellation.cancellationRequestId, runtimeWitness: args.runtime_witness,
+        guardRecovery: args.guard_id ? { repositoryRoot: args.project_root, guardId: args.guard_id,
+          proof: args.proof_kind ? { kind: args.proof_kind, summary: args.proof_summary, confirmed: true } : null } : null,
+      });
+      return { resolved: cancellation.phase === "stopped", outcome: cancellation.phase, cancellation };
+    }
+    if (original?.toolName === "hub_task_claim") {
+      return this.#reconcileSealedClaimRefusal(context, args);
+    }
+    if (original.toolName === "hub_task_complete") {
+      return this.#reconcilePublishedDeliveryComplete(context, args);
+    }
+    if (original.toolName === "hub_task_delete") {
+      return this.#reconcileConfirmedDelete(context, args);
+    }
+    if (!this.taskOperationReconciliation) throw new TaskOperationReconciliationRefusedError(new Error("Task operation reconciliation is unavailable"));
+    return this.taskOperationReconciliation.reconcileUnknownWorkflow({
+      workspaceId: context.workspaceId,
+      taskId: args.task_id,
+      operationRequestId: args.operation_request_id,
+      expectedArgumentsHash: args.expected_arguments_hash,
+      runtimeWitness: args.runtime_witness,
+      projectRoot: args.project_root,
+      guardId: args.guard_id,
+      proofKind: args.proof_kind,
+      proofSummary: args.proof_summary,
+      expectedTaskRevision: args.expected_task_revision,
+      expectedWorkflowStatus: args.expected_workflow_status,
+      cutoverSourceCommit: args.cutover_source_commit,
+      cutoverProjectorSha256: args.cutover_projector_sha256,
+      cutoverSourceTaskId: args.cutover_source_task_id,
+      cutoverSourceTaskRevision: args.cutover_source_task_revision,
+      initialNativeTest: args.initial_native_test,
+      nativeResolutionReview: args.native_resolution_review,
+      ...(args.squash_source_task_id != null ? {
+        squashSourceTaskId: args.squash_source_task_id,
+        squashSourceTaskRevision: args.squash_source_task_revision,
+        squashBaselineResultCommit: args.squash_baseline_result_commit,
+        squashNewResultCommit: args.squash_new_result_commit,
+        squashDevAfterTree: args.squash_dev_after_tree,
+        squashProofRequestId: args.squash_proof_request_id,
+        expectedSquashTransferHash: args.expected_squash_transfer_hash,
+        squashCutoverSourceTree: args.squash_cutover_source_tree,
+        squashCutoverExpectedMainCommit: args.squash_cutover_expected_main_commit,
+        squashCutoverExpectedDevCommit: args.squash_cutover_expected_dev_commit,
+        squashCutoverExpectedPreservedTree: args.squash_cutover_expected_preserved_tree,
+        squashCutoverSourceZipSha256: args.squash_cutover_source_zip_sha256,
+        squashCutoverBundleSha256: args.squash_cutover_bundle_sha256,
+        squashCutoverManifestSha256: args.squash_cutover_manifest_sha256,
+        squashCutoverFilesSha256: args.squash_cutover_files_sha256,
+        expectedSquashCutoverHash: args.expected_squash_cutover_hash,
+      } : {}),
+      selectedBundlePath: args.selected_proof_bundle_path,
+      selectedBundleSha256: args.selected_proof_bundle_sha256,
+      selectedPublishedResolution: args.selected_published_resolution,
+      selectedAbsorptionHandoff: args.selected_absorption_handoff,
+      selectedProofCommit: args.selected_proof_commit,
+      selectedPreviewRequestId: args.selected_preview_request_id,
+      expectedSelectedPreviewHash: args.expected_selected_preview_hash,
+      confirmed: true,
+    });
+  }
+
+  async #reconcileCommittedCleanup(original, outcome, captured) {
+    if (!taskCleanupIsConfirmed(captured)) return null;
+    const completed = outcome.result?.result;
+    let result;
+    if (original.toolName === "hub_task_complete" && outcome.kind === "complete"
+        && completed?.id === outcome.taskId && completed.workspaceId === original.workspaceId && completed.status === "done") {
+      result = compactCompleteResult(completedLifecycleResult(outcome));
+    } else if (original.toolName === "hub_task_delete" && outcome.kind === "delete" && completed?.deleted === true
+        && completed.task?.id === outcome.taskId && completed.task.workspaceId === original.workspaceId) {
+      result = { ...completed, task: compactTask(completed.task), ...outcome.result.evidence };
+    } else return null;
+    const reconciliation = { kind: "committed-task-cleanup-v1", lifecycleOperationId: original.requestId };
+    await this.workspaceCatalog.completeUnknownMcpOperation(original.requestId, {
+      workspaceId: original.workspaceId, toolName: original.toolName, result, reconciliation,
+    });
+    return { resolved: true, outcome: "succeeded", operationId: original.requestId, result, reconciliation };
+  }
+
   async #reconcileConfirmedDelete(context, args) {
     const refuse = message => { throw new TaskOperationReconciliationRefusedError(new Error(message)); };
     if (Object.keys(args).some(k => !["context_token", "request_id", "task_id", "operation_request_id", "confirm_reconcile",
@@ -3676,14 +3480,18 @@ export class HubMcpService {
     const original = this.workspaceCatalog.mcpOperation(args.operation_request_id);
     const preview = this.workspaceCatalog.mcpOperation(args.cleanup_preview_request_id);
     const prior = preview?.result;
-    const captured = { request_id: args.operation_request_id, task_id: args.task_id, confirm_cleanup: true,
-      expected_cleanup_token: prior?.cleanupToken };
+    const tokenArguments = { request_id: args.operation_request_id, task_id: args.task_id, expected_cleanup_token: prior?.cleanupToken };
+    const captured = original?.taskExecution?.arguments ?? (argumentsHash(tokenArguments) === original?.argumentsHash
+      ? tokenArguments : { request_id: args.operation_request_id, task_id: args.task_id, confirm_cleanup: true,
+        expected_cleanup_token: prior?.cleanupToken });
     if (!original || original.toolName !== "hub_task_delete" || original.workspaceId !== context.workspaceId
         || !["pending", "unknown", "reconciling", "succeeded"].includes(original.status)
         || !preview || preview.toolName !== "hub_task_delete" || preview.status !== "succeeded"
-        || ["workspaceId", "streamId", "provider", "threadId"].some(k => preview[k] !== original[k])
+        || preview.workspaceId !== original.workspaceId
         || prior?.task?.id !== args.task_id || prior.action !== "delete" || prior.confirmationRequired !== true
-        || !prior.preview || argumentsHash(captured) !== original.argumentsHash) refuse("Delete requires its exact original successful preview and confirmed argument hash");
+        || !prior.preview || !taskCleanupIsConfirmed(captured) || captured.expected_cleanup_token !== prior.cleanupToken
+        || captured.request_id !== args.operation_request_id || captured.task_id !== args.task_id
+        || argumentsHash(captured) !== original.argumentsHash) refuse("Delete requires its exact original successful preview and confirmed argument hash");
     const outcome = this.taskBoard.lifecycleOutcome(original.requestId);
     const files = args.cleanup_preserved_files ?? [];
     const expectedAuthority = { previewRequestId: preview.requestId, originalArguments: captured, preservedFiles: files, preview: prior.preview };
@@ -3706,16 +3514,101 @@ export class HubMcpService {
 
   async #reconcilePublishedDeliveryComplete(context, args) {
     const refuse = message => { throw new TaskOperationReconciliationRefusedError(new Error(message)); };
+    const previewOriginal = this.workspaceCatalog.mcpOperation(args.operation_request_id);
+    if (previewOriginal?.taskExecution?.arguments?.completion_mode === "abandoned_release_service"
+        && !taskCleanupIsConfirmed(previewOriginal.taskExecution.arguments)) {
+      return this.#reconcileAbandonedReleasePreview(context, args, previewOriginal);
+    }
+    const originalArchive = this.workspaceCatalog.mcpOperation(args.operation_request_id);
+    const archiveTransition = this.taskBoard.lifecycleTransition?.(args.operation_request_id);
+    const archiveOutcome = this.taskBoard.lifecycleOutcome?.(args.operation_request_id);
+    const archiveEvidence = archiveOutcome?.result?.evidence ?? archiveTransition?.evidence;
+    if (archiveEvidence?.directClose === true) {
+      const captured = archiveEvidence.originalArguments;
+      if (originalArchive?.toolName !== "hub_task_complete" || originalArchive.workspaceId !== context.workspaceId
+          || (args.expected_arguments_hash && originalArchive.argumentsHash !== args.expected_arguments_hash) || !captured
+          || captured.request_id !== originalArchive.requestId || captured.task_id !== args.task_id
+          || argumentsHash(captured) !== originalArchive.argumentsHash
+          || (archiveTransition ?? archiveOutcome)?.taskId !== args.task_id
+          || !["pending", "reconciling", "unknown", "succeeded"].includes(originalArchive.status)) {
+        refuse("Original Task close identity differs");
+      }
+      const result = archiveOutcome ? compactCompleteResult(archiveOutcome.result.result) : await this.#completeTask(context, captured);
+      const reconciliation = { kind: "direct-task-close-original-v1", lifecycleOperationId: originalArchive.requestId };
+      if (originalArchive.status === "unknown") {
+        await this.workspaceCatalog.completeUnknownMcpOperation(originalArchive.requestId, {
+          workspaceId: context.workspaceId, toolName: "hub_task_complete", result, reconciliation,
+        });
+      } else if (originalArchive.status !== "succeeded") {
+        await this.workspaceCatalog.completeMcpOperation(originalArchive.requestId, result);
+      }
+      return { taskId: args.task_id, operationId: originalArchive.requestId, outcome: "COMPLETED", result };
+    }
+    if (archiveEvidence?.archive === true) {
+      const captured = archiveEvidence.originalArguments;
+      if (Object.keys(args).some(key => !["context_token", "request_id", "task_id", "operation_request_id",
+        "confirm_reconcile", "expected_arguments_hash"].includes(key))
+        || !originalArchive || originalArchive.workspaceId !== context.workspaceId
+        || originalArchive.toolName !== "hub_task_complete" || captured?.completion_mode !== "archive"
+        || captured.task_id !== args.task_id || captured.request_id !== originalArchive.requestId
+        || !taskCleanupIsConfirmed(captured) || argumentsHash(captured) !== originalArchive.argumentsHash
+        || (args.expected_arguments_hash && args.expected_arguments_hash !== originalArchive.argumentsHash)
+        || (archiveTransition && (archiveTransition.taskId !== args.task_id || archiveTransition.kind !== "complete"
+          || archiveTransition.phase !== "cleanup"))
+        || (archiveOutcome && (archiveOutcome.taskId !== args.task_id || archiveOutcome.kind !== "complete"))
+        || !["pending", "reconciling", "unknown", "succeeded"].includes(originalArchive.status)) {
+        refuse("Archive requires its exact admitted original");
+      }
+      const result = archiveOutcome ? compactCompleteResult(completedLifecycleResult(archiveOutcome))
+        : await this.#completeTask(context, captured);
+      if (originalArchive.status === "unknown") await this.workspaceCatalog.completeUnknownMcpOperation(originalArchive.requestId, {
+        workspaceId: context.workspaceId, toolName: "hub_task_complete", result,
+        reconciliation: { kind: "task-archive-original-v1", lifecycleOperationId: originalArchive.requestId },
+      });
+      else if (originalArchive.status !== "succeeded") await this.workspaceCatalog.completeMcpOperation(originalArchive.requestId, result);
+      return { taskId: args.task_id, operationId: originalArchive.requestId,
+        originalArgumentsHash: originalArchive.argumentsHash,
+        outcome: result.confirmationRequired ? "CONFIRMATION_REQUIRED" : "COMPLETED",
+        result };
+    }
+    if (args.manual_preview_arguments) {
+      const captured = args.manual_preview_arguments;
+      const original = this.workspaceCatalog.mcpOperation(args.operation_request_id);
+      if (Object.keys(args).some(k => !["context_token", "request_id", "task_id", "operation_request_id", "confirm_reconcile", "expected_arguments_hash", "manual_preview_arguments"].includes(k))
+          || Object.keys(captured).some(k => !["request_id", "task_id", "completion_mode", "manual_delivery", "confirm_cleanup"].includes(k))
+          || captured.confirm_cleanup != null && captured.confirm_cleanup !== false
+          || captured.completion_mode !== "manual_delivery" || captured.task_id !== args.task_id
+          || captured.request_id !== args.operation_request_id || !captured.manual_delivery
+          || !original || original.workspaceId !== context.workspaceId || original.toolName !== "hub_task_complete"
+          || original.status !== "unknown" || original.argumentsHash !== args.expected_arguments_hash
+          || argumentsHash(captured) !== original.argumentsHash
+          || this.taskBoard.lifecycleTransition?.(original.requestId) || this.taskBoard.lifecycleOutcome?.(original.requestId)) {
+        refuse("Only the exact hash-bound read-only manual Complete preview can be classified");
+      }
+      // The positive proof is the immutable original argument form: this
+      // preview cannot enter the lifecycle mutation branch. Absence alone is
+      // never sufficient, and confirmed originals cannot use this path.
+      await this.workspaceCatalog.failUnknownMcpOperation(original.requestId, {
+        workspaceId: context.workspaceId, toolName: original.toolName,
+        error: original.error || "Read-only manual Complete preview failed",
+        reconciliation: { kind: "manual-complete-read-only-preview-v1", outcome: "NO_EFFECT", originalArguments: captured },
+      });
+      return { taskId: args.task_id, operationId: original.requestId, outcome: "NO_EFFECT", readOnlyPreview: true };
+    }
     if (Object.keys(args).some(k => !["context_token", "request_id", "task_id", "operation_request_id", "confirm_reconcile", "project_root"].includes(k))) refuse("Complete reconciliation accepts only its original identity");
     const original = this.workspaceCatalog.mcpOperation(args.operation_request_id);
     const transition = this.taskBoard.lifecycleTransition?.(args.operation_request_id);
     const outcome = this.taskBoard.lifecycleOutcome?.(args.operation_request_id);
     const evidence = outcome?.result?.evidence ?? transition?.evidence;
     const captured = evidence?.originalArguments;
+    const abandoned = captured?.completion_mode === "abandoned_release_service"
+      && evidence?.releaseService?.mode === "abandoned_release_service";
+    const deliveredTaskId = abandoned ? evidence.releaseService.source?.taskId
+      : captured?.completion_mode === "manual_delivery" ? evidence?.manualDelivery?.taskId : evidence?.publishedDelivery?.taskId;
     if (!original || original.workspaceId !== context.workspaceId || original.toolName !== "hub_task_complete"
-        || evidence?.publishedDelivery?.taskId !== args.task_id || !captured
+        || deliveredTaskId !== args.task_id || !captured
         || captured.task_id !== args.task_id || captured.request_id !== original.requestId
-        || !["published_delivery", "operational"].includes(captured.completion_mode) || captured.confirm_cleanup !== true
+        || !["published_delivery", "operational", "manual_delivery", "abandoned_release_service"].includes(captured.completion_mode) || !taskCleanupIsConfirmed(captured)
         || argumentsHash(captured) !== original.argumentsHash
         || (transition && (transition.taskId !== args.task_id || transition.kind !== "complete" || transition.phase !== "cleanup"))
         || (outcome && (outcome.taskId !== args.task_id || outcome.kind !== "complete"))) {
@@ -3726,10 +3619,52 @@ export class HubMcpService {
     if (result?.id !== args.task_id || result?.status !== "done") throw Error("Original direct cleanup did not finish");
     if (original.status === "unknown") await this.workspaceCatalog.completeUnknownMcpOperation(original.requestId, {
       workspaceId: context.workspaceId, toolName: "hub_task_complete", result,
-      reconciliation: { kind: "direct-published-cleanup-original-v1", lifecycleOperationId: original.requestId },
+      reconciliation: { kind: abandoned ? "abandoned-release-service-original-v1"
+        : captured.completion_mode === "manual_delivery" ? "manual-delivery-completion-original-v1"
+        : "direct-published-cleanup-original-v1", lifecycleOperationId: original.requestId },
     });
     else if (original.status !== "succeeded") await this.workspaceCatalog.completeMcpOperation(original.requestId, result);
     return { taskId: args.task_id, operationId: original.requestId, outcome: "COMPLETED", result };
+  }
+
+  async #reconcileAbandonedReleasePreview(context, args, original) {
+    const refuse = message => { throw new TaskOperationReconciliationRefusedError(new Error(message)); };
+    const execution = original.taskExecution, captured = execution?.arguments, input = captured?.abandoned_release;
+    if (Object.keys(args).some(key => !["context_token", "request_id", "task_id", "operation_request_id",
+      "expected_arguments_hash", "confirm_reconcile"].includes(key))
+        || original.toolName !== "hub_task_complete" || original.workspaceId !== context.workspaceId
+        || args.expected_arguments_hash !== original.argumentsHash || execution?.protocol !== "task-operation-interruption-v1"
+        || !execution.ownerId || execution.cancellation || execution.taskId !== args.task_id
+        || execution.taskWorkspaceId !== context.workspaceId || !captured || captured.task_id !== args.task_id
+        || captured.request_id !== original.requestId || argumentsHash(captured) !== original.argumentsHash
+        || captured.completion_mode !== "abandoned_release_service"
+        || (captured.confirm_cleanup !== undefined && captured.confirm_cleanup !== false)
+        || Object.keys(captured).some(key => !["request_id", "task_id", "completion_mode", "abandoned_release", "confirm_cleanup"].includes(key))
+        || !input || Array.isArray(input) || Object.keys(input).some(key => !["operationId", "expectedRevision", "expectedGeneration"].includes(key))
+        || this.taskBoard.lifecycleTransition?.(original.requestId) || this.taskBoard.lifecycleOutcome?.(original.requestId)
+        || !["unknown", "succeeded"].includes(original.status)) {
+      refuse("Abandoned preview original identity or arguments differ");
+    }
+    if (original.status === "succeeded") {
+      if (original.result?.confirmationRequired !== true || !original.result.cleanupToken) refuse("Abandoned preview has no exact stored readback");
+      return { taskId: args.task_id, operationId: original.requestId, outcome: "PREVIEW_RECOVERED", result: original.result };
+    }
+    // This exact argument family can only read a preview. Never dispatch a
+    // confirmed Complete, create an archive intent or adopt operational UNKNOWN.
+    const result = await this.#completeTask(context, captured);
+    if (result?.confirmationRequired !== true || !result.cleanupToken || result.preview?.deleting?.length !== 0
+        || result.preview?.releaseService?.mode !== "abandoned_release_service"
+        || this.taskBoard.lifecycleTransition?.(original.requestId) || this.taskBoard.lifecycleOutcome?.(original.requestId)
+        || JSON.stringify(this.workspaceCatalog.mcpOperation(original.requestId)) !== JSON.stringify(original)) {
+      refuse("Abandoned preview original changed during readback");
+    }
+    const completed = await this.workspaceCatalog.completeUnknownMcpOperation(original.requestId, {
+      workspaceId: context.workspaceId, toolName: original.toolName, result,
+      reconciliation: { kind: "abandoned-release-preview-readback-v1", originalArguments: captured,
+        priorReceipt: { status: original.status, error: original.error, result: original.result,
+          createdAtMs: original.createdAtMs, completedAtMs: original.completedAtMs } },
+    });
+    return { taskId: args.task_id, operationId: original.requestId, outcome: "PREVIEW_RECOVERED", result: completed.result };
   }
 
   async #reconcileSealedClaimRefusal(context, args) {
