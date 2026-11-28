@@ -232,7 +232,7 @@ export class DesktopTaskService {
     return { ...response, selectionChanged: selection?.selectionChanged === true };
   }
 
-  async #openHistoryOnlyResponse(historyParams, params, extra = {}) {
+  async #openHistoryOnlyResponse(historyParams, params, extra = {}, context = null) {
     const envelope = { ...extra, snapshot: null, snapshotDeferred: true };
     const maxBytes = historyResponseBudget(envelope, params);
     if (maxBytes < MIN_HISTORY_RESPONSE_BYTES) {
@@ -245,7 +245,7 @@ export class DesktopTaskService {
       ...historyParams,
       refreshSource: false,
       maxResponseBytes: maxBytes,
-    });
+    }, context);
     const result = { ...envelope, history };
     if (Buffer.byteLength(JSON.stringify(result), "utf8") > responseBudget(params)) {
       throw new Error("Ответ открытия истории превышает общий лимит транспорта");
@@ -296,7 +296,9 @@ export class DesktopTaskService {
     // Turn routes retain the provider/Thread that owns the historical turn.
     // After a Stream rebirth that pair is no longer the catalog's current
     // entry, so resolve it through the same Stream history used by openTask.
-    const entry = await this.#resolveOpenEntry(params);
+    const timing = context?.historyTiming;
+    const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
+    const entry = await measure("open-turn-binding", () => this.#resolveOpenEntry(params));
     const taskThread = String(params.taskThreadId || reference.threadId || entry?.threadId || "").trim();
     const turnThread = String(params.turnThreadId ?? taskThread).trim();
     const turnId = String(params.turnId ?? "").trim();
@@ -330,12 +332,12 @@ export class DesktopTaskService {
     }
     const identity = { provider: targetProvider, threadId: turnThread, turnId };
     const queued = !itemId && taskThread === turnThread && Number.isSafeInteger(params.answerRevision) && params.answerRevision > 0;
-    const queuedAnswer = queued ? this.committedAnswer(identity) : null;
+    const queuedAnswer = queued ? await measure("open-turn-committed-answer", () => this.committedAnswer(identity)) : null;
     if (queued && !queuedAnswer && this.supersededAnswer({ ...identity, revision: params.answerRevision })) {
       throw new Error("Ход не найден в журнале");
     }
     const record = queuedAnswer ? { ...queuedAnswer, body: queuedAnswer.text, completedAt: queuedAnswer.updatedAt }
-      : await this.readTurn(identity);
+      : await measure("open-turn-journal", () => this.readTurn(identity));
     if (!record && !indexedMessage) throw new Error("Ход не найден в журнале");
     const recordedTaskThread = String(record?.taskThreadId ?? record?.threadId ?? "").trim();
     const owningProjectRoot = String(historicalBinding?.projectRoot ?? entry.projectRoot ?? "").trim();
@@ -343,10 +345,11 @@ export class DesktopTaskService {
       || (record.projectRoot && owningProjectRoot && !this.samePath(record.projectRoot, owningProjectRoot)))) {
       throw new Error("Ход не относится к выбранному потоку");
     }
-    const snapshot = await this.dispatchCommand(
+    const selection = await measure("open-turn-selection", () => this.dispatchCommand(
       "task.select",
       {
         ...params,
+        ...(queued ? { [SELECTION_WITHOUT_SNAPSHOT]: true } : {}),
         streamId: entry.streamId,
         provider: entry.provider,
         threadId: entry.threadId,
@@ -361,7 +364,7 @@ export class DesktopTaskService {
           threadId: entry.threadId,
         }),
       },
-    );
+    ));
     const rawPrompt = String(record?.prompt ?? "");
     const rootUserMessage = (Array.isArray(record?.userMessages) ? record.userMessages : [])
       .find((message) => String(message?.role ?? "") === "user") ?? null;
@@ -406,16 +409,16 @@ export class DesktopTaskService {
         focusItemId: indexedMessage.itemId,
       } : {}),
     };
-    return this.#openHistoryResponse(snapshot, {
-        streamId: entry.streamId,
-        provider: targetProvider,
-        threadId: taskThread,
-        ...(indexedMessage ? { focusTurnId: turnId } : {}),
-        limit: params.limit,
-        maxAnswerChars: params.maxAnswerChars,
-      }, params, {
-      focusedTurn,
-      ...(indexedMessage ? { focusedMessage: indexedMessage } : {}),
-    });
+    const historyParams = {
+      streamId: entry.streamId,
+      provider: targetProvider,
+      threadId: taskThread,
+      ...(indexedMessage ? { focusTurnId: turnId } : {}),
+      limit: params.limit,
+      maxAnswerChars: params.maxAnswerChars,
+    };
+    const extra = { focusedTurn, ...(indexedMessage ? { focusedMessage: indexedMessage } : {}) };
+    if (queued) return this.#openHistoryOnlyResponse(historyParams, params, extra, context);
+    return this.#openHistoryResponse(selection, historyParams, params, extra);
   }
 }

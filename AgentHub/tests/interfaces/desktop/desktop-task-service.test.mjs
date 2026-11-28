@@ -197,6 +197,24 @@ test("a quote exceeding the whole envelope fails after one bounded history read"
   assert.equal(reads, 1);
 });
 
+test("ready-answer button opens its revision during an active run without building the global snapshot", async () => {
+  const { service } = fixture();
+  service.committedAnswer = identity => ({ ...identity, text: "first unread answer", terminalRevision: 2,
+    taskThreadId: identity.threadId, updatedAt: "2026-11-28T22:10:28Z" });
+  service.readTurn = () => assert.fail("committed answer must be read by identity");
+  service.dispatchCommand = (name, params, context) => {
+    assert.equal(name, "task.select");
+    return service.select(params, context);
+  };
+  service.snapshot = () => assert.fail("global snapshot blocks the ready-answer button");
+  const result = await service.openTurn({ streamId: "stream-1", turnId: "first-unread", answerRevision: 2 });
+  assert.equal(result.snapshotDeferred, true);
+  assert.equal(result.history.params.refreshSource, false);
+  assert.equal(result.focusedTurn.turnId, "first-unread");
+  assert.equal(result.focusedTurn.terminalRevision, 2);
+  assert.equal(result.focusedTurn.answer, "first unread answer");
+});
+
 test("openTurn defers oversized snapshot while retaining exact focused-message identity", async () => {
   const { service } = fixture();
   service.dispatchCommand = async () => ({ payload: "s".repeat(3_650_000) });

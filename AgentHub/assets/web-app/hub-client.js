@@ -2046,7 +2046,7 @@ async function httpControl(action, params = {}, signal) {
     await localSessionReady;
   }
   const commandId = crypto.randomUUID();
-  const tracedControl = ["send-message", "runtime-health", "snapshot"].includes(action);
+  const tracedControl = ["send-message", "runtime-health", "snapshot", "open-turn"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
     signal?.throwIfAborted();
