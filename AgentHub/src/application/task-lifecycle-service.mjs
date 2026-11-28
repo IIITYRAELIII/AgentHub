@@ -1108,6 +1108,8 @@ export class TaskLifecycleService {
             requiredMethod(this.releasePreflight, "prepareAwaitAcceptance");
             nativeAwaitRecovery ??= await this.#failedArchivedAwaitSuccessor({ task, operationId,
               projectRoot: selectedProjectRoot, lease });
+            // Guard-based recovery arrives with its repository owner already held.
+            const committedDev = !nativeAwaitRecovery && !lease.repositoryLockKeys?.size;
             const prepareAcceptance = (repositoryLease) => this.releasePreflight.prepareAwaitAcceptance({
               workspaceId: task.workspaceId,
               acceptingTask: { id: task.id, revision: task.revision },
@@ -1115,7 +1117,7 @@ export class TaskLifecycleService {
               lease: repositoryLease,
               operationId,
               nativeAwaitRecovery,
-              committedDev: !nativeAwaitRecovery,
+              committedDev,
               readAcceptedAwaitOutcome: originalId => this.taskBoard.lifecycleOutcome(originalId),
               admitAwaitPromotion: nativeAwaitRecovery?.preparedPromotion ? async () => {
                 await this.#assertOwned(repositoryLease);
@@ -1195,7 +1197,7 @@ export class TaskLifecycleService {
                 };
               },
             });
-            if (!nativeAwaitRecovery) return await prepareAcceptance(lease);
+            if (committedDev) return await prepareAcceptance(lease);
             requiredMethod(this.taskGitWorkspaces, "withTaskRepositoryRecoveryLock");
             return await this.taskGitWorkspaces.withTaskRepositoryRecoveryLock(
               task.id, selectedProjectRoot, lease, prepareAcceptance,

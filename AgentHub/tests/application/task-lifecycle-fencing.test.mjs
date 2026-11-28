@@ -894,6 +894,8 @@ test("unknown workflow recovery retains the repository lease through Git continu
       },
       prepareAwaitAcceptance: async (options) => {
         calls.push("rebuild");
+        assert.equal(options.lease, repositoryLease);
+        assert.equal(options.committedDev, false);
         const prepared = { planRevision: "recovered-plan", task: {
           taskId: task.id, resultCommit: task.gitReferences[0].resultCommit,
         } };
