@@ -224,6 +224,10 @@ next Test requires ordinary ownership and admission. See ADR-HUB-524.
 ## Managed claim, Test and Await
 
 Claim returns the canonical managed checkout with its claim/custody binding.
+An ordinary Claim owns its Task worktree and refs. Its first base ref is created
+in a Git transaction that compares the accepted main commit. Ordinary Await
+reads committed dev history and builds in the standalone release repository
+under the Workspace Await and accepting Task owners.
 An ordinary Test for a Task outside Await admits under its Task owner. Its
 repository dev owner protects the Git effect through exact terminal readback and
 the durable Task result. A Test whose Task joined Await while it was queued
@@ -231,13 +235,15 @@ releases the Task owner before entering the Workspace Await lock order. Await
 membership changes, absorption and the specialized recovery paths retain their
 existing admission and authority fences.
 
-A fresh ordinary native Test checks out its exact inputs under the repository
-owner, records the original Test intent, then prepares its detached merge under
-Task and object-pool ownership. Recovery uses the recorded Task snapshot. Only
-an original without an admitted target may prepare that snapshot on newer dev.
-The repository owner recomputes the input identity before recording a conflict
-or applying a result. If dev or that identity changed, preparation restarts from
-current pins. A detached stage cannot supply a stale conflict or advance dev.
+A fresh ordinary native Test records the original Task snapshot and committed dev
+input, then prepares its detached merge and imports the target objects under its
+Task owner. The object pool serializes access to its own storage. At cutover,
+the dev owner compares the current main and dev commits with the prepared
+inputs. It binds the prepared journal and content proof to the same invocation.
+If the inputs changed, preparation restarts from current commits. A detached
+stage cannot supply a stale conflict or advance dev. Recovery uses the original
+record and may prepare it against newer dev only before a target is admitted.
+See ADR-HUB-584.
 
 Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt

@@ -98,6 +98,7 @@ async function holdRepository(f, target = path.join(f.dataDir, "locks", `task-gi
 test("real repository lock timeout seals pre-effect claim refusal and exact readback never assigns", { timeout: 90000 }, async t => {
   let holder; t.after(async () => holder?.release());
   const f = await fixture(t); holder = await holdRepository(f);
+  f.input.dependency_override_reason = "Exercise the explicit repository-owned release-wait override";
   const pending = f.hub.call("hub_task_claim", f.input);
   await assert.rejects(f.reconcile(f.hub, "live-reconcile"), /active|still running|unavailable/);
   let refusal;
@@ -167,6 +168,7 @@ test("admitted assignment with a lost outer receipt cannot be classified as lock
 test("sealed lock refusal survives receipt-write loss and RM reconciliation after reopen", { timeout: 90000 }, async t => {
   let holder; t.after(async () => holder?.release());
   const f = await fixture(t); holder = await holdRepository(f);
+  f.input.dependency_override_reason = "Exercise the explicit repository-owned release-wait override";
   const terminalFailure = new Error("lost outer terminal write");
   f.rawCatalog.failMcpOperation = () => { throw terminalFailure; };
   await assert.rejects(f.hub.call("hub_task_claim", f.input),
@@ -197,6 +199,7 @@ test("sealed lock refusal survives receipt-write loss and RM reconciliation afte
 test("pending sealed lock refusal recovers at startup after both outer writes are lost", { timeout: 90000 }, async t => {
   let holder; t.after(async () => holder?.release());
   const f = await fixture(t); holder = await holdRepository(f);
+  f.input.dependency_override_reason = "Exercise the explicit repository-owned release-wait override";
   const terminalFailure = new Error("process lost before terminal receipt");
   f.rawCatalog.failMcpOperation = () => { throw terminalFailure; };
   f.rawCatalog.markMcpOperationUnknown = () => { throw Error("process already lost"); };

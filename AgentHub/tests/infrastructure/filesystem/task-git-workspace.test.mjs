@@ -954,7 +954,7 @@ test("Task Git workspace commits one Task branch and merges it into dev", async 
   }
 });
 
-test("a foreign live repository guard waits for the shared dev lock and then admits", async (context) => {
+test("ordinary Claim can prepare its own worktree under a held dev lock", { timeout: 30_000 }, async (context) => {
   const root = await repository(context);
   const dataDir = path.join(root, "..", `${path.basename(root)}-live-guard-data`);
   context.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -977,26 +977,27 @@ test("a foreign live repository guard waits for the shared dev lock and then adm
   const contender = new TaskGitWorkspaceService({ dataDir });
   const ownerTaskId = "31313131-3131-4131-8131-313131313131";
   const contenderTaskId = "32323232-3232-4232-8232-323232323232";
-  const ownerPrepare = owner.prepare({ taskId: ownerTaskId, projectRoot: root });
+  const ownerPrepare = owner.prepare({ taskId: ownerTaskId, projectRoot: root,
+    dependencyOverrideReason: "exercise the explicit release-wait override owner" });
+  ownerPrepare.catch(() => {});
   await ownerEntered;
   const guardDirectory = path.join(dataDir, "task-process-tree-guards", ownerTaskId);
   assert.equal((await readdir(guardDirectory)).length, 1);
 
-  let contenderSettled = false;
-  const contenderPrepare = contender.prepare({ taskId: contenderTaskId, projectRoot: root })
-    .finally(() => { contenderSettled = true; });
-  await wait(100);
-  assert.equal(contenderSettled, false);
-
-  releaseOwner();
-  const [first, second] = await Promise.all([ownerPrepare, contenderPrepare]);
-  assert.equal(first.repositoryRoot, canonicalPath(root));
-  assert.equal(second.repositoryRoot, canonicalPath(root));
+  try {
+    const second = await contender.prepare({ taskId: contenderTaskId, projectRoot: root });
+    assert.equal(second.repositoryRoot, canonicalPath(root));
+    assert.equal(second.headCommit, await git(root, "rev-parse", "refs/heads/main"));
+    assert.equal((await readdir(guardDirectory)).length, 1);
+  } finally {
+    releaseOwner();
+    assert.equal((await ownerPrepare).repositoryRoot, canonicalPath(root));
+  }
   assert.equal(await access(guardDirectory).then(() => true, () => false), true);
   assert.deepEqual(await readdir(guardDirectory), []);
 });
 
-test("an orphan foreign repository guard remains blocked and yields bounded claim no-effect evidence", async (context) => {
+test("repository-owned release-wait override refuses an orphan guard with no-effect evidence", async (context) => {
   const root = await repository(context);
   const otherRoot = await repository(context);
   const dataDir = path.join(root, "..", `${path.basename(root)}-orphan-guard-data`);
@@ -1012,7 +1013,7 @@ test("an orphan foreign repository guard remains blocked and yields bounded clai
   const service = new TaskGitWorkspaceService({ dataDir });
   let admissionError;
   await assert.rejects(
-    service.prepare({ taskId, projectRoot: root }),
+    service.prepare({ taskId, projectRoot: root, dependencyOverrideReason: "clear the recorded release wait" }),
     (error) => {
       admissionError = error;
       assert.equal(error.code, "TASK_GIT_REPOSITORY_GUARD_ADMISSION_NO_EFFECT");
