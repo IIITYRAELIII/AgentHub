@@ -1341,7 +1341,8 @@ export class MiniAppServer {
         const wireMetrics = wireRequestId ? { wireRequestId } : {};
         timing = action === "task-history" ? createHttpReadTiming({
           commandId: params.clientTraceId, route: action, response,
-          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs, requestMetrics: wireMetrics,
+          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+          receivedAtMonotonicMs: transportReceivedAtMonotonicMs, requestMetrics: { ...requestMetrics, ...wireMetrics },
         }) : null;
         if (TRACED_CONTROL_ACTIONS.has(action)) {
           const traceId = [
@@ -1378,7 +1379,7 @@ export class MiniAppServer {
           coldHistory: action === "task-history" && params.coldHistory === true
             && (params.limit === 30 || params.limit === 2) && params.before == null
             && params.refreshSource !== true && !params.tracePage,
-          interactive: (action === "task-history" && params.before == null && !params.tracePage)
+          interactive: (action === "task-history" && params.before == null && (!params.tracePage || Boolean(params.tracePage.groupId)))
             || (action === "snapshot" && params.compactSnapshot === true),
           loopback: loopbackRequest(request),
         });

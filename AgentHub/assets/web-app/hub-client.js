@@ -2021,11 +2021,13 @@ function readMarkerHttpAttempt(params) {
   };
 }
 
-function recordHttpResource(response, traceId, requestId, surface) {
+function recordHttpResource(response, traceId, requestId, surface, observed, metadata = {}, outcome) {
   try {
     if (surface !== "history" && new URL(response.url).origin !== window.location.origin) return;
-    const entry = performance.getEntriesByName?.(response.url, "resource")?.findLast(resource =>
-      resource.serverTiming?.some(metric => metric.name === `hub-${surface}` && metric.description === requestId));
+    const matchesRequest = resource => resource?.serverTiming?.some(
+      metric => metric.name === `hub-${surface}` && metric.description === requestId);
+    const entry = matchesRequest(observed) ? observed
+      : performance.getEntriesByName?.(response.url, "resource")?.findLast(matchesRequest);
     if (entry?.requestStart > 0 && entry.responseEnd >= entry.responseStart && entry.responseStart >= entry.requestStart) {
       commandTrace.record("ui-control", `http-${surface}-resource`, entry.duration, traceId, {
         httpRequestId: requestId,
@@ -2034,9 +2036,14 @@ function recordHttpResource(response, traceId, requestId, surface) {
         browserBodyTransferMs: entry.responseEnd - entry.responseStart,
         encodedBodyBytes: entry.encodedBodySize,
         decodedBodyBytes: entry.decodedBodySize,
-      });
+        ...(metadata.fetchCount === 1
+          ? { browserRequestStartedAtMs: Math.round(performance.timeOrigin + entry.requestStart) } : {}),
+        ...metadata,
+      }, Date.now(), outcome);
+      return true;
     }
   } catch { /* Browser telemetry cannot change command delivery. */ }
+  return false;
 }
 
 async function readTracedHttpJson(response, traceId, requestId, surface) {
@@ -2047,14 +2054,41 @@ async function readTracedHttpJson(response, traceId, requestId, surface) {
   }
 }
 
-async function readHistoryHttpResponse(response, traceId, requestId) {
+async function readHistoryHttpResponse(response, traceId, requestId, { recordResource = true } = {}) {
   const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
   try {
     const text = await measure("http-history-body", () => response.text());
     return measure("http-history-json-parse", () => JSON.parse(text));
   } finally {
-    recordHttpResource(response, traceId, requestId, "history");
+    if (recordResource) recordHttpResource(response, traceId, requestId, "history");
   }
+}
+
+function exactHistoryHttpAttempt(traceRequestId, wireRequestId) {
+  // Keep the observation addressable even when the shared resource timing buffer is full.
+  const pathname = `/api/control?historyTrace=${encodeURIComponent(wireRequestId)}`;
+  const takeResource = commandTrace.watchResource?.(new URL(pathname, location.href).href);
+  const started = performance.now();
+  let fetchCount = 0;
+  let fetchInvokedAtMs;
+  return {
+    pathname, traceRequestId, exactTracePage: true,
+    onFetch() {
+      fetchCount += 1;
+      fetchInvokedAtMs = Date.now();
+    },
+    finish(response, outcome) {
+      try {
+        const observed = takeResource?.();
+        const metadata = { httpRequestId: wireRequestId, trigger: "exact-quote", fetchCount, fetchInvokedAtMs,
+          ...(response ? { statusCode: response.status } : {}) };
+        if (response && recordHttpResource(response, traceRequestId, wireRequestId,
+          "history", observed, metadata, outcome)) return;
+        commandTrace.record("ui-control", "http-history-resource", performance.now() - started,
+          traceRequestId, { ...metadata, decision: "resource-unavailable" }, Date.now(), outcome);
+      } catch { /* Browser telemetry cannot change command delivery. */ }
+    },
+  };
 }
 
 async function httpControl(action, params = {}, signal) {
@@ -2084,12 +2118,12 @@ async function httpControl(action, params = {}, signal) {
         }
       : params;
     const attempt = action === "mark-task-read" ? readMarkerHttpAttempt(params) : null;
-    const transportTrace = attempt ?? (exactTracePage
-      ? { traceRequestId: historyTraceId, exactTracePage } : params.clientTraceId);
+    const historyAttempt = exactTracePage ? exactHistoryHttpAttempt(historyTraceId, wireRequestId) : null;
+    const transportTrace = attempt ?? historyAttempt ?? params.clientTraceId;
     let outcome = "failed";
-    let statusCode;
+    let response;
     try {
-      const response = await hubFetchWithin(attempt?.pathname ?? "/api/control", {
+      response = await hubFetchWithin(transportTrace?.pathname ?? "/api/control", {
         method: "POST",
         headers: {
           ...authorizationHeaders(),
@@ -2100,9 +2134,8 @@ async function httpControl(action, params = {}, signal) {
           ...(wireRequestId ? { clientHttpRequestId: wireRequestId } : {}) }),
       }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS,
       transportTrace);
-      statusCode = response.status;
       const result = await (historyTraceId
-        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId)
+        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId, { recordResource: !historyAttempt })
         : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control")
         : response.json()).catch(() => ({}));
       signal?.throwIfAborted();
@@ -2110,7 +2143,8 @@ async function httpControl(action, params = {}, signal) {
       outcome = "succeeded";
       return result;
     } finally {
-      attempt?.finish(outcome, statusCode);
+      attempt?.finish(outcome, response?.status);
+      historyAttempt?.finish(response, outcome);
     }
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,

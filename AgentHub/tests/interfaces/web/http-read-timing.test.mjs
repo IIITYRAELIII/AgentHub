@@ -333,11 +333,14 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
     controlHandler: async () => result });
   try {
     const address = await server.start();
-    for (const [action, params, expected, forwarded] of [
+    for (const [action, params, expected, forwarded, encoding = "gzip"] of [
       ["task-history", { refreshSource: true }, null],
       ["task-history", { refreshSource: true }, "gzip", true],
       ["task-history", { before: 30 }, "gzip"],
       ["task-history", { tracePage: { turnId: "recent-turn" } }, "gzip"],
+      ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, null],
+      ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, "gzip", true],
+      ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, "gzip", false, "gzip, identity;q=0"],
       ["snapshot", { compactSnapshot: true }, null],
       ["snapshot", {}, "gzip"],
     ]) {
@@ -345,7 +348,7 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
         method: "POST",
         headers: { Authorization: forwarded ? "device forwarded-fixture"
           : `webview ${createLocalWebviewSession(secret).token}`,
-          "Content-Type": "application/json", "Accept-Encoding": "gzip",
+          "Content-Type": "application/json", "Accept-Encoding": encoding,
           ...(forwarded ? { "X-Forwarded-For": "192.0.2.1" } : {}) },
         body: JSON.stringify({ action, params }),
       });
