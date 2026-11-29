@@ -244,7 +244,11 @@ budget for agent evidence or change automatic preview reads
   Creating a quote renders the complete selection on the first click while
   this exact read runs. The original client trace ID links provisional
   quote paint, source read, verified draft binding and confirmed paint.
-  Provisional paint does not indicate that the quote can be submitted.
+  A completed Codex commentary item with an exact native identity and a digest
+  of the complete text can be verified from the displayed projection. This path
+  reads no rollout. Missing or changed proof uses the exact-group worker
+  (ADR-HUB-583-chat-source-and-queue). Provisional paint alone does not indicate
+  that the quote can be submitted.
 Pages return at most 50 groups and 512 KiB. An oversized block fails visibly,
 without truncation. Exact provider/Thread/turn/item and duplicate-source checks
 remain mandatory.

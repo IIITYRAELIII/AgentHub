@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-tracker.mjs";
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
@@ -78,6 +79,15 @@ test("active quote native item provenance agrees across event rollout history an
     const historical=codexTurnActivityGroups({items:[item]})[0];
     assert.deepEqual([recorded.id,recorded.sourceItemId,recorded.reasoning],[group.id,group.sourceItemId,group.reasoning]);
     assert.deepEqual([historical.id,historical.sourceItemId,historical.reasoning],[group.id,group.sourceItemId,group.reasoning]);
+    assert.equal(group.completedCommentarySha256, undefined);
+    const digest = createHash("sha256").update(item.text).digest("hex");
+    const completed = (extra) => service.handle({ method: "item/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", item, ...extra } });
+    await completed({ agentHubHydrationReplay: true });
+    assert.equal(group.completedCommentarySha256, undefined);
+    await completed({});
+    assert.equal(group.completedCommentarySha256, digest);
+    assert.equal(codexTurnActivityGroups({ status: "completed", items: [item] })[0].completedCommentarySha256, digest);
     const recovered={};replaceRunActivityGroups(recovered,run.activityGroups); assert.equal(recovered.activityGroups[0].sourceItemId,'native-reasoning');
     const task={provider:'codex',threadId:'thread-1',projectRoot:temp};
     const filePath=path.join(temp,'task-sync.json');store=new LocalTaskSyncStore({filePath});await store.load();
@@ -85,6 +95,9 @@ test("active quote native item provenance agrees across event rollout history an
     store.close();store=new LocalTaskSyncStore({filePath});await store.load();
     assert.equal(store.history(task)[0].activityGroups[0].sourceItemId,'native-reasoning');
     assert.equal(store.history(task)[0].activityGroups[1].sourceItemId,item.id);
+    assert.equal(store.history(task)[0].activityGroups[1].completedCommentarySha256,digest);
+    replaceRunActivityGroups(run, [{ ...historical, reasoning: "Changed" }]);
+    assert.equal(run.activityGroups[0].completedCommentarySha256, undefined);
     const longId='native-'+ 'x'.repeat(220);
     const longItem={...item,id:longId}; const longRun={};
     const longGroup=upsertRunReasoningBlock(longRun,{id:longId,kind:'commentary',text:item.text});

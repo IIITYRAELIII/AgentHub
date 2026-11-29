@@ -157,6 +157,16 @@ function fixture({
   return { clientSelections, deferredInputs, events, registry, service, source, tracker };
 }
 
+test("a newer context reading below threshold skips the post-turn rollout check", async t => {
+  const state = fixture();
+  t.after(() => state.tracker.dispose());
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  state.service.latestContextUsage = () => ({ usedTokens: 74, modelContextWindow: 100 });
+  assert.deepEqual(await state.service.maintainAfterTurn(state.source), { compacted: false, beforePercent: 74 });
+  assert.equal(state.registry.isActive(state.source), false);
+  assert.equal(state.events.some(([event]) => ["turn-idle", "compact"].includes(event)), false);
+});
+
 test("provider-internal compaction is active without becoming a Hub-owned reservation", () => {
   const { service, source } = fixture({ externalCompacting: true });
   assert.equal(service.isActive(source), true);

@@ -96,11 +96,29 @@ export function codexTurnIdleFromJsonl(text, turnId) {
 
 export async function readCodexTurnIdle(rolloutPath, turnId, {
   readTail = readCodexRolloutTail,
+  statImpl = stat,
   maxBytes = DEFAULT_COMPACTION_TAIL_BYTES,
+  observation = null,
 } = {}) {
   const path = String(rolloutPath ?? "").trim();
   if (!path) return false;
-  return codexTurnIdleFromJsonl(await readTail(path, { maxBytes }), turnId);
+  if (!observation) return codexTurnIdleFromJsonl(await readTail(path, { maxBytes }), turnId);
+
+  assertCodexRolloutReadAllowed("readCodexTurnIdle");
+  const snapshot = async () => {
+    const file = await statImpl(path, { bigint: true });
+    return [path, turnId, maxBytes, file.dev, file.ino, file.birthtimeNs,
+      file.size, file.mtimeNs, file.ctimeNs].join("\0");
+  };
+  const before = await snapshot();
+  if (observation.snapshot === before) return observation.idle;
+
+  delete observation.snapshot;
+  const idle = codexTurnIdleFromJsonl(await readTail(path, { maxBytes }), turnId);
+  if (await snapshot() !== before) return false;
+  observation.snapshot = before;
+  observation.idle = idle;
+  return idle;
 }
 
 function parsedTimestamp(value) {

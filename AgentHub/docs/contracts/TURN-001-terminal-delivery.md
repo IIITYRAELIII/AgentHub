@@ -47,7 +47,10 @@ terminal.
 - Post-turn context idle checks bound awaited rollout discovery and observation
   by one deadline. If the check cannot establish inactivity before that deadline,
   no compaction is started; its reservation is released and the original queued
-  input is woken through normal admission checks. Late read completion cannot
+  input is woken through normal admission checks. The context threshold is
+  rechecked before idle observation. Only observations of the same unchanged
+  file snapshot may reuse parsed activity during one check
+  (ADR-HUB-583-chat-source-and-queue). Late read completion cannot
   resume the abandoned check or start provider work. A read timeout is not
   evidence that an already-started provider operation has finished.
 - A Codex `task_complete` event carrying an error is a failed terminal, not a

@@ -16,13 +16,14 @@ import {
   markProviderTurnEvent,
 } from "../../domain/task-runs.mjs";
 
-function upsertCommentaryBlock(dependencies, run, item, sourceItemId) {
+function upsertCommentaryBlock(dependencies, run, item, sourceItemId, nativeCompleted = false) {
   const block = {
     id: item.id,
     sourceItemId,
     kind: "commentary",
     text: codexAgentMessageSourceText(item),
   };
+  if (nativeCompleted) block.nativeCompleted = true;
   if (item.responseAnnotationTarget) block.responseAnnotationTarget = item.responseAnnotationTarget;
   dependencies.upsertReasoningBlock(run, block);
 }
@@ -370,7 +371,11 @@ export class CodexEventService {
       if (run) {
         const item = completeCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
         if (["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""))) {
-          upsertCommentaryBlock(d, run, item, params.item?.id ?? "");
+          const nativeCompleted = params.agentHubHydrationReplay !== true
+            && params.threadId === run.threadId && eventTurnId === run.turnId
+            && params.item?.type === "agentMessage" && typeof params.item.text === "string"
+            && Boolean(params.item.text.trim());
+          upsertCommentaryBlock(d, run, item, params.item?.id ?? "", nativeCompleted);
         }
         d.completeLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, true));

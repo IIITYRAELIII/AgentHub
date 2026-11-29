@@ -161,6 +161,12 @@ export class StreamContextMaintenanceService {
     let compactionId = null;
     try {
       const rotating = reservation.reason === "automatic-post-turn-rotation";
+      if (!rotating) {
+        const beforePercent = contextUsagePercent(this.latestContextUsage(run.threadId, run.provider));
+        if (beforePercent === null || beforePercent <= Number(this.autoCompactThreshold())) {
+          return { compacted: false, beforePercent };
+        }
+      }
       const idleOperationId = rotating ? this.#completedTurnCompaction(run)?.id : run.clientUserMessageId;
       const idleStage = rotating ? "context-rotation-idle-wait" : "context-compaction-idle-wait";
       if (await this.#traceStep(idleOperationId, idleStage, () => this.provider.waitForTurnIdle?.(run, run.turnId, {
@@ -211,8 +217,7 @@ export class StreamContextMaintenanceService {
         compactionId = null;
         return { compacted: true, rotated: true, deferredRotation: true, afterPercent, ...rotated };
       }
-      const before = this.latestContextUsage(run.threadId, run.provider);
-      const beforePercent = contextUsagePercent(before);
+      const beforePercent = contextUsagePercent(this.latestContextUsage(run.threadId, run.provider));
       if (beforePercent === null || beforePercent <= Number(this.autoCompactThreshold())) {
         return { compacted: false, beforePercent };
       }

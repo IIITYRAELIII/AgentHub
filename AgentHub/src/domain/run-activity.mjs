@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { normalizedResponseAnnotationItemId } from "./response-annotation-source.mjs";
 import { boundedTraceId } from "./codex-trace-budget.mjs";
 import { normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
@@ -46,7 +47,14 @@ function currentRunActivityGroup(run) {
   return group;
 }
 
-export function upsertRunReasoningBlock(run, { id, sourceItemId = id, kind = "reasoning", text = "", delta = "", responseAnnotationTarget } = {}) {
+export function completedCodexCommentarySha256(text, nativeItemId) {
+  if (!normalizedResponseAnnotationItemId(nativeItemId) || typeof text !== "string" || !text) return null;
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function upsertRunReasoningBlock(run, {
+  id, sourceItemId = id, kind = "reasoning", text = "", delta = "", responseAnnotationTarget, nativeCompleted = false,
+} = {}) {
   if (!run) return null;
   const groupId = `${kind === "commentary" ? "commentary" : "reasoning"}:${boundedTraceId(String(id ?? "current").trim() || "current")}`;
   const groups = runActivityGroups(run);
@@ -58,10 +66,19 @@ export function upsertRunReasoningBlock(run, { id, sourceItemId = id, kind = "re
     if (target) group.responseAnnotationTarget = target;
     groups.push(group);
   }
+  const previousReasoning = group.reasoning;
+  const previousItemId = group.sourceItemId;
   if (text) group.reasoning = String(text).trim();
   else if (delta) group.reasoning = `${group.reasoning}${String(delta)}`.slice(-40_000);
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);
   if (nativeItemId) group.sourceItemId = nativeItemId;
+  if (previousReasoning !== group.reasoning || previousItemId !== group.sourceItemId) {
+    delete group.completedCommentarySha256;
+  }
+  if (nativeCompleted && run.provider === "codex" && kind === "commentary") {
+    const digest = completedCodexCommentarySha256(group.reasoning, nativeItemId);
+    if (digest) group.completedCommentarySha256 = digest;
+  }
   run.currentActivityGroupId = groupId;
   trimRunActivityCollection(run, "activityGroups");
   return group;
@@ -81,7 +98,13 @@ export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
     if (items.length > 1 || previous.length > 1) return group;
     const captured = preferredResponseAnnotationTarget(previous[0]?.responseAnnotationTarget, items[0]?.responseAnnotationTarget);
     const target = preferredResponseAnnotationTarget(captured, group.responseAnnotationTarget);
-    return target ? { ...group, responseAnnotationTarget: target } : group;
+    const digest = group.completedCommentarySha256 ?? (previous[0]?.reasoning === group.reasoning
+      ? previous[0].completedCommentarySha256 : null);
+    return {
+      ...group,
+      ...(target ? { responseAnnotationTarget: target } : {}),
+      ...(digest ? { completedCommentarySha256: digest } : {}),
+    };
   });
 }
 
@@ -94,6 +117,7 @@ export function replaceRunActivityGroups(run, groups) {
     ...(normalizedResponseAnnotationItemId(group?.sourceItemId)
       ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
     reasoning: String(group?.reasoning ?? ""),
+    ...(group?.completedCommentarySha256 ? { completedCommentarySha256: group.completedCommentarySha256 } : {}),
     activities: (Array.isArray(group?.activities) ? group.activities : []).map((activity, activityIndex) => (
       normalizedRunActivity(activity, `group:${index}:activity:${activityIndex}`)
     )),
