@@ -1147,11 +1147,14 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             installer.selected_runtime_job_scope(base, node_handle)
 
     def test_scoped_stop_refusal_cannot_retire_or_replace_a_changed_host_during_recovery(self):
-        for mode, atomic_wait, change_after_attempt in (
-            ("force", False, False), ("wait", False, False),
-            ("wait", True, False), ("wait", True, True),
+        for mode, atomic_wait, change_after_attempt, trace_failure in (
+            ("force", False, False, None), ("wait", False, False, None),
+            ("wait", True, False, None), ("wait", True, True, None),
+            ("wait", True, False, "native"), ("wait", True, True, "native"),
+            ("wait", True, False, "settlement"),
         ):
-            with self.subTest(mode=mode, atomic_wait=atomic_wait, change_after_attempt=change_after_attempt), \
+            with self.subTest(mode=mode, atomic_wait=atomic_wait, change_after_attempt=change_after_attempt,
+                              trace_failure=trace_failure), \
                     tempfile.TemporaryDirectory() as temp:
                 base = Path(temp).resolve()
                 root, cache = base/"hub", base/"cache"
@@ -1218,6 +1221,18 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         "extract_verified": dict(return_value=dict(releaseId="new")),
                     }.items():
                         mocks.enter_context(patch.object(installer, name, **kwargs))
+                    if trace_failure:
+                        open_path = Path.open
+
+                        def open_with_failed_timing(path, *args, **kwargs):
+                            if path.name == "stop-timing.jsonl" and args == ("a",) and (
+                                trace_failure == "native" and installer.process_snapshot.called
+                                or trace_failure == "settlement" and "wait-failed" in calls
+                            ):
+                                raise PermissionError("Injected stop timing write failure")
+                            return open_path(path, *args, **kwargs)
+
+                        mocks.enter_context(patch.object(Path, "open", open_with_failed_timing))
                     mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=owner))
                     launch = mocks.enter_context(patch.object(installer.subprocess, "Popen"))
                     stop = mocks.enter_context(patch.object(installer, "stop_selected", wraps=installer.stop_selected))
@@ -1245,7 +1260,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 self.assertEqual(installer._read_record(cache/"failure.json")["effectsAdmitted"], not pre_stop_refusal)
                 samples = [json.loads(line) for line in (cache/"stop-timing.jsonl").read_text(encoding="utf-8").splitlines()]
                 retirement = [sample for sample in samples if sample["stage"] == "stop-selected"]
-                self.assertEqual([sample["nativeStopAttempted"] for sample in retirement], [change_after_attempt])
+                self.assertEqual([sample["nativeStopAttempted"] for sample in retirement],
+                                 [] if trace_failure == "native" else [change_after_attempt])
 
     def test_recovery_refuses_a_launch_address_for_a_host_discovered_only_at_retirement(self):
         with tempfile.TemporaryDirectory() as temp:

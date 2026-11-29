@@ -1289,8 +1289,11 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             metrics["snapshotMs"] += (time.monotonic()-before)*1000
     def emit(outcome):
         if trace:
-            trace(dict(stage="stop-selected", outcome=outcome, **metrics,
-                       elapsedMs=(time.monotonic()-started)*1000, retired=len(records)))
+            try:
+                trace(dict(stage="stop-selected", outcome=outcome, **metrics,
+                           elapsedMs=(time.monotonic()-started)*1000, retired=len(records)))
+            except Exception:
+                pass  # Timing must not replace the native retirement result.
     def native_failure(pid,handle,identity,error):
         if trace:
             trace(dict(stage="native-error",pid=pid,handle=int(handle),**identity,
@@ -1441,9 +1444,9 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                     records.append(dict(pid=pid,**identity,alreadyExited=True,afterNativeError=pending[pid].winerror))
             metrics["waitMs"] += (time.monotonic()-before)*1000
     except BaseException:
-        emit("failed")
         if scope is not None:
             scope["refusedBeforeNativeStop"] = not metrics["nativeStopAttempted"]
+        emit("failed")
         raise
     finally:
         if scope is None:
@@ -2071,8 +2074,11 @@ def autonomous_worker(request_file):
     def stage(name):
         print(time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())+" "+name,file=log,flush=True)
     def stop_trace(value):
-        with (cache/"stop-timing.jsonl").open("a",encoding="utf-8") as out:
-            out.write(json.dumps(dict(operationId=request["operationId"],**value))+"\n")
+        try:
+            with (cache/"stop-timing.jsonl").open("a",encoding="utf-8") as out:
+                out.write(json.dumps(dict(operationId=request["operationId"],**value))+"\n")
+        except OSError:
+            pass  # The operation and flushed stop-target capture own recovery.
     def stop_capture(value):
         with (cache/"stop-targets.jsonl").open("a",encoding="utf-8") as out:
             out.write(json.dumps(dict(operationId=request["operationId"],processes=value))+"\n")
