@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import childProcess, { execFileSync, fork, spawn } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { randomBytes, createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { OwnedNativeObjectStore, nativeObjectStorageDescriptor, ownedPackIndexContains } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
 import { mergeSelectedResults } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { inventoryNativeCapture } from "../../../src/infrastructure/filesystem/native-capture-inventory.mjs";
 import { measureNativeCaptureAllocation } from "../../../src/infrastructure/filesystem/sealed-native-capture.mjs";
+import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
 
 function gitAt(cwd, args, { input = null, stdoutFd = null } = {}) {
   return new Promise((resolve, reject) => {
@@ -116,6 +120,451 @@ test("a fresh consumer stops before its native pack when ownership changes", asy
   assert.equal(ready, true);
   assert.equal(startedPacks, 0);
   assert.deepEqual(await readdir(path.join(consumer, ".git", "objects", "pack")), []);
+});
+
+for (const replacement of ["pack file", "pack directory"]) {
+  test("consumer refuses a replaced " + replacement + " before durable success", async t => {
+    let repository, replacedPath, originalPath, replacementIdentity;
+    const f = await fixture(t, { async gitAt(cwd, args, options) {
+      const output = await gitAt(cwd, args, options);
+      if (cwd === repository && args.includes("fsck") && !replacedPath) {
+        const packDir = path.join(repository, ".git", "objects", "pack");
+        const names = await readdir(packDir);
+        replacedPath = replacement === "pack directory"
+          ? packDir : path.join(packDir, names.find(name => name.endsWith(".pack")));
+        originalPath = path.join(f.root, "retained-original");
+        await rename(replacedPath, originalPath);
+        if (replacement === "pack directory") {
+          await mkdir(replacedPath);
+          for (const name of names) await link(path.join(originalPath, name), path.join(replacedPath, name));
+        } else {
+          await writeFile(replacedPath, await readFile(originalPath));
+        }
+        replacementIdentity = (await lstat(replacedPath, { bigint: true })).ino;
+        assert.notEqual(replacementIdentity, (await lstat(originalPath, { bigint: true })).ino);
+      }
+      return output;
+    } });
+    repository = path.join(f.root, "consumer");
+    const identityHash = "e".repeat(64);
+    const input = { repository, sourceRoot: f.source, inputs: [f.result], identityHash };
+    await assert.rejects(f.objects.provision(input), /object links changed before completion/u);
+    const receipt = f.store.getReadonly("native-object-consumer:" + identityHash);
+    assert.notEqual(receipt.status, "succeeded");
+    await assert.rejects(f.objects.provision(input), /requires its original recovery/u);
+    assert.equal((await lstat(replacedPath, { bigint: true })).ino, replacementIdentity);
+    if (replacement === "pack file") assert.deepEqual(await readFile(replacedPath), await readFile(originalPath));
+  });
+}
+
+for (const change of ["external object store", "owner loss"]) {
+  test("consumer refuses " + change + " after waiting for SQLite", async t => {
+    const unblock = Promise.withResolvers();
+    const ownerLost = new Error("fixture owner changed in the SQLite queue");
+    let repository, alternates, queuedChange, lost = false;
+    const f = await fixture(t, {
+      assertCurrent: async () => { if (lost) throw ownerLost; },
+      async gitAt(cwd, args, options) {
+        const output = await gitAt(cwd, args, options);
+        if (cwd === repository && args.includes("fsck") && !queuedChange) {
+          const runMutation = f.store.runRestartMutation.bind(f.store);
+          queuedChange = runMutation(async () => {
+            await unblock.promise;
+            if (change === "owner loss") lost = true;
+            else await writeFile(alternates, alternateContents);
+          });
+          f.store.runRestartMutation = (...args) => {
+            f.store.runRestartMutation = runMutation;
+            const result = runMutation(...args);
+            unblock.resolve();
+            return result;
+          };
+        }
+        return output;
+      },
+    });
+    const alternateContents = path.join(f.source, ".git", "objects") + "\n";
+    repository = path.join(f.root, "consumer");
+    alternates = path.join(repository, ".git", "objects", "info", "alternates");
+    const identityHash = "d".repeat(64);
+    const input = { repository, sourceRoot: f.source, inputs: [f.result], identityHash };
+    try {
+      await assert.rejects(f.objects.provision(input), change === "owner loss"
+        ? error => error === ownerLost : /Native consumer cannot borrow objects/u);
+    } finally {
+      unblock.resolve();
+      await queuedChange;
+    }
+    assert.notEqual(f.store.getReadonly("native-object-consumer:" + identityHash).status, "succeeded");
+    if (change === "external object store") assert.equal(await readFile(alternates, "utf8"), alternateContents);
+    else assert.equal(lost, true);
+  });
+}
+
+test("Windows linked checkpoint keeps one physical proof through a short SQLite BUSY", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "consumer"), identityHash = "f".repeat(64);
+  const consumerId = "native-object-consumer:" + identityHash;
+  const packDir = path.join(repository, ".git", "objects", "pack");
+  const transition = f.store.transition.bind(f.store);
+  const timing = [], fences = [];
+  let attempts = 0, releaseWriter;
+  f.store.transition = (id, patch, options) => {
+    if (id === consumerId && patch.phase === "linked" && ++attempts === 1) {
+      const writer = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+      writer.exec("BEGIN IMMEDIATE");
+      releaseWriter = (async () => {
+        const file = (await readdir(packDir)).find(name => name.endsWith(".pack"));
+        assert.ok(file);
+        const sharingRefused = error => ["EPERM", "EACCES", "EBUSY"].includes(error.code);
+        await Promise.allSettled([
+          assert.rejects(rename(packDir, path.join(f.root, "moved-pack")), sharingRefused),
+          assert.rejects(rename(path.join(packDir, file), path.join(f.root, "moved-file")), sharingRefused),
+          assert.rejects(appendFile(path.join(packDir, file), "unowned write"), sharingRefused),
+          delay(170),
+        ]).then(settled => {
+          for (const result of settled) if (result.status === "rejected") throw result.reason;
+        });
+      })().finally(() => {
+        writer.exec("ROLLBACK");
+        writer.close();
+      });
+      releaseWriter.catch(() => {});
+    }
+    return transition(id, patch, options);
+  };
+  try {
+    const result = await withTaskOperationTiming({ operationId: "consumer-busy", record: event => {
+      if (event.stage === "native:object-link-fence" && event.phase === "end") fences.push(event.durationMs);
+      if (event.stage !== "native:object-link-readback") return;
+      timing.push(event);
+      if (event.phase === "start" && timing.length === 1) {
+        // Account for the observed slow physical readback without changing the actual Windows proof.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_100);
+      }
+    } }, () => f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash }));
+    assert.equal(result.operationId, consumerId);
+  } finally {
+    await releaseWriter?.catch(() => {});
+  }
+  await releaseWriter;
+  const linked = f.store.getReadonly(consumerId);
+  assert.equal(linked.status, "succeeded");
+  assert.equal(linked.phase, "linked");
+  assert.equal(linked.revision, 2);
+  assert.ok(attempts > 1);
+  assert.deepEqual(timing.map(e => e.phase), ["start", "end"]);
+  assert.ok(timing[1].durationMs >= 2_000);
+  assert.equal(fences.length, attempts);
+  await rename(packDir, path.join(f.root, "released-pack"));
+  console.log(JSON.stringify({ linkedAttempts: attempts, linkReadbacks: 1, readbackMs: timing[1].durationMs,
+    metadataChecks: fences.length, maxFenceMs: Math.max(...fences) }));
+});
+
+test("Windows linked pathname proof lets a competing SQLite writer finish", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "consumer"), identityHash = "9".repeat(64);
+  const packPrefix = f.root + path.sep;
+  const reached = path.join(f.root, "pathname-reached");
+  const release = path.join(f.root, "pathname-released");
+  const preload = path.join(f.root, "checkpoint-pathname-probe.cjs");
+  await writeFile(preload, `
+    const fs = require("node:fs");
+    const { syncBuiltinESMExports } = require("node:module");
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    let observed = false;
+    for (const name of ["openSync", "lstatSync"]) {
+      const original = fs[name];
+      fs[name] = function (file, ...args) {
+        if (!observed && typeof file === "string" && file.startsWith(${JSON.stringify(packPrefix)}) && file.endsWith(".pack")) {
+          observed = true;
+          fs.writeFileSync(${JSON.stringify(reached)}, name);
+          const deadline = Date.now() + 10_000;
+          while (!fs.existsSync(${JSON.stringify(release)})) {
+            if (Date.now() >= deadline) throw new Error("Checkpoint test did not release pathname");
+            Atomics.wait(wait, 0, 0, 10);
+          }
+        }
+        return original.call(this, file, ...args);
+      };
+    }
+    syncBuiltinESMExports();
+  `);
+  const forkOriginal = fork;
+  childProcess.fork = (file, args, options) => forkOriginal(file, args, file.endsWith("native-linked-checkpoint-worker.mjs")
+    ? { ...options, execArgv: [...options.execArgv, "--require", preload] } : options);
+  syncBuiltinESMExports();
+  const provision = f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash });
+  provision.catch(() => {});
+  let competitorError, observed;
+  try {
+    const deadline = Date.now() + 10_000;
+    while (!observed && Date.now() < deadline) {
+      observed = await readFile(reached, "utf8").catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (!observed) await delay(10);
+    }
+    assert.ok(observed, "the checkpoint worker reached the pathname proof");
+    const competitor = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+    try {
+      competitor.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE; CREATE TABLE competing_write (value); " +
+        "INSERT INTO competing_write VALUES (1); COMMIT;");
+    } catch (error) { competitorError = error; }
+    finally { competitor.close(); }
+  } finally {
+    await writeFile(release, "release");
+    childProcess.fork = forkOriginal;
+    syncBuiltinESMExports();
+    await provision;
+  }
+  assert.ifError(competitorError);
+  const reader = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"), { readOnly: true });
+  try { assert.equal(reader.prepare("SELECT value FROM competing_write").get().value, 1); }
+  finally { reader.close(); }
+  const linked = f.store.getReadonly("native-object-consumer:" + identityHash);
+  assert.equal(linked.status, "succeeded");
+  assert.equal(linked.revision, 2);
+});
+
+test("Windows linked rejects alternates installed after the pathname probe", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "consumer"), identityHash = "8".repeat(64);
+  const alternates = path.join(repository, ".git", "objects", "info", "alternates");
+  const preload = path.join(f.root, "checkpoint-alternates-probe.cjs");
+  const foreign = path.join(f.source, ".git", "objects") + "\n";
+  await writeFile(preload, `
+    const fs = require("node:fs");
+    const original = fs.lstatSync;
+    fs.lstatSync = function (file, ...args) {
+      const result = original.call(this, file, ...args);
+      if (file === ${JSON.stringify(alternates)} && result === undefined) {
+        fs.writeFileSync(file, ${JSON.stringify(foreign)}, { flag: "wx" });
+      }
+      return result;
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const forkOriginal = fork;
+  childProcess.fork = (file, args, options) => forkOriginal(file, args, file.endsWith("native-linked-checkpoint-worker.mjs")
+    ? { ...options, execArgv: [...options.execArgv, "--require", preload] } : options);
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash }),
+      /Native consumer alternates directory changed/u);
+  } finally {
+    childProcess.fork = forkOriginal;
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(alternates, "utf8"), foreign);
+  const linked = f.store.getReadonly("native-object-consumer:" + identityHash);
+  assert.equal(linked.status, "requested");
+  assert.equal(linked.revision, 1);
+});
+
+for (const change of ["external object store", "owner loss", "metadata drift"]) {
+  test("Windows linked retry rechecks " + change + " after SQLite BUSY", { skip: process.platform !== "win32" }, async t => {
+    const lostOwner = new Error("fixture owner changed after SQLite BUSY");
+    let lost = false;
+    const f = await fixture(t, { assertCurrent: async () => { if (lost) throw lostOwner; } });
+    const repository = path.join(f.root, "consumer"), identityHash = "e".repeat(64);
+    const consumerId = "native-object-consumer:" + identityHash;
+    const alternates = path.join(repository, ".git", "objects", "info", "alternates");
+    const transition = f.store.transition.bind(f.store);
+    let attempts = 0;
+    f.store.transition = async (id, patch, options) => {
+      if (id !== consumerId || patch.phase !== "linked" || ++attempts !== 1) return transition(id, patch, options);
+      const writer = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+      writer.exec("BEGIN IMMEDIATE");
+      try {
+        return await transition(id, patch, options);
+      } catch (error) {
+        assert.equal(error.errcode & 0xff, 5);
+        if (change === "owner loss") lost = true;
+        if (change === "external object store") await writeFile(alternates, path.join(f.source, ".git", "objects") + "\n");
+        if (change === "metadata drift") {
+          const sourcePack = path.join(repository, ".git", "objects", "pack");
+          const name = (await readdir(sourcePack)).find(name => name.endsWith(".pack"));
+          assert.ok(name);
+          await utimes(path.join(sourcePack, name), 1_700_000_000, 1_700_000_000);
+        }
+        throw error;
+      } finally {
+        writer.exec("ROLLBACK");
+        writer.close();
+      }
+    };
+    const expected = change === "owner loss" ? error => error === lostOwner : change === "metadata drift"
+      ? /Owned object links changed before completion/u : /Native consumer cannot borrow objects/u;
+    await assert.rejects(f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash }), expected);
+    const linked = f.store.getReadonly(consumerId);
+    assert.equal(linked.status, "requested");
+    assert.equal(linked.revision, 1);
+    assert.equal(attempts, change === "metadata drift" ? 2 : 1);
+    await rename(path.join(repository, ".git", "objects", "pack"), path.join(f.root, "released-pack"));
+  });
+}
+
+test("Windows linked checkpoint cannot commit after its native handle owner exits", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "consumer"), identityHash = "a".repeat(64);
+  const consumerId = "native-object-consumer:" + identityHash;
+  const forkOriginal = fork;
+  let helper, stopped = false;
+  childProcess.fork = (...args) => {
+    const child = forkOriginal(...args);
+    if (args[0]?.endsWith("native-linked-checkpoint-worker.mjs")) helper = child;
+    return child;
+  };
+  syncBuiltinESMExports();
+  const transition = f.store.transition.bind(f.store);
+  f.store.transition = (id, patch, options) => {
+    if (id === consumerId && patch.phase === "linked") {
+      assert.ok(helper?.pid);
+      execFileSync(path.join(process.env.SystemRoot, "System32", "taskkill.exe"),
+        ["/PID", String(helper.pid), "/F"], { windowsHide: true });
+      assert.equal(helper.exitCode, null, "Node has not processed the helper exit notification");
+      stopped = true;
+    }
+    return transition(id, patch, options);
+  };
+  try {
+    await assert.rejects(f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash }),
+      /Owned object links changed before completion/u);
+  } finally {
+    childProcess.fork = forkOriginal;
+    syncBuiltinESMExports();
+  }
+  assert.equal(stopped, true);
+  const operation = f.store.getReadonly(consumerId);
+  assert.equal(operation.status, "requested");
+  assert.equal(operation.revision, 1);
+  await rename(path.join(repository, ".git", "objects", "pack"), path.join(f.root, "released-pack"));
+});
+
+test("Windows linked CAS checks late timestamp changes on the same inode after SQLite BUSY", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "consumer"), identityHash = "b".repeat(64);
+  const consumerId = "native-object-consumer:" + identityHash;
+  const transition = f.store.transition.bind(f.store);
+  let attempts = 0;
+  f.store.transition = async (id, patch, options) => {
+    if (id !== consumerId || patch.phase !== "linked") return transition(id, patch, options);
+    if (++attempts === 1) {
+      const writer = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+      writer.exec("BEGIN IMMEDIATE");
+      try { return await transition(id, patch, options); }
+      catch (error) { assert.equal(error.errcode & 0xff, 5); throw error; }
+      finally { writer.exec("ROLLBACK"); writer.close(); }
+    }
+    const packDir = path.join(repository, ".git", "objects", "pack");
+    const donor = path.join(packDir, (await readdir(packDir)).find(name => name.endsWith(".pack")));
+    const before = await lstat(donor, { bigint: true });
+    await utimes(donor, 1_700_000_000, 1_700_000_000);
+    const after = await lstat(donor, { bigint: true });
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.size, before.size);
+    assert.notEqual(after.mtimeNs, before.mtimeNs);
+    assert.notEqual(after.ctimeNs, before.ctimeNs);
+    return transition(id, patch, options);
+  };
+  await assert.rejects(f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash }),
+    /Owned object links changed before completion/u);
+  assert.equal(attempts, 2);
+  const operation = f.store.getReadonly(consumerId);
+  assert.equal(operation.status, "requested");
+  assert.equal(operation.revision, 1);
+  await rename(path.join(repository, ".git", "objects", "pack"), path.join(f.root, "released-pack"));
+});
+
+for (const replaced of ["database", "wal"]) {
+  test(`Windows linked CAS refuses a different physical ${replaced} with the same original row`, {
+    skip: process.platform !== "win32",
+  }, async t => {
+    const f = await fixture(t);
+    const repository = path.join(f.root, "consumer"), identityHash = "c".repeat(64);
+    const consumerId = "native-object-consumer:" + identityHash;
+    const clone = path.join(f.root, "clone.sqlite");
+    const original = path.join(f.dataDir, "runtime.sqlite");
+    const transition = f.store.transition.bind(f.store);
+    let attempts = 0;
+    f.store.transition = (id, patch, options) => {
+      if (id !== consumerId || patch.phase !== "linked") return transition(id, patch, options);
+      return transition(id, patch, {
+        ...options,
+        async commitLinked(database, candidate) {
+          attempts += 1;
+          const source = new DatabaseSync(database, { readOnly: true });
+          try { source.prepare("VACUUM INTO ?").run(clone); } finally { source.close(); }
+          const reader = new DatabaseSync(clone);
+          try {
+            reader.exec("PRAGMA journal_mode = WAL;");
+            const row = reader.prepare("SELECT operation_json FROM maintenance_operations WHERE operation_id=?").get(id);
+            assert.equal(row.operation_json, candidate.current);
+            const physical = await lstat(clone, { bigint: true });
+            assert.notEqual(physical.ino, (await lstat(original, { bigint: true })).ino);
+            if (replaced === "database") return await options.commitLinked(clone, candidate);
+            const wal = await lstat(clone + "-wal", { bigint: true });
+            assert.notEqual(wal.ino, (await lstat(original + "-wal", { bigint: true })).ino);
+            const files = [...candidate.files];
+            files[1] = { dev: String(wal.dev), ino: String(wal.ino), birthtimeNs: String(wal.birthtimeNs) };
+            return await options.commitLinked(database, { ...candidate, files });
+          } finally { reader.close(); }
+        },
+      });
+    };
+    await assert.rejects(f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash }),
+      { code: "NATIVE_OBJECT_STORAGE_UNPROVEN" });
+    assert.equal(attempts, 1);
+    const readStatus = databasePath => {
+      const database = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        const row = database.prepare("SELECT status,revision FROM maintenance_operations WHERE operation_id=?").get(consumerId);
+        return [row.status, row.revision];
+      } finally { database.close(); }
+    };
+    assert.deepEqual(readStatus(clone), ["requested", 1]);
+    assert.deepEqual(readStatus(original), ["requested", 1]);
+  });
+}
+
+test("Windows linked readback confirms the original WAL after a lost commit response", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "consumer"), identityHash = "d".repeat(64);
+  const consumerId = "native-object-consumer:" + identityHash;
+  const transition = f.store.transition.bind(f.store);
+  let commits = 0;
+  f.store.transition = (id, patch, options) => {
+    if (id !== consumerId || patch.phase !== "linked") return transition(id, patch, options);
+    return transition(id, patch, {
+      ...options,
+      async commitLinked(database, candidate) {
+        assert.equal(await options.commitLinked(database, candidate), true);
+        commits += 1;
+        throw Object.assign(new Error("fixture lost native reply"), { code: "NATIVE_OBJECT_STORAGE_UNPROVEN" });
+      },
+    });
+  };
+  const result = await f.objects.provision({ sourceRoot: f.source, repository, inputs: [f.result], identityHash });
+  assert.equal(result.operationId, consumerId);
+  assert.equal(commits, 1);
+  const current = f.store.getReadonly(consumerId);
+  assert.equal(current.phase, "linked");
+  assert.equal(current.status, "succeeded");
+  assert.equal(current.revision, 2);
 });
 
 test("two native consumers own one exact pack each and retain independent metadata and history", async t => {

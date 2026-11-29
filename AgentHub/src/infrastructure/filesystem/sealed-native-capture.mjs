@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { trustedWindowsPowerShellPath } from "../process/system-boot-identity.mjs";
 import { executeScopedCaptureRetirement, withSealedRuntimeExecutor } from "./sealed-runtime-executor.mjs";
 import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
+import { nativeLinkedCheckpointWorkerPath } from "./native-linked-checkpoint-worker.mjs";
 const source = fileURLToPath(new URL("./sealed-native-capture.cs", import.meta.url));
 function run(mode, input) {
   if (process.platform !== "win32") return Promise.reject(new Error("native-capture-platform-unavailable"));
@@ -60,6 +61,61 @@ export function measureNativeCaptureAllocation(roots) {
   if (!Array.isArray(roots) || !roots.length || roots.some(r => !path.isAbsolute(r))) throw new TypeError("Exact selected roots required");
   return run("measure", { roots: JSON.stringify(roots) });
 }
+function refusedLink() {
+  return Object.assign(new Error("Owned object links changed before completion"), {
+    code: "NATIVE_OBJECT_STORAGE_UNPROVEN",
+  });
+}
+
+export async function acquireNativeObjectLinks(inventory) {
+  // Node 22 builds that still gate node:sqlite need this flag in the fork.
+  const execArgv = process.allowedNodeEnvironmentFlags.has("--experimental-sqlite") ? ["--experimental-sqlite"] : [];
+  const child = fork(nativeLinkedCheckpointWorkerPath, [],
+    { execArgv, windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
+      env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP } });
+  const joined = Promise.withResolvers();
+  let pending;
+  child.on("error", () => {
+    pending?.reject(refusedLink());
+    if (!child.pid) joined.resolve();
+  });
+  child.once("exit", () => {
+    pending?.reject(refusedLink());
+    joined.resolve();
+  });
+  child.on("message", message => {
+    if (message.error) pending?.reject(Object.assign(new Error(message.error.message), message.error));
+    else pending?.resolve(message.result);
+  });
+  const release = async () => {
+    if (child.connected) child.disconnect();
+    await joined.promise;
+  };
+  const request = async input => {
+    if (pending || !child.connected) throw refusedLink();
+    const active = pending = Promise.withResolvers();
+    try {
+      child.send(input, error => { if (error) active.reject(refusedLink()); });
+      return await active.promise;
+    }
+    finally { pending = null; }
+  };
+  try {
+    if (await request({ inventory, ownerPid: process.pid }) !== "held") throw refusedLink();
+    return {
+      async commitLinked(database, alternates, transition) {
+        const result = await request({ database, alternates, transition });
+        if (typeof result !== "boolean") throw refusedLink();
+        return result;
+      },
+      release,
+    };
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
 export async function unlinkOwnedNativeObjectAlias(file, identity) {
   if (!path.isAbsolute(file) || !/^[a-f0-9]{64}$/u.test(identity?.sha256)) throw new TypeError("Exact immutable object alias required");
   const result = await run("alias", { path: file, identity: JSON.stringify(identity) });
