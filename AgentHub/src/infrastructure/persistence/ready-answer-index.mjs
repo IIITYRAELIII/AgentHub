@@ -1,6 +1,18 @@
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { isInterstreamOnlyTurn, sameInterstreamOrigin, trustedAuditedInterstreamBodyDetails, trustedInterstreamMessageDetails } from "../../domain/interstream-message.mjs";
 
+// WITHOUT ROWID primary keys here contain the message and terminal payload.
+// Snapshot queries only need pending membership and the current revision.
+export function configureTerminalReadIndexes(database) {
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS terminal_current_revision
+      ON provider_turn_terminals(provider,thread_id,turn_id,terminal_revision);
+    CREATE INDEX IF NOT EXISTS terminal_pending_read_keys
+      ON provider_turn_terminal_outbox(provider,thread_id,state,turn_id,terminal_revision)
+      WHERE state IN ('pending','projecting');
+  `);
+}
+
 // Scalar projection of a committed terminal. Written in the terminal transaction.
 export function configureReadyAnswers(database) {
   database.exec(`
@@ -8,6 +20,11 @@ export function configureReadyAnswers(database) {
       provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
       revision INTEGER NOT NULL, completed_ms INTEGER NOT NULL, interstream INTEGER NOT NULL,
       PRIMARY KEY (provider, thread_id, turn_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS pending_ready_answer (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      completed_ms INTEGER, interstream INTEGER, prefix TEXT,
+      PRIMARY KEY (provider, thread_id, turn_id, revision)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS ready_answer_revision (
       singleton INTEGER PRIMARY KEY CHECK (singleton=1), revision INTEGER NOT NULL
@@ -113,6 +130,11 @@ export function indexReadyAnswer(database, key, lastMessage, payload, { newRevis
         WHERE revision != excluded.revision OR completed_ms != excluded.completed_ms
           OR interstream != excluded.interstream`).run(...args, key.terminalRevision, fields.completed_ms, fields.interstream)
     : database.prepare("DELETE FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?").run(...args);
+  if (newRevision && !fields) {
+    database.prepare(`INSERT OR REPLACE INTO pending_ready_answer
+      (provider,thread_id,turn_id,revision,completed_ms,interstream,prefix)
+      VALUES (?,?,?,?,NULL,NULL,NULL)`).run(...args, key.terminalRevision);
+  }
   // A correction can also withdraw a pre-index answer still held by the saved projection.
   if (result.changes || (newRevision && key.terminalRevision > 1 && !fields)) {
     database.prepare("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1").run();

@@ -1,5 +1,5 @@
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
-import { configureReadyAnswers, readyAnswerFields } from "./ready-answer-index.mjs";
+import { configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { performance } from "node:perf_hooks";
@@ -114,6 +114,9 @@ export class TaskReadStateStore {
         database.exec("BEGIN IMMEDIATE");
         transaction = true;
         configureReadyAnswers(database);
+        if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='provider_turn_terminal_outbox'").get()) {
+          configureTerminalReadIndexes(database);
+        }
         database.exec(`
           CREATE TABLE IF NOT EXISTS task_read_state (
             account_id TEXT NOT NULL,
@@ -162,7 +165,7 @@ export class TaskReadStateStore {
 
   supersedes({ provider, threadId, turnId, revision }) {
     if (!this.#terminalRevision && !this.#hasTerminalStore()) return false;
-    this.#terminalRevision ??= this.#database.prepare(`SELECT terminal_revision FROM provider_turn_terminals
+    this.#terminalRevision ??= this.#database.prepare(`SELECT terminal_revision FROM provider_turn_terminals INDEXED BY terminal_current_revision
       WHERE provider=? AND thread_id=? AND turn_id=?`);
     return this.#terminalRevision.get(provider, threadId, turnId)?.terminal_revision > revision;
   }
@@ -198,12 +201,22 @@ export class TaskReadStateStore {
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
       statement = this.#readyWithPending = this.#database.prepare(`${indexed}
+        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
+        FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys
+          ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
+        JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
+        WHERE p.provider=$provider AND p.thread_id=$threadId AND p.completed_ms IS NOT NULL
+          AND o.state IN ('pending','projecting')
+          AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=p.provider
+            AND i.thread_id=p.thread_id AND i.turn_id=p.turn_id)
         UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json
-        FROM provider_turn_terminal_outbox AS o JOIN provider_turn_terminals AS t
+        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys JOIN provider_turn_terminals AS t
           USING(provider, thread_id, turn_id, terminal_revision)
-        LEFT JOIN ready_answer_index AS i USING(provider, thread_id, turn_id)
         WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
-          AND i.turn_id IS NULL`);
+          AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
+            AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)
+          AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
+            AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)`);
     }
     statement ??= this.#readyStatement ??= this.#database.prepare(indexed);
     const rows = statement.all({ provider, threadId, at: cursor?.answerAtMs ?? 0,
