@@ -52,7 +52,7 @@ async function ensureRetainedSourceHistory({ git, readSource, sourceRoot, source
   const { commit, tree } = source;
   const present = String(await git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], { input: `${commit}\n` }));
   if (present === `${commit} commit`) {
-    const graph = String(await git(["rev-list", "--objects", "--missing=print", commit]));
+    const graph = String(await git(["rev-list", "--objects", "--missing=print", "--quiet", commit]));
     if (!graph.split(/\r?\n/u).some(line => line.startsWith("?"))) return;
   } else if (present !== `${commit} missing`) reject("consumer source object identity changed");
 
@@ -67,7 +67,7 @@ async function ensureRetainedSourceHistory({ git, readSource, sourceRoot, source
     await git(["bundle", "unbundle", bundle]);
     if (await git(["rev-parse", `${commit}^{commit}`]) !== commit
         || await git(["rev-parse", `${commit}^{tree}`]) !== tree
-        || String(await git(["rev-list", "--objects", "--missing=print", commit]))
+        || String(await git(["rev-list", "--objects", "--missing=print", "--quiet", commit]))
           .split(/\r?\n/u).some(line => line.startsWith("?"))) reject("imported source graph changed");
     await assertRetainedSourceCheckout(readSource, sourceRoot, source);
     const [named, directory] = await Promise.all([lstat(bundle, { bigint: true }), lstat(root, { bigint: true })]);

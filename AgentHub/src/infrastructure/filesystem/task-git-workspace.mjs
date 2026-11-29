@@ -681,6 +681,7 @@ async function assertNoTaskChangelogChanges(root) {
 
 const staleOrdinaryTestStage = Symbol("stale ordinary Test stage");
 const ordinaryTestPreparation = Symbol("ordinary Test preparation");
+const ordinaryTestSnapshot = Symbol("ordinary Test snapshot");
 const ordinaryTestCutover = Symbol("ordinary Test cutover");
 
 export class TaskGitWorkspaceService {
@@ -1623,7 +1624,7 @@ export class TaskGitWorkspaceService {
     }
 
     await this.#assertTaskReleaseWait(taskId, root);
-    const snapshot = await this.snapshotOwned(params);
+    const snapshot = await this.snapshotOwned({ ...params, [ordinaryTestSnapshot]: true });
     if (!snapshot.changedFiles.length) return finish(snapshot);
     const file = this.#nativeIntegrationFile(taskId, root, operationId);
     let recorded = false;
@@ -3753,31 +3754,61 @@ export class TaskGitWorkspaceService {
     return this.withTaskLock(params.taskId, (lease) => this.snapshotOwned({ ...params, lease }));
   }
 
-  async snapshotOwned({ taskId, taskNumber = null, projectRoot, turnId = null, summary = "", lease = null } = {}) {
-    return measureTaskOperation("snapshot", () => this.#snapshotOwned({ taskId, taskNumber, projectRoot, turnId, summary, lease }));
+  async snapshotOwned({ taskId, taskNumber = null, projectRoot, turnId = null, summary = "", lease = null,
+    [ordinaryTestSnapshot]: ordinary = false } = {}) {
+    return measureTaskOperation("snapshot", () => this.#snapshotOwned({ taskId, taskNumber, projectRoot, turnId, summary, lease, ordinary }));
   }
 
-  async #snapshotOwned({ taskId, taskNumber, projectRoot, turnId, summary, lease }) {
+  async #readPreparedTestTask({ taskId, taskNumber, projectRoot, repoRoot, lease }) {
+    const id = normalizedTaskId(taskId);
+    if (this.#claimNamespace(id)) return null;
+    const repoKey = taskRepositoryKey(repoRoot);
+    const branch = taskBranchName(id, repoRoot, taskNumber);
+    const taskRoot = canonicalPath(path.join(this.taskWorktreesRoot, id, repoKey));
+    const registered = await worktreeForBranch(repoRoot, branch);
+    if (!registered || !samePath(registered, taskRoot)) return null;
+    const selection = taskSparseCheckoutSelection(await worktreeRoot(projectRoot), projectRoot);
+    const scopedRoot = canonicalPath(path.resolve(taskRoot, selection.relativePath));
+    if (!pathInside(taskRoot, scopedRoot)) return null;
+    const git = (args) => this.#runOwned(args, { cwd: taskRoot, lease });
+    const dirty = await git(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+    if (dirty) return null;
+    const baseRef = this.#custodyBaseRef(id, repoKey);
+    const [baseCommit, currentBranch, patterns, cone, mergePath, changelogs] = await Promise.all([
+      gitMaybe(["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: repoRoot }),
+      gitMaybe(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: taskRoot }),
+      gitMaybe(["sparse-checkout", "list"], { cwd: taskRoot }),
+      gitMaybe(["config", "--bool", "core.sparseCheckoutCone"], { cwd: taskRoot }),
+      runGit(["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"], { cwd: taskRoot }),
+      runGit(["ls-files", "-z", "--", ":(glob)**/CHANGELOG.md"], { cwd: taskRoot }),
+    ]);
+    if (!baseCommit || currentBranch !== branch || patterns !== selection.patterns.join("\n")
+        || cone !== String(selection.cone)
+        || await lstat(mergePath).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; })) {
+      return null;
+    }
+    const materialized = await Promise.all(changelogs.split("\0").filter(Boolean).map(name =>
+      access(path.resolve(taskRoot, name)).then(() => true, () => false)));
+    if (materialized.some(Boolean)) return null;
+    await lease.assertOwned();
+    return { taskRoot, workspace: {
+      taskId: id, repositoryRoot: repoRoot, projectRoot: scopedRoot, branch, baseRef, baseCommit,
+      gitBaseline: { repoRoot, tree: baseCommit },
+    } };
+  }
+
+  async #snapshotOwned({ taskId, taskNumber, projectRoot, turnId, summary, lease, ordinary }) {
     this.#assertAvailable("snapshotOwned");
     await requiredGuardLease(lease).assertOwned();
     await this.#assertNoProcessTreeGuard(taskId);
     const repoRoot = this.#claimNamespace(normalizedTaskId(taskId))?.source.repositoryRoot ?? await repositoryRoot(projectRoot);
-    return this.#withClearDevLock(repoRoot, lease, async (ownedLease) => {
-      const workspace = await this.prepareOwned({ taskId, taskNumber, projectRoot, lease: ownedLease });
-      const taskRoot = await worktreeRoot(workspace.projectRoot);
-      const suffix = String(turnId ?? "").trim() || randomUUID();
-      await commitDirtyWorktree(
-        taskRoot,
-        `task(${workspace.taskId.slice(0, 8)}): ${String(summary ?? "").trim() || `snapshot ${suffix}`}`,
-        { lease: ownedLease },
-      );
-      const headCommit = await this.#runOwned(["rev-parse", "HEAD^{commit}"], {
-        cwd: taskRoot, lease: ownedLease,
-      });
+    const prepare = owner => this.prepareOwned({ taskId, taskNumber, projectRoot, lease: owner });
+    const capture = async (workspace, taskRoot, owner) => {
+      const headCommit = await this.#runOwned(["rev-parse", "HEAD^{commit}"], { cwd: taskRoot, lease: owner });
       const diff = await this.#runOwned([
         "-c", "core.quotePath=false",
         "diff", "--name-status", "--find-renames", workspace.baseCommit, headCommit, "--",
-      ], { cwd: taskRoot, lease: ownedLease });
+      ], { cwd: taskRoot, lease: owner });
       return {
         ...workspace,
         headCommit,
@@ -3785,6 +3816,22 @@ export class TaskGitWorkspaceService {
         resultSnapshot: { repoRoot: workspace.repositoryRoot, tree: headCommit,
           ...(workspace.custodyEpoch ? { custodyEpoch: workspace.custodyEpoch } : {}) },
       };
+    };
+    if (ordinary) {
+      const reader = { ...lease, guardScope: "task" };
+      const prepared = await this.#readPreparedTestTask({ taskId, taskNumber, projectRoot, repoRoot, lease: reader });
+      if (prepared) return capture(prepared.workspace, prepared.taskRoot, reader);
+    }
+    return this.#withClearDevLock(repoRoot, lease, async (ownedLease) => {
+      const workspace = await prepare(ownedLease);
+      const taskRoot = await worktreeRoot(workspace.projectRoot);
+      const suffix = String(turnId ?? "").trim() || randomUUID();
+      await commitDirtyWorktree(
+        taskRoot,
+        `task(${workspace.taskId.slice(0, 8)}): ${String(summary ?? "").trim() || `snapshot ${suffix}`}`,
+        { lease: ownedLease },
+      );
+      return capture(workspace, taskRoot, ownedLease);
     });
   }
 
