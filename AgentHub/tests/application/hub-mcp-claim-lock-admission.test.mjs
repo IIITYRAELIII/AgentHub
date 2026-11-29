@@ -181,10 +181,14 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   } }), /evidence differs/u);
   const nestedLock = path.join(retained.root, "node_modules/.package-lock.json");
   const nestedLockBytes = await readFile(nestedLock);
+  const untouchedPackageFile = path.join(retained.root, "node_modules", dependencyPackage.name, "index.js");
+  const writableModes = async () => Promise.all([nestedLock, untouchedPackageFile].map(async file => (await lstat(file)).mode & 0o222));
+  const beforeRejection = await writableModes();
+  assert.ok(beforeRejection.every(Boolean));
   await writeFile(nestedLock, "tampered");
   await assert.rejects(recover({ ...request, request_id: "changed-installed-lock" }), /installation evidence differs/u);
   await assert.rejects(access(proofFile), { code: "ENOENT" });
-  chmodSync(nestedLock, 0o644);
+  assert.deepEqual(await writableModes(), beforeRejection);
   await writeFile(nestedLock, nestedLockBytes);
 
   for (const trigger of ["start", "end"]) {
@@ -241,7 +245,7 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
           writeFileSync(file, drift);
         }
       },
-    }, () => recover({ ...request, request_id: requestId })), /evidence changed at publication/u);
+    }, () => recover({ ...request, request_id: requestId })), /evidence changed (before sealing|at publication)/u);
     assert.equal(completedGraphs, 1);
     assert.deepEqual(await readFile(file), drift);
     await assert.rejects(access(proofFile), { code: "ENOENT" });

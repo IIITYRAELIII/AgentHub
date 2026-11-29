@@ -404,8 +404,9 @@ and bounded inventory. The intent and marker must originate within the
 original Claim's lifetime. For an unpublished input, one bounded inventory
 records file and directory observations for publication. The installed lock
 and package manifests read by graph validation also supply their inventory
-hashes. Already read-only files keep their modes and timestamps. Files
-requiring sealing are made read-only before their bytes are hashed.
+hashes. The installed lock and graph are validated before any mode change.
+Already read-only files keep their modes and timestamps. Writable files are
+sealed through their open descriptors and retain their verified byte hashes.
 After graph validation and the ownership fence, the no-replace publication
 checks exact directory membership, file identity and link targets against
 the bounded inventory, along with the retained evidence and staged proof.
