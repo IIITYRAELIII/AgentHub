@@ -2831,9 +2831,10 @@ export class LocalTaskSyncStore {
   async readHistoryPage(references, options = {}) {
     const { timing } = options;
     const database = this.#database;
-    const localRevision = this.#revision;
-    const externalVersion = database?.prepare("PRAGMA data_version");
-    const versionBeforeRead = externalVersion?.get().data_version;
+    const readChanges = database?.prepare(
+      "SELECT total_changes() AS local_changes, data_version AS external_version FROM pragma_data_version",
+    );
+    const before = readChanges?.get();
     const read = () => this.historyPage(references, options);
     const page = timing ? timing.sync("history-sqlite-page", read) : read();
     const candidates = page.items.filter(({ turn }) => (
@@ -2846,10 +2847,12 @@ export class LocalTaskSyncStore {
     )), { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:page-terminal-recovery" });
     if (timing) await timing.measure("history-terminal-identity-repair", repair);
     else await repair();
-    // The transaction revision covers this writer, and data_version covers
-    // commits by other connections while recovery was waiting or running.
-    if (this.#database === database && this.#revision === localRevision
-      && externalVersion.get().data_version === versionBeforeRead) return page;
+    // SQLite counts writes on this connection even outside #transaction.
+    // data_version covers commits by other connections while recovery waits.
+    if (this.#database === database) {
+      const after = readChanges.get();
+      if (after.local_changes === before.local_changes && after.external_version === before.external_version) return page;
+    }
     return timing ? timing.sync("history-sqlite-reread", read) : read();
   }
 

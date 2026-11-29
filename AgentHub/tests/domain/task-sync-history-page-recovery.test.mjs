@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
+import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
 
 const task = { provider: "codex", threadId: "old-page-thread", title: "Old history" };
 
@@ -238,6 +240,34 @@ test("history rereads after the same store writes during a no-op repair", async 
   const page = await f.store.readHistoryPage([task], { limit: 1, timing });
   assert.ok(stages.includes("history-sqlite-reread"));
   assert.equal(page.items[0].turn.id, "new-turn");
+});
+
+test("history rereads after same-connection chat totals backfill during a no-op repair", async (t) => {
+  const original = legacyTurn("backfill");
+  const f = await fixture(t, [[task, [original]]], []);
+  const observer = new DatabaseSync(f.options.databaseFile);
+  try {
+    observer.prepare("DELETE FROM chat_thread_totals WHERE provider = ? AND thread_id = ?")
+      .run(task.provider, task.threadId);
+    const totals = observer.prepare("SELECT turns FROM chat_thread_totals WHERE provider = ? AND thread_id = ?");
+    const count = () => totals.get(task.provider, task.threadId)?.turns ?? null;
+    assert.equal(count(), null);
+    const stages = [];
+    const revision = f.store.revision;
+    const timing = {
+      sync(stage, run) { stages.push(stage); return run(); },
+      async measure(stage, run) {
+        assert.equal(await run(), 0);
+        for (let i = 0; i < 30 && count() == null; i += 1) await nextTurn();
+        assert.equal(count(), 1);
+        assert.equal(f.store.revision, revision);
+      },
+    };
+    const page = await f.store.readHistoryPage([task], { ...CHAT_HISTORY_VISIBILITY, limit: 1, timing });
+    assert.equal(page.items[0].turn.id, original.id);
+    assert.ok(stages.includes("history-fallback-query"));
+    assert.ok(stages.includes("history-sqlite-reread"));
+  } finally { observer.close(); }
 });
 
 test("terminal recovery preserves accepted attachments and repairs the prior recovery version once", async (t) => {
