@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { codexAssistantResponseProjection } from "../domain/codex-response-annotation.mjs";
 import { receiptUserDisplay } from "../domain/user-message-display.mjs";
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
@@ -39,23 +40,31 @@ export class ManagedRunHistoryService {
     if (!run?.threadId || !turnId) return;
     // Служебная свёртка контекста Claude не является ходом разговора.
     if (isClaudeCompactionRun(run)) return;
+    const traceStartedAt = !active && run.clientUserMessageId && this.commandTrace?.recordBestEffort
+      ? performance.now() : null;
+    const transport = traceStartedAt === null ? null
+      : String(run.clientSource ?? "server-runtime").trim().toLowerCase() || "server-runtime";
+    let outcome = "failed";
+    let resolvedTerminalRevision = terminalRevision;
+    let prepareMs = null;
+    let writeTiming = null;
     try {
-      const committedTerminal = await this.terminalCommits?.get({
-        provider: run.provider,
-        threadId: run.threadId,
-        turnId,
-      });
-      if (active && committedTerminal) {
+      const identity = { provider: run.provider, threadId: run.threadId, turnId };
+      const committedRevision = typeof this.terminalCommits?.getRevision === "function"
+        ? await this.terminalCommits.getRevision(identity)
+        : (await this.terminalCommits?.get(identity))?.terminalRevision;
+      if (active && committedRevision != null) {
         return {
           absorbed: true,
-          terminalRevision: committedTerminal.terminalRevision,
+          terminalRevision: committedRevision,
         };
       }
-      if (terminalRevision && committedTerminal && terminalRevision < committedTerminal.terminalRevision) {
-        return { absorbed: true, terminalRevision: committedTerminal.terminalRevision };
+      if (terminalRevision && committedRevision != null && terminalRevision < committedRevision) {
+        outcome = "absorbed";
+        return { absorbed: true, terminalRevision: committedRevision };
       }
-      const resolvedTerminalRevision = Number(terminalRevision)
-        || Number(committedTerminal?.terminalRevision)
+      resolvedTerminalRevision = Number(terminalRevision)
+        || Number(committedRevision)
         || null;
       const activityAtMs = this.nowMs();
       const exactCompletionMs = Date.parse(String(completedAt ?? ""));
@@ -139,7 +148,7 @@ export class ManagedRunHistoryService {
           current.messages = messages;
         }
       }
-      await this.taskSyncStore.recordHistory(run, history, {
+      const snapshot = {
         active,
         turnId: active ? turnId : null,
         activityAtMs,
@@ -147,8 +156,18 @@ export class ManagedRunHistoryService {
         answer: projection.text.trim(),
         executionOwner: active ? this.hubExecutionOwner : null,
         ...(resolvedTerminalRevision ? { terminalRevision: resolvedTerminalRevision } : {}),
-      });
-      await this.taskSyncStore.save();
+      };
+      if (traceStartedAt !== null) {
+        prepareMs = performance.now() - traceStartedAt;
+        await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, {
+          onTiming: (timing) => { writeTiming = timing; },
+        });
+      } else {
+        await this.taskSyncStore.recordHistory(run, history, snapshot);
+      }
+      // Terminal delivery waits for its own committed write. The save fence
+      // also waits for later, unrelated mutations to the same store.
+      if (active) await this.taskSyncStore.save();
       if (!active && telemetry && this.telemetryStore?.upsert) {
         // The canonical history already retains telemetry. Its optional query
         // index cannot hold terminal delivery or invalidate committed history.
@@ -157,7 +176,6 @@ export class ManagedRunHistoryService {
         });
       }
       if (!active && run.clientUserMessageId) {
-        const transport = String(run.clientSource ?? "server-runtime").trim().toLowerCase() || "server-runtime";
         for (const [stage, observedAtMs] of [
           ["first-event", telemetry?.firstEventAtMs],
           ["first-content", telemetry?.firstContentAtMs],
@@ -181,6 +199,7 @@ export class ManagedRunHistoryService {
           metadata: { provider: run.provider, threadId: run.threadId, turnId, terminalRevision: resolvedTerminalRevision },
         });
       }
+      outcome = "succeeded";
       return {
         absorbed: false,
         terminalRevision: resolvedTerminalRevision,
@@ -188,6 +207,34 @@ export class ManagedRunHistoryService {
     } catch (error) {
       this.logger.error(`Cannot persist managed task history ${run.threadId}:`, error.message);
       return { absorbed: false, failed: true, error: error.message };
+    } finally {
+      if (traceStartedAt !== null && outcome !== "absorbed") {
+        const finishedAt = performance.now();
+        try {
+          this.commandTrace.recordBestEffort({
+            commandId: run.clientUserMessageId,
+            stage: "terminal-history-phases",
+            outcome,
+            transport,
+            monotonicDurationMs: finishedAt - traceStartedAt,
+            queueDepth: writeTiming?.queueDepth,
+            sqliteBusyWaitMs: writeTiming?.contentionWaitMs,
+            metadata: {
+              provider: run.provider, threadId: run.threadId, turnId,
+              terminalRevision: resolvedTerminalRevision,
+              prepareMs: prepareMs ?? finishedAt - traceStartedAt,
+              ...(writeTiming ? {
+                captureMs: writeTiming.captureMs,
+                queueWaitMs: writeTiming.queueWaitMs,
+                storeWorkOutsideTransactionMs: Math.max(0, writeTiming.persistenceMs - writeTiming.transactionMs),
+                transactionMs: writeTiming.transactionMs,
+                attempts: writeTiming.attempts,
+              } : {}),
+              ...(writeTiming?.committedAt != null ? { postCommitMs: finishedAt - writeTiming.committedAt } : {}),
+            },
+          });
+        } catch { /* Diagnostic failure cannot replace the history result. */ }
+      }
     }
   }
 }
