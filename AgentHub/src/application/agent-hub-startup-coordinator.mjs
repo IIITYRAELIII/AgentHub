@@ -56,6 +56,7 @@ export class AgentHubStartupCoordinator {
   #notificationRecovery = null;
   #titleRecovery = null;
   #titleAbort = null;
+  #wakeTitlesOnResume = null;
   #providerInitializeObserved = false;
   #providerUpdatePending = false;
 
@@ -442,6 +443,7 @@ export class AgentHubStartupCoordinator {
       startupTraceId: this.startupTraceId, signal,
       titleRecoveryOwner: {
         currentSignal: () => this.#titleAbort?.signal ?? signal,
+        onResume: wake => { this.#wakeTitlesOnResume = wake; },
         resume: () => this.resumeTitleRecovery(),
         track: work => { this.#titleRecovery = work; },
       },
@@ -449,7 +451,11 @@ export class AgentHubStartupCoordinator {
   }
 
   resumeTitleRecovery() {
-    if (this.#titleAbort?.signal.aborted) this.#titleAbort = new AbortController();
+    if (!this.#titleAbort?.signal.aborted) return;
+    this.#titleAbort = new AbortController();
+    const wake = this.#wakeTitlesOnResume;
+    this.#wakeTitlesOnResume = null;
+    wake?.();
   }
 
   async #registerTelegramWithRetry(signal) {

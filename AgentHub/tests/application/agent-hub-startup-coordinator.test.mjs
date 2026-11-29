@@ -425,34 +425,60 @@ test("shutdown joins an admitted title retry and timer resume finishes the remai
   assert.equal(retrySignal.aborted, true);
 });
 
-test("recovery after quiesce reopens pending titles even if timers were never stopped", async () => {
+test("recovery after quiesce rearms a consumed title retry before the journal drain finishes", async () => {
   const signals = [];
+  const timers = new Set();
+  const journal = Promise.withResolvers();
+  const firstTitle = Promise.withResolvers();
+  const fire = () => {
+    assert.equal(timers.size, 1);
+    const [callback] = timers;
+    timers.delete(callback);
+    callback();
+  };
   const delivery = new TurnEndDeliveryService({
+    setTimer: callback => { timers.add(callback); return callback; },
+    clearTimer: callback => timers.delete(callback),
     terminalCommits: {
       recoverProjecting: async () => {},
-      pendingProjections: async () => [],
+      pendingProjections: () => journal.promise,
       backfillReadyAnswerTitles: async ({ signal }) => {
         signals.push(signal);
-        if (signals.length === 1) throw new Error("database is busy");
+        if (signals.length === 1) {
+          firstTitle.resolve();
+          throw new Error("database is busy");
+        }
       },
     },
   });
   const { service } = coordinator({
+    startTimers: () => delivery.startProjectionRecovery(),
     retryTerminalProjections: options => delivery.retryPendingProjections({ ...options, recoverProjecting: true }),
   });
   await service.start();
-  await service.waitForBackgroundWork();
-  service.stopBackgroundWork();
-  await delivery.retryPendingProjections();
-  assert.equal(signals.length, 1);
-  assert.equal(signals[0].aborted, true);
-  service.resumeTitleRecovery();
-  await delivery.retryPendingProjections();
-  await delivery.retryPendingProjections();
-  assert.equal(signals.length, 2);
-  assert.equal(signals[1].aborted, false);
-  service.stopBackgroundWork();
+  try {
+    await firstTitle.promise;
+    await setImmediate();
+    service.stopBackgroundWork();
+    fire();
+    await setImmediate();
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].aborted, true);
+    assert.equal(timers.size, 0);
+    service.resumeTitleRecovery();
+    service.resumeTitleRecovery();
+    fire();
+    await setImmediate();
+    assert.equal(signals.length, 2);
+    assert.equal(signals[1].aborted, false);
+  } finally {
+    delivery.stopProjectionRecovery();
+    service.stopBackgroundWork();
+    journal.resolve([]);
+    await service.waitForBackgroundWork();
+  }
   assert.equal(signals[1].aborted, true);
+  assert.equal(timers.size, 0);
 });
 
 test("optional metadata failure and retry never reset readiness", async () => {

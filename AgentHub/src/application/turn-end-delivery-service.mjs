@@ -568,7 +568,7 @@ export class TurnEndDeliveryService {
     const { startupTraceId, signal: initialSignal, owner } = this.#readyAnswerRecovery;
     const signal = owner?.currentSignal() ?? initialSignal;
     if (signal?.aborted) {
-      if (!owner) this.#readyAnswerRecovery = null;
+      this.#retryReadyAnswerTitles();
       return;
     }
     this.#readyAnswerBackfill = Promise.resolve().then(() =>
@@ -577,13 +577,22 @@ export class TurnEndDeliveryService {
       .then(() => { this.#readyAnswerRecovery = null; })
       .finally(() => {
         this.#readyAnswerBackfill = null;
-        if (!owner && signal?.aborted) this.#readyAnswerRecovery = null;
-        if (this.#readyAnswerRecovery && !owner?.currentSignal()?.aborted) {
-          this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
-        }
+        this.#retryReadyAnswerTitles();
       });
     owner?.track(this.#readyAnswerBackfill);
     return this.#readyAnswerBackfill;
+  }
+
+  #retryReadyAnswerTitles() {
+    if (!this.#readyAnswerRecovery) return;
+    const { owner, signal } = this.#readyAnswerRecovery;
+    if ((owner?.currentSignal() ?? signal)?.aborted) {
+      // Quiesce can consume the only timer while the journal drain is held.
+      if (owner) owner.onResume(() => this.#scheduleProjectionRetry(0, 0));
+      else this.#readyAnswerRecovery = null;
+      return;
+    }
+    this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
   }
 
   async #drainProjections({ recoverProjecting, startupTraceId, signal }) {
