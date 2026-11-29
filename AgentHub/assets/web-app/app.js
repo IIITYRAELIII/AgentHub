@@ -4373,6 +4373,7 @@ function visibleWorkspaceStreamTasks() {
 }
 
 let streamTabsOverflowFrame = 0;
+let activeStreamTabDrag = null;
 
 function scheduleStreamTabsOverflow() {
   window.cancelAnimationFrame(streamTabsOverflowFrame);
@@ -4415,13 +4416,22 @@ function syncStreamTabsOverflow() {
 function renderStreamTabs() {
   if (!streamTabs) return;
   const selected = currentTask();
+  const workspaceId = workspaceKey(selected);
+  if (activeStreamTabDrag && workspaceId === activeStreamTabDrag.workspaceId
+    && streamOrderMode === "manual") {
+    // Reparenting a native drag source breaks the browser gesture, including
+    // when an overflow button is rebuilt by a live catalog update.
+    activeStreamTabDrag.renderPending = true;
+    for (const id of transientAnswerArrivalTaskIds) activeStreamTabDrag.arrivals.add(id);
+    return;
+  }
+  activeStreamTabDrag = null;
   if (!selected || !String(selected.workspaceId ?? "").trim()) {
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     delete streamTabs.dataset.workspaceId;
     return;
   }
-  const workspaceId = workspaceKey(selected);
   reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
   const overflowMenuOpen = window.AgentHubStreamTabs.preserveStreamOverflowMenuOpen(
     streamTabs.dataset.workspaceId,
@@ -5691,38 +5701,47 @@ document.addEventListener("scroll", (event) => {
   if (!workspaceFolderContextMenu?.contains(event.target)) closeWorkspaceFolderContextMenu();
 }, true);
 
-let draggedStreamId = "";
 streamTabs?.addEventListener("dragstart", (event) => {
   if (streamOrderMode !== "manual") {
     event.preventDefault();
     return;
   }
   const tab = event.target.closest("[data-stream-tab-id]");
-  draggedStreamId = String(tab?.dataset.streamTabId ?? "");
-  if (!draggedStreamId) event.preventDefault();
-  else event.dataTransfer?.setData("text/plain", draggedStreamId);
+  const streamId = String(tab?.dataset.streamTabId ?? "");
+  if (!streamId) {
+    event.preventDefault();
+    return;
+  }
+  activeStreamTabDrag = {
+    tab, streamId, workspaceId: tab.dataset.workspaceId,
+    renderPending: false, dropped: false, arrivals: new Set(),
+  };
+  event.dataTransfer?.setData("text/plain", streamId);
 });
 streamTabs?.addEventListener("dragover", (event) => {
   if (TaskReferences.hasTransfer(event.dataTransfer)) return;
-  if (!draggedStreamId || !event.target.closest("[data-stream-tab-id]")) return;
+  const target = event.target.closest("[data-stream-tab-id][data-workspace-id]");
+  if (!activeStreamTabDrag || !target || target.dataset.workspaceId !== activeStreamTabDrag.workspaceId) return;
   event.preventDefault();
 });
 streamTabs?.addEventListener("drop", (event) => {
   if (TaskReferences.hasTransfer(event.dataTransfer)) return;
   if (streamOrderMode !== "manual") return;
   const target = event.target.closest("[data-stream-tab-id][data-workspace-id]");
-  const streamId = draggedStreamId || event.dataTransfer?.getData("text/plain") || "";
-  draggedStreamId = "";
-  if (!target || !streamId) return;
+  const drag = activeStreamTabDrag;
+  if (!drag || drag.dropped || !target || target.dataset.workspaceId !== drag.workspaceId) return;
+  const { streamId, workspaceId } = drag;
+  drag.dropped = true;
   event.preventDefault();
   suppressStreamTabClick = true;
-  const workspaceId = String(target.dataset.workspaceId ?? "");
   const targetId = String(target.dataset.streamTabId ?? "");
   if (targetId === streamId) return;
   const streams = workspaceStreams(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
+  if (!streams.some((stream) => stream.id === streamId)) return;
   const order = orderedWorkspaceStreams(streams, workspaceId).map((stream) => stream.id)
     .filter((id) => id !== streamId);
   const targetIndex = order.indexOf(targetId);
+  if (targetIndex < 0) return;
   const rect = target.getBoundingClientRect();
   const insertAfter = target.classList.contains("stream-overflow-item")
     ? event.clientY > rect.top + rect.height / 2
@@ -5731,10 +5750,22 @@ streamTabs?.addEventListener("drop", (event) => {
   const beforeStreamId = order[order.indexOf(streamId) + 1] ?? null;
   emit("stream:move", { streamId, workspaceId, beforeStreamId });
 });
-streamTabs?.addEventListener("dragend", () => {
-  draggedStreamId = "";
+document.addEventListener("dragend", (event) => {
+  const drag = activeStreamTabDrag;
+  if (!drag || event.target.closest("[data-stream-tab-id]") !== drag.tab) return;
+  activeStreamTabDrag = null;
   window.setTimeout(() => { suppressStreamTabClick = false; }, 0);
-});
+  if (!drag.renderPending) return;
+  const arrivals = transientAnswerArrivalTaskIds;
+  transientAnswerArrivalTaskIds = new Set(arrivals);
+  for (const task of state.tasks) {
+    if (task.unread && task.latestFinal && drag.arrivals.has(task.id)) {
+      transientAnswerArrivalTaskIds.add(task.id);
+    }
+  }
+  try { renderStreamTabs(); }
+  finally { transientAnswerArrivalTaskIds = arrivals; }
+}, true);
 
 function ensureTaskStreamVisible(task) {
   if (!task || !String(task.workspaceId ?? "").trim()) return;
