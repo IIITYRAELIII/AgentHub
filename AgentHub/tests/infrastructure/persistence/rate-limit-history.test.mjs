@@ -242,28 +242,31 @@ test("all-time SQLite history samples before JSON parsing and preserves first an
       }, new Date(startedAt + index * 60_000).toISOString());
     }
 
-    const originalParse = JSON.parse;
-    let parsedSnapshots = 0;
-    JSON.parse = (...args) => {
-      parsedSnapshots += 1;
-      return originalParse(...args);
-    };
-    let history;
+    const database = new DatabaseSync(databaseFile);
     try {
-      history = await store.read({
-        range: "all",
-        nowMs: startedAt + 180 * 60_000,
-        maxPointsPerSeries: 50,
-      });
+      // This row belongs to the first bucket but its earlier neighbor is selected.
+      // A read that parses payloads before sampling would fail on it.
+      database.prepare("UPDATE rate_limit_snapshots SET response_json = ? WHERE observed_ms = ?")
+        .run("unselected invalid JSON", startedAt + 60_000);
     } finally {
-      JSON.parse = originalParse;
+      database.close();
     }
+    const read = store.read({
+      range: "all",
+      nowMs: startedAt + 180 * 60_000,
+      maxPointsPerSeries: 50,
+    });
+    const first = await Promise.race([
+      read.then(() => "history"),
+      new Promise((resolve) => setImmediate(resolve, "event loop")),
+    ]);
+    assert.equal(first, "event loop");
+    const history = await read;
 
     const primary = history.series.find((series) => series.id === "codex:primary");
     assert.equal(primary.points.length, 50);
     assert.equal(primary.points[0].usedPercent, 0);
     assert.equal(primary.points.at(-1).usedPercent, 179);
-    assert.ok(parsedSnapshots <= 51, `parsed ${parsedSnapshots} snapshots for a 50-point query`);
     assert.deepEqual(history.resetCredits, {
       availableCount: 1,
       nearestExpiresAt: new Date(startedAt + 180 * 3_600_000).toISOString(),
