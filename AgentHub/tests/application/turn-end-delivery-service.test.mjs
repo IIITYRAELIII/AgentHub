@@ -33,6 +33,42 @@ function fixture({ completions = [], activeRun = null, projectResult = null } = 
   return { service, events, delivered };
 }
 
+test("title recovery retries on the ordinary timer while an earlier journal drain is held", async () => {
+  const journal = Promise.withResolvers();
+  const timers = [];
+  let attempts = 0;
+  const service = new TurnEndDeliveryService({
+    terminalCommits: {
+      pendingProjections: () => journal.promise,
+      recoverProjecting: async () => {},
+      backfillReadyAnswerTitles: async () => {
+        if (++attempts === 1) throw new Error("database is busy");
+      },
+    },
+    setTimer: callback => { timers.push(callback); return callback; },
+    clearTimer: () => {},
+  });
+  service.startProjectionRecovery();
+  timers.shift()();
+  const startup = service.retryPendingProjections({ recoverProjecting: true });
+  const failure = startup.catch(error => error);
+  try {
+    await setImmediate();
+    assert.equal(attempts, 1);
+    assert.equal(timers.length, 1);
+    timers.shift()();
+    await setImmediate();
+    assert.equal(attempts, 2);
+  } finally {
+    service.stopProjectionRecovery();
+    journal.resolve([]);
+    await failure;
+    await service.retryPendingProjections();
+  }
+  assert.match((await failure).message, /busy/u);
+  assert.equal(attempts, 2);
+});
+
 function exactProjection(completion) {
   return {
     current: true,

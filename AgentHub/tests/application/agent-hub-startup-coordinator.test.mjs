@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
+import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 import { DesktopControlServer } from "../../src/infrastructure/process/desktop-control.mjs";
@@ -357,6 +358,127 @@ test("optional metadata can remain pending without holding readiness or duplicat
   resolveMetadata();
   await service.waitForBackgroundWork();
   assert.equal(health.snapshot().ready, true);
+});
+
+test("shutdown joins an admitted title retry and timer resume finishes the remaining titles", async () => {
+  const timers = new Set();
+  const release = Promise.withResolvers();
+  let retrySignal;
+  let attempts = 0;
+  let writes = 0;
+  const delivery = new TurnEndDeliveryService({
+    setTimer: callback => { timers.add(callback); return callback; },
+    clearTimer: callback => timers.delete(callback),
+    logger: { error() {} },
+    terminalCommits: {
+      recoverProjecting: async () => {},
+      pendingProjections: async () => [],
+      backfillReadyAnswerTitles: async ({ signal }) => {
+        if (++attempts === 1) throw new Error("database is busy");
+        retrySignal = signal;
+        await release.promise;
+        signal?.throwIfAborted();
+        writes++;
+      },
+    },
+  });
+  const { service } = coordinator({
+    startTimers: () => delivery.startProjectionRecovery(),
+    retryTerminalProjections: options => delivery.retryPendingProjections({ ...options, recoverProjecting: true }),
+  });
+  await service.start();
+  await service.waitForBackgroundWork();
+  assert.equal(attempts, 1);
+  const [retry] = timers;
+  timers.delete(retry);
+  retry();
+  await setImmediate();
+  assert.equal(attempts, 2);
+  delivery.stopProjectionRecovery();
+  service.stopBackgroundWork();
+  let joined = false;
+  const drained = service.waitForBackgroundWork().then(() => { joined = true; });
+  try {
+    await setImmediate();
+    assert.equal(retrySignal?.aborted, true);
+    assert.equal(joined, false);
+  } finally {
+    release.resolve();
+    await drained;
+  }
+  assert.equal(writes, 0);
+  assert.equal(timers.size, 0);
+
+  const stoppedSignal = retrySignal;
+  delivery.startProjectionRecovery();
+  const [resume] = timers;
+  timers.delete(resume);
+  resume();
+  await setImmediate();
+  assert.equal(attempts, 3);
+  assert.equal(writes, 1);
+  assert.equal(stoppedSignal.aborted, true);
+  assert.equal(retrySignal.aborted, false);
+  service.stopBackgroundWork();
+  delivery.stopProjectionRecovery();
+  await service.waitForBackgroundWork();
+  assert.equal(retrySignal.aborted, true);
+});
+
+test("recovery after quiesce rearms a consumed title retry before the journal drain finishes", async () => {
+  const signals = [];
+  const timers = new Set();
+  const journal = Promise.withResolvers();
+  const firstTitle = Promise.withResolvers();
+  const fire = () => {
+    assert.equal(timers.size, 1);
+    const [callback] = timers;
+    timers.delete(callback);
+    callback();
+  };
+  const delivery = new TurnEndDeliveryService({
+    setTimer: callback => { timers.add(callback); return callback; },
+    clearTimer: callback => timers.delete(callback),
+    terminalCommits: {
+      recoverProjecting: async () => {},
+      pendingProjections: () => journal.promise,
+      backfillReadyAnswerTitles: async ({ signal }) => {
+        signals.push(signal);
+        if (signals.length === 1) {
+          firstTitle.resolve();
+          throw new Error("database is busy");
+        }
+      },
+    },
+  });
+  const { service } = coordinator({
+    startTimers: () => delivery.startProjectionRecovery(),
+    retryTerminalProjections: options => delivery.retryPendingProjections({ ...options, recoverProjecting: true }),
+  });
+  await service.start();
+  try {
+    await firstTitle.promise;
+    await setImmediate();
+    service.stopBackgroundWork();
+    fire();
+    await setImmediate();
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].aborted, true);
+    assert.equal(timers.size, 0);
+    service.resumeTitleRecovery();
+    service.resumeTitleRecovery();
+    fire();
+    await setImmediate();
+    assert.equal(signals.length, 2);
+    assert.equal(signals[1].aborted, false);
+  } finally {
+    delivery.stopProjectionRecovery();
+    service.stopBackgroundWork();
+    journal.resolve([]);
+    await service.waitForBackgroundWork();
+  }
+  assert.equal(signals[1].aborted, true);
+  assert.equal(timers.size, 0);
 });
 
 test("optional metadata failure and retry never reset readiness", async () => {

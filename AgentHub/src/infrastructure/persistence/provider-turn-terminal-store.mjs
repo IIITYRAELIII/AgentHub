@@ -354,6 +354,7 @@ export class ProviderTurnTerminalStore {
     do {
       signal?.throwIfAborted();
       changed = await this.#enqueue(() => {
+        signal?.throwIfAborted();
         const db = this.#database();
         try {
           db.exec("BEGIN IMMEDIATE");

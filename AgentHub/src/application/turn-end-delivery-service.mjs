@@ -95,7 +95,8 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
-  #readyAnswerBackfillPending = false;
+  #readyAnswerRecovery = null;
+  #readyAnswerBackfill = null;
   #telegramDeliveryLanes = new Map();
 
   constructor({
@@ -495,6 +496,7 @@ export class TurnEndDeliveryService {
   }
 
   startProjectionRecovery() {
+    if (!this.#projectionRecoveryEnabled) this.#readyAnswerRecovery?.owner?.resume();
     this.#projectionRecoveryEnabled = true;
     this.#scheduleProjectionRetry(0, 0);
   }
@@ -553,25 +555,65 @@ export class TurnEndDeliveryService {
     });
   }
 
-  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal } = {}) {
+  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal, titleRecoveryOwner } = {}) {
     signal?.throwIfAborted();
-    if (recoverProjecting) this.#readyAnswerBackfillPending = true;
+    if (recoverProjecting && this.terminalCommits?.backfillReadyAnswerTitles) {
+      this.#readyAnswerRecovery ??= { startupTraceId, signal, owner: titleRecoveryOwner };
+    }
+    // Both projections read committed terminals. A journal/usage batch can stay
+    // open while the answer list already needs its saved titles and origins.
+    const [projection, titles] = await Promise.allSettled([
+      this.#drainProjections({ recoverProjecting, startupTraceId, signal }),
+      this.#restoreReadyAnswerTitles(),
+    ]);
+    if (titles.status === "rejected") throw titles.reason;
+    if (projection.status === "rejected") throw projection.reason;
+    return projection.value;
+  }
+
+  #restoreReadyAnswerTitles() {
+    if (this.#readyAnswerBackfill || !this.#readyAnswerRecovery) return this.#readyAnswerBackfill;
+    // Retain unfinished work across quiesce. Each attempt captures one generation.
+    const { startupTraceId, signal: initialSignal, owner } = this.#readyAnswerRecovery;
+    const signal = owner?.currentSignal() ?? initialSignal;
+    if (signal?.aborted) {
+      this.#retryReadyAnswerTitles();
+      return;
+    }
+    this.#readyAnswerBackfill = Promise.resolve().then(() =>
+      this.#measure("terminal-ready-title-backfill", null,
+        () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId }))
+      .then(() => { this.#readyAnswerRecovery = null; })
+      .finally(() => {
+        this.#readyAnswerBackfill = null;
+        this.#retryReadyAnswerTitles();
+      });
+    owner?.track(this.#readyAnswerBackfill);
+    return this.#readyAnswerBackfill;
+  }
+
+  #retryReadyAnswerTitles() {
+    if (!this.#readyAnswerRecovery) return;
+    const { owner, signal } = this.#readyAnswerRecovery;
+    if ((owner?.currentSignal() ?? signal)?.aborted) {
+      // Quiesce can consume the only timer while the journal drain is held.
+      if (owner) owner.onResume(() => this.#scheduleProjectionRetry(0, 0));
+      else this.#readyAnswerRecovery = null;
+      return;
+    }
+    this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
+  }
+
+  async #drainProjections({ recoverProjecting, startupTraceId, signal }) {
+    signal?.throwIfAborted();
     if (this.#projectionDrain) {
       if (!recoverProjecting || this.recoveredOutbox) return this.#projectionDrain;
       // An ordinary timer may have started first. Restore abandoned claims once
       // its current drain settles, without racing either owner.
       await this.#projectionDrain.catch(() => {});
-      return this.retryPendingProjections({ recoverProjecting, startupTraceId, signal });
+      return this.#drainProjections({ recoverProjecting, startupTraceId, signal });
     }
     const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId, signal })
-      .then(async result => {
-        if (this.#readyAnswerBackfillPending && this.terminalCommits?.backfillReadyAnswerTitles) {
-          await this.#measure("terminal-ready-title-backfill", null,
-            () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId });
-          this.#readyAnswerBackfillPending = false;
-        }
-        return result;
-      })
       .finally(() => {
         if (this.#projectionDrain === drain) this.#projectionDrain = null;
         if (this.#projectionRecoveryEnabled) {
