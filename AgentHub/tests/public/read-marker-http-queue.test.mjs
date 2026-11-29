@@ -137,6 +137,7 @@ test("a visible final is acknowledged while the previous chat's obsolete history
     await optionalStarted.promise;
     historyReleased.resolve();
     await page.locator('[data-role="agent"][data-turn-id="exact-final"]').first().waitFor({ timeout: 7_000 });
+    await page.locator('[data-chat-answer-list] [data-ready-turn="exact-final"]').click();
     await page.waitForFunction(() => {
       const tab = document.querySelector('[data-stream-task-id="stream-b"]');
       const card = document.querySelector('[data-activity-task-id="stream-b"]');

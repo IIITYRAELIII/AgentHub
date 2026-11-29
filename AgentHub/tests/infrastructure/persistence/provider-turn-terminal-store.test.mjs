@@ -1524,3 +1524,51 @@ test("legacy sparse revision opens at its proven time before recovery and surviv
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("pending legacy answers keep exact labels and cursors without decoding terminal bodies on each read", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-pending-summary-"));
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store });
+  const reader = new TaskReadStateStore({ dataDir });
+  await reader.initialize();
+  t.after(async () => { await reader.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const body = "pending-body-sentinel".repeat(4000);
+  for (let i = 0; i < 10; i++) {
+    const heading = i === 0 ? "a".repeat(511) + String.fromCodePoint(0x1f600) : "Title " + i;
+    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body }));
+  }
+  const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "", status: "failed" }));
+  const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    db.exec("DELETE FROM ready_answer_index; UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2'");
+    const id = { accountId: "owner", provider: "codex", threadId: "thread-1" };
+    const cursor = await reader.markRead({ ...id, answerAtMs: Date.parse(completion().completedAt),
+      answerTurnId: "old-4", answerRevision: 1 });
+    const visible = () => reader.readyAnswers(id.provider, id.threadId, cursor).sort((a,b) => a.turnId.localeCompare(b.turnId));
+    const before = visible();
+    assert.equal(before.length, 10);
+    const states = () => db.prepare("SELECT turn_id,state FROM provider_turn_terminal_outbox ORDER BY turn_id").all();
+    const pending = states();
+    await terminal.backfillReadyAnswerTitles();
+    assert.deepEqual(states(), pending);
+    await reader.close();
+    await reader.initialize();
+    const parse = JSON.parse;
+    const spy = t.mock.method(JSON, "parse", (value, ...args) => {
+      if (typeof value === "string") assert.equal(value.includes("pending-body-sentinel"), false);
+      return parse(value, ...args);
+    });
+    assert.deepEqual(visible(), before);
+    assert.deepEqual(visible(), before);
+    assert.deepEqual(reader.get(id), cursor);
+    spy.mock.restore();
+    const corrected = await terminal.commit(completion({ turnId: "old-3", status: "failed", finalAnswer: "" }));
+    assert.equal(corrected.terminal.terminalRevision, 2);
+    assert.equal(visible().some(a => a.turnId === "old-3"), false);
+    assert.equal(await reader.markRead({ ...id, answerAtMs: cursor.answerAtMs, answerTurnId: "old-3", answerRevision: 1 }), null);
+    assert.deepEqual(reader.get(id), cursor);
+    const delivered = await terminal.claim(empty.outbox);
+    await terminal.acknowledge(delivered);
+    assert.equal(visible().some(a => a.turnId === "empty"), false);
+  } finally { db.close(); }
+});

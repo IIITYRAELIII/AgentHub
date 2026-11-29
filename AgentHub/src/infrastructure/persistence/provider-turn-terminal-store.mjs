@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
-import { configureReadyAnswers, indexReadyAnswer, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
+import { configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
@@ -184,11 +184,25 @@ function configure(database) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (provider, thread_id, turn_id, terminal_revision)
     ) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS pending_ready_answer_retired AFTER UPDATE OF state ON provider_turn_terminal_outbox
+      WHEN OLD.state IN ('pending','projecting') AND NEW.state NOT IN ('pending','projecting') BEGIN
+      DELETE FROM pending_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id
+        AND turn_id=OLD.turn_id AND revision=OLD.terminal_revision;
+    END;
+    CREATE TRIGGER IF NOT EXISTS pending_ready_answer_deleted AFTER DELETE ON provider_turn_terminal_outbox BEGIN
+      DELETE FROM pending_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id
+        AND turn_id=OLD.turn_id AND revision=OLD.terminal_revision;
+    END;
+    CREATE TRIGGER IF NOT EXISTS pending_ready_answer_corrected
+      AFTER UPDATE OF last_message_json,payload_json,terminal_revision ON provider_turn_terminals BEGIN
+      DELETE FROM pending_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
+    END;
     CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_pending_idx
       ON provider_turn_terminal_outbox(state, created_at, provider, thread_id, turn_id, terminal_revision);
     CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_projection_retry_idx
       ON provider_turn_terminal_outbox(state, updated_at, created_at, provider, thread_id, turn_id, terminal_revision);
   `);
+  configureTerminalReadIndexes(database);
   const terminalColumns = new Set(database.prepare("PRAGMA table_info(provider_turn_terminals)").all()
     .map((column) => String(column.name)));
   if (!terminalColumns.has("payload_bytes")) {
@@ -387,6 +401,86 @@ export class ProviderTurnTerminalStore {
       });
       if (changed === 8) await new Promise(resolve => setImmediate(resolve));
     } while (changed === 8);
+    await this.#backfillPendingAnswers(signal);
+  }
+
+  async #backfillPendingAnswers(signal) {
+    // Pre-index terminals remain readable before this post-Ready pass. Never
+    // acknowledge their outbox or move a reader's cursor during migration.
+    let after = ["", "", "", 0];
+    while (true) {
+      const rows = await this.#enqueue(() => {
+        signal?.throwIfAborted();
+        const db = this.#database();
+        try {
+          db.exec("BEGIN");
+          const candidates = db.prepare(`WITH page AS MATERIALIZED (
+              SELECT o.provider,o.thread_id,o.turn_id,o.terminal_revision
+              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+              JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+                USING(provider,thread_id,turn_id,terminal_revision)
+              WHERE o.state IN ('pending','projecting')
+                AND (o.provider,o.thread_id,o.turn_id,o.terminal_revision) > (?,?,?,?)
+                AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
+                  AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)
+                AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
+                  AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)
+              ORDER BY o.provider,o.thread_id,o.turn_id,o.terminal_revision LIMIT 8
+            ) SELECT page.*,t.last_message_json,t.payload_json FROM page
+              JOIN provider_turn_terminals t USING(provider,thread_id,turn_id,terminal_revision)
+              ORDER BY page.provider,page.thread_id,page.turn_id,page.terminal_revision`).all(...after);
+          const summaries = [];
+          for (const row of candidates) {
+            const key = { provider: row.provider, threadId: row.thread_id, turnId: row.turn_id,
+              terminalRevision: row.terminal_revision };
+            let message, payload;
+            try {
+              message = JSON.parse(row.last_message_json);
+              payload = JSON.parse(row.payload_json);
+            } catch (error) {
+              if (error instanceof SyntaxError) continue;
+              throw error;
+            }
+            let missingOrigin = false;
+            const fields = readyAnswerFields(db, key, message, payload, id => {
+              const evidence = this.lookupInterstreamOrigin?.(id);
+              missingOrigin = !evidence;
+              return evidence;
+            });
+            // An absent external receipt may still arrive. Keep that exact
+            // row on the compatibility reader until its origin is decidable.
+            if (!missingOrigin) summaries.push({ ...key, completed: fields?.completed_ms ?? null,
+              interstream: fields?.interstream ?? null,
+              // Preserve the exact 512 UTF-16 units used by readyAnswerTitle,
+              // including a surrogate pair cut at the boundary.
+              prefix: fields && !fields.interstream ? Buffer.from(String(message.text).slice(0, 512), "utf16le") : null });
+          }
+          db.exec("COMMIT");
+          if (summaries.length) {
+            signal?.throwIfAborted();
+            db.exec("BEGIN IMMEDIATE");
+            const insert = db.prepare(`INSERT OR IGNORE INTO pending_ready_answer
+              SELECT $provider,$threadId,$turnId,$terminalRevision,$completed,$interstream,$prefix
+              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+              JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+                USING(provider,thread_id,turn_id,terminal_revision)
+              WHERE o.provider=$provider AND o.thread_id=$threadId AND o.turn_id=$turnId
+                AND o.terminal_revision=$terminalRevision AND o.state IN ('pending','projecting')
+                AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
+                  AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)`);
+            for (const summary of summaries) insert.run(summary);
+            db.exec("COMMIT");
+          }
+          const last = candidates.at(-1);
+          if (last) after = [last.provider, last.thread_id, last.turn_id, last.terminal_revision];
+          return candidates.length;
+        } finally {
+          db.close();
+        }
+      });
+      if (rows < 8) return;
+      await new Promise(resolve => setImmediate(resolve));
+    }
   }
 
   #withCompletionLock(key, operation) {
