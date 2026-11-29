@@ -262,14 +262,17 @@ membership changes, absorption and the specialized recovery paths retain their
 existing admission and authority fences.
 
 A fresh ordinary native Test records the original Task snapshot and committed dev
-input, then prepares its detached merge and imports the target objects under its
-Task owner. The object pool serializes access to its own storage. At cutover,
-the dev owner compares the current main and dev commits with the prepared
-inputs. It binds the prepared journal and content proof to the same invocation.
-If the inputs changed, preparation restarts from current commits. A detached
-stage cannot supply a stale conflict or advance dev. Recovery uses the original
-record and may prepare it against newer dev only before a target is admitted.
-See ADR-HUB-584.
+input. It prepares an automatic merge in the existing Git object database under
+its Task owner without a separate repository, fetch, index or checkout. Await
+uses the same automatic merge in its existing release repository when its
+inputs and the accepted prefix are available. A conflict or protected changelog
+difference uses the existing owned materialization. At Test cutover the dev
+owner compares current main and dev with the prepared inputs. It binds the
+prepared commit, tree and content proof to the original operation through its
+terminal result. A changed input restarts preparation. Recovery reads the
+original journal and Git objects. It may prepare against newer dev only before
+a target is admitted. Historical captures and issued conflict checkouts retain
+their original format and owner. See ADR-HUB-584.
 
 Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt

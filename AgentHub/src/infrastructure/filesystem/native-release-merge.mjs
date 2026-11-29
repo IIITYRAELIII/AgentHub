@@ -1,5 +1,5 @@
 import path from "node:path";
-import { access, mkdir, readFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile } from "node:fs/promises";
 import { createSelectedGitBundle, hasExactGitCommitObjects } from "./selected-git-bundle.mjs";
 import { createHash } from "node:crypto";
 import { sourceBlobs } from "./local-source-baseline.mjs";
@@ -985,6 +985,62 @@ export async function assertNativeMergedResults({ git, baseCommit, tasks, merges
 
 const nativeCommitConfig = ["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",
   "-c", "core.hooksPath=", "-c", "rerere.enabled=false"];
+
+async function mergeNativeGitObjects(git, before, task) {
+  const result = task.resultCommit;
+  const contained = await maybe(git, ["merge-base", "--is-ancestor", result, before]) !== null;
+  let head = before;
+  let tree;
+  if (contained) {
+    tree = String(await git(["rev-parse", before + "^{tree}"]));
+  } else {
+    const [automaticTree, conflictingPath, separator] = String(await git(
+      ["merge-tree", "--write-tree", "--name-only", "-z", before, result],
+      { acceptableExitCodes: [1] },
+    )).split("\0");
+    if (!/^[a-f0-9]{40}$/u.test(automaticTree)) throw failure("Native automatic tree unavailable");
+    if (conflictingPath || separator || await rootChangelogChanged(git, before, automaticTree)) return null;
+    tree = automaticTree;
+    head = String(await git([...nativeCommitConfig, "-c", "commit.gpgSign=false",
+      "commit-tree", tree, "-p", before, "-p", result, "-m", "Merge commit '" + result + "' into HEAD"]));
+  }
+  if (!/^[a-f0-9]{40}$/u.test(head) || !/^[a-f0-9]{40}$/u.test(tree)) {
+    throw failure("Native ordinary Test result is unavailable");
+  }
+  const step = { taskId: task.taskId, resultCommit: result, commit: head,
+    ...(contained ? { contained: true } : { keptChangelog: true }) };
+  return { head, tree, step };
+}
+
+export async function prepareNativeGitObjects({ git: invokeGit, baseCommit, tasks, identity, prefix = null }) {
+  const git = (args, options) => invokeGit(["--no-replace-objects", "--no-lazy-fetch",
+    "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", ...args], options);
+  // The isolated merge owner does not inherit repository overrides. This also
+  // catches built-in drivers selected by untracked info/attributes.
+  const attributes = await git(["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"]);
+  const localAttributes = async () => lstat(attributes).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (await localAttributes()
+      || await git(["config", "--name-only", "--get-regexp", "^(merge[.].*[.]driver|core[.]attributesfile)$"],
+        { acceptableExitCodes: [1] })) return null;
+  let head = prefix?.head ?? baseCommit;
+  let tree = prefix?.tree;
+  const merges = [...(prefix?.merges ?? [])];
+  for (const task of tasks.slice(merges.length)) {
+    const merge = await mergeNativeGitObjects(git, head, task);
+    if (!merge) return null;
+    ({ head, tree } = merge);
+    merges.push(merge.step);
+  }
+  if (await localAttributes()) return null;
+  tree ??= String(await git(["rev-parse", head + "^{tree}"]));
+  await measureTaskOperation("native:selected-content", () => assertSelectedContent({
+    git, baseCommit, tasks, head, tree, resolutions: [], identity, merges,
+  }));
+  return { head, tree, merges };
+}
 
 async function pendingMergeConflict(git, result, { keepChangelog = false, mergeError = null } = {}) {
   const mergeHead = await maybe(git, ["rev-parse", "--verify", "MERGE_HEAD"]);

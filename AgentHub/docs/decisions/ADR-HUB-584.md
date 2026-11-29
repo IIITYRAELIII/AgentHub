@@ -12,11 +12,22 @@ Ordinary Claim uses its Task owner and creates its base ref in a Git transaction
 that compares the current main commit. Ordinary Await reads a pinned dev commit
 and uses the Workspace Await owner for its standalone PreRelease operation.
 
-Ordinary Test binds the detached merge journal and its imported exact target to
-one invocation. It takes dev ownership for cutover, compares current main and
-dev to the prepared commits, materializes the target and retains the dev owner
-through the durable result. A changed base triggers detached preparation again.
-Specialized and interrupted operations retain their original recovery path.
+Ordinary Test computes an automatic merge and writes its commit to the existing
+Git object database under the Task owner. Await uses the same operation inside
+the existing release repository, reusing the accepted prefix when available.
+A conflict, protected changelog difference or local merge override uses the
+existing isolated owner. A temporary ref keeps the exact commit reachable
+from journal creation until dev promotion or completed Await. A continuation
+can verify the originally recorded
+ordered parents, tree and selected content directly from those Git objects.
+Historical and issued conflict captures remain readable through their existing
+isolated repository.
+
+Test takes dev ownership for cutover, compares current main and dev to the
+prepared commits, materializes the target and retains the dev owner through
+one terminal readback and the durable result. A changed base restarts
+preparation. The direct path adds no checkout, repository or object transport
+to a conflict-free Test.
 
 ## Verification
 
