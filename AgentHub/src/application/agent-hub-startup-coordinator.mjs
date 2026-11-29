@@ -54,6 +54,7 @@ export class AgentHubStartupCoordinator {
   #metadataAbort = null;
   #notificationAbort = null;
   #notificationRecovery = null;
+  #titleRecovery = null;
   #providerInitializeObserved = false;
   #providerUpdatePending = false;
 
@@ -403,8 +404,7 @@ export class AgentHubStartupCoordinator {
     if (this.#notificationRecovery) return;
     this.#notificationAbort = new AbortController();
     const signal = this.#notificationAbort.signal;
-    const operations = [["terminal-projections",
-      () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId, signal })]];
+    const operations = [["terminal-projections", () => this.#recoverTerminalProjections(signal)]];
     if (this.telegramEnabled) {
       operations.push(
         ["telegram-delivery", () => this.retryNotifications({ startupTraceId: this.startupTraceId, signal })],
@@ -435,6 +435,13 @@ export class AgentHubStartupCoordinator {
     }).finally(() => { this.#notificationRecovery = null; });
   }
 
+  #recoverTerminalProjections(signal) {
+    return this.retryTerminalProjections({
+      startupTraceId: this.startupTraceId, signal,
+      trackTitleRecovery: work => { this.#titleRecovery = work; },
+    });
+  }
+
   async #registerTelegramWithRetry(signal) {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
@@ -459,6 +466,9 @@ export class AgentHubStartupCoordinator {
 
   async waitForBackgroundWork() {
     await Promise.all([this.#metadataPromise, this.#notificationRecovery]);
+    // A retry may have been admitted while the initial projection was draining.
+    // The delivery owner already reports failure; shutdown joins its settlement.
+    await this.#titleRecovery?.catch(() => {});
   }
 
   requestRetry({ startedAtMs } = {}) {
@@ -491,7 +501,7 @@ export class AgentHubStartupCoordinator {
       ["provider", this.initializeProvider, "provider"],
       ["provider-metadata", this.backfillProviderMetadata],
       ["notifications", () => this.prepareStartupCommandAdmission({ startupTraceId: this.startupTraceId })],
-      ["terminal-projections", () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId, signal })],
+      ["terminal-projections", () => this.#recoverTerminalProjections(signal)],
       ["telegram-delivery", () => this.retryNotifications({ startupTraceId: this.startupTraceId, signal })],
       ["background-jobs", this.restoreBackgroundJobs, "telegram"],
       ["telegram", () => this.#registerTelegramWithRetry(signal)],

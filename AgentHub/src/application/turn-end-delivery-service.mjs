@@ -95,7 +95,7 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
-  #readyAnswerBackfillPending = false;
+  #readyAnswerRecovery = null;
   #readyAnswerBackfill = null;
   #telegramDeliveryLanes = new Map();
 
@@ -545,30 +545,40 @@ export class TurnEndDeliveryService {
     });
   }
 
-  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal } = {}) {
+  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal, trackTitleRecovery } = {}) {
     signal?.throwIfAborted();
-    if (recoverProjecting) this.#readyAnswerBackfillPending = true;
+    if (recoverProjecting && this.terminalCommits?.backfillReadyAnswerTitles) {
+      this.#readyAnswerRecovery ??= { startupTraceId, signal, trackTitleRecovery };
+    }
     // Both projections read committed terminals. A journal/usage batch can stay
     // open while the answer list already needs its saved titles and origins.
     const [projection, titles] = await Promise.allSettled([
       this.#drainProjections({ recoverProjecting, startupTraceId, signal }),
-      this.#restoreReadyAnswerTitles({ startupTraceId, signal }),
+      this.#restoreReadyAnswerTitles(),
     ]);
     if (titles.status === "rejected") throw titles.reason;
     if (projection.status === "rejected") throw projection.reason;
     return projection.value;
   }
 
-  #restoreReadyAnswerTitles({ startupTraceId, signal }) {
-    if (!this.#readyAnswerBackfillPending || !this.terminalCommits?.backfillReadyAnswerTitles) return;
-    this.#readyAnswerBackfill ??= Promise.resolve().then(() =>
+  #restoreReadyAnswerTitles() {
+    if (this.#readyAnswerBackfill || !this.#readyAnswerRecovery) return this.#readyAnswerBackfill;
+    // A timer retries the original startup work under its original shutdown owner.
+    const { startupTraceId, signal, trackTitleRecovery } = this.#readyAnswerRecovery;
+    if (signal?.aborted) {
+      this.#readyAnswerRecovery = null;
+      return;
+    }
+    this.#readyAnswerBackfill = Promise.resolve().then(() =>
       this.#measure("terminal-ready-title-backfill", null,
         () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId }))
-      .then(() => { this.#readyAnswerBackfillPending = false; })
+      .then(() => { this.#readyAnswerRecovery = null; })
       .finally(() => {
         this.#readyAnswerBackfill = null;
-        if (this.#readyAnswerBackfillPending) this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
+        if (signal?.aborted) this.#readyAnswerRecovery = null;
+        if (this.#readyAnswerRecovery) this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
       });
+    trackTitleRecovery?.(this.#readyAnswerBackfill);
     return this.#readyAnswerBackfill;
   }
 

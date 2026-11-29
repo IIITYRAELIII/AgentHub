@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
+import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 import { DesktopControlServer } from "../../src/infrastructure/process/desktop-control.mjs";
@@ -357,6 +358,56 @@ test("optional metadata can remain pending without holding readiness or duplicat
   resolveMetadata();
   await service.waitForBackgroundWork();
   assert.equal(health.snapshot().ready, true);
+});
+
+test("shutdown joins an admitted title retry even after the initial recovery has settled", async () => {
+  const timers = new Set();
+  const release = Promise.withResolvers();
+  let retrySignal;
+  let attempts = 0;
+  let writes = 0;
+  const delivery = new TurnEndDeliveryService({
+    setTimer: callback => { timers.add(callback); return callback; },
+    clearTimer: callback => timers.delete(callback),
+    logger: { error() {} },
+    terminalCommits: {
+      recoverProjecting: async () => {},
+      pendingProjections: async () => [],
+      backfillReadyAnswerTitles: async ({ signal }) => {
+        if (++attempts === 1) throw new Error("database is busy");
+        retrySignal = signal;
+        await release.promise;
+        signal?.throwIfAborted();
+        writes++;
+      },
+    },
+  });
+  const { service } = coordinator({
+    startTimers: () => delivery.startProjectionRecovery(),
+    retryTerminalProjections: options => delivery.retryPendingProjections({ ...options, recoverProjecting: true }),
+  });
+  await service.start();
+  await service.waitForBackgroundWork();
+  assert.equal(attempts, 1);
+  const [retry] = timers;
+  timers.delete(retry);
+  retry();
+  await setImmediate();
+  assert.equal(attempts, 2);
+  delivery.stopProjectionRecovery();
+  service.stopBackgroundWork();
+  let joined = false;
+  const drained = service.waitForBackgroundWork().then(() => { joined = true; });
+  try {
+    await setImmediate();
+    assert.equal(retrySignal?.aborted, true);
+    assert.equal(joined, false);
+  } finally {
+    release.resolve();
+    await drained;
+  }
+  assert.equal(writes, 0);
+  assert.equal(timers.size, 0);
 });
 
 test("optional metadata failure and retry never reset readiness", async () => {
