@@ -64,6 +64,20 @@ export const LATEST_TASK_SQUASH_TRANSFER_OUTCOME_SQL = `
   ) ORDER BY completed_at_ms DESC LIMIT 1
 `;
 
+const SELECTED_TEST_OUTCOME_PREDICATE = `
+  kind = 'workflow' AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
+  AND (json_extract(result_json, '$.evidence.selectedCompositionRequired') = 1
+    OR json_type(result_json, '$.evidence.selectedComposition') IS NOT NULL)
+`;
+
+export const SELECTED_TEST_OUTCOME_SQL = `
+  SELECT result_json FROM hub_task_lifecycle_outcomes
+  WHERE task_id = ? AND ${SELECTED_TEST_OUTCOME_PREDICATE}
+    AND EXISTS (SELECT 1 FROM json_each(result_json, '$.task.gitReferences')
+      WHERE json_extract(value, '$.resultCommit') = ?)
+  ORDER BY completed_at_ms DESC, operation_id LIMIT 65
+`;
+
 function sameResolvedPath(left, right) {
   const canonical = (value) => {
     const resolved = path.resolve(String(value ?? ""));
@@ -304,6 +318,9 @@ function configure(database) {
     CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_squash_source_idx
       ON hub_task_lifecycle_outcomes(json_extract(result_json, '$.evidence.squashTransfer.source.taskId'))
       WHERE kind = 'workflow';
+    CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_selected_test_idx
+      ON hub_task_lifecycle_outcomes(task_id, completed_at_ms DESC, operation_id)
+      WHERE ${SELECTED_TEST_OUTCOME_PREDICATE};
     CREATE TABLE IF NOT EXISTS hub_task_release_revisions (
       task_id TEXT NOT NULL,
       task_revision INTEGER NOT NULL,
@@ -3347,16 +3364,7 @@ export class TaskBoardStore {
   }
 
   #selectedCompositionForRelease(database, { taskId, projectRoot, resultCommit }) {
-      const rows = database.prepare(`
-        SELECT result_json FROM hub_task_lifecycle_outcomes
-        WHERE task_id = ? AND kind = 'workflow'
-          AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
-          AND EXISTS (SELECT 1 FROM json_each(result_json, '$.task.gitReferences')
-            WHERE json_extract(value, '$.resultCommit') = ?)
-          AND (json_extract(result_json, '$.evidence.selectedCompositionRequired') = 1
-            OR json_type(result_json, '$.evidence.selectedComposition') IS NOT NULL)
-        ORDER BY completed_at_ms DESC, operation_id LIMIT 65
-      `).all(taskId, resultCommit);
+      const rows = database.prepare(SELECTED_TEST_OUTCOME_SQL).all(taskId, resultCommit);
       if (rows.length > 64) throw selectedCompositionRequiredError("Test outcome history exceeds bounded proof lookup");
       let selected = null;
       for (const row of rows) {
