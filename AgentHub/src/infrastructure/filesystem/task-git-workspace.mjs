@@ -1673,6 +1673,7 @@ export class TaskGitWorkspaceService {
         } catch (error) {
           // Only the current dev owner can admit this capture as a Task conflict.
           if (error.code !== "RELEASE_NATIVE_MERGE_CONFLICT") throw error;
+          proof.detachedConflict = true;
           return { root: stageRoot, record, proof };
         }
       });
@@ -4814,6 +4815,11 @@ export class TaskGitWorkspaceService {
     const publication = await this.readPublication();
     const publishedEntry = publicationStateRepositories(publication ?? {})
       .find(entry => samePath(entry.root, snapshot.repositoryRoot));
+    if (proof) {
+      const identity = JSON.stringify([publication?.generation ?? null, publishedEntry ?? null]);
+      if (expected === undefined) proof.publicationIdentity = identity;
+      else if (proof.detachedConflict && proof.publicationIdentity !== identity) throw staleOrdinaryTestStage;
+    }
     const published = publishedEntry?.revision;
     const source = sourceOnlyGitPublication(publishedEntry);
     const sourcePublication = source ? { revision: source.revision, entrySha256: createHash("sha256").update(JSON.stringify(publishedEntry)).digest("hex"),
@@ -4827,11 +4833,19 @@ export class TaskGitWorkspaceService {
         primaryMainCommit: dev.mainCommit, publishedRevision: published, tasks, runtimeRoot, planRevision, adoptions,
         inheritedMainMetadata: [dev.headCommit],
         readOwnGitPublication: input => readOwnGitPublicationOrigin({ dataDir: this.dataDir, ...input }),
-        ...(proof ? { onVerified: (_verified, recheck) => { proof.installedCurrent = recheck; } } : {}),
+        ...(proof ? {
+          onVerified: (_verified, recheck) => { proof.installedCurrent = recheck; },
+          onNoBaseline: recheck => { proof.installedCurrent = recheck; },
+        } : {}),
         sourceGit: (cwd, args, options = {}) => this.#runOwned(args, { ...options, cwd, lease, guardRepositoryRoot: snapshot.repositoryRoot }) });
-    } else if (baseline && proof?.installedCurrent) {
-      if (published !== baseline.publishedBaseCommit) throw new Error("Native Test published base changed");
-      await proof.installedCurrent();
+    } else if (proof?.installedCurrent && (baseline || proof.detachedConflict)) {
+      if (baseline && published !== baseline.publishedBaseCommit) throw new Error("Native Test published base changed");
+      try {
+        await proof.installedCurrent();
+      } catch (error) {
+        if (proof.detachedConflict && error.code === "RELEASE_PREPARATION_REJECTED") throw staleOrdinaryTestStage;
+        throw error;
+      }
     } else if (baseline) {
       await assertInstalledLocalSourceBaseline({ provenance: baseline, git, repositoryRoot: snapshot.repositoryRoot,
         primaryMainCommit: dev.mainCommit, publishedRevision: published, planRevision, tasks, runtimeRoot,
