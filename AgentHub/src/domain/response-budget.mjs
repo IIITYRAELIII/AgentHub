@@ -68,7 +68,7 @@ function coldPageFinal(items, knownFinal) {
 function shrinkTextToBudget(page, excessBytes, minimum) {
   // Each slot is one JSON string. Updating its encoded byte delta avoids
   // serializing the entire page again for every shortened message.
-  const slots = textSlots(page).map(slot => ({ slot, bytes: utf8ByteLength(slot.read()), jsonSize: null }));
+  const slots = textSlots(page).map(slot => ({ slot, bytes: utf8ByteLength(slot.read()) }));
   while (excessBytes > 0) {
     let largest;
     for (const entry of slots) {
@@ -79,10 +79,7 @@ function shrinkTextToBudget(page, excessBytes, minimum) {
     const next = truncateUtf8(previous, Math.max(minimum, Math.floor(largest.bytes * 0.65)));
     largest.slot.write(next);
     largest.bytes = utf8ByteLength(next);
-    const nextSize = jsonBytes(next);
-    const saved = (largest.jsonSize ?? jsonBytes(previous)) - nextSize;
-    largest.jsonSize = nextSize;
-    excessBytes -= saved;
+    excessBytes -= jsonBytes(previous) - jsonBytes(next);
   }
   return excessBytes;
 }
@@ -124,6 +121,18 @@ function trimActivities(entry) {
   return jsonBytes(activities.slice(0, removed)) - 2 + (entry.activities.length ? 1 : 0);
 }
 
+function hasSharedHistoryRecords(items) {
+  const seen = new Set();
+  for (const item of items) {
+    for (const record of [item, ...(item?.messages ?? []), ...(item?.activityGroups ?? [])]) {
+      if (!record || typeof record !== "object") continue;
+      if (seen.has(record)) return true;
+      seen.add(record);
+    }
+  }
+  return false;
+}
+
 export function fitTaskHistoryPayload(payload, {
   maxBytes,
   minimumTextBytes = 1_024,
@@ -154,12 +163,16 @@ export function fitTaskHistoryPayload(payload, {
     }
   }
 
+  // The copy API preserves aliases. In that case one mutation can change
+  // several JSON occurrences, so measure the result after the change.
+  const usesAliases = !ownedProjection && hasSharedHistoryRecords(result.items);
+  const remaining = (estimate) => usesAliases ? jsonBytes(result) - budget : estimate;
   let excessBytes = envelopeSize() + itemListBytes(sizes) - budget;
-  if (excessBytes > 0) excessBytes = shrinkTextToBudget(result, excessBytes, minimumTextBytes);
+  if (excessBytes > 0) excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes));
   while (excessBytes > 0) {
     const activityItem = result.items.find(item => (item.activities?.length ?? 0) > 0);
     if (activityItem) {
-      excessBytes -= trimActivities(activityItem);
+      excessBytes = remaining(excessBytes - trimActivities(activityItem));
       continue;
     }
     const groupedActivityItem = result.items.find((item) => (
@@ -167,7 +180,7 @@ export function fitTaskHistoryPayload(payload, {
     ));
     if (groupedActivityItem) {
       const group = groupedActivityItem.activityGroups.find((entry) => (entry.activities?.length ?? 0) > 0);
-      excessBytes -= trimActivities(group);
+      excessBytes = remaining(excessBytes - trimActivities(group));
       continue;
     }
     if (result.items.length > 1) {
@@ -175,7 +188,7 @@ export function fitTaskHistoryPayload(payload, {
       const removed = result.items.shift();
       result.start += 1;
       result.nextBefore = result.start > 0 ? result.start : null;
-      excessBytes += envelopeSize() - previousEnvelopeSize - (jsonBytes(removed) || 4) - 1;
+      excessBytes = remaining(excessBytes + envelopeSize() - previousEnvelopeSize - (jsonBytes(removed) || 4) - 1);
       continue;
     }
     break;

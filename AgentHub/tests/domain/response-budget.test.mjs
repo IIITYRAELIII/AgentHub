@@ -116,3 +116,16 @@ test("dropping a turn budgets the new pagination cursor and JSON escaping exactl
     TaskHistoryResponseBudgetError);
   assert.equal(page.items.length, 2);
 });
+
+test("copy mode accounts for every JSON occurrence of the same activity group", () => {
+  const shared = { id: "shared", activities: [{ detail: "x".repeat(100_000) }] };
+  const page = { start: 0, end: 1, nextBefore: null, items: [
+    { id: "turn", activityGroups: [shared, shared] },
+  ] };
+  const fitted = fitTaskHistoryPayload(page, { maxBytes: 65_536 });
+  const [first, second] = fitted.items[0].activityGroups;
+  assert.equal(first, second);
+  assert.deepEqual(first.activities, []);
+  assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= 65_536);
+  assert.equal(shared.activities[0].detail.length, 100_000);
+});
