@@ -96,7 +96,7 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
-test("cached navigation paints before selection; a new final clears only after exact painted SQLite read ACK", { timeout: 30000 }, async (t) => {
+test("cached navigation paints before selection; a new final clears locally after paint and persists the exact read on ACK", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });
   let revision = 1;
@@ -104,6 +104,7 @@ test("cached navigation paints before selection; a new final clears only after e
   let holdAck = false;
   let releaseAck;
   const ackGate = new Promise(resolve => { releaseAck = resolve; });
+  const persistedNewRead = Promise.withResolvers();
   const serverReads = [];
   const completedAt = "2026-11-05T00:00:00.000Z";
   const service = new DesktopReadModelService({
@@ -128,6 +129,7 @@ test("cached navigation paints before selection; a new final clears only after e
       if (holdAck) await ackGate;
       row.result = await service.markTaskRead(params);
       row.completedAt = Date.now();
+      if (params.final.revision === 2) persistedNewRead.resolve(row.result);
       return row.result;
     });
     await page.addInitScript(() => {
@@ -204,6 +206,7 @@ test("cached navigation paints before selection; a new final clears only after e
     assert.equal(cached.acks, 1, "cached revision1 is not display evidence for unseen revision2");
     assert.equal(cached.badge, true);
     await page.waitForFunction(() => window.__critical.held.some(m => m.action === "task-history"));
+    await drainTrace();
     await page.evaluate(body => {
       const p = window.__critical;
       p.respond(p.held.find(m => m.action === "task-history"), body);
@@ -214,15 +217,17 @@ test("cached navigation paints before selection; a new final clears only after e
       badge: document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"),
       acknowledgement: window.__critical.acknowledgements[1],
     }), started);
-    assert.equal(painted.badge, true, "a displayed final alone cannot clear before its durable exact receipt");
+    assert.equal(painted.badge, false, "the exact displayed final clears this document's marker without waiting for the write");
     assert.equal(serverReads[1].result, undefined);
+    const whilePending = await service.snapshot();
+    assert.equal(whilePending.tasks.find(task => task.threadId === "thread-b").unread, true);
     assert.equal(painted.acknowledgement.params.final.revision, 2);
     assert.ok(painted.acknowledgement.renderedRevision.includes(2));
-    // Deliver the fixture's earlier traces before releasing the held read receipt.
+    const clearedAtMs = painted.elapsedMs;
+    // The local paint and the later durable receipt retain the same original ID.
     await drainTrace();
     releaseAck();
-    await page.waitForFunction(() => !document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"));
-    const clearedAtMs = await page.evaluate(start => performance.now() - start, started);
+    assert.equal((await persistedNewRead.promise).marked, true);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const durable = await service.snapshot();
     assert.equal(durable.tasks.find(task => task.threadId === "thread-b").unread, false);
@@ -232,7 +237,10 @@ test("cached navigation paints before selection; a new final clears only after e
     const events = traceBatches.flatMap(batch => batch.events ?? []);
     const ackId = serverReads[1].params.clientTraceId;
     const ackEvents = events.filter(event => event.commandId === ackId);
-    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "viewed"));
+    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "viewed"),
+      JSON.stringify({ actions: ackEvents.map(event => event.metadata?.action),
+        reportedActions: [...new Set(events.map(event => event.metadata?.action))],
+        batches: traceBatches.length }));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-receipt" && event.metadata?.render === "confirmed"));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-clear" && event.outcome === "succeeded"));
     assert.ok(events.some(event => event.metadata?.action === "history-page-paint"
