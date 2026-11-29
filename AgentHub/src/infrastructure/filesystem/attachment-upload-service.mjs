@@ -75,6 +75,8 @@ export class AttachmentUploadService {
   #limits;
   #now;
   #queues = new Map();
+  #readyReads = new Set();
+  #pendingCancels = new Map();
   #cleanupPending = null;
   #readStream;
   #timer;
@@ -263,9 +265,27 @@ export class AttachmentUploadService {
       return this.#publishReady(user, records, record, directory, temporary, sha256);
     }, timings);
   }
-  status(userId, uploadId, timings = null) {
-    const user = this.#user(userId);
-    return this.#run(user, async () => this.#verifiedView(user, (await this.#record(user, this.#id(uploadId))).record), timings);
+  async status(userId, uploadId, timings = null) {
+    const user = this.#user(userId), id = this.#id(uploadId);
+    const queued = () => this.#run(user, async () => {
+      const { record } = await this.#record(user, id);
+      return this.#verifiedView(user, record);
+    }, timings);
+    if (this.#closed || !this.#queues.has(user) || this.#pendingCancels.has(`${user}:${id}`)) {
+      return queued();
+    }
+
+    // The index is published by atomic rename after ready bytes are linked.
+    // A ready receipt can recover independently of writes for other uploads.
+    // Absence and incomplete or expired states still need the serialized owner.
+    const result = observations.run(timings, async () => {
+      const record = (await this.#load(user)).find(item => item.uploadId === id);
+      if (record?.status !== "ready" || record.expiresAt <= this.#now()) return queued();
+      return this.#verifiedView(user, record);
+    });
+    this.#readyReads.add(result);
+    try { return await result; }
+    finally { this.#readyReads.delete(result); }
   }
   putChunk(userId, uploadId, index, body, sha256, timings = null) {
     return this.#run(this.#user(userId), async () => {
@@ -341,9 +361,10 @@ export class AttachmentUploadService {
     await measured("storageCleanup", () => rm(directory, { recursive: true, force: true }));
     return this.#view(record);
   }
-  cancel(userId, uploadId, timings = null) {
-    return this.#run(this.#user(userId), async () => {
-      const user = this.#user(userId), id = this.#id(uploadId);
+  async cancel(userId, uploadId, timings = null) {
+    const user = this.#user(userId), id = this.#id(uploadId);
+    const key = `${user}:${id}`;
+    const result = this.#run(user, async () => {
       const { records, record } = await this.#record(user, id);
       record.status = "cancelled";
       delete record.path; delete record.sha256;
@@ -351,11 +372,16 @@ export class AttachmentUploadService {
       await measured("storageCleanup", () => rm(path.join(this.#directory(user), id), { recursive: true, force: true }));
       return this.#view(record);
     }, timings);
+    this.#pendingCancels.set(key, result);
+    try { return await result; }
+    finally {
+      if (this.#pendingCancels.get(key) === result) this.#pendingCancels.delete(key);
+    }
   }
   async close() {
     clearInterval(this.#timer);
     this.#closed = true;
-    await Promise.allSettled([...this.#queues.values(), this.#cleanupPending]);
+    await Promise.allSettled([...this.#queues.values(), ...this.#readyReads, this.#cleanupPending]);
     await this.#cursor?.close();
     this.#cursor = null;
   }
