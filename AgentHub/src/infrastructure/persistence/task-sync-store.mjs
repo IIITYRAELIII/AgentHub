@@ -2880,7 +2880,11 @@ export class LocalTaskSyncStore {
     if (!candidates.length) return page;
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
       this.#recoverTerminalCommandIdentities(candidates)
-    )), { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:page-terminal-recovery" });
+    )), {
+      timeoutMs: this.#mutationTimeoutMs,
+      requestId: "task-sync:page-terminal-recovery",
+      onTiming: timing?.sqliteMutation?.("history-terminal-identity-repair-sqlite"),
+    });
     if (timing) await timing.measure("history-terminal-identity-repair", repair);
     else await repair();
     // SQLite counts writes on this connection even outside #transaction.

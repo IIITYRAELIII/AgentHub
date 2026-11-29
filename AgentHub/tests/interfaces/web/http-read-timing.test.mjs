@@ -26,15 +26,27 @@ test("read diagnostics keep original identity, errors, sync CPU and aborted outc
   const answer = timing.sync("http-json-encode", () => { now += 20; cpu += 14000; return "body"; });
   assert.equal(answer, "body");
   await assert.rejects(timing.measure("http-snapshot-read", async () => { now += 10; throw new Error("private body"); }));
+  const repair = timing.sqliteMutation("history-terminal-identity-repair-sqlite");
+  now += 59;
+  repair({ queueWaitMs: 15, executionMs: 44, persistenceMs: 12, contentionWaitMs: 32,
+    attempts: 3, outcome: "error", error: "private repair failure" });
   response.emit("close"); response.emit("finish");
   assert.ok(spans.every(x => x.commandId === "original-1"));
   const encode = spans.find(x => x.stage === "http-json-encode" && x.outcome === "succeeded");
   assert.equal(encode.monotonicDurationMs, 20);
   assert.equal(encode.metadata.threadCpuWindowMs, 14);
   assert.equal(encode.metadata.synchronous, true);
+  const sqlite = spans.find(x => x.stage === "history-terminal-identity-repair-sqlite");
+  assert.equal(sqlite.outcome, "failed");
+  assert.equal(sqlite.monotonicDurationMs, 59);
+  assert.equal(sqlite.metadata.startedAtMs, 1030);
+  assert.equal(sqlite.observedAtMs, 1089);
+  assert.deepEqual(sqlite.metadata, { route: "snapshot", operationSpanId: encode.metadata.operationSpanId,
+    startedAtMs: 1030, queueWaitMs: 15, executionMs: 44, persistenceMs: 12, contentionWaitMs: 32, attempts: 3 });
   assert.equal(spans.at(-1).metadata.failureKind, "aborted");
   assert.equal(spans.filter(x => x.stage === "http-read" && x.outcome !== "started").length, 1);
   assert.doesNotMatch(JSON.stringify(spans), /private body/u);
+  assert.doesNotMatch(JSON.stringify(spans), /private repair failure/u);
   assert.equal(createHttpReadTiming({ commandId: "secret invalid id", route: "snapshot" }), null);
 });
 

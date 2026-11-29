@@ -315,6 +315,13 @@ async function verifyColdHistory(newerRequests = "none") {
       assert.ok(phaseTrace.some(span => span.stage === stage && span.outcome === "succeeded"
         && span.monotonicDurationMs >= 0), stage);
     }
+    const repair = traces.find(span => span.commandId === studies[0].id
+      && span.stage === "history-terminal-identity-repair-sqlite");
+    assert.equal(repair?.outcome, "succeeded");
+    assert.equal(repair.metadata.attempts, 1);
+    for (const key of ["queueWaitMs", "executionMs", "persistenceMs", "contentionWaitMs"]) {
+      assert.ok(Number.isFinite(repair.metadata[key]) && repair.metadata[key] >= 0, key);
+    }
     const parsedResponse = phaseTrace.find(span => span.action === "http-history-json-parse" && span.outcome === "succeeded");
     const resource = phaseTrace.find(span => span.action === "http-history-resource");
     assert.ok(parsedResponse);
