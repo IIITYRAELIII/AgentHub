@@ -80,3 +80,39 @@ test("task history is fitted by bytes and keeps the newest identity", () => {
   assert.equal(result.transportTruncated, true);
   assert.ok(result.items.at(-1).activityGroups.length > 0);
 });
+
+test("fitting an owned history page leaves shared activity and reasoning intact", () => {
+  const reasoning = "Рассуждение 🌧".repeat(3_000);
+  const activities = Object.freeze(Array.from({ length: 24 }, (_, id) => Object.freeze({
+    id, detail: 'Ответ "\\"\n'.repeat(450),
+  })));
+  const group = Object.freeze({ reasoning, activities });
+  const page = { start: 9, end: 10, nextBefore: 9, items: [{
+    id: "turn", activityGroups: [group], activities,
+    messages: [{ role: "agent", text: "Ответ".repeat(8_000) }],
+  }] };
+  const options = { maxBytes: 65_536, reservedBytes: 35 };
+  const copied = fitTaskHistoryPayload(page, options);
+  const owned = fitTaskHistoryPayload(page, { ...options, ownedProjection: true });
+  assert.equal(owned, page);
+  assert.deepEqual(owned, copied);
+  assert.ok(utf8ByteLength(JSON.stringify(owned)) <= options.maxBytes - options.reservedBytes);
+  assert.ok(owned.items[0].activityGroups[0].activities.length < activities.length);
+  assert.equal(group.reasoning, reasoning);
+  assert.equal(group.activities, activities);
+  assert.equal(activities.length, 24);
+});
+
+test("dropping a turn budgets the new pagination cursor and JSON escaping exactly", () => {
+  const latest = { id: "latest", metadata: '\\"🌧\n\u0001'.repeat(31) };
+  const page = { start: 9, end: 11, nextBefore: 9, items: [
+    { id: "older", metadata: "🧭".repeat(30_000) }, latest,
+  ] };
+  const expected = { ...page, start: 10, nextBefore: 10, items: [latest], transportTruncated: true };
+  const fittedBytes = utf8ByteLength(JSON.stringify(expected));
+  const options = { maxBytes: 65_536, reservedBytes: 65_536 - fittedBytes };
+  assert.deepEqual(fitTaskHistoryPayload(page, options), expected);
+  assert.throws(() => fitTaskHistoryPayload(page, { ...options, reservedBytes: options.reservedBytes + 1 }),
+    TaskHistoryResponseBudgetError);
+  assert.equal(page.items.length, 2);
+});

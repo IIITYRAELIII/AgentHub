@@ -797,7 +797,7 @@ test("desktop task history resolves selection and merges the active run", async 
     id: "client-4.png",
     type: "image/png",
   }]);
-  assert.deepEqual(calls.fit, { maxBytes: 3_500_000 });
+  assert.deepEqual(calls.fit, { ownedProjection: true, maxBytes: 3_500_000 });
   assert.match(result.version, /^[A-Za-z0-9_-]{22}$/u);
 });
 
@@ -2136,7 +2136,7 @@ test("desktop task history preserves pagination, field limits and response budge
   assert.equal(result.items[0].messages[1].text.length, 1_000);
   assert.equal(result.items[0].activities.length, 105);
   assert.equal(result.items[0].messages.some((message) => message.role === "tool"), false);
-  assert.deepEqual(calls.fit, { maxBytes: 64 * 1_024 });
+  assert.deepEqual(calls.fit, { ownedProjection: true, maxBytes: 64 * 1_024 });
 });
 
 test("desktop task history can await provider hydration for a completed image response", async () => {

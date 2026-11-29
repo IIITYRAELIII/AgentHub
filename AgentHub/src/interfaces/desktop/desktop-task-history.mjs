@@ -1155,11 +1155,14 @@ export function createDesktopTaskHistoryFactory({
     const focused = focusIndex >= 0 ? payload.items[focusIndex] : null;
     if (focusOutsidePage) payload.items.pop();
     const fitted = sync("history-fit-page", () => {
-      const fitOptions = deferProviderRefresh ? {
-        preferCompleteTail: true,
-        knownFinal: params.knownFinal ?? entry.latestFinal,
-        reservedBytes: Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH,
-      } : {};
+      const fitOptions = {
+        ownedProjection: true,
+        ...(deferProviderRefresh ? {
+          preferCompleteTail: true,
+          knownFinal: params.knownFinal ?? entry.latestFinal,
+          reservedBytes: Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH,
+        } : {}),
+      };
       const maxBytes = Math.min(
         Math.max(Number(params.maxResponseBytes) || 3_500_000, 64 * 1_024),
         3_500_000,

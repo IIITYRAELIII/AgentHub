@@ -13,6 +13,15 @@ export function utf8ByteLength(value) {
   return Buffer.byteLength(String(value ?? ""), "utf8");
 }
 
+function jsonBytes(value) {
+  return utf8ByteLength(JSON.stringify(value));
+}
+
+function itemListBytes(sizes) {
+  // The envelope already includes the square brackets for an empty array.
+  return sizes.reduce((total, size) => total + size, Math.max(0, sizes.length - 1));
+}
+
 export function truncateUtf8(value, maxBytes, suffix = ELLIPSIS) {
   const text = String(value ?? "");
   const limit = Math.max(0, Math.trunc(Number(maxBytes) || 0));
@@ -59,22 +68,26 @@ function coldPageFinal(items, knownFinal) {
 function shrinkTextToBudget(page, excessBytes, minimum) {
   // Each slot is one JSON string. Updating its encoded byte delta avoids
   // serializing the entire page again for every shortened message.
-  const slots = textSlots(page).map(slot => ({ slot, bytes: utf8ByteLength(slot.read()) }));
+  const slots = textSlots(page).map(slot => ({ slot, bytes: utf8ByteLength(slot.read()), jsonSize: null }));
   while (excessBytes > 0) {
     let largest;
     for (const entry of slots) {
       if (entry.bytes > (largest?.bytes ?? minimum)) largest = entry;
     }
-    if (!largest) return;
+    if (!largest) break;
     const previous = largest.slot.read();
     const next = truncateUtf8(previous, Math.max(minimum, Math.floor(largest.bytes * 0.65)));
     largest.slot.write(next);
     largest.bytes = utf8ByteLength(next);
-    excessBytes -= utf8ByteLength(JSON.stringify(previous)) - utf8ByteLength(JSON.stringify(next));
+    const nextSize = jsonBytes(next);
+    const saved = (largest.jsonSize ?? jsonBytes(previous)) - nextSize;
+    largest.jsonSize = nextSize;
+    excessBytes -= saved;
   }
+  return excessBytes;
 }
 
-function fitColdWindow(page, budget, knownFinal) {
+function fitColdWindow(page, sizes, budget, knownFinal) {
   const items = page.items;
   const envelope = { ...page, items: [] };
   let bytes = 0;
@@ -82,8 +95,8 @@ function fitColdWindow(page, budget, knownFinal) {
   for (let i = first; i >= 0; i -= 1) {
     envelope.start = page.start + i;
     envelope.nextBefore = envelope.start || null;
-    bytes += utf8ByteLength(JSON.stringify(items[i])) + (i === items.length - 1 ? 0 : 1);
-    if (bytes + utf8ByteLength(JSON.stringify(envelope)) > budget) break;
+    bytes += sizes[i] + (i === items.length - 1 ? 0 : 1);
+    if (bytes + jsonBytes(envelope) > budget) break;
     first = i;
   }
   const final = coldPageFinal(items, knownFinal);
@@ -93,11 +106,22 @@ function fitColdWindow(page, budget, knownFinal) {
     first = anchor;
     page.end = page.start + anchor + 1;
     page.items = [final];
+    sizes = [sizes[anchor]];
   } else {
     page.items = items.slice(first);
+    sizes = sizes.slice(first);
   }
   page.start += first;
   page.nextBefore = page.start || null;
+  return sizes;
+}
+
+function trimActivities(entry) {
+  const activities = entry.activities;
+  const removed = Math.ceil(activities.length / 2);
+  entry.activities = activities.slice(removed);
+  // Measure the removed prefix only. A surviving suffix loses its leading comma.
+  return jsonBytes(activities.slice(0, removed)) - 2 + (entry.activities.length ? 1 : 0);
 }
 
 export function fitTaskHistoryPayload(payload, {
@@ -106,39 +130,57 @@ export function fitTaskHistoryPayload(payload, {
   preferCompleteTail = false,
   knownFinal,
   reservedBytes = 0,
+  ownedProjection = false,
 } = {}) {
   const budget = Math.max(64 * 1_024, Math.trunc(Number(maxBytes) || 0)) - reservedBytes;
-  const result = structuredClone(payload);
-  const encodedSize = () => utf8ByteLength(JSON.stringify(result));
-  if (encodedSize() <= budget) return result;
+  const result = ownedProjection ? payload : structuredClone(payload);
+  if (!Array.isArray(result.items)) {
+    if (jsonBytes(result) <= budget) return result;
+    throw new TaskHistoryResponseBudgetError(budget);
+  }
+  const envelopeSize = () => jsonBytes({ ...result, items: [] });
+  let sizes = Array.from(result.items, item => jsonBytes(item) || 4);
+  if (envelopeSize() + itemListBytes(sizes) <= budget) return result;
   result.transportTruncated = true;
-  if (preferCompleteTail && result.items?.length > 1) fitColdWindow(result, budget, knownFinal);
+  if (preferCompleteTail && result.items.length > 1) {
+    sizes = fitColdWindow(result, sizes, budget, knownFinal);
+  }
 
-  const excessBytes = encodedSize() - budget;
-  if (excessBytes > 0) shrinkTextToBudget(result, excessBytes, minimumTextBytes);
-  while (encodedSize() > budget) {
-    const activityItem = (result.items ?? []).find((item) => (item.activities?.length ?? 0) > 0);
+  // The projected turns and messages are request-owned. Activity groups can
+  // still refer to stored history; detach only the records we may shorten.
+  if (ownedProjection) {
+    for (const item of result.items) {
+      if (item.activityGroups?.length) item.activityGroups = item.activityGroups.map(group => ({ ...group }));
+    }
+  }
+
+  let excessBytes = envelopeSize() + itemListBytes(sizes) - budget;
+  if (excessBytes > 0) excessBytes = shrinkTextToBudget(result, excessBytes, minimumTextBytes);
+  while (excessBytes > 0) {
+    const activityItem = result.items.find(item => (item.activities?.length ?? 0) > 0);
     if (activityItem) {
-      activityItem.activities = activityItem.activities.slice(Math.ceil(activityItem.activities.length / 2));
+      excessBytes -= trimActivities(activityItem);
       continue;
     }
-    const groupedActivityItem = (result.items ?? []).find((item) => (
+    const groupedActivityItem = result.items.find((item) => (
       item.activityGroups?.some((group) => (group.activities?.length ?? 0) > 0)
     ));
     if (groupedActivityItem) {
       const group = groupedActivityItem.activityGroups.find((entry) => (entry.activities?.length ?? 0) > 0);
-      group.activities = group.activities.slice(Math.ceil(group.activities.length / 2));
+      excessBytes -= trimActivities(group);
       continue;
     }
-    if ((result.items?.length ?? 0) > 1) {
-      result.items.shift();
+    if (result.items.length > 1) {
+      const previousEnvelopeSize = envelopeSize();
+      const removed = result.items.shift();
       result.start += 1;
       result.nextBefore = result.start > 0 ? result.start : null;
+      excessBytes += envelopeSize() - previousEnvelopeSize - (jsonBytes(removed) || 4) - 1;
       continue;
     }
     break;
   }
-  if (encodedSize() > budget) {
+  if (excessBytes > 0) {
     throw new TaskHistoryResponseBudgetError(budget);
   }
   return result;
