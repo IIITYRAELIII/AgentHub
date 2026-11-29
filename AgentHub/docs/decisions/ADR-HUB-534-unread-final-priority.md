@@ -11,7 +11,7 @@ The terminal transaction indexes the turn identity, terminal revision, completio
 and verified answer origin. The read model selects entries at the account cursor using
 the chronology index. Legacy last-message identities seed the transition. Pre-index
 answers already overwritten in a legacy projection do not require a history scan.
-Selecting an answer acknowledges its chronological prefix. Clicking the tail button in either an idle or running Thread
+Selecting an answer acknowledges its chronological prefix. Clicking "Вниз" in an idle Thread only scrolls. Clicking the running turn
 acknowledges the observed tail. New arrivals retain their own marker. The selected
 Thread’s current run projection owns the button label through tab changes and history completion. Clearing dotted marks skips a solid mark.
 

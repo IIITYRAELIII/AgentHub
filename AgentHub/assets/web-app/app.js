@@ -4635,7 +4635,8 @@ function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
-    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
+    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId,
+      working: button.hasAttribute("data-working") }),
   }));
 }
 
