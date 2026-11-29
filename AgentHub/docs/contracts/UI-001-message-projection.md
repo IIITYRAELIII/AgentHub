@@ -523,7 +523,7 @@ receipts are independent and are not evicted with history (ADR-HUB-343).
 
 Known phased Codex rollout items retain their native item identity and phase
 through observation and active-history projection. Commentary remains in its
-trace group and is identified as a message during work. A native partial answer
+trace group and is displayed without a phase heading. A native partial answer
 occupies an individually labelled block in the same ordered trace, with the
 following tool steps attached to that block. The explicit streaming final keeps
 its own answer body and citations even when text repeats across distinct native

@@ -365,7 +365,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
     await card.getByText(shared, { exact: true }).waitFor();
-    assert.equal(await card.getByText("По ходу работы", { exact: true }).count(), 1);
+    assert.equal(await card.getByText("По ходу работы", { exact: true }).count(), 0);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
 
     await applyFixtureSnapshot(page, await project(partial, "phase-partial"));
@@ -429,7 +429,8 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       for (const reload of [false, true]) {
         if (reload) await saved.reload({ waitUntil: "load" });
         await saved.evaluate(() => window.AgentHub.showSelectedTask());
-        await saved.getByText("По ходу работы", { exact: true }).waitFor();
+        await saved.getByText(shared, { exact: true }).first().waitFor();
+        assert.equal(await saved.getByText("По ходу работы", { exact: true }).count(), 0);
         assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
         assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
         assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);

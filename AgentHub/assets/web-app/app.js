@@ -7915,8 +7915,7 @@ function traceReasoningNode(group, identity = null) {
 }
 
 function traceOutputNodes(group, identity) {
-  const label = group.phase === "partial_answer" ? "Промежуточный ответ"
-    : group.phase === "commentary" ? "По ходу работы" : "";
+  const label = group.phase === "partial_answer" ? "Промежуточный ответ" : "";
   const body = traceReasoningNode(group, identity);
   if (!label) return [body];
   return [el("div", { class: "turn-trace-phase", "data-phase": group.phase, text: label }), body];
