@@ -8,7 +8,7 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot } from "./composer-production.fixture.mjs";
 
-for (const running of [false, true]) test(`${running ? "running tail acknowledges the observed prefix" : "idle Down scrolls and preserves the unread queue"}`, async t => {
+for (const running of [false, true]) test(`queued answers and the ${running ? "running" : "idle"} chat tail consume only their observed prefix`, async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "hub-ready-queue-"));
   const terminals = new ProviderTurnTerminalStore({ dataDir });
   const store = new TaskReadStateStore({ dataDir });
@@ -93,16 +93,24 @@ for (const running of [false, true]) test(`${running ? "running tail acknowledge
   if (!running) {
     const down = page.getByRole("button", { name: "Прокрутить чат вниз", exact: true });
     assert.equal(await down.innerText(), "Вниз");
+    let releaseRead;
+    holdRead = new Promise(resolve => { releaseRead = resolve; });
+    t.after(releaseRead);
     await down.click();
     await page.waitForFunction(() => {
       const scroll = document.querySelector("[data-chat-scroll]");
       return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 2;
     });
-    const pendingIds = ["mine-next", "sub-one", "sub-two"];
-    assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
-    assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(answer => answer.turnId), pendingIds);
-    await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "idle-after-down" });
-    assert.deepEqual(await list.locator("button").evaluateAll(buttons => buttons.map(button => button.dataset.readyTurn)), pendingIds);
+    assert.deepEqual(reads.map(read => read.final.turnId), ["mine", "sub-two"]);
+    const updatedAt = "2026-11-24T08:06:00Z";
+    await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId: "late",
+      status: "completed", finalAnswer: "New answer", lastMessage: { text: "New answer", updatedAt }, payload: {} });
+    await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "answer-after-down" });
+    await list.locator("[data-ready-turn=late]").waitFor();
+    releaseRead();
+    await list.locator("[data-ready-turn=sub-two]").waitFor({state: "detached"});
+    assert.deepEqual(await list.locator("button").allTextContents(), ["New answer"]);
+    assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(final => final.turnId), ["late"]);
     assert.deepEqual(errors, []);
     return;
   }
@@ -123,22 +131,12 @@ for (const running of [false, true]) test(`${running ? "running tail acknowledge
   await applyFixtureSnapshot(page, late);
   assert.equal(await list.locator("button").count(), 1);
   const working = page.locator("[data-chat-scroll-down][data-working]");
-  let releaseRead;
-  holdRead = new Promise(resolve => { releaseRead = resolve; });
-  t.after(releaseRead);
   await working.click();
-  const updatedAt = "2026-11-24T08:06:00Z";
-  await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId: "late",
-    status: "completed", finalAnswer: "New answer", lastMessage: { text: "New answer", updatedAt }, payload: {} });
-  await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "answer-after-running-click" });
-  await list.locator("[data-ready-turn=late]").waitFor();
-  releaseRead();
-  await list.locator("[data-ready-turn=sub-two]").waitFor({state:"detached"});
-  assert.deepEqual(await list.locator("button").allTextContents(), ["New answer"]);
+  await list.locator("button").waitFor({state:"detached"});
   assert.equal(await working.isVisible(), true);
   await page.waitForFunction(() => { const p=document.querySelector("[data-chat-scroll]"); return p.scrollHeight-p.clientHeight-p.scrollTop<2; });
   assert.deepEqual(reads.map(r => r.final.turnId), ["mine","mine-next","sub-one","sub-two"]);
-  assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(answer => answer.turnId), ["late"]);
+  assert.equal((await service.snapshot()).tasks[1].unread,false);
   assert.deepEqual(errors,[]);
 
 });
