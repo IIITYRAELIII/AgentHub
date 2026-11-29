@@ -1937,6 +1937,7 @@ function removeComposerTask(taskId) {
   discardAttachmentPreviews(id);
   attachmentOperationSequences.delete(id);
   clearPendingAnnotation(id);
+  dismissAnnotationFailure(id);
 }
 
 function captureComposerTaskOperation(taskId = state.selectedId) {
@@ -1965,6 +1966,7 @@ function advanceComposerAsyncOperationFence(taskId) {
   if (!id) return;
   attachmentOperationSequences.set(id, (attachmentOperationSequences.get(id) ?? 0) + 1);
   clearPendingAnnotation(id);
+  dismissAnnotationFailure(id);
   discardAttachmentPreviews(id);
 }
 
@@ -5817,12 +5819,13 @@ function selectTaskFromUi(id, {
   preservePane = false,
 } = {}) {
   if (!id) return;
+  const selectionStarted = performance.now();
   const target = state.tasks.find(task => task.id === id);
   const saved = savedChatPosition(target);
   const hasSavedMessage = saved?.pinned || (saved && state.messages.get(id)?.some(message => message.id === saved.anchor.id));
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
-    emit("task:select", { id });
+    emit("task:select", { id, selectionStarted });
     return;
   }
   saveDraft();
@@ -5840,7 +5843,7 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
-  emit("task:select", { id });
+  emit("task:select", { id, selectionStarted });
 }
 
 /* ================================================================== чат */
@@ -6124,7 +6127,12 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     rememberChatPosition();
   }
   if (activeChatId && (activeChatId !== task.id || activeChatHistoryBinding !== historyBinding)) {
-    clearPendingAnnotation(activeChatId);
+    const operation = pendingAnnotationOperations.get(activeChatId);
+    if (activeChatId === task.id && operation?.preview) {
+      showAnnotationFailure(activeChatId, operation, "Источник цитаты сменился. Выдели фрагмент заново.");
+    } else {
+      clearPendingAnnotation(activeChatId);
+    }
   }
   if (taskChanged) chatScrollControllers.get(chatScroll)?.noteUserIntent();
 
@@ -9954,6 +9962,7 @@ let pendingAnnotationSelection = null;
 let lastAnnotationSelection = null;
 let lastTouchSelectionAt = 0;
 const pendingAnnotationOperations = new Map();
+const annotationFailurePreviews = new Map();
 const TOUCH_CONTEXT_MENU_WINDOW_MS = 3_000;
 
 function currentAnnotations() {
@@ -9972,9 +9981,11 @@ function currentAnnotationPreview() {
 
 function renderAnnotations() {
   const preview = currentAnnotationPreview();
+  const failure = annotationFailurePreviews.get(state.selectedId);
   annotationsBox.replaceChildren();
-  annotationsBox.hidden = annotations.length === 0 && !preview;
+  annotationsBox.hidden = annotations.length === 0 && !preview && !failure;
   annotations.forEach(appendAnnotation);
+  if (failure) annotationsBox.append(failure);
   if (preview) annotationsBox.append(preview);
 }
 
@@ -10003,6 +10014,11 @@ function appendAnnotation(annotation, index) {
 }
 
 annotationsBox.addEventListener("click", (event) => {
+  if (event.target.closest("[data-dismiss-annotation-failure]")) {
+    dismissAnnotationFailure(state.selectedId);
+    composerInput.focus({ preventScroll: true });
+    return;
+  }
   if (event.target.closest("[data-cancel-annotation-preview]") && currentAnnotationPreview()) {
     clearPendingAnnotation(state.selectedId);
     composerInput.focus({ preventScroll: true });
@@ -10271,6 +10287,35 @@ function clearPendingAnnotation(taskId) {
   }
 }
 
+function dismissAnnotationFailure(taskId) {
+  const preview = annotationFailurePreviews.get(taskId);
+  if (!preview) return;
+  annotationFailurePreviews.delete(taskId);
+  if (preview.isConnected) {
+    preview.remove();
+    annotationsBox.hidden = annotationsBox.childElementCount === 0;
+  }
+}
+
+function showAnnotationFailure(taskId, operation, message) {
+  clearPendingAnnotation(taskId);
+  const preview = operation.preview;
+  if (!preview) return false;
+  const status = preview.querySelector('[role="status"]');
+  status.textContent = message;
+  status.setAttribute("role", "alert");
+  const dismiss = preview.querySelector("[data-cancel-annotation-preview]");
+  dismiss.removeAttribute("data-cancel-annotation-preview");
+  dismiss.setAttribute("data-dismiss-annotation-failure", "");
+  dismissAnnotationFailure(taskId);
+  annotationFailurePreviews.set(taskId, preview);
+  if (state.selectedId === taskId) {
+    annotationsBox.append(preview);
+    annotationsBox.hidden = false;
+  }
+  return true;
+}
+
 async function addAnnotation(selection) {
   const quote = normalizedAnnotationQuote(selection?.quote);
   if (!quote) {
@@ -10280,6 +10325,7 @@ async function addAnnotation(selection) {
   const operation = captureComposerTaskOperation();
   if (!operation || pendingAnnotationOperations.has(operation.taskId)) return false;
   const { taskId } = operation;
+  dismissAnnotationFailure(taskId);
   const trace = window.AgentHubCommandTrace;
   const commandId = trace.currentId() || trace.newId();
   const started = trace.now();
@@ -10315,18 +10361,24 @@ async function addAnnotation(selection) {
     next = responseAnnotationRefusal("source-error", commandId);
   }
   const owned = isPending();
-  if (owned) clearPendingAnnotation(taskId);
   if (!owned || !isSelectedOperation()) {
+    if (owned && state.selectedId === taskId) {
+      showAnnotationFailure(taskId, operation, "Источник цитаты сменился. Выдели фрагмент заново.");
+    } else if (owned) {
+      clearPendingAnnotation(taskId);
+    }
     trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
       { decision: "superseded" }, Date.now(), "cancelled");
     return false;
   }
   if (!next) {
-    showToast("Не удалось подтвердить источник выделенного фрагмента.");
+    const message = "Не удалось подтвердить источник выделенного фрагмента.";
+    if (!showAnnotationFailure(taskId, operation, message)) showToast(message);
     trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
       { decision: "source-refused" }, Date.now(), "failed");
     return false;
   }
+  clearPendingAnnotation(taskId);
   const current = composerDraftSnapshot(taskId);
   if (current.annotations.some((annotation) => duplicateResponseAnnotation(annotation, next))) {
     showToast("Этот фрагмент уже добавлен.");

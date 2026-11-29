@@ -218,6 +218,10 @@ export function createDesktopControlRouter({
             action,
             effect: async () => {
               liveResult = await execute();
+              if (action === "send-message" && liveResult?.queueAdmission) {
+                const { queueAdmission: _queueAdmission, ...result } = liveResult;
+                return projectDesktopReceiptResult(result);
+              }
               return projectDesktopReceiptResult(liveResult);
             },
             reconcile: typeof reconcileMutation === "function"

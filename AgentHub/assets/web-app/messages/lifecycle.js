@@ -202,10 +202,10 @@ function activeRunSubmissionTiming(run) {
   };
 }
 
-function activeRunMessageReceipts(tasks) {
+function runMessageReceipts(tasks, selectRun) {
   const receipts = [];
   for (const task of Array.isArray(tasks) ? tasks : []) {
-    const run = activeTaskRun(task);
+    const run = selectRun(task);
     const clientUserMessageId = String(run?.clientUserMessageId ?? "").trim();
     const provider = String(task?.provider ?? run?.provider ?? "").trim();
     const threadId = String(task?.threadId ?? run?.threadId ?? "").trim();
@@ -223,12 +223,16 @@ function activeRunMessageReceipts(tasks) {
       startedAt,
       deliveredAt: startedAt,
       started: true,
-      unknown: run.activityUnknown === true,
+      unknown: task.activityUnknown === true || run.activityUnknown === true,
       providerConnection: run.providerConnection ?? null,
       attachments: Array.isArray(rootMessage?.attachments) ? rootMessage.attachments : [],
     });
   }
   return receipts;
+}
+
+function activeRunMessageReceipts(tasks) {
+  return runMessageReceipts(tasks, activeTaskRun);
 }
 
 function runHasAuthoritativeProviderAcceptance(run) {
@@ -243,12 +247,12 @@ function runHasAuthoritativeProviderAcceptance(run) {
   );
 }
 
-function authoritativeActiveRunMessageReceipts(tasks) {
-  return activeRunMessageReceipts(
-    (Array.isArray(tasks) ? tasks : []).filter((task) => (
-      runHasAuthoritativeProviderAcceptance(activeTaskRun(task))
-    )),
-  ).map((receipt) => ({
+function authoritativeRunMessageReceipts(tasks) {
+  return runMessageReceipts(tasks, (task) => {
+    // Desktop can retain the accepted run while current activity is unknown.
+    const run = task?.activityUnknown === true ? task.run : activeTaskRun(task);
+    return runHasAuthoritativeProviderAcceptance(run) ? run : null;
+  }).map((receipt) => ({
     ...receipt,
     providerAccepted: true,
   }));
@@ -1624,6 +1628,8 @@ function historicalMessagesForDisplay(item) {
       role: "agent",
       text: String(item.answer ?? ""),
       traceOnly: !String(item.answer ?? "").trim(),
+      ...(item.transportOriginalAnswerSha256
+        ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}),
     });
   }
   let userIndex = 0;
@@ -1843,6 +1849,8 @@ function createHistoryMessageProjection({
       ...(message.model ? { model: message.model } : {}),
       author: conversationMessageAuthor(message, itemProvider),
       text: message.text,
+      ...(message.transportOriginalTextSha256
+        ? { transportOriginalTextSha256: message.transportOriginalTextSha256 } : {}),
       ...(message.role === "user" ? {
         responseAnnotations: message.responseAnnotations,
         responseAnnotationRequest: message.responseAnnotationRequest,
@@ -1992,7 +2000,7 @@ function createHistoryMessageProjection({
 globalThis.AgentHubMessageLifecycle = Object.freeze({
   createHistoryMessageProjection,
   activeRunSubmissionTiming,
-  authoritativeActiveRunMessageReceipts,
+  authoritativeRunMessageReceipts,
   activeRunMessageReceipts,
   activeStageLabel,
   activeTaskRun,

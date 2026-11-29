@@ -294,13 +294,16 @@ test('persisted cursor learned from a snapshot settles a lost reply and survives
   } finally { await page.close(); await browser.close(); }
 });
 
-test('late prior-revision acknowledgement cannot clear a new unread revision or active run', { timeout: 20000 }, async () => {
+test('view clears both markers before the receipt; a new unread revision and active run survive the late reply', { timeout: 20000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
   try {
     await readFixture(page);
     await page.evaluate(() => { window.__readMode = 'hold'; });
     await selectReady(page);
+    await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]')?.hasAttribute('data-answer-ready')
+      && !document.querySelector('[data-activity-task-id="stream-b"]')?.hasAttribute('data-answer-ready'));
+    assert.equal(await page.evaluate(() => window.__readRequests.length), 1);
     await page.evaluate(() => { window.__historyMode = 'hold'; });
     const next = readySnapshot(2);
     await applyFixtureSnapshot(page, next);

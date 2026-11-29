@@ -106,7 +106,7 @@ const MAX_CONTROL_REQUEST_BYTES = 512 * 1024;
 const MAX_MOBILE_UPDATE_BYTES = 100 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
-const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message", "open-turn", "open-task"]);
+const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message", "open-turn", "open-task", "select-task", "cancel-run"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -223,6 +223,7 @@ const DEVICE_SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const VSCODE_WEBVIEW_ORIGIN = /^(?:vscode-webview:\/\/[a-z0-9-]+|https:\/\/[a-z0-9-]+\.vscode-cdn\.net)$/iu;
 const JSON_GZIP_MIN_BYTES = 16 * 1_024;
 const COLD_HISTORY_IDENTITY_MAX_BYTES = 128 * 1_024;
+const INTERACTIVE_JSON_GZIP_WAIT_MS = 250;
 
 function safeEqualText(left, right) {
   const leftBytes = Buffer.from(String(left ?? ""), "utf8");
@@ -439,10 +440,12 @@ function varyHeader(...values) {
 export function createJsonResponder({ compress = gzip, maxConcurrentCompressions = 2 } = {}) {
   let activeCompressions = 0;
   return function json(response, statusCode, value, method = "GET", options = {}) {
-    const { acceptEncoding = "", headers = {}, timing = null, coldHistory = false, localHistory = false, ...sendOptions } = options;
+    const { acceptEncoding = "", headers = {}, timing = null, coldHistory = false,
+      interactive = false, loopback = false, ...sendOptions } = options;
     const encode = () => Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
     const body = timing ? timing.sync("http-json-encode", encode) : encode();
-    const identityAllowed = !coldHistory || acceptedEncodingQuality(acceptEncoding, "identity", 1) > 0;
+    const negotiateIdentity = coldHistory || interactive;
+    const identityAllowed = !negotiateIdentity || acceptedEncodingQuality(acceptEncoding, "identity", 1) > 0;
     const wantsGzip = acceptedEncodingQuality(acceptEncoding, "gzip") > 0
       && (body.length >= JSON_GZIP_MIN_BYTES || !identityAllowed);
     const deliver = (responseBody, compressed, status = statusCode) => {
@@ -458,7 +461,7 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
         headers: {
           ...headers,
           "Content-Length": String(responseBody.length),
-          ...(wantsGzip || coldHistory ? {
+          ...(wantsGzip || negotiateIdentity ? {
             Vary: varyHeader(response.getHeader("Vary"), headers.Vary, "Accept-Encoding"),
           } : {}),
           ...(compressed ? {
@@ -467,16 +470,15 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
         },
       });
     };
-    // A first page on loopback need not wait for the shared native gzip pool.
-    const sendColdHistoryDirectly = coldHistory && identityAllowed
-      && (localHistory || body.length <= COLD_HISTORY_IDENTITY_MAX_BYTES);
+    const sendDirectly = identityAllowed
+      && ((negotiateIdentity && loopback) || (coldHistory && body.length <= COLD_HISTORY_IDENTITY_MAX_BYTES));
     const compressionAtCapacity = activeCompressions >= maxConcurrentCompressions;
     if (!identityAllowed && (!wantsGzip || compressionAtCapacity)) {
       // No accepted body is available. Do not send identity or grow the gzip queue.
       deliver(Buffer.alloc(0), false, wantsGzip ? 503 : 406);
       return;
     }
-    if (!wantsGzip || sendColdHistoryDirectly || compressionAtCapacity) {
+    if (!wantsGzip || sendDirectly || compressionAtCapacity) {
       // HTTP permits an uncompressed representation even when gzip is accepted.
       // Do not queue more whole snapshot buffers behind the compression workers.
       deliver(body, false);
@@ -484,20 +486,29 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
     }
     activeCompressions += 1;
     const compressionFinished = timing?.start("http-json-compress");
+    const deliverAsync = (...args) => {
+      try {
+        deliver(...args);
+      } catch {
+        // A disconnected socket must not take down the Hub process.
+        response.destroy();
+      }
+    };
+    // Prefer gzip remotely, but release the serialized interactive response
+    // if shared native work delays the callback.
+    // The native job owns its slot until it actually settles.
+    const fallback = interactive && identityAllowed
+      ? setTimeout(() => deliverAsync(body, false), INTERACTIVE_JSON_GZIP_WAIT_MS).unref()
+      : null;
     let settled = false;
     const finish = (error, compressedBody) => {
       if (settled) return;
       settled = true;
+      if (fallback) clearTimeout(fallback);
       activeCompressions -= 1;
       compressionFinished?.(error ? "failed" : "succeeded");
-      try {
-        if (error && !identityAllowed) deliver(Buffer.alloc(0), false, 503);
-        else deliver(error ? body : compressedBody, !error);
-      } catch {
-        // The compression callback runs outside the route's synchronous catch.
-        // A broken/disconnected socket must not take down the Hub process.
-        response.destroy();
-      }
+      if (error && !identityAllowed) deliverAsync(Buffer.alloc(0), false, 503);
+      else deliverAsync(error ? body : compressedBody, !error);
     };
     try {
       compress(body, finish);
@@ -1177,11 +1188,12 @@ export class MiniAppServer {
       try {
         const knownVersion = String(url.searchParams.get("knownVersion") ?? "").slice(0, 128);
         const boundedVersion = (name) => String(url.searchParams.get(name) ?? "").slice(0, 128);
+        const compactSnapshot = url.searchParams.get("compactSnapshot") === "1";
         const read = () => this.#controlHandler({
           action: "snapshot",
           params: {
             knownVersion,
-            compactSnapshot: url.searchParams.get("compactSnapshot") === "1",
+            compactSnapshot,
             snapshotProtocol: Math.min(4, Math.max(3, Number(url.searchParams.get("snapshotProtocol")) || 3)),
             conversationsVersion: boundedVersion("conversationsVersion"),
             workspacesVersion: boundedVersion("workspacesVersion"),
@@ -1195,6 +1207,8 @@ export class MiniAppServer {
         json(response, 200, result, method, {
           acceptEncoding: request.headers["accept-encoding"],
           timing, headers: traceHeaders,
+          interactive: compactSnapshot,
+          loopback: loopbackRequest(request),
         });
       } catch (error) {
         json(response, 400, { error: String(error?.message ?? error) }, method, { timing, headers: traceHeaders });
@@ -1327,7 +1341,8 @@ export class MiniAppServer {
         const wireMetrics = wireRequestId ? { wireRequestId } : {};
         timing = action === "task-history" ? createHttpReadTiming({
           commandId: params.clientTraceId, route: action, response,
-          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs, requestMetrics: wireMetrics,
+          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+          receivedAtMonotonicMs: transportReceivedAtMonotonicMs, requestMetrics: { ...requestMetrics, ...wireMetrics },
         }) : null;
         if (TRACED_CONTROL_ACTIONS.has(action)) {
           const traceId = [
@@ -1354,6 +1369,7 @@ export class MiniAppServer {
             ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
           },
         });
+        const loopback = loopbackRequest(request);
         json(response, 200, {
           ok: true,
           result,
@@ -1364,7 +1380,10 @@ export class MiniAppServer {
           coldHistory: action === "task-history" && params.coldHistory === true
             && (params.limit === 30 || params.limit === 2) && params.before == null
             && params.refreshSource !== true && !params.tracePage,
-          localHistory: action === "task-history" && loopbackRequest(request),
+          interactive: (action === "task-history" && params.before == null
+            && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
+            || (action === "snapshot" && params.compactSnapshot === true),
+          loopback,
         });
       } catch (error) {
         const statusCode = Number(error?.statusCode) === 409 ? 409 : 400;
@@ -1594,9 +1613,20 @@ export class MiniAppServer {
         let result;
         if (method === "GET") {
           result = id ? await measured("owner", () => this.#attachmentUploads.status(owner, id, timings))
-            : this.#attachmentUploads.capabilities();
+            : { ...this.#attachmentUploads.capabilities(), supportsSingleRequest: true };
         } else if (method === "POST" && id && url.searchParams.get("complete") === "1") {
           result = await measured("owner", () => this.#attachmentUploads.complete(owner, id, timings));
+        } else if (method === "POST" && id && url.searchParams.get("single") === "1") {
+          const attempt = url.searchParams.get("attemptedAt");
+          if (!/^\d{1,16}$/u.test(attempt ?? "")) throw new Error("Invalid upload attempt time");
+          const metadata = {
+            uploadId: id, attemptedAtMs: Number(attempt),
+            name: decodeURIComponent(String(request.headers["x-agent-hub-file-name"] ?? "")),
+            type: String(request.headers["content-type"] ?? ""),
+          };
+          const body = await measured("body", () => readBinaryBody(request, this.#attachmentUploadLimits.chunkBytes));
+          result = await measured("owner", () => this.#attachmentUploads.uploadSingle(owner, metadata, body,
+            String(request.headers["x-agent-hub-chunk-sha256"] ?? ""), timings));
         } else if (method === "POST" && !id) {
           const metadata = await measured("body", () => readJsonBody(request));
           result = await measured("owner", () => this.#attachmentUploads.begin(owner, metadata, timings));

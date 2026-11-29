@@ -60,6 +60,13 @@ with bounded working memory, and atomically publishes the existing attachment
 descriptor. No partial file is command-readable. Duplicate completion returns
 the same final identity and hash.
 
+The authenticated local owner can advertise `supportsSingleRequest`. One
+bounded binary part then uses POST with the exact attempt ID and original time.
+The owner reserves the identity and expected digest before writing, publishes
+through the same ready receipt and verifies same-ID recovery. After a lost
+response the client reads status before transferring any bytes again. Owners
+without this capability and larger files use the existing part protocol.
+
 A successful begin response is that same authoritative upload receipt. A fresh
 upload uses it directly; only an existing or lost attempt needs a status request.
 HTTP success headers alone are not a received receipt. An aborted or malformed

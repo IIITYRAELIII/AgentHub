@@ -276,6 +276,7 @@ budget for agent evidence or change automatic preview reads
   rehashing the same bytes from the opened file. Any appended bytes in the
   requested snapshot still pass through the parser. The response carries the
   complete prefix hash and the same group and ambiguity checks (ADR-HUB-546).
+  Filesystem reads are batched independently of the bounded parser chunks.
   Creating a quote renders the complete selection on the first click while
   this exact read runs. The original client trace ID links provisional
   quote paint, source read, verified draft binding and confirmed paint.
@@ -288,6 +289,13 @@ pages; append does not shift that snapshot, and changed prefixes fail closed.
 The browser retains only the displayed page. This is an explicit detail-read
 exception to the automatic 16 MiB tail policy: each page scans its fixed prefix,
 so time is proportional to source size, not promised constant time (ADR-0077).
+
+Desktop chat snapshots project the latest observed Server Control settings.
+Autostart and GitHub-account reads are independent background operations with one
+outstanding read per source. Their results participate in the snapshot revision
+and a read started before an acknowledged settings change cannot replace that
+change. The request that starts a read records its wall time and event-loop
+window separately from the chat snapshot build.
 The 4 MiB bound describes retained record representations, not total process
 heap or RSS; input chunks, ordinary parsed records and the bounded page coexist.
 
@@ -1381,6 +1389,20 @@ Report selection-response waiting separately from SQLite lock waiting. A held
 selection reply in an isolated fixture establishes the dependency cost, while
 actual database contention needs its own writer/queue evidence.
 
+Cold selection updates the route and starts its history loader independently
+of both replies. A superseded cold HTTP read is aborted and its result cannot
+change the selected chat. Direct Web selection with retained history defers
+the global snapshot to the existing background refresh. The cold shell paint uses
+`stream-shell-paint` under the same original ID as the history read.
+
+Selection and Stop join the browser request timing to the Hub receive span
+by the HTTP attempt ID and preserve the original command ID. Report the local
+session wait, available browser resource phases and server handler separately.
+Stop further measures target resolution, provider cancellation, maintenance
+cancellation and observer finalization. The UI reports the control result
+after applying the requested queue pauses. The subsequent snapshot refresh
+does not gate that feedback.
+
 Measure the full latest request/final DOM and exact read-clear receipt with the
 ordinary and heavy canonical pages. Record request/body sizes, renderer task and
 script work, heap/long tasks and separately qualified test-process CPU/I/O counts.
@@ -1397,9 +1419,31 @@ request. Node response finish describes handoff to the OS, and a gzip callback
 interval can include native-worker queue and event-loop scheduling. Neither
 is exclusive network time. A cold chat page requests up to 30 turns. The
 first page on loopback uses identity encoding when accepted. Remote first pages
-up to 128 KiB can also bypass the shared gzip pool. Larger remote responses,
-ordinary background reads and trace pages retain negotiated compression.
-See ADR-HUB-517 and ADR-HUB-536.
+up to 128 KiB can also bypass the shared gzip pool. Older pages and trace
+archive pages retain negotiated compression. An exact trace group uses
+identity on loopback when accepted. A forwarded exact trace group uses the
+regular compression path and has no 250 ms fallback once gzip is submitted.
+A latest history read, including a
+background refresh, and an interactive compact snapshot send their
+JSON directly on loopback when identity is accepted. These requests prefer
+gzip remotely and can send the same identity body if the compression
+callback is still pending after 250 ms. The compression slot remains held
+until its callback returns, and a late callback cannot write a second
+response. If identity is refused, the response continues to require an
+acceptable encoding. The terminal read and paint record the actual history
+request ID alongside the original user command ID. The queued history read
+records the triggering snapshot request ID when available.
+
+A background Web refresh of the newest history page can return an available
+SQLite page before the provider refresh finishes. The existing provider refresh
+owner coalesces work for the same provider and Thread. The response identifies
+the pending refresh and marks the source as not fresh. The existing visible
+catch-up reads carry that identity and acknowledge completion only from a local
+page read after that refresh or a later successful refresh of the same Thread.
+An empty local page and explicit repairs
+retain the provider-first path. The provider work keeps the initiating history
+trace ID and its duration is reported separately from the local response.
+See ADR-HUB-517, ADR-HUB-536 and ADR-HUB-583-latest-history-delivery.
 
 ## Explicit consumable technical disposal (ADR-HUB-425)
 

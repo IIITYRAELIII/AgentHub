@@ -75,6 +75,11 @@ The original send ACK can arrive after that exact confirmation. Its local queue
 membership is derived after the existing canonical entity reducer, so an older
 intake result cannot restore a saved card while the entity remains accepted or
 terminal. Equal text with a different command identity keeps its own wait.
+For a newly saved queue entry the live send reply can provide its exact queue
+address to the current document. The client enables queue controls for that
+address before the next snapshot. An old durable replay or a Worker relay
+acknowledgement alone cannot provide this live queue projection. A later
+authoritative read and the existing provider/terminal reducer take precedence.
 
 The Task card's operation action exposes explicit interruption of a bound
 claim/workflow attempt, including pending and UNKNOWN. It reaches the same
@@ -489,6 +494,10 @@ the same answer to the same destination. Rotation never silently changes a
 claimed destination. Closing a still-pending question is durable and sends no
 message; an ambiguous claimed answer cannot be dismissed as if unsent.
 These asynchronous cards do not use the blocking tool-approval RPC response.
+The browser closes the exact asynchronous card on the matching submitted
+receipt and reports the resulting paint under the resolve command ID. It can
+reconcile the broader snapshot in the background. A delayed snapshot cannot
+reopen a card already acknowledged in this document.
 
 The question answer uses ordinary durable intake with `followUpMode=steer`.
 While an eligible turn is active, it reaches that turn rather than waiting for
@@ -993,6 +1002,10 @@ that entry through the same snapshot owner; an absent final reference in an
 otherwise current conversation does not prove replacement. The current criterion is rendering in
 the selected visible chat, not scrolling the whole final into the viewport.
 Viewport intersection is measured separately and does not redefine that rule.
+After the existing paint check, that exact final is visually read in this
+document even while the durable write is in flight. The existing retry
+retains the same operation ID and a different final stays eligible for its
+own unread marker.
 A confirmed server cursor from the acknowledgement or the additive content-free
 `readCursor` snapshot tuple is mirrored only as a client projection. Full and
 delta snapshots cannot revive an answer covered by that cursor, and a newer

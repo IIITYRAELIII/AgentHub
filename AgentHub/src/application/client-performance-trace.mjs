@@ -68,6 +68,13 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
           && value >= now - 86_400_000 && value <= at) metadata[key] = value;
         if (key === "httpProtocol" && ["http/1.1", "h2", "h3"].includes(value)) metadata[key] = value;
       }
+      if (action === "http-history-resource"
+        || (action === "http-control-resource"
+          && ["stream-selection", "stop-run"].includes(event.metadata?.trigger))) {
+        if (key === "fetchCount" && Number.isInteger(value) && value >= 0 && value <= 2) metadata[key] = value;
+        if (["fetchInvokedAtMs", "browserRequestStartedAtMs"].includes(key) && Number.isSafeInteger(value)
+          && value >= now - 86_400_000 && value <= at) metadata[key] = value;
+      }
       if (action === "selected-gate" || action === "snapshot-live-dom") {
         if ((["beforeUnread", "afterUnread"].includes(key) || READ_FLAGS.has(key))
           && typeof value === "boolean") metadata[key] = value;

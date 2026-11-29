@@ -50,7 +50,7 @@ export function createDesktopSnapshotRevision({
       messageCommands: messageCommandRevision(),
       messagePins: messagePins.revision, taskHistory: taskSyncStore.revision,
       exchangeRates: usdRubRateStore.snapshot(),
-      server: await serverControlController.snapshot({ activeCount: 0, restart: null }),
+      server: serverControlController.projectSnapshot({ activeCount: 0, restart: null }),
       restartFailure: recentRestartFailure(),
     });
   };

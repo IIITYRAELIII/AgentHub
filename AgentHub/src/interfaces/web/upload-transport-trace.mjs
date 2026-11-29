@@ -22,7 +22,11 @@ export function uploadTransportAction(method, uri) {
   if (url.pathname !== "/api/attachment-upload") return null;
   const id = url.searchParams.has("id");
   if (method === "GET") return id ? "status" : "capabilities";
-  if (method === "POST") return id && url.searchParams.get("complete") === "1" ? "complete" : !id ? "begin" : null;
+  if (method === "POST") {
+    if (!id) return "begin";
+    if (url.searchParams.get("complete") === "1") return "complete";
+    if (url.searchParams.get("single") === "1") return "single";
+  }
   if (method === "PUT" && id) return "chunk";
   if (method === "DELETE" && id) return "cancel";
   return null;

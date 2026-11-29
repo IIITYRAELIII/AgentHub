@@ -156,12 +156,13 @@ export async function rolloutObservationGeneration(
   filePath,
   info,
   maximumBytes = CODEX_ROLLOUT_PROVENANCE_BYTES,
+  { handle: heldFile = null, maxFirstRecordBytes = 0 } = {},
 ) {
   assertCodexRolloutReadAllowed("rolloutObservationGeneration");
   const size = Math.max(0, Number(info?.size) || 0);
   if (!size) return "";
   const length = Math.min(size, Math.max(1, Number(maximumBytes) || CODEX_ROLLOUT_PROVENANCE_BYTES));
-  const handle = await open(filePath, "r");
+  const handle = heldFile ?? await open(filePath, "r");
   try {
     const head = Buffer.alloc(length);
     const { bytesRead: headBytes } = await handle.read(head, 0, length, 0);
@@ -171,6 +172,25 @@ export async function rolloutObservationGeneration(
       ? (await handle.read(tail, 0, tail.length, tailStart)).bytesRead
       : 0;
     const lines = completeJsonlLines(head.subarray(0, headBytes), { startsAtZero: true });
+    if (headBytes === length && !lines.length && length < size && maxFirstRecordBytes > length) {
+      const fragments = [head];
+      const limit = Math.min(size, maxFirstRecordBytes + 1);
+      for (let offset = length; offset < limit;) {
+        const fragment = Buffer.allocUnsafe(Math.min(length, limit - offset));
+        const { bytesRead } = await handle.read(fragment, 0, fragment.length, offset);
+        if (!bytesRead) break;
+        const bytes = fragment.subarray(0, bytesRead);
+        const newline = bytes.indexOf(0x0a);
+        if (newline >= 0) {
+          fragments.push(bytes.subarray(0, newline));
+          const rawLine = Buffer.concat(fragments);
+          lines.push(rawLine.at(-1) === 0x0d ? rawLine.subarray(0, -1) : rawLine);
+          break;
+        }
+        fragments.push(bytes);
+        offset += bytesRead;
+      }
+    }
     if (tailBytes) {
       lines.push(...completeJsonlLines(tail.subarray(0, tailBytes), { startsAtZero: false }));
     }
@@ -183,7 +203,7 @@ export async function rolloutObservationGeneration(
       .update(session.canonical)
       .digest("hex");
   } finally {
-    await handle.close();
+    if (!heldFile) await handle.close();
   }
 }
 

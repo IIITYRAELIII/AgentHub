@@ -39,6 +39,104 @@ test("cold HTTP paints the complete final when newer requests alone exceed the t
 test("scrollback reaches the intervening annotated turn after a disjoint post-paint refresh",
   { timeout: 45_000 }, () => verifyColdHistory("annotated"));
 
+test("exact quote HTTP timings survive a full browser resource buffer and join the Hub receipt", { timeout: 30_000 }, async () => {
+  const state = snapshot();
+  const traces = [];
+  const secret = "q".repeat(43);
+  const router = createDesktopControlRouter({
+    mutationActions: [],
+    handlers: {
+      snapshot: () => state,
+      "runtime-health": () => ({ ok: true, ready: true }),
+      "open-task": () => ({ snapshot: state }),
+      "task-history": ({ provider, threadId, tracePage }) => {
+        if (!tracePage?.groupId) return { provider, threadId, items: [] };
+        if (tracePage.groupId.endsWith(":missing")) throw new Error("missing fixture trace group");
+        return { provider, threadId, tracePage: { turnId: tracePage.turnId,
+          groups: [{ id: tracePage.groupId, reasoning: "Exact source ".repeat(400) }] } };
+      },
+    },
+    commandTrace: { recordBestEffort: item => traces.push(item) },
+  });
+  const server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
+    journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl,
+    recordCommandTrace: item => traces.push(item) });
+  let browser;
+  try {
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const context = await browser.newContext();
+    const session = await context.request.post(url + "api/local-session", {
+      headers: { Authorization: "local " + secret }, data: {},
+    });
+    assert.equal(session.status(), 200);
+    const page = await context.newPage();
+    const reporting = [];
+    let rejectedQuoteTrace = false;
+    page.on("response", response => {
+      if (new URL(response.url()).pathname === "/api/command-trace/client-events") {
+        reporting.push(response.status());
+      }
+    });
+    await page.route("**/api/command-trace/client-events", async route => {
+      const events = route.request().postDataJSON()?.events ?? [];
+      if (!rejectedQuoteTrace && events.some(event => event.metadata?.trigger === "exact-quote")) {
+        rejectedQuoteTrace = true;
+        await route.fulfill({ status: 503, body: "fixture trace interruption" });
+      } else await route.continue();
+    });
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    await page.goto(url, { waitUntil: "load" });
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().waitFor();
+    const response = page.waitForResponse(value => new URL(value.url()).pathname === "/api/control"
+      && value.request().postDataJSON()?.params?.clientTraceId === "quote-http-success");
+    const results = await page.evaluate(async () => {
+      performance.clearResourceTimings();
+      performance.setResourceTimingBufferSize(0);
+      const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+      const read = (groupId, id) => requestTracePage(identity, { turnId: "exact-turn", groupId }, id);
+      const [found, missing] = await Promise.allSettled([
+        read("reasoning:found", "quote-http-success"), read("reasoning:missing", "quote-http-failure"),
+      ]);
+      return { found: found.value?.groups[0].id, missing: missing.status,
+        buffered: performance.getEntriesByType("resource").length };
+    });
+    assert.deepEqual(results, { found: "reasoning:found", missing: "rejected", buffered: 0 });
+    assert.equal((await (await response).allHeaders())["content-encoding"], undefined);
+    await page.evaluate(async () => {
+      const trace = window.AgentHubCommandTrace;
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        if (!trace.diagnostics().pending && !trace.diagnostics().flushing) break;
+        await trace.flush();
+        if (trace.diagnostics().flushing) await new Promise(requestAnimationFrame);
+      }
+    });
+    assert.equal(rejectedQuoteTrace, true);
+    for (const [id, status] of [["quote-http-success", 200], ["quote-http-failure", 400]]) {
+      const browserSpans = traces.filter(span => span.commandId === id && span.metadata.action === "http-history-resource");
+      const [browserSpan] = browserSpans;
+      const serverSpan = traces.find(span => span.commandId === id && span.stage === "http-read" && span.outcome !== "started");
+      assert.ok(browserSpan && serverSpan, JSON.stringify(traces.filter(span => span.commandId === id)
+        .map(({ stage, outcome, metadata }) => [stage, outcome, metadata?.action]))
+        + JSON.stringify({ reporting, diagnostics: await page.evaluate(() => window.AgentHubCommandTrace.diagnostics()) }));
+      assert.equal(browserSpan.metadata.statusCode, status);
+      assert.equal(browserSpans.length, 1);
+      assert.equal(browserSpan.outcome, status === 200 ? "succeeded" : "failed");
+      assert.equal(browserSpan.metadata.httpRequestId, serverSpan.metadata.wireRequestId);
+      assert.equal(browserSpan.metadata.fetchCount, 1);
+      assert.ok(Number.isSafeInteger(browserSpan.metadata.fetchInvokedAtMs));
+      assert.ok(Number.isSafeInteger(browserSpan.metadata.browserRequestStartedAtMs));
+      assert.ok(browserSpan.metadata.browserBeforeRequestMs >= 0);
+      for (const key of ["routeDispatchMs", "authorizationMs", "bodyReadMs", "bodyParseMs"]) {
+        assert.ok(serverSpan.metadata[key] >= 0, key);
+      }
+    }
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+});
+
 async function verifyColdHistory(newerRequests = "none") {
   const latestOutsideTail = newerRequests !== "none";
   const oversizedRequests = newerRequests === "large" || newerRequests === "annotated";

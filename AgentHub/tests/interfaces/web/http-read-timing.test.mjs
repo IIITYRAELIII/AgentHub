@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import zlib from "node:zlib";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
 import { createDesktopMessageController } from "../../../src/interfaces/desktop/desktop-message-controller.mjs";
@@ -284,6 +286,148 @@ test("authenticated short cold history honors required gzip and refuses unaccept
     assert.equal(refused.status, 406);
     assert.equal(await refused.text(), "");
   } finally { await server.close(); }
+});
+
+test("recent history can finish before a delayed gzip callback without freeing its worker slot early", async () => {
+  const pending = [];
+  const json = createJsonResponder({
+    compress: (body, done) => pending.push(done), maxConcurrentCompressions: 1,
+  });
+  const target = () => {
+    let resolve;
+    const finished = new Promise(done => { resolve = done; });
+    return {
+      finished, writes: 0,
+      getHeader() {},
+      writeHead(status, headers) { this.statusCode = status; this.headers = headers; },
+      end(body) { this.writes += 1; this.writableEnded = true; resolve(body); },
+      destroy() { assert.fail("unexpected socket failure"); },
+    };
+  };
+  const page = { text: "latest visible page".repeat(95_000) };
+  const recent = target();
+  json(recent, 200, page, "POST", { interactive: true, acceptEncoding: "gzip" });
+  assert.equal(recent.writes, 0);
+  assert.equal(pending.length, 1);
+  const [body] = await Promise.all([recent.finished, delay(300)]);
+  assert.deepEqual(JSON.parse(body), page);
+  assert.equal(recent.headers["Content-Encoding"], undefined);
+  assert.equal(recent.headers.Vary, "Accept-Encoding");
+
+  const required = target();
+  const gzipOnly = { interactive: true, acceptEncoding: "gzip, identity;q=0" };
+  json(required, 200, page, "POST", gzipOnly);
+  assert.equal(required.statusCode, 503);
+  assert.equal((await required.finished).length, 0);
+  assert.equal(pending.length, 1);
+  pending.shift()(null, Buffer.from("late gzip"));
+  assert.equal(recent.writes, 1);
+
+  const compressed = target();
+  json(compressed, 200, page, "POST", gzipOnly);
+  assert.equal(pending.length, 1);
+  pending.shift()(null, Buffer.from("gzip"));
+  assert.equal((await compressed.finished).toString(), "gzip");
+  assert.equal(compressed.headers["Content-Encoding"], "gzip");
+});
+
+test("loopback chat reads avoid gzip while forwarded, archive and legacy reads can use it", async () => {
+  const secret = "recent-history".repeat(5);
+  const result = { items: [{ id: "recent-turn", answer: "complete answer".repeat(110_000) }] };
+  const server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
+    journalDatabase: { subscribe: () => () => {} },
+    deviceStore: { resolveSession: async () => ({ id: "fixture-account", deviceId: "fixture-browser" }) },
+    controlHandler: async () => result });
+  try {
+    const address = await server.start();
+    for (const [action, params, expected, forwarded, encoding = "gzip"] of [
+      ["task-history", { refreshSource: true }, null],
+      ["task-history", { refreshSource: true }, "gzip", true],
+      ["task-history", { before: 30 }, "gzip"],
+      ["task-history", { tracePage: { turnId: "recent-turn" } }, "gzip"],
+      ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, null],
+      ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, "gzip", true],
+      ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, "gzip", false, "gzip, identity;q=0"],
+      ["snapshot", { compactSnapshot: true }, null],
+      ["snapshot", {}, "gzip"],
+    ]) {
+      const response = await fetch(address.url + "api/control", {
+        method: "POST",
+        headers: { Authorization: forwarded ? "device forwarded-fixture"
+          : `webview ${createLocalWebviewSession(secret).token}`,
+          "Content-Type": "application/json", "Accept-Encoding": encoding,
+          ...(forwarded ? { "X-Forwarded-For": "192.0.2.1" } : {}) },
+        body: JSON.stringify({ action, params }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-encoding"), expected);
+      assert.deepEqual((await response.json()).result, result);
+    }
+    for (const [query, encoding, expected] of [
+      ["?compactSnapshot=1&snapshotProtocol=4", "gzip", null],
+      ["?compactSnapshot=1&snapshotProtocol=4", "gzip, identity;q=0", "gzip"],
+      ["", "gzip", "gzip"],
+    ]) {
+      const response = await fetch(address.url + "api/snapshot" + query, {
+        headers: { Authorization: `webview ${createLocalWebviewSession(secret).token}`,
+          "Accept-Encoding": encoding },
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-encoding"), expected);
+      assert.deepEqual(await response.json(), result);
+    }
+  } finally { await server.close(); }
+});
+
+test("a forwarded exact quote keeps waiting for its selected gzip response", async () => {
+  let compressionStarted;
+  const compressed = new Promise(resolve => { compressionStarted = resolve; });
+  const nativeGzip = zlib.gzip;
+  let releaseCompression;
+  zlib.gzip = (body, done) => {
+    releaseCompression = () => {
+      releaseCompression = null;
+      done(null, zlib.gzipSync(body));
+    };
+    compressionStarted();
+  };
+  syncBuiltinESMExports();
+  let HeldGzipMiniAppServer;
+  try {
+    ({ MiniAppServer: HeldGzipMiniAppServer } = await import("../../../src/interfaces/web/mini-app-server.mjs?held-gzip"));
+  } finally {
+    zlib.gzip = nativeGzip;
+    syncBuiltinESMExports();
+  }
+  const result = { tracePage: { turnId: "exact-turn", groups: [
+    { id: "reasoning:exact", reasoning: "Exact reasoning ".repeat(4000) },
+  ] } };
+  const server = new HeldGzipMiniAppServer({ host: "127.0.0.1", port: 0,
+    journalDatabase: { subscribe: () => () => {} },
+    deviceStore: { resolveSession: async () => ({ id: "fixture-account", deviceId: "fixture-browser" }) },
+    controlHandler: async () => result });
+  try {
+    const { url } = await server.start();
+    let receivedHeaders = false;
+    const response = fetch(url + "api/control", {
+      method: "POST",
+      headers: { Authorization: "device forwarded-fixture", "X-Forwarded-For": "192.0.2.1",
+        "Content-Type": "application/json", "Accept-Encoding": "gzip" },
+      body: JSON.stringify({ action: "task-history",
+        params: { tracePage: { turnId: "exact-turn", groupId: "reasoning:exact" } } }),
+    }).then(reply => { receivedHeaders = true; return reply; });
+    await Promise.race([compressed, response.then(() => assert.fail("forwarded request skipped gzip"))]);
+    await delay(350);
+    assert.equal(receivedHeaders, false, "forwarded request fell back to identity while gzip was pending");
+    releaseCompression();
+    const reply = await response;
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get("content-encoding"), "gzip");
+    assert.deepEqual((await reply.json()).result, result);
+  } finally {
+    releaseCompression?.();
+    await server.close();
+  }
 });
 
 test("send timeline joins queue wake, controller return, and the durable HTTP receipt for the original", async () => {

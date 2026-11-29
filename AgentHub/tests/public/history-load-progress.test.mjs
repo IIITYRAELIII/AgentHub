@@ -248,6 +248,38 @@ test('warm history refresh paints new canonical messages despite repeated final 
   } finally { await page.close(); await browser.close(); }
 });
 
+test('visible catch-up carries a pending refresh ID after painting the local page', { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    await holdHistory(page);
+    const initial = snapshot();
+    const errors = await openFixture(page, await fixtureOptions(initial));
+    await page.waitForFunction(() => window.__heldHistory.some(x => x.message.action === 'open-task'));
+    const firstPage = { ...fullHistory, end: 1, total: 1, messageTotal: 2, items: fullHistory.items.slice(0, 1), version: 'old-page' };
+    await page.evaluate(history => window.__deliverHistory({ index: 0, history }), firstPage);
+    await page.waitForFunction(() => window.__heldHistory.some(x => x.message.action === 'task-history'));
+    const index = await page.evaluate(() => window.__heldHistory.findIndex(x => x.message.action === 'task-history'));
+    const request = await page.evaluate(index => window.__heldHistory[index].message.params, index);
+    assert.equal(request.preferLocalHistory, true);
+    assert.equal(request.sourceRefreshId, undefined);
+    const localPage = { ...fullHistory, sourceFresh: false, sourceRefreshId: 'held-refresh', version: 'local-page' };
+    await page.evaluate(({ index, history }) => window.__deliverHistory({ index, history }), { index, history: localPage });
+    await page.waitForFunction(() => document.querySelector('[data-chat-log]')?.textContent.includes('Answer 2'));
+
+    await applyFixtureSnapshot(page, { ...initial, version: 'pending-refresh-snapshot' });
+    await page.waitForFunction(() => window.__heldHistory.some(x => x.message.params.sourceRefreshId === 'held-refresh'));
+    const followUp = await page.evaluate(() => window.__heldHistory.findIndex(x => x.message.params.sourceRefreshId === 'held-refresh'));
+    assert.equal(await page.evaluate(i => window.__heldHistory[i].message.params.knownVersion, followUp), 'local-page');
+    const refreshedPage = structuredClone(fullHistory);
+    refreshedPage.version = 'refreshed-page';
+    refreshedPage.items[1].messages[1].text = 'Refreshed answer 2';
+    await page.evaluate(({ index, history }) => window.__deliverHistory({ index, history }), { index: followUp, history: refreshedPage });
+    await page.waitForFunction(() => document.querySelector('[data-chat-log]')?.textContent.includes('Refreshed answer 2'));
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); await browser.close(); }
+});
+
 test('rotation still rejects an old Thread reply and admits the current Thread page', { timeout: 30000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();

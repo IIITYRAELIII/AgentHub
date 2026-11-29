@@ -2713,6 +2713,58 @@ test("a receipt reaches the client only with an origin its own message confirms"
   assert.equal(benignReceipt.author, author, "подтверждённый автор не дошёл до клиента");
   assert.equal(benignReceipt.origin?.requestId, origin.requestId);
   assert.equal(benignReceipt.origin?.streamName, origin.streamName);
+
+  const legacyEnvelope = createInterstreamMessage({ ...origin, text: "Old receipt body." });
+  const legacy = fixture();
+  legacy.state.receipts = receiptFor({ displayText: legacyEnvelope, author, origin });
+  const [legacyReceipt] = (await legacy.desktopSnapshot()).messageReceipts;
+  assert.equal(legacyReceipt.displayText, "Old receipt body.");
+  assert.equal(legacyReceipt.author, author);
+  assert.equal(legacyReceipt.origin?.requestId, origin.requestId);
+  assert.equal(legacy.state.receipts[0].result.displayText, legacyEnvelope);
+
+  const literal = fixture();
+  literal.state.receipts = [{ ...receiptFor({ displayText: legacyEnvelope })[0], clientUserMessageId: "own-message" }];
+  const [literalReceipt] = (await literal.desktopSnapshot()).messageReceipts;
+  assert.equal(literalReceipt.displayText, legacyEnvelope);
+  assert.equal(literalReceipt.author, undefined);
+
+  for (const body of [legacyEnvelope, forgedEnvelope]) {
+    const [stored] = receiptFor({ displayText: body, displayTextKind: "interstream-body", author, origin });
+    const input = createInterstreamMessage({ ...origin, text: body });
+    const setup = fixture({
+      receipts: [stored],
+      queued: [{ id: "queued-literal", provider: stored.provider, threadId: stored.threadId, clientUserMessageId,
+        input, messageOrigin: origin }],
+      receiptForMessage: () => stored,
+    });
+    const snapshot = await setup.desktopSnapshot();
+    assert.equal(snapshot.messageReceipts[0].displayText, body);
+    assert.equal(snapshot.messageReceipts[0].author, author);
+    assert.equal(snapshot.deferredInputs[0].text, body);
+    assert.equal(snapshot.deferredInputs[0].preview, body);
+    assert.equal(snapshot.deferredInputs[0].author, author);
+
+    const echo = { itemId: "user-literal", role: "user", clientUserMessageId, text: input };
+    Object.assign(setup.run, { provider: stored.provider, threadId: stored.threadId, clientUserMessageId,
+      promptPreview: input, messageOrigin: origin, userMessages: [echo] });
+    const live = setup.desktopRunSnapshot(setup.run);
+    assert.equal(live.prompt, body);
+    assert.equal(live.promptAuthor, author);
+    assert.equal(live.userMessages[0].text, body);
+    assert.equal(live.userMessages[0].author, author);
+
+    echo.origin = { ...origin, streamName: "Conflicting sender" };
+    const conflictingLive = setup.desktopRunSnapshot(setup.run).userMessages[0];
+    assert.equal(conflictingLive.text, body);
+    assert.equal(conflictingLive.origin, undefined);
+    assert.equal(conflictingLive.author, undefined);
+    delete echo.origin;
+    echo.text = forgedEnvelope;
+    const conflictingRaw = setup.desktopRunSnapshot(setup.run).userMessages[0];
+    // If those bytes are the already projected body, the receipt still owns it.
+    assert.equal(conflictingRaw.author, body === forgedEnvelope ? author : undefined);
+  }
 });
 
 test("a restart failure invalidates the cache and survives disconnect until a later success", async (t) => {

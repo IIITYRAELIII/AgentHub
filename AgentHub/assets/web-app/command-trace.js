@@ -40,6 +40,8 @@
   const view = () => views.has(global.document?.documentElement?.dataset?.view)
     ? global.document.documentElement.dataset.view : "chat";
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
+    || (event?.stage === "ui-control" && event.metadata?.action === "http-history-resource"
+      && event.metadata?.trigger === "exact-quote")
     || ["ui-control", "ui-render"].includes(event?.stage)
       && ["startup-health-authenticated", "startup-health-headers", "startup-health-body", "startup-health-read", "startup-health-paint", "startup-first-working-paint"].includes(event?.metadata?.action);
 
