@@ -6287,6 +6287,7 @@ let attachmentViewerReturnFocus = null;
 let attachmentViewerGeneration = 0;
 let attachmentViewerLoadTimer = null;
 let attachmentViewerDeadlineAt = 0;
+let attachmentViewerTrace = null;
 const ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS = Math.max(
   1,
   Number(window.__agentHubAttachmentViewerLoadTimeoutMs) || 30_000,
@@ -6305,6 +6306,7 @@ function attachmentViewerLoadAuthority({
   return Object.freeze({
     current,
     owned: current && remainingMs > 0,
+    clientTraceId: current ? attachmentViewerTrace?.id : null,
     generation: attachmentViewerGeneration,
     index: attachmentViewerIndex,
     deadlineAt: attachmentViewerDeadlineAt,
@@ -6329,7 +6331,29 @@ function clearAttachmentViewerLoad() {
   attachmentViewerImage.onerror = null;
 }
 
+function startAttachmentViewerTrace() {
+  const trace = window.AgentHubCommandTrace;
+  attachmentViewerTrace = { id: trace.currentId() || trace.newId(), started: trace.now(), sourceStarted: null };
+}
+
+function finishAttachmentViewerTrace(outcome, failureKind) {
+  const attempt = attachmentViewerTrace;
+  attachmentViewerTrace = null;
+  if (!attempt) return null;
+  const trace = window.AgentHubCommandTrace;
+  const ended = trace.now();
+  const metadata = failureKind ? { failureKind } : {};
+  if (attempt.sourceStarted !== null) {
+    trace.record("ui-render", "attachment-viewer-source", ended - attempt.sourceStarted,
+      attempt.id, metadata, Date.now(), outcome);
+  }
+  trace.record("ui-render", "attachment-viewer-load", ended - attempt.started,
+    attempt.id, metadata, Date.now(), outcome);
+  return attempt;
+}
+
 function disposeAttachmentViewerResource(generation = attachmentViewerGeneration) {
+  finishAttachmentViewerTrace("cancelled", "superseded");
   document.dispatchEvent(new CustomEvent("agenthub:attachment-viewer-dispose", {
     detail: { generation, index: attachmentViewerIndex },
   }));
@@ -6341,17 +6365,24 @@ function setAttachmentViewerLoading(message = "Загрузка…", error = fal
   attachmentViewerLoading.hidden = false;
 }
 
-function settleAttachmentViewerLoad({ generation, index, loaded, message = "" }) {
+function settleAttachmentViewerLoad({ generation, index, loaded, message = "", failureKind = "error" }) {
   if (!attachmentViewerOpen
     || generation !== attachmentViewerGeneration
     || index !== attachmentViewerIndex) return false;
   const loadedInTime = loaded && performance.now() <= attachmentViewerDeadlineAt;
+  const attempt = finishAttachmentViewerTrace(loadedInTime ? "succeeded" : "failed",
+    loadedInTime ? undefined : loaded ? "timeout" : failureKind);
   if (!loadedInTime) disposeAttachmentViewerResource(generation);
   clearAttachmentViewerLoad();
   if (loadedInTime) {
     attachmentViewerImage.hidden = false;
     attachmentViewerLoading.hidden = true;
     attachmentViewerLoading.classList.remove("is-error");
+    if (attempt) {
+      window.AgentHubCommandTrace.afterPaint("ui-render", "attachment-viewer-paint",
+        attempt.started, attempt.id, {}, null,
+        () => attachmentViewerLoadAuthority({ generation, index }).current && !attachmentViewerImage.hidden);
+    }
     return true;
   }
   attachmentViewerImage.removeAttribute("src");
@@ -6377,6 +6408,7 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       index,
       loaded: false,
       message: "Изображение не загрузилось вовремя",
+      failureKind: "timeout",
     });
   }, Math.max(1, authority.remainingMs));
   const resource = String(source ?? "").trim();
@@ -6392,6 +6424,7 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       message: attachmentViewerGallery[index]?.loadError ?? "Не удалось загрузить изображение",
     });
   };
+  if (attachmentViewerTrace) attachmentViewerTrace.sourceStarted = window.AgentHubCommandTrace.now();
   attachmentViewerImage.src = resource;
   return true;
 }
@@ -6409,6 +6442,7 @@ function openAttachmentViewer({ dataUrl = "", name = "Изображение", g
   const generation = attachmentViewerGeneration;
   attachmentViewerDeadlineAt = performance.now() + ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS;
   attachmentViewerOpen = true;
+  startAttachmentViewerTrace();
   attachmentViewer.hidden = false;
   if (!attachmentViewer.open) {
     if (typeof attachmentViewer.showModal === "function") attachmentViewer.showModal();
@@ -6458,8 +6492,9 @@ function failAttachmentViewer({
   message = "Не удалось загрузить изображение",
   index = attachmentViewerIndex,
   generation = attachmentViewerGeneration,
+  failureKind,
 } = {}) {
-  return settleAttachmentViewerLoad({ generation, index, loaded: false, message });
+  return settleAttachmentViewerLoad({ generation, index, loaded: false, message, failureKind });
 }
 
 function moveAttachmentViewer(direction) {
@@ -6475,6 +6510,7 @@ function moveAttachmentViewer(direction) {
   attachmentViewerGeneration += 1;
   const generation = attachmentViewerGeneration;
   attachmentViewerDeadlineAt = performance.now() + ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS;
+  startAttachmentViewerTrace();
   const attachment = attachmentViewerGallery[attachmentViewerIndex];
   const dataUrl = String(attachment?.dataUrl ?? "");
   syncAttachmentViewerControls();

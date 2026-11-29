@@ -5669,6 +5669,7 @@ function beginAttachmentViewerLoad(generation, index) {
   const current = {
     generation,
     index,
+    clientTraceId: authority.clientTraceId,
     controller,
     timer: null,
     timedOut: false,
@@ -5713,6 +5714,7 @@ function sameOriginResource(value) {
 async function loadAttachmentImage(attachment, index, generation) {
   const viewerResource = beginAttachmentViewerLoad(generation, index);
   if (!viewerResource) return false;
+  const clientTraceId = viewerResource.clientTraceId || commandTrace.currentId() || commandTrace.newId();
   try {
     const directDataUrl = String(attachment?.dataUrl ?? "").trim();
     const directResourceUrl = String(attachment?.url ?? "").trim();
@@ -5722,7 +5724,7 @@ async function loadAttachmentImage(attachment, index, generation) {
       : vscode && id
         ? await bridgeCall("resolve-attachment", { id })
         : id
-          ? await control("open-attachment", { id })
+          ? await control("open-attachment", { id, clientTraceId })
           : null;
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     const resourceUrl = directDataUrl || String(access?.url ?? directResourceUrl).trim();
@@ -5745,14 +5747,16 @@ async function loadAttachmentImage(attachment, index, generation) {
       if (!shown) disposeAttachmentViewerResource({ generation, index, resource: viewerResource });
       return shown;
     }
-    const response = await hubFetch(resourceUrl || attachmentAccessUrl(access), {
-      headers: authorizationHeaders(),
-      cache: "no-store",
-      signal: viewerResource.controller.signal,
-    });
+    const response = await commandTrace.http("attachment-viewer-headers",
+      () => hubFetch(resourceUrl || attachmentAccessUrl(access), {
+        headers: authorizationHeaders(),
+        cache: "no-store",
+        signal: viewerResource.controller.signal,
+      }), clientTraceId);
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     if (!response.ok) throw new Error(`Файл изображения недоступен: HTTP ${response.status}`);
-    const blob = await response.blob();
+    const blob = await commandTrace.measure("ui-control", "attachment-viewer-body",
+      () => response.blob(), clientTraceId);
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     if (!String(blob.type).toLowerCase().startsWith("image/")) {
       throw new Error("Сервер вернул не изображение");
@@ -5780,6 +5784,7 @@ async function loadAttachmentImage(attachment, index, generation) {
       message,
       index,
       generation,
+      failureKind: viewerResource.timedOut ? "timeout" : "error",
     });
     disposeAttachmentViewerResource({ generation, index, resource: viewerResource });
     throw error;
