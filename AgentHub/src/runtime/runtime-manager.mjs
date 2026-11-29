@@ -23,7 +23,7 @@ import { protectRuntimeConfig, protectRuntimeDirectory } from "../infrastructure
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
-import { captureRuntimeReleaseBinding, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
+import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { runtimePointerTransition, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
@@ -91,10 +91,15 @@ export function stableRuntimeFiles(layout, releaseRoot) {
 
 async function installStableRuntimeFiles(layout, releaseRoot, {
   beforeCommit,
+  installLocalWindow = false,
   commitFile = (source, target) => cp(source, target, { force: true }),
 } = {}) {
   const staging = path.join(layout.root, `.stable-runtime-${randomUUID()}`);
   const files = stableRuntimeFiles(layout, releaseRoot);
+  if (installLocalWindow) files.push({
+    source: path.join(releaseRoot, "AgentHub.RuntimeHost.exe"),
+    target: path.join(layout.root, "AgentHub.Control.exe"),
+  });
   await mkdir(staging, { recursive: true });
   let settled = false;
   const rollback = async () => {
@@ -207,7 +212,11 @@ async function installPreparedRuntimeOwned({
     throw new Error("Prepared runtime must belong to the target runtime release directory");
   }
   await verifyRuntimeManifest(releaseRoot, releaseId);
-  if (await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
+  const targetManifest = (await readRuntimeManifest(releaseRoot)).manifest;
+  const currentPointer = await readRuntimePointer(runtimeRoot);
+  const installLocalWindow = process.platform === "win32" && !currentPointer.localWindowRelease
+    && targetManifest.files.some(file => file.path === "src/composition/local-window-control-stdio.mjs");
+  if (!installLocalWindow && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
     return { layout, releaseId, releaseRoot, reused: true, stableUpdateDeferred: false, blockedStableTarget: null };
   }
   await pruneReplacedStableFiles(layout);
@@ -225,8 +234,10 @@ async function installPreparedRuntimeOwned({
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
       beforeCommit: beforeStableLauncherCommit,
       commitFile: commitStableFile,
+      installLocalWindow,
     });
     const pointer = transition.pointer;
+    if (installLocalWindow) pointer.localWindowRelease = releaseId;
     try {
       await beforePointerCommit?.({ layout, releaseId, releaseRoot, pointer });
       await lease.assertOwned();

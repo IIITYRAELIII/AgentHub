@@ -1,5 +1,9 @@
 # PERF-001 — Local command latency
 
+Emergency restart reports retirement, launch and Ready under the same local
+operation ID. It starts the installed files without a Git or build phase.
+Branch launch reports its build separately, before replacing the active Hub.
+
 Deferred Codex admission reads the existing rollout activity evidence on a
 bounded path independent of history backfill and trace pages. A missing source
 can be rediscovered through the normal Thread read. An absent .jsonl can use

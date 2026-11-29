@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { isRetiredCodexModel } from "../domain/agent-runtime-settings.mjs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -254,6 +255,12 @@ export async function createHubInfrastructure({
         telegramRuntime: config.components.telegram === true,
         localAccessSecret: localWebSecret,
         localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
+        openLocalWindow: process.platform === "win32" ? async () => {
+          const child = spawn(runtimeLayout(runtimeCommandRoot).launcherFile, ["--local-window"],
+            { cwd: runtimeCommandRoot, windowsHide: true, stdio: "ignore" });
+          await once(child, "spawn");
+          child.unref();
+        } : null,
         assetBundleProvider: runtimeAssetBundleProvider(runtimeCommandRoot),
       });
       if (config.miniApp.quickTunnel.enabled) {

@@ -56,11 +56,96 @@ internal static class IndependentParentProbe
             throw new InvalidOperationException("own process not found");
         } finally {CloseHandle(snapshot);}
     }
+    private static bool PointerWritable(string path)
+    {
+        try { using (File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) return true; }
+        catch (IOException) { return false; }
+    }
+
+    private static EventWaitHandle ReuseEventSlot(IntPtr retired)
+    {
+        var events = new List<EventWaitHandle>();
+        try
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                var signal = new EventWaitHandle(false, EventResetMode.AutoReset);
+                if (signal.SafeWaitHandle.DangerousGetHandle() == retired) return signal;
+                events.Add(signal);
+            }
+            throw new Exception("Windows did not reuse the retired handle slot");
+        }
+        finally { foreach (var signal in events) signal.Dispose(); }
+    }
+
+    private static int LegacyPointer(string root)
+    {
+        const string release = "legacy";
+        const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
+        var owner = typeof(AgentHub.RuntimeHost.Program);
+        var pin = owner.GetMethod("PinLegacyPointerInChild", methods);
+        var unpin = owner.GetMethod("ReleaseLegacyPointerGuard", methods);
+        var processType = owner.GetNestedType("ProcessInformation", BindingFlags.NonPublic);
+        var json = new JavaScriptSerializer();
+        string directory = Path.Combine(root, "data", "local-window");
+        string pointer = Path.Combine(root, "current.json");
+        using (var host = Process.GetCurrentProcess())
+        {
+            object child = Activator.CreateInstance(processType);
+            processType.GetField("Process").SetValue(child, host.Handle);
+            processType.GetField("ProcessId").SetValue(child, (uint)host.Id);
+            foreach (string interruption in new [] { "before-close", "after-close", "reused-slot", "reused-event-slot" })
+            {
+                string original = Guid.NewGuid().ToString();
+                string active = Path.Combine(directory, original + ".legacy-pointer");
+                File.WriteAllText(pointer, "{\"current\":\"legacy\"}");
+                using (var file = File.Open(pointer, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    pin.Invoke(null, new object[] { root, original, release, child, file.SafeFileHandle.DangerousGetHandle() });
+                if (PointerWritable(pointer)) throw new Exception("The live Host does not hold the pin");
+                if (interruption != "reused-event-slot") File.WriteAllText(active + "-releasing", release);
+                var guard = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(active));
+                var retired = new IntPtr(Int64.Parse((string)guard["handle"]));
+                if (interruption != "before-close" && !CloseHandle(retired))
+                    throw new Win32Exception();
+                using (var signal = interruption == "reused-event-slot" ? ReuseEventSlot(retired) : null)
+                using (var unrelated = interruption == "reused-slot" ? File.Open(pointer,
+                    FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete) : null)
+                {
+                    if (unrelated != null)
+                    {
+                        // Model the allocator putting a new open of the same file
+                        // in the slot that used to hold the pin.
+                        guard["handle"] = unrelated.SafeFileHandle.DangerousGetHandle().ToInt64().ToString();
+                        File.WriteAllText(active, json.Serialize(guard));
+                    }
+                    if (signal != null)
+                    {
+                        bool refused = false;
+                        try { unpin.Invoke(null, new object[] { root, original, release, host }); }
+                        catch (TargetInvocationException error) { refused = error.InnerException is InvalidOperationException; }
+                        if (!refused || !File.Exists(active) || File.Exists(active + "-consumed"))
+                            throw new Exception("Accepted a different handle without a release intent");
+                        File.WriteAllText(active + "-releasing", release);
+                    }
+                    unpin.Invoke(null, new object[] { root, original, release, host });
+                    unpin.Invoke(null, new object[] { root, original, release, host });
+                    if (signal != null && (!signal.Set() || !signal.WaitOne(0))) throw new Exception("Closed an unrelated Event handle");
+                    if (unrelated != null && unrelated.ReadByte() != '{') throw new Exception("Closed an unrelated handle");
+                }
+                if (!PointerWritable(pointer) || !File.Exists(active + "-consumed") || File.Exists(active))
+                    throw new Exception("Replayed release did not close the original pin: " + interruption);
+                Console.WriteLine(interruption);
+            }
+        }
+        return 0;
+    }
+
     public static int Main(string[] args)
     {
         Console.OutputEncoding=new UTF8Encoding(false); Console.Error.Write("");
         try {
             if(args.Length==0) return Child(Environment.GetEnvironmentVariable("HUB376_TEST_ROOT"),Environment.GetEnvironmentVariable("HUB376_TEST_STOP"));
+            if(args[0]=="legacy-pointer") return LegacyPointer(args[1]);
             if(args[0]=="cohort-parent") return CohortParent(args[1]);
             if(args[0]=="cohort-leaf") {WaitFile(Path.Combine(args[1],args[2]+"-stop"),10000);return 0;}
             if(args[0]=="cohort-controller") {

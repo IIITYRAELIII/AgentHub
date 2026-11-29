@@ -634,6 +634,7 @@ export class MiniAppServer {
   #unsubscribeJournal = null;
   #localAccessSecret;
   #localAccessSecretFile;
+  #openLocalWindow;
   #mobileUpdateDirectory;
   #port;
   #publicAuthAttempts = new PublicAuthAttemptLimiter();
@@ -658,6 +659,7 @@ export class MiniAppServer {
     telegramRuntime = true,
     localAccessSecret = "",
     localAccessSecretFile = null,
+    openLocalWindow = null,
     controlHandler = null,
     copyWorkspaceFile = null,
     revealWorkspaceFile = null,
@@ -695,6 +697,7 @@ export class MiniAppServer {
     this.#telegramRuntime = telegramRuntime !== false;
     this.#localAccessSecret = String(localAccessSecret);
     this.#localAccessSecretFile = localAccessSecretFile ? path.resolve(localAccessSecretFile) : null;
+    this.#openLocalWindow = openLocalWindow;
     this.#controlHandler = typeof controlHandler === "function" ? controlHandler : null;
     this.#copyWorkspaceFile = typeof copyWorkspaceFile === "function" ? copyWorkspaceFile : null;
     this.#revealWorkspaceFile = typeof revealWorkspaceFile === "function" ? revealWorkspaceFile : null;
@@ -1284,6 +1287,27 @@ export class MiniAppServer {
       } catch (error) {
         this.#reportUnexpected(error, "control-ack");
         json(response, 400, { ok: false, error: String(error?.message ?? error) }, method);
+      }
+      return;
+    }
+    if (url.pathname === "/api/local-window") {
+      if (method !== "POST" || !loopbackRequest(request) || this.#requireTelegramAuth
+          || request.headers["sec-fetch-site"] !== "same-origin"
+          || !this.#localAccessSecret || !this.#openLocalWindow) {
+        json(response, 403, { error: "Панель доступна в локальном Hub на Windows." }, method);
+        return;
+      }
+      const authorization = await this.#authorize(request, response);
+      if (!authorization) return;
+      if (authorization.source !== "local-mini-app") {
+        json(response, 403, { error: "Требуется локальная сессия Hub." }, method);
+        return;
+      }
+      try {
+        await this.#openLocalWindow();
+        json(response, 202, { ok: true }, method);
+      } catch {
+        json(response, 503, { error: "Не удалось открыть панель через RuntimeHost." }, method);
       }
       return;
     }
