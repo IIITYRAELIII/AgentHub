@@ -214,6 +214,7 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
   const second = await accept("second", "second.txt", "second-accepted");
   assert.ok(second.proof.manifestHash);
   const prepared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.equal(await git(prepared.releaseRoot, "for-each-ref", "refs/agent-hub/await-prepared"), "");
   const preparedMerges = path.join(path.dirname(prepared.releaseRoot), "native-merges");
   for (const name of await readdir(preparedMerges)) {
     const capture = path.join(preparedMerges, name);

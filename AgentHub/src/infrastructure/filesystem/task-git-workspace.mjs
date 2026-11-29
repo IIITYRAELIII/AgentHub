@@ -4240,6 +4240,11 @@ export class TaskGitWorkspaceService {
     return nativeIntegrationRecordFile(this.dataDir, taskId, repoRoot, operationId);
   }
 
+  #preparedTestRef(record) {
+    const key = createHash("sha256").update(record.operationId).digest("hex");
+    return `refs/agent-hub/test-prepared/${record.snapshot.taskId}/${key}`;
+  }
+
   async pendingNativeIntegrationOwned({ taskId, projectRoot, operationId, lease } = {}) {
     this.#assertAvailable("pendingNativeIntegrationOwned");
     await requiredGuardLease(lease).assertOwned();
@@ -4983,7 +4988,14 @@ export class TaskGitWorkspaceService {
           record.target = composition.head;
           record.targetTree = composition.tree;
           record.stageRoot = composition.root;
-          if (ordinaryTestStage?.direct) record.ordinaryGitObjects = composition.merges;
+          if (ordinaryTestStage?.direct) {
+            // Preserve the exact admitted commit before the durable journal is
+            // written. The dev CAS transfers reachability in one transaction.
+            if (record.target !== record.before) {
+              await git(["update-ref", this.#preparedTestRef(record), record.target], snapshot.repositoryRoot);
+            }
+            record.ordinaryGitObjects = composition.merges;
+          }
         } catch (error) {
           if (error.code !== "RELEASE_NATIVE_MERGE_CONFLICT") throw error;
           if (await git(["rev-parse", `refs/heads/${this.devBranch}^{commit}`]) !== record.before
@@ -5014,7 +5026,16 @@ export class TaskGitWorkspaceService {
       try {
         if (head !== record.target) await git(["checkout", "--detach", "--no-overwrite-ignore", record.target]);
         await sourceFence();
-        if (ref !== record.target) await git(["update-ref", `refs/heads/${this.devBranch}`, record.target, record.before]);
+        if (ref !== record.target) {
+          const devRef = `refs/heads/${this.devBranch}`;
+          if (record.ordinaryGitObjects) {
+            const input = `update ${devRef} ${record.target} ${record.before}\n`
+              + `delete ${this.#preparedTestRef(record)} ${record.target}\n`;
+            await git(["update-ref", "--stdin"], dev.projectRoot, { input });
+          } else {
+            await git(["update-ref", devRef, record.target, record.before]);
+          }
+        }
         await git(["symbolic-ref", "HEAD", `refs/heads/${this.devBranch}`]);
         // An ordinary live cutover keeps this dev lease through its single terminal readback.
         if (!ordinaryTestStage?.direct) {

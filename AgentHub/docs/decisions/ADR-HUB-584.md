@@ -15,8 +15,10 @@ and uses the Workspace Await owner for its standalone PreRelease operation.
 Ordinary Test computes an automatic merge and writes its commit to the existing
 Git object database under the Task owner. Await uses the same operation inside
 the existing release repository, reusing the accepted prefix when available.
-A conflict or a protected changelog difference falls back to the existing
-owned materialization. A continuation can verify the originally recorded
+A conflict, protected changelog difference or local merge override uses the
+existing isolated owner. A temporary ref keeps the exact commit reachable
+from journal creation until dev promotion or completed Await. A continuation
+can verify the originally recorded
 ordered parents, tree and selected content directly from those Git objects.
 Historical and issued conflict captures remain readable through their existing
 isolated repository.

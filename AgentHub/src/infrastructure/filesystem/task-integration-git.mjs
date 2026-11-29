@@ -1594,7 +1594,9 @@ export class TaskIntegrationGitService {
         onVerified: recheck => { assertLegacyMetadataCurrent = recheck; },
       }));
       const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision, baseCommit, tasks };
-      const mergeRoot = path.join(layout.root, "native-merges", sha256(stableManifest(identity)).slice(0, 24));
+      const mergeKey = sha256(stableManifest(identity));
+      const mergeRoot = path.join(layout.root, "native-merges", mergeKey.slice(0, 24));
+      const preparedTargetRef = `refs/agent-hub/await-prepared/${mergeKey}`;
       const canWitness = typeof readAcceptedAwaitOutcome === "function" && awaitOperationId && commitPrepared
         && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard && !localSource;
       const proofAuthority = canWitness ? taskGitIdentityHash({ repositoryRoot: initial.root,
@@ -1699,7 +1701,8 @@ export class TaskIntegrationGitService {
             baseCommit, tasks, merges: state.merges, head, tree, identity,
           }));
         }
-        return { head, tree, merges: state.merges };
+        return { head, tree, merges: state.merges,
+          ...(state.ordinaryGitObjects === true ? { preparedTargetRef } : {}) };
       };
       let directComposition = null, acceptedPrefix;
       if (!preparedPromotion) {
@@ -1714,7 +1717,7 @@ export class TaskIntegrationGitService {
           }
           const { head, tree, merges } = state;
           await assertNativeMergedResults({ git: historyGit, baseCommit, tasks, merges, head, tree, identity });
-          directComposition = { head, tree, merges };
+          directComposition = { head, tree, merges, preparedTargetRef };
         } else if (!state && awaitOperationId && commitPrepared && !nativeAwaitRecovery
             && !forwardPreparation && !preparationGuard) {
           acceptedPrefix = await readAcceptedPrefix?.();
@@ -1732,9 +1735,12 @@ export class TaskIntegrationGitService {
               git: historyGit, baseCommit, tasks, identity, prefix: acceptedPrefix,
             });
             if (directComposition) {
+              const { head, tree, merges } = directComposition;
+              await git(["update-ref", preparedTargetRef, head]);
               await mkdir(mergeRoot, { recursive: true });
               await writeJsonAtomic(stateFile, { version: 1, identity, next: tasks.length,
-                ...directComposition, ordinaryGitObjects: true });
+                head, tree, merges, ordinaryGitObjects: true });
+              directComposition.preparedTargetRef = preparedTargetRef;
             }
           }
         }
@@ -2055,6 +2061,12 @@ export class TaskIntegrationGitService {
           throw Object.assign(new Error("Native terminal journal persistence is unknown"),
             { code: "AWAIT_PREPARATION_UNKNOWN", cause: error });
         }
+      }
+      if (!reused && composition.preparedTargetRef) {
+        // The completed journal and PreRelease branch now own reachability.
+        // Cleanup cannot change the outcome of an already committed Await.
+        try { await git(["update-ref", "-d", composition.preparedTargetRef, composition.head]); }
+        catch { recordTaskOperationTiming("native:prepared-ref-cleanup", { outcome: "retained" }); }
       }
       return result;
     });

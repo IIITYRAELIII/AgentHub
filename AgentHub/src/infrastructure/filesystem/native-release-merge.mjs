@@ -1,5 +1,5 @@
 import path from "node:path";
-import { access, mkdir, readFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile } from "node:fs/promises";
 import { createSelectedGitBundle, hasExactGitCommitObjects } from "./selected-git-bundle.mjs";
 import { createHash } from "node:crypto";
 import { sourceBlobs } from "./local-source-baseline.mjs";
@@ -973,10 +973,16 @@ async function mergeNativeGitObjects(git, before, task) {
 export async function prepareNativeGitObjects({ git: invokeGit, baseCommit, tasks, identity, prefix = null }) {
   const git = (args, options) => invokeGit(["--no-replace-objects", "--no-lazy-fetch",
     "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", ...args], options);
-  // The isolated merge owner never loads the source's executable merge drivers.
-  // Keep that behavior if the existing object repository configures one.
-  if (await git(["config", "--name-only", "--get-regexp", "^merge[.].*[.]driver$"],
-    { acceptableExitCodes: [1] })) return null;
+  // The isolated merge owner does not inherit repository overrides. This also
+  // catches built-in drivers selected by untracked info/attributes.
+  const attributes = await git(["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"]);
+  const localAttributes = async () => lstat(attributes).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (await localAttributes()
+      || await git(["config", "--name-only", "--get-regexp", "^merge[.].*[.]driver$"],
+        { acceptableExitCodes: [1] })) return null;
   let head = prefix?.head ?? baseCommit;
   let tree = prefix?.tree;
   const merges = [...(prefix?.merges ?? [])];
@@ -986,6 +992,7 @@ export async function prepareNativeGitObjects({ git: invokeGit, baseCommit, task
     ({ head, tree } = merge);
     merges.push(merge.step);
   }
+  if (await localAttributes()) return null;
   tree ??= String(await git(["rev-parse", head + "^{tree}"]));
   await measureTaskOperation("native:selected-content", () => assertSelectedContent({
     git, baseCommit, tasks, head, tree, resolutions: [], identity, merges,
