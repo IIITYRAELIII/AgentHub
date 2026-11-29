@@ -75,7 +75,8 @@ export class AttachmentUploadService {
   #limits;
   #now;
   #queues = new Map();
-  #readyReads = new Set();
+  #statusReads = new Set();
+  #readyVerifications = new Map();
   #pendingCancels = new Map();
   #cleanupPending = null;
   #readStream;
@@ -99,6 +100,9 @@ export class AttachmentUploadService {
   capabilities() { return { ...this.#limits }; }
   #run(user, action, timings = null) {
     if (this.#closed) return Promise.reject(failure("Upload service closed", 503));
+    return this.#enqueue(user, action, timings);
+  }
+  #enqueue(user, action, timings) {
     const started = performance.now();
     const loop = timings ? monitorEventLoopDelay({ resolution: 20 }) : null;
     loop?.enable();
@@ -266,12 +270,13 @@ export class AttachmentUploadService {
     }, timings);
   }
   async status(userId, uploadId, timings = null) {
+    if (this.#closed) throw failure("Upload service closed", 503);
     const user = this.#user(userId), id = this.#id(uploadId);
-    const queued = () => this.#run(user, async () => {
+    const queued = () => this.#enqueue(user, async () => {
       const { record } = await this.#record(user, id);
       return this.#verifiedView(user, record);
     }, timings);
-    if (this.#closed || !this.#queues.has(user) || this.#pendingCancels.has(`${user}:${id}`)) {
+    if (!this.#queues.has(user) || this.#pendingCancels.has(`${user}:${id}`)) {
       return queued();
     }
 
@@ -281,11 +286,22 @@ export class AttachmentUploadService {
     const result = observations.run(timings, async () => {
       const record = (await this.#load(user)).find(item => item.uploadId === id);
       if (record?.status !== "ready" || record.expiresAt <= this.#now()) return queued();
-      return this.#verifiedView(user, record);
+      // Coalesce verification of the same published file, not receipt lookup.
+      // Every status call above checks its own durable receipt and expiry.
+      const key = JSON.stringify([user, id, record.name, record.path, record.sha256, record.size]);
+      const active = this.#readyVerifications.get(key);
+      if (active) await active;
+      else {
+        const verification = this.#verifiedView(user, record);
+        this.#readyVerifications.set(key, verification);
+        try { return await verification; }
+        finally { this.#readyVerifications.delete(key); }
+      }
+      return this.#view(record);
     });
-    this.#readyReads.add(result);
+    this.#statusReads.add(result);
     try { return await result; }
-    finally { this.#readyReads.delete(result); }
+    finally { this.#statusReads.delete(result); }
   }
   putChunk(userId, uploadId, index, body, sha256, timings = null) {
     return this.#run(this.#user(userId), async () => {
@@ -381,7 +397,7 @@ export class AttachmentUploadService {
   async close() {
     clearInterval(this.#timer);
     this.#closed = true;
-    await Promise.allSettled([...this.#queues.values(), ...this.#readyReads, this.#cleanupPending]);
+    await Promise.allSettled([...this.#queues.values(), ...this.#statusReads, this.#cleanupPending]);
     await this.#cursor?.close();
     this.#cursor = null;
   }

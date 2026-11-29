@@ -69,9 +69,10 @@ without this capability and larger files use the existing part protocol.
 
 The local status read can verify a committed, unexpired ready receipt while
 other uploads of the same account hold the mutation queue. It reads the
-published index and checks the file against the receipt. A previously queued
+published index and checks the file against the receipt. Concurrent reads of the
+same published file share the verification until it settles. A previously queued
 cancellation of the same upload and any unresolved status use the existing
-serialized owner.
+serialized owner, including status calls admitted before shutdown.
 
 A successful begin response is that same authoritative upload receipt. A fresh
 upload uses it directly; only an existing or lost attempt needs a status request.
