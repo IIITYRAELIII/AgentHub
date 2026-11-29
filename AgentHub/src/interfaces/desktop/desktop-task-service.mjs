@@ -307,13 +307,12 @@ export class DesktopTaskService {
     const itemId = String(params.itemId ?? "").trim();
     if (!taskThread || !turnThread || !turnId) throw new Error("Укажите корректный ход");
     const targetProvider = String(params.provider ?? entry.provider).trim();
-    const currentBindingMatches = entry.provider === targetProvider && entry.threadId === taskThread;
-    const findThreadBinding = () => this.threadsForStream(entry.streamId).find((thread) => (
-      String(thread?.provider ?? "") === targetProvider
-      && String(thread?.threadId ?? "") === taskThread
-    ));
-    const historicalBinding = entry.streamId && !currentBindingMatches ? findThreadBinding() : null;
-    const taskBelongsToStream = currentBindingMatches || Boolean(historicalBinding);
+    const matchesTaskThread = thread => thread?.provider === targetProvider && thread.threadId === taskThread;
+    const entryMatches = matchesTaskThread(entry);
+    const historicalBinding = entry.streamId && !entryMatches
+      ? this.threadsForStream(entry.streamId).find(matchesTaskThread)
+      : null;
+    const taskBelongsToStream = entryMatches || Boolean(historicalBinding);
     if (entry.streamId && !taskBelongsToStream) {
       throw new Error("Ход не относится к выбранному Stream");
     }
@@ -345,8 +344,8 @@ export class DesktopTaskService {
     if (record && recordedTaskThread !== taskThread) throw new Error("Ход не относится к выбранному потоку");
     if (record?.projectRoot && owningProjectRoot && !this.samePath(record.projectRoot, owningProjectRoot)) {
       // A current catalog entry may show the workspace root while its terminal uses the bound project.
-      const boundRoot = queuedAnswer && currentBindingMatches && entry.streamId && findThreadBinding()?.projectRoot;
-      if (!boundRoot || !this.samePath(record.projectRoot, boundRoot)) {
+      const current = queuedAnswer && entryMatches && entry.streamId ? this.currentThread(entry.streamId) : null;
+      if (!matchesTaskThread(current) || !current.projectRoot || !this.samePath(record.projectRoot, current.projectRoot)) {
         throw new Error("Ход не относится к выбранному потоку");
       }
     }
