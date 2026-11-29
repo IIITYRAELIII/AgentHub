@@ -1365,7 +1365,7 @@
     event.preventDefault();
     event.stopPropagation();
     document.dispatchEvent(new CustomEvent("agenthub:attachment-open", {
-      detail: { attachment, gallery, index },
+      detail: { attachment, gallery, index, sourceEvent: event },
     }));
   }
 

@@ -352,6 +352,9 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
       ["open-turn", {}, null],
       ["open-turn", {}, "gzip", true],
       ["open-turn", {}, "gzip", false, "gzip, identity;q=0"],
+      ["runtime-health", {}, null],
+      ["runtime-health", {}, "gzip", true],
+      ["runtime-health", {}, "gzip", false, "gzip, identity;q=0"],
       ["snapshot", { compactSnapshot: true }, null],
       ["snapshot", {}, "gzip"],
     ]) {
@@ -383,7 +386,7 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
   } finally { await server.close(); }
 });
 
-test("a forwarded answer open can finish before gzip while an exact quote still waits", async () => {
+test("forwarded runtime health and answer open finish before delayed gzip while an exact quote waits", async () => {
   let compression = Promise.withResolvers();
   const nativeGzip = zlib.gzip;
   let releaseCompression;
@@ -429,17 +432,22 @@ test("a forwarded answer open can finish before gzip while an exact quote still 
     assert.equal(reply.headers.get("content-encoding"), "gzip");
     assert.deepEqual((await reply.json()).result, result);
 
-    compression = Promise.withResolvers();
-    const open = forward("open-turn", { turnId: "exact-turn" });
-    await compression.promise;
-    const deadline = new AbortController();
-    try {
-      const opened = await Promise.race([open, delay(1500, null, { signal: deadline.signal })
-        .then(() => assert.fail("answer open waited for the held gzip callback"))]);
-      assert.equal(opened.status, 200);
-      assert.equal(opened.headers.get("content-encoding"), null);
-      assert.deepEqual((await opened.json()).result, result);
-    } finally { deadline.abort(); }
+    for (const [action, params] of [["open-turn", { turnId: "exact-turn" }], ["runtime-health", {}]]) {
+      compression = Promise.withResolvers();
+      const open = forward(action, params);
+      await compression.promise;
+      const deadline = new AbortController();
+      try {
+        const opened = await Promise.race([open, delay(1500, null, { signal: deadline.signal })
+          .then(() => assert.fail(action + " waited for the held gzip callback"))]);
+        assert.equal(opened.status, 200);
+        assert.equal(opened.headers.get("content-encoding"), null);
+        assert.deepEqual((await opened.json()).result, result);
+      } finally {
+        deadline.abort();
+        releaseCompression?.();
+      }
+    }
   } finally {
     releaseCompression?.();
     await server.close();

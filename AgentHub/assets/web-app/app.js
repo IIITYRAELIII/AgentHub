@@ -1537,8 +1537,8 @@ const listeners = new Map();
 /* Действие пользователя во внешний мир. Backend подключается двумя способами:
  *   document.addEventListener("agenthub:intent", (e) => …e.detail…)
  *   AgentHub.on("message:send", (detail) => …)  */
-function emit(type, detail = {}) {
-  return window.AgentHubCommandTrace.intent(type, detail, () => emitIntent(type, detail));
+function emit(type, detail = {}, commandId) {
+  return window.AgentHubCommandTrace.intent(type, detail, () => emitIntent(type, detail), commandId);
 }
 
 function emitIntent(type, detail) {
@@ -1570,8 +1570,14 @@ function createDirectoryField(input) {
 const workspaceWorkingDirectoryField = createDirectoryField(workspaceCardWorkingDirectory);
 const streamWorkingDirectoryField = createDirectoryField(dialogWorkingDirectory);
 
+function emitAttachmentOpen(detail, sourceEvent) {
+  const interaction = window.AgentHubCommandTrace.interactionFor(sourceEvent);
+  emit("attachment:open", { ...detail, interaction }, interaction?.commandId);
+}
+
 document.addEventListener("agenthub:attachment-open", (event) => {
-  emit("attachment:open", event.detail ?? {});
+  const { sourceEvent, ...detail } = event.detail ?? {};
+  emitAttachmentOpen(detail, sourceEvent);
 });
 
 /* ------------------------------------------------------------- состояние UI */
@@ -6350,6 +6356,7 @@ let attachmentViewerReturnFocus = null;
 let attachmentViewerGeneration = 0;
 let attachmentViewerLoadTimer = null;
 let attachmentViewerDeadlineAt = 0;
+let attachmentViewerTrace = null;
 const ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS = Math.max(
   1,
   Number(window.__agentHubAttachmentViewerLoadTimeoutMs) || 30_000,
@@ -6368,6 +6375,7 @@ function attachmentViewerLoadAuthority({
   return Object.freeze({
     current,
     owned: current && remainingMs > 0,
+    clientTraceId: current ? attachmentViewerTrace?.id : null,
     generation: attachmentViewerGeneration,
     index: attachmentViewerIndex,
     deadlineAt: attachmentViewerDeadlineAt,
@@ -6392,7 +6400,33 @@ function clearAttachmentViewerLoad() {
   attachmentViewerImage.onerror = null;
 }
 
+function startAttachmentViewerTrace(interaction) {
+  const trace = window.AgentHubCommandTrace;
+  attachmentViewerTrace = {
+    id: interaction?.commandId ?? trace.newId(),
+    started: interaction?.started ?? trace.now(),
+    sourceStarted: null,
+  };
+}
+
+function finishAttachmentViewerTrace(outcome, failureKind) {
+  const attempt = attachmentViewerTrace;
+  attachmentViewerTrace = null;
+  if (!attempt) return null;
+  const trace = window.AgentHubCommandTrace;
+  const ended = trace.now();
+  const metadata = failureKind ? { failureKind } : {};
+  if (attempt.sourceStarted !== null) {
+    trace.record("ui-render", "attachment-viewer-source", ended - attempt.sourceStarted,
+      attempt.id, metadata, Date.now(), outcome);
+  }
+  trace.record("ui-render", "attachment-viewer-load", ended - attempt.started,
+    attempt.id, metadata, Date.now(), outcome);
+  return attempt;
+}
+
 function disposeAttachmentViewerResource(generation = attachmentViewerGeneration) {
+  finishAttachmentViewerTrace("cancelled", "superseded");
   document.dispatchEvent(new CustomEvent("agenthub:attachment-viewer-dispose", {
     detail: { generation, index: attachmentViewerIndex },
   }));
@@ -6404,17 +6438,24 @@ function setAttachmentViewerLoading(message = "Загрузка…", error = fal
   attachmentViewerLoading.hidden = false;
 }
 
-function settleAttachmentViewerLoad({ generation, index, loaded, message = "" }) {
+function settleAttachmentViewerLoad({ generation, index, loaded, message = "", failureKind = "error" }) {
   if (!attachmentViewerOpen
     || generation !== attachmentViewerGeneration
     || index !== attachmentViewerIndex) return false;
   const loadedInTime = loaded && performance.now() <= attachmentViewerDeadlineAt;
+  const attempt = finishAttachmentViewerTrace(loadedInTime ? "succeeded" : "failed",
+    loadedInTime ? undefined : loaded ? "timeout" : failureKind);
   if (!loadedInTime) disposeAttachmentViewerResource(generation);
   clearAttachmentViewerLoad();
   if (loadedInTime) {
     attachmentViewerImage.hidden = false;
     attachmentViewerLoading.hidden = true;
     attachmentViewerLoading.classList.remove("is-error");
+    if (attempt) {
+      window.AgentHubCommandTrace.afterPaint("ui-render", "attachment-viewer-paint",
+        attempt.started, attempt.id, {}, null,
+        () => attachmentViewerLoadAuthority({ generation, index }).current && !attachmentViewerImage.hidden);
+    }
     return true;
   }
   attachmentViewerImage.removeAttribute("src");
@@ -6440,6 +6481,7 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       index,
       loaded: false,
       message: "Изображение не загрузилось вовремя",
+      failureKind: "timeout",
     });
   }, Math.max(1, authority.remainingMs));
   const resource = String(source ?? "").trim();
@@ -6455,11 +6497,12 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       message: attachmentViewerGallery[index]?.loadError ?? "Не удалось загрузить изображение",
     });
   };
+  if (attachmentViewerTrace) attachmentViewerTrace.sourceStarted = window.AgentHubCommandTrace.now();
   attachmentViewerImage.src = resource;
   return true;
 }
 
-function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0 } = {}) {
+function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction } = {}) {
   if (!attachmentViewerOpen) attachmentViewerReturnFocus = document.activeElement;
   disposeAttachmentViewerResource();
   attachmentViewerGallery = resourceInteractions.imageGallery(
@@ -6472,6 +6515,7 @@ function openAttachmentViewer({ dataUrl = "", name = "Изображение", g
   const generation = attachmentViewerGeneration;
   attachmentViewerDeadlineAt = performance.now() + ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS;
   attachmentViewerOpen = true;
+  startAttachmentViewerTrace(interaction);
   attachmentViewer.hidden = false;
   if (!attachmentViewer.open) {
     if (typeof attachmentViewer.showModal === "function") attachmentViewer.showModal();
@@ -6521,11 +6565,12 @@ function failAttachmentViewer({
   message = "Не удалось загрузить изображение",
   index = attachmentViewerIndex,
   generation = attachmentViewerGeneration,
+  failureKind,
 } = {}) {
-  return settleAttachmentViewerLoad({ generation, index, loaded: false, message });
+  return settleAttachmentViewerLoad({ generation, index, loaded: false, message, failureKind });
 }
 
-function moveAttachmentViewer(direction) {
+function moveAttachmentViewer(direction, event) {
   if (!attachmentViewerOpen) return false;
   const nextIndex = resourceInteractions.moveGalleryIndex(
     attachmentViewerIndex,
@@ -6538,6 +6583,7 @@ function moveAttachmentViewer(direction) {
   attachmentViewerGeneration += 1;
   const generation = attachmentViewerGeneration;
   attachmentViewerDeadlineAt = performance.now() + ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS;
+  startAttachmentViewerTrace(window.AgentHubCommandTrace.interactionFor(event));
   const attachment = attachmentViewerGallery[attachmentViewerIndex];
   const dataUrl = String(attachment?.dataUrl ?? "");
   syncAttachmentViewerControls();
@@ -6603,8 +6649,8 @@ function navigateBack() {
 }
 
 attachmentViewerClose.addEventListener("click", closeAttachmentViewer);
-attachmentViewerPrevious.addEventListener("click", () => moveAttachmentViewer(-1));
-attachmentViewerNext.addEventListener("click", () => moveAttachmentViewer(1));
+attachmentViewerPrevious.addEventListener("click", (event) => moveAttachmentViewer(-1, event));
+attachmentViewerNext.addEventListener("click", (event) => moveAttachmentViewer(1, event));
 modalOverlays?.installDismissibleOverlay({
   dialog: attachmentViewer,
   content: attachmentViewerStage,
@@ -8362,7 +8408,9 @@ document.addEventListener("click", (event) => {
     if (preview) {
       event.preventDefault();
       const name = preview.name || "Изображение";
+      const interaction = window.AgentHubCommandTrace.interactionFor(event);
       const generation = openAttachmentViewer({
+        interaction,
         gallery: [{
           name,
           type: "image/*",
@@ -8370,7 +8418,7 @@ document.addEventListener("click", (event) => {
           loadError: "Не удалось открыть изображение: файл недоступен или формат не поддерживается",
         }],
       });
-      if (preview.localPath) emit("resource:image-preview", { localPath, name, generation });
+      if (preview.localPath) emit("resource:image-preview", { localPath, name, generation }, interaction?.commandId);
       return;
     }
   }
@@ -9680,16 +9728,20 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
               : null,
           ])]);
     if (readOnly && !missing) {
-      thumb.addEventListener("click", () => emit("attachment:open", {
+      thumb.addEventListener("click", (event) => emitAttachmentOpen({
         attachment: item,
         gallery,
         index: image ? gallery.indexOf(item) : index,
-      }));
+      }, event));
       if (!image) thumb.__agentHubResource = { kind: "attachment", attachment: item };
     } else if (image && !missing) {
       thumb.addEventListener("click", (event) => {
         if (event.target.closest("[data-attachment-index]")) return;
-        openAttachmentViewer({ gallery, index: gallery.indexOf(item) });
+        openAttachmentViewer({
+          gallery,
+          index: gallery.indexOf(item),
+          interaction: window.AgentHubCommandTrace.interactionFor(event),
+        });
       });
     }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item);
@@ -10773,7 +10825,11 @@ function renderBugReportAttachments() {
     ]);
     card.addEventListener("click", (event) => {
       if (event.target.closest("[data-bug-report-remove]")) return;
-      openAttachmentViewer({ gallery: bugReportAttachments, index });
+      openAttachmentViewer({
+        gallery: bugReportAttachments,
+        index,
+        interaction: window.AgentHubCommandTrace.interactionFor(event),
+      });
     });
     return card;
   }));

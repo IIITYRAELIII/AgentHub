@@ -250,7 +250,9 @@ test("browser resumes an unreceived begin under one upload and message identity 
     await page.locator("[data-composer]").evaluate((form) => form.requestSubmit());
     await page.locator("[data-upload-resume]").waitFor({ state: "visible" });
     await firstTraceFailure.promise;
-    assert.ok((await page.evaluate(() => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]"))).length > 0,
+    const retainedUpload = (id) => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]")
+      .some((event) => event.stage === "attachment-upload" && event.metadata?.uploadId === id);
+    assert.ok(await page.evaluate(retainedUpload, original),
       "failed telemetry remains in bounded browser storage");
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);
     await page.locator("[data-upload-resume]").click();
@@ -261,7 +263,8 @@ test("browser resumes an unreceived begin under one upload and message identity 
     const uploads = await page.evaluate(() => JSON.parse(localStorage.getItem("fixture:upload-log") ?? "[]"));
     assert.equal(uploads.filter((entry) => entry.method === "POST" && !entry.id).length, 1);
     assert.ok(uploads.every((entry) => !entry.id || entry.id === original));
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]").length === 0);
+    await page.waitForFunction(id => !JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]")
+      .some((event) => event.stage === "attachment-upload" && event.metadata?.uploadId === id), original);
     const spans = batches.filter((event) => event.stage === "attachment-upload");
     assert.ok(spans.some((event) => event.metadata.action === "pause-wait"));
     assert.ok(spans.some((event) => event.metadata.action === "begin-recovery"));

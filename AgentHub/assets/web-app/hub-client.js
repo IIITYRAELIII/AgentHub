@@ -4030,7 +4030,7 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
-      const historyRead = { id, controller: new AbortController() };
+      const historyRead = { id, identity, controller: new AbortController() };
       coldSelectionRead = historyRead;
       syncHistoryPagination(id);
       replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
@@ -5842,6 +5842,7 @@ function beginAttachmentViewerLoad(generation, index) {
   const current = {
     generation,
     index,
+    clientTraceId: authority.clientTraceId,
     controller,
     timer: null,
     timedOut: false,
@@ -5886,6 +5887,7 @@ function sameOriginResource(value) {
 async function loadAttachmentImage(attachment, index, generation) {
   const viewerResource = beginAttachmentViewerLoad(generation, index);
   if (!viewerResource) return false;
+  const clientTraceId = viewerResource.clientTraceId || commandTrace.currentId() || commandTrace.newId();
   try {
     const directDataUrl = String(attachment?.dataUrl ?? "").trim();
     const directResourceUrl = String(attachment?.url ?? "").trim();
@@ -5895,7 +5897,7 @@ async function loadAttachmentImage(attachment, index, generation) {
       : vscode && id
         ? await bridgeCall("resolve-attachment", { id })
         : id
-          ? await control("open-attachment", { id })
+          ? await control("open-attachment", { id, clientTraceId })
           : null;
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     const resourceUrl = directDataUrl || String(access?.url ?? directResourceUrl).trim();
@@ -5918,14 +5920,16 @@ async function loadAttachmentImage(attachment, index, generation) {
       if (!shown) disposeAttachmentViewerResource({ generation, index, resource: viewerResource });
       return shown;
     }
-    const response = await hubFetch(resourceUrl || attachmentAccessUrl(access), {
-      headers: authorizationHeaders(),
-      cache: "no-store",
-      signal: viewerResource.controller.signal,
-    });
+    const response = await commandTrace.http("attachment-viewer-headers",
+      () => hubFetch(resourceUrl || attachmentAccessUrl(access), {
+        headers: authorizationHeaders(),
+        cache: "no-store",
+        signal: viewerResource.controller.signal,
+      }), clientTraceId);
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     if (!response.ok) throw new Error(`Файл изображения недоступен: HTTP ${response.status}`);
-    const blob = await response.blob();
+    const blob = await commandTrace.measure("ui-control", "attachment-viewer-body",
+      () => response.blob(), clientTraceId);
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     if (!String(blob.type).toLowerCase().startsWith("image/")) {
       throw new Error("Сервер вернул не изображение");
@@ -5953,6 +5957,7 @@ async function loadAttachmentImage(attachment, index, generation) {
       message,
       index,
       generation,
+      failureKind: viewerResource.timedOut ? "timeout" : "error",
     });
     disposeAttachmentViewerResource({ generation, index, resource: viewerResource });
     throw error;
@@ -5981,7 +5986,7 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
   }
 })());
 
-agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0 }) => runAction(async () => {
+agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction }) => runAction(async () => {
   const image = String(attachment?.type ?? "").toLowerCase().startsWith("image/") || attachment?.isImage;
   if (image) {
     const viewerGallery = window.AgentHubResourceInteractions.viewerGallery(
@@ -5994,6 +5999,7 @@ agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0 }) => runA
       index,
       dataUrl: viewerAttachment?.dataUrl,
       name: viewerAttachment?.name,
+      interaction,
     });
     if (!viewerAttachment?.dataUrl) await loadAttachmentImage(viewerAttachment, index, generation);
     return;
@@ -6766,7 +6772,11 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot, snapshotT
       const completedTurnId = completionCatchUpTurnId(previousTask, currentTask);
       if (completedTurnId) historyCatchUpTurnIds.set(id, completedTurnId);
     }
-    const historyMissing = Boolean(previousTask) && !historyPageByTask.has(id);
+    // The selected cold read already owns the missing page for this binding.
+    // A real binding or answer transition still follows its independent wake.
+    const firstPagePending = coldSelectionRead?.id === id
+      && sameIdentity(coldSelectionRead.identity, currentTask);
+    const historyMissing = Boolean(previousTask) && !historyPageByTask.has(id) && !firstPagePending;
     const externalLive = currentTask.running && !["hub", "telegram"].includes(String(
       currentTask.run?.executionOwner ?? currentTask.executionOwner ?? "",
     ));
