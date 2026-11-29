@@ -11,6 +11,7 @@ import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { defaultRuntimeRoot } from "../../../src/infrastructure/filesystem/runtime-layout.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+import { partialOwnGitPublication } from "../../fixtures/own-git-publication-fixture.mjs";
 
 const run = promisify(execFile);
 const git = async (cwd, ...args) => (await run("git", args, { cwd, windowsHide: true })).stdout.trim();
@@ -102,6 +103,28 @@ test("ordinary Test keeps dev notes and still refuses unpublished package versio
   const data = JSON.parse(await readFile(file, "utf8")); data.version = "9.9.9";
   await writeFile(file, JSON.stringify(data) + "\n"); await commit(f.source.projectRoot, "unpublished version");
   await assert.rejects(f.service.snapshotAndMerge({ taskId: f.taskId, projectRoot: f.primary, operationId: "foreign-version" }), /release-owned package-version/u);
+});
+
+test("ordinary Await ignores archived publication receipts for a foreign repository or base", async t => {
+  const f = await fixture(t);
+  await save(f.runtimeRoot, "current.json", "invalid unrelated installation");
+  await git(f.primary, "remote", "set-url", "origin", path.join(f.root, "unavailable-origin.git"));
+  const candidate = new TaskIntegrationGitService({ dataDir: f.dataDir, environment: f.environment });
+  const request = { projectRoot: f.primary, publishedRevision: f.published, agreedMainCommit: f.main,
+    tasks: [f.task], planRevision: "foreign-legacy", ordinarySelection: true };
+  const tree = await git(f.primary, "rev-parse", f.published + "^{tree}");
+  const identity = { dataDir: f.dataDir, repositoryRoot: f.primary, localMainCommit: f.main,
+    publishedRevision: f.published, commit: f.published, tree, sourceBaseCommit: f.task.resultCommit, taskId: f.taskId };
+  for (const [operationId, mismatch] of [
+    ["foreign-repository", { repositoryRoot: path.join(f.root, "foreign-repository") }],
+    ["foreign-main", { localMainCommit: f.task.resultCommit }],
+    ["foreign-publication", { publishedRevision: f.main }],
+  ]) {
+    const input = { ...identity, ...mismatch, operationId };
+    const receipt = partialOwnGitPublication(input);
+    assert.ok(receipt.read({ ...input, originCommit: f.published, taskIds: [f.taskId] }));
+    assert.equal(await candidate.deriveInstalledLocalSourceBaselineForSelection(request), null);
+  }
 });
 
 test("ordinary candidate accepts only exact durable published context over the fixed agreed main", async t => {

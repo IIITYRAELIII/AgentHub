@@ -490,7 +490,7 @@ export class TaskIntegrationService {
         localSource = await this.releaseGitWorkspaces.deriveInstalledLocalSourceBaselineForSelection({
           projectRoot: repository.projectRoot, planRevision: plan.revision, tasks: evidence.tasks,
           publishedRevision: base.publishedBaseCommit, adoptions: base.adoptions ?? [], retainProof: true,
-          ordinarySelection,
+          ordinarySelection, agreedMainCommit: base.baseCommit,
         });
       }
       if (localSource) {

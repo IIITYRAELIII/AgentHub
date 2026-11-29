@@ -946,13 +946,14 @@ export class TaskIntegrationGitService {
   }
 
   async deriveInstalledLocalSourceBaselineForSelection({ projectRoot, planRevision, tasks,
-    publishedRevision, adoptions = [], retainProof = false, ordinarySelection = false } = {}) {
+    publishedRevision, adoptions = [], retainProof = false, ordinarySelection = false, agreedMainCommit = null } = {}) {
     this.#assertAvailable("deriveInstalledLocalSourceBaselineForSelection");
     const needsLegacyPublication = ordinarySelection && !adoptions.length;
     const taskIds = needsLegacyPublication ? tasks.map(task => task.taskId) : [];
-    if (needsLegacyPublication && !hasOwnGitPublicationReceipt({ dataDir: this.#publicationDataDir, taskIds })) {
-      return null;
-    }
+    if (needsLegacyPublication && !hasOwnGitPublicationReceipt({
+      dataDir: this.#publicationDataDir, repositoryRoot: projectRoot, publishedRevision, taskIds,
+      localMainCommit: agreedMainCommit ?? await runGit(["rev-parse", "--verify", "refs/heads/main^{commit}"], { cwd: projectRoot }),
+    })) return null;
     const initial = await primarySnapshot(projectRoot, { includeDirty: false });
     this.#assertAvailable("assertPrimaryInvariant");
     assertPrimarySnapshot(initial, "ordinary Await installed source binding");
