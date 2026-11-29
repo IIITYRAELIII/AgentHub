@@ -373,6 +373,9 @@ test("RunJournalService keeps legacy files when no ledger exists", async () => {
   const missing = new Error("missing");
   missing.code = "ENOENT";
   const { service, calls } = fixture({ statImpl: async () => { throw missing; } });
-  assert.equal(await service.initialize(), null);
-  assert.equal(calls.some(([name]) => name === "retire"), false);
+  assert.equal(await service.initialize({
+    pending: [],
+    completions: Array.from({ length: 1000 }, () => ({ message: null })),
+  }), null);
+  assert.deepEqual(calls.map(([name]) => name), ["project"]);
 });
