@@ -268,9 +268,9 @@ runtime compatibility, intent, pinned marker, installed lock, package graph
 and bounded inventory. The intent and marker must originate within the
 original Claim's lifetime. The final graph reads must match the lock and
 package metadata identities and hashes in the inventory before publication.
-A final identity check for the graph files, retained evidence and staged
-proof runs after the graph validation and ownership fence, immediately
-before the no-replace publication.
+After graph validation and the ownership fence, the no-replace publication
+checks exact directory membership, file identity and link targets against
+the bounded inventory, along with the retained evidence and staged proof.
 A successful recovery atomically publishes the proof
 without starting npm or attaching to the Task. The usual subsequent ensure
 can use that proof. A different input, incompatible install or unresolved

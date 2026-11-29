@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync as createDirectorySync, writeFileSync } from "node:fs";
 import { completionPersistenceFailure } from "../helpers/mcp-completion-persistence.fixture.mjs";
 import { spawn, execFile } from "node:child_process";
 import { mkdtemp, mkdir, writeFile, rm, access, lstat, readFile, cp, rename } from "node:fs/promises";
@@ -119,6 +119,7 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
       const dependencyRoot = path.join(cwd, "node_modules", dependencyPackage.name);
       await mkdir(dependencyRoot, { recursive: true });
       await writeFile(path.join(dependencyRoot, "package.json"), JSON.stringify(dependencyPackage));
+      await writeFile(path.join(dependencyRoot, "index.js"), "module.exports = 'fixture';\n");
       const lock = JSON.parse(await readFile(path.join(cwd, "package-lock.json"), "utf8"));
       await writeFile(path.join(cwd, "node_modules/.package-lock.json"), JSON.stringify(lock));
     },
@@ -215,6 +216,7 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   for (const [name, file, drift] of [
     ["lock", nestedLock, Buffer.from("different lock after the final graph")],
     ["manifest", packageManifest, Buffer.from(changedManifest)],
+    ["payload", path.join(path.dirname(packageManifest), "index.js"), Buffer.from("changed package payload")],
   ]) {
     const originalBytes = await readFile(file);
     let completedGraphs = 0;
@@ -233,6 +235,29 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
     assert.deepEqual(await readFile(file), drift);
     await assert.rejects(access(proofFile), { code: "ENOENT" });
     await writeFile(file, originalBytes);
+  }
+
+  for (const [name, parent] of [
+    ["root", path.join(retained.root, "node_modules")],
+    ["nested", path.dirname(packageManifest)],
+  ]) {
+    const added = path.join(parent, "late-unlisted-package");
+    let completedGraphs = 0;
+    const requestId = `post-graph-directory-${name}`;
+    await assert.rejects(withTaskOperationTiming({
+      operationId: requestId, taskId: f.prior.id,
+      record: event => {
+        if (event.stage === "dependency-full-proof" && event.phase === "end" && event.outcome === "ok"
+            && ++completedGraphs === 2) {
+          createDirectorySync(added);
+          writeFileSync(path.join(added, "package.json"), "{}");
+        }
+      },
+    }, () => recover({ ...request, request_id: requestId })), /directory membership changed at publication/u);
+    assert.equal(completedGraphs, 2);
+    await access(path.join(added, "package.json"));
+    await assert.rejects(access(proofFile), { code: "ENOENT" });
+    await rm(added, { recursive: true });
   }
 
   const backup = retained.root + "-pre-stop";

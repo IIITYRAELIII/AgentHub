@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, linkSync, lstatSync } from "node:fs";
+import { createReadStream, linkSync, lstatSync, opendirSync, readlinkSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -59,10 +59,11 @@ async function publishRecoveredInput(file, bytes, assertCurrent) {
   try {
     await exclusive(staged, bytes);
     const stagedEntry = await lstat(staged);
-    const { directories, files, signal } = await assertCurrent();
+    const { directories, files, snapshot, signal } = await assertCurrent();
     signal.throwIfAborted();
     // Keep the final observations and the no-replace link in one callback.
     // Cooperative writers are already fenced by the Task and shared leases.
+    assertRecoveryInventory(snapshot);
     for (const [dir, identity] of directories) {
       const entry = lstatSync(dir, { throwIfNoEntry: false });
       if (!entry?.isDirectory() || !same(identity, physical(entry))) throw fail("Recovery directory changed at publication");
@@ -75,6 +76,67 @@ async function publishRecoveredInput(file, bytes, assertCurrent) {
   } finally {
     await rm(staged, { force: true });
     await rmdir(stage);
+  }
+}
+
+async function observeRecoveryInventory(root, content, signal) {
+  const directories = new Map(["", ...content.directories].map(relative => [relative, new Set()]));
+  for (const relative of [...content.directories, ...content.files.map(file => file.path)]) {
+    const parent = path.posix.dirname(relative);
+    directories.get(parent === "." ? "" : parent).add(path.posix.basename(relative));
+  }
+  const paths = [
+    ...Array.from(directories, ([relative, members]) => ({ relative, members })),
+    ...content.files.map(file => ({ relative: file.path, file })),
+  ];
+  const observations = [];
+  // Use the already bounded inventory paths and the same filesystem batch size.
+  for (let offset = 0; offset < paths.length; offset += FILE_BATCH_SIZE) {
+    signal.throwIfAborted();
+    const batch = paths.slice(offset, offset + FILE_BATCH_SIZE);
+    const results = await Promise.allSettled(batch.map(async ({ relative, members, file }) => {
+      const name = path.join(root, relative);
+      const entry = await lstat(name);
+      if (members && !entry.isDirectory()) throw fail("Recovery inventory changed before publication");
+      if (file?.target !== undefined && !entry.isSymbolicLink()) throw fail("Recovery inventory changed before publication");
+      if (file && file.target === undefined
+          && (!entry.isFile() || entry.size !== file.bytes || !same(file.identity, physical(entry)))) {
+        throw fail("Recovery inventory changed before publication");
+      }
+      return { name, relative, entry, members, target: file?.target };
+    }));
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+      observations.push(result.value);
+    }
+  }
+  return observations;
+}
+
+function assertRecoveryInventory(snapshot) {
+  for (const { name, relative, entry, members, target } of snapshot) {
+    const current = lstatSync(name, { throwIfNoEntry: false });
+    if (members) {
+      if (!current?.isDirectory() || !same(physical(entry), physical(current))) {
+        throw fail("Recovery inventory directory changed at publication");
+      }
+      const directory = opendirSync(name);
+      try {
+        for (let child; (child = directory.readSync()) !== null;) {
+          if (!relative && [MARKER, ".cache"].includes(child.name)) continue;
+          if (!members.delete(child.name)) {
+            throw fail("Recovery inventory directory membership changed at publication");
+          }
+        }
+        if (members.size) throw fail("Recovery inventory directory membership changed at publication");
+      } finally { directory.closeSync(); }
+    } else if (target !== undefined) {
+      if (!current?.isSymbolicLink() || !same(physical(entry), physical(current)) || readlinkSync(name) !== target) {
+        throw fail("Recovery inventory link changed at publication");
+      }
+    } else if (!unchangedFile(entry, current)) {
+      throw fail("Recovery inventory file evidence changed at publication");
+    }
   }
 }
 
@@ -376,6 +438,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
         const observed = { ...computed, recoveredFrom: evidence.installed.recoveredFrom };
         if (!same(observed, evidence.installed)) throw fail("Retained dependency input identity changed");
         const recheck = async () => {
+          const snapshot = await observeRecoveryInventory(modules, content, recoverySignal);
           const currentContent = await inventory(modules, limits, payloads, recoverySignal);
           if (!same(content, currentContent)) throw fail("Retained dependency input changed before publication");
           // Bind the graph reader's lock and manifest bytes to the proof that
@@ -385,7 +448,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
           if (!same(observed, current.installed)) throw fail("Retained dependency input identity changed");
           await assertCurrent();
           return { directories: [[root, observed.root], [modules, observed.modules]],
-            files: [...evidence.files, ...graphFiles], signal: recoverySignal };
+            files: [...evidence.files, ...graphFiles], snapshot, signal: recoverySignal };
         };
         const bytes = JSON.stringify({ ...observed, content });
         await publishRecoveredInput(path.join(input, "input.json"), bytes, recheck);
