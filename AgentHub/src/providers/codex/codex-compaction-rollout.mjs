@@ -103,7 +103,6 @@ export async function readCodexTurnIdle(rolloutPath, turnId, {
   if (!path) return false;
   if (!observation) return codexTurnIdleFromJsonl(await readTail(path, { maxBytes }), turnId);
 
-  assertCodexRolloutReadAllowed("readCodexTurnIdle");
   const snapshot = async () => {
     const file = await statImpl(path, { bigint: true });
     return [path, turnId, maxBytes, file.dev, file.ino, file.birthtimeNs,
