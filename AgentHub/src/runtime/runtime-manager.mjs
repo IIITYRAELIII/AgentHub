@@ -274,7 +274,7 @@ async function installPreparedRuntimeOwned({
     };
 }
 
-// Compatibility entry point for installers and contours: the publication
+// Compatibility entry point for installers: the publication
 // executor calls the two phases separately, with its persisted artifact proof.
 export async function deployRuntime(options = {}) {
   const prepared = await prepareRuntime(options);

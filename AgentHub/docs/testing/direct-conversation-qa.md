@@ -41,7 +41,7 @@ their canonical presentation.
 Run from the AgentHub directory:
 
 ```sh
-node --test --test-concurrency=1 tests/public/compact-conversation-dom.test.mjs tests/public/dialogs-context-dom.test.mjs tests/public/composer-keyboard-dom.test.mjs tests/public/composer-shortcuts-dom.test.mjs tests/public/composer-shortcuts.test.mjs tests/public/stream-tabs-controller.test.mjs tests/infrastructure/browser/test-contour-ui-smoke.test.mjs
+node --test --test-concurrency=1 tests/public/compact-conversation-dom.test.mjs tests/public/dialogs-context-dom.test.mjs tests/public/composer-keyboard-dom.test.mjs tests/public/composer-shortcuts-dom.test.mjs tests/public/composer-shortcuts.test.mjs tests/public/stream-tabs-controller.test.mjs
 node --test --test-skip-pattern="every shipped theme" tests/public/mobile-dialogs.test.mjs
 ```
 

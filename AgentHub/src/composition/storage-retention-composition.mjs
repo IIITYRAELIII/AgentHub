@@ -15,20 +15,20 @@ export function withStorageRetentionLease(dataDir, operation) {
     lease => withSealedRuntimeExecutor(() => operation(lease)), { timeoutMs: 250 });
 }
 
-export function storageRetentionEnabled({ environment = process.env, recording = false } = {}) {
-  return Boolean(environment.AGENT_HUB_RELEASE_ID) && environment.AGENT_HUB_TEST_CONTOUR !== "1" && !recording;
+export function storageRetentionEnabled({ environment = process.env } = {}) {
+  return Boolean(environment.AGENT_HUB_RELEASE_ID) && environment.AGENT_HUB_ISOLATED_ACCEPTANCE !== "1";
 }
 
 export function createStorageRetentionComposition({ config, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces,
   timers, readReady, readBusy, isStopping, health, trace = null, environment = process.env } = {}) {
-  if (!storageRetentionEnabled({ environment, recording: Boolean(config.testContourRecording) })) return null;
+  if (!storageRetentionEnabled({ environment })) return null;
   const readGeneration = (operationId, generation) => readHistoricalRetentionGeneration({ dataDir: config.dataDir, operationId, generation });
   const service = new StorageRetentionService({ store, timers, isStopping,
     owners: [new RuntimeUpdateBackupRetention({ runtimeRoot: environment.AGENT_HUB_RUNTIME_ROOT ?? defaultRuntimeRoot({ environment }), store,
       isStopping: () => isStopping() || readBusy(), trace }),
       taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration: () => null,
         isStopping: () => isStopping() || readBusy() }),
-      new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), pythonExe: config.pythonExe, store,
+      new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), pythonExe: config.pythonExe,
         isStopping: () => isStopping() || readBusy() }),
       releaseGitWorkspaces.storageRetentionOwner({
         readGeneration: readGeneration,

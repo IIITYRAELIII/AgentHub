@@ -65,11 +65,10 @@ async function fixture(t, { recordTiming = () => {} } = {}) {
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, recordTiming });
   const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir });
   const releasePlanner = new TaskCompositionPlanService({ taskBoard, taskGitWorkspaces });
-  const forbidden = () => assert.fail("Await must not start publication, production validation or the test contour");
+  const forbidden = () => assert.fail("Await must not start publication or production validation");
   const releasePreflight = new TaskIntegrationService({
     releasePlanner, taskGitWorkspaces, releaseGitWorkspaces,
-    resolveReleaseValidationSource: forbidden, refreshTestContour: forbidden,
-    readTestContourStatus: forbidden, validateProductionCandidate: forbidden,
+    resolveReleaseValidationSource: forbidden, validateProductionCandidate: forbidden,
     readPublicationState: async () => publication,
   });
   const lifecycle = new TaskLifecycleService({ taskBoard, workspaceCatalog, taskGitWorkspaces, releasePreflight });

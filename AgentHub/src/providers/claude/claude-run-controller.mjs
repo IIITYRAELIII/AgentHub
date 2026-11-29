@@ -37,7 +37,6 @@ export class ClaudeRunController {
 
   constructor({
     dataDir,
-    processAuthority = null,
     pollIntervalMs = 250,
     isCurrentRun = () => true,
     isStopping = () => false,
@@ -55,7 +54,6 @@ export class ClaudeRunController {
     completionStopTimeoutMs = 3_000,
   }) {
     this.dataDir = dataDir;
-    this.processAuthority = processAuthority;
     this.pollIntervalMs = pollIntervalMs;
     this.isCurrentRun = isCurrentRun;
     this.isStopping = isStopping;
@@ -75,7 +73,6 @@ export class ClaudeRunController {
   }
 
   async start(run, { command, args, cwd, env, input = null }) {
-    this.processAuthority?.started(run);
     const output = await openClaudeRunOutput(this.dataDir, run.turnId);
     Object.assign(run, {
       claudeOutputPath: output.outputPath,
@@ -177,7 +174,6 @@ export class ClaudeRunController {
 
   async drain(run) {
     if (!run || run.claudeSettled || !this.isCurrentRun(run)) return;
-    if (this.processAuthority && !this.processAuthority.owns(run)) return;
     if (run.claudeDrainInFlight) {
       run.claudeDrainPending = true;
       return;
@@ -284,7 +280,6 @@ export class ClaudeRunController {
 
   async complete(run, { spawnError = null } = {}) {
     if (!run || run.claudeSettled) return;
-    if (this.processAuthority && !this.processAuthority.owns(run)) return;
     run.claudeSettled = true;
     this.pause(run);
     this.#closeInput(run);
@@ -715,7 +710,6 @@ export class ClaudeRunController {
 
   async stop(run) {
     if (!run) return false;
-    if (this.processAuthority && !this.processAuthority.owns(run)) return false;
     const deadline = Date.now() + Math.max(1, Number(this.completionStopTimeoutMs) || 1);
     return (await this.#stopOwnedTree(run, deadline)) === true;
   }

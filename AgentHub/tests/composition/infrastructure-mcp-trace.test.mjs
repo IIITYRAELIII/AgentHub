@@ -12,15 +12,15 @@ test("actual infrastructure forwards the lazy MCP recorder into the existing tra
     diagnostics() { return {}; } async recoverPendingTriage() {} task() { return null; }
     updateWorkflowStatus() {} recover() {}
   }
+  class GitWorkspace extends Inert {
+    async reconcile() { return { repositories: [] }; }
+    diagnostics() { return { repositories: [] }; }
+  }
   // Execute the real infrastructure factory; direct startup ports stay inert.
   // No source parsing, actual Hub startup, process, provider, listener or SQLite.
   const modules = {
     "node:fs/promises": { access: async () => {}, mkdir: async () => {},
       readFile: async () => "[utilities]\nparticipantlogin = fixture-owner\n" },
-    "../infrastructure/filesystem/test-contour-external-effects.mjs": { createContourExternalEffects: noop },
-    "../application/contour-effect-operations.mjs": { reconcileContourAwareStartupGit: async () => ({
-      releaseReconciliation: { repositories: [] }, taskGitReconciliation: { repositories: [] },
-    }), refreshContourAwareExchangeRate: noop },
     "../application/run-journal-service.mjs": { RunJournalService: Inert },
     "../infrastructure/process/claim-custody-runtime.mjs": { createClaimCustodyRuntime: () => ({}) },
     "../infrastructure/process/task-operation-timing.mjs": { measureTaskOperation: async (_stage, fn) => fn() },
@@ -32,12 +32,12 @@ test("actual infrastructure forwards the lazy MCP recorder into the existing tra
     "../application/stream-handoff-service.mjs": { StreamHandoffService: Inert },
     "../infrastructure/filesystem/agent-hub-package.mjs": { AGENT_HUB_VERSION: "2.0.2" },
     "../infrastructure/filesystem/config.mjs": { samePath: (a, b) => a === b },
-    "../infrastructure/filesystem/task-git-workspace.mjs": { TaskGitWorkspaceService: Inert },
-    "../infrastructure/filesystem/task-integration-git.mjs": { TaskIntegrationGitService: Inert },
+    "../infrastructure/filesystem/task-git-workspace.mjs": { TaskGitWorkspaceService: GitWorkspace },
+    "../infrastructure/filesystem/task-integration-git.mjs": { TaskIntegrationGitService: GitWorkspace },
     "../infrastructure/media/attachment-thumbnail-service.mjs": { AttachmentThumbnailService: Inert },
     "../infrastructure/persistence/pre-turn-instruction-store.mjs": { PreTurnInstructionStore: Inert },
     "../infrastructure/persistence/rotating-log.mjs": { installRotatingConsole: noop },
-    "../infrastructure/persistence/task-operation-timing-log.mjs": { createTaskOperationTimingLogRecorder: () => noop },
+    "../infrastructure/persistence/task-operation-timing-log.mjs": { createTaskOperationTimingLogRecorder: () => Object.assign(noop, { restore: async () => {} }) },
     "../infrastructure/persistence/shared-sqlite-recovery.mjs": { SharedSqliteRecoveryCoordinator: Inert },
     "../infrastructure/persistence/trusted-device-store.mjs": { TrustedDeviceStore: Inert },
     "../infrastructure/persistence/workspace-catalog-store.mjs": { WorkspaceCatalogStore: Inert },

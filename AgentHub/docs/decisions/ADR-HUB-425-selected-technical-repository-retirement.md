@@ -92,5 +92,5 @@ Publication eligibility reads the exact completed generation's live original
 metadata or its existing normal generation-evidence archive, with canonical
 identity, original checkpoint and full raw manifest hashes. It never creates or
 restores a source clone for that read. Other repository kinds, Task worktrees,
-dependencies, TestContour packages, fixtures and existing UNKNOWN retirements
+dependencies, runtime packages, fixtures and existing UNKNOWN retirements
 retain their own owners. No generic folder deletion follows from this adapter.

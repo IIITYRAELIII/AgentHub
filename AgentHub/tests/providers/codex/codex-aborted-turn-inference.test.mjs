@@ -22,7 +22,7 @@ async function writeRollout(file, nowMs) {
     // Pushes the observation window past the head so the cold read infers.
     { timestamp: stamp(-880_000, nowMs), type: "response_item", payload: { type: "tool_output", text: "x".repeat(50_000) } },
     { timestamp: stamp(-520_000, nowMs), type: "event_msg", payload: { type: "task_started", turn_id: ABORTED_TURN } },
-    { timestamp: stamp(-519_000, nowMs), type: "event_msg", payload: { type: "user_message", turn_id: ABORTED_TURN, message: "проверь контур" } },
+    { timestamp: stamp(-519_000, nowMs), type: "event_msg", payload: { type: "user_message", turn_id: ABORTED_TURN, message: "проверь результат" } },
     { timestamp: stamp(-61_000, nowMs), type: "response_item", payload: { type: "message", role: "assistant", turn_id: ABORTED_TURN, content: [{ type: "output_text", text: "Промежуточный ответ." }] } },
     { timestamp: stamp(-60_000, nowMs), type: "event_msg", payload: { type: "turn_aborted", turn_id: ABORTED_TURN } },
     // Tool that was still running when the turn was aborted.

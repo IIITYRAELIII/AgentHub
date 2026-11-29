@@ -6,11 +6,10 @@ import test from "node:test";
 import { createStorageRetentionComposition } from "../../src/composition/storage-retention-composition.mjs";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 
-test("dev/Contour/recording startup never constructs production cleanup owners", () => {
+test("dev and isolated acceptance skip installed runtime cleanup", () => {
   const forbidden = new Proxy({}, { get() { throw new Error("production access forbidden"); } });
-  for (const [environment, recording] of [[{}, false], [{ AGENT_HUB_RELEASE_ID: "r", AGENT_HUB_TEST_CONTOUR: "1" }, false],
-    [{ AGENT_HUB_RELEASE_ID: "r" }, true]]) {
-    assert.equal(createStorageRetentionComposition({ config: { testContourRecording: recording }, environment,
+  for (const environment of [{}, { AGENT_HUB_RELEASE_ID: "r", AGENT_HUB_ISOLATED_ACCEPTANCE: "1" }]) {
+    assert.equal(createStorageRetentionComposition({ config: {}, environment,
       taskGitWorkspaces: forbidden, health: forbidden, timers: forbidden, store: forbidden }), null);
   }
 });

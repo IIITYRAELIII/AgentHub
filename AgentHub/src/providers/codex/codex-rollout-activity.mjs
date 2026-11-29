@@ -1,4 +1,3 @@
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import path from "node:path";
@@ -158,7 +157,6 @@ export async function rolloutObservationGeneration(
   maximumBytes = CODEX_ROLLOUT_PROVENANCE_BYTES,
   { handle: heldFile = null, maxFirstRecordBytes = 0 } = {},
 ) {
-  assertCodexRolloutReadAllowed("rolloutObservationGeneration");
   const size = Math.max(0, Number(info?.size) || 0);
   if (!size) return "";
   const length = Math.min(size, Math.max(1, Number(maximumBytes) || CODEX_ROLLOUT_PROVENANCE_BYTES));
@@ -1436,7 +1434,6 @@ export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId
   tailBytes = CODEX_ROLLOUT_TAIL_BYTES,
   maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexCompletedTurnAnswer");
   if (!rolloutPath || !threadId || !turnId) return "";
   const handle = await open(rolloutPath, "r");
   try {
@@ -1490,7 +1487,6 @@ export async function readCodexRolloutActivityOnCurrentThread(
     activityOnly = false,
   } = {},
 ) {
-  if (String(rolloutPath ?? "").trim()) assertCodexRolloutReadAllowed("readCodexRolloutActivityOnCurrentThread");
   const normalized = String(rolloutPath ?? "").trim();
   const requestedTerminalTurnId = String(exactTerminalTurnId ?? "").trim();
   const shouldPinCache = () => pinCache === true || pinCacheState?.requested === true;
@@ -2035,7 +2031,6 @@ export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineA
 
 export function readCodexRolloutActivity(rolloutPath, options = {}) {
   if (String(rolloutPath ?? "").trim()) {
-    try { assertCodexRolloutReadAllowed("readCodexRolloutActivity"); } catch (error) { return Promise.reject(error); }
   }
   const normalized = String(rolloutPath ?? "").trim();
   const {

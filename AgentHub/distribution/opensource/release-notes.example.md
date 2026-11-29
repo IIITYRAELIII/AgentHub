@@ -8,7 +8,7 @@ are in README.md; historical instructions below describe their original date.
 ## 2026-08-25 — Контракты Agent Hub фиксируют принятые решения
 
 - `Автор`: `IIITYRAELIII` (GitHub UID `95281881`).
-- `Компоненты`: `agent-hub`, `agent-hub-test-contour`.
+- `Компоненты`: `agent-hub`.
 - `Для кого`: разработчики и пользователи Agent Hub.
 - `Действие`: `none`; реестр используется из текущего дерева Utilities.
 - `Контракты`: `SYS-001`, `MSG-001`, `TURN-001`, `UI-001`, `RST-001`,
@@ -16,7 +16,7 @@ are in README.md; historical instructions below describe their original date.
 - `Проверка`: выполнить `npm run contracts:check` в `AgentHub`; проверка должна
   подтвердить семь уникальных контрактов и доступность каждого документа.
 - `Установка/обновление`: `use-in-place`.
-- `Перезапуск`: не требуется; Test Contour обновляется автоматически.
+- `Перезапуск`: не требуется.
 - `Изменения`: добавлены машинный реестр принятых контрактов, ADR по единому
   durable command ledger и логическим ChangeSet, карта повторных инцидентов и
   обязательная проверка контрактов и новых Agent Hub changelog entries в общем

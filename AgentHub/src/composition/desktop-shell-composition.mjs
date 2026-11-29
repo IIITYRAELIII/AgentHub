@@ -1,11 +1,9 @@
 import { createDesktopReadSystemWiring } from "./desktop-read-system-wiring-composition.mjs";
-import { createContourCommandMapping } from "../infrastructure/filesystem/test-contour-command-mapping.mjs";
 import { createDesktopCommandWiring } from "./desktop-command-wiring-composition.mjs";
 import { createDesktopRunRouterWiring } from "./desktop-run-router-wiring-composition.mjs";
 import { createDesktopTaskCreationPreparation } from "./desktop-task-creation-composition.mjs";
 import { WorkspaceCatalogService } from "../application/workspace-catalog-service.mjs";
 import { ClientTaskSelectionService } from "../application/client-task-selection-service.mjs";
-import { recoverRejectedContourSelection } from "./contour-selection-recovery.mjs";
 import { createRecentRestartFailure } from "../application/restart-failure-notice.mjs";
 import { createDesktopSnapshotRevision } from "./desktop-snapshot-revision.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
@@ -157,13 +155,7 @@ export function createDesktopShellComposition({
 
   const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
 
-  const contourCommandMapping = config.testContourRecording
-    ? createContourCommandMapping({ root: config.testContourRecording.root,
-      readCommand: (id) => runtimeStateStore.messageCommand(id) })
-    : null;
-
   const desktopReadSystem = createDesktopReadSystemWiring({
-    contourCommandMapping,
     config,
     models,
     projects,
@@ -293,7 +285,6 @@ export function createDesktopShellComposition({
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
       readVisualization: async (identity, startedAt) => {
-        if (config.testContourRecording) return null;
         const file = await findCodexRolloutPath(identity.threadId, startedAt);
         return file ? readCodexVisualizationInWorker(file, { ...identity, attachmentDirectory }) : null;
       },
@@ -338,19 +329,12 @@ export function createDesktopShellComposition({
     saveState,
   });
 
-  recoverRejectedContourSelection({
-    mapping: contourCommandMapping,
-    selectionStore,
-    selectedTask,
-    logger: console,
-  });
-  const canonicalSelection = (value) => contourCommandMapping ? contourCommandMapping.target(value) : value;
   const telegramSelection = new ClientTaskSelectionService({
     sessionState: hostState,
-    fallbackSelection: () => canonicalSelection(selectedTask()),
+    fallbackSelection: selectedTask,
     fallbackTitle: selectedTaskTitle,
     findProject,
-    catalogEntries: () => contourCommandMapping ? getTaskCatalog().map((entry) => contourCommandMapping.readReference(entry)) : getTaskCatalog(),
+    catalogEntries: getTaskCatalog,
     catalogEntryIsSelected,
     preferences: agentPreferences,
     samePath,
@@ -361,7 +345,7 @@ export function createDesktopShellComposition({
   const telegramSelectedTurnTarget = (...args) => telegramSelection.turnTarget(...args);
   const telegramCurrentUiContextToken = (...args) => telegramSelection.currentUiContextToken(...args);
   const telegramUiCallback = (...args) => telegramSelection.uiCallback(...args);
-  const selectTelegramTaskFromBinding = (binding, ...args) => telegramSelection.select(canonicalSelection(binding), ...args);
+  const selectTelegramTaskFromBinding = (binding, ...args) => telegramSelection.select(binding, ...args);
   const clearTelegramTaskSelection = (...args) => telegramSelection.clear(...args);
   const telegramSelectionNotificationOptions = (options = {}) => ({
     ...options,
@@ -542,7 +526,6 @@ export function createDesktopShellComposition({
     },
     services: {
       startManualCompaction: (target) => streamContextMaintenance.compact(target),
-      contourCommandMapping,
       deferredInputs, composerTransfers,
       saveState,
       persistDeferredIntake: (item, destination, fallbackReceipt = null) => runtimeStateStore.saveDeferredIntake({

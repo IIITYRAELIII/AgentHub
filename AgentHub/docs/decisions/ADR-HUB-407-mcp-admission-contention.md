@@ -42,4 +42,4 @@ same-ID one-effect behavior after actual lock release, current CAS, foreign
 actor/hash/Task refusal, UNKNOWN and non-contention errors. Desktop and shipped
 client controls cover classification and no automatic mutation replay. Existing
 workflow refusal and successor authority remain independent. No production lock
-stimulus, original settlement, runtime adoption, full suite or Contour is implied.
+stimulus, original settlement, runtime adoption or full suite is implied.

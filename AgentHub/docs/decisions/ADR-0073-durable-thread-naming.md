@@ -54,7 +54,7 @@ is <https://learn.chatgpt.com/docs/app-server#api-overview>.
 Schema generation creates no provider session. Behavioral tests use disposable
 SQLite and production-shaped fake provider adapters through the actual owners;
 they are not native live-title evidence. No live Thread/database mutation or
-Test/dev/Contour adoption is authorized by this source decision.
+Test/dev adoption is authorized by this source decision.
 
 Preserved: exact provider/Thread/Stream ownership, compaction transfer/readiness,
 message/turn identity and payload, settings error truthfulness, short mutation

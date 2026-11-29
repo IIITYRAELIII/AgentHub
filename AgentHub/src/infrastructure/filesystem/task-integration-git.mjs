@@ -19,7 +19,6 @@ import { readNativeUpstreamAdoptions, assertNativeUpstreamOrigin } from "./nativ
 import { inspectPublishedNotesArchive, archivePublishedNotesCheckout } from "./native-await-published-notes-recovery.mjs";
 import { defaultRuntimeRoot } from "./runtime-layout.mjs";
 import process from "node:process";
-import { assertContourExternalEffects, assertContourGitAvailable } from "../../ports/contour-external-effects.mjs";
 
 import { taskRepositoryKey, taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
 import { assertReleaseBaseProvenance, localSourceSelectionHash, NATIVE_MAIN_PROVENANCE, LOCAL_SOURCE_BASELINE_PROVENANCE, normalizedReleaseBaseProvenance } from "../../domain/release-base-provenance.mjs";
@@ -491,7 +490,6 @@ async function withPreparationCleanup(root, operation) {
 }
 
 export class TaskIntegrationGitService {
-  #contourExternalEffects;
   #environment;
   #validationBundle = null;
   #validationReferenceRoot = null;
@@ -505,29 +503,23 @@ export class TaskIntegrationGitService {
   #ownedInputs = [];
 
   constructor({
-    dataDir, contourExternalEffects = null, environment = process.env,
+    dataDir, environment = process.env,
     readPreparationAuthority = () => null,
     readPreparationOriginal = () => null,
   } = {}) {
-    this.#contourExternalEffects = assertContourExternalEffects(contourExternalEffects);
     this.#environment = environment;
     this.#readPreparationAuthority = readPreparationAuthority;
     this.#readPreparationOriginal = readPreparationOriginal;
     this.dataDir = canonicalPath(String(dataDir ?? ""));
     this.#publicationDataDir = this.dataDir;
-    this.#repositoryOwner = new TaskGitWorkspaceService({ dataDir: this.dataDir, contourExternalEffects });
+    this.#repositoryOwner = new TaskGitWorkspaceService({ dataDir: this.dataDir });
     this.releaseRepositoriesRoot = path.join(this.dataDir, "release-repositories");
     this.lastReconciliation = {
       checked: 0, registeredWorkspaceRoots: 0, checkpointCount: 0, repositories: [],
     };
   }
 
-  #assertAvailable(operation) {
-    assertContourGitAvailable(this.#contourExternalEffects, "release-git", operation);
-  }
-
   storageRetentionOwner({ readGeneration, isStopping } = {}) {
-    this.#assertAvailable("storageRetentionOwner");
     return new TaskGenerationTransportRetention({ dataDir: this.dataDir, readGeneration, isStopping,
       withGenerationLease: (key, action) => withInterprocessLocks([
         path.join(this.dataDir, "locks", `release-generation-${key}`),
@@ -553,7 +545,6 @@ export class TaskIntegrationGitService {
   }
 
   selectedRepositoryRetentionOwner({ taskBoard, readGeneration, recordTiming, store, isStopping } = {}) {
-    this.#assertAvailable("selectedRepositoryRetentionOwner");
     const runtimeRoot = path.dirname(this.dataDir);
     return new ReleaseSelectedRepositoryRetention({ dataDir: this.dataDir, taskBoard, readGeneration, recordTiming, store, isStopping,
       readOriginal: id => this.#readPreparationOriginal(id),
@@ -581,14 +572,12 @@ export class TaskIntegrationGitService {
   }
 
   async assertPrimaryInvariant(projectRoot, { phase = "release", includeDirty = true } = {}) {
-    this.#assertAvailable("assertPrimaryInvariant");
     const snapshot = await primarySnapshot(projectRoot, { includeDirty });
     assertPrimarySnapshot(snapshot, phase);
     return publicPrimaryEvidence(snapshot);
   }
 
   async withAwaitTransition(workspaceId, operation) {
-    this.#assertAvailable("withAwaitTransition");
     if (typeof operation !== "function") throw new TypeError("Await transition operation is required");
     const identity = sha256(String(workspaceId ?? "").trim()).slice(0, 24);
     const lock = path.join(this.dataDir, "locks", `release-await-${identity}`);
@@ -608,7 +597,6 @@ export class TaskIntegrationGitService {
   async inspectMainChanges({
     projectRoot, publishedRevision, approvedLocalMainCommit = null, approvedOriginMainCommit = null,
   } = {}) {
-    this.#assertAvailable("inspectMainChanges");
     if (!preparationObjectStore()) {
       const sourceRoot = await repositoryRoot(projectRoot);
       return this.#repositoryOwner.withNativeRepositoryOwner({ sourceRoot,
@@ -830,7 +818,6 @@ export class TaskIntegrationGitService {
     planRevision, projectRoot, workspaceId = null, frozenTasks = [],
     approvedBaseCommit = null, baseProvenance = null, validateBeforeCommit = null, commitPrepared = null,
   } = {}) {
-    this.#assertAvailable("validateCandidate");
     if (commitPrepared != null) throw new Error("Composition validation cannot commit Task acceptance");
     const checkpoint = await readJson(this.#layout(projectRoot).checkpointFile);
     if (checkpoint?.phase === "prepared" && checkpoint.planRevision === planRevision
@@ -858,7 +845,7 @@ export class TaskIntegrationGitService {
     const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "ah-composition-"));
     return withPreparationCleanup(temporaryRoot, async () => {
       const isolated = new TaskIntegrationGitService({
-        dataDir: temporaryRoot, contourExternalEffects: this.#contourExternalEffects,
+        dataDir: temporaryRoot,
         environment: this.#environment,
       });
       isolated.#publicationDataDir = this.#publicationDataDir;
@@ -1006,9 +993,7 @@ export class TaskIntegrationGitService {
 
   async deriveInstalledLocalSourceBaselineForSelection({ projectRoot, planRevision, tasks,
     publishedRevision, adoptions = [], retainProof = false } = {}) {
-    this.#assertAvailable("deriveInstalledLocalSourceBaselineForSelection");
     const initial = await primarySnapshot(projectRoot, { includeDirty: false });
-    this.#assertAvailable("assertPrimaryInvariant");
     assertPrimarySnapshot(initial, "ordinary Await installed source binding");
     if (publishedRevision !== await durablePublishedRevision(this.#environment, initial.root)) {
       throw new Error("Ordinary Await published baseline changed");
@@ -1068,9 +1053,7 @@ export class TaskIntegrationGitService {
   }
 
   async validateLocalSourceBaseline({ projectRoot, provenance, planRevision, tasks, originalAuthority = null } = {}) {
-    this.#assertAvailable("validateLocalSourceBaseline");
     const initial = await primarySnapshot(projectRoot);
-    this.#assertAvailable("assertPrimaryInvariant");
     assertPrimarySnapshot(initial, "local source baseline verification");
     return assertInstalledLocalSourceBaseline({ provenance, planRevision, tasks,
       readOwnGitPublication: input => readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, ...input }),
@@ -1121,7 +1104,6 @@ export class TaskIntegrationGitService {
   }
 
   async inspectNativeAwaitRecovery({ projectRoot, original, frozenTasks } = {}) {
-    this.#assertAvailable("inspectNativeAwaitRecovery");
     const primary = await primarySnapshot(projectRoot);
     const layout = { ...this.#layout(primary.root), primaryRoot: primary.root };
     return withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`)], async () => {
@@ -1221,7 +1203,6 @@ export class TaskIntegrationGitService {
   }
 
   async finalizeInterruptedAwait({ projectRoot, original, planRevision } = {}) {
-    this.#assertAvailable("finalizeInterruptedAwait");
     const primary = await primarySnapshot(projectRoot);
     const layout = this.#layout(primary.root);
     const journalFile = path.join(layout.root, "native-preparation.json");
@@ -1251,7 +1232,6 @@ export class TaskIntegrationGitService {
   }
 
   async archivedNativeAwaitOriginal({ projectRoot, operationId } = {}) {
-    this.#assertAvailable("archivedNativeAwaitOriginal");
     const layout = this.#layout(await repositoryRoot(projectRoot));
     return withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`)], async () => {
       const journal = await readJson(path.join(layout.root, "native-preparation.json"));
@@ -1309,7 +1289,7 @@ export class TaskIntegrationGitService {
     if (isolation.key !== expected.key || isolation.dataDir !== expected.dataDir) throw new Error("Isolation candidate owner identity changed");
     await assertPlainIsolationPath(expected.dataDir);
     const isolated = new TaskIntegrationGitService({ dataDir: expected.dataDir,
-      contourExternalEffects: this.#contourExternalEffects, environment: this.#environment,
+      environment: this.#environment,
       readPreparationOriginal: this.#readPreparationOriginal,
       });
     isolated.#publicationDataDir = this.#publicationDataDir;
@@ -1364,7 +1344,6 @@ export class TaskIntegrationGitService {
     nativeAwaitRecovery = null, forwardPreparation = null, awaitOperationId = null, admitAwaitPromotion = null,
     readAcceptedAwaitOutcome = null,
   } = {}) {
-    this.#assertAvailable("prepareCandidate");
     if (!preparationObjectStore()) {
       const sourceRoot = await repositoryRoot(projectRoot);
       return this.#repositoryOwner.withNativeRepositoryOwner({ sourceRoot,
@@ -2137,7 +2116,6 @@ export class TaskIntegrationGitService {
   }
 
   async initialNativeTestCandidate(projectRoot) {
-    this.#assertAvailable("initialNativeTestCandidate");
     const primary = await primarySnapshot(projectRoot);
     const layout = this.#layout(primary.root);
     const bytes = await readFile(layout.checkpointFile).catch(error => {
@@ -2153,7 +2131,6 @@ export class TaskIntegrationGitService {
   }
 
   async #readFrozenCandidate(projectRoot, { changelogContent = undefined, allowAbsent = false, metadataPreview = false } = {}) {
-    this.#assertAvailable("frozenCandidate");
     const authority = this.#readPreparationAuthority(canonicalPath(projectRoot));
     if (authority && !preparationGitIsolationActive()) return withPreparationGitIsolation(authority.isolation.dataDir,
       () => this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent, metadataPreview }));
@@ -2311,7 +2288,6 @@ export class TaskIntegrationGitService {
   }
 
   async reconcile({ projectRoots = [] } = {}) {
-    this.#assertAvailable("reconcile");
     const entries = await readdir(this.releaseRepositoriesRoot, { withFileTypes: true }).catch((error) => {
       if (error?.code === "ENOENT") return [];
       throw error;

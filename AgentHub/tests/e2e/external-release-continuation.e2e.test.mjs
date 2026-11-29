@@ -295,7 +295,7 @@ test("external release worker resumes from owner receipts and rejects tool drift
         ], {
           cwd: APP,
           env: { ...process.env, AGENT_HUB_CONFIG: config, AGENT_HUB_RUNTIME_ROOT: runtimeRoot,
-            AGENT_HUB_RELEASE_ID: releaseId, AGENT_HUB_TEST_CONTOUR: "1",
+            AGENT_HUB_RELEASE_ID: releaseId, AGENT_HUB_ISOLATED_ACCEPTANCE: "1",
             AGENT_HUB_LAUNCHER: "", AGENT_HUB_DISABLE_SECRET_ACL: "1" },
           stdio: ["ignore", "ignore", "pipe"],
           windowsHide: true,

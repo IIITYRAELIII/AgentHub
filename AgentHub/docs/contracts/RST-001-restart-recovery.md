@@ -345,14 +345,6 @@ the original admitted partial retirement, but cannot settle, replay or continue
 it. Its existing resource owner and scheduler retain all effect authority; see
 ADR-HUB-363-partial-retirement-allocation and REL-001.
 
-Addressed legacy TestContour packages use the explicit runtime-owner disposition
-in ADR-HUB-423. Its new maintenance original records observed custody, not an old
-installation receipt. Unknown before/after-pointer admission remains on that
-original and cannot start native deletion until positive exact settlement.
-Native deletion then retains its separate existing artifact child, partial-batch
-identity, UNKNOWN semantics and real child join. No automatic isolated-runtime
-maintenance, age-based discovery or new ledger is introduced.
-
 Catalog reads during startup must not indirectly launch optional historical
 pricing backfill. Before readiness the terminal owner reconciles unresolved
 command intents so recovered terminal commands cannot be admitted twice.
@@ -414,27 +406,6 @@ does not generate measurement turns, including after rotation. Former marker
 text has no special classification or suppression rule. The retired generated
 probe `client_id` remains an exact historical identity guard (ADR-0073).
 
-Test Contour refresh is a separate persisted infrastructure operation governed
-by REL-001 and ADR-0015. It binds contour root/marker/port and source/release
-identity instead of Stream, Thread or provider turn identity. It is likewise not
-a user turn and does not alter the restart/compaction operation schema.
-
-A manual Test Contour test session is a foreground owner of the same canonical
-per-root operation lease. It binds an exact already-ready contour identity, an
-idempotent acquisition receipt and one exact active Agent Hub provider/thread/
-turn. Normal release, handled helper cancellation and the turn's committed
-provider-run terminal record leave through the lease owner, including completed,
-failed and aborted Codex and Claude turns whose helper process remains alive.
-The owning completion boundary writes this minimal record separately from
-message delivery; Codex's existing committed terminal remains valid evidence.
-Missing active-run state without exact terminal evidence is unknown and does
-not release. Abrupt helper death is recovered only after
-confirmed process death. Time or a missed heartbeat alone never releases a live
-or identity-unknown session.
-Provider recovery read, reconnect or reattach failure is likewise unknown: a
-generic recovery exception and a local `interrupted` bookkeeping decision do
-not create provider terminal evidence or release the manual session. Only the
-provider/process completion owner may commit the exact terminal outcome.
 The 19 November user override (ADR-HUB-476) removes the complete automatic
 old-user-turn recovery mechanism, superseding ADR-HUB-470's narrower settlement
 policy. Startup has no runs-recovery operation or retry dependency. Reconnect,
@@ -574,12 +545,6 @@ measure local disposition and Ready/new input without message content.
   process exits before readiness the wait ends at once and recovery proceeds
   without the readiness timeout. A different or stale lock owner does not end
   that wait.
-- In a recording Test Contour a persisted global selection that the canonical
-  Thread binding rejects as a containing-project reference does not abort
-  startup. Only that selected Thread is cleared with a warning; the project,
-  canonical binding, history, queues and per-client selections stay unchanged,
-  and the containing project still has no execution authority. Other mapping
-  and startup failures remain fatal.
 - Runtime startup wakes the queue owner, which reconciles recoverable persisted
   `task-running` and `activity-unknown` lane heads against current occupancy
   before FIFO dispatch. A stale external-observation reservation therefore
@@ -653,48 +618,6 @@ measure local disposition and Ready/new input without message content.
   Completed stages and command dispatch are never replayed by a retry.
   An unavailable control plane requires the installed local launcher; a browser
   cannot start a process on an offline host.
-
-## Isolated recording recovery
-
-An explicitly prepared recording contour uses the same command, receipt, queue,
-terminal and delivery identities as its captured cohort (ADR-0038). Its raw
-capture is immutable evidence. Only declared operational paths are mapped into
-owned directories; canonical journal text and command identities are not
-rewritten. SQLite read pins plus unchanged sidecars establish the documented
-capture window, not a cross-store business transaction.
-
-Historical read models may retain a containing project directory different from
-the exact Thread execution directory. Recording read projections preserve those
-canonical fields and validate Thread/Stream membership; they do not grant command
-authority. Admission still requires the exact captured execution binding.
-
-The profile must verify cohort ownership and configuration before starting the
-Hub. Providers are literal local recording adapters in isolated homes. Captured
-external processes, rollout files, Git repositories and media jobs are not
-execution authority. Excluded operations retain their evidence and explicitly
-report exclusion; they must not report successful remote work. Recording
-delivery receipts retain their original idempotency identity across restart.
-
-The literal Codex recording adapter recovers a turn from its own isolated
-SQLite command and turn rows. A read-only projection checks the seeded Thread,
-exact command fingerprint and mapped execution identity before supplying that
-turn to the ordinary snapshot and terminal owner. This profile never consumes
-captured production rollout status. Outside the explicit recording profile,
-Codex recovery still requires the exact native rollout terminal event.
-
-Recovery checks must separately report queue/terminal/delivery behavior, source
-immutability, exact replacement identity and excluded effects. Synthetic shell
-recovery alone does not prove production-data parity or installed RuntimeHost
-replacement. The legacy destructive clone path cannot refresh a prepared cohort.
-
-Explicit adoption into the canonical Test Contour root retains the old data and
-profile under the existing contour operation lease. Staging and exact candidate
-preparation precede stop. The root identity and lock remain stable. Interrupted
-component replacement recovers without deleting either cohort; an already-ready
-exact candidate is finalized without discarding its writes. Unknown postlaunch
-readiness fails closed and cannot authorize an automatic rollback.
-Recovery may stop or roll back only the still-current adoption operation with
-its exact root/contour target; a newer independent operation remains untouched.
 
 ## Optional startup enrichment
 
