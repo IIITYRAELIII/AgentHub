@@ -565,6 +565,7 @@ export async function createHubInfrastructure({
   await startupStep("command-trace-initialize", () => commandTrace.initialize());
   for (const record of startupRecords) record(commandTrace.service);
   workLogUsageSyncStore.setTraceService(commandTrace.service);
+  workLogUsageStore.setTraceService(commandTrace.service);
   const usdRubRateStore = new UsdRubRateStore({ cacheFile: exchangeRatesFile });
   await usdRubRateStore.load().catch((error) => {
     console.warn(`Cannot load cached exchange rate: ${error.message}`);

@@ -69,6 +69,8 @@ export function createClaudeRunAdmissionBoundary({
 
 export async function createProviderApplicationComposition({
   config,
+  measureStartup,
+  startStartupSpan,
   constants,
   state,
   infrastructure,
@@ -170,6 +172,8 @@ export async function createProviderApplicationComposition({
   });
   const runtimeData = await createRuntimeDataComposition({
     config,
+    measureStartup,
+    startStartupSpan,
     projects,
     taskDiffsFile,
     taskSyncFile,
@@ -361,7 +365,7 @@ export async function createProviderApplicationComposition({
     commandTrace: commandTraceService,
   });
 
-  const backgroundWork = await createBackgroundWorkComposition({
+  const backgroundWork = createBackgroundWorkComposition({
     backgroundDirectory: backgroundJobsDirectory,
     contourExternalEffects,
     failedUpdatesDirectory,

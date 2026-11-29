@@ -1,13 +1,13 @@
 import path from "node:path";
-import { mkdir, readFile } from "node:fs/promises";
+import { access, mkdir, readFile } from "node:fs/promises";
 import { createSelectedGitBundle, hasExactGitCommitObjects } from "./selected-git-bundle.mjs";
 import { createHash } from "node:crypto";
 import { sourceBlobs } from "./local-source-baseline.mjs";
-import { normalizedTaskId, taskGitIdentityHash, taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 import { canonicalPath } from "./config.mjs";
 import { TaskBoardStore } from "../persistence/task-board-store.mjs";
 import { selectedCompositionFields, normalizedSelectedAbsorption, selectedAbsorptionHandoff, nativeAbsorptionInputs }
   from "../../domain/task-selected-composition.mjs";
+import { normalizedTaskId, taskGitIdentityHash, taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 import { nativeReuseContext, nativeReuseCandidates, verifiedNativePrefix, retainedNativeConflict } from "./native-merge-reuse.mjs";
 import { measureTaskOperation } from "../process/task-operation-timing.mjs";
 import { normalizedNativeResolutionReview, nativeResolutionReviewDeclaration } from "../../domain/native-resolution-input.mjs";
@@ -195,12 +195,86 @@ async function returnedTestPublishedParent({ git, dataDir, prior, side, publishe
   return true;
 }
 
-export async function assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority = null, onVerified = null }) {
+// Historical Test receipts can authorize inherited release metadata. Ordinary
+// merge parents have no such receipt and stay on the exact-commit path.
+async function legacyPublishedMetadataBases({ git, task, taskBase, baseCommit, authority, contains, evidence }) {
+  const published = authority?.publishedHistoryBase;
+  if (!published || !authority.dataDir || !(task.selectedComposition || task.nativeAbsorptionInput || task.nativeAbsorptionHistory)) {
+    return [];
+  }
+  const descriptor = selectedCompositionFields(task).selectedComposition ?? {
+    absorptionInput: task.nativeAbsorptionInput, absorptionHistory: task.nativeAbsorptionHistory,
+  };
+  const commits = [];
+  for (const absorbed of nativeAbsorptionInputs(descriptor)) {
+    const binding = normalizedSelectedAbsorption(absorbed);
+    const { declaration: source } = selectedAbsorptionHandoff({ requestId: binding.requestId, text: binding.text });
+    const prior = binding.priorResults?.find(result => result.taskId === source.sourceTaskId);
+    if (!prior || source.survivorTaskId !== task.taskId || source.baseCommit !== taskBase
+        || !await contains(source.absorptionCommit, task.resultCommit)
+        || String(await git(["show", "-s", "--format=%P", source.absorptionCommit]))
+          !== source.survivorParentCommit + " " + source.sourceCommit) continue;
+    const boundary = published === baseCommit ? [] : ["^" + published];
+    const parents = String(await git(["rev-list", "--first-parent", "--parents",
+      source.sourceCommit, "^" + baseCommit, ...boundary])).split(/\r?\n/u)
+      .map(row => row.split(" ")).find(row => row.length === 3 && row[0] === prior.resultCommit);
+    const side = parents?.[2];
+    if (side && side !== published
+        && await returnedTestPublishedParent({ git, dataDir: authority.dataDir, prior, side, published, evidence })) {
+      commits.push(side);
+    }
+  }
+  return commits;
+}
+
+async function testedPublication({ git, task, taskBase, projectRoot, authority, contains, evidence }) {
+  const published = authority?.publishedHistoryBase;
+  if (!projectRoot || !published || !authority.dataDir) return null;
+  const databaseFile = path.join(authority.dataDir, "journal.sqlite");
+  const present = await access(databaseFile).then(() => true, error => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (!present) return null;
+  const readTests = operationId => {
+    const store = new TaskBoardStore({ databaseFile, readOnly: true });
+    try { return store.committedNativeTestsForResult({ ...task, projectRoot, operationId }); }
+    finally { store.close(); }
+  };
+  // A repeated Test may reuse dev without writing a journal. A recovered
+  // original keeps its own journal even when it also reports already integrated.
+  for (const test of readTests(null)) {
+    const file = nativeIntegrationRecordFile(authority.dataDir, task.taskId, projectRoot, test.operationId);
+    const bytes = await readFile(file, "utf8").catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (bytes === null) continue;
+    const record = JSON.parse(bytes);
+    const metadata = record?.nativeHistoryAuthority?.publishedMetadata;
+    if (record?.version !== 1 || record.kind !== "native-task-integration-v1" || record.phase !== "prepared"
+        || record.operationId !== test.operationId || record.target !== test.devCommit
+        || record.snapshot?.taskId !== task.taskId || record.snapshot?.baseCommit !== taskBase
+        || record.snapshot?.headCommit !== task.resultCommit
+        || canonicalPath(record.snapshot?.repositoryRoot ?? "") !== canonicalPath(projectRoot)
+        || !metadata?.generation || !/^[a-f0-9]{64}$/u.test(metadata.recordHash ?? "")
+        || !/^[a-f0-9]{40}$/u.test(metadata.commit ?? "") || metadata.commit === published
+        || canonicalPath(metadata.repositoryRoot ?? "") !== canonicalPath(projectRoot)
+        || !await contains(metadata.commit, published) || !await contains(metadata.commit, task.resultCommit)
+        || await git(["rev-parse", `${metadata.commit}^{tree}`]) !== metadata.tree) continue;
+    evidence?.push(async () => {
+      if (await readFile(file, "utf8") !== bytes || readTests(test.operationId)[0]?.devCommit !== test.devCommit) {
+        throw failure("Original Test publication evidence changed");
+      }
+    });
+    return metadata.commit;
+  }
+  return null;
+}
+
+export async function assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority = null,
+  testRepositoryRoot = null, onVerified = null }) {
   const evidence = onVerified ? [] : null;
-  // Internal context, verified by the owning caller at every effect boundary.
-  // Only Test may include its already managed dev ancestry here.
-  const bases = [...new Set([baseCommit, ...(historyAuthority?.bases ?? [])])];
-  const owned = new Set();
   const histories = [];
   const ancestry = new Map();
   const contains = async (ancestor, descendant) => {
@@ -217,38 +291,10 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
         || !await contains(taskBase, task.resultCommit)) {
       throw failure(`Task ${task.taskId} requires a main-based result or explicit historical migration`);
     }
-    const rows = String(await git([
-      "rev-list", "--first-parent", "--parents", task.resultCommit, ...bases.map(b => `^${b}`),
-    ])).split(/\r?\n/u).filter(Boolean).map(row => row.split(" "));
-    for (const [commit] of rows) owned.add(commit);
-    const selected = selectedCompositionFields(task);
-    const absorptions = [];
-    const descriptor = selected.selectedComposition ?? {
-      absorptionInput: task.nativeAbsorptionInput, absorptionHistory: task.nativeAbsorptionHistory,
-    };
-    for (const absorbed of nativeAbsorptionInputs(descriptor)) {
-      const binding = normalizedSelectedAbsorption(absorbed);
-      const d = selectedAbsorptionHandoff({ requestId: binding.requestId, text: binding.text }).declaration;
-      const published = historyAuthority?.publishedHistoryBase;
-      const prior = binding.priorResults?.find(result => result.taskId === d.sourceTaskId);
-      if (published != null && !/^[a-f0-9]{40}$/u.test(published)) {
-        throw failure("Absorbed source published history base is not an exact commit");
-      }
-      const publishedBoundary = published && published !== baseCommit ? [`^${published}`] : [];
-      const sourceRows = String(await git(["rev-list", "--first-parent", "--parents",
-        d.sourceCommit, `^${baseCommit}`, ...publishedBoundary])).split(/\r?\n/u).filter(Boolean).map(row => row.split(" "));
-      const returnedMerge = sourceRows.find(row => row.length === 3 && row[0] === prior?.resultCommit);
-      const publishedParent = published && returnedMerge
-        && await returnedTestPublishedParent({ git, dataDir: historyAuthority.dataDir, prior,
-          side: returnedMerge[2], published, evidence }) ? returnedMerge[2] : null;
-      absorptions.push({ binding, d, prior, sourceRows, publishedParent,
-        historical: publishedParent !== published ? publishedParent : null });
-    }
+    // Test and PreRelease integrate the entire selected commit. Task-to-Task
+    // merges use regular Git parents and carry no separate workflow receipt.
     const adopted = (historyAuthority?.adoptions ?? []).filter(a => a.taskId === task.taskId
       && a.resultCommit === task.resultCommit);
-    const metadataBases = [...new Set([taskBase, ...(historyAuthority?.metadataBases ?? []),
-      ...absorptions.map(item => item.historical).filter(Boolean),
-      ...adopted.map(a => a.adoptedCommit)])];
     const changedMetadata = String(await git([
       "diff", "--name-only", "--no-renames", "-z", taskBase, task.resultCommit,
       "--", "CHANGELOG.md", ":(glob)**/CHANGELOG.md", "package.json", "package-lock.json",
@@ -256,19 +302,33 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
     ], { rawOutput: true })).split("\0").filter(Boolean);
     const notes = changedMetadata.filter(file => file !== ROOT_CHANGELOG && matchesMetadata(file, ["CHANGELOG.md"]));
     const packages = changedMetadata.filter(file => matchesMetadata(file, ["package.json", "package-lock.json"]));
-    histories.push({ task, rows, metadataBases, notes, packages, absorptions });
-    if (notes.length || packages.length) {
-      for (const commit of [task.resultCommit, ...metadataBases]) {
+    const legacyBases = notes.length || packages.length
+      ? await legacyPublishedMetadataBases({ git, task, taskBase, baseCommit, authority: historyAuthority, contains, evidence })
+      : [];
+    const metadataBases = [...new Set([taskBase, ...(historyAuthority?.metadataBases ?? []),
+      ...adopted.map(a => a.adoptedCommit), ...legacyBases])];
+    const priorPublication = packages.length
+      ? await testedPublication({ git, task, taskBase, projectRoot: testRepositoryRoot,
+        authority: historyAuthority, contains, evidence })
+      : null;
+    const packageBases = priorPublication && !metadataBases.includes(priorPublication)
+      ? [...metadataBases, priorPublication] : metadataBases;
+    histories.push({ task, metadataBases, packageBases, notes, packages });
+    const addFiles = (commits, files) => {
+      if (!files.length) return;
+      for (const commit of commits) {
         if (!requests.has(commit)) requests.set(commit, new Set());
-        for (const file of [...notes, ...packages]) requests.get(commit).add(file);
+        for (const file of files) requests.get(commit).add(file);
       }
-    }
+    };
+    addFiles([task.resultCommit, ...metadataBases], notes);
+    addFiles([task.resultCommit, ...packageBases], packages);
   }
   const metadata = new Map();
   for (const [commit, files] of requests) metadata.set(commit, await readNativeMetadataEntries(git, commit, files));
   const packageObjects = new Map();
-  for (const { task, metadataBases, packages } of histories) {
-    for (const commit of [task.resultCommit, ...metadataBases]) {
+  for (const { task, packageBases, packages } of histories) {
+    for (const commit of [task.resultCommit, ...packageBases]) {
       for (const file of packages) {
         const entry = metadata.get(commit)?.get(file);
         if (entry?.type === "blob") packageObjects.set(entry.oid, entry);
@@ -293,7 +353,7 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
     if (entry.type !== "blob") throw failure("Native metadata lookup is malformed or ambiguous");
     return `${entry.mode} ${entry.oid}`;
   };
-  for (const { task, metadataBases, notes, packages } of histories) {
+  for (const { task, metadataBases, packageBases, notes, packages } of histories) {
     for (const file of notes) {
       const entry = changelogAt(task.resultCommit, file);
       const known = metadataBases.map(commit => changelogAt(commit, file));
@@ -301,7 +361,7 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
     }
     for (const file of packages) {
       const priors = [];
-      for (const commit of metadataBases) priors.push(await packageAt(commit, file));
+      for (const commit of packageBases) priors.push(await packageAt(commit, file));
       if (priors.every(bytes => bytes === null)) continue; // New packages are Task content.
       const nextBytes = await packageAt(task.resultCommit, file);
       const next = nextBytes === null ? null : JSON.parse(nextBytes);
@@ -313,56 +373,7 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
       }
     }
   }
-  for (const { task, rows, absorptions } of histories) {
-    // Fresh admission is supplied only by TaskLifecycle under both Task leases.
-    // Release preparation uses the sealed descriptor from the committed Test.
-    const authorizedSides = new Map();
-    let laterParent = null;
-    for (const { binding, d, prior, sourceRows, publishedParent } of absorptions) {
-      for (const prior of binding.priorResults ?? []) {
-        const parent = prior.taskId === d.sourceTaskId ? d.sourceCommit : d.survivorParentCommit;
-        if (await maybe(git, ["merge-base", "--is-ancestor", d.baseCommit, prior.resultCommit]) === null
-            || await maybe(git, ["merge-base", "--is-ancestor", prior.resultCommit, parent]) === null) {
-          throw failure(`Task ${task.taskId} absorbed prior result is not retained by its exact parent`);
-        }
-      }
-      if (d.survivorTaskId !== task.taskId
-          || d.baseCommit !== (task.baseCommit || baseCommit)
-          || !await contains(d.absorptionCommit, laterParent ?? task.resultCommit)
-          || authorizedSides.has(d.absorptionCommit)
-          || String(await git(["show", "-s", "--format=%P", d.absorptionCommit]))
-            !== `${d.survivorParentCommit} ${d.sourceCommit}`
-          || String(await git(["rev-parse", `${d.sourceCommit}^{tree}`])) !== d.sourceTree) {
-        throw failure(`Task ${task.taskId} absorbed history differs from its accepted durable proof`);
-      }
-      // rev-list still reports parents on the boundary row. Only the source's
-      // authenticated returned Test may introduce the exact published parent.
-      if (sourceRows.some(row => row.length !== 2
-          && !(row.length === 3 && row[0] === prior?.resultCommit && row[2] === publishedParent))
-          || await maybe(git, ["merge-base", "--is-ancestor", d.baseCommit, d.sourceCommit]) === null) {
-        throw failure(`Task ${task.taskId} absorbed source requires explicit historical migration`);
-      }
-      authorizedSides.set(d.absorptionCommit, d.sourceCommit);
-      laterParent = d.survivorParentCommit;
-    }
-    for (const [commit, ...parents] of rows) {
-      if (parents.length > 2 || !parents.length) throw failure(`Task ${task.taskId} has unsupported result history`);
-      for (const side of parents.slice(1)) {
-        const trustedBases = [...bases, ...(historyAuthority?.adoptions ?? [])
-          .filter(a => a.taskId === task.taskId && a.resultCommit === task.resultCommit).map(a => a.adoptedCommit)];
-        let contained = false;
-        for (const b of trustedBases) {
-          if (await maybe(git, ["merge-base", "--is-ancestor", side, b]) !== null) { contained = true; break; }
-        }
-        if (!owned.has(side) && authorizedSides.get(commit) !== side
-            && !contained) {
-          throw failure(`Task ${task.taskId} contains an unselected merge side; migrate it explicitly`,
-            "RELEASE_NATIVE_HISTORY_REQUIRED", { taskId: task.taskId, sideCommit: side });
-        }
-      }
-    }
-  }
-  onVerified?.(async () => {
+  if (evidence?.length) onVerified(async () => {
     for (const recheck of evidence) await recheck();
   });
 }
@@ -769,15 +780,17 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
   }
   for (const [index, task] of tasks.entries()) {
     let replayBase = publishedBase || task.baseCommit || baseCommit;
-    // The captured composition already owns its complete baseline tree. If
-    // that exact baseline lies inside this selected history, replay only the
-    // remaining delta rather than reinserting inherited code at an old site.
-    // No remote/ref lookup or path exemption supplies this ancestry evidence;
-    // ordinary Test's separately bound published base keeps its own policy.
-    if (capturedComposition && !publishedBase && replayBase !== baseCommit
-        && await maybe(git, ["merge-base", "--is-ancestor", replayBase, baseCommit]) !== null
-        && await maybe(git, ["merge-base", "--is-ancestor", baseCommit, task.resultCommit]) !== null) {
-      replayBase = baseCommit;
+    // Descendants of the same published tree can have inherited content even
+    // after the publication advances on a separate branch. Use the common
+    // history of the captured base and result, never the later candidate,
+    // whose ancestry already includes every selected result.
+    if (capturedComposition && !publishedBase && replayBase !== baseCommit) {
+      const commonBase = String(await git(["merge-base", "--all", baseCommit, task.resultCommit],
+        { acceptableExitCodes: [1] }));
+      if (/^[a-f0-9]{40}$/u.test(commonBase) && commonBase !== task.resultCommit
+          && await maybe(git, ["merge-base", "--is-ancestor", replayBase, commonBase]) !== null) {
+        replayBase = commonBase;
+      }
     }
     const replayBefore = virtualReplay ? baseCommit : head;
     const replay = String(await git(["merge-tree", "--write-tree", "--name-only", "-z",
@@ -892,8 +905,8 @@ async function verifyMergeStep(git, before, result, target, {
 
 // Verify an already accepted native candidate without composing another one.
 export async function assertNativePreparedComposition({ git, baseCommit, tasks, merges, head, tree,
-  identity = { policy: NATIVE_RELEASE_POLICY, baseCommit, tasks }, historyAuthority = null }) {
-  await assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority });
+  identity = { policy: NATIVE_RELEASE_POLICY, baseCommit, tasks }, historyAuthority = null, testRepositoryRoot = null }) {
+  await assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority, testRepositoryRoot });
   return assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree, identity });
 }
 
@@ -964,6 +977,8 @@ export async function mergeSelectedResults({
   deliveredHead = null,
   reuseContext = null,
   readLegacyReuseBinding = null,
+  readAcceptedPrefix = null,
+  deferEmptyPrefixDiscovery = false,
   provisionNativeObjects = null, verifyNativeObjects = null,
   nativeResolutionReview = null, verifyManualReview = null,
 }) {
@@ -982,7 +997,10 @@ export async function mergeSelectedResults({
   };
   assertCurrentInputs();
   await publishedVirtualReplay({ git: (args, options) => gitAt(sourceRoot, args, options), identity, baseCommit, tasks });
-  const candidates = await nativeReuseCandidates({ root, identity, context: reuse, readLegacyBinding: readLegacyReuseBinding });
+  let candidates;
+  const readCandidates = async () => candidates ??= await nativeReuseCandidates({ root, identity,
+    context: reuse, readLegacyBinding: readLegacyReuseBinding });
+  if (!deferEmptyPrefixDiscovery && !readAcceptedPrefix) await readCandidates();
   let state = await readJson(stateFile);
   if (nativeResolutionReview && (!state || identity.policy !== "manual-main-dev-sync-v1")) {
     throw failure("Native compatibility requires an issued manual capture", "RELEASE_NATIVE_REVIEW_REQUIRED");
@@ -1082,9 +1100,19 @@ export async function mergeSelectedResults({
 
   let currentPrefixProof = null;
   let adoptedPrefixProof = null;
-  if (reuse && state.reuseContext && taskGitIdentityHash(state.reuseContext) === taskGitIdentityHash(reuse)
+  if ((!deferEmptyPrefixDiscovery || deliveredHead) && reuse && state.reuseContext && taskGitIdentityHash(state.reuseContext) === taskGitIdentityHash(reuse)
       && state.next === 0 && !state.merging && !state.conflict && !state.reuseIntent) {
-    const prefix = await verifiedNativePrefix({ root, repository, candidates, tasks, baseCommit, gitAt, beforeTransport,
+    const accepted = await readAcceptedPrefix?.();
+    if (accepted) {
+      await beforeTransport({ sourceIdentityHash: accepted.sourceIdentityHash,
+        sourceJournalHash: accepted.sourceJournalHash, commit: accepted.head });
+      const ownedInputs = [...new Set([baseCommit, ...accepted.merges.map(step => step.resultCommit)])];
+      // Fresh staging is detached and has no refs advertising these objects.
+      // Tell Git exactly which already-provisioned inputs it can omit.
+      await git(["-c", "fetch.unpackLimit=1", "fetch", "--no-tags", "--no-write-fetch-head",
+        ...ownedInputs.map(input => `--negotiation-tip=${input}`), sourceRoot, accepted.head]);
+    }
+    const prefix = accepted ?? await verifiedNativePrefix({ root, repository, candidates: await readCandidates(), tasks, baseCommit, gitAt, beforeTransport,
       verify: (before, result, target, step) => verifyStep(before, result, target,
         { storedBinding: step?.resolution?.binding ?? step?.reviewedResolution?.binding }) });
     if (prefix) {
@@ -1200,7 +1228,7 @@ export async function mergeSelectedResults({
         let retained = state.conflict.retainedResolution;
         if (!retained && await maybe(git, ["rev-parse", "--verify", "MERGE_HEAD"]) === task.resultCommit) {
           await requireUntouchedConflict(git, state.head, task.resultCommit, state.conflict);
-          retained = await retainedNativeConflict({ root, repository, candidates, state, task, identity, gitAt, beforeTransport,
+          retained = await retainedNativeConflict({ root, repository, candidates: await readCandidates(), state, task, identity, gitAt, beforeTransport,
             preservedRootPath: keepChangelog ? ROOT_CHANGELOG : null,
             verify: (before, result, target, step) => verifyStep(before, result, target,
               { storedBinding: step?.resolution?.binding ?? step?.reviewedResolution?.binding, ownedResolution: true }) });
@@ -1281,7 +1309,7 @@ export async function mergeSelectedResults({
     if (conflict) {
       state.conflict = conflict;
       await writeJson(stateFile, state);
-      if (reuse && candidates.length) continue;
+      if (reuse && (await readCandidates()).length) continue;
       throw failure(`Resolve the native Git merge for Task ${task.taskId} in ${repository}`,
         "RELEASE_NATIVE_MERGE_CONFLICT", { conflictRoot: repository, conflicts: conflict.paths });
     }

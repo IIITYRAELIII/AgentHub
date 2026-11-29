@@ -4,6 +4,7 @@ import { CodexExecutableUpdateService } from "../infrastructure/process/codex-ex
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
+import { warmCodexAdmissionWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { runCodexAppServerCompatibilityCanary } from "./codex-app-server-canary.mjs";
 import { observeAgentHubProviderInitialized, observeAgentHubProviderInitializing,
@@ -37,6 +38,7 @@ export function createCodexLifecycleComposition({
     verifyExecutableForLaunch: (command) => executableUpdates.verifySelectedForLaunch(command),
     onStartupSuccess: async () => {
       await executableUpdates.markStartupSuccess();
+      warmCodexAdmissionWorker();
       observeAgentHubProviderInitialized();
     },
     onStartupFailure: (error) => executableUpdates.markStartupFailure(error),

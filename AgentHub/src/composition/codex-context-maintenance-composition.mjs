@@ -61,6 +61,7 @@ export function createCodexContextMaintenanceComposition({
     resumeThread: (threadId, sandbox) => sendRpc("thread/resume", {
       threadId,
       ...sandbox,
+      excludeTurns: true,
     }),
     startCompaction: (threadId) => sendRpc("thread/compact/start", { threadId }),
     startThread: (params) => sendRpc("thread/start", {
