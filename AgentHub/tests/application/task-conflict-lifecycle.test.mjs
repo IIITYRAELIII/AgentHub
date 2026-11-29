@@ -129,6 +129,12 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   await writeFile(path.join(a.root, "app.txt"), "A\n");
   await f.status(a.task.id, "testing", "test-a");
   const devBefore = await git(f.primary, "rev-parse", "dev");
+  const readPublication = f.taskGitWorkspaces.readPublication;
+  let publicationReads = 0;
+  f.taskGitWorkspaces.readPublication = (...args) => {
+    publicationReads += 1;
+    return readPublication(...args);
+  };
   let conflictRoot;
   await writeFile(path.join(b.root, "app.txt"), "B\n");
   await assert.rejects(f.status(b.task.id, "testing", "test-b"), (error) => {
@@ -143,8 +149,39 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(f.taskBoard.task(b.task.id).workflowStatus, "new");
   assert.equal(await git(f.primary, "status", "--porcelain"), "");
   assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
+  assert.equal(publicationReads, 2, "read authority at preparation and recheck it under the dev lease");
   assert.equal(await git(conflictRoot, "rev-parse", "MERGE_HEAD"), await git(b.root, "rev-parse", "HEAD"));
   assert.equal(f.timings.find(event => event.operationId === "test-b" && event.stage === "workflow" && event.phase === "end").outcome, "error");
+});
+
+test("detached conflict re-prepares when a publication appears before dev cutover", async (t) => {
+  const f = await fixture(t);
+  const a = await f.create("A"), b = await f.create("B");
+  await writeFile(path.join(a.root, "app.txt"), "A\n");
+  await f.status(a.task.id, "testing", "publish-drift-a");
+  const devBefore = await git(f.primary, "rev-parse", "dev");
+  const main = await git(f.primary, "rev-parse", "main");
+  const release = path.join(f.root, "releases", "published");
+  await mkdir(release, { recursive: true });
+  await writeFile(path.join(release, "runtime-manifest.json"),
+    JSON.stringify({ releaseId: "published", publicationRevision: main }), "utf8");
+  await writeFile(path.join(f.root, "current.json"), JSON.stringify({ current: "published" }), "utf8");
+  const ordinary = f.taskGitWorkspaces.withOrdinaryTestRepository.bind(f.taskGitWorkspaces);
+  let observed = false;
+  f.taskGitWorkspaces.withOrdinaryTestRepository = (options, operation) => ordinary(options, (...args) => {
+    if (!observed) {
+      observed = true;
+      f.publish({ generation: "published-during-test", revision: main,
+        repositories: [{ root: f.primary, revision: main }] });
+    }
+    return operation(...args);
+  });
+  await writeFile(path.join(b.root, "app.txt"), "B\n");
+  await assert.rejects(f.status(b.task.id, "testing", "publish-drift-b"), TaskIntegrationConflictError);
+  assert.equal(f.timings.filter(event => event.operationId === "publish-drift-b"
+    && event.stage === "test-detached-stage-stale").length, 1);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
+  assert.equal(f.taskBoard.lifecycleTransition("publish-drift-b").phase, "failed");
 });
 
 test("correction preserves its accepted result without touching another pending withdrawal", async (t) => {

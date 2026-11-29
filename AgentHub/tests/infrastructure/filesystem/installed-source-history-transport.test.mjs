@@ -100,6 +100,21 @@ test("ordinary installed baseline transports exact retained history between sepa
   assert.deepEqual(await f.state(), before);
 });
 
+test("installed baseline proves retained object connectivity once per invocation", async t => {
+  const f = await fixture(t);
+  let walks = 0;
+  const input = { ...f.input, git: (args, options) => {
+    if (args[0] === "rev-list" && args.includes("--missing=print")) walks++;
+    return f.input.git(args, options);
+  } };
+  for (const expected of [1, 2]) {
+    const baseline = await installedNativeHistoryBaseline(input);
+    assert.equal(baseline.sourceBaseCommit, f.source);
+    assert.equal(baseline.sourceBaseTree, f.sourceTree);
+    assert.equal(walks, expected);
+  }
+});
+
 test("installed history transport refuses source, pointer and outside-metadata drift", async t => {
   const f = await fixture(t), before = await f.state();
   await save(f.retained, "AgentHub/server.mjs", "dirty retained source\n");

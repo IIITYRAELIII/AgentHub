@@ -420,6 +420,21 @@ test("installed ancestor continuation rereads pointer and manifest after verific
   }
 });
 
+test("ordinary Test derives and verifies the same installed source patch with one Git diff", async t => {
+  const f = await publishedAfterInstalledFixture(t, "ahead");
+  let patchReads = 0;
+  const countedGit = async (args, options) => {
+    if (args[0] === "diff" && args.includes("--binary")) patchReads += 1;
+    return f.input.git(args, options);
+  };
+  const provenance = await installedNativeHistoryBaseline({ ...f.input, git: countedGit });
+  assert.equal(provenance.sourceBaseCommit, f.source);
+  assert.equal(provenance.sourcePatchSha256, f.p.sourcePatchSha256);
+  assert.equal(patchReads, 1);
+  await assertInstalledLocalSourceBaseline({ ...f.input, git: countedGit, provenance });
+  assert.equal(patchReads, 2);
+});
+
 test("private installed repair ahead of publication remains an exact physical carry", async t => {
   const f = await publishedAfterInstalledFixture(t, "ahead");
   const p = await f.derive();

@@ -1008,6 +1008,12 @@ test("repository-owned release-wait override refuses an orphan guard with no-eff
   const guardPath = path.join(
     dataDir, "task-process-tree-guards", foreignTaskId, `${repositoryKey}.json`,
   );
+  const guardsRoot = path.dirname(path.dirname(guardPath));
+  const earlierDirectories = Array.from({ length: 20 }, (_, index) =>
+    path.join(guardsRoot, `20000000-0000-4000-8000-${String(index).padStart(12, "0")}`));
+  await Promise.all(earlierDirectories.map(directory => mkdir(directory, { recursive: true })));
+  await writeFile(path.join(earlierDirectories[0], `${repositoryKey}.json`),
+    JSON.stringify({ version: 1, scope: "task", repositoryRoot: canonicalPath(root) }), "utf8");
   await mkdir(path.dirname(guardPath), { recursive: true });
   await writeFile(guardPath, `${JSON.stringify({ version: 1, repositoryRoot: canonicalPath(root) })}\n`, "utf8");
   const service = new TaskGitWorkspaceService({ dataDir });

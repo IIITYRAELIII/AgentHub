@@ -466,28 +466,40 @@ export class OwnedNativeObjectStore {
     recordTaskOperationTiming("native:object-inventory-size",
       { files: inventory.length, packs: selected.packs, aliases: selected.files.length, objects: required.size });
     return measureTaskOperation("native:object-aliases", async () => {
-      const linked = new Set();
       const assertCurrent = () => measureTaskOperationAwait(
         "native:object-alias-owner", () => this.#guard(), { reportAtMs: Infinity });
-      const directories = new Set();
-      for (const [index, { directory, source, file, identity }] of selected.files.entries()) {
-        if (exact && index % inventoryBatchSize === 0) await assertCurrent();
-        const to = path.join(destObjects, directory.name);
-        if (!directories.has(to)) {
-          await mkdir(to, { recursive: true });
-          directories.add(to);
-        }
-        const destination = path.join(to, file);
-        if (exact) {
-          for (const [file, info] of await linkVerifiedObject(source, destination, identity)) {
-            if (!identities.has(file)) identities.set(file, info);
+      const files = selected.files.map(entry => ({
+        ...entry, destination: path.join(destObjects, entry.directory.name, entry.file),
+      }));
+      if (exact) {
+        const directories = new Set();
+        for (let offset = 0; offset < files.length; offset += inventoryBatchSize) {
+          await assertCurrent();
+          const group = files.slice(offset, offset + inventoryBatchSize);
+          const newDirectories = [...new Set(group.map(({ destination }) => path.dirname(destination)))]
+            .filter(directory => !directories.has(directory));
+          await readGroup(newDirectories, directory => mkdir(directory, { recursive: true }));
+          for (const directory of newDirectories) directories.add(directory);
+          const verified = await readGroup(group, ({ source, destination, identity }) =>
+            linkVerifiedObject(source, destination, identity));
+          for (const paths of verified) {
+            for (const [file, info] of paths) {
+              if (!identities.has(file)) identities.set(file, info);
+            }
           }
-        } else {
+        }
+      } else {
+        const directories = new Set();
+        for (const { source, destination } of files) {
+          const directory = path.dirname(destination);
+          if (!directories.has(directory)) {
+            await mkdir(directory, { recursive: true });
+            directories.add(directory);
+          }
           await immutableLink(source, destination, assertCurrent);
         }
-        linked.add(path.relative(repository, destination).split(path.sep).join("/"));
       }
-      return linked;
+      return new Set(files.map(({ destination }) => path.relative(repository, destination).split(path.sep).join("/")));
     });
   }
 
