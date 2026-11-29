@@ -8,6 +8,7 @@
   const pending = [];
   const retainedUploadEvents = new Map();
   const objectIds = new WeakMap();
+  const interactionEvents = new WeakMap();
   const recentInteractions = [];
   const views = new Set(["chat", "dashboard", "journal", "statistics", "background", "server", "tasks"]);
   const intentGroups = new Set(["approval", "attachment", "bug-report", "clipboard", "comparison", "connection",
@@ -303,7 +304,11 @@
     const action = targets.find(([selector]) => target.closest(selector))?.[1] || "control";
     const commandId = newId();
     const started = now();
-    recentInteractions.push({ commandId, started });
+    // Native dispatch may run a microtask checkpoint between capture and the
+    // target listener. Consumers can carry this event's trace past that boundary.
+    const captured = Object.freeze({ commandId, started });
+    interactionEvents.set(event, captured);
+    recentInteractions.push(captured);
     if (recentInteractions.length > BATCH_SIZE) recentInteractions.shift();
     record("ui-interaction", action, 0, commandId, { trigger: event.type });
     // Only the synchronous event dispatch shares this identity. An unrelated
@@ -350,10 +355,11 @@
       }));
     },
     currentId: () => activeId,
-    intent(type, detail, operation) {
+    interactionFor: (event) => interactionEvents.get(event),
+    intent(type, detail, operation, commandId) {
       const group = String(type).split(":")[0];
       return measure("ui-interaction", intentGroups.has(group) ? `${group}-intent` : "intent", operation,
-        type === "message:send" ? detail.requestId : undefined);
+        type === "message:send" ? detail.requestId : commandId);
     },
     objectId: (object) => object && typeof object === "object" ? objectIds.get(object) : undefined,
     associate(object, commandId) {

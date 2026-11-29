@@ -337,6 +337,9 @@ test("shipped remote viewer opens a production-sized image from its durable reso
 
     await expectViewerTrace(() => traceEvents.some(event => event.commandId === openTraceId
       && event.metadata?.action === "attachment-viewer-paint" && event.outcome === "succeeded"));
+    const clickEvents = traceEvents.filter(event => event.stage === "ui-interaction"
+      && event.metadata?.trigger === "click");
+    assert.deepEqual(clickEvents.map(event => event.commandId), [openTraceId]);
     const viewerEvents = traceEvents.filter(event => event.commandId === openTraceId
       && event.outcome === "succeeded");
     for (const action of ["open-attachment", "attachment-viewer-load", "attachment-viewer-paint"]) {
@@ -352,6 +355,9 @@ test("shipped remote viewer opens a production-sized image from its durable reso
       && event.outcome === "failed");
     assert.equal(failure.traceEventId, rejectedFailureId);
     assert.equal(failure.metadata.failureKind, "error");
+    assert.notEqual(failure.commandId, openTraceId);
+    assert.equal(traceEvents.some(event => event.commandId === failure.commandId
+      && event.stage === "ui-interaction" && event.metadata?.trigger === "click"), false);
     assert.doesNotMatch(JSON.stringify(failure), /missing\.png|data:image/u);
   } finally {
     await browser.close();
@@ -405,6 +411,7 @@ test("shipped Telegram viewer opens a user-upload through the production publish
     const browserErrors = [];
     const traceEvents = [];
     let openedTraceId;
+    let nextTraceId;
     page.on("pageerror", (error) => browserErrors.push(error.message));
     await page.addInitScript(() => {
       window.__agentHubAttachmentViewerLoadTimeoutMs = 2_000;
@@ -436,6 +443,7 @@ test("shipped Telegram viewer opens a user-upload through the production publish
         control: async ({ action, params }) => {
           if (action !== "open-attachment") return TEST_SNAPSHOT;
           if (params.id === "missing-telegram.png") {
+            nextTraceId = params.clientTraceId;
             return {
               id: missingViewId,
               name: "Недоступное изображение",
@@ -541,6 +549,11 @@ test("shipped Telegram viewer opens a user-upload through the production publish
     assert.equal(authorization, "tma query_id=test&auth_date=1&hash=test");
     await expectViewerTrace(() => traceEvents.some(event => event.commandId === openedTraceId
       && event.metadata?.action === "attachment-viewer-paint" && event.outcome === "succeeded"));
+    const clickIds = traceEvents.filter(event => event.stage === "ui-interaction"
+      && event.metadata?.trigger === "click").map(event => event.commandId);
+    assert.equal(clickIds.length, 3, "Switcher, Stream selection, and attachment clicks are captured");
+    assert.equal(new Set(clickIds).size, 3);
+    assert.equal(clickIds.at(-1), openedTraceId);
     const tracedActions = traceEvents.filter(event => event.commandId === openedTraceId
       && event.outcome === "succeeded").map(event => event.metadata?.action);
     for (const action of ["attachment-viewer-headers", "attachment-viewer-body", "attachment-viewer-source"]) {
@@ -556,6 +569,11 @@ test("shipped Telegram viewer opens a user-upload through the production publish
     });
     assert.equal(viewRequests, 2);
     assert.equal(pushes, 1);
+    await expectViewerTrace(() => traceEvents.some(event => event.commandId === nextTraceId
+      && event.metadata?.action === "attachment-viewer-load" && event.outcome === "failed"));
+    const nextClick = traceEvents.filter(event => event.stage === "ui-interaction"
+      && event.metadata?.trigger === "click" && !clickIds.includes(event.commandId));
+    assert.deepEqual(nextClick.map(event => event.commandId), [nextTraceId]);
 
     await page.locator("[data-attachment-viewer-previous]").click();
     await page.waitForFunction(() => {

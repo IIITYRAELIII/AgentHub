@@ -5813,7 +5813,7 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
   }
 })());
 
-agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0 }) => runAction(async () => {
+agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction }) => runAction(async () => {
   const image = String(attachment?.type ?? "").toLowerCase().startsWith("image/") || attachment?.isImage;
   if (image) {
     const viewerGallery = window.AgentHubResourceInteractions.viewerGallery(
@@ -5826,6 +5826,7 @@ agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0 }) => runA
       index,
       dataUrl: viewerAttachment?.dataUrl,
       name: viewerAttachment?.name,
+      interaction,
     });
     if (!viewerAttachment?.dataUrl) await loadAttachmentImage(viewerAttachment, index, generation);
     return;
