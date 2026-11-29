@@ -91,6 +91,10 @@ export function createRuntimeLifecycleComposition({
     name: "optional provider metadata backfill",
     run: () => startupCoordinator.waitForBackgroundWork(),
   });
+  runtimeResources.register("recover", {
+    name: "ready answer titles",
+    run: () => startupCoordinator.resumeTitleRecovery(),
+  });
   let startPromise = null;
   return {
     startAgentHub() {

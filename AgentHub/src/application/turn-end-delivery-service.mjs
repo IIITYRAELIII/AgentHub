@@ -487,6 +487,7 @@ export class TurnEndDeliveryService {
   }
 
   startProjectionRecovery() {
+    if (!this.#projectionRecoveryEnabled) this.#readyAnswerRecovery?.owner?.resume();
     this.#projectionRecoveryEnabled = true;
     this.#scheduleProjectionRetry(0, 0);
   }
@@ -545,10 +546,10 @@ export class TurnEndDeliveryService {
     });
   }
 
-  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal, trackTitleRecovery } = {}) {
+  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal, titleRecoveryOwner } = {}) {
     signal?.throwIfAborted();
     if (recoverProjecting && this.terminalCommits?.backfillReadyAnswerTitles) {
-      this.#readyAnswerRecovery ??= { startupTraceId, signal, trackTitleRecovery };
+      this.#readyAnswerRecovery ??= { startupTraceId, signal, owner: titleRecoveryOwner };
     }
     // Both projections read committed terminals. A journal/usage batch can stay
     // open while the answer list already needs its saved titles and origins.
@@ -563,10 +564,11 @@ export class TurnEndDeliveryService {
 
   #restoreReadyAnswerTitles() {
     if (this.#readyAnswerBackfill || !this.#readyAnswerRecovery) return this.#readyAnswerBackfill;
-    // A timer retries the original startup work under its original shutdown owner.
-    const { startupTraceId, signal, trackTitleRecovery } = this.#readyAnswerRecovery;
+    // Retain unfinished work across quiesce. Each attempt captures one generation.
+    const { startupTraceId, signal: initialSignal, owner } = this.#readyAnswerRecovery;
+    const signal = owner?.currentSignal() ?? initialSignal;
     if (signal?.aborted) {
-      this.#readyAnswerRecovery = null;
+      if (!owner) this.#readyAnswerRecovery = null;
       return;
     }
     this.#readyAnswerBackfill = Promise.resolve().then(() =>
@@ -575,10 +577,12 @@ export class TurnEndDeliveryService {
       .then(() => { this.#readyAnswerRecovery = null; })
       .finally(() => {
         this.#readyAnswerBackfill = null;
-        if (signal?.aborted) this.#readyAnswerRecovery = null;
-        if (this.#readyAnswerRecovery) this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
+        if (!owner && signal?.aborted) this.#readyAnswerRecovery = null;
+        if (this.#readyAnswerRecovery && !owner?.currentSignal()?.aborted) {
+          this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
+        }
       });
-    trackTitleRecovery?.(this.#readyAnswerBackfill);
+    owner?.track(this.#readyAnswerBackfill);
     return this.#readyAnswerBackfill;
   }
 
