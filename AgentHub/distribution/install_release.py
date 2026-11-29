@@ -1759,14 +1759,15 @@ def choose_install_mode(value, chooser=None):
     return selected[0]
 
 
-def wait_for_current_turns(probe, operation_id, expected, record=lambda value: None, delay=time.sleep):
+def wait_for_current_turns(probe, operation_id, expected, record=lambda value: None, delay=time.sleep, claim=None):
     """Observe the existing run/admission owner; never infer idle from failure."""
-    while True:
-        health = probe()
+    def read_state(health):
         state = health.get("installerCutover") or {}
         if (not health.get("live") or not health.get("ready") or health.get("process") != expected
                 or state.get("protocol") != 1 or state.get("operationId") != operation_id
-                or state.get("mode") != "wait" or state.get("admissionClosed") is not True):
+                or state.get("mode") != "wait" or type(state.get("admissionClosed")) is not bool
+                or (claim is None and not state["admissionClosed"])
+                or (claim is not None and state.get("waitAdmissionProtocol") != 2)):
             raise RuntimeError("Cannot confirm waiting installation identity/admission; no force stop authorized")
         counts = [state.get("activeCount"), state.get("unknownCount")]
         if any(type(count) is not int or count < 0 for count in counts) or type(state.get("pendingAdmission")) is not bool:
@@ -1774,7 +1775,15 @@ def wait_for_current_turns(probe, operation_id, expected, record=lambda value: N
         record(state)
         if state["unknownCount"]:
             raise RuntimeError("Current turn activity is unknown; wait cannot become force")
-        if not state["activeCount"] and not state["pendingAdmission"]: return state
+        return state
+
+    while True:
+        state = read_state(probe())
+        if not state["activeCount"] and not state["pendingAdmission"]:
+            if not state["admissionClosed"]:
+                state = read_state(claim())
+            if state["admissionClosed"] and not state["activeCount"] and not state["pendingAdmission"]:
+                return state
         delay(1)
 
 
@@ -1857,9 +1866,12 @@ async function assertReadyEndpoint(health, releaseId, hostPid, hostCreated) {
   }
   execFileSync(value.python,args,{windowsHide:true,stdio:'pipe'});
 }
-if(action==='wait-probe') {
+if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   const {callDesktopControl}=await load('src/infrastructure/process/desktop-control.mjs');
-  console.log(JSON.stringify(await callDesktopControl('runtime-health',{}, {runtimeRoot:root,timeoutMs:5000})));
+  const command={'wait-probe':'runtime-health','wait-close':'installer-wait-cutover','wait-wake':'installer-wait-wake'}[action];
+  const params=action==='wait-probe'?{}:{operationId:id,...(action==='wait-close'?
+    {process:value.process,oldProcesses:value.oldProcesses}:{})};
+  console.log(JSON.stringify(await callDesktopControl(command,params, {runtimeRoot:root,timeoutMs:5000})));
   process.exit(0);
 } else if(action==='codex-preflight-blocked') {
   const {isCodexPreflightRejectionMessage}=await load('src/infrastructure/process/codex-executable.mjs');
@@ -1872,13 +1884,25 @@ if(action==='wait-probe') {
     {expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Codex pre-stop checkpoint changed'); op=changed.operation;
 } else if(action==='wait-failed') {
-  if(!op || op.phase!=='installer-waiting' || op.metadata?.autonomousInstaller?.mode!=='wait')
-    throw Error('Not a pre-stop waiting original');
-  const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
-    metadata:{autonomousWaitError:value}},{expectedRevision:op.revision}));
-  if(!changed.applied) throw Error('Waiting refusal checkpoint changed'); op=changed.operation;
+  op=await mutate(()=>{
+    let current=store.get(id);
+    for(;;) {
+      const binding=current?.metadata?.autonomousInstaller;
+      if(current?.status==='failed' && current.phase==='installer-wait-refused') return current;
+      if(current?.status!=='running' || binding?.mode!=='wait'
+        || (current.phase!=='installer-waiting'
+          && !(current.phase==='installer-stopping' && binding.waitAdmissionProtocol===2)))
+        throw Error('Not a pre-stop waiting original');
+      const changed=store.transition(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
+        metadata:{autonomousWaitError:value}},{expectedRevision:current.revision});
+      if(changed.applied) return changed.operation;
+      if(changed.reason!=='stale-revision') throw Error('Waiting refusal checkpoint changed');
+      current=changed.operation;
+    }
+  });
 } else if(action==='wait-complete') {
-  if(!op || op.phase!=='installer-waiting' || op.metadata?.autonomousInstaller?.mode!=='wait')
+  if(!op || op.phase!=='installer-waiting' || op.metadata?.autonomousInstaller?.mode!=='wait'
+     || op.metadata.autonomousInstaller.waitAdmissionProtocol===2)
     throw Error('Not a waiting original');
   if(process.platform==='win32' && (await fs.realpath(op.metadata.autonomousInstaller.runtimeRoot)).toLowerCase()!==root.toLowerCase())
     throw Error('Waiting admission root changed before stopping');
@@ -2087,6 +2111,7 @@ def autonomous_worker(request_file):
         mode = request["mode"]
         if mode not in INSTALL_MODES: raise ValueError("Missing explicit installation mode")
         wait_process = None
+        atomic_wait_admission = False
         admission_root = root
         previous_launch_root = None
         previous_processes = None
@@ -2099,6 +2124,7 @@ def autonomous_worker(request_file):
                     or support.get("installerCutover",{}).get("protocol") != 1):
                 raise RuntimeError("This Hub cannot confirm wait-current mode; choose --mode force explicitly")
             wait_process = support.get("process")
+            atomic_wait_admission = support["installerCutover"].get("waitAdmissionProtocol") == 2
             previous_processes, (previous_launch_root, admission_root) = ready_process_proof(root,previous,with_roots=True)
             if not wait_process or wait_process.get("pid") != previous_processes[1]["pid"]:
                 raise RuntimeError("Waiting endpoint is not the selected native Hub")
@@ -2119,6 +2145,8 @@ def autonomous_worker(request_file):
                                          requestSha256=file_hash(request_file)))
         if admission_root != root:
             binding.update(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root))
+        if atomic_wait_admission:
+            binding["waitAdmissionProtocol"] = 2
         old = read_update_original(root,request["operationId"])
         if request.get("resumePartial"):
             if old != request["resumePartial"]["original"]: raise RuntimeError("Original changed before partial-stop continuation")
@@ -2149,13 +2177,23 @@ def autonomous_worker(request_file):
             return
         if mode == "wait":
             waiting = True; stage("waiting-current-turns")
+            def verify_waiting_process():
+                proof, current_roots = ready_process_proof(root,previous,with_roots=True)
+                if proof != previous_processes or current_roots != (previous_launch_root, admission_root):
+                    raise RuntimeError("Waiting Hub changed before stop")
+                recheck_job_scope()
+                return proof
+
+            def claim_waiting_runtime():
+                proof = verify_waiting_process()
+                return owner("wait-close",dict(process=wait_process,oldProcesses=proof))
+
             settled = wait_for_current_turns(lambda: owner("wait-probe"),request["operationId"],wait_process,
-                record=lambda state: stop_trace(dict(stage="waiting-current-turns",state=state)))
-            proof, current_roots = ready_process_proof(root,previous,with_roots=True)
-            if proof != previous_processes or current_roots != (previous_launch_root, admission_root):
-                raise RuntimeError("Waiting Hub changed before stop")
-            recheck_job_scope()
-            owner("wait-complete",dict(process=wait_process,state=settled,oldProcesses=proof))
+                record=lambda state: stop_trace(dict(stage="waiting-current-turns",state=state)),
+                claim=claim_waiting_runtime if atomic_wait_admission else None)
+            proof = verify_waiting_process()
+            if not atomic_wait_admission:
+                owner("wait-complete",dict(process=wait_process,state=settled,oldProcesses=proof))
             waiting = False
         admitted = True; stage("stopping-selected-runtime")
         expected_previous_host = job_scope["host"] if job_scope is not None else (
@@ -2187,6 +2225,9 @@ def autonomous_worker(request_file):
         if waiting:
             # A failed observation is not permission to kill/restore a live Hub.
             owner("wait-failed",dict(code=type(error).__name__,diagnostic=str(error)[:1000]))
+            if atomic_wait_admission:
+                try: owner("wait-wake")
+                except (OSError,RuntimeError,ValueError) as wake_error: stage("wait-wake-error "+str(wake_error))
         if admitted and previous and not isinstance(error, RetirementScopeChanged):
             # The synchronous installer child is already joined. Retire only
             # this selected installation, restore verified prior code through

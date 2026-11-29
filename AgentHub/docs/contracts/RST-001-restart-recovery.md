@@ -896,13 +896,19 @@ worker dispatch. There is no version-specific wrapper or implicit wait-to-force
 transition. Without an explicit CLI mode an interactive entry offers both
 buttons; cancellation and noninteractive missing choice admit no dispatch.
 
-Wait requires a live authenticated selected runtime with the fenced-drain
-protocol. Its original closes new provider admission, while the same existing
-run owner accounts for current runs and in-flight admissions. The worker waits
-for exact-process, same-original positive idle. Unknown activity, changed
-identity or unavailable protocol refuses before native retirement; this refusal
-does not restore or stop the old Hub. Old versions lacking fenced drain retain
-the separately explicit force option. They are not reported as safely drained.
+Wait requires a live authenticated selected runtime with fenced drain. With
+wait admission protocol 2, the waiting original leaves normal user admission
+open. The selected runtime claims cutover through authenticated Desktop IPC:
+the existing run owner checks current runs, maintenance and in-flight
+admissions and commits the same original's stopping phase in one synchronous
+idle decision. An earlier admission keeps the original waiting. Admission
+after the fence uses the existing durable queue and original message identity.
+A pre-stop refusal settles the same original, reopens admission and wakes that
+queue. Protocol 1 originals keep their original fenced wait behavior so an
+older installer and a newer runtime can still interoperate. Unknown activity,
+changed identity or unavailable fenced drain refuses before native retirement,
+preserving the live old Hub. Explicit force is still a separate choice.
+See ADR-HUB-464-wait-admission.
 If the verified old Host uses a junction to the selected installation, wait
 uses the running Hub's config-based admission key. The physical installation
 and data directory must match before registration and again before retirement.
