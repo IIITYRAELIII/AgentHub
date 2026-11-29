@@ -80,8 +80,18 @@ async function publishRecoveredInput(file, bytes, assertCurrent) {
   }
 }
 
-// Restrict an already validated file through its open descriptor. Only the
-// metadata observation is advanced for our own chmod; the byte proof stays.
+async function hashPayload(stream) {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of stream) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  return { bytes, sha256: hash.digest("hex") };
+}
+
+// chmod changes ctime. Establish the byte proof from the same descriptor
+// after chmod, then fence that observation through publication.
 async function sealRecoveryFile(file, entry, signal) {
   signal.throwIfAborted();
   const handle = await open(file, "r");
@@ -91,10 +101,15 @@ async function sealRecoveryFile(file, entry, signal) {
     await handle.chmod(0o444);
     const sealed = await handle.stat();
     if ((sealed.mode & 0o222) !== 0 || !same(physical(entry), physical(sealed))
-        || entry.size !== sealed.size || entry.mtimeMs !== sealed.mtimeMs || !unchangedFile(sealed, await lstat(file))) {
+        || entry.size !== sealed.size || entry.mtimeMs !== sealed.mtimeMs) {
       throw fail("Recovery file changed while sealing");
     }
-    return sealed;
+    const content = await hashPayload(handle.createReadStream({ autoClose: false, signal }));
+    if (content.bytes !== sealed.size || !unchangedFile(sealed, await handle.stat())
+        || !unchangedFile(sealed, await lstat(file))) {
+      throw fail("Recovery file changed while sealing");
+    }
+    return { sealed, content };
   } finally { await handle.close(); }
 }
 
@@ -232,15 +247,10 @@ async function inventoryOwned(root, limits, payloads, signal, recovery) {
     let payload = payloads.get(payloadKey);
     if (!payload) {
       payload = (async () => {
-        const hash = createHash("sha256");
-        let bytes = 0;
-        for await (const chunk of createReadStream(file, { signal })) {
-          hash.update(chunk);
-          bytes += chunk.length;
-        }
+        const content = await hashPayload(createReadStream(file, { signal }));
         payloadReads += 1;
-        payloadReadBytes += bytes;
-        return { bytes, sha256: hash.digest("hex") };
+        payloadReadBytes += content.bytes;
+        return content;
       })();
       payloads.set(payloadKey, payload);
     } else reusedPayloads += 1;
@@ -262,22 +272,25 @@ async function inventoryOwned(root, limits, payloads, signal, recovery) {
     }
     if (before.isDirectory()) return { path: key, directory: true };
     if (!before.isFile()) throw fail("Dependency input contains an unsupported file");
-    if (recovery) {
-      const observed = { name: file, entry: before };
-      recovery.snapshot.push(observed);
-      if ((before.mode & 0o222) !== 0) {
-        const identity = JSON.stringify(physical(before));
-        const aliases = recovery.writable.get(identity) ?? [];
-        aliases.push(observed);
-        recovery.writable.set(identity, aliases);
-      }
+    if (!recovery) {
+      return { path: key, ...await readPayload(file, before), identity: physical(before) };
     }
-    if (recovery && (key === ".package-lock.json" || name.toLowerCase() === "package.json")) {
-      const proof = { path: key, bytes: before.size, sha256: null, identity: physical(before) };
-      recovery.deferred.set(evidencePath(file), { before, proof, readPayload: () => readPayload(file, before) });
-      return proof;
+    const proof = { path: key, bytes: before.size, sha256: null, identity: physical(before) };
+    const observed = { name: file, entry: before, proof };
+    recovery.snapshot.push(observed);
+    const writable = (before.mode & 0o222) !== 0;
+    if (writable) {
+      const identity = JSON.stringify(proof.identity);
+      const aliases = recovery.writable.get(identity) ?? [];
+      aliases.push(observed);
+      recovery.writable.set(identity, aliases);
     }
-    return { path: key, ...await readPayload(file, before), identity: physical(before) };
+    if (key === ".package-lock.json" || name.toLowerCase() === "package.json") {
+      recovery.deferred.set(evidencePath(file), { before, proof, writable, readPayload: () => readPayload(file, before) });
+    } else if (!writable) {
+      proof.sha256 = (await readPayload(file, before)).sha256;
+    }
+    return proof;
   }
   while (pending.length) {
     signal.throwIfAborted();
@@ -483,9 +496,10 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
         await measureTaskOperation("dependency-recovery-deferred-payloads", async () => {
           for (const item of deferred.values()) {
             recoverySignal.throwIfAborted();
-            if (item.proof.sha256 === null) item.proof.sha256 = (await item.readPayload()).sha256;
+            if (!item.writable && item.proof.sha256 === null) item.proof.sha256 = (await item.readPayload()).sha256;
           }
         });
+        let sealedReads = 0, sealedReadBytes = 0;
         if (writable.size) {
           await assertCurrent();
           await measureTaskOperation("dependency-recovery-seal-writable", async () => {
@@ -498,15 +512,23 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
                 if (rest.some(alias => !unchangedFile(first.entry, alias.entry))) {
                   throw fail("Recovery inventory file evidence changed before sealing");
                 }
-                const sealed = await sealRecoveryFile(first.name, first.entry, recoverySignal);
-                for (const alias of aliases) alias.entry = sealed;
+                const { sealed, content } = await sealRecoveryFile(first.name, first.entry, recoverySignal);
+                if (aliases.some(({ proof }) => proof.sha256 !== null && proof.sha256 !== content.sha256)) {
+                  throw fail("Recovery graph evidence changed while sealing");
+                }
+                sealedReads += 1;
+                sealedReadBytes += content.bytes;
+                for (const alias of aliases) {
+                  alias.entry = sealed;
+                  alias.proof.sha256 = content.sha256;
+                }
               }));
               for (const result of results) if (result.status === "rejected") throw result.reason;
             }
           });
         }
         recordTaskOperationTiming("dependency-recovery-work", {
-          ...scan.report(), graphReads, graphReadBytes, newlySealed: writable.size,
+          ...scan.report(), graphReads, graphReadBytes, sealedReads, sealedReadBytes, newlySealed: writable.size,
         });
         const bytes = JSON.stringify({ ...evidence.installed, content });
         await measureTaskOperation("dependency-recovery-publication", () => publishRecoveredInput(slotFile, bytes, async () => {

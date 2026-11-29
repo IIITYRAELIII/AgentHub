@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync as createDirectorySync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync as createDirectorySync, utimesSync, writeFileSync } from "node:fs";
 import { completionPersistenceFailure } from "../helpers/mcp-completion-persistence.fixture.mjs";
 import { spawn, execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm, access, lstat, readFile, cp, rename } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, access, lstat, readFile, cp, rename, open } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -292,40 +292,92 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   chmodSync(readOnlyPayload, 0o444);
   chmodSync(nestedLock, 0o444);
   const before = await lstat(readOnlyPayload);
-  // Exercise sealing a writable evidence file alongside an already sealed payload.
+
+  // Write between the owner's descriptor check and chmod, restoring mtime.
+  async function changeDuringSeal(file, replacement, operation) {
+    chmodSync(file, 0o644);
+    const stamp = new Date("2026-01-01T00:00:00Z");
+    utimesSync(file, stamp, stamp);
+    const target = await lstat(file);
+    const handle = await open(file, "r");
+    const prototype = Object.getPrototypeOf(handle);
+    await handle.close();
+    const chmod = prototype.chmod;
+    let rewrites = 0;
+    const mock = t.mock.method(prototype, "chmod", async function(mode) {
+      const entry = await this.stat();
+      if (entry.dev === target.dev && entry.ino === target.ino) {
+        writeFileSync(file, replacement);
+        utimesSync(file, stamp, stamp);
+        const rewritten = await this.stat();
+        assert.deepEqual([rewritten.ino, rewritten.size, rewritten.mtimeMs], [target.ino, target.size, target.mtimeMs]);
+        rewrites += 1;
+      }
+      return chmod.call(this, mode);
+    });
+    try {
+      const result = await operation();
+      assert.equal(rewrites, 1);
+      return result;
+    } finally { mock.mock.restore(); }
+  }
+
+  const changedLock = nestedLockBytes.toString().replace("1.0.0", "2.0.0");
+  assert.notEqual(sha256(changedLock), sha256(nestedLockBytes));
+  await changeDuringSeal(nestedLock, changedLock, async () => {
+    await assert.rejects(recover({ ...request, request_id: "changed-lock-during-seal" }), /graph evidence changed while sealing/u);
+    await assert.rejects(access(proofFile), { code: "ENOENT" });
+  });
+  chmodSync(nestedLock, 0o644);
+  await writeFile(nestedLock, nestedLockBytes);
+  chmodSync(nestedLock, 0o444);
+  await changeDuringSeal(packageManifest, JSON.stringify({ ...dependencyPackage, version: "2.0.0" }), async () => {
+    await assert.rejects(recover({ ...request, request_id: "changed-graph-during-seal" }), /graph evidence changed while sealing/u);
+    await assert.rejects(access(proofFile), { code: "ENOENT" });
+  });
   chmodSync(packageManifest, 0o644);
+  await writeFile(packageManifest, JSON.stringify(dependencyPackage));
+  const writablePayload = path.join(path.dirname(packageManifest), "extra.js");
+  await writeFile(writablePayload, "module.exports = 'before';\n");
+  const sealedPayload = Buffer.from("module.exports = 'sealed';\n");
   const complete = f.rawCatalog.completeMcpOperation.bind(f.rawCatalog);
   f.rawCatalog.completeMcpOperation = (id, ...args) => {
     if (id === request.request_id) throw new Error("recovery reply persistence lost");
     return complete(id, ...args);
   };
-  const [, next] = await Promise.all([
+  const [, next] = await changeDuringSeal(writablePayload, sealedPayload, () => Promise.all([
     assert.rejects(recover(request), error => /receipt reconciliation is required/u.test(error.message)
       && error.cause?.message === "recovery reply persistence lost"),
     recover({ ...request, request_id: "seal-concurrent" }),
-  ]);
+  ]));
   assert.equal(next.outcome, "dependency-input-recovered");
   assert.equal(f.catalog.mcpOperation(request.request_id).status, "unknown");
   const published = await lstat(proofFile);
   const bytes = await readFile(proofFile);
   assert.equal(next.inputSha256, sha256(bytes));
   const content = JSON.parse(bytes).content;
+  assert.equal(content.files.find(file => file.path === dependencyPackage.name + "/extra.js")?.sha256, sha256(sealedPayload));
+  assert.deepEqual(await readFile(writablePayload), sealedPayload);
   const publicationIds = [request.request_id, "seal-concurrent"];
   const work = trace.filter(event => event.stage === "dependency-recovery-work" && publicationIds.includes(event.operationId));
   assert.equal(work.length, 1);
   const events = trace.filter(event => event.operationId === work[0].operationId && event.phase === "start");
   assert.equal(events.filter(event => event.stage === "dependency-inventory").length, 1);
   assert.equal(events.filter(event => event.stage === "dependency-full-proof").length, 1);
-  assert.equal(work[0].payloadReads + work[0].graphReads, content.files.length);
-  assert.equal(work[0].payloadReadBytes + work[0].graphReadBytes,
-    content.files.reduce((sum, file) => sum + file.bytes, 0));
+  assert.equal(work[0].payloadReads, 1);
+  assert.equal(work[0].sealedReads, 2);
+  assert.equal(work[0].payloadReads + work[0].graphReads + work[0].sealedReads, content.files.length + 1);
+  assert.equal(work[0].payloadReadBytes + work[0].graphReadBytes + work[0].sealedReadBytes,
+    content.files.reduce((sum, file) => sum + file.bytes, 0) + Buffer.byteLength(JSON.stringify(dependencyPackage)));
   assert.equal(work[0].graphReads, 2);
-  assert.equal(work[0].newlySealed, 1);
+  assert.equal(work[0].newlySealed, 2);
   assert.equal((await lstat(readOnlyPayload)).ctimeMs, before.ctimeMs);
   assert.equal((await lstat(packageManifest)).mode & 0o222, 0);
   assert.equal(trace.some(event => event.stage === "dependency-npm" && event.operationId === work[0].operationId), false);
-  const { payloadReads, payloadReadBytes, graphReads: graphFileReads, graphReadBytes, newlySealed } = work[0];
-  t.diagnostic(JSON.stringify({ payloadReads, payloadReadBytes, graphFileReads, graphReadBytes, newlySealed }));
+  const { payloadReads, payloadReadBytes, graphReads: graphFileReads, graphReadBytes,
+    sealedReads, sealedReadBytes, newlySealed } = work[0];
+  t.diagnostic(JSON.stringify({ payloadReads, payloadReadBytes, graphFileReads, graphReadBytes,
+    sealedReads, sealedReadBytes, newlySealed }));
   const reopened = await f.open();
   const hub = f.service(reopened, true);
   const recovered = await hub.call("hub_task_operation_reconcile", request);

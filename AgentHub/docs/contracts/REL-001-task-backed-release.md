@@ -406,7 +406,8 @@ records file and directory observations for publication. The installed lock
 and package manifests read by graph validation also supply their inventory
 hashes. The installed lock and graph are validated before any mode change.
 Already read-only files keep their modes and timestamps. Writable files are
-sealed through their open descriptors and retain their verified byte hashes.
+hashed through their open descriptors after sealing. For a graph file, that
+hash must match the bytes already validated by the graph check.
 After graph validation and the ownership fence, the no-replace publication
 checks exact directory membership, file identity and link targets against
 the bounded inventory, along with the retained evidence and staged proof.
