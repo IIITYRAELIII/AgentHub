@@ -96,6 +96,7 @@ export class TurnEndDeliveryService {
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
   #readyAnswerBackfillPending = false;
+  #readyAnswerBackfill = null;
   #telegramDeliveryLanes = new Map();
 
   constructor({
@@ -547,22 +548,40 @@ export class TurnEndDeliveryService {
   async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal } = {}) {
     signal?.throwIfAborted();
     if (recoverProjecting) this.#readyAnswerBackfillPending = true;
+    // Both projections read committed terminals. A journal/usage batch can stay
+    // open while the answer list already needs its saved titles and origins.
+    const [projection, titles] = await Promise.allSettled([
+      this.#drainProjections({ recoverProjecting, startupTraceId, signal }),
+      this.#restoreReadyAnswerTitles({ startupTraceId, signal }),
+    ]);
+    if (titles.status === "rejected") throw titles.reason;
+    if (projection.status === "rejected") throw projection.reason;
+    return projection.value;
+  }
+
+  #restoreReadyAnswerTitles({ startupTraceId, signal }) {
+    if (!this.#readyAnswerBackfillPending || !this.terminalCommits?.backfillReadyAnswerTitles) return;
+    this.#readyAnswerBackfill ??= Promise.resolve().then(() =>
+      this.#measure("terminal-ready-title-backfill", null,
+        () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId }))
+      .then(() => { this.#readyAnswerBackfillPending = false; })
+      .finally(() => {
+        this.#readyAnswerBackfill = null;
+        if (this.#readyAnswerBackfillPending) this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
+      });
+    return this.#readyAnswerBackfill;
+  }
+
+  async #drainProjections({ recoverProjecting, startupTraceId, signal }) {
+    signal?.throwIfAborted();
     if (this.#projectionDrain) {
       if (!recoverProjecting || this.recoveredOutbox) return this.#projectionDrain;
       // An ordinary timer may have started first. Restore abandoned claims once
       // its current drain settles, without racing either owner.
       await this.#projectionDrain.catch(() => {});
-      return this.retryPendingProjections({ recoverProjecting, startupTraceId, signal });
+      return this.#drainProjections({ recoverProjecting, startupTraceId, signal });
     }
     const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId, signal })
-      .then(async result => {
-        if (this.#readyAnswerBackfillPending && this.terminalCommits?.backfillReadyAnswerTitles) {
-          await this.#measure("terminal-ready-title-backfill", null,
-            () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId });
-          this.#readyAnswerBackfillPending = false;
-        }
-        return result;
-      })
       .finally(() => {
         if (this.#projectionDrain === drain) this.#projectionDrain = null;
         if (this.#projectionRecoveryEnabled) {
