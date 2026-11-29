@@ -202,7 +202,7 @@ export class TaskReadStateStore {
     if (!statement && this.#hasTerminalStore()) {
       statement = this.#readyWithPending = this.#database.prepare(`${indexed}
         UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
-        FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys
+        FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
         JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
         WHERE p.provider=$provider AND p.thread_id=$threadId AND p.completed_ms IS NOT NULL
@@ -210,7 +210,7 @@ export class TaskReadStateStore {
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=p.provider
             AND i.thread_id=p.thread_id AND i.turn_id=p.turn_id)
         UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json
-        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys JOIN provider_turn_terminals AS t
+        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn JOIN provider_turn_terminals AS t
           USING(provider, thread_id, turn_id, terminal_revision)
         WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
@@ -228,7 +228,8 @@ export class TaskReadStateStore {
       const fields = row.completed_ms == null ? readyAnswerFields(this.#database, key,
         message, JSON.parse(row.payload_json), this.lookupInterstreamOrigin) : row;
       if (!fields) continue;
-      const title = fields.interstream ? "" : readyAnswerTitle(row.prefix ?? message?.text);
+      const prefix = row.prefix instanceof Uint8Array ? Buffer.from(row.prefix).toString("utf16le") : row.prefix;
+      const title = fields.interstream ? "" : readyAnswerTitle(prefix ?? message?.text);
       answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
         completedAt: new Date(fields.completed_ms).toISOString(), ...(title ? { title } : {}),
         ...(fields.interstream ? { interstreamOnly: true } : {}) });

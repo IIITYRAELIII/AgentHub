@@ -1534,7 +1534,8 @@ test("pending legacy answers keep exact labels and cursors without decoding term
   t.after(async () => { await reader.close(); await rm(dataDir, { recursive: true, force: true }); });
   const body = "pending-body-sentinel".repeat(4000);
   for (let i = 0; i < 10; i++) {
-    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: "Title " + i + "\n" + body }));
+    const heading = i === 0 ? "a".repeat(511) + String.fromCodePoint(0x1f600) : "Title " + i;
+    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body }));
   }
   const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "", status: "failed" }));
   const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));

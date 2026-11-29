@@ -7,8 +7,8 @@ export function configureTerminalReadIndexes(database) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS terminal_current_revision
       ON provider_turn_terminals(provider,thread_id,turn_id,terminal_revision);
-    CREATE INDEX IF NOT EXISTS terminal_pending_read_keys
-      ON provider_turn_terminal_outbox(provider,thread_id,state,turn_id,terminal_revision)
+    CREATE INDEX IF NOT EXISTS terminal_pending_read_keys_by_turn
+      ON provider_turn_terminal_outbox(provider,thread_id,turn_id,terminal_revision,state)
       WHERE state IN ('pending','projecting');
   `);
 }

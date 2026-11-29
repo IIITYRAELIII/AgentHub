@@ -416,7 +416,7 @@ export class ProviderTurnTerminalStore {
           db.exec("BEGIN");
           const candidates = db.prepare(`WITH page AS MATERIALIZED (
               SELECT o.provider,o.thread_id,o.turn_id,o.terminal_revision
-              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys
+              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
               JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
                 USING(provider,thread_id,turn_id,terminal_revision)
               WHERE o.state IN ('pending','projecting')
@@ -451,7 +451,9 @@ export class ProviderTurnTerminalStore {
             // row on the compatibility reader until its origin is decidable.
             if (!missingOrigin) summaries.push({ ...key, completed: fields?.completed_ms ?? null,
               interstream: fields?.interstream ?? null,
-              prefix: fields && !fields.interstream ? String(message.text).slice(0, 512) : null });
+              // Preserve the exact 512 UTF-16 units used by readyAnswerTitle,
+              // including a surrogate pair cut at the boundary.
+              prefix: fields && !fields.interstream ? Buffer.from(String(message.text).slice(0, 512), "utf16le") : null });
           }
           db.exec("COMMIT");
           if (summaries.length) {
@@ -459,7 +461,7 @@ export class ProviderTurnTerminalStore {
             db.exec("BEGIN IMMEDIATE");
             const insert = db.prepare(`INSERT OR IGNORE INTO pending_ready_answer
               SELECT $provider,$threadId,$turnId,$terminalRevision,$completed,$interstream,$prefix
-              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys
+              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
               JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
                 USING(provider,thread_id,turn_id,terminal_revision)
               WHERE o.provider=$provider AND o.thread_id=$threadId AND o.turn_id=$turnId
