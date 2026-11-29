@@ -44,6 +44,25 @@ test("an oversized complete annotation reports a typed budget failure without al
   assert.deepEqual(payload, original);
 });
 
+test("page fitting preserves a short complete final before trimming activity detail", () => {
+  const answer = "А".repeat(658);
+  assert.equal(utf8ByteLength(answer), 1316);
+  for (const field of ["answer", "messages"]) {
+    const text = field === "answer" ? { answer } : {
+      messages: [{ itemId: "final", role: "agent", phase: "final", text: answer }],
+    };
+    const item = { provider: "codex", threadId: "thread", id: "turn", terminalRevision: 2,
+      completed: true, activities: [{ detail: "x".repeat(70_000) }], ...text };
+    const page = { start: 4, end: 5, total: 5, nextBefore: 4, items: [item] };
+    const options = { maxBytes: 65_536, includeTruncationProof: true };
+    const fitted = fitTaskHistoryPayload(page, options);
+    assert.equal(fitted.transportTruncated, true);
+    assert.deepEqual(fitted.items[0], { ...item, activities: [] });
+    assert.deepEqual([fitted.start, fitted.end, fitted.nextBefore], [4, 5, 4]);
+    assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= options.maxBytes);
+  }
+});
+
 test("task history is fitted by bytes and keeps the newest identity", () => {
   const payload = {
     provider: "codex",

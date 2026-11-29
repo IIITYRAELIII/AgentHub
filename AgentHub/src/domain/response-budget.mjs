@@ -36,11 +36,17 @@ export function truncateUtf8(value, maxBytes, suffix = ELLIPSIS) {
   return `${source.subarray(0, end).toString("utf8")}${suffix}`;
 }
 
-function textSlots(payload, includeTruncationProof) {
+function isAgentFinal(message) {
+  return message.role === "agent" && message.kind !== "subagent"
+    && (!message.phase || ["final", "final_answer", "finalAnswer"].includes(message.phase));
+}
+
+function textSlots(payload, includeTruncationProof, protectedFinal, budget) {
   const slots = [];
   for (const item of payload.items ?? []) {
     for (const key of ["prompt", "answer"]) {
       if (typeof item[key] === "string") {
+        if (item === protectedFinal && key === "answer" && utf8ByteLength(item[key]) <= budget) continue;
         slots.push({ read: () => item[key], write: (value) => { item[key] = value; },
           ...(includeTruncationProof && item.completed === true && key === "answer"
             && !item.messages?.some(message => message.role === "agent" && message.kind !== "subagent")
@@ -49,6 +55,7 @@ function textSlots(payload, includeTruncationProof) {
     }
     for (const message of item.messages ?? []) {
       if (typeof message.text === "string") {
+        if (item === protectedFinal && isAgentFinal(message) && utf8ByteLength(message.text) <= budget) continue;
         slots.push({ read: () => message.text, write: (value) => { message.text = value; },
           ...(includeTruncationProof && item.completed === true && message.role === "agent"
             && message.kind !== "subagent"
@@ -69,14 +76,14 @@ function coldPageFinal(items, knownFinal) {
     && item.provider === knownFinal.provider && item.threadId === knownFinal.threadId
     && (!knownFinal.revision || item.terminalRevision === knownFinal.revision));
   return exact ?? items.findLast(item => item.completed && (item.answer
-    || item.messages?.some(message => message.role === "agent" && message.text
-      && (!message.phase || ["final", "final_answer", "finalAnswer"].includes(message.phase)))));
+    || item.messages?.some(message => message.text && isAgentFinal(message))));
 }
 
-function shrinkTextToBudget(page, excessBytes, minimum, proofs) {
+function shrinkTextToBudget(page, excessBytes, minimum, proofs, protectedFinal, budget) {
   // Each slot is one JSON string. Updating its encoded byte delta avoids
   // serializing the entire page again for every shortened message.
-  const slots = textSlots(page, Boolean(proofs)).map(slot => ({ slot, bytes: utf8ByteLength(slot.read()) }));
+  const slots = textSlots(page, Boolean(proofs), protectedFinal, budget)
+    .map(slot => ({ slot, bytes: utf8ByteLength(slot.read()) }));
   while (excessBytes > 0) {
     let largest;
     for (const entry of slots) {
@@ -199,9 +206,11 @@ export function fitTaskHistoryPayload(payload, {
   const usesAliases = !ownedProjection && hasSharedHistoryRecords(result.items);
   const remaining = (estimate) => usesAliases ? jsonBytes(result) - budget : estimate;
   const proofs = includeTruncationProof && !usesAliases ? new Map() : null;
+  let protectedFinal = coldPageFinal(result.items, knownFinal);
+  if (protectedFinal?.completed !== true) protectedFinal = null;
   let excessBytes = envelopeSize() + itemListBytes(sizes) - budget;
   if (excessBytes > 0) {
-    excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs));
+    excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs, protectedFinal, budget));
   }
   while (excessBytes > 0) {
     const activityItem = result.items.find(item => (item.activities?.length ?? 0) > 0);
@@ -216,6 +225,13 @@ export function fitTaskHistoryPayload(payload, {
       const group = groupedActivityItem.activityGroups.find((entry) => (entry.activities?.length ?? 0) > 0);
       excessBytes = remaining(excessBytes - trimActivities(group));
       continue;
+    }
+    if (protectedFinal && result.items[0] === protectedFinal) {
+      // The page has shed optional detail and older turns. Only now may
+      // fitting shorten a final that could fit on its own.
+      protectedFinal = null;
+      excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs));
+      if (excessBytes <= 0) break;
     }
     if (result.items.length > 1) {
       const previousEnvelopeSize = envelopeSize();
