@@ -208,6 +208,38 @@ for (const invalid of ["missing", "conflict", "oversized"]) {
   });
 }
 
+test("repairing multiple positions in a page rebuilds the Thread summary once", async (t) => {
+  const turns = [legacyTurn("unopened", "00"), legacyTurn("repair-a", "01"),
+    legacyTurn("repair-b", "02"), legacyTurn("repair-no-proof", "03")];
+  const f = await fixture(t, [[task, turns]], turns.slice(0, 3).map(turn => ({
+    turnId: turn.id,
+    users: [{ role: "user", clientUserMessageId: `${turn.id}-command`, text: turn.prompt }],
+  })));
+  const unopened = f.store.history(task).find(turn => turn.id === "unopened");
+  const observer = new DatabaseSync(f.options.databaseFile);
+  try {
+    observer.exec(`
+      CREATE TABLE repair_summary_writes (thread_id TEXT NOT NULL);
+      CREATE TRIGGER observe_repair_totals AFTER INSERT ON chat_thread_totals
+      BEGIN INSERT INTO repair_summary_writes (thread_id) VALUES (NEW.thread_id); END;
+    `);
+    const options = { ...CHAT_HISTORY_VISIBILITY, limit: 3 };
+    const page = await f.store.readHistoryPage([task], options);
+    assert.deepEqual(page.items.map(({ turn }) => [turn.id, turn.userMessageAuthority ?? null]), [
+      ["repair-a", "terminal-ledger"], ["repair-b", "terminal-ledger"], ["repair-no-proof", null],
+    ]);
+    assert.equal(page.total, 4);
+    assert.deepEqual(f.store.history(task).find(turn => turn.id === "unopened"), unopened);
+    assert.deepEqual(f.store.historyPage([task], options), page);
+    assert.deepEqual(observer.prepare("SELECT thread_id AS threadId FROM repair_summary_writes").all()
+      .map(row => row.threadId), [task.threadId]);
+    await f.reopen();
+    assert.deepEqual(f.store.historyPage([task], options), page);
+  } finally {
+    observer.close();
+  }
+});
+
 test("history rereads after a concurrent connection writes during a no-op repair", async (t) => {
   const original = legacyTurn("concurrent-legacy");
   const f = await fixture(t, [[task, [original]]], []);

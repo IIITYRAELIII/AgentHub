@@ -866,6 +866,9 @@ It retains the same per-payload and aggregate byte bounds. Primary-key terminal
 lookups and indexed exact-turn read-model queries never hydrate the rest of a
 Thread. Recovery commits only the addressed turn positions and their history
 search documents through the existing asynchronous SQLite mutation owner.
+After repairing multiple positions in a Thread, that same transaction rebuilds
+its history order and totals once. A missing summary still triggers a full
+order reconstruction before commit.
 Already repaired pages remain read-only; stale cached or delayed history cannot
 replace the durable `terminal-ledger` authority.
 The persisted user-recovery version includes attachment recovery. Version-1
