@@ -1334,4 +1334,14 @@ response. If identity is refused, the response continues to require an
 acceptable encoding. The terminal read and paint record the actual history
 request ID alongside the original user command ID. The queued history read
 records the triggering snapshot request ID when available.
+
+A background Web refresh of the newest history page can return an available
+SQLite page before the provider refresh finishes. The existing provider refresh
+owner coalesces work for the same provider and Thread. The response identifies
+the pending refresh and marks the source as not fresh. The existing visible
+catch-up reads carry that identity and acknowledge completion only from a local
+page read after that refresh or a later successful refresh of the same Thread.
+An empty local page and explicit repairs
+retain the provider-first path. The provider work keeps the initiating history
+trace ID and its duration is reported separately from the local response.
 See ADR-HUB-517, ADR-HUB-536 and ADR-HUB-583-latest-history-delivery.

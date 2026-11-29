@@ -4062,13 +4062,17 @@ function enqueueTaskHistoryLoad(id, identity, {
               pending.traceId, { ...pending.identity,
                 requestTraceId: pending.terminalSnapshotTraceId || pending.snapshotTraceId,
                 clientAssetRevision: "hub333.history.1" });
+            const page = historyPageByTask.get(id);
+            const sourceRefreshId = sameIdentity(page?.identity, pending.identity) ? page.sourceRefreshId : undefined;
+            const refreshSource = pending.refreshSource || Boolean(sourceRefreshId);
             return control("task-history", {
               ...pending.identity,
               clientTraceId: pending.traceId,
               limit: 30,
               includeActive: true,
-              refreshSource: pending.refreshSource,
-              knownVersion: historyPageByTask.get(id)?.version ?? "",
+              refreshSource,
+              ...(refreshSource ? { preferLocalHistory: true, sourceRefreshId } : {}),
+              knownVersion: page?.version ?? "",
             }, { signal: controller?.signal });
           },
         ));
@@ -4121,6 +4125,9 @@ function enqueueTaskHistoryLoad(id, identity, {
           preparedHistory,
         });
         const paintedPage = historyPageByTask.get(id);
+        if (paintedPage && sameIdentity(paintedPage.identity, history)) {
+          paintedPage.sourceRefreshId = history.sourceRefreshId;
+        }
         commandTrace.afterPaint("ui-render", "history-page-paint", pending.queuedAt, pending.traceId,
           { ...pending.identity, clientAssetRevision: "hub333.history.1", count: history.items?.length ?? 0 },
           () => {

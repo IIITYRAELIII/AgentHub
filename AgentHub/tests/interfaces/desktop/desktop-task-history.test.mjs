@@ -2164,6 +2164,144 @@ test("desktop task history can await provider hydration for a completed image re
   }]);
 });
 
+test("latest history returns its local page while one exact source refresh is pending", async () => {
+  const provider = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const localTurn = { id: "durable-turn", completed: true, answer: "Local answer" };
+  let latest = localTurn;
+  let holdPage;
+  const reads = [];
+  const { desktopTaskHistory, calls } = fixture({
+    run: null,
+    readPage: async ([binding]) => {
+      const turn = latest;
+      reads.push(turn.answer);
+      await holdPage?.promise;
+      return { total: 1, start: 0, end: 1, items: [{ ...binding, turn }] };
+    },
+    refresh: async () => {
+      started.resolve();
+      await provider.promise;
+      latest = { ...localTurn, answer: "Refreshed answer" };
+      return { history: [latest] };
+    },
+  });
+  const request = { refreshSource: true, preferLocalHistory: true };
+  const first = desktopTaskHistory(request);
+  const boundary = await Promise.race([
+    first.then((page) => ({ page })),
+    started.promise.then(() => new Promise((resolve) => setImmediate(() => resolve({ page: null })))),
+  ]);
+  try {
+    assert.ok(boundary.page, "the local page must return before the provider is released");
+    assert.equal(boundary.page.items[0].answer, "Local answer");
+    assert.equal(boundary.page.sourceFresh, false);
+    assert.ok(boundary.page.sourceRefreshId);
+    await started.promise;
+    const unchanged = await desktopTaskHistory({
+      ...request, sourceRefreshId: boundary.page.sourceRefreshId, knownVersion: boundary.page.version,
+    });
+    assert.equal(unchanged.notModified, true);
+    assert.equal(calls.refreshes, 1);
+  } finally {
+    if (!boundary.page) provider.resolve();
+  }
+  holdPage = Promise.withResolvers();
+  const racingPage = desktopTaskHistory({
+    ...request, sourceRefreshId: boundary.page.sourceRefreshId,
+  });
+  provider.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  holdPage.resolve();
+  const raced = await racingPage;
+  assert.equal(raced.items[0].answer, "Local answer");
+  assert.equal(raced.sourceFresh, false);
+  assert.equal(raced.sourceRefreshId, boundary.page.sourceRefreshId);
+  const settled = await desktopTaskHistory({
+    ...request, sourceRefreshId: boundary.page.sourceRefreshId, knownVersion: boundary.page.version,
+  });
+  assert.equal(settled.sourceFresh, undefined);
+  assert.equal(settled.sourceRefreshId, undefined);
+  assert.equal(settled.items[0].answer, "Refreshed answer");
+  assert.equal(calls.refreshes, 1);
+  assert.deepEqual(reads, ["Local answer", "Local answer", "Local answer", "Refreshed answer"]);
+});
+
+test("a delayed latest history continuation reuses a newer result only for the same Thread", async () => {
+  const refreshes = [];
+  const latest = new Map();
+  const turn = (threadId) => ({
+    id: `turn-${threadId}`, completed: true, answer: latest.get(threadId) ?? "Local answer",
+  });
+  const entry = (threadId) => ({ streamId: "stream-1", provider: "codex", projectRoot: "D:/work", threadId });
+  const { desktopTaskHistory, state } = fixture({
+    run: null,
+    entries: [entry("thread-1")],
+    readPage: async ([binding]) => ({
+      total: 1, start: 0, end: 1, items: [{ ...binding, turn: turn(binding.threadId) }],
+    }),
+    refresh: async ({ threadId }) => {
+      refreshes.push(threadId);
+      latest.set(threadId, `Answer ${refreshes.length}`);
+      return { history: [turn(threadId)] };
+    },
+  });
+  const request = { streamId: "stream-1", threadId: "thread-1", refreshSource: true, preferLocalHistory: true };
+  const first = await desktopTaskHistory(request);
+  assert.ok(first.sourceRefreshId);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(refreshes, ["thread-1"]);
+
+  const newer = await desktopTaskHistory({ ...request, preferLocalHistory: false });
+  assert.equal(newer.items[0].answer, "Answer 2");
+  const delayed = await desktopTaskHistory({ ...request, sourceRefreshId: first.sourceRefreshId });
+  assert.equal(delayed.items[0].answer, "Answer 2");
+  assert.equal(delayed.sourceFresh, undefined);
+  assert.equal(delayed.sourceRefreshId, undefined);
+  assert.deepEqual(refreshes, ["thread-1", "thread-1"]);
+
+  state.entries = [entry("thread-2")];
+  const rotated = await desktopTaskHistory({ ...request, sourceRefreshId: first.sourceRefreshId });
+  assert.equal(rotated.threadId, "thread-2");
+  assert.equal(rotated.items[0].answer, "Local answer");
+  assert.equal(rotated.sourceFresh, false);
+  assert.ok(rotated.sourceRefreshId);
+  assert.notEqual(rotated.sourceRefreshId, first.sourceRefreshId);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(refreshes, ["thread-1", "thread-1", "thread-2"]);
+});
+
+test("latest history still awaits provider refresh for an empty local page", async () => {
+  const refresh = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let latest;
+  const reads = [];
+  const { desktopTaskHistory, calls } = fixture({
+    run: null,
+    readPage: async ([binding]) => {
+      const items = latest ? [{ ...binding, turn: latest }] : [];
+      reads.push(items.length);
+      return { total: items.length, start: 0, end: items.length, items };
+    },
+    refresh: async () => {
+      started.resolve();
+      await refresh.promise;
+      latest = { id: "provider-turn", completed: true, answer: "Provider answer" };
+      return { history: [latest] };
+    },
+  });
+  const page = desktopTaskHistory({ refreshSource: true, preferLocalHistory: true });
+  await started.promise;
+  assert.deepEqual(reads, [0]);
+  refresh.resolve();
+  const result = await page;
+  assert.equal(result.items[0].answer, "Provider answer");
+  assert.equal(result.sourceFresh, undefined);
+  assert.equal(result.sourceRefreshId, undefined);
+  assert.equal(calls.refreshes, 1);
+  assert.deepEqual(reads, [0, 1]);
+});
+
 test("desktop task history returns the preceding page for a supplied cursor", async () => {
   const { desktopTaskHistory, state } = fixture({
     run: null,
