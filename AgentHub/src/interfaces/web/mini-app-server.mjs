@@ -106,7 +106,7 @@ const MAX_CONTROL_REQUEST_BYTES = 512 * 1024;
 const MAX_MOBILE_UPDATE_BYTES = 100 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
-const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message", "open-turn"]);
+const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message", "open-turn", "open-task"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -1351,7 +1351,7 @@ export class MiniAppServer {
             ...authorization,
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
             ...(timing && TRACED_CONTROL_ACTIONS.has(action) && wireRequestId ? { traceWireId: wireRequestId } : {}),
-            ...(timing && (action === "task-history" || action === "open-turn") ? { historyTiming: timing } : {}),
+            ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
           },
         });
         json(response, 200, {

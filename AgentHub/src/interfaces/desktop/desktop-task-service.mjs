@@ -199,7 +199,9 @@ export class DesktopTaskService {
   }
 
   async openTask(params, context = null) {
-    const entry = await this.#resolveOpenEntry(params);
+    const timing = context?.historyTiming;
+    const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
+    const entry = await measure("open-task-binding", () => this.#resolveOpenEntry(params));
     const resolvedParams = {
       ...params,
       streamId: entry.streamId ?? null,
@@ -217,13 +219,13 @@ export class DesktopTaskService {
       maxAnswerChars: params.maxAnswerChars,
     };
     const [selectionResult, responseResult] = await Promise.allSettled([
-      this.dispatchCommand(
+      measure("open-task-selection", () => this.dispatchCommand(
         "task.select",
         { ...resolvedParams, [SELECTION_WITHOUT_SNAPSHOT]: true },
         context,
         { target: this.commandTaskTarget(resolvedParams) },
-      ),
-      this.#openHistoryOnlyResponse(historyParams, params),
+      )),
+      this.#openHistoryOnlyResponse(historyParams, params, {}, context),
     ]);
     if (selectionResult.status === "rejected") throw selectionResult.reason;
     if (responseResult.status === "rejected") throw responseResult.reason;

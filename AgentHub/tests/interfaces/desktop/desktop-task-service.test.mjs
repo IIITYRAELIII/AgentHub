@@ -459,14 +459,18 @@ test("Desktop task open overlaps exact history with selection and skips its sync
     return { selected: true };
   };
   service.dispatchCommand = async (_type, params, context) => service.select(params, context);
-  service.taskHistory = async () => {
+  const measured = [];
+  const historyTiming = { measure(stage, operation) { measured.push(stage); return operation(); } };
+  service.taskHistory = async (_params, context) => {
+    assert.equal(context.historyTiming, historyTiming);
     historyStarted = true;
     await history.promise;
     return { turns: [{ id: "turn-cached" }] };
   };
 
-  const pending = service.openTask({ streamId: "stream-1" });
+  const pending = service.openTask({ streamId: "stream-1" }, { historyTiming });
   await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(measured, ["open-task-binding", "open-task-selection"]);
   assert.equal(selectionStarted, true);
   assert.equal(historyStarted, true);
   assert.equal(snapshots, 0);

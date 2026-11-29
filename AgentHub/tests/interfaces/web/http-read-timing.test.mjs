@@ -79,6 +79,7 @@ test("authenticated control names body, snapshot build and actual HTTP delivery 
     handlers: {
       snapshot: async () => snapshot,
       "runtime-health": async () => { throw Object.assign(new Error("private diagnostic"), { statusCode: 409 }); },
+      "open-task": async (_params, context) => context.historyTiming.measure("open-task-selection", () => ({ selected: true })),
       "open-turn": async (_params, context) => context.historyTiming.measure("open-turn-selection", () => ({ selected: true })),
       "send-message": async () => ({ accepted: true }),
     },
@@ -93,6 +94,7 @@ test("authenticated control names body, snapshot build and actual HTTP delivery 
     for (const [action, traceId, status] of [
       ["snapshot", "fixture-snapshot", 200],
       ["open-turn", "fixture-turn", 200],
+      ["open-task", "fixture-task", 200],
       ["runtime-health", "fixture-health", 409],
       ["send-message", "fixture-send", 200],
     ]) {
