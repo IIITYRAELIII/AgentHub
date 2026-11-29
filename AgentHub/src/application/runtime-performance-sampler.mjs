@@ -8,7 +8,7 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
   setIntervalImpl = setInterval, clearIntervalImpl = clearInterval, intervalMs = 10_000,
   clock = Date.now, monotonicClock = () => performance.now() }) {
   let timer, previousTick;
-  function sample(window = {}) {
+  function sample(window = {}, tickMonotonicMs) {
     try {
       const diagnostics = readHealth()?.diagnostics ?? {};
       const metrics = {};
@@ -27,7 +27,8 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
       visit(diagnostics, "", 0);
       trace.recordBestEffort({ commandId: `runtime:${instanceId}`, stage: "runtime-health",
         transport: "runtime", outcome: "succeeded", metadata: { metrics, sampleIntervalMs: intervalMs, ...window } });
-      void cpuSample.start({ eventLoopDelayP95Ms: diagnostics.process?.eventLoopDelayP95Ms, ...window })?.catch?.(() => {});
+      void cpuSample.start({ eventLoopDelayP95Ms: diagnostics.process?.eventLoopDelayP95Ms,
+        ...window, tickMonotonicMs })?.catch?.(() => {});
       // Reuse the existing sampler/trace stage; no timer or new profiler.
       // Separate bounded frames preserve the original 64-metric frame intact.
       for (const owner of RUNTIME_WORKER_MEMORY_OWNERS) {
@@ -52,7 +53,7 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
       windowStartedAtMs: previous.atMs,
       windowEndedAtMs: tick.atMs,
       intervalOverrunMs: Math.max(0, tick.monotonicMs - previous.monotonicMs - intervalMs),
-    });
+    }, tick.monotonicMs);
   }
   return {
     start() {

@@ -348,6 +348,10 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
       ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, null],
       ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, "gzip", true],
       ["task-history", { tracePage: { turnId: "recent-turn", groupId: "reasoning:exact" } }, "gzip", false, "gzip, identity;q=0"],
+      ["open-task", {}, null],
+      ["open-turn", {}, null],
+      ["open-turn", {}, "gzip", true],
+      ["open-turn", {}, "gzip", false, "gzip, identity;q=0"],
       ["snapshot", { compactSnapshot: true }, null],
       ["snapshot", {}, "gzip"],
     ]) {
@@ -379,9 +383,8 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
   } finally { await server.close(); }
 });
 
-test("a forwarded exact quote keeps waiting for its selected gzip response", async () => {
-  let compressionStarted;
-  const compressed = new Promise(resolve => { compressionStarted = resolve; });
+test("a forwarded answer open can finish before gzip while an exact quote still waits", async () => {
+  let compression = Promise.withResolvers();
   const nativeGzip = zlib.gzip;
   let releaseCompression;
   zlib.gzip = (body, done) => {
@@ -389,7 +392,7 @@ test("a forwarded exact quote keeps waiting for its selected gzip response", asy
       releaseCompression = null;
       done(null, zlib.gzipSync(body));
     };
-    compressionStarted();
+    compression.resolve();
   };
   syncBuiltinESMExports();
   let HeldGzipMiniAppServer;
@@ -408,15 +411,16 @@ test("a forwarded exact quote keeps waiting for its selected gzip response", asy
     controlHandler: async () => result });
   try {
     const { url } = await server.start();
-    let receivedHeaders = false;
-    const response = fetch(url + "api/control", {
+    const forward = (action, params) => fetch(url + "api/control", {
       method: "POST",
       headers: { Authorization: "device forwarded-fixture", "X-Forwarded-For": "192.0.2.1",
         "Content-Type": "application/json", "Accept-Encoding": "gzip" },
-      body: JSON.stringify({ action: "task-history",
-        params: { tracePage: { turnId: "exact-turn", groupId: "reasoning:exact" } } }),
-    }).then(reply => { receivedHeaders = true; return reply; });
-    await Promise.race([compressed, response.then(() => assert.fail("forwarded request skipped gzip"))]);
+      body: JSON.stringify({ action, params }),
+    });
+    let receivedHeaders = false;
+    const response = forward("task-history", { tracePage: { turnId: "exact-turn", groupId: "reasoning:exact" } })
+      .then(reply => { receivedHeaders = true; return reply; });
+    await Promise.race([compression.promise, response.then(() => assert.fail("forwarded request skipped gzip"))]);
     await delay(350);
     assert.equal(receivedHeaders, false, "forwarded request fell back to identity while gzip was pending");
     releaseCompression();
@@ -424,6 +428,18 @@ test("a forwarded exact quote keeps waiting for its selected gzip response", asy
     assert.equal(reply.status, 200);
     assert.equal(reply.headers.get("content-encoding"), "gzip");
     assert.deepEqual((await reply.json()).result, result);
+
+    compression = Promise.withResolvers();
+    const open = forward("open-turn", { turnId: "exact-turn" });
+    await compression.promise;
+    const deadline = new AbortController();
+    try {
+      const opened = await Promise.race([open, delay(1500, null, { signal: deadline.signal })
+        .then(() => assert.fail("answer open waited for the held gzip callback"))]);
+      assert.equal(opened.status, 200);
+      assert.equal(opened.headers.get("content-encoding"), null);
+      assert.deepEqual((await opened.json()).result, result);
+    } finally { deadline.abort(); }
   } finally {
     releaseCompression?.();
     await server.close();

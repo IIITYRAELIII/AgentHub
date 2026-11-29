@@ -407,10 +407,12 @@ active/idle deltas over an asynchronous span describe the shared window, not
 exclusive CPU attribution to that request. Synchronous encode deltas cover that
 specific operation. No pre-callback network queue duration is invented.
 
-The existing runtime health sampling tick may take one internal CPU sample per
-process when its measured event-loop p95 reaches two seconds or that tick runs
-at least two seconds late. The tick records its wall-clock window and monotonic
-overrun. A profile started by a late tick covers the following interval and
+The existing runtime health sampling tick may take its first internal CPU sample
+when its measured event-loop p95 reaches two seconds or that tick runs at least
+two seconds late. Afterward, only a new tick at least two seconds late can
+start another sample, once sixty monotonic seconds have passed since the prior
+sample settled. There is at most one active sample. The tick records its wall
+window and monotonic overrun. A profile started by a late tick covers the following interval and
 cannot identify what ran during the preceding stall. It opens no TCP debugger
 endpoint and executes no debugger evaluation. Sampling targets fifteen seconds
 at a ten-millisecond interval. A delayed stop callback is reported as
@@ -418,7 +420,10 @@ timer overrun rather than a hard deadline. Shutdown stops and drains that sample
 before closing the existing trace worker. Only twenty bounded code-location
 stacks and counters are retained through that worker; raw profiles, source text,
 values, absolute paths and unknown external function names are discarded.
-Failure is diagnostic-only and does not retry or change application outcomes.
+Sample spans share the runtime instance and use a distinct operation span ID
+per sample. Correlate its window with existing HTTP trace IDs and Test receipts
+for that runtime. Failure is diagnostic-only. A later qualifying tick may take
+a new sample after cooldown. See ADR-HUB-583-repeat-runtime-cpu-sample.
 This temporary owning-operator diagnostic is removable once the common runtime
 stall is localized and its corrected production path has verified AFTER evidence;
 it is not itself a latency fix or a new event-loop monitor.
@@ -1417,15 +1422,17 @@ phases. The browser measures request-to-headers, body transfer and JSON
 parsing separately when its resource timing includes the matching HTTP
 request. Node response finish describes handoff to the OS, and a gzip callback
 interval can include native-worker queue and event-loop scheduling. Neither
-is exclusive network time. A cold chat page requests up to 30 turns. The
+is exclusive network time. When a fitted history page can carry the complete
+requested or newest final, trimming optional activity detail and older turns
+takes precedence over shortening that final. A cold chat page requests up to 30 turns. The
 first page on loopback uses identity encoding when accepted. Remote first pages
 up to 128 KiB can also bypass the shared gzip pool. Older pages and trace
 archive pages retain negotiated compression. An exact trace group uses
 identity on loopback when accepted. A forwarded exact trace group uses the
 regular compression path and has no 250 ms fallback once gzip is submitted.
-A latest history read, including a
-background refresh, and an interactive compact snapshot send their
-JSON directly on loopback when identity is accepted. These requests prefer
+A latest history read, including a background refresh, a bounded chat or
+focused-turn open, and an interactive compact snapshot send their JSON
+directly on loopback when identity is accepted. These requests prefer
 gzip remotely and can send the same identity body if the compression
 callback is still pending after 250 ms. The compression slot remains held
 until its callback returns, and a late callback cannot write a second
