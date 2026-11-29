@@ -16,7 +16,7 @@ import tempfile
 from threading import Event
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[2] / "distribution/install_release.py"
 spec = importlib.util.spec_from_file_location("installer", SOURCE)
@@ -196,6 +196,27 @@ class AutonomousInstallerTests(unittest.TestCase):
             installer.wait_for_current_turns(lambda: (_ for _ in []).throw(OSError('endpoint unavailable')),
                                              'same-update',process)
 
+    def test_open_wait_uses_atomic_claim_and_rechecks_a_concurrent_admission(self):
+        process = dict(pid=123, instanceId="original-instance", releaseId="old")
+
+        def health(*, closed=False, pending=False, count=0, protocol=2):
+            return dict(live=True, ready=True, process=process, installerCutover=dict(
+                protocol=1, waitAdmissionProtocol=protocol, operationId="same-update",
+                revision=2 if closed else 1, mode="wait", admissionClosed=closed,
+                activeCount=count, unknownCount=0, pendingAdmission=pending))
+
+        samples = iter([health(count=1), health(), health()])
+        claims = iter([health(pending=True), health(closed=True)])
+        observed, waits = [], []
+        result = installer.wait_for_current_turns(lambda: next(samples), "same-update", process,
+            record=observed.append, delay=waits.append, claim=lambda: next(claims))
+        self.assertEqual(waits, [1, 1])
+        self.assertEqual(result["revision"], 2)
+        self.assertEqual([row["admissionClosed"] for row in observed], [False, False, False, False, True])
+        with self.assertRaisesRegex(RuntimeError, "identity/admission"):
+            installer.wait_for_current_turns(health, "same-update", process,
+                claim=lambda: health(closed=True, protocol=1), delay=lambda _: self.fail("must refuse"))
+
     def test_actual_entrypoint_retains_each_selected_mode_before_independent_dispatch(self):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp); root=base/'hub'; (root/'data').mkdir(parents=True); scratch=base/'scratch'
@@ -225,6 +246,13 @@ class AutonomousInstallerTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'Real authenticated IPC/SQLite/native old-layout fixture')
     def test_wait_original_authenticated_drain_then_native_stop_old_layout(self):
+        self._wait_original_authenticated_drain_then_native_stop(atomic_wait=False)
+
+    @unittest.skipUnless(shutil.which('node'), 'Windows junction fixture')
+    def test_open_wait_claims_idle_on_the_authenticated_runtime_before_native_stop(self):
+        self._wait_original_authenticated_drain_then_native_stop(atomic_wait=True)
+
+    def _wait_original_authenticated_drain_then_native_stop(self, *, atomic_wait):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp); root=base/'old-hub'; (root/'data').mkdir(parents=True)
             (root/'data/history-marker').write_text('retained history and input',encoding='utf-8')
@@ -242,7 +270,7 @@ class AutonomousInstallerTests(unittest.TestCase):
 const root=process.argv[2]; const urls=JSON.parse(process.argv[3]);
 const {DesktopControlServer}=await import(urls['src/infrastructure/process/desktop-control.mjs']);
 const {MaintenanceOperationStore}=await import(urls['src/infrastructure/persistence/maintenance-operation-store.mjs']);
-const {installerCutoverOperation,installerCutoverSnapshot}=await import(urls['src/application/installer-cutover.mjs']);
+const {claimInstallerWaitCutover,installerAdmissionClosed,installerCutoverOperation,installerCutoverSnapshot}=await import(urls['src/application/installer-cutover.mjs']);
 const {RunCoordinator}=await import(urls['src/application/run-coordinator.mjs']);
 const store=new MaintenanceOperationStore({dataDir:root+'/data'});
 store.create({operationId:'fixture-schema',kind:'restart',streamId:'fixture',threadId:'fixture',status:'succeeded'});
@@ -251,15 +279,19 @@ let launches=0;
 const coordinator=new RunCoordinator({taskRuns:{forTask:()=>run},providers:{call:async()=>{run.status='completed';}},
  externalActivity:async()=>({state:'inactive'}),repositoryConflict:async()=>null,
  beginRun:async()=>{launches++;throw Error('new provider execution');},rollbackAdmission:async()=>{},launchTurn:async()=>{launches++;},
- isRuntimeStopping:()=>Boolean(installerCutoverOperation(store,root+'/data')),
+ isRuntimeStopping:()=>installerAdmissionClosed(installerCutoverOperation(store,root+'/data')),
  deferInput:async()=>({id:'same-queued',item:{id:'same-queued'}})});
+const observe=()=>({live:true,ready:true,process:{pid:process.pid,instanceId:'fixture-native',releaseId:'legacy'},
+ installerCutover:installerCutoverSnapshot({operation:installerCutoverOperation(store,root+'/data'),runs:[run],
+ pendingAdmission:coordinator.hasPendingAdmission(()=>true)}),launches});
 const server=new DesktopControlServer({runtimeRoot:root,protectSecret:async()=>{},handler:async request=>{
  if(request.action==='fixture-complete'){await coordinator.completeManaged(run,{});return {completed:true};}
  if(request.action==='fixture-input')return coordinator.submitClientInput({input:'retained input',target:run,clientUserMessageId:'same-input'});
- if(request.action!=='runtime-health')throw Error('fixture action');
- return {live:true,ready:true,process:{pid:process.pid,instanceId:'fixture-native',releaseId:'legacy'},
- installerCutover:installerCutoverSnapshot({operation:installerCutoverOperation(store,root+'/data'),runs:[run],
- pendingAdmission:coordinator.hasPendingAdmission(()=>true)}),launches};}});
+ if(request.action==='runtime-health')return observe();
+ if(request.action==='installer-wait-cutover' && request.context.source==='desktop-control')
+   return claimInstallerWaitCutover({store,dataDir:root+'/data',observe,isStopping:()=>false},request.params);
+ throw Error('fixture action');
+}});
 await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
 """
             entry=root/'bot.mjs'; entry.write_text(code,encoding='utf-8')
@@ -283,20 +315,34 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                 observed_process=next(row for row in installer.process_snapshot() if row['ProcessId']==child.pid)
                 _,admission_root=installer.previous_runtime_roots(root,'legacy',installer.node_entrypoint(observed_process))
                 self.assertEqual(admission_root,alias)
-                original=call('create',dict(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root),mode='wait'))
+                binding=dict(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root),mode='wait')
+                if atomic_wait:
+                    binding['waitAdmissionProtocol']=2
+                original=call('create',binding)
                 self.assertEqual(original['phase'],'installer-waiting')
                 def control(action):
                     script='import{callDesktopControl}from '+json.dumps(imports['src/infrastructure/process/desktop-control.mjs'])+";console.log(JSON.stringify(await callDesktopControl(process.argv[1],{},{runtimeRoot:process.argv[2]})));"
                     result=subprocess.run(['node','--input-type=module','-e',script,action,str(root)],
                         capture_output=True,encoding='utf-8',timeout=10,creationflags=0x08000000)
                     self.assertEqual(result.returncode,0,result.stderr); return json.loads(result.stdout)
-                queued=control('fixture-input'); self.assertTrue(queued['queued'])
                 states=[]
+                close=lambda:call('wait-close',dict(process=initial['process'],oldProcesses=[{},dict(pid=child.pid)]))
+                if atomic_wait:
+                    busy=close()['installerCutover']
+                    self.assertEqual(busy['activeCount'],1)
+                    self.assertFalse(busy['admissionClosed'])
+                else:
+                    queued=control('fixture-input'); self.assertTrue(queued['queued'])
                 settled=installer.wait_for_current_turns(lambda:call('wait-probe'),'same-install',initial['process'],
-                    record=states.append,delay=lambda _:control('fixture-complete'))
-                self.assertEqual([s['activeCount'] for s in states],[1,0]); self.assertIsNone(child.poll())
+                    record=states.append,delay=lambda _:control('fixture-complete'),claim=close if atomic_wait else None)
+                self.assertEqual([s['activeCount'] for s in states],[1,0,0] if atomic_wait else [1,0])
+                self.assertIsNone(child.poll())
                 self.assertEqual(call('wait-probe')['launches'],0)
-                call('wait-complete',dict(state=settled,process=initial['process']))
+                if atomic_wait:
+                    self.assertEqual(close()['installerCutover']['revision'],settled['revision'])
+                    self.assertTrue(control('fixture-input')['queued'])
+                else:
+                    call('wait-complete',dict(state=settled,process=initial['process']))
                 stopped=installer.stop_selected(root); child.wait(timeout=10)
                 self.assertIn(child.pid,[p['pid'] for p in stopped])
                 self.assertEqual((root/'data/history-marker').read_text(encoding='utf-8'),'retained history and input')
@@ -1101,8 +1147,15 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             installer.selected_runtime_job_scope(base, node_handle)
 
     def test_scoped_stop_refusal_cannot_retire_or_replace_a_changed_host_during_recovery(self):
-        for mode in ("force", "wait"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+        for mode, atomic_wait, change_after_attempt, trace_failure in (
+            ("force", False, False, None), ("wait", False, False, None),
+            ("wait", True, False, None), ("wait", True, True, None),
+            ("wait", True, False, "native"), ("wait", True, True, "native"),
+            ("wait", True, False, "settlement"),
+        ):
+            with self.subTest(mode=mode, atomic_wait=atomic_wait, change_after_attempt=change_after_attempt,
+                              trace_failure=trace_failure), \
+                    tempfile.TemporaryDirectory() as temp:
                 base = Path(temp).resolve()
                 root, cache = base/"hub", base/"cache"
                 root.mkdir()
@@ -1121,8 +1174,11 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 (cache/"verified").mkdir()
                 (cache/"verified/package-manifest.json").touch()
                 calls = []
+                process = dict(pid=node["pid"], releaseId=previous["releaseId"], instanceId="same-runtime")
+                claimed = False
 
                 def owner(args, **options):
+                    nonlocal claimed
                     if args[1] == "-e":
                         return subprocess.CompletedProcess(args, 0, "", "")
                     action = args[5]
@@ -1131,16 +1187,29 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         value = installer._read_record(Path(args[6]))
                         result = dict(metadata=dict(autonomousInstaller=value))
                     else:
+                        if action == "wait-close": claimed = True
                         result = {
                             "previous": previous,
                             "codex-preflight": dict(status="eligible"),
-                            "wait-probe": dict(live=True, ready=True, installerCutover=dict(protocol=1), process=node),
+                            "wait-probe": dict(live=True, ready=True, installerCutover=dict(
+                                protocol=1, waitAdmissionProtocol=2 if atomic_wait else 1,
+                                operationId="same-original", mode="wait", admissionClosed=claimed or not atomic_wait,
+                                activeCount=0, unknownCount=0, pendingAdmission=False), process=process),
+                            "wait-close": dict(live=True, ready=True, installerCutover=dict(
+                                protocol=1, waitAdmissionProtocol=2, operationId="same-original", mode="wait",
+                                admissionClosed=True, activeCount=0, unknownCount=0, pendingAdmission=False),
+                                process=process),
                             "wait-complete": {},
+                            "wait-failed": {},
+                            "wait-wake": {},
                             "unknown": {},
                         }[action]
                     return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
 
                 new_host = dict(ProcessId=202, ParentProcessId=33, Created="2000", ExecutablePath=image)
+                old_host = dict(ProcessId=host["pid"], ParentProcessId=33, Created=host["created"],
+                                ExecutablePath=image)
+                snapshots = [[old_host], [old_host], [new_host]] if change_after_attempt else [[new_host]]
                 with ExitStack() as mocks:
                     for name, kwargs in {
                         "verified_worker_scope": dict(return_value=dict(pid=os.getpid(), outsideAllJobs=False,
@@ -1148,22 +1217,51 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         "selected_runtime_job_scope": dict(return_value=retired_scope),
                         "read_update_original": dict(return_value=None),
                         "ready_process_proof": dict(return_value=([host, node], (root, root))),
-                        "wait_for_current_turns": dict(return_value=dict(activeCount=0)),
-                        "process_snapshot": dict(return_value=[new_host]),
+                        "process_snapshot": dict(side_effect=snapshots),
                         "extract_verified": dict(return_value=dict(releaseId="new")),
                     }.items():
                         mocks.enter_context(patch.object(installer, name, **kwargs))
+                    if trace_failure:
+                        open_path = Path.open
+
+                        def open_with_failed_timing(path, *args, **kwargs):
+                            if path.name == "stop-timing.jsonl" and args == ("a",) and (
+                                trace_failure == "native" and installer.process_snapshot.called
+                                or trace_failure == "settlement" and "wait-failed" in calls
+                            ):
+                                raise PermissionError("Injected stop timing write failure")
+                            return open_path(path, *args, **kwargs)
+
+                        mocks.enter_context(patch.object(Path, "open", open_with_failed_timing))
                     mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=owner))
                     launch = mocks.enter_context(patch.object(installer.subprocess, "Popen"))
                     stop = mocks.enter_context(patch.object(installer, "stop_selected", wraps=installer.stop_selected))
+                    terminate = mocks.enter_context(patch.object(installer, "terminate_retained"))
+                    if change_after_attempt:
+                        kernel = Mock(GetCurrentProcess=Mock(return_value=1), OpenProcess=Mock(return_value=2),
+                                      WaitForSingleObject=Mock(return_value=0))
+                        mocks.enter_context(patch.object(installer, "native_api", return_value=(None, None, kernel)))
+                        mocks.enter_context(patch.object(installer, "process_exited", return_value=False))
+                        mocks.enter_context(patch.object(installer, "process_birth", return_value=host["created"]))
+                        mocks.enter_context(patch.object(installer, "process_identity",
+                            return_value=dict(created=host["created"], image=image)))
                     with self.assertRaisesRegex(installer.RetirementScopeChanged, "Host changed"):
                         installer.autonomous_worker(request)
                     stop.assert_called_once()
                     self.assertEqual(stop.call_args.kwargs["expected_host"], host)
                     launch.assert_not_called()
-                self.assertEqual(calls, ["previous","create","codex-preflight","unknown"] if mode == "force"
-                                 else ["previous","wait-probe","create","codex-preflight","wait-complete","unknown"])
-                self.assertTrue((cache/"failure.json").exists())
+                    self.assertEqual(terminate.call_count, int(change_after_attempt))
+                prefix = ["previous","create","codex-preflight"] if mode == "force" else [
+                    "previous","wait-probe","create","codex-preflight","wait-probe",
+                    "wait-close" if atomic_wait else "wait-complete",
+                ]
+                pre_stop_refusal = atomic_wait and not change_after_attempt
+                self.assertEqual(calls, prefix + (["wait-failed", "wait-wake"] if pre_stop_refusal else ["unknown"]))
+                self.assertEqual(installer._read_record(cache/"failure.json")["effectsAdmitted"], not pre_stop_refusal)
+                samples = [json.loads(line) for line in (cache/"stop-timing.jsonl").read_text(encoding="utf-8").splitlines()]
+                retirement = [sample for sample in samples if sample["stage"] == "stop-selected"]
+                self.assertEqual([sample["nativeStopAttempted"] for sample in retirement],
+                                 [] if trace_failure == "native" else [change_after_attempt])
 
     def test_recovery_refuses_a_launch_address_for_a_host_discovered_only_at_retirement(self):
         with tempfile.TemporaryDirectory() as temp:

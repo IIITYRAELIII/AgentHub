@@ -10,7 +10,8 @@ import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { retryAgentHubStartup } from "../application/agent-hub-startup-coordinator.mjs";
 import { StreamMessagePinService } from "../application/stream-message-pin-service.mjs";
 import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-directory-picker-service.mjs";
-import { installerCutoverOperation, installerCutoverSnapshot } from "../application/installer-cutover.mjs";
+import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
+  installerCutoverSnapshot, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 import { readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 
@@ -84,6 +85,7 @@ export function createDesktopShellComposition({
     updateDeferredDesktopReceipt,
     updateDeferredMessage,
     scheduleNextDeferredInput,
+    wakeDeferredInputs,
     startTurn,
     launchTurn,
     runTaskTitle,
@@ -515,6 +517,23 @@ export function createDesktopShellComposition({
   });
 
   const desktopActions = desktopCommands.desktopSnapshotActions;
+  const readInstallerOperation = () => installerCutoverOperation(maintenanceOperations, config.dataDir);
+  const runtimeHealth = () => ({
+    ...agentHubRuntimeHealth.snapshot(),
+    installerCutover: installerCutoverSnapshot({
+      operation: readInstallerOperation(),
+      runs: taskRuns.values().filter(taskRunIsActive),
+      pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
+      maintenanceCount: streamMaintenance.activeCount(),
+    }),
+    ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
+      ? { packageHandoff: { protocol: 1 } } : {}),
+    process: {
+      pid: process.pid,
+      instanceId: String(server.instanceId ?? ""),
+      releaseId: String(server.releaseId ?? ""),
+    },
+  });
   const desktopRunRouter = createDesktopRunRouterWiring({
     config,
     constants: { maxDeferredInputs, taskExecutionOwners },
@@ -568,7 +587,7 @@ export function createDesktopShellComposition({
       isMaintenanceActive: (target) => streamContextMaintenance.isActive(target),
       isManagedMaintenanceActive: (target) => streamContextMaintenance.isManagedActive(target),
       isRuntimeStopping: () => hostState.stopping
-        || Boolean(installerCutoverOperation(maintenanceOperations, config.dataDir)),
+        || installerAdmissionClosed(readInstallerOperation()),
       scheduleDeferred: scheduleQueuedInput,
       setProgressStage: (...args) => taskProgress.setStage(...args),
       noteRunActivity: (...args) => taskProgress.noteActivity(...args),
@@ -620,22 +639,14 @@ export function createDesktopShellComposition({
         refreshed: await models.refreshCodexModels(),
         snapshot: await desktopReadSystem.desktopSnapshot(),
       }),
-      runtimeHealth: () => ({
-        ...agentHubRuntimeHealth.snapshot(),
-        installerCutover: installerCutoverSnapshot({
-          operation: installerCutoverOperation(maintenanceOperations, config.dataDir),
-          runs: taskRuns.values().filter(taskRunIsActive),
-          pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
-          maintenanceCount: streamMaintenance.activeCount(),
-        }),
-        ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
-          ? { packageHandoff: { protocol: 1 } } : {}),
-        process: {
-          pid: process.pid,
-          instanceId: String(server.instanceId ?? ""),
-          releaseId: String(server.releaseId ?? ""),
-        },
-      }),
+      runtimeHealth,
+      claimInstallerWaitCutover: params => claimInstallerWaitCutover({
+        store: maintenanceOperations, dataDir: config.dataDir, observe: runtimeHealth,
+        isStopping: () => hostState.stopping || !desktopRunCoordinator,
+      }, params),
+      wakeRefusedInstallerWait: ({ operationId }) => wakeRefusedInstallerWait({
+        store: maintenanceOperations, dataDir: config.dataDir, wake: wakeDeferredInputs,
+      }, operationId),
       retryStartup: retryAgentHubStartup,
       taskHistory: desktopReadSystem.desktopTaskHistory,
       rateLimitHistory: desktopReadSystem.desktopRateLimitHistory,

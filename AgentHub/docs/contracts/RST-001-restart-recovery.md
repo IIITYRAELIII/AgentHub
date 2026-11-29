@@ -257,8 +257,13 @@ cooperative admission budget. Restart recovers that child through the existing
 store; release drift requires a new preview on that SAME unadmitted identity.
 An admitted or uncertain effect still follows original-owner reconciliation.
 A lost reply remains with the SAME original child and is reconciled, never replayed as a
-new delete. Unknown resources do not starve every other owner. Shutdown stops new
-admission and drains the actual effect before closing stores or releasing the
+new delete. Unknown resources do not starve every other owner. A manual restart
+checks the current storage-retention pass before entering cutover. If a pass is
+still active, the original restart settles as a pre-cutover failure, input stays
+open, and the pass keeps its lease and original intent. The restart trace
+identifies the phase that was in progress without recording its binding or paths.
+Once cutover starts, storage retention cannot start another pass. Shutdown stops
+new admission and drains the actual effect before closing stores or releasing the
 instance lock; a timeout does not prove the child stopped. Policy v1 owns
 redundant completed/published native merge transports. Policy v2 adds only
 explicitly retired runtime bodies with exact current-pointer custody, fresh
@@ -896,13 +901,19 @@ worker dispatch. There is no version-specific wrapper or implicit wait-to-force
 transition. Without an explicit CLI mode an interactive entry offers both
 buttons; cancellation and noninteractive missing choice admit no dispatch.
 
-Wait requires a live authenticated selected runtime with the fenced-drain
-protocol. Its original closes new provider admission, while the same existing
-run owner accounts for current runs and in-flight admissions. The worker waits
-for exact-process, same-original positive idle. Unknown activity, changed
-identity or unavailable protocol refuses before native retirement; this refusal
-does not restore or stop the old Hub. Old versions lacking fenced drain retain
-the separately explicit force option. They are not reported as safely drained.
+Wait requires a live authenticated selected runtime with fenced drain. With
+wait admission protocol 2, the waiting original leaves normal user admission
+open. The selected runtime claims cutover through authenticated Desktop IPC:
+the existing run owner checks current runs, maintenance and in-flight
+admissions and commits the same original's stopping phase in one synchronous
+idle decision. An earlier admission keeps the original waiting. Admission
+after the fence uses the existing durable queue and original message identity.
+A pre-stop refusal settles the same original, reopens admission and wakes that
+queue. Protocol 1 originals keep their original fenced wait behavior so an
+older installer and a newer runtime can still interoperate. Unknown activity,
+changed identity or unavailable fenced drain refuses before native retirement,
+preserving the live old Hub. Explicit force is still a separate choice.
+See ADR-HUB-464-wait-admission.
 If the verified old Host uses a junction to the selected installation, wait
 uses the running Hub's config-based admission key. The physical installation
 and data directory must match before registration and again before retirement.

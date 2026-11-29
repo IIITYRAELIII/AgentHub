@@ -36,6 +36,7 @@ export class RuntimeRestartController {
     stopTimers,
     stopMedia,
     resumeAfterAbort = () => {},
+    checkManualCutover = () => {},
     launchReplacement,
     recoverPrevious,
     abortRestart,
@@ -58,27 +59,30 @@ export class RuntimeRestartController {
       getRequest, updateOffset, hasBlockingWork, setWaiting, updateMessage, saveState,
       resources, beginStopping, stopTimers, stopMedia, resumeAfterAbort, launchReplacement,
       recoverPrevious, abortRestart, finishSuccessfulReplacement, isStopping, logger,
-      captureException, measure, packageHandoff,
+      captureException, measure, packageHandoff, checkManualCutover,
     });
   }
 
-  perform() {
-    if (!this.#inFlight) {
-      // Publish the actual controller's join before entering its synchronous
-      // work too. Direct polling and service callers share this same owner.
-      const completion = Promise.withResolvers();
-      this.#inFlight = completion.promise;
-      this.#perform().then(
-        result => { this.#inFlight = null; completion.resolve(result); },
-        error => { this.#inFlight = null; completion.reject(error); },
-      );
-      return completion.promise;
+  perform(operationId = this.getRequest()?.operationId) {
+    const request = this.getRequest();
+    if (request?.operationId !== operationId) return Promise.resolve({ status: "ignored" });
+    if (this.#inFlight) {
+      const active = this.#inFlight;
+      if (active.operationId === operationId) return active.promise;
+      const performNext = () => this.perform(operationId);
+      return active.promise.then(performNext, performNext);
     }
-    return this.#inFlight;
+    // Publish the join before entering the synchronous part of the controller.
+    const completion = Promise.withResolvers();
+    this.#inFlight = { operationId, promise: completion.promise };
+    this.#perform(request).then(
+      result => { this.#inFlight = null; completion.resolve(result); },
+      error => { this.#inFlight = null; completion.reject(error); },
+    );
+    return completion.promise;
   }
 
-  async #perform() {
-    const request = this.getRequest();
+  async #perform(request) {
     const measure = (stage, action) => this.measure(request?.operationId, stage, action);
     if (this.isStopping() || !request) return { status: "ignored" };
     if (this.updateOffset() < Number(request.minimumUpdateOffset ?? 0)) {
@@ -88,7 +92,7 @@ export class RuntimeRestartController {
       try {
         if (await this.setWaiting(true) === false) return { status: "ignored" };
       } catch (error) {
-        return this.#abort(error, "waiting", false);
+        return this.#abort(error, "waiting", false, request);
       }
       return { status: "waiting-for-work" };
     }
@@ -107,13 +111,22 @@ export class RuntimeRestartController {
         return this.#abort(error, "package-backup-preflight", false, request);
       }
     }
+    if (!request.metadata?.packageHandoff) {
+      try {
+        // The check and stopping fence share one synchronous turn. A refusal
+        // here precedes every shutdown effect and leaves input admission open.
+        this.checkManualCutover(request.operationId);
+      } catch (error) {
+        return this.#abort(error, "storage-retention", false, request, { recoverResources: false });
+      }
+    }
     if (!this.beginStopping()) return { status: "ignored" };
     try {
       if (await this.setWaiting(false) === false) {
         throw new Error("Restart operation no longer permits cutover");
       }
     } catch (error) {
-      return this.#abort(error, "cutover-state", false);
+      return this.#abort(error, "cutover-state", false, request);
     }
     await this.updateMessage("🔄 Перезапускаю Agent Hub…").catch(() => {});
     try {
@@ -124,7 +137,7 @@ export class RuntimeRestartController {
       if (failed(quiesce)) throw lifecycleFailure("quiesce", quiesce);
     } catch (error) {
       if (timedOut(error)) return this.#halt(error, error?.phase ?? "quiesce");
-      return this.#abort(error, error?.phase ?? "quiesce", false);
+      return this.#abort(error, error?.phase ?? "quiesce", false, request);
     }
 
     this.stopTimers();
@@ -135,7 +148,7 @@ export class RuntimeRestartController {
       if (failed(drain)) throw lifecycleFailure("drain", drain);
     } catch (error) {
       if (timedOut(error)) return this.#halt(error, error?.phase ?? "prepare");
-      return this.#abort(error, error?.phase ?? "prepare", true);
+      return this.#abort(error, error?.phase ?? "prepare", true, request);
     }
 
     if (request.metadata?.packageHandoff) {
@@ -175,7 +188,7 @@ export class RuntimeRestartController {
       lockReleased = true;
     } catch (error) {
       if (timedOut(error)) return this.#halt(error, error?.phase ?? "close");
-      return this.#recover(error, error?.phase ?? "close", { lockReleased });
+      return this.#recover(error, error?.phase ?? "close", { lockReleased, request });
     }
 
     try {
@@ -188,7 +201,7 @@ export class RuntimeRestartController {
       if (error?.replacementCleanup?.confirmed === false) {
         return this.#halt(error, "launch cleanup");
       }
-      return this.#recover(error, "launch", { lockReleased: true });
+      return this.#recover(error, "launch", { lockReleased: true, request });
     }
 
     await this.resources.finalize({ label: "Restart finalize failed" });
@@ -196,31 +209,33 @@ export class RuntimeRestartController {
     return { status: "replaced" };
   }
 
-  async #abort(error, phase, resumeRuntime, packageRequest = null) {
+  async #abort(error, phase, resumeRuntime, request, { recoverResources = true } = {}) {
     this.#capture(error, phase);
     this.logger.error("Cannot prepare runtime restart:", error.message);
     let abortError = null;
     let restartStateSettled = false;
     try {
-      await this.abortRestart(error, packageRequest ? {
+      await this.abortRestart(error, phase === "package-backup-preflight" ? {
         packagePreStopFailure: { schema: 1, phase,
-          bindingSha256: packageRequest.metadata.packageHandoff.sha256,
-          attempt: packageRequest.metadata.packageAttempt ?? 1 },
-      } : undefined);
+          bindingSha256: request.metadata.packageHandoff.sha256,
+          attempt: request.metadata.packageAttempt ?? 1 },
+      } : undefined, request);
       restartStateSettled = true;
     } catch (recoveryError) {
       this.#capture(recoveryError, "abort-state");
       abortError = recoveryError;
       this.logger.error("Cannot persist aborted restart state:", recoveryError.message);
     }
-    try {
-      if (resumeRuntime) await this.resumeAfterAbort();
-      const recover = await this.resources.recover({ label: "Restart polling recovery failed" });
-      if (failed(recover)) throw lifecycleFailure("recover", recover);
-    } catch (recoveryError) {
-      this.#capture(recoveryError, "abort-recovery");
-      abortError ??= recoveryError;
-      this.logger.error("Cannot resume aborted restart:", recoveryError.message);
+    if (recoverResources) {
+      try {
+        if (resumeRuntime) await this.resumeAfterAbort();
+        const recover = await this.resources.recover({ label: "Restart polling recovery failed" });
+        if (failed(recover)) throw lifecycleFailure("recover", recover);
+      } catch (recoveryError) {
+        this.#capture(recoveryError, "abort-recovery");
+        abortError ??= recoveryError;
+        this.logger.error("Cannot resume aborted restart:", recoveryError.message);
+      }
     }
     return { status: "aborted", phase, error, restartStateSettled, ...(abortError ? { abortError } : {}) };
   }
@@ -231,11 +246,11 @@ export class RuntimeRestartController {
     return { status: "failed", phase, error };
   }
 
-  async #recover(error, phase, { lockReleased }) {
+  async #recover(error, phase, { lockReleased, request }) {
     this.#capture(error, phase);
     this.logger.error(`Cannot complete runtime restart ${phase}:`, error.message);
     try {
-      await this.recoverPrevious(error, { lockReleased });
+      await this.recoverPrevious(error, { lockReleased, request });
       const recover = await this.resources.recover({ label: "Restart polling recovery failed" });
       if (failed(recover)) throw lifecycleFailure("recover", recover);
       return { status: "recovered", phase, error, restartStateSettled: true };

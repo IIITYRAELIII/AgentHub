@@ -249,6 +249,8 @@ export function createDesktopRunRouterWiring({
       snapshot: desktop.snapshot,
       refreshModelCatalog: desktop.refreshModelCatalog,
       runtimeHealth: desktop.runtimeHealth,
+      claimInstallerWaitCutover: desktop.claimInstallerWaitCutover,
+      wakeRefusedInstallerWait: desktop.wakeRefusedInstallerWait,
       retryStartup: desktop.retryStartup,
       taskHistory: desktop.taskHistory,
       rateLimitHistory: desktop.rateLimitHistory,
