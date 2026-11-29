@@ -1403,7 +1403,14 @@ namespace AgentHub.RuntimeHost
         private static bool IsLegacyPointerGuard(IntPtr file, Dictionary<string, object> guard)
         {
             uint type = GetFileType(file);
-            if (type == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (type == 0)
+            {
+                int error = Marshal.GetLastWin32Error();
+                // The handle was just duplicated into this process. Win32 also
+                // reports INVALID_HANDLE for non-file objects such as Events.
+                if (error == 0 || error == 6) return false;
+                throw new Win32Exception(error);
+            }
             if (type != 1 || LegacyPointerFileIdentity(file) != RequiredString(guard, "fileIdentity")) return false;
             long position;
             if (!SetFilePointerEx(file, 0, out position, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());

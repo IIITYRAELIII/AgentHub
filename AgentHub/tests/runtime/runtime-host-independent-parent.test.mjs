@@ -23,7 +23,7 @@ test("legacy pointer release resumes on both sides of close without touching a r
 }, async (t) => {
   const { temporary, executable } = await compileProbe(t);
   const result = await execute(executable, ["legacy-pointer", temporary], { windowsHide: true, timeout: 10_000 });
-  assert.deepEqual(result.stdout.trim().split(/\r?\n/u), ["before-close", "after-close", "reused-slot"]);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/u), ["before-close", "after-close", "reused-slot", "reused-event-slot"]);
   assert.equal(result.stderr, "");
 });
 

@@ -62,6 +62,22 @@ internal static class IndependentParentProbe
         catch (IOException) { return false; }
     }
 
+    private static EventWaitHandle ReuseEventSlot(IntPtr retired)
+    {
+        var events = new List<EventWaitHandle>();
+        try
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                var signal = new EventWaitHandle(false, EventResetMode.AutoReset);
+                if (signal.SafeWaitHandle.DangerousGetHandle() == retired) return signal;
+                events.Add(signal);
+            }
+            throw new Exception("Windows did not reuse the retired handle slot");
+        }
+        finally { foreach (var signal in events) signal.Dispose(); }
+    }
+
     private static int LegacyPointer(string root)
     {
         const string release = "legacy";
@@ -78,7 +94,7 @@ internal static class IndependentParentProbe
             object child = Activator.CreateInstance(processType);
             processType.GetField("Process").SetValue(child, host.Handle);
             processType.GetField("ProcessId").SetValue(child, (uint)host.Id);
-            foreach (string interruption in new [] { "before-close", "after-close", "reused-slot" })
+            foreach (string interruption in new [] { "before-close", "after-close", "reused-slot", "reused-event-slot" })
             {
                 string original = Guid.NewGuid().ToString();
                 string active = Path.Combine(directory, original + ".legacy-pointer");
@@ -86,10 +102,12 @@ internal static class IndependentParentProbe
                 using (var file = File.Open(pointer, FileMode.Open, FileAccess.Read, FileShare.Read))
                     pin.Invoke(null, new object[] { root, original, release, child, file.SafeFileHandle.DangerousGetHandle() });
                 if (PointerWritable(pointer)) throw new Exception("The live Host does not hold the pin");
-                File.WriteAllText(active + "-releasing", release);
+                if (interruption != "reused-event-slot") File.WriteAllText(active + "-releasing", release);
                 var guard = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(active));
-                if (interruption != "before-close" && !CloseHandle(new IntPtr(Int64.Parse((string)guard["handle"]))))
+                var retired = new IntPtr(Int64.Parse((string)guard["handle"]));
+                if (interruption != "before-close" && !CloseHandle(retired))
                     throw new Win32Exception();
+                using (var signal = interruption == "reused-event-slot" ? ReuseEventSlot(retired) : null)
                 using (var unrelated = interruption == "reused-slot" ? File.Open(pointer,
                     FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete) : null)
                 {
@@ -100,8 +118,18 @@ internal static class IndependentParentProbe
                         guard["handle"] = unrelated.SafeFileHandle.DangerousGetHandle().ToInt64().ToString();
                         File.WriteAllText(active, json.Serialize(guard));
                     }
+                    if (signal != null)
+                    {
+                        bool refused = false;
+                        try { unpin.Invoke(null, new object[] { root, original, release, host }); }
+                        catch (TargetInvocationException error) { refused = error.InnerException is InvalidOperationException; }
+                        if (!refused || !File.Exists(active) || File.Exists(active + "-consumed"))
+                            throw new Exception("Accepted a different handle without a release intent");
+                        File.WriteAllText(active + "-releasing", release);
+                    }
                     unpin.Invoke(null, new object[] { root, original, release, host });
                     unpin.Invoke(null, new object[] { root, original, release, host });
+                    if (signal != null && (!signal.Set() || !signal.WaitOne(0))) throw new Exception("Closed an unrelated Event handle");
                     if (unrelated != null && unrelated.ReadByte() != '{') throw new Exception("Closed an unrelated handle");
                 }
                 if (!PointerWritable(pointer) || !File.Exists(active + "-consumed") || File.Exists(active))
