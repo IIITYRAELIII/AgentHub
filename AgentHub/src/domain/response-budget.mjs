@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 const ELLIPSIS = "\n…[усечено по лимиту транспорта]";
 
 export class TaskHistoryResponseBudgetError extends Error {
@@ -34,17 +36,23 @@ export function truncateUtf8(value, maxBytes, suffix = ELLIPSIS) {
   return `${source.subarray(0, end).toString("utf8")}${suffix}`;
 }
 
-function textSlots(payload) {
+function textSlots(payload, includeTruncationProof) {
   const slots = [];
   for (const item of payload.items ?? []) {
     for (const key of ["prompt", "answer"]) {
       if (typeof item[key] === "string") {
-        slots.push({ read: () => item[key], write: (value) => { item[key] = value; } });
+        slots.push({ read: () => item[key], write: (value) => { item[key] = value; },
+          ...(includeTruncationProof && item.completed === true && key === "answer"
+            && !item.messages?.some(message => message.role === "agent" && message.kind !== "subagent")
+            ? { proofOwner: item, proofKey: "transportOriginalAnswerSha256" } : {}) });
       }
     }
     for (const message of item.messages ?? []) {
       if (typeof message.text === "string") {
-        slots.push({ read: () => message.text, write: (value) => { message.text = value; } });
+        slots.push({ read: () => message.text, write: (value) => { message.text = value; },
+          ...(includeTruncationProof && item.completed === true && message.role === "agent"
+            && message.kind !== "subagent"
+            ? { proofOwner: message, proofKey: "transportOriginalTextSha256" } : {}) });
       }
     }
     for (const group of item.activityGroups ?? []) {
@@ -65,10 +73,10 @@ function coldPageFinal(items, knownFinal) {
       && (!message.phase || ["final", "final_answer", "finalAnswer"].includes(message.phase)))));
 }
 
-function shrinkTextToBudget(page, excessBytes, minimum) {
+function shrinkTextToBudget(page, excessBytes, minimum, proofs) {
   // Each slot is one JSON string. Updating its encoded byte delta avoids
   // serializing the entire page again for every shortened message.
-  const slots = textSlots(page).map(slot => ({ slot, bytes: utf8ByteLength(slot.read()) }));
+  const slots = textSlots(page, Boolean(proofs)).map(slot => ({ slot, bytes: utf8ByteLength(slot.read()) }));
   while (excessBytes > 0) {
     let largest;
     for (const entry of slots) {
@@ -77,11 +85,33 @@ function shrinkTextToBudget(page, excessBytes, minimum) {
     if (!largest) break;
     const previous = largest.slot.read();
     const next = truncateUtf8(previous, Math.max(minimum, Math.floor(largest.bytes * 0.65)));
+    const encodedPrevious = JSON.stringify(previous);
+    const { proofOwner, proofKey } = largest.slot;
+    if (proofOwner && !proofs.has(proofOwner)) {
+      const digest = createHash("sha256").update(encodedPrevious).digest("hex");
+      proofs.set(proofOwner, { key: proofKey, digest });
+    }
     largest.slot.write(next);
     largest.bytes = utf8ByteLength(next);
-    excessBytes -= jsonBytes(previous) - jsonBytes(next);
+    excessBytes -= utf8ByteLength(encodedPrevious) - jsonBytes(next);
   }
   return excessBytes;
+}
+
+function appendTruncationProofs(items, proofs, freeBytes) {
+  // Proofs use only spare room and never cause another message to be cut.
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    for (const owner of [...(item.messages ?? []).toReversed(), item]) {
+      const proof = proofs.get(owner);
+      if (!proof) continue;
+      // The owner already contains its text field, so add a comma and the key/value.
+      const size = jsonBytes({ [proof.key]: proof.digest }) - 1;
+      if (size > freeBytes) continue;
+      owner[proof.key] = proof.digest;
+      freeBytes -= size;
+    }
+  }
 }
 
 function fitColdWindow(page, sizes, budget, knownFinal) {
@@ -140,6 +170,7 @@ export function fitTaskHistoryPayload(payload, {
   knownFinal,
   reservedBytes = 0,
   ownedProjection = false,
+  includeTruncationProof = false,
 } = {}) {
   const budget = Math.max(64 * 1_024, Math.trunc(Number(maxBytes) || 0)) - reservedBytes;
   const result = ownedProjection ? payload : structuredClone(payload);
@@ -167,8 +198,11 @@ export function fitTaskHistoryPayload(payload, {
   // several JSON occurrences, so measure the result after the change.
   const usesAliases = !ownedProjection && hasSharedHistoryRecords(result.items);
   const remaining = (estimate) => usesAliases ? jsonBytes(result) - budget : estimate;
+  const proofs = includeTruncationProof && !usesAliases ? new Map() : null;
   let excessBytes = envelopeSize() + itemListBytes(sizes) - budget;
-  if (excessBytes > 0) excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes));
+  if (excessBytes > 0) {
+    excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs));
+  }
   while (excessBytes > 0) {
     const activityItem = result.items.find(item => (item.activities?.length ?? 0) > 0);
     if (activityItem) {
@@ -196,5 +230,6 @@ export function fitTaskHistoryPayload(payload, {
   if (excessBytes > 0) {
     throw new TaskHistoryResponseBudgetError(budget);
   }
+  if (proofs?.size && excessBytes < 0) appendTruncationProofs(result.items, proofs, -excessBytes);
   return result;
 }

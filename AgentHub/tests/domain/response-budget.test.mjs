@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -128,4 +129,26 @@ test("copy mode accounts for every JSON occurrence of the same activity group", 
   assert.deepEqual(first.activities, []);
   assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= 65_536);
   assert.equal(shared.activities[0].detail.length, 100_000);
+});
+
+test("transport proof identifies only text that the fitter actually clipped", () => {
+  const long = 'Полный текст "\\"🌧\n'.repeat(8_000);
+  const literal = "Короткий ответ\n…[усечено по лимиту транспорта]";
+  const page = { items: [
+    { id: "literal", completed: true, messages: [{ role: "agent", text: literal }] },
+    { id: "message", completed: true, messages: [{ role: "agent", text: long }] },
+    { id: "fallback", completed: true, answer: long },
+  ] };
+  const options = { maxBytes: 65_536, includeTruncationProof: true };
+  const fitted = fitTaskHistoryPayload(page, options);
+  const digest = createHash("sha256").update(JSON.stringify(long)).digest("hex");
+  assert.deepEqual(fitted.items[0].messages[0], { role: "agent", text: literal });
+  assert.equal(fitted.items[1].messages[0].transportOriginalTextSha256, digest);
+  assert.equal(fitted.items[2].transportOriginalAnswerSha256, digest);
+  assert.notEqual(fitted.items[1].messages[0].text, long);
+  assert.notEqual(fitted.items[2].answer, long);
+  assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= options.maxBytes);
+  const withoutProof = fitTaskHistoryPayload(page, { maxBytes: options.maxBytes });
+  const reservedBytes = options.maxBytes - utf8ByteLength(JSON.stringify(withoutProof));
+  assert.deepEqual(fitTaskHistoryPayload(page, { ...options, reservedBytes }), withoutProof);
 });

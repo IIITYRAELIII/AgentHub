@@ -1157,6 +1157,7 @@ export function createDesktopTaskHistoryFactory({
     const fitted = sync("history-fit-page", () => {
       const fitOptions = {
         ownedProjection: true,
+        includeTruncationProof: true,
         ...(deferProviderRefresh ? {
           preferCompleteTail: true,
           knownFinal: params.knownFinal ?? entry.latestFinal,

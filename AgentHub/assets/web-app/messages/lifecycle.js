@@ -1620,7 +1620,9 @@ function historicalMessagesForDisplay(item) {
     });
   }
   if (!visibleAgent && historicalAgentResponseVisible(item) && String(item?.answer ?? "").trim()) {
-    visible.push({ itemId: `${item.id}:answer`, role: "agent", text: item.answer });
+    visible.push({ itemId: `${item.id}:answer`, role: "agent", text: item.answer,
+      ...(item.transportOriginalAnswerSha256
+        ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}) });
   }
   let userIndex = 0;
   return visible.map((message) => {
@@ -1838,6 +1840,8 @@ function createHistoryMessageProjection({
       ...(message.model ? { model: message.model } : {}),
       author: conversationMessageAuthor(message, itemProvider),
       text: message.text,
+      ...(message.transportOriginalTextSha256
+        ? { transportOriginalTextSha256: message.transportOriginalTextSha256 } : {}),
       ...(message.role === "user" ? {
         responseAnnotations: message.responseAnnotations,
         responseAnnotationRequest: message.responseAnnotationRequest,

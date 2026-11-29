@@ -2,7 +2,6 @@
   "use strict";
 
   const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
-  const HISTORY_TRUNCATION_SUFFIX = "\n…[усечено по лимиту транспорта]";
   const STATE_RANK = new Map([
     ["optimistic", 0],
     ["queued", 1],
@@ -114,18 +113,29 @@
     return identity && revision ? `${identity}\0${revision}` : "";
   }
 
-  function retainCompleteHistoryFinals(previous, incoming, legacyFinal) {
+  async function retainCompleteHistoryFinals(previous, incoming, legacyFinal) {
+    if (!global.crypto?.subtle || !previous.length) return incoming;
     let previousByKey;
-    return incoming.map(message => {
-      if (typeof message.text !== "string" || !message.text.endsWith(HISTORY_TRUNCATION_SUFFIX)) return message;
+    return Promise.all(incoming.map(async message => {
+      const originalHash = message.transportOriginalTextSha256;
+      if (typeof originalHash !== "string" || !/^[a-f0-9]{64}$/u.test(originalHash)) return message;
       const key = historyFinalKey(message, legacyFinal);
       if (!key) return message;
       previousByKey ??= new Map(previous.map(final => [historyFinalKey(final, legacyFinal), final]));
-      const complete = previousByKey.get(key)?.text;
-      const prefix = message.text.slice(0, -HISTORY_TRUNCATION_SUFFIX.length);
-      return prefix && typeof complete === "string" && complete.startsWith(prefix) && complete.length > prefix.length
-        && !complete.endsWith(HISTORY_TRUNCATION_SUFFIX) ? { ...message, text: complete } : message;
-    });
+      const retained = previousByKey.get(key);
+      if (typeof retained?.text !== "string" || retained.transportOriginalTextSha256) return message;
+      try {
+        // Hash the JSON string on both sides, including escape sequences.
+        const encoded = new TextEncoder().encode(JSON.stringify(retained.text));
+        const digest = new Uint8Array(await global.crypto.subtle.digest("SHA-256", encoded));
+        const actualHash = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+        if (actualHash !== originalHash) return message;
+        const { transportOriginalTextSha256: _proof, ...projected } = message;
+        return { ...projected, text: retained.text };
+      } catch {
+        return message;
+      }
+    }));
   }
 
   function authorityRank(value) {

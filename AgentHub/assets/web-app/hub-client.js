@@ -3497,9 +3497,10 @@ function applyOpened(result, {
   selectTask = true,
   exactNavigation = null,
   settleHistory = true,
+  preparedHistory = null,
 } = {}) {
-  const historyReceivedAtMs = Date.now();
-  const historyProjectionStarted = commandTrace.now();
+  const historyReceivedAtMs = preparedHistory?.receivedAtMs ?? Date.now();
+  const historyProjectionStarted = preparedHistory?.projectionStarted ?? commandTrace.now();
   const history = result?.history;
   if (!history) {
     applySnapshot(result?.snapshot);
@@ -3554,15 +3555,9 @@ function applyOpened(result, {
   }
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
-  const snapshotFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
-  const snapshotFinalIdentity = readMarker.finalIdentity(snapshotFinal);
-  const messages = historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
-  // A legacy row has no durable revision. Use the snapshot only if it
-  // identified the same final when both versions of the page were applied.
-  const newest = previousPage && !result.focusedTurn && history.transportTruncated === true
-    ? retainCompleteHistoryFinals(historyWindowByTask.get(id) ?? [], messages,
-      snapshotFinalIdentity && previousPage.snapshotFinalIdentity === snapshotFinalIdentity ? snapshotFinal : null)
-    : messages;
+  const snapshotFinalIdentity = readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal);
+  const newest = preparedHistory?.messages
+    ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
   if (retainsPinnedFocus && previousPage) {
     historyByTask.set(id, displayedHistory(id));
@@ -4098,10 +4093,32 @@ function enqueueTaskHistoryLoad(id, identity, {
           if (page) page.version = history.version;
           continue;
         }
+        let preparedHistory = null;
+        const pageBeforeProof = historyPageByTask.get(id);
+        const retained = historyWindowByTask.get(id);
+        if (retained?.length && pageBeforeProof && sameIdentity(pageBeforeProof.identity, history)
+          && history.transportTruncated === true && history.items?.some(item => (
+            item.transportOriginalAnswerSha256 || item.messages?.some(message => message.transportOriginalTextSha256)
+          ))) {
+          const receivedAtMs = Date.now();
+          const projectionStarted = commandTrace.now();
+          const final = snapshotTask(lastSnapshot, id)?.latestFinal;
+          const finalIdentity = readMarker.finalIdentity(final);
+          const legacyFinal = finalIdentity && pageBeforeProof.snapshotFinalIdentity === finalIdentity ? final : null;
+          const messages = await retainCompleteHistoryFinals(retained, historyMessages(history), legacyFinal);
+          if (!currentHistoryRequest(request) || !sameIdentity(taskIdentity(id), history)
+            || (pending.onlyWhenSelected && selectedTaskId !== id)
+            || (id === selectedTaskId && directChatRoute())) continue;
+          if (historyPageByTask.get(id) === pageBeforeProof && historyWindowByTask.get(id) === retained
+            && readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal) === finalIdentity) {
+            preparedHistory = { messages, receivedAtMs, projectionStarted };
+          }
+        }
         applyOpened({ history }, {
           preserveScroll: pending.preserveScroll,
           skipSnapshot: true,
           selectTask: false,
+          preparedHistory,
         });
         const paintedPage = historyPageByTask.get(id);
         commandTrace.afterPaint("ui-render", "history-page-paint", pending.queuedAt, pending.traceId,
