@@ -269,6 +269,9 @@ export function assertInstalledLocalSourceBaseline(input) {
   return verifyInstalledLocalSourceBaseline(input);
 }
 
+const sourcePatchHash = async (git, from, to) =>
+  sha(await git(["diff", "--binary", "--full-index", "--no-renames", from, to], { rawOutput: true }));
+
 async function verifyInstalledLocalSourceBaseline({
   provenance, git, primaryMainCommit, publishedRevision, planRevision, tasks, runtimeRoot,
   adoptionGit = git, repositoryRoot = null,
@@ -276,7 +279,11 @@ async function verifyInstalledLocalSourceBaseline({
   readOwnGitPublication = null,
   inheritedMainMetadata = [], onVerified = null,
 }, retainedHistory = null) {
-  const p = normalizedReleaseBaseProvenance(provenance);
+  // A newly derived native baseline computes this hash here. Public and
+  // recovered envelopes still compare their saved hash with a fresh Git read.
+  const p = normalizedReleaseBaseProvenance(retainedHistory
+    ? { ...provenance, sourcePatchSha256: await sourcePatchHash(git, publishedRevision, provenance.sourceBaseCommit) }
+    : provenance);
   if (p?.kind !== LOCAL_SOURCE_BASELINE_PROVENANCE) reject("missing provenance");
   if (p.agreedMainCommit !== primaryMainCommit || p.publishedBaseCommit !== publishedRevision
       || p.planRevision !== planRevision || p.selectionHash !== localSourceSelectionHash(tasks)) reject("base, plan or selection changed");
@@ -332,8 +339,9 @@ async function verifyInstalledLocalSourceBaseline({
   await validateOrigin();
   await git(["merge-base", "--is-ancestor", publishedRevision, p.sourceBaseCommit]);
   if (String(await git(["rev-parse", `${p.sourceBaseCommit}^{tree}`])) !== p.sourceBaseTree) reject("source tree changed");
-  const patch = await git(["diff", "--binary", "--full-index", "--no-renames", publishedRevision, p.sourceBaseCommit], { rawOutput: true });
-  if (sha(patch) !== p.sourcePatchSha256) reject("source patch changed");
+  if (!retainedHistory && await sourcePatchHash(git, publishedRevision, p.sourceBaseCommit) !== p.sourcePatchSha256) {
+    reject("source patch changed");
+  }
   const publishedOnly = p.sourceBaseCommit === p.publishedBaseCommit;
   const currentBytes = publishedOnly ? await regular(path.join(runtimeRoot, "current.json")) : null;
   if (publishedOnly) {
@@ -520,15 +528,14 @@ export async function installedNativeHistoryBaseline({ git, sourceGit, repositor
     ? publishedRevision : sourceBaseCommit;
   const compositionBaseTree = compositionBaseCommit === sourceBaseCommit ? sourceBaseTree
     : await git(["rev-parse", `${compositionBaseCommit}^{tree}`]);
-  const agreedOrigin = !adoptions.length && primaryMainCommit !== publishedRevision
-    && String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0] === primaryMainCommit;
+  const originCommit = !adoptions.length && (primaryMainCommit !== publishedRevision || readOwnGitPublication)
+    ? String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0] : null;
+  const agreedOrigin = primaryMainCommit !== publishedRevision && originCommit === primaryMainCommit;
   const ownGitPublication = !adoptions.length && !agreedOrigin && readOwnGitPublication
     ? readOwnGitPublication({ repositoryRoot, localMainCommit: primaryMainCommit, publishedRevision,
-      originCommit: String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0],
-      taskIds: tasks.map(task => task.taskId) }) : null;
+      originCommit, taskIds: tasks.map(task => task.taskId) }) : null;
   const p = { schemaVersion: 1, kind: LOCAL_SOURCE_BASELINE_PROVENANCE, publishedBaseCommit: publishedRevision,
     agreedMainCommit: primaryMainCommit, sourceBaseCommit: compositionBaseCommit, sourceBaseTree: compositionBaseTree,
-    sourcePatchSha256: sha(await git(["diff", "--binary", "--full-index", "--no-renames", publishedRevision, compositionBaseCommit], { rawOutput: true })),
     installedReleaseId: current.current, installedManifestSha256: sha(bytes), planRevision,
     selectionHash: localSourceSelectionHash(tasks), ...(adoptions.length ? {
       approvedOriginMainCommit: adoptions[0].adoptedCommit,
