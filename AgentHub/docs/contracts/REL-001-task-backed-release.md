@@ -104,9 +104,17 @@ explicit confirmation.
 
 ## Verified manual delivery (ADR-HUB-466)
 
-Manual Done verifies the exact runtime, manifest, source, main/origin and
-Task-result containment. Ready requires the authenticated live desktop control
-owner, matching PID/release and a stable endpoint. Workflow Done precedes closing.
+Manual release verification checks the exact runtime, manifest, source and
+main/origin once for the release. Ready requires the authenticated live desktop
+control owner, matching PID/release and a stable endpoint. Manual Done reads the
+same Workspace/repository/revision/release/manifest from the completed manual
+main-to-dev synchronization journal, sealed after the final dev readback.
+An older journal without confirmation requires readback through its original
+sync owner. Done verifies local Task-result containment and records the journal
+binding in its own durable outcome. The original Done request ID is replayable
+from that outcome. An Await-to-Done transition binds
+the configured project root and exact Task revision/status. Close is a separate
+operation; neither install verification nor origin access is part of Done.
 Manual Complete checks the published Git revision and exact Task-result
 containment, independently of the current installation. It checks remote main
 once per invocation for a standalone publication clone. Later checks in that
@@ -181,7 +189,7 @@ and verified manual policies, including criss-cross histories. It rejects a
 changed set rather than selecting one convenient base.
 Delivered managed source may prove manual workflow Done without a Test ref;
 the existing status owner requires exact Task/status CAS and records the
-actual installation/managed-head evidence without manufacturing a Test result.
+confirmed release/managed-head evidence without manufacturing a Test result.
 An unrepresented historical repository may only be explicitly retained with
 its exact managed path/head pin. Its contents are preserved, not certified
 published. Canonical referenced repositories and managed source still require
@@ -203,6 +211,13 @@ cleanup and absorption. User-authored rules, persisted receipts and historical
 SQLite data are not rewritten or deleted by this change.
 
 ## Authority and original identity
+
+Ordinary Test and Await may recover the source locator for an installed
+portable variant from an operator-configured, hash-bound retained prepared
+manifest. The installer, public baseline, both manifests, exact checkout and
+physical source/runtime bytes are validated by the installed-source owner.
+Only the published or exact OWN base grants composition and metadata authority
+(ADR-HUB-403). The source operator route does not replace the running runtime.
 
 Task mutations require their genuine authenticated Workspace/Stream/Thread
 actor, original request ID, complete arguments and exact argument hash. Card
