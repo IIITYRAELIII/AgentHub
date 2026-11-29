@@ -20,6 +20,32 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+test("snapshot writes project active commands and compact terminal tombstone references", async (context) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub583-ledger-snapshot-"));
+  const store = new MessageCommandLedgerStore({ dataDir, terminalHotLimit: 0, terminalArchiveLimit: 0 });
+  context.after(async () => {
+    store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const terminal = accept(store, "terminal");
+  store.cancelQueuedInput(terminal.item);
+  const terminalRecord = store.get(terminal.item.clientUserMessageId);
+  assert.equal(terminalRecord.item, null);
+  const active = accept(store, "active");
+  const legacy = messageCommandFixture({ clientUserMessageId: "legacy-without-ledger" });
+  const raw = {
+    pendingInputs: [legacy.item],
+    queuedInputs: [terminal.item, active.item],
+    desktopMessageReceipts: [terminal.receipt, active.receipt, legacy.receipt],
+  };
+  assert.deepEqual(store.projectSnapshot(raw), { scanned: 1, changed: 1 });
+  assert.deepEqual(store.get(terminal.item.clientUserMessageId), terminalRecord);
+  const compacted = store.withoutOwnedProjections(raw);
+  assert.deepEqual(compacted.pendingInputs, [legacy.item]);
+  assert.deepEqual(compacted.queuedInputs, []);
+  assert.deepEqual(compacted.desktopMessageReceipts, [legacy.receipt]);
+});
+
 test("addressed cancellation preserves foreign, accepted and unknown guards through terminal retention", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub422-cancel-retention-"));
   const store = new MessageCommandLedgerStore({ dataDir, terminalHotLimit: 0, terminalArchiveLimit: 0 });

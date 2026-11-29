@@ -95,10 +95,10 @@ durably and under their original IDs; storage acceptance is not provider start.
 The restart owner checks in-flight admission and active work synchronously before
 closing that fence, so it cannot shut down a newly admitted run (ADR-0127).
 
-Snapshot writes project only the command IDs referenced by that snapshot; they
-do not enumerate unrelated active lanes or hot terminal history. Compaction
-point-reads those exact IDs, including terminal tombstones, and leaves unowned
-legacy payloads intact. Recovery reads still enumerate the canonical ledger so
+Snapshot writes project only active command IDs referenced by that snapshot.
+The ledger filters by state before decoding a command payload. Compaction reads
+ownership by exact ID, including terminal tombstones, without decoding the
+payload, and leaves unowned legacy payloads intact. Recovery reads still enumerate the canonical ledger so
 an intake committed after an older snapshot is not lost. Existing state/revision
 CAS, exact occupancy binding and terminal absorption remain unchanged.
 
