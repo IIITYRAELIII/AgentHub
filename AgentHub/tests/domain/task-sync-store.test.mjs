@@ -514,6 +514,57 @@ test("local task sync restores the latest model from the journal projection", as
   store.close();
 });
 
+test("history repair keeps exact journal matches from both task and provider threads", async () => {
+  const filePath = await storeFile();
+  const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
+  const store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await store.load();
+  const database = new DatabaseSync(databaseFile);
+  try {
+    database.exec(`
+      CREATE TABLE journal_records (
+        provider TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        task_thread_id TEXT NOT NULL,
+        completed_at_ms INTEGER,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY (provider, thread_id, turn_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX journal_records_task_idx
+        ON journal_records(provider, task_thread_id, completed_at_ms DESC);
+    `);
+    const add = database.prepare(`
+      INSERT INTO journal_records VALUES (?, ?, ?, ?, NULL, ?)
+    `);
+    for (const [provider, threadId, turnId, taskThreadId, prompt] of [
+      [task.provider, task.threadId, "direct", task.threadId, "direct journal prompt"],
+      [task.provider, task.threadId, "shared", "different-task", "direct revision"],
+      [task.provider, "z-native-thread", "shared", task.threadId, "attached revision"],
+      [task.provider, "z-native-thread", "attached", task.threadId, "attached journal prompt"],
+      [task.provider, "zz-unrelated", "shared", "other-task", "unrelated prompt"],
+      ["claude", task.threadId, "direct", task.threadId, "another provider prompt"],
+    ]) {
+      add.run(provider, threadId, turnId, taskThreadId, JSON.stringify({ status: "completed", prompt }));
+    }
+
+    await store.recordHistory(task, ["direct", "shared", "attached", "missing"].map((id) => ({
+      id, prompt: "local prompt", status: "completed", completed: true,
+    })));
+
+    const prompts = Object.fromEntries(store.history(task).map((turn) => [turn.id, turn.prompt]));
+    assert.deepEqual(prompts, {
+      direct: "direct journal prompt",
+      shared: "attached revision",
+      attached: "attached journal prompt",
+      missing: "local prompt",
+    });
+  } finally {
+    database.close();
+    store.close();
+  }
+});
+
 test("local task sync preserves durable message metadata and attachments", async () => {
   const filePath = await storeFile();
   const store = new LocalTaskSyncStore({ filePath });

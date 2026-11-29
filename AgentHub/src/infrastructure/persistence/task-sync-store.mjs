@@ -1650,15 +1650,25 @@ export class LocalTaskSyncStore {
     const turns = Array.isArray(history) ? history : [];
     const turnIds = [...new Set(turns.map((turn) => cleanText(turn?.id, 100)).filter(Boolean))];
     if (!provider || !threadId || !turnIds.length) return turns;
-    const placeholders = turnIds.map(() => "?").join(", ");
     let rows;
     try {
       rows = this.#database.prepare(`
-        SELECT turn_id, record_json FROM journal_records
-        WHERE provider = ?
-          AND (task_thread_id = ? OR thread_id = ?)
-          AND turn_id IN (${placeholders})
-      `).all(provider, threadId, threadId, ...turnIds);
+        -- Resolve identities through the two indexes before reading full JSON records.
+        WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?)),
+        matched AS MATERIALIZED (
+          SELECT provider, thread_id, turn_id FROM journal_records
+          WHERE provider = ? AND thread_id = ? AND turn_id IN (SELECT value FROM wanted)
+          UNION ALL
+          SELECT provider, thread_id, turn_id FROM journal_records
+          WHERE provider = ? AND task_thread_id = ?
+            AND thread_id IS NOT ? AND turn_id IN (SELECT value FROM wanted)
+        )
+        SELECT matched.turn_id, journal.record_json
+        FROM matched
+        CROSS JOIN journal_records AS journal ON journal.provider = matched.provider
+          AND journal.thread_id IS matched.thread_id AND journal.turn_id = matched.turn_id
+        ORDER BY matched.thread_id, matched.turn_id
+      `).all(JSON.stringify(turnIds), provider, threadId, provider, threadId, threadId);
     } catch (error) {
       if (missingJournalOkay && /no such table:\s*journal_records/iu.test(String(error?.message ?? ""))) {
         return turns;
