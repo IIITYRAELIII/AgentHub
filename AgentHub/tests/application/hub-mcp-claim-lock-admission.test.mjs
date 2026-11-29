@@ -16,7 +16,6 @@ import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/work
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { prepareTaskWorktreeDependencies } from "../../src/infrastructure/filesystem/task-worktree-dependencies.mjs";
-import { withTaskOperationTiming } from "../../src/infrastructure/process/task-operation-timing.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { TaskClaimLockAdmissionError } from "../../src/domain/task-board-task.mjs";
 
@@ -155,6 +154,17 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
     dependency_input_recovery: { fingerprint: retained.fingerprint, marker_sha256: sha256(markerBytes),
       project_root: retained.project, lockfile: "package-lock.json" } };
   const recover = args => f.hub.call("hub_task_operation_reconcile", args);
+  const trace = [];
+  const observers = new Map();
+  f.taskGit.recordTiming = event => {
+    trace.push(event);
+    observers.get(event.operationId)?.(event);
+  };
+  const observeRecovery = async ({ operationId, record }, operation) => {
+    observers.set(operationId, record);
+    try { return await operation(); }
+    finally { observers.delete(operationId); }
+  };
   await assert.rejects(recover({ ...request, request_id: "while-active" }), /still active/u);
   const cancel = await f.hub.call("hub_task_operation_cancel", { context_token: f.input.context_token,
     request_id: "stop-after-success-marker", task_id: f.prior.id, operation_request_id: pending.requestId,
@@ -174,12 +184,13 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   await writeFile(nestedLock, "tampered");
   await assert.rejects(recover({ ...request, request_id: "changed-installed-lock" }), /installation evidence differs/u);
   await assert.rejects(access(proofFile), { code: "ENOENT" });
+  chmodSync(nestedLock, 0o644);
   await writeFile(nestedLock, nestedLockBytes);
 
   for (const trigger of ["start", "end"]) {
     let changed = false;
     const changedBytes = Buffer.from("different from the installed npm success marker");
-    await assert.rejects(withTaskOperationTiming({
+    await assert.rejects(observeRecovery({
       operationId: `late-lock-${trigger}`, taskId: f.prior.id,
       record: event => {
         if (!changed && event.stage === "dependency-inventory" && event.phase === trigger) {
@@ -199,16 +210,16 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   const packageManifest = path.join(retained.root, "node_modules", dependencyPackage.name, "package.json");
   let graphReads = 0;
   const changedManifest = JSON.stringify({ ...dependencyPackage, description: "changed during the final graph read" });
-  await assert.rejects(withTaskOperationTiming({
+  await assert.rejects(observeRecovery({
     operationId: "late-graph", taskId: f.prior.id,
     record: event => {
-      if (event.stage === "dependency-full-proof" && event.phase === "start" && ++graphReads === 2) {
+      if (event.stage === "dependency-full-proof" && event.phase === "start" && ++graphReads === 1) {
         chmodSync(packageManifest, 0o644);
         writeFileSync(packageManifest, changedManifest);
       }
     },
-  }, () => recover({ ...request, request_id: "late-graph" })), /graph evidence differs from the dependency inventory/u);
-  assert.equal(graphReads, 2);
+  }, () => recover({ ...request, request_id: "late-graph" })), /graph evidence changed before publication/u);
+  assert.equal(graphReads, 1);
   assert.equal(await readFile(packageManifest, "utf8"), changedManifest);
   await assert.rejects(access(proofFile), { code: "ENOENT" });
   await writeFile(packageManifest, JSON.stringify(dependencyPackage));
@@ -221,17 +232,17 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
     const originalBytes = await readFile(file);
     let completedGraphs = 0;
     const requestId = `post-graph-${name}`;
-    await assert.rejects(withTaskOperationTiming({
+    await assert.rejects(observeRecovery({
       operationId: requestId, taskId: f.prior.id,
       record: event => {
         if (event.stage === "dependency-full-proof" && event.phase === "end" && event.outcome === "ok"
-            && ++completedGraphs === 2) {
+            && ++completedGraphs === 1) {
           chmodSync(file, 0o644);
           writeFileSync(file, drift);
         }
       },
     }, () => recover({ ...request, request_id: requestId })), /evidence changed at publication/u);
-    assert.equal(completedGraphs, 2);
+    assert.equal(completedGraphs, 1);
     assert.deepEqual(await readFile(file), drift);
     await assert.rejects(access(proofFile), { code: "ENOENT" });
     await writeFile(file, originalBytes);
@@ -244,17 +255,17 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
     const added = path.join(parent, "late-unlisted-package");
     let completedGraphs = 0;
     const requestId = `post-graph-directory-${name}`;
-    await assert.rejects(withTaskOperationTiming({
+    await assert.rejects(observeRecovery({
       operationId: requestId, taskId: f.prior.id,
       record: event => {
         if (event.stage === "dependency-full-proof" && event.phase === "end" && event.outcome === "ok"
-            && ++completedGraphs === 2) {
+            && ++completedGraphs === 1) {
           createDirectorySync(added);
           writeFileSync(path.join(added, "package.json"), "{}");
         }
       },
     }, () => recover({ ...request, request_id: requestId })), /directory membership changed at publication/u);
-    assert.equal(completedGraphs, 2);
+    assert.equal(completedGraphs, 1);
     await access(path.join(added, "package.json"));
     await assert.rejects(access(proofFile), { code: "ENOENT" });
     await rm(added, { recursive: true });
@@ -273,6 +284,12 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   await rm(retained.root, { recursive: true });
   await rename(backup, retained.root);
 
+  const readOnlyPayload = path.join(path.dirname(packageManifest), "index.js");
+  chmodSync(readOnlyPayload, 0o444);
+  chmodSync(nestedLock, 0o444);
+  const before = await lstat(readOnlyPayload);
+  // Exercise sealing a writable evidence file alongside an already sealed payload.
+  chmodSync(packageManifest, 0o644);
   const complete = f.rawCatalog.completeMcpOperation.bind(f.rawCatalog);
   f.rawCatalog.completeMcpOperation = (id, ...args) => {
     if (id === request.request_id) throw new Error("recovery reply persistence lost");
@@ -288,6 +305,23 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   const published = await lstat(proofFile);
   const bytes = await readFile(proofFile);
   assert.equal(next.inputSha256, sha256(bytes));
+  const content = JSON.parse(bytes).content;
+  const publicationIds = [request.request_id, "seal-concurrent"];
+  const work = trace.filter(event => event.stage === "dependency-recovery-work" && publicationIds.includes(event.operationId));
+  assert.equal(work.length, 1);
+  const events = trace.filter(event => event.operationId === work[0].operationId && event.phase === "start");
+  assert.equal(events.filter(event => event.stage === "dependency-inventory").length, 1);
+  assert.equal(events.filter(event => event.stage === "dependency-full-proof").length, 1);
+  assert.equal(work[0].payloadReads + work[0].graphReads, content.files.length);
+  assert.equal(work[0].payloadReadBytes + work[0].graphReadBytes,
+    content.files.reduce((sum, file) => sum + file.bytes, 0));
+  assert.equal(work[0].graphReads, 2);
+  assert.equal(work[0].newlySealed, 1);
+  assert.equal((await lstat(readOnlyPayload)).ctimeMs, before.ctimeMs);
+  assert.equal((await lstat(packageManifest)).mode & 0o222, 0);
+  assert.equal(trace.some(event => event.stage === "dependency-npm" && event.operationId === work[0].operationId), false);
+  const { payloadReads, payloadReadBytes, graphReads: graphFileReads, graphReadBytes, newlySealed } = work[0];
+  t.diagnostic(JSON.stringify({ payloadReads, payloadReadBytes, graphFileReads, graphReadBytes, newlySealed }));
   const reopened = await f.open();
   const hub = f.service(reopened, true);
   const recovered = await hub.call("hub_task_operation_reconcile", request);

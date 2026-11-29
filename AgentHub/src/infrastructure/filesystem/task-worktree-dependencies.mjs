@@ -516,7 +516,7 @@ async function physicalPackageRoots({ projectRoot, packageRoot, expectedPackages
   return { roots, generatedArtifacts };
 }
 
-async function installedPackageMetadata({ projectRoot, packageDirectory, packagePath, expected, fileSystem, attestFile }) {
+async function installedPackageMetadata({ projectRoot, packageDirectory, packagePath, expected, fileSystem, readEvidence }) {
   try {
     const packageJsonPath = path.join(packageDirectory, "package.json");
     const resolvedPackageJson = await realpath(packageJsonPath);
@@ -525,14 +525,15 @@ async function installedPackageMetadata({ projectRoot, packageDirectory, package
     }
     const packageJsonEntry = await lstat(resolvedPackageJson);
     if (!packageJsonEntry.isFile() || packageJsonEntry.isSymbolicLink()) return { present: true, valid: false };
-    const packageJsonContent = await readBoundedFile(resolvedPackageJson, {
+    const packageJson = await readEvidence(resolvedPackageJson, {
       maxBytes: MAX_PACKAGE_METADATA_BYTES,
       label: `Task dependency metadata ${packagePath}`,
       fileSystem,
       expectedEntry: packageJsonEntry,
+    }, bytes => {
+      const { name, version } = parseDependencyJson(bytes);
+      return { name, version };
     });
-    attestFile?.(resolvedPackageJson, packageJsonEntry, packageJsonContent);
-    const packageJson = JSON.parse(packageJsonContent.toString("utf8"));
     const expectedName = resolvedPackageName(packagePath, expected);
     const expectedVersion = expected.expectedPackageVersion ?? expected.version;
     if (packageJson.name !== expectedName
@@ -546,6 +547,9 @@ async function installedPackageMetadata({ projectRoot, packageDirectory, package
   }
 }
 
+const parseDependencyJson = bytes => JSON.parse(bytes.toString("utf8"));
+const readDependencyJson = async (file, options, parse = parseDependencyJson) => parse(await readBoundedFile(file, options));
+
 async function installedStateFingerprint({
   projectRoot,
   packageRoot,
@@ -554,7 +558,7 @@ async function installedStateFingerprint({
   rootOptionalPackages,
   limits,
   fileSystem,
-  attestFile,
+  readEvidence = readDependencyJson,
 }) {
   let installedLock;
   try {
@@ -562,14 +566,12 @@ async function installedStateFingerprint({
     const installedLockEntry = await optionalLstat(installedLockPath);
     if (!installedLockEntry?.isFile() || installedLockEntry.isSymbolicLink()) return null;
     if (!pathInside(path.join(resolvedPackageRoot, "node_modules"), await realpath(installedLockPath))) return null;
-    const installedLockContent = await readBoundedFile(installedLockPath, {
+    installedLock = await readEvidence(installedLockPath, {
       maxBytes: limits.maxPackageLockBytes,
       label: "Task installed lock",
       fileSystem,
       expectedEntry: installedLockEntry,
     });
-    attestFile?.(installedLockPath, installedLockEntry, installedLockContent);
-    installedLock = JSON.parse(installedLockContent.toString("utf8"));
   } catch (error) {
     if (error?.code === "ENOENT" || error instanceof SyntaxError) return null;
     throw error;
@@ -603,7 +605,7 @@ async function installedStateFingerprint({
       packagePath,
       expected,
       fileSystem,
-      attestFile,
+      readEvidence,
     });
     if (!physical.valid || !samePackageIdentity(expected, installed)) return null;
     evidence.push({
@@ -717,36 +719,25 @@ async function installedLockHash(packageRoot, limits, fileSystem) {
   return createHash("sha256").update(content).digest("hex");
 }
 
-async function verifyRetainedInstallation(root, marker, { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease, content }) {
+async function verifyRetainedInstallation(root, marker, { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease, readGraphFile }) {
   const modules = path.join(root, "node_modules");
   const failurePath = path.join(modules, FAILURE_MARKER_NAME);
   if (marker.sharedStorage || marker.policy !== INSTALL_POLICY || marker.lockfileSha256 !== fingerprint
       || !/^[a-f0-9]{64}$/u.test(marker.installedLockSha256 ?? "")
-      || await optionalLstat(failurePath)
-      || marker.installedLockSha256 !== await installedLockHash(root, limits, fileSystem)) {
+      || await optionalLstat(failurePath)) {
     throw new Error("Retained npm installation evidence differs");
   }
-  const files = content && new Map(content.files.map(file => [file.path, file]));
-  const attestedFiles = [[failurePath, null]];
-  const attestFile = files && ((file, entry, bytes) => {
-    const relative = path.relative(modules, file).split(path.sep).join("/");
-    const inventoried = files.get(relative);
-    const digest = createHash("sha256").update(bytes).digest("hex");
-    if (inventoried?.sha256 !== digest || inventoried.bytes !== entry.size
-        || inventoried.identity.dev !== String(entry.dev) || inventoried.identity.ino !== String(entry.ino)
-        || inventoried.identity.birthtimeMs !== entry.birthtimeMs
-        || (relative === ".package-lock.json" && digest !== marker.installedLockSha256)) {
-      throw new Error("Retained npm graph evidence differs from the dependency inventory");
-    }
-    attestedFiles.push([file, entry]);
-  });
+  const installedLock = path.join(modules, ".package-lock.json");
+  const readEvidence = (file, options, parse = parseDependencyJson) => readGraphFile(file, options.expectedEntry,
+    expectedEntry => readBoundedFile(file, { ...options, expectedEntry }), parse,
+    file === installedLock ? marker.installedLockSha256 : null);
   const validation = await validateInstalledState({ projectRoot: root, packageRoot: root, resolvedPackageRoot: root,
-    expectedPackages, rootOptionalPackages, limits, fileSystem, attestFile });
+    expectedPackages, rootOptionalPackages, limits, fileSystem, readEvidence });
   await assertLeaseOwned(lease);
   if (!validation.valid || marker.installedStateSha256 !== validation.fingerprint) {
     throw new Error("Retained npm package graph differs from its success marker");
   }
-  return attestedFiles;
+  return failurePath;
 }
 
 async function hasProjectNpmConfiguration(packageRoot, projectRoot) {
@@ -911,8 +902,8 @@ async function prepareNpmProjectTraced({
     }
     return reuseTaskDependencyInputs({ packageRoot, fingerprint, manifestContent, lockfileContent,
       withOwner: sharedDependencies, lease, limits, assertSourceContext, recovery: {
-        ...recovery, verifyInstallation: (root, marker, sharedLease, content) => verifyRetainedInstallation(root, marker,
-          { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease: sharedLease, content }),
+        ...recovery, verifyInstallation: (root, marker, sharedLease, readGraphFile) => verifyRetainedInstallation(root, marker,
+          { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease: sharedLease, readGraphFile }),
       } });
   }
   let nodeModulesExists = await assertLocalNodeModules(packageRoot, resolvedPackageRoot);

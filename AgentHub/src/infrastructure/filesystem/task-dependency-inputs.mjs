@@ -17,6 +17,7 @@ const unchangedFile = (before, after) => after?.isFile() && same(physical(before
 const samePath = (left, right) => left !== null && path.relative(left, right) === "";
 const missing = async file => lstat(file).then(() => false, e => { if (e.code === "ENOENT") return true; throw e; });
 const fail = message => Object.assign(new Error(message), { code: "TASK_DEPENDENCY_INPUT_UNPROVEN" });
+const evidencePath = file => process.platform === "win32" ? file.toLowerCase() : file;
 async function plainRoot(root) {
   const stat = await lstat(root);
   if (!stat.isDirectory() || stat.isSymbolicLink() || !samePath(await realpath(root), root)) {
@@ -79,45 +80,30 @@ async function publishRecoveredInput(file, bytes, assertCurrent) {
   }
 }
 
-async function observeRecoveryInventory(root, content, signal) {
-  const directories = new Map(["", ...content.directories].map(relative => [relative, new Set()]));
-  for (const relative of [...content.directories, ...content.files.map(file => file.path)]) {
-    const parent = path.posix.dirname(relative);
-    directories.get(parent === "." ? "" : parent).add(path.posix.basename(relative));
-  }
-  const paths = [
-    ...Array.from(directories, ([relative, members]) => ({ relative, members })),
-    ...content.files.map(file => ({ relative: file.path, file })),
-  ];
-  const observations = [];
-  // Use the already bounded inventory paths and the same filesystem batch size.
-  for (let offset = 0; offset < paths.length; offset += FILE_BATCH_SIZE) {
+// Seal writable files before deriving their evidence. An already sealed file
+// keeps its times and needs no mode change.
+async function sealRecoveryFile(file, entry, signal) {
+  signal.throwIfAborted();
+  if ((entry.mode & 0o222) === 0) return entry;
+  const handle = await open(file, "r");
+  try {
+    if (!unchangedFile(entry, await handle.stat())) throw fail("Recovery file changed before sealing");
     signal.throwIfAborted();
-    const batch = paths.slice(offset, offset + FILE_BATCH_SIZE);
-    const results = await Promise.allSettled(batch.map(async ({ relative, members, file }) => {
-      const name = path.join(root, relative);
-      const entry = await lstat(name);
-      if (members && !entry.isDirectory()) throw fail("Recovery inventory changed before publication");
-      if (file?.target !== undefined && !entry.isSymbolicLink()) throw fail("Recovery inventory changed before publication");
-      if (file && file.target === undefined
-          && (!entry.isFile() || entry.size !== file.bytes || !same(file.identity, physical(entry)))) {
-        throw fail("Recovery inventory changed before publication");
-      }
-      return { name, relative, entry, members, target: file?.target };
-    }));
-    for (const result of results) {
-      if (result.status === "rejected") throw result.reason;
-      observations.push(result.value);
+    await handle.chmod(0o444);
+    const sealed = await handle.stat();
+    if ((sealed.mode & 0o222) !== 0 || !same(physical(entry), physical(sealed))
+        || entry.size !== sealed.size || entry.mtimeMs !== sealed.mtimeMs || !unchangedFile(sealed, await lstat(file))) {
+      throw fail("Recovery file changed while sealing");
     }
-  }
-  return observations;
+    return sealed;
+  } finally { await handle.close(); }
 }
 
 function assertRecoveryInventory(snapshot) {
-  for (const { name, relative, entry, members, target } of snapshot) {
+  for (const { name, relative, entry, identity, members, target } of snapshot) {
     const current = lstatSync(name, { throwIfNoEntry: false });
     if (members) {
-      if (!current?.isDirectory() || !same(physical(entry), physical(current))) {
+      if (!current?.isDirectory() || !same(identity, physical(current))) {
         throw fail("Recovery inventory directory changed at publication");
       }
       const directory = opendirSync(name);
@@ -231,28 +217,17 @@ export async function snapshotInstalledDependencies({ projectRoot, source, desti
   }
   if (!same(root, await plainRoot(source))) throw fail("Installed dependency root changed while being reused");
 }
-async function inventory(root, limits, payloads, signal) {
-  return measureTaskOperation("dependency-inventory", () => inventoryOwned(root, limits, payloads, signal), { detail: true });
+async function inventory(root, limits, payloads, signal, recovery = null) {
+  return measureTaskOperation("dependency-inventory", () => inventoryOwned(root, limits, payloads, signal, recovery), { detail: !recovery });
 }
 
-async function inventoryOwned(root, limits, payloads, signal) {
+async function inventoryOwned(root, limits, payloads, signal, recovery) {
   const files = [], directories = [], pending = [""];
   let entries = 0;
   let payloadReadBytes = 0;
   let payloadReads = 0;
   let reusedPayloads = 0;
-  async function inspect(relative, name) {
-    const key = relative ? relative + "/" + name : name;
-    const file = path.join(root, key);
-    const before = await lstat(file);
-    if (before.isSymbolicLink()) {
-      const target = await readlink(file);
-      const resolved = path.resolve(path.dirname(file), target);
-      if (path.isAbsolute(target) || !resolved.startsWith(path.resolve(root) + path.sep)) throw fail("Dependency input link escapes its input");
-      return { path: key, target };
-    }
-    if (before.isDirectory()) return { path: key, directory: true };
-    if (!before.isFile()) throw fail("Dependency input contains an unsupported file");
+  async function readPayload(file, before) {
     const identity = physical(before);
     const payloadKey = JSON.stringify([identity, before.size, before.mtimeMs, before.ctimeMs]);
     let payload = payloads.get(payloadKey);
@@ -272,17 +247,39 @@ async function inventoryOwned(root, limits, payloads, signal) {
     } else reusedPayloads += 1;
     const content = await payload;
     const after = await lstat(file);
-    if (!same(identity, physical(after)) || before.mtimeMs !== after.mtimeMs
-        || before.ctimeMs !== after.ctimeMs || content.bytes !== after.size) throw fail("Dependency input changed while read");
-    return { path: key, ...content, identity: physical(after) };
+    if (!unchangedFile(before, after) || content.bytes !== after.size) throw fail("Dependency input changed while read");
+    return content;
+  }
+  async function inspect(relative, name) {
+    const key = relative ? relative + "/" + name : name;
+    const file = path.join(root, key);
+    let before = await lstat(file);
+    if (before.isSymbolicLink()) {
+      const target = await readlink(file);
+      const resolved = path.resolve(path.dirname(file), target);
+      if (path.isAbsolute(target) || !resolved.startsWith(path.resolve(root) + path.sep)) throw fail("Dependency input link escapes its input");
+      recovery?.snapshot.push({ name: file, entry: before, target });
+      return { path: key, target };
+    }
+    if (before.isDirectory()) return { path: key, directory: true };
+    if (!before.isFile()) throw fail("Dependency input contains an unsupported file");
+    if (recovery) before = await recovery.prepareFile(file, before);
+    recovery?.snapshot.push({ name: file, entry: before });
+    if (recovery && (key === ".package-lock.json" || name.toLowerCase() === "package.json")) {
+      const proof = { path: key, bytes: before.size, sha256: null, identity: physical(before) };
+      recovery.deferred.set(evidencePath(file), { before, proof, readPayload: () => readPayload(file, before) });
+      return proof;
+    }
+    return { path: key, ...await readPayload(file, before), identity: physical(before) };
   }
   while (pending.length) {
     signal.throwIfAborted();
     const relative = pending.pop(), dir = path.join(root, relative);
-    await plainRoot(dir);
+    const directoryIdentity = await plainRoot(dir);
     const names = await readdir(dir);
     if (names.length > limits.maxEntriesPerDirectory) throw fail("Dependency input directory exceeds existing tree bound");
     const included = names.filter(name => relative || ![MARKER, ".cache"].includes(name)).sort();
+    recovery?.snapshot.push({ name: dir, relative, identity: directoryIdentity, members: new Set(included) });
     entries += included.length;
     if (entries > limits.maxTotalDirectoryEntries) throw fail("Dependency input exceeds existing tree bound");
     for (let offset = 0; offset < included.length; offset += FILE_BATCH_SIZE) {
@@ -300,7 +297,8 @@ async function inventoryOwned(root, limits, payloads, signal) {
     }
   }
   signal.throwIfAborted();
-  recordTaskOperationTiming("dependency-inventory-result", { entries, payloadReads, payloadReadBytes, reusedPayloads }, { detail: true });
+  if (recovery) recovery.report = () => ({ entries, payloadReads, payloadReadBytes, reusedPayloads });
+  else recordTaskOperationTiming("dependency-inventory-result", { entries, payloadReads, payloadReadBytes, reusedPayloads }, { detail: true });
   return { directories: directories.sort(), files: files.sort((a,b) => a.path.localeCompare(b.path)) };
 }
 
@@ -426,7 +424,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       await exclusive(path.join(input, "package-lock.json"), lockfileContent);
     };
     const recoverySignal = recovery && AbortSignal.any([lease?.signal, sharedLease.signal].filter(Boolean));
-    const seal = async (input, evidence = null) => {
+    const seal = async input => {
       await assertCurrent();
       const modules = path.join(input, "node_modules"), content = await inventory(modules, limits, payloads, signal);
       // Package payload is immutable. Every Task owns its own directory, stamp
@@ -443,36 +441,60 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
         modules: await plainRoot(modules), manifestSha256: digest(manifestContent), lockSha256: digest(lockfileContent),
         markerSha256: digest(marker), content };
       await assertCurrent();
-      if (evidence) {
-        const { content: _, ...computed } = installed;
-        const observed = { ...computed, recoveredFrom: evidence.installed.recoveredFrom };
-        if (!same(observed, evidence.installed)) throw fail("Retained dependency input identity changed");
-        const recheck = async () => {
-          const snapshot = await observeRecoveryInventory(modules, content, recoverySignal);
-          const currentContent = await inventory(modules, limits, payloads, recoverySignal);
-          if (!same(content, currentContent)) throw fail("Retained dependency input changed before publication");
-          // Bind the graph reader's lock and manifest bytes to the proof that
-          // is about to be published under the same owner.
-          const graphFiles = await recovery.verifyInstallation(root, evidence.marker, sharedLease, content);
-          const current = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
-          if (!same(observed, current.installed)) throw fail("Retained dependency input identity changed");
-          await assertCurrent();
-          return { directories: [[root, observed.root], [modules, observed.modules]],
-            files: [...evidence.files, ...graphFiles], snapshot, signal: recoverySignal };
-        };
-        const bytes = JSON.stringify({ ...observed, content });
-        await publishRecoveredInput(path.join(input, "input.json"), bytes, recheck);
-        return digest(bytes);
-      }
       await exclusive(path.join(input, "input.json"), JSON.stringify(installed));
     };
     const slotFile = path.join(root, "input.json");
     if (recovery) {
-      const evidence = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
+      const readEvidence = () => retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
+      const evidence = await measureTaskOperation("dependency-recovery-preflight", readEvidence);
       let publishedHash = null;
       if (await missing(slotFile)) {
-        await recovery.verifyInstallation(root, evidence.marker, sharedLease);
-        publishedHash = await seal(root, evidence);
+        const modules = path.join(root, "node_modules");
+        const snapshot = [];
+        const deferred = new Map();
+        let newlySealed = 0;
+        const prepareFile = async (file, entry) => {
+          const sealed = await sealRecoveryFile(file, entry, recoverySignal);
+          if (sealed !== entry) newlySealed += 1;
+          return sealed;
+        };
+        const scan = { deferred, snapshot, prepareFile };
+        const content = await inventory(modules, limits, payloads, recoverySignal, scan);
+        let graphReads = 0, graphReadBytes = 0;
+        const readGraphFile = async (file, entry, read, parse, expectedSha256) => {
+          recoverySignal.throwIfAborted();
+          const item = deferred.get(evidencePath(file));
+          if (!item || !unchangedFile(item.before, entry)) throw fail("Recovery graph evidence changed before publication");
+          if (item.proof.sha256 !== null) return item.graph;
+          const buffer = await read(item.before);
+          if (!unchangedFile(item.before, await lstat(file)) || buffer.length !== item.before.size) {
+            throw fail("Recovery graph evidence changed before publication");
+          }
+          item.proof.sha256 = digest(buffer);
+          if (expectedSha256 && item.proof.sha256 !== expectedSha256) throw fail("Retained npm installation evidence differs");
+          item.graph = parse(buffer);
+          graphReads += 1;
+          graphReadBytes += buffer.length;
+          return item.graph;
+        };
+        const failurePath = await recovery.verifyInstallation(root, evidence.marker, sharedLease, readGraphFile);
+        await measureTaskOperation("dependency-recovery-deferred-payloads", async () => {
+          for (const item of deferred.values()) {
+            recoverySignal.throwIfAborted();
+            if (item.proof.sha256 === null) item.proof.sha256 = (await item.readPayload()).sha256;
+          }
+        });
+        recordTaskOperationTiming("dependency-recovery-work", { ...scan.report(), graphReads, graphReadBytes, newlySealed });
+        const bytes = JSON.stringify({ ...evidence.installed, content });
+        await measureTaskOperation("dependency-recovery-publication", () => publishRecoveredInput(slotFile, bytes, async () => {
+          const current = await readEvidence();
+          if (!same(evidence.installed, current.installed)) throw fail("Retained dependency input identity changed");
+          await assertCurrent();
+          return { directories: [[root, evidence.installed.root], [modules, evidence.installed.modules]],
+            files: [...evidence.files, [failurePath, null]],
+            snapshot, signal: recoverySignal };
+        }));
+        publishedHash = digest(bytes);
       }
       const { bytes } = await readRecoveryEvidence(slotFile, MAX_RECOVERY_PROOF_BYTES);
       const { content, ...published } = JSON.parse(bytes);
@@ -484,7 +506,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       const contentMatches = publishedHash ? inputSha256 === publishedHash
         : same(content, await inventory(path.join(root, "node_modules"), limits, payloads, recoverySignal));
       if (!contentMatches || !same(evidence.installed,
-        (await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery })).installed)) {
+        (await readEvidence()).installed)) {
         throw fail("Published dependency input changed during recovery readback");
       }
       await assertCurrent();
