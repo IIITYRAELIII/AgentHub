@@ -1522,6 +1522,31 @@ export class TaskGitWorkspaceService {
     return objects;
   }
 
+  async recoverDependencyInput({ taskId, taskNumber, registeredProjectRoot, projectRoot, lockfile,
+    fingerprint, markerSha256, original }) {
+    const id = normalizedTaskId(taskId);
+    return this.withTaskLock(id, async lease => {
+      const taskRoot = await worktreeRoot(projectRoot);
+      const repoRoot = await this.managedRepositoryRoot(projectRoot, { taskId: id, taskNumber });
+      if (!repoRoot || !registeredProjectRoot || !samePath(repoRoot, await repositoryRoot(registeredProjectRoot))
+          || !samePath(projectRoot, path.join(taskRoot, path.relative(repoRoot, registeredProjectRoot)))) {
+        throw new Error("Dependency input recovery requires the original managed project scope");
+      }
+      const selected = path.resolve(projectRoot, lockfile);
+      if (path.isAbsolute(lockfile) || !(await trackedNpmLockfiles(taskRoot, projectRoot)).some(file => samePath(file, selected))) {
+        throw new Error("Dependency input recovery requires an exact tracked package-lock.json");
+      }
+      const dependencyLock = path.join(this.dataDir, "locks", `task-dependencies-${id}-${taskRepositoryKey(repoRoot)}`);
+      return withInterprocessLocks([dependencyLock], async dependencyLease => {
+        const owner = combinedLease(lease, dependencyLease);
+        const [result] = await this.prepareDependencies({ projectRoot, lockfiles: [selected], lease: owner,
+          sharedDependencies: this.#sharedDependencies(projectRoot, owner),
+          recovery: { fingerprint, markerSha256, original } });
+        return result;
+      }, { signal: lease.signal });
+    });
+  }
+
   #sharedDependencies(sourceRoot, outerLease) {
     return (fingerprint, operation) => {
       if (!/^[a-f0-9]{64}$/u.test(fingerprint)) throw new Error("Exact dependency compatibility required");

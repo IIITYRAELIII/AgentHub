@@ -296,6 +296,21 @@ owns its own bytes so an update of main cannot change a running Task's
 packages. Replaced per-file attachments retain their local files and cache. A
 project with task-local install inputs keeps its local npm path.
 
+A retained shared input with an npm success marker and no published proof can
+be recovered explicitly after the addressed Claim has durably stopped. Under
+the Task, dependency and shared input leases, recovery confirms the project,
+runtime compatibility, intent, pinned marker, installed lock, package graph
+and bounded inventory. The intent and marker must originate within the
+original Claim's lifetime. The final graph reads must match the lock and
+package metadata identities and hashes in the inventory before publication.
+After graph validation and the ownership fence, the no-replace publication
+checks exact directory membership, file identity and link targets against
+the bounded inventory, along with the retained evidence and staged proof.
+A successful recovery atomically publishes the proof
+without starting npm or attaching to the Task. The usual subsequent ensure
+can use that proof. A different input, incompatible install or unresolved
+process guard refuses and preserves the retained slot.
+
 Test integrates the addressed Task result into dev through the existing native
 Git owner. A conflict issues a bound native checkout; a normal resolution commit
 must match the captured parents/stages, preserve automatic clean context and

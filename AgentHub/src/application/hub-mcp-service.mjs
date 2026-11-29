@@ -16,7 +16,7 @@ import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, nor
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
 import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationConflictError, TaskAwaitIntegrationError, TaskWithdrawalDependencyError, TaskWithdrawalBusyError, TaskSquashTransferRejectedError } from "./task-lifecycle-service.mjs";
-import { TaskOperationReconciliationService } from "./task-operation-reconciliation-service.mjs";
+import { stoppedWorkflowReceipt, TaskOperationReconciliationService } from "./task-operation-reconciliation-service.mjs";
 import { TaskIntegrationRejectedError } from "./task-lifecycle-service.mjs";
 import { createWorkspaceCatalogMutationOwner } from "./sqlite-mutation-owner.mjs";
 import { McpAdmissionContentionError } from "../domain/mcp-admission-contention.mjs";
@@ -826,6 +826,14 @@ export class HubMcpService {
         operation_request_id: { type: "string" },
         expected_arguments_hash: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Optional legacy pin for the exact original arguments hash." },
         runtime_witness: { type: "object", description: "Existing trusted exact native retirement witness for a malformed original owned by a previous runtime." },
+        dependency_input_recovery: { type: "object", additionalProperties: false,
+          description: "Seal one retained dependency input from a stopped dependency Claim. Requires an explicit distinct request_id, task_id and expected_arguments_hash. No installation or Task changes.",
+          required: ["project_root", "lockfile", "fingerprint", "marker_sha256"],
+          properties: {
+            project_root: { type: "string" }, lockfile: { type: "string", description: "Package lockfile relative to the managed project root." },
+            fingerprint: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            marker_sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+          } },
         claim_custody: { type: "object", description: "Explicit forward ownership recovery. The default requires proof of legacy retirement. Isolated-source-v1 stages an independent full-object source/ref authority and fences legacy SQL writers. Two distinct exact request IDs.",
           properties: { action: { type: "string", enum: ["prepare", "fence"] },
             admission: { type: "string", enum: ["isolated-source-v1"] },
@@ -1201,7 +1209,9 @@ export class HubMcpService {
   async submitTaskOperation(name, args = {}) {
     if (!this.taskOperationCanSubmit(name)) return this.call(name, args);
     const context = this.#authorize(args.context_token);
-    if (name === "hub_task_operation_reconcile" && args.request_id == null) args = { ...args, request_id: randomUUID() };
+    if (name === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
+      args = { ...args, request_id: randomUUID() };
+    }
     return this.#submitTaskOperation(context, name, args, onAdmission => this.call(name, args, { onAdmission }));
   }
 
@@ -1241,7 +1251,9 @@ export class HubMcpService {
     await this.#startupReconciliation;
     const context = this.#authorize(args.context_token);
     const toolName = String(name ?? "");
-    if (toolName === "hub_task_operation_reconcile" && args.request_id == null) args = { ...args, request_id: randomUUID() };
+    if (toolName === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
+      args = { ...args, request_id: randomUUID() };
+    }
     if (MUTATING_TOOLS.has(toolName)) {
       // Check the durable successor envelope before occupying its request ID.
       if (toolName === "hub_task_claim" && args.forward_custody_request_id && !this.workspaceCatalog.mcpOperation(args.request_id)) {
@@ -3285,6 +3297,42 @@ export class HubMcpService {
     };
   }
 
+  async #recoverDependencyInput(caller, args, original, refuse) {
+    const recovery = args.dependency_input_recovery;
+    const task = args.task_id && this.taskBoard.task(args.task_id);
+    const fields = ["project_root", "lockfile", "fingerprint", "marker_sha256"];
+    if (Object.keys(args).some(key => !["context_token", "request_id", "operation_request_id", "task_id",
+      "expected_arguments_hash", "dependency_input_recovery"].includes(key))
+        || !task || args.request_id === original.requestId || args.expected_arguments_hash !== original.argumentsHash
+        || original.toolName !== "hub_task_claim" || original.workspaceId !== task.workspaceId
+        || original.workspaceId !== caller.workspaceId || original.streamId !== caller.streamId
+        || original.provider !== caller.provider || original.threadId !== caller.auditThreadId
+        || !["ensure", "verify"].includes(original.taskExecution?.arguments?.dependency_mode ?? "ensure")) {
+      refuse("Dependency input recovery requires the exact original dependency Claim and caller");
+    }
+    if (!recovery || Object.keys(recovery).length !== fields.length
+        || fields.some(key => typeof recovery[key] !== "string" || !recovery[key].length
+          || recovery[key].length > 4096 || recovery[key].includes("\0"))
+        || ![recovery.fingerprint, recovery.marker_sha256].every(value => /^[a-f0-9]{64}$/u.test(value))) {
+      refuse("Exact dependency input recovery identity is required");
+    }
+    let stopped;
+    try { stopped = stoppedWorkflowReceipt(original, task, { allowStoppedProjection: true }); }
+    catch (error) { refuse(error.message); }
+    if (!stopped || !this.taskGitWorkspaces?.recoverDependencyInput) {
+      refuse("Dependency input recovery requires an available owner and a durably stopped Claim");
+    }
+    const proof = await this.taskGitWorkspaces.recoverDependencyInput({
+      taskId: task.id, taskNumber: task.taskNumber,
+      registeredProjectRoot: this.#taskProjectRoot(caller),
+      projectRoot: recovery.project_root, lockfile: recovery.lockfile,
+      fingerprint: recovery.fingerprint, markerSha256: recovery.marker_sha256,
+      original: { requestId: original.requestId, argumentsHash: original.argumentsHash,
+        createdAtMs: original.createdAtMs, stoppedAtMs: original.taskExecution.cancellation.stoppedAtMs },
+    });
+    return { resolved: true, outcome: "dependency-input-recovered", operationId: original.requestId, ...proof };
+  }
+
   #claimAdmissionRefusal(receipt, taskId = null) {
     const proof = claimAdmissionNoEffectEvidence(receipt, taskId);
     if (!proof || typeof this.taskBoard.claimBindingForOperation !== "function"
@@ -3314,6 +3362,9 @@ export class HubMcpService {
       refuse("Original operation arguments differ");
     }
     if (this.#pendingMutations.has(operationId)) refuse("Original workflow worker is still active");
+    if (supplied.dependency_input_recovery != null) {
+      return this.#recoverDependencyInput(caller, supplied, original, refuse);
+    }
     if (supplied.claim_custody != null) return this.#claimCustody(caller, { ...supplied, task_id: taskId });
     if (!this.taskOperationCanSubmit(original.toolName)) refuse("Original receipt is not a Task operation");
     if (supplied.task_id == null && ["succeeded", "failed"].includes(original.status)) {

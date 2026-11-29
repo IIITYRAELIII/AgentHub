@@ -1048,6 +1048,16 @@ continuations above use their existing owners and exact receipt identities.
 For cancellation and reconciliation, a retry continues the control command
 and never repeats the original operation's effect.
 
+The original Claim caller may reconcile one retained shared dependency input
+by supplying `dependency_input_recovery` with the managed `project_root`,
+project-relative `lockfile`, `fingerprint` and `marker_sha256`. This control
+requires its own explicit `request_id`, the original `operation_request_id`,
+the `task_id` and exact `expected_arguments_hash`. It checks durable STOPPED
+retirement before using the existing Task and shared dependency owners. Its
+result identifies the fingerprint and installed proof hash. The original
+receipt and Task assignment keep their own histories. A same-ID (including
+post-publication) continuation reads the exact proof without re-running Claim.
+
 Long valid work has no transport-derived terminal deadline. A disconnected
 caller reads the original ID instead of submitting another mutation. A real
 UNKNOWN stays UNKNOWN; absence of a worker in the reader process is not proof of
