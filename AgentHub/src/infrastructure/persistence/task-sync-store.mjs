@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
@@ -2570,17 +2571,24 @@ export class LocalTaskSyncStore {
     return true;
   }
 
-  recordHistory(task, history, snapshot = null, nowMs = Date.now()) {
+  recordHistory(task, history, snapshot = null, nowMs = Date.now(), { onTiming = null } = {}) {
+    const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
     const capturedHistory = structuredClone(history);
-    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs), {
+    const timing = onTiming ? {
+      captureMs: performance.now() - captureStartedAt,
+      transactionMs: 0,
+      committedAt: null,
+    } : null;
+    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
+      ...(timing ? { onTiming: (queueTiming) => onTiming({ ...queueTiming, ...timing }) } : {}),
     });
   }
 
-  #recordHistory(task, history, snapshot, nowMs) {
+  #recordHistory(task, history, snapshot, nowMs, timing) {
     const existing = this.#readTask(task, true) ?? {};
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
@@ -2613,12 +2621,18 @@ export class LocalTaskSyncStore {
     const searchChanged = this.#searchHistoryFingerprint(next) !== searchFingerprint;
     if (!next) return false;
     if (!metadataChanged && !historyChanged && !searchChanged) return false;
-    this.#transaction(() => {
-      if (metadataChanged || historyChanged) this.#writeTask(next);
-      if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
-      if (historyChanged) this.#writeHistory(next, cleanedHistory);
-      this.#prune();
-    });
+    const transactionStartedAt = timing ? performance.now() : null;
+    try {
+      this.#transaction(() => {
+        if (metadataChanged || historyChanged) this.#writeTask(next);
+        if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
+        if (historyChanged) this.#writeHistory(next, cleanedHistory);
+        this.#prune();
+      });
+      if (timing) timing.committedAt = performance.now();
+    } finally {
+      if (timing) timing.transactionMs += (timing.committedAt ?? performance.now()) - transactionStartedAt;
+    }
     return Boolean(metadataChanged || historyChanged);
   }
 
