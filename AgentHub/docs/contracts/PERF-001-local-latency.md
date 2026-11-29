@@ -1335,8 +1335,8 @@ archive pages retain negotiated compression. An exact trace group uses
 identity on loopback when accepted. A forwarded exact trace group uses the
 regular compression path and has no 250 ms fallback once gzip is submitted.
 A latest history read, including a background refresh, a bounded chat or
-focused-turn open, and an interactive compact snapshot send their JSON
-directly on loopback when identity is accepted. These requests prefer
+focused-turn open, an interactive compact snapshot, and the authenticated
+runtime health response send their JSON directly on loopback when identity is accepted. These requests prefer
 gzip remotely and can send the same identity body if the compression
 callback is still pending after 250 ms. The compression slot remains held
 until its callback returns, and a late callback cannot write a second
