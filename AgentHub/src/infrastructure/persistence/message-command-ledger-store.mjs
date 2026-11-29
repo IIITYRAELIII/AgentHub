@@ -6,6 +6,7 @@ import { streamMessageDelivery } from "../../domain/deferred-input.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+const TERMINAL_STATES_SQL = [...TERMINAL_STATES].map((state) => `'${state}'`).join(", ");
 const ACTIVE_STATES = ["accepted", "queued", "attention-required", "dispatching", "started", "unknown"];
 const DEFAULT_MAX_ACTIVE_COMMANDS = 500;
 const DEFAULT_TERMINAL_HOT_LIMIT = 2_000;
@@ -87,6 +88,9 @@ function configureDatabase(database, now = Date.now) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS message_commands_terminal_idx
       ON message_commands(state, archived_at_ms, terminal_at_ms, client_user_message_id);
+    CREATE INDEX IF NOT EXISTS message_commands_missing_terminal_time_idx
+      ON message_commands(updated_at_ms, client_user_message_id)
+      WHERE terminal_at_ms IS NULL AND state IN (${TERMINAL_STATES_SQL});
     CREATE INDEX IF NOT EXISTS message_commands_occupancy_idx
       ON message_commands(state, occupancy_key, queue_order, accepted_at_ms, client_user_message_id);
   `);
@@ -1331,12 +1335,13 @@ export class MessageCommandLedgerStore {
       UPDATE message_commands
       SET terminal_at_ms = COALESCE(updated_at_ms, accepted_at_ms)
       WHERE client_user_message_id IN (
-        SELECT client_user_message_id FROM message_commands
-        WHERE state IN (${placeholders}) AND terminal_at_ms IS NULL
+        SELECT client_user_message_id
+        FROM message_commands INDEXED BY message_commands_missing_terminal_time_idx
+        WHERE terminal_at_ms IS NULL AND state IN (${TERMINAL_STATES_SQL})
         ORDER BY updated_at_ms, client_user_message_id
         LIMIT ?
       )
-    `).run(...terminalStates, this.#terminalArchiveBatch);
+    `).run(this.#terminalArchiveBatch);
     const hotCount = Number(this.#database.prepare(`
       SELECT COUNT(*) AS count FROM message_commands
       WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
