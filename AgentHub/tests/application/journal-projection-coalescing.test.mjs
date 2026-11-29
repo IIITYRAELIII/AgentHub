@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -135,6 +136,37 @@ test("live terminals written during an in-flight projection wait for one trailin
   const snapshot = JSON.stringify(await s.journal.snapshot());
   for (const index of [0, 1, 2, 3]) assert.ok(snapshot.includes(`Answer ${index}`));
   assert.equal(await s.records(), 4);
+});
+
+test("trailing projection measures coalescing and its repository barrier under the original", async t => {
+  const s = await liveDelivery(t);
+  await s.journal.upsertRecords([{ ...s.completion(0), id: randomUUID(), body: "fixture answer" }]);
+  const spans = [];
+  s.usage.setTraceService({ startBestEffortSpan: input => ({
+    finish: result => spans.push({ ...input, ...result, metadata: { ...input.metadata, ...result.metadata } }),
+  }) });
+  const gate = s.state.hold();
+  const leading = s.usage.project(null, { traceCommandId: "leading-original" });
+  try {
+    await gate.entered;
+    const trailing = s.usage.project(null, { traceCommandId: "trailing-original" });
+    assert.equal(s.state.calls.length, 1);
+    assert.equal(spans.filter(row => row.commandId === "trailing-original").length, 0);
+    gate.release();
+    await Promise.all([leading, trailing]);
+    assert.deepEqual(spans.filter(row => row.commandId === "trailing-original").map(row => row.stage), [
+      "journal-projection-coalesce", "journal-repository-barrier",
+    ]);
+    const barrier = spans.find(row => row.commandId === "trailing-original" && row.stage === "journal-repository-barrier");
+    assert.equal(barrier.metadata.action, "project-journal");
+    for (const key of ["queueWaitMs", "lockAcquireMs", "lockReleaseMs", "callerResumeMs"]) {
+      assert.ok(Number.isFinite(barrier.metadata[key]), key);
+    }
+    assert.equal(s.state.calls.length, 2);
+  } finally {
+    gate.release();
+    await leading;
+  }
 });
 
 test("a failed trailing projection keeps its terminals pending and the lane recovers exactly once", async (t) => {

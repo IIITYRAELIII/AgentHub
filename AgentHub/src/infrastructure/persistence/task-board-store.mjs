@@ -34,7 +34,7 @@ import { normalizedTaskGitReferences, taskBranchName, normalizedInitialNativeTes
 import { normalizedTaskSquashTransfer } from "../../domain/task-squash-transfer.mjs";
 import { normalizedTaskSquashCutover } from "../../domain/task-squash-cutover.mjs";
 import { selectedCompositionFields, selectedCompositionIdentity, selectedCompositionRequiredError,
-  normalizedSelectedAbsorption, selectedAbsorptionHandoff, assertSelectedAbsorptionTasks } from "../../domain/task-selected-composition.mjs";
+  normalizedSelectedAbsorption, selectedAbsorptionHandoff, assertSelectedAbsorptionTasks, originalNativeAbsorption } from "../../domain/task-selected-composition.mjs";
 import { normalizedTaskNumber, normalizedWorkspaceTaskPrefix, taskNumberParts } from "../../domain/task-number.mjs";
 import { taskProjectRoot } from "../../domain/task-project-root.mjs";
 import {
@@ -2674,8 +2674,7 @@ export class TaskBoardStore {
           streamId: raw.stream_id, threadId: raw.provider_thread_id, provider: raw.provider, toolName: raw.tool_name,
           argumentsHash: raw.arguments_hash, claimCustody: JSON.parse(raw.claim_custody_json ?? "null") });
         if (!fence || fence.phase !== "fenced" || fence.taskId !== taskId || fence.workspaceId !== workspaceId
-            || fence.successorClaimRequestId !== operationId || fence.original.provider !== provider
-            || fence.original.threadId !== threadId || fence.original.streamId !== streamId
+            || fence.successorClaimRequestId !== operationId
             || Number(current.row_revision) !== fence.taskRevision || current.stream_id !== fence.envelope.expected_owner_stream_id) {
           throw new TaskClaimCustodyRejectedError("Custody assignment identity or Task CAS differs");
         }
@@ -3002,7 +3001,7 @@ export class TaskBoardStore {
   #assertNativeAbsorptionHistory(database, history, taskId) {
     const proof = selectedCompositionFields({ taskId, resultCommit: history?.taskCommit,
       selectedComposition: history }).selectedComposition;
-    if (proof?.kind !== "native-task-integration-v1" || proof.absorptionHistory) {
+    if (proof?.kind !== "native-task-integration-v1" || originalNativeAbsorption(proof) !== proof) {
       throw selectedCompositionRequiredError("native accepted absorption root missing");
     }
     const row = database.prepare(`SELECT result_json FROM hub_task_lifecycle_outcomes
@@ -3016,6 +3015,8 @@ export class TaskBoardStore {
           && sameResolvedPath(ref.projectRoot, proof.repositoryRoot))) {
       throw selectedCompositionRequiredError("native accepted absorption outcome changed");
     }
+    this.#assertAbsorptionPriorOutcomes(database, proof.absorptionInput);
+    if (proof.absorptionHistory) this.#assertNativeAbsorptionHistory(database, proof.absorptionHistory, taskId);
     return proof;
   }
 
@@ -3178,7 +3179,7 @@ export class TaskBoardStore {
           : null;
         const absorptionInput = evidence?.nativeAbsorptionInput ?? evidence?.selectedComposition?.absorptionInput;
         if (evidence?.nativeAbsorptionHistory) {
-          if (absorptionInput || normalizedKind !== "workflow" || target !== "testing") {
+          if (evidence?.selectedComposition || normalizedKind !== "workflow" || target !== "testing") {
             throw selectedCompositionRequiredError("native accepted history requires ordinary Test");
           }
           this.#assertNativeAbsorptionHistory(database, evidence.nativeAbsorptionHistory, taskId);
@@ -3340,6 +3341,29 @@ export class TaskBoardStore {
     });
   }
 
+  committedNativeTestsForResult({ taskId, projectRoot, resultCommit, operationId = null }) {
+    return this.#withDatabase(database => {
+      const rows = database.prepare(`SELECT operation_id, result_json
+        FROM hub_task_lifecycle_outcomes
+        WHERE task_id = ? AND kind = 'workflow' ${operationId ? "AND operation_id = ?" : ""}
+          AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
+          AND json_extract(result_json, '$.evidence.outcome') = 'integrated'
+          AND json_extract(result_json, '$.evidence.resultCommit') = ?
+        ORDER BY completed_at_ms DESC, operation_id DESC`);
+      const parameters = operationId ? [taskId, operationId, resultCommit] : [taskId, resultCommit];
+      const tests = [];
+      for (const row of rows.iterate(...parameters)) {
+        const { task, evidence } = JSON.parse(row.result_json);
+        if (task.id === taskId && /^[a-f0-9]{40}$/u.test(evidence.devHeadCommit ?? "")
+            && task.gitReferences?.some(ref => ref.resultCommit === resultCommit
+              && sameResolvedPath(ref.projectRoot, projectRoot))) {
+          tests.push({ operationId: row.operation_id, devCommit: evidence.devHeadCommit });
+        }
+      }
+      return tests;
+    });
+  }
+
   committedNativeTestForDev({ workspaceId, devCommit } = {}) {
     return this.#withDatabase(database => {
       const rows = database.prepare(`SELECT operation_id FROM hub_task_lifecycle_outcomes
@@ -3470,8 +3494,7 @@ export class TaskBoardStore {
           ? database.prepare("SELECT settings_json FROM hub_streams WHERE id = ? AND workspace_id = ?").get(current.stream_id, current.workspace_id) : null;
         const configuredRoot = workspace && taskProjectRoot({ workspace: { settings: parsedSettings(workspace.settings_json) },
           stream: stream ? { settings: parsedSettings(stream.settings_json) } : null });
-        if (!configuredRoot || !projectRoot || !sameResolvedPath(configuredRoot, projectRoot)
-            || parsedSettings(workspace.settings_json).releaseWorkflowEnabled !== true) {
+        if (!configuredRoot || !projectRoot || !sameResolvedPath(configuredRoot, projectRoot)) {
           throw new Error("Unadmitted Await repository or Workspace changed");
         }
         const noEffect = { version: 1, code: "WORKFLOW_AWAIT_NOT_ADMITTED", taskId, projectRoot,
@@ -3529,6 +3552,9 @@ export class TaskBoardStore {
           selectedCompositionRequired: true, selectedComposition: evidence.selectedComposition });
         if (fields.selectedComposition.kind === "native-task-integration-v1") {
           this.#assertAbsorptionPriorOutcomes(database, fields.selectedComposition.absorptionInput);
+          if (fields.selectedComposition.absorptionHistory) {
+            this.#assertNativeAbsorptionHistory(database, fields.selectedComposition.absorptionHistory, taskId);
+          }
         }
         if (evidence.resultCommit !== resultCommit
             || !sameResolvedPath(fields.selectedComposition.repositoryRoot, projectRoot)
@@ -3610,12 +3636,12 @@ export class TaskBoardStore {
               || evidence.response?.gitWorkspace?.branch !== initialNativeTest.identity.sourceBranch
               || evidence.response?.gitIntegration?.integrated !== true) throw new Error("Initial native Test terminal binding changed");
         }
-        const pendingSelected = JSON.parse(transition.evidence_json ?? "{}")?.selectedComposition;
-        const pendingNativeInput = JSON.parse(transition.evidence_json ?? "{}")?.nativeAbsorptionInput;
-        const pendingNativeHistory = JSON.parse(transition.evidence_json ?? "{}")?.nativeAbsorptionHistory;
+        const pendingSelected = originalEvidence.selectedComposition;
+        const pendingNativeInput = originalEvidence.nativeAbsorptionInput;
+        const pendingNativeHistory = originalEvidence.nativeAbsorptionHistory;
         if (pendingNativeHistory) {
           this.#assertNativeAbsorptionHistory(database, pendingNativeHistory, transition.task_id);
-          if (pendingNativeInput || JSON.stringify(evidence?.nativeAbsorptionHistory) !== JSON.stringify(pendingNativeHistory)) {
+          if (JSON.stringify(evidence?.nativeAbsorptionHistory) !== JSON.stringify(pendingNativeHistory)) {
             throw selectedCompositionRequiredError("native accepted history changed before terminal");
           }
           if (evidence?.selectedComposition) {
@@ -3624,6 +3650,7 @@ export class TaskBoardStore {
             if (descriptor.kind !== "native-task-integration-v1" || descriptor.operationId !== operation
                 || descriptor.expectedTaskRevision !== Number(transition.expected_task_revision)
                 || descriptor.proofCommit !== evidence.devHeadCommit
+                || JSON.stringify(descriptor.absorptionInput) !== JSON.stringify(pendingNativeInput ?? pendingNativeHistory.absorptionInput)
                 || JSON.stringify(descriptor.absorptionHistory) !== JSON.stringify(pendingNativeHistory)) {
               throw selectedCompositionRequiredError("native corrected terminal lost accepted history");
             }
@@ -3631,7 +3658,7 @@ export class TaskBoardStore {
             const reused = this.#selectedCompositionForRelease(database, { taskId: transition.task_id,
               projectRoot: pendingNativeHistory.repositoryRoot, resultCommit: evidence?.resultCommit })?.selectedComposition;
             if (reused?.kind !== "native-task-integration-v1"
-                || JSON.stringify(reused.absorptionHistory ?? reused) !== JSON.stringify(pendingNativeHistory)
+                || JSON.stringify(originalNativeAbsorption(reused)) !== JSON.stringify(pendingNativeHistory)
                 || evidence?.response?.gitIntegration?.alreadyIntegrated !== true) {
               throw selectedCompositionRequiredError("native reuse has no exact original Test result");
             }
@@ -3644,6 +3671,7 @@ export class TaskBoardStore {
           if (descriptor.kind !== "native-task-integration-v1" || descriptor.operationId !== operation
               || descriptor.expectedTaskRevision !== Number(transition.expected_task_revision)
               || descriptor.proofCommit !== evidence?.devHeadCommit
+              || JSON.stringify(descriptor.absorptionHistory ?? null) !== JSON.stringify(pendingNativeHistory ?? null)
               || JSON.stringify(descriptor.absorptionInput) !== JSON.stringify(pendingNativeInput)
               || JSON.stringify(evidence?.nativeAbsorptionInput) !== JSON.stringify(pendingNativeInput)) {
             throw selectedCompositionRequiredError("native absorbed terminal differs from original admission");

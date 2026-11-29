@@ -137,7 +137,7 @@ let refreshTimer = null;
 let rateLimitRefreshTimer = null;
 let rateLimitRefreshRange = window.AgentHubStatisticsControls.storedLimitsRange(window.localStorage);
 let rateLimitRefreshInFlight = false;
-let refreshing = false;
+let refreshFlight = null;
 let refreshRequested = false;
 let connectionFailureCount = 0;
 let connectionFailureSince = 0;
@@ -264,6 +264,7 @@ const {
   historyContainsLatestAnswer,
   historyRefreshSourceRequired,
   historyMatchesIdentity,
+  identityKey,
   historicalMessagesForDisplay,
   hubErrorMessage,
   httpControlError,
@@ -904,7 +905,32 @@ function reconciledMessages(taskIdValue) {
   });
   // Live snapshots, durable history and the optimistic receipt can arrive in
   // either order. Re-run idempotent deduplication after all three were merged.
-  return chronologicalMessages(projectCanonicalMessages(visible), completionBoundariesByTask.get(taskIdValue));
+  const canonical = projectCanonicalMessages(visible);
+  const { searchHit, searchContext, searchOrder } = focusedHistoryWindowByTask.get(taskIdValue) ?? {};
+  if (searchContext?.length && !canonical.some((message) => message.provider === searchHit.provider
+    && message.threadId === searchHit.threadId && message.turnId === searchHit.turnId)) {
+    canonical.push(...projectCanonicalMessages(searchContext));
+  }
+  const boundaries = completionBoundariesByTask.get(taskIdValue);
+  const hitKey = searchHit ? identityKey(searchHit) : "";
+  if (!hitKey || canonical.some((message) => identityKey(message) === hitKey)) {
+    return chronologicalMessages(canonical, boundaries);
+  }
+  // The exact hit may have been folded into the final answer. Its position in
+  // the stored turn can distinguish it even when both items share a timestamp.
+  const hitPosition = searchOrder.get(hitKey);
+  if (hitPosition != null) {
+    const ordered = chronologicalMessages(canonical, boundaries);
+    const next = ordered.findIndex((message) => searchOrder.get(identityKey(message)) > hitPosition);
+    const previous = next < 0
+      ? ordered.findLastIndex((message) => searchOrder.get(identityKey(message)) < hitPosition)
+      : -1;
+    if (next >= 0 || previous >= 0) {
+      ordered.splice(next >= 0 ? next : previous + 1, 0, searchHit);
+      return ordered;
+    }
+  }
+  return chronologicalMessages([...canonical, searchHit], boundaries);
 }
 
 function deferredEntriesForTask(snapshot, taskIdValue) {
@@ -1838,7 +1864,7 @@ function observeQueuedRemoteMessage(commandId, params) {
         if (resolvedTaskId) renderTaskMessages(resolvedTaskId);
       }
       if (result?.snapshot) applySnapshot(result.snapshot);
-      else void refresh();
+      else void refresh({ afterSend: result?.accepted === true || result?.deferred === true });
     },
     reject: (error) => {
       releaseOptimisticQueue("rejected");
@@ -1854,14 +1880,22 @@ function observeQueuedRemoteMessage(commandId, params) {
   });
 }
 
-async function readSnapshot(params = {}) {
+async function readSnapshot(params = {}, signal) {
   await localSessionReady;
+  signal?.throwIfAborted();
   const query = snapshotQuery(params);
+  const traceId = params.clientTraceId;
+  const wireRequestId = traceId ? crypto.randomUUID() : "";
+  if (wireRequestId) query.set("clientHttpRequestId", wireRequestId);
   const response = await hubFetch(`/api/snapshot?${query}`, {
     headers: authorizationHeaders(),
     cache: "no-store",
+    signal,
   }, true, params.clientTraceId);
-  const payload = await response.json().catch(() => ({}));
+  const payload = await (wireRequestId
+    ? readTracedHttpJson(response, traceId, wireRequestId, "snapshot")
+    : response.json()).catch(() => ({}));
+  signal?.throwIfAborted();
   if (!response.ok) {
     throw new Error(String(payload.error ?? `Agent Hub: HTTP ${response.status}`));
   }
@@ -1947,16 +1981,14 @@ function readMarkerHttpAttempt(params) {
   };
 }
 
-async function readHistoryHttpResponse(response, traceId, requestId) {
-  const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
+function recordHttpResource(response, traceId, requestId, surface) {
   try {
-    const text = await measure("http-history-body", () => response.text());
-    return measure("http-history-json-parse", () => JSON.parse(text));
-  } finally {
+    if (surface !== "history" && new URL(response.url).origin !== window.location.origin) return;
     const entry = performance.getEntriesByName?.(response.url, "resource")?.findLast(resource =>
-      resource.serverTiming?.some(metric => metric.name === "hub-history" && metric.description === requestId));
+      resource.serverTiming?.some(metric => metric.name === `hub-${surface}` && metric.description === requestId));
     if (entry?.requestStart > 0 && entry.responseEnd >= entry.responseStart && entry.responseStart >= entry.requestStart) {
-      commandTrace.record("ui-control", "http-history-resource", entry.duration, traceId, {
+      commandTrace.record("ui-control", `http-${surface}-resource`, entry.duration, traceId, {
+        httpRequestId: requestId,
         browserBeforeRequestMs: entry.requestStart - entry.startTime,
         browserRequestToHeadersMs: entry.responseStart - entry.requestStart,
         browserBodyTransferMs: entry.responseEnd - entry.responseStart,
@@ -1964,11 +1996,29 @@ async function readHistoryHttpResponse(response, traceId, requestId) {
         decodedBodyBytes: entry.decodedBodySize,
       });
     }
+  } catch { /* Browser telemetry cannot change command delivery. */ }
+}
+
+async function readTracedHttpJson(response, traceId, requestId, surface) {
+  try {
+    return await commandTrace.measure("ui-control", `http-${surface}-json`, () => response.json(), traceId);
+  } finally {
+    recordHttpResource(response, traceId, requestId, surface);
+  }
+}
+
+async function readHistoryHttpResponse(response, traceId, requestId) {
+  const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
+  try {
+    const text = await measure("http-history-body", () => response.text());
+    return measure("http-history-json-parse", () => JSON.parse(text));
+  } finally {
+    recordHttpResource(response, traceId, requestId, "history");
   }
 }
 
 async function httpControl(action, params = {}, signal) {
-  if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params);
+  if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
   if (exactTracePage) {
@@ -1977,7 +2027,11 @@ async function httpControl(action, params = {}, signal) {
     await localSessionReady;
   }
   const commandId = crypto.randomUUID();
+  const tracedControl = ["send-message", "runtime-health", "snapshot"].includes(action);
+  const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
+    signal?.throwIfAborted();
+    const wireRequestId = tracedControl || historyTraceId ? crypto.randomUUID() : "";
     const requestParams = params.clientTiming
       ? {
           ...params,
@@ -2002,13 +2056,16 @@ async function httpControl(action, params = {}, signal) {
           "Content-Type": "application/json",
         },
         signal,
-        body: JSON.stringify({ action, params: requestParams, commandId }),
+        body: JSON.stringify({ action, params: requestParams, commandId,
+          ...(wireRequestId ? { clientHttpRequestId: wireRequestId } : {}) }),
       }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS,
       transportTrace);
       statusCode = response.status;
       const result = await (historyTraceId
-        ? readHistoryHttpResponse(response, historyTraceId, commandId)
+        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId)
+        : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control")
         : response.json()).catch(() => ({}));
+      signal?.throwIfAborted();
       if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
       outcome = "succeeded";
       return result;
@@ -2018,7 +2075,7 @@ async function httpControl(action, params = {}, signal) {
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
     wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
-    shouldRetry: (error) => String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
+    shouldRetry: (error) => !signal?.aborted && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
   if (payload.receiptId === commandId) {
     void acknowledgeLocalControl(commandId).catch((error) => {
@@ -3191,7 +3248,7 @@ function focusedHistoryMessages(focusedTurn) {
 
 function displayedHistory(id, base = historyWindowByTask.get(id) ?? []) {
   const focused = focusedHistoryWindowByTask.get(id);
-  return focused ? mergeNewestHistory(base, focused.messages) : base;
+  return focused && !focused.searchHit ? mergeNewestHistory(base, focused.messages) : base;
 }
 
 function displayHistoryRanges(id, ranges) {
@@ -3235,7 +3292,7 @@ function reconcileFocusedHistoryWindows(pins) {
   if (!Array.isArray(pins)) return [];
   const changed = [];
   for (const [id, focused] of focusedHistoryWindowByTask) {
-    if (pins.some((pin) => pinMatchesFocusedHistory(pin, focused))) continue;
+    if (focused.searchHit || pins.some((pin) => pinMatchesFocusedHistory(pin, focused))) continue;
     if (clearFocusedHistoryWindow(id)) changed.push(id);
   }
   return changed;
@@ -3372,7 +3429,16 @@ function applyOpened(result, {
     return;
   }
   const retainsPinnedFocus = Boolean(result.focusedTurn && exactNavigation?.pinId);
-  const newest = historyMessages(history, retainsPinnedFocus ? null : result.focusedTurn);
+  if (exactNavigation?.searchHit) {
+    focusedHistoryWindowByTask.set(id, {
+      searchHit: exactNavigation.searchHit,
+      searchContext: exactNavigation.searchContext,
+      searchOrder: exactNavigation.searchOrder,
+    });
+  } else if (selectTask && focusedHistoryWindowByTask.get(id)?.searchHit) {
+    clearFocusedHistoryWindow(id);
+  }
+  const newest = historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
@@ -4339,7 +4405,7 @@ function sendUserMessage(request, frozenParams = null) {
     },
     synchronize: async (result) => {
       if (result?.snapshot) applySnapshot(result.snapshot);
-      else if (result?.accepted || result?.deferred) await refresh();
+      else if (result?.accepted || result?.deferred) await refresh({ afterSend: true });
       if (result?.threadId && (
         String(result.threadId) !== String(identity?.threadId ?? "")
         || String(result?.provider ?? identity?.provider ?? "") !== String(identity?.provider ?? "")
@@ -4694,10 +4760,6 @@ document.addEventListener("agenthub:board-action", (event) => {
     if (!action) return;
     const { type: _type, ...params } = detail;
     if (lastSnapshot && ["move", "status"].includes(detail.type)) params.responseView = "task-board";
-    if (detail.type === "complete") {
-      params.completionMode = "archive";
-      params.retainArtifacts = true;
-    }
     let result = await control(action, params);
     while (["complete", "remove"].includes(detail.type) && result.lifecycleResult?.confirmationRequired) {
       const decision = await window.AgentHubTaskCleanupConfirmation.confirm({
@@ -5992,7 +6054,13 @@ agentHub.on("workspace-search:query", ({ workspaceId, query, offset, limit, appe
     agentHub.toast(message);
   });
 });
+let workspaceSearchOpening = null;
+agentHub.on("workspace-search:cancel-open", () => {
+  if (workspaceSearchOpening && currentNavigation(workspaceSearchOpening)) beginNavigation();
+  workspaceSearchOpening = null;
+});
 agentHub.on("workspace-search:open", (result) => {
+  if (workspaceSearchOpening?.id === result.id && currentNavigation(workspaceSearchOpening)) return null;
   const params = {
     workspaceId: result.workspaceId,
     streamId: result.streamId,
@@ -6002,20 +6070,54 @@ agentHub.on("workspace-search:open", (result) => {
     turnThreadId: result.turnThreadId,
     turnId: result.turnId,
     itemId: result.itemId,
+    role: result.role,
     limit: 20,
   };
-  return runNavigation(
-    { streamId: params.streamId, provider: params.provider, threadId: params.taskThreadId },
-    () => control("workspace-message-open", params),
-    (opened) => {
-      applyOpened(opened);
-      agentHub.closeWorkspaceMessageSearch({ restoreFocus: false });
-      document.querySelector("[data-view-button='chat']")?.click();
-      replaceRoute("#/chat/"
-        + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
-        + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
-    },
-  );
+  const exactNavigation = {
+    provider: params.provider, threadId: params.taskThreadId, turnId: params.turnId,
+    itemId: params.itemId, role: params.role, workspaceSearch: true,
+  };
+  const identity = { streamId: params.streamId, provider: params.provider, threadId: params.taskThreadId };
+  const opening = runNavigation(identity, async () => {
+    const opened = await control("workspace-message-open", params);
+    const message = opened?.focusedMessage;
+    // The history envelope follows the Stream head. The addressed item can
+    // belong to a different provider or an earlier Thread of that Stream.
+    if (opened?.history?.streamId !== params.streamId || !message
+      || message.provider !== params.provider || message.threadId !== params.taskThreadId
+      || message.turnThreadId !== params.turnThreadId || message.turnId !== params.turnId
+      || message.itemId !== params.itemId || message.role !== params.role) {
+      throw new Error("Agent Hub вернул другое сообщение из поиска.");
+    }
+    const hitKey = identityKey(exactNavigation);
+    const searchHit = focusedHistoryMessages(opened.focusedTurn).find((item) => identityKey(item) === hitKey);
+    if (!searchHit) throw new Error("Не удалось открыть сообщение из поиска.");
+    const candidate = opened.history.focusedItem;
+    const focused = candidate?.id === params.turnId && candidate.provider === params.provider
+      && candidate.threadId === params.taskThreadId ? candidate : null;
+    const searchContext = focused
+      ? historyMessages({ items: [focused] }).map(({ historyOrder, ...item }) => item)
+      : [];
+    const searchOrder = new Map();
+    for (const [index, item] of (focused?.messages ?? []).entries()) {
+      const key = identityKey({ ...exactNavigation, itemId: item.itemId, role: item.role });
+      if (key) searchOrder.set(key, index);
+    }
+    return { opened, searchHit, searchContext, searchOrder, history: opened.history };
+  }, ({ opened, searchHit, searchContext, searchOrder }) => {
+    workspaceSearchOpening = null;
+    agentHub.closeWorkspaceMessageSearch({ restoreFocus: false });
+    agentHub.showSelectedTask();
+    replaceRoute("#/chat/"
+      + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
+      + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
+    applyOpened(opened, { exactNavigation: { ...exactNavigation, searchHit, searchContext, searchOrder } });
+  });
+  const request = { id: result.id, generation: navigationIntents.capture() };
+  workspaceSearchOpening = request;
+  return opening.finally(() => {
+    if (workspaceSearchOpening === request) workspaceSearchOpening = null;
+  });
 });
 agentHub.on("context:compact", () => runAction(async () => {
   const result = await control("compact-context", exactSelectedTaskParams());
@@ -6256,22 +6358,32 @@ function refreshConnectionLatency() {
   return connectionLatencyProbe;
 }
 
-async function refresh({ reportError = false } = {}) {
-  if (refreshing) {
-    refreshRequested = true;
-    return;
+async function refresh({ reportError = false, afterSend = false } = {}) {
+  if (refreshFlight) {
+    // A confirmed send may replace a background Web read once. Other callers
+    // still coalesce; the VS Code bridge has no cancellation handshake.
+    if (!afterSend || refreshFlight.afterSend || !refreshFlight.controller) {
+      refreshRequested = true;
+      return;
+    }
+    refreshFlight.controller.abort();
   }
   window.clearTimeout(refreshTimer);
   refreshTimer = null;
-  refreshing = true;
+  const flight = { afterSend, controller: vscode ? null : new AbortController() };
+  refreshFlight = flight;
+  const signal = flight.controller?.signal;
   try {
     await composerRecoveryBarrier;
     const previousSnapshot = lastSnapshot;
     await prepareSnapshotTransport();
+    signal?.throwIfAborted();
     let snapshotResult = await control(
       "snapshot",
       window.AgentHubSnapshotTransport.requestParams(lastSnapshot),
+      { signal },
     );
+    if (refreshFlight !== flight) return;
     if (snapshotResponseIsStale(snapshotResult)) {
       refreshRequested = true;
       return;
@@ -6285,7 +6397,9 @@ async function refresh({ reportError = false } = {}) {
         snapshotResult = await control(
           "snapshot",
           window.AgentHubSnapshotTransport.requestParams(null),
+          { signal },
         );
+        if (refreshFlight !== flight) return;
         if (snapshotResponseIsStale(snapshotResult)) {
           refreshRequested = true;
           return;
@@ -6309,19 +6423,23 @@ async function refresh({ reportError = false } = {}) {
       console.error("Agent Hub visible history refresh failed", error);
     });
   } catch (error) {
-    recordTransientConnectionFailure();
-    if (reportError) throw error;
-  } finally {
-    refreshing = false;
-    if (refreshRequested) {
-      refreshRequested = false;
-      refreshTimer = window.setTimeout(refresh, 0);
-      return;
+    if (refreshFlight === flight) {
+      recordTransientConnectionFailure();
+      if (reportError) throw error;
     }
-    const active = Boolean(lastSnapshot?.tasks?.some(
-      (task) => task.running || task.activityUnknown || task.context?.compacting || task.maintenance,
-    )) || [...visibleStreamTaskIds].some(historyNeedsCatchUp) || historyNeedsCatchUp(selectedTaskId);
-    refreshTimer = window.setTimeout(refresh, active ? 1_200 : 5_000);
+  } finally {
+    if (refreshFlight === flight) {
+      refreshFlight = null;
+      if (refreshRequested) {
+        refreshRequested = false;
+        refreshTimer = window.setTimeout(refresh, 0);
+      } else {
+        const active = Boolean(lastSnapshot?.tasks?.some(
+          (task) => task.running || task.activityUnknown || task.context?.compacting || task.maintenance,
+        )) || [...visibleStreamTaskIds].some(historyNeedsCatchUp) || historyNeedsCatchUp(selectedTaskId);
+        refreshTimer = window.setTimeout(refresh, active ? 1_200 : 5_000);
+      }
+    }
   }
 }
 

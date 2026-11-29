@@ -4,7 +4,7 @@ import { PersistentBackgroundJobStore } from "../infrastructure/persistence/back
 import { FailedTelegramUpdateStore } from "../infrastructure/persistence/failed-update-store.mjs";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
 
-export async function createBackgroundWorkComposition({
+export function createBackgroundWorkComposition({
   backgroundDirectory,
   contourExternalEffects = null,
   failedUpdatesDirectory,
@@ -20,7 +20,8 @@ export async function createBackgroundWorkComposition({
   const failedUpdateStore = new FailedTelegramUpdateStore({
     directoryPath: failedUpdatesDirectory,
   });
-  await failedUpdateStore.load();
+  // The failed-update owner loads its retained files before preserving a failed
+  // update. Preparing the Web interface does not need that diagnostics scan.
 
   const backgroundJobStore = new PersistentBackgroundJobStore({
     directoryPath: backgroundDirectory,

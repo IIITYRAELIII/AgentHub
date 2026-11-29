@@ -18,6 +18,10 @@ export class TaskCleanupConfirmationRejectedError extends Error {
   }
 }
 
+export function taskCleanupIsConfirmed(args) {
+  return args?.confirm_cleanup ?? Boolean(args?.expected_cleanup_token);
+}
+
 export function cleanupConfirmationCapsule(result) {
   if (result?.confirmationRequired !== true || !["complete", "delete"].includes(result.action)
       || !validCleanupToken(result, result.action === "complete" && result.preview?.retainedWithoutCleanup === true) || !result.task?.id

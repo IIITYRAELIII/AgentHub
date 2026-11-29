@@ -172,6 +172,29 @@ Content-free reuse-check/window and render measurements distinguish eliminated
 render work from preserved ledger reads, callbacks and queue waits. A no-dirty
 result alone never establishes unchanged projection inputs.
 
+## Codex App Server output
+
+The owned App Server generation delegates stdout framing, UTF-8 accounting and
+JSON decoding to one worker. Pipe backpressure bounds chunks in transit to a
+512 KiB threshold plus the crossing chunk. This threshold is separate from
+the decoded frame and process RSS. Explicit metadata-only resume requests omit
+turns. A legacy server that ignores the option can still send an intact frame;
+its original wire size is counted and the unused turns are removed in the
+worker before handoff. Full reads and addressed turn pages retain their existing
+results. The worker-side fallback can be removed when the supported Codex
+channel proves that all accepted versions honor the option. One ordered
+output channel feeds the existing RPC and notification
+owners. Stop discards the old output and naturally exiting processes drain
+complete frames. A replacement starts after the retiring worker joins and its
+exit is reported. Pending RPC timeouts still distinguish dispatched unknown
+effects from requests that did not reach the pipe.
+
+Existing latest-response diagnostics retain only bounded RPC identities and
+numeric queue, assembly, byte count, parsing and delivery observations.
+Delivery includes worker serialization, main-process scheduling and decoding
+the worker message. Response duration includes provider work and transport
+wait. Protocol data and parser error excerpts stay out of the measurements.
+
 ## Bounded Codex trace and fact projections
 
 The browser's canonical history cache follows the existing open-column layout,
@@ -217,6 +240,10 @@ budget for agent evidence or change automatic preview reads
   rehashing the same bytes from the opened file. Any appended bytes in the
   requested snapshot still pass through the parser. The response carries the
   complete prefix hash and the same group and ambiguity checks (ADR-HUB-546).
+  Creating a quote renders the complete selection on the first click while
+  this exact read runs. The original client trace ID links provisional
+  quote paint, source read, verified draft binding and confirmed paint.
+  Provisional paint does not indicate that the quote can be submitted.
 Pages return at most 50 groups and 512 KiB. An oversized block fails visibly,
 without truncation. Exact provider/Thread/turn/item and duplicate-source checks
 remain mandatory.
@@ -337,9 +364,12 @@ exclusive CPU attribution to that request. Synchronous encode deltas cover that
 specific operation. No pre-callback network queue duration is invented.
 
 The existing runtime health sampling tick may take one internal CPU sample per
-process when its measured event-loop p95 reaches two seconds. It opens no TCP
-debugger endpoint and executes no debugger evaluation. Sampling targets fifteen
-seconds at a ten-millisecond interval; a delayed stop callback is reported as
+process when its measured event-loop p95 reaches two seconds or that tick runs
+at least two seconds late. The tick records its wall-clock window and monotonic
+overrun. A profile started by a late tick covers the following interval and
+cannot identify what ran during the preceding stall. It opens no TCP debugger
+endpoint and executes no debugger evaluation. Sampling targets fifteen seconds
+at a ten-millisecond interval. A delayed stop callback is reported as
 timer overrun rather than a hard deadline. Shutdown stops and drains that sample
 before closing the existing trace worker. Only twenty bounded code-location
 stacks and counters are retained through that worker; raw profiles, source text,
@@ -689,6 +719,13 @@ order, so permanent failures cannot starve a later page and a full page never
 creates a zero-delay loop. Transient contention uses one runtime-scoped
 single-flight retry with capped exponential backoff; a bounded low-frequency
 pass retains eventual recovery after that fast budget or an enumeration failure.
+Startup terminal-recovery spans retain the original terminal command identity
+and include the startup trace ID so their queue and projection time can be joined
+to startup. The startup-notifications span identifies the pre-Ready action
+terminal-admission and the post-Ready actions terminal-projections and
+telegram-delivery. The legacy migration loop has one separate
+span under that startup ID. A current journal record with retained time or usage is
+not rewritten merely because an older terminal payload omitted those fields.
 Usage-history aggregation and pricing/image-estimate metadata scans also execute
 in that existing worker. After legacy-read readiness is established, statistics
 reads do not wait on the runtime mutation FIFO or materialize its ledger. They
@@ -827,6 +864,12 @@ revision and repairs through the ordinary projection owner before ACK. Lost
 ACK is idempotent. No SQL transaction spans import, projection or worker RPC.
 Read/ACK worker spans and the import span retain the original cycle identity
 across retries and contain only counts, bytes, queue and elapsed measurements.
+After journal point-read initialization, a bounded comparison reads committed
+SQLite state without joining the mutation queue. Import and checkpoint writes
+still use the canonical mutation lane and their revision fences. Barrier
+telemetry distinguishes repository wait and predecessor occupancy, lock
+admission, preparation, release and resumption. A projection waiting behind
+another coalesced projection measures that interval separately.
 
 A window is `(acknowledgedRevision, snapshotUpperRevision]`, with a tuple cursor
 inside it; initial paging includes revision zero. Completion timestamps are
@@ -869,7 +912,31 @@ must not scan, materialize, stringify or compress the journal on the Hub event
 loop. Test Contour comparison runs in an isolated worker. Production journal
 publication reads one SQLite snapshot and performs JSON encoding plus gzip in an
 isolated worker; compression favors bounded CPU over the smallest possible
-artifact. Synchronous SQLite stores on the Hub loop reuse initialized handles,
+artifact. Under the existing publication command ID, separate attempt timing
+records preparation, HTTP delivery and retry scheduling. A bounded delivery
+result reports attempted chunks, HTTP acknowledgements and the last observed
+HTTP status without logging response bodies or changing publication authority.
+For HTTP control requests with a recognized command ID, send, runtime health
+and snapshot keep origin dispatch, authorization, body read and JSON parsing,
+and actual response write timing under that identity. Snapshot build reports
+bounded existing phase timings even without a selected conversation. A
+controller result and an HTTP write are separate from browser acknowledgement.
+A send records admission return, in-memory message receipt projection, and
+durable desktop receipt return under the same original message ID as the
+existing deferred wake due time and timer lag. These return timestamps are
+distinct from the intake writer's commit. The echoed per-request wire ID ties
+the attempt-specific controller and receipt spans to its HTTP finish.
+The browser creates a fresh diagnostic wire ID for each HTTP retry while the
+durable command ID and ACK remain tied to the original command. A legacy
+client without a distinct wire identity uses its existing command ID.
+The ordinary GET snapshot uses the same monotonic HTTP entry and retains
+origin dispatch and authorization before measuring snapshot construction.
+The direct browser pairs completed Resource Timing entries only through an
+echoed HTTP request identity on the observed same-origin response. Resource
+queue, time to headers, body delivery and JSON read remain diagnostic evidence
+under the original command ID. Missing or aborted entries supply no fabricated
+timing and never affect recovery or acknowledgement.
+Synchronous SQLite stores on the Hub loop reuse initialized handles,
 batch hierarchy metadata reads and use immediate `SQLITE_BUSY` failure with
 asynchronous retry rather than blocking busy waits. Mutation retries are
 deadline-bounded, yield through timers between attempts and retain the original
@@ -978,7 +1045,11 @@ selection response or conditional background history response. The existing
 history-page-paint and control measurements share that selection's client trace
 identity and fixed loaded-asset marker. The read ACK retains its own original
 identity and existing paint/receipt/marker-clear spans; exact final identity
-correlates it with displayed history without turning a click into read evidence.
+correlates it with displayed history. A queue click on a locally rendered answer
+uses its existing DOM card without a history read. Queue entries contain scalar metadata.
+The terminal transaction maintains a chronological index, allowing the account cursor
+to seek directly to pending entries. The browser creates the first group of buttons
+on open and adds further groups as the reader approaches the end.
 An unchanged repeated selection uses the existing select-task mutation plus
 known-version task-history read instead of another full open-task history page.
 Layout notification yields to the synchronous selection intent before starting
@@ -1192,6 +1263,16 @@ identity; hardlinked byte counts are not new disk allocations. A disposable fixt
 measures these producer effects, not reclaimed production GB or provider latency.
 Existing repository/pool and exact dependency-key locks serialize only their own
 resources; an unknown process tree retains its original lifetime fence.
+
+For a fresh durable Test or Await consumer without a reusable exact pack, the
+existing owner sends the imported object closure to one native
+`git pack-objects` call. The `native:object-consumer-pack` span measures it.
+An Await consumer can copy an existing owned pack and index from a completed
+intake or an exact subset of the selected Git results. A newly required
+closure delta is packed separately. The `native:object-consumer-copy` span
+covers this path. Consumers keep independent files and connectivity checks.
+The import queries selected objects, and validates its existing receipt and
+publishes refs through its original owner. See ADR-HUB-568 and ADR-HUB-574.
 
 ## Cold history selection dependency
 

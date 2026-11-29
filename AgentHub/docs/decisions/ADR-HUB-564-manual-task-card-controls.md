@@ -5,9 +5,11 @@ request supersedes the previous-executor idle requirement for reassignment.
 The existing authorization, Workspace boundary, task address and revision
 remain authoritative.
 
-Ordinary archive retains artifacts, Git references, workflow status and history.
+Explicit archive with artifact retention keeps files, Git references, workflow
+status and history. The published Close path keeps its existing cleanup and
+durable intent.
 The Task store commits the closed card and its exact receipt together.
-The ordinary retained archive uses a distinct confirmation token. A stale token
+The retained archive uses a distinct confirmation token. A stale token
 is refused before Git inspection. Inventory confirmations and previously
 admitted cleanup retain their existing meaning.
 Publication, release-service closure, optional Git cleanup and permanent

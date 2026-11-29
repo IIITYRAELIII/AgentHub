@@ -38,9 +38,10 @@ owner's pending work and already launched clients. See
 The Dashboard closes a Task card independently of its delivery workflow.
 The card moves to the closed archive and retains its workflow status, Git
 references, requirements, checklist, attachments, and activity history.
-The ordinary Dashboard archive and MCP retained archive also keep the branches
-and worktrees. The Tasks archive displays cards under their retained workflow
-status. A user can reassign an archived card without reopening it.
+Ordinary Dashboard Close removes the Task's managed branches and working
+directories. Explicit archive with artifact retention keeps them. The Tasks
+archive displays cards under their retained workflow status. A user can reassign
+an archived card without reopening it.
 When cleanup leaves paths or branches, the confirmation asks
 "Всё равно закрыть?" and lists the remaining items. A second confirmation is
 required if unexpected leftovers first appear after cleanup, and the user can

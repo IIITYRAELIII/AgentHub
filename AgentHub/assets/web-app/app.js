@@ -5055,6 +5055,7 @@ function openWorkspaceMessageSearch(requestedWorkspaceId = "") {
 }
 
 function closeWorkspaceMessageSearch({ restoreFocus = true } = {}) {
+  emit("workspace-search:cancel-open");
   state.workspaceMessageSearch.open = false;
   clearTimeout(workspaceMessageSearchIndexPollTimer);
   renderWorkspaceMessageSearch();
@@ -5092,6 +5093,7 @@ function requestWorkspaceMessageSearch({ append = false } = {}) {
 workspaceMessageSearchToggle?.addEventListener("click", openWorkspaceMessageSearch);
 workspaceMessageSearchClose?.addEventListener("click", () => closeWorkspaceMessageSearch());
 workspaceMessageSearchInput?.addEventListener("input", () => {
+  emit("workspace-search:cancel-open");
   clearTimeout(workspaceMessageSearchTimer);
   workspaceMessageSearchTimer = window.setTimeout(() => requestWorkspaceMessageSearch(), 250);
 });
@@ -6665,10 +6667,17 @@ function restoreRetainedChatScroll(snapshot) {
   window.requestAnimationFrame(apply);
 }
 
-function renderedMessageTarget({ turnId, itemId } = {}) {
+function matchesMessageTarget(message, { turnId, itemId, provider, threadId, role } = {}) {
+  return String(message.turnId ?? "") === String(turnId ?? "")
+    && String(message.itemId ?? "") === String(itemId ?? "")
+    && (!provider || message.provider === provider)
+    && (!threadId || message.threadId === threadId)
+    && (!role || message.role === role);
+}
+
+function renderedMessageTarget(identity) {
   return [...chatLog.querySelectorAll("[data-item-id]")].find((node) => (
-    String(node.dataset.turnId ?? "") === String(turnId ?? "")
-    && String(node.dataset.itemId ?? "") === String(itemId ?? "")
+    matchesMessageTarget(node.dataset, identity)
   )) ?? null;
 }
 
@@ -6681,13 +6690,14 @@ function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   });
   const scrollController = chatScrollControllers.get(chatScroll);
   const navigationGeneration = scrollController?.beginExactNavigation();
-  target.setAttribute("data-pin-highlight", "");
+  const highlight = identity.workspaceSearch ? "data-search-match" : "data-pin-highlight";
+  target.setAttribute(highlight, "");
   target.tabIndex = -1;
   target.scrollIntoView({ block: "center", behavior });
   target.focus({ preventScroll: true });
   scrollController?.completeExactNavigation(navigationGeneration);
-  if (messagePinStatus) messagePinStatus.textContent = "Закреплённое сообщение показано";
-  window.setTimeout(() => target.removeAttribute("data-pin-highlight"), 4_000);
+  if (messagePinStatus && !identity.workspaceSearch) messagePinStatus.textContent = "Закреплённое сообщение показано";
+  window.setTimeout(() => target.removeAttribute(highlight), 4_000);
   return true;
 }
 
@@ -6990,6 +7000,15 @@ function renderMessagesContent({
       visibleLimit = allMessages.length - index;
       state.messageRenderLimits.set(taskId, visibleLimit);
     }
+  }
+  const searchIndex = exactNavigation?.workspaceSearch
+    ? allMessages.findIndex((message) => message.provider === exactNavigation.provider
+      && message.threadId === exactNavigation.threadId && message.turnId === exactNavigation.turnId)
+    : -1;
+  const searchLimit = searchIndex >= 0 ? allMessages.length - searchIndex : 0;
+  if (searchLimit > visibleLimit) {
+    visibleLimit = searchLimit;
+    state.messageRenderLimits.set(taskId, visibleLimit);
   }
   const messages = MessageView.messageTailWindow(allMessages, visibleLimit);
   renderHistoryLoader();
@@ -7995,7 +8014,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     "data-item-id": message.itemId ?? "",
     "data-message-key": message.messageKey ?? "",
     "data-delivery-state": message.deliveryState ?? "",
-    "data-provider": String(task?.provider ?? "none"),
+    "data-provider": String(message.provider ?? task?.provider ?? "none"),
     ...(maintenance && message.measurementKind === "estimated"
       ? { title: String(message.maintenanceDetail ?? "Предварительная оценка провайдера после свёртки") }
       : {}),
@@ -9025,7 +9044,8 @@ function updateSendState() {
     || currentTaskReferences().length > 0
     || currentAnnotations().length > 0;
   const preparing = currentAttachmentPreviews().length > 0;
-  composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest()) || preparing;
+  composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest())
+    || preparing || Boolean(currentAnnotationPreview());
   composerQuickMessages?.querySelectorAll("button").forEach((button) => {
     button.disabled = !state.selectedId || Boolean(currentPendingComposerRequest()) || preparing;
   });
@@ -9127,6 +9147,8 @@ function sendComposerRequest({
   restoreOnReject = false,
 } = {}) {
   if (!state.selectedId || currentPendingComposerRequest()) return;
+  // An ordinary submit includes the draft. Quick-send owns its own text.
+  if (clearComposer && currentAnnotationPreview()) return;
   if (currentAttachmentPreviews().length) {
     showToast("Вложения ещё готовятся. Дождись подготовки или удали их перед отправкой.");
     return;
@@ -9796,17 +9818,24 @@ function setAnnotations(next) {
   updateSendState();
 }
 
+function currentAnnotationPreview() {
+  return pendingAnnotationOperations.get(state.selectedId)?.preview ?? null;
+}
+
 function renderAnnotations() {
+  const preview = currentAnnotationPreview();
   annotationsBox.replaceChildren();
-  annotationsBox.hidden = annotations.length === 0;
+  annotationsBox.hidden = annotations.length === 0 && !preview;
   annotations.forEach(appendAnnotation);
+  if (preview) annotationsBox.append(preview);
 }
 
 function appendAnnotation(annotation, index) {
+  const pending = index == null;
   const card = el("div", { class: "annotation" }, [
     el("div", { class: "annotation-content" }, [
       el("span", { class: "annotation-quote", tabindex: "0", text: annotation.quote }),
-      el("textarea", {
+      pending ? el("small", { role: "status", text: "Проверяем источник цитаты…" }) : el("textarea", {
         class: "annotation-comment",
         "data-annotation-comment-index": index,
         rows: 1,
@@ -9817,6 +9846,7 @@ function appendAnnotation(annotation, index) {
     ]),
     el("button", {
       type: "button", class: "annotation-remove", "data-annotation-index": index,
+      "data-cancel-annotation-preview": pending,
       title: "Убрать аннотацию", "aria-label": "Убрать аннотацию", text: "×",
     }),
   ]);
@@ -9825,6 +9855,11 @@ function appendAnnotation(annotation, index) {
 }
 
 annotationsBox.addEventListener("click", (event) => {
+  if (event.target.closest("[data-cancel-annotation-preview]") && currentAnnotationPreview()) {
+    clearPendingAnnotation(state.selectedId);
+    composerInput.focus({ preventScroll: true });
+    return;
+  }
   const remove = event.target.closest("[data-annotation-index]");
   if (!remove) return;
   setAnnotations(annotations.filter((_, i) => Number(remove.dataset.annotationIndex) !== i));
@@ -10080,11 +10115,17 @@ function duplicateResponseAnnotation(left, right) {
 function clearPendingAnnotation(taskId) {
   const operation = pendingAnnotationOperations.get(taskId);
   pendingAnnotationOperations.delete(taskId);
-  operation?.dismiss();
+  operation?.dismiss?.();
+  if (operation?.preview) {
+    operation.preview.remove();
+    annotationsBox.hidden = annotationsBox.childElementCount === 0;
+    if (state.selectedId === taskId) updateSendState();
+  }
 }
 
 async function addAnnotation(selection) {
-  if (!normalizedAnnotationQuote(selection?.quote)) {
+  const quote = normalizedAnnotationQuote(selection?.quote);
+  if (!quote) {
     showToast("Выделите фрагмент сообщения или рассуждения.");
     return false;
   }
@@ -10096,18 +10137,31 @@ async function addAnnotation(selection) {
   const started = trace.now();
   const isSelectedOperation = () => state.selectedId === taskId
     && composerTaskOperationCurrent(operation, { allowDraftEdits: true });
-  const pendingMessage = "Проверяем источник цитаты…";
-  operation.dismiss = showToast(pendingMessage, null, { persistent: true });
+  const captured = selection.traceSource ?? captureCodexTraceSelection(selection);
   pendingAnnotationOperations.set(taskId, operation);
   const isPending = () => pendingAnnotationOperations.get(taskId) === operation;
-  trace.afterPaint("ui-render", "annotation-pending", started, commandId, {}, () => ({
-    outcome: !toast.hidden && toast.textContent === pendingMessage ? "succeeded" : "cancelled",
-  }), () => isPending() && isSelectedOperation());
+  if (captured?.taskId === taskId) {
+    // The text is already visible at the source. Keep its composer copy outside
+    // the durable draft until the exact source and all three hashes are checked.
+    const preview = appendAnnotation({ quote }, null);
+    operation.preview = preview;
+    annotationsBox.hidden = false;
+    updateSendState();
+    trace.afterPaint("ui-render", "annotation-preview", started, commandId, {}, () => ({
+      outcome: preview.getClientRects().length && !preview.closest("[hidden]") ? "succeeded" : "cancelled",
+    }), () => isPending() && isSelectedOperation() && preview.isConnected);
+  } else {
+    const pendingMessage = "Проверяем источник цитаты…";
+    operation.dismiss = showToast(pendingMessage, null, { persistent: true });
+    trace.afterPaint("ui-render", "annotation-pending", started, commandId, {}, () => ({
+      outcome: !toast.hidden && toast.textContent === pendingMessage ? "succeeded" : "cancelled",
+    }), () => isPending() && isSelectedOperation());
+  }
 
   let next;
   try {
     next = await trace.measure("ui-interaction", "annotation-source",
-      () => responseAnnotationFromSelection(selection, commandId), commandId,
+      () => responseAnnotationFromSelection({ ...selection, traceSource: captured }, commandId), commandId,
       result => ({ outcome: result ? "succeeded" : "failed" }));
   } catch {
     next = responseAnnotationRefusal("source-error", commandId);
@@ -10158,17 +10212,21 @@ function closeAnnotationContextMenu() {
   annotationContextMenu.hidden = true;
 }
 
-function openAnnotationContextMenu(event, selection) {
+function captureCodexTraceSelection(selection) {
   const group = traceDetailSources.get(selection.surface);
   const projection = group ? sourceMessageForSelection(selection) : null;
-  const locator = projection && responseAnnotationSurfaceLocator(selection.message, selection.surface);
+  if (projection?.message.provider !== "codex") return null;
+  const locator = responseAnnotationSurfaceLocator(selection.message, selection.surface);
+  if (!locator?.traceGroupId) return null;
+  return { taskId: state.selectedId, projection, locator, nativeItemId: group.sourceItemId,
+    text: String(selection.surface.textContent ?? "") };
+}
+
+function openAnnotationContextMenu(event, selection) {
   pendingAnnotationSelection = {
     ...selection,
     clipboardText: selectedMessageClipboard(selection)?.text ?? selection.quote,
-    ...(locator?.traceGroupId && projection.message.provider === "codex" ? {
-      traceSource: { taskId: state.selectedId, projection, locator, nativeItemId: group.sourceItemId,
-        text: String(selection.surface.textContent ?? "") },
-    } : {}),
+    traceSource: captureCodexTraceSelection(selection),
   };
   annotationContextMenu.hidden = false;
   const menuRect = annotationContextMenu.getBoundingClientRect();
@@ -12195,7 +12253,7 @@ const AgentHub = {
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
-      if (sameMessages && selectedSurfaceOwned) {
+      if (sameMessages && selectedSurfaceOwned && !exactNavigation.workspaceSearch) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         focusRenderedMessage(exactNavigation, { behavior: reducedMotion ? "auto" : "smooth" });
       } else {
@@ -12323,9 +12381,7 @@ const AgentHub = {
     const received = Array.isArray(payload?.results) ? payload.results : [];
     search.results = append ? [...search.results, ...received] : received;
     search.total = Math.max(0, Number(payload?.total) || 0);
-    search.nextOffset = Number.isSafeInteger(Number(payload?.nextOffset))
-      ? Number(payload.nextOffset)
-      : null;
+    search.nextOffset = Number.isSafeInteger(payload?.nextOffset) ? payload.nextOffset : null;
     search.indexing = payload?.indexing ?? null;
     search.loading = false;
     search.error = "";
@@ -14694,7 +14750,13 @@ function renderUsageHistoryContent() {
   if (status === "ready") {
     buildUsageChart(payload);
     renderUsageBurnSummary(payload, burnAnalysis);
-    const scopeNote = "Учтён весь локальный расход; расход других устройств — только в интервалы активности того же аккаунта на этом компьютере.";
+    const undated = payload.undatedUsage;
+    const undatedNote = undated?.turnCount > 0
+      ? ` Время завершения неизвестно у ${undated.turnCount} ход(ов). Расход вне графика: ${
+        formatUsageValue(usageUnit === "qu" ? undated.quotaUnits : undated.credits, usageUnit)
+      }${undated.unpricedCount ? `, без тарифа: ${undated.unpricedCount}` : ""}.` : "";
+    const scopeNote = "Учтён весь локальный расход; расход других устройств — только в интервалы активности того же аккаунта на этом компьютере."
+      + undatedNote;
     if (intensity) {
       usageNote.textContent = burnAnalysis?.forecastAvailable
         ? `${scopeNote} EMA считает календарный темп расхода cr/мин; прогноз суток не использует неизвестные лимиты Codex или Claude.`
