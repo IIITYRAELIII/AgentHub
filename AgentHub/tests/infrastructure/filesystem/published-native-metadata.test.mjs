@@ -66,6 +66,9 @@ async function fixture(t) {
 
 test("ordinary Test inherits exact published notes/version while main remains fixed, with terminal publication fencing", async t => {
   const f = await fixture(t), operationId = "published-notes-test";
+  // A locally selected build can lack retained source while the exact published
+  // Git history needed by Test is still available.
+  await save(f.runtimeRoot, "current.json", JSON.stringify({ current: "local-dev-without-source" }));
   const result = await f.service.snapshotAndMerge({ taskId: f.taskId, projectRoot: f.primary, operationId });
   assert.equal(result.integration.integrated, true);
   assert.equal(result.snapshot.headCommit, f.task.resultCommit);

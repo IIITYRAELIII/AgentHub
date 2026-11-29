@@ -4883,7 +4883,9 @@ export class TaskGitWorkspaceService {
     const runtimeRoot = path.dirname(this.dataDir);
     const planRevision = `native-test:${snapshot.taskId}:${snapshot.headCommit}`;
     let baseline = expected?.baseline ?? null;
-    if (expected === undefined && publication?.generation && published && !sourcePublication) {
+    // Ordinary Test composes Git inputs. Only an explicitly adopted result may
+    // need the installed repair history; earlier originals keep their binding.
+    if (expected === undefined && adoptions.length && publication?.generation && published && !sourcePublication) {
       baseline = await installedNativeHistoryBaseline({ git, repositoryRoot: snapshot.repositoryRoot,
         primaryMainCommit: dev.mainCommit, publishedRevision: published, tasks, runtimeRoot, planRevision, adoptions,
         inheritedMainMetadata: [dev.headCommit],

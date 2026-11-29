@@ -276,6 +276,10 @@ const normalizedBaseProvenance = normalizedReleaseBaseProvenance;
 // receipt cannot retroactively repair a candidate that lacks it.
 async function durablePublishedRevision(environment, primaryRoot) {
   const state = await readPublicationState(publicationStateFile(environment));
+  return publicationRevisionForRepository(state, primaryRoot);
+}
+
+function publicationRevisionForRepository(state, primaryRoot) {
   const entry = publicationStateRepositories(state ?? {}).find((item) => samePath(item.root, primaryRoot));
   return entry?.revision ?? null;
 }
@@ -1020,7 +1024,8 @@ export class TaskIntegrationGitService {
     });
   }
 
-  async #nativeHistoryAuthority({ projectRoot, provenance, planRevision, tasks, expectedPublishedMetadata = undefined, primary = null, verifiedLocalSource = null }) {
+  async #nativeHistoryAuthority({ projectRoot, provenance, planRevision, tasks, expectedPublishedMetadata = undefined,
+    primary = null, verifiedLocalSource = null, publication = undefined }) {
     return measureTaskOperation("native:history-authority", async () => {
     // Isolated composition keeps original Test and publication receipts at the parent owner.
     const dataDir = this.#publicationDataDir;
@@ -1044,7 +1049,8 @@ export class TaskIntegrationGitService {
     if (adoptions.length) throw new Error("Native adopted history requires its exact installed-source preparation binding");
     if (provenance?.kind !== NATIVE_MAIN_PROVENANCE) return null;
     const publishedMetadata = await publishedMetadataContext({ repositoryRoot: initial.root,
-      publication: await readPublicationState(publicationStateFile(this.#environment)),
+      publication: publication === undefined ? await readPublicationState(publicationStateFile(this.#environment)) : publication,
+      verified: expectedPublishedMetadata,
       git: (args, options = {}) => runGit(args, { ...options, cwd: initial.root }) });
     if (!publishedMetadata && expectedPublishedMetadata === undefined) return null;
     if (!publishedMetadata || publishedMetadata.commit !== provenance.publishedBaseCommit
@@ -1856,7 +1862,7 @@ export class TaskIntegrationGitService {
         const current = await primarySnapshot(initial.root, primaryOptions);
         assertPrimarySnapshot(current, "native release promotion");
         if (current.mainCommit !== ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) || current.headCommit !== initial.headCommit
-            || current.branchRef !== initial.branchRef
+            || current.branchRef !== initial.branchRef || !samePath(current.commonDir, initial.commonDir)
             || (!ordinaryAwait && (current.dirty.indexFingerprint !== initial.dirty.indexFingerprint
               || current.dirty.fingerprint !== initial.dirty.fingerprint))) {
           throw new Error("Registered primary changed during native release preparation");
@@ -1868,13 +1874,14 @@ export class TaskIntegrationGitService {
             throw new Error("reviewed main authority changed during native PreRelease preparation");
           }
         }
-        if (await durablePublishedRevision(this.#environment, initial.root) !== published) {
+        const publication = await readPublicationState(publicationStateFile(this.#environment));
+        if (publicationRevisionForRepository(publication, initial.root) !== published) {
           throw new Error("Publication authority changed during native release preparation");
         }
         if (assertLegacyMetadataCurrent) await assertLegacyMetadataCurrent();
         if (verifiedLocalSource) await assertLocalSourceCurrent();
         else {
-          const currentAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, primary: current });
+          const currentAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, primary: current, publication });
           if (taskGitIdentityHash(currentAuthority) !== taskGitIdentityHash(historyAuthority)) {
             throw new Error("Native Task history authority changed during release preparation");
           }
