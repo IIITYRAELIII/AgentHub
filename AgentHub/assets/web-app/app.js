@@ -7511,12 +7511,20 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
   // A later closing tag can turn earlier literal text into a disclosure.
   const trackPrefix = liveScope && !/<details\b/iu.test(text);
   const previous = trackPrefix ? liveMarkdownPrefixes.get(target) : null;
-  const reusePrefix = previous?.scope === liveScope && previous.anchor.parentNode === target
+  const isAppend = previous?.scope === liveScope && (!previous.anchor || previous.anchor.parentNode === target)
     && text.length > previous.text.length && text.startsWith(previous.text);
+  let anchor = isAppend ? previous.anchor : null;
+  let offset = isAppend ? previous.offset : 0;
+  if (isAppend) {
+    for (const card of previous.visualizations) {
+      if (card.anchor.parentNode !== target || !card.anchor.artifactReady) break;
+      ({ anchor, offset } = card);
+    }
+  }
+  const reusePrefix = Boolean(anchor);
   const disclosureState = reusePrefix ? null : MessageView.captureMarkdownDetailsState(target);
-  const offset = reusePrefix ? previous.offset : 0;
   if (reusePrefix) {
-    while (target.lastChild !== previous.anchor) target.lastChild.remove();
+    while (target.lastChild !== anchor) target.lastChild.remove();
   } else target.replaceChildren();
   if (!trackPrefix && liveScope) liveMarkdownPrefixes.delete(target);
   const lines = text.slice(offset).split("\n");
@@ -7526,6 +7534,9 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
   const headingPattern = /^\s*(#{1,6})\s+(.+)$/u;
   const listItemPattern = /^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u;
   let checkpoint = null;
+  const visualizations = [];
+  let measuredLine = 0;
+  let measuredOffset = offset;
   let canCheckpoint = trackPrefix;
   let canEndAtBlank = true;
   let index = 0;
@@ -7551,8 +7562,8 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       continue;
     }
     if (isVisualizationLine(line)) {
-      // The artifact may become available on the next append. Keep its
-      // one-shot loading element in the part the renderer refreshes.
+      // The next append may pass this boundary only after the exact card
+      // has loaded its artifact. An unavailable card must retry on append.
       canCheckpoint = false;
       const { provider, threadId, streamId, turnId, itemId } = visualizationOwner;
       const load = provider === "codex" && threadId && streamId && turnId && itemId
@@ -7560,8 +7571,13 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
             provider, threadId, streamId, turnId, itemId, markerHash, resolve, reject,
           }))
         : null;
-      target.append(visualization.card(line, load));
+      const card = visualization.card(line, load);
+      target.append(card);
       index += 1;
+      if (trackPrefix && index < lines.length) {
+        while (measuredLine < index) measuredOffset += lines[measuredLine++].length + 1;
+        visualizations.push({ anchor: card, offset: measuredOffset });
+      }
       continue;
     }
     const disclosure = detailsDepth < 32 ? MessageView.markdownDetailsAt(lines, index) : null;
@@ -7672,11 +7688,11 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
   if (disclosureState) MessageView.restoreMarkdownDetailsState(target, disclosureState);
   if (checkpoint) {
     liveMarkdownPrefixes.set(target, {
-      scope: liveScope, text, anchor: checkpoint.anchor,
+      scope: liveScope, text, anchor: checkpoint.anchor, visualizations,
       offset: text.length - lines.slice(checkpoint.index).join("\n").length,
     });
-  } else if (reusePrefix) {
-    liveMarkdownPrefixes.set(target, { ...previous, text });
+  } else if (reusePrefix || visualizations.length) {
+    liveMarkdownPrefixes.set(target, { scope: liveScope, text, anchor, offset, visualizations });
   } else if (liveScope) liveMarkdownPrefixes.delete(target);
 }
 

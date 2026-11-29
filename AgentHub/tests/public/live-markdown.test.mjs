@@ -91,9 +91,9 @@ test("an exact live visualization that was unavailable can load on the next appe
     itemId: "visualization-answer", responsePhase: "final_answer", author: "Codex" };
   const marker = "\uE200visualize\uE202" + JSON.stringify({ path: "chart.html", title: "Chart" }) + "\uE201";
   const initial = "Stable paragraph\n\n" + marker + "\n\nWriting";
-  const publish = (text) => page.evaluate(({ owner, text }) => {
+  const publish = (text, owner = identity) => page.evaluate(({ owner, text }) => {
     window.AgentHub.setLive("stream-a", { ...owner, text });
-  }, { owner: identity, text });
+  }, { owner, text });
   const body = page.locator("[data-live-body]");
   const card = body.locator("hub-message-visualization");
   await publish(initial);
@@ -106,6 +106,7 @@ test("an exact live visualization that was unavailable can load on the next appe
   await publish(initial + " is done");
   await card.scrollIntoViewIfNeeded();
   await card.frameLocator("iframe").frameLocator("iframe").getByText("Visible chart").waitFor();
+  await page.waitForFunction(() => Number(document.querySelector("[data-live-body] hub-message-visualization iframe")?.height) < 180);
   assert.equal(await body.evaluate((node) => node.firstElementChild === window.__liveMarkdownBeforeChart), true);
   assert.match(await body.textContent(), /Writing is done/u);
   const [{ markerHash }] = requests;
@@ -113,5 +114,86 @@ test("an exact live visualization that was unavailable can load on the next appe
   const { provider, streamId, threadId, turnId, itemId } = identity;
   assert.deepEqual(requests, Array.from({ length: 2 }, () => ({ provider, streamId, threadId, turnId, itemId, markerHash })));
   assert.equal(await card.locator("iframe").getAttribute("sandbox"), "allow-scripts");
+
+  await card.evaluate((node) => { window.liveChartFrame = node.querySelector("iframe"); });
+  await publish(initial + " is done now");
+  assert.equal(await card.evaluate((node) => node.querySelector("iframe") === window.liveChartFrame), true);
+  assert.match(await body.textContent(), /Writing is done now/u);
+  await card.frameLocator("iframe").frameLocator("iframe").getByText("Visible chart").waitFor();
+  assert.equal(requests.length, 2);
+
+  const nextItemId = "another-visualization-answer";
+  await publish(initial + " is done now too", { ...identity, itemId: nextItemId });
+  await card.scrollIntoViewIfNeeded();
+  await card.frameLocator("iframe").frameLocator("iframe").getByText("Visible chart").waitFor();
+  assert.equal(await card.evaluate((node) => node.querySelector("iframe") === window.liveChartFrame), false);
+  assert.deepEqual(requests.slice(2), [{ provider, streamId, threadId, turnId, itemId: nextItemId, markerHash }]);
   assert.deepEqual(diagnostics.filter((error) => !error.includes("The document is sandboxed and lacks")), []);
+});
+
+test("a failed visualization shell is retried on append before the frame can be reused", async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+  const diagnostics = await openFixture(page, { surface: "browser", localWeb: true, directTransport: true });
+  const shell = await readFile(new URL("../../assets/web-app/visualization-frame.html", import.meta.url), "utf8");
+  let shellReads = 0;
+  await page.route("**/visualization-frame.html", (route) => {
+    shellReads += 1;
+    return route.fulfill({
+      status: shellReads === 1 ? 503 : 200, contentType: "text/html",
+      body: shellReads === 1 ? "<main>Temporary shell failure</main>" : shell,
+    });
+  });
+  const reads = [];
+  await page.route("**/api/control", (route) => {
+    const { action, params } = route.request().postDataJSON();
+    if (action !== "task-history" || !params?.visualization) return route.fallback();
+    const { provider, threadId, streamId, visualization } = params;
+    const address = { provider, threadId, streamId, ...visualization };
+    reads.push(address);
+    return route.fulfill({ json: { ok: true, result: { ...address, html: "<p>Rendered artifact</p>" } } });
+  });
+
+  const identity = { provider: "codex", streamId: "stream-a", threadId: "thread-a", turnId: "shell-turn",
+    itemId: "shell-answer", responsePhase: "final_answer", author: "Codex" };
+  const marker = "\uE200visualize\uE202" + JSON.stringify({ path: "chart.html", title: "Chart" }) + "\uE201";
+  const initial = marker + "\n\nWriting";
+  const publish = (text) => page.evaluate(({ owner, text }) => {
+    window.AgentHub.setLive("stream-a", { ...owner, text });
+  }, { owner: identity, text });
+  const card = page.locator("[data-live-body] hub-message-visualization");
+  const shellFrame = card.locator("iframe");
+  await publish(initial);
+  await card.scrollIntoViewIfNeeded();
+  await card.frameLocator("iframe").getByText("Temporary shell failure").waitFor();
+  assert.equal(await shellFrame.getAttribute("height"), "180");
+  await shellFrame.evaluate((node) => {
+    window.failedShell = node;
+    window.dispatchEvent(new MessageEvent("message", {
+      source: window, origin: "null", data: { kind: "agent-hub-visualization-size", height: 64 },
+    }));
+  });
+  assert.equal(await shellFrame.getAttribute("height"), "180");
+
+  await publish(initial + " again");
+  await card.scrollIntoViewIfNeeded();
+  await card.frameLocator("iframe").frameLocator("iframe").getByText("Rendered artifact").waitFor();
+  await page.waitForFunction(() => Number(document.querySelector("[data-live-body] hub-message-visualization iframe")?.height) < 180);
+  assert.equal(await shellFrame.evaluate((node) => {
+    window.confirmedShell = node;
+    return node !== window.failedShell;
+  }), true);
+  assert.equal(shellReads, 2);
+  assert.equal(reads.length, 2);
+  assert.deepEqual(reads[1], reads[0]);
+  assert.equal(await shellFrame.getAttribute("sandbox"), "allow-scripts");
+
+  await publish(initial + " again, finished");
+  assert.equal(await shellFrame.evaluate((node) => node === window.confirmedShell), true);
+  await card.frameLocator("iframe").frameLocator("iframe").getByText("Rendered artifact").waitFor();
+  assert.equal(shellReads, 2);
+  assert.equal(reads.length, 2);
+  assert.deepEqual(diagnostics.filter((error) => !error.includes("The document is sandboxed and lacks")
+    && !error.includes("503")), []);
 });
