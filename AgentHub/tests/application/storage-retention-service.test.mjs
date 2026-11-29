@@ -425,6 +425,33 @@ test("coalesced run and shutdown wait for in-flight owner; stop admits no next a
   assert.equal(f.calls.length, 1);
 });
 
+test("restart observes a delayed preview before any artifact is admitted", async t => {
+  const f = await setup(t, { maxUnits: 1 });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.owner.preview = async () => {
+    entered.resolve();
+    await release.promise;
+    return { status: "retained", reason: "fixture-retained" };
+  };
+  const service = f.make();
+  const flight = service.runOnce();
+  try {
+    await entered.promise;
+    const activity = service.restartActivity();
+    assert.equal(activity.phase, "preview");
+    assert.equal(activity.owner, f.owner.id);
+    assert.equal(activity.retentionOperationId, undefined);
+    assert.ok(activity.elapsedMs >= 0);
+    assert.deepEqual(f.store.get("storage-retention:v1").metadata.pending, []);
+  } finally {
+    release.resolve();
+    await flight;
+  }
+  assert.equal(service.restartActivity(), null);
+  assert.deepEqual(f.calls, []);
+});
+
 test("slow approved preview keeps a SAME durable unadmitted intent for the next bounded pass", async t => {
   let clock = 0, previews = 0;
   const f = await setup(t, { clock: () => clock, maxUnits: 1 });

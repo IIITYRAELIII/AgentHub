@@ -169,6 +169,18 @@ export function createRuntimeRestartComposition({
     stopTimers: stopRuntimeTimers,
     stopMedia: () => mediaController.stop(),
     resumeAfterAbort: () => startRuntimeTimers(),
+    checkManualCutover: (operationId) => {
+      const activity = storageRetention?.restartActivity?.();
+      if (!activity) return;
+      const { elapsedMs, ...metadata } = activity;
+      try {
+        traceService?.recordBestEffort?.({
+          commandId: operationId, stage: "restart-storage-retention", transport: "runtime",
+          outcome: "blocked", monotonicDurationMs: elapsedMs, metadata,
+        });
+      } catch { /* Diagnostics cannot change restart admission. */ }
+      throw new Error("Фоновая уборка ещё не завершилась. Отправка доступна.");
+    },
     packageHandoff: maintenanceOperations ? {
       preflight: preflightPackageRestart,
       arm: (request) => armPackageRestart({ request, store: maintenanceOperations }),

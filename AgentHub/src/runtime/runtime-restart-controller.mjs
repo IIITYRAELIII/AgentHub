@@ -36,6 +36,7 @@ export class RuntimeRestartController {
     stopTimers,
     stopMedia,
     resumeAfterAbort = () => {},
+    checkManualCutover = () => {},
     launchReplacement,
     recoverPrevious,
     abortRestart,
@@ -58,7 +59,7 @@ export class RuntimeRestartController {
       getRequest, updateOffset, hasBlockingWork, setWaiting, updateMessage, saveState,
       resources, beginStopping, stopTimers, stopMedia, resumeAfterAbort, launchReplacement,
       recoverPrevious, abortRestart, finishSuccessfulReplacement, isStopping, logger,
-      captureException, measure, packageHandoff,
+      captureException, measure, packageHandoff, checkManualCutover,
     });
   }
 
@@ -105,6 +106,15 @@ export class RuntimeRestartController {
         }
       } catch (error) {
         return this.#abort(error, "package-backup-preflight", false, request);
+      }
+    }
+    if (!request.metadata?.packageHandoff) {
+      try {
+        // The check and stopping fence share one synchronous turn. A refusal
+        // here precedes every shutdown effect and leaves input admission open.
+        this.checkManualCutover(request.operationId);
+      } catch (error) {
+        return this.#abort(error, "storage-retention", false, null, { recoverResources: false });
       }
     }
     if (!this.beginStopping()) return { status: "ignored" };
@@ -196,7 +206,7 @@ export class RuntimeRestartController {
     return { status: "replaced" };
   }
 
-  async #abort(error, phase, resumeRuntime, packageRequest = null) {
+  async #abort(error, phase, resumeRuntime, packageRequest = null, { recoverResources = true } = {}) {
     this.#capture(error, phase);
     this.logger.error("Cannot prepare runtime restart:", error.message);
     let abortError = null;
@@ -213,14 +223,16 @@ export class RuntimeRestartController {
       abortError = recoveryError;
       this.logger.error("Cannot persist aborted restart state:", recoveryError.message);
     }
-    try {
-      if (resumeRuntime) await this.resumeAfterAbort();
-      const recover = await this.resources.recover({ label: "Restart polling recovery failed" });
-      if (failed(recover)) throw lifecycleFailure("recover", recover);
-    } catch (recoveryError) {
-      this.#capture(recoveryError, "abort-recovery");
-      abortError ??= recoveryError;
-      this.logger.error("Cannot resume aborted restart:", recoveryError.message);
+    if (recoverResources) {
+      try {
+        if (resumeRuntime) await this.resumeAfterAbort();
+        const recover = await this.resources.recover({ label: "Restart polling recovery failed" });
+        if (failed(recover)) throw lifecycleFailure("recover", recover);
+      } catch (recoveryError) {
+        this.#capture(recoveryError, "abort-recovery");
+        abortError ??= recoveryError;
+        this.logger.error("Cannot resume aborted restart:", recoveryError.message);
+      }
     }
     return { status: "aborted", phase, error, restartStateSettled, ...(abortError ? { abortError } : {}) };
   }

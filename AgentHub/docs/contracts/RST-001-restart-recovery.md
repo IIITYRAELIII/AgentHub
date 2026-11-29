@@ -217,8 +217,13 @@ cooperative admission budget. Restart recovers that child through the existing
 store; release drift requires a new preview on that SAME unadmitted identity.
 An admitted or uncertain effect still follows original-owner reconciliation.
 A lost reply remains with the SAME original child and is reconciled, never replayed as a
-new delete. Unknown resources do not starve every other owner. Shutdown stops new
-admission and drains the actual effect before closing stores or releasing the
+new delete. Unknown resources do not starve every other owner. A manual restart
+checks the current storage-retention pass before entering cutover. If a pass is
+still active, the original restart settles as a pre-cutover failure, input stays
+open, and the pass keeps its lease and original intent. The restart trace
+identifies the phase that was in progress without recording its binding or paths.
+Once cutover starts, storage retention cannot start another pass. Shutdown stops
+new admission and drains the actual effect before closing stores or releasing the
 instance lock; a timeout does not prove the child stopped. Policy v1 owns
 redundant completed/published native merge transports. Policy v2 adds only
 explicitly retired runtime bodies with exact current-pointer custody, fresh
