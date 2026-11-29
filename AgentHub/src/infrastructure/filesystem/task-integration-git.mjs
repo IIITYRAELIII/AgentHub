@@ -9,7 +9,7 @@ import { TaskPreparationRejectedError } from "../../domain/task-preparation-erro
 import { assertPreparationCheckpoint } from "./release-preparation-guard.mjs";
 import { createSelectedGitBundle } from "./selected-git-bundle.mjs";
 import { runOwnedGit, TaskGitWorkspaceService } from "./task-git-workspace.mjs";
-import { readOwnGitPublicationOrigin } from "../persistence/task-publication-history.mjs";
+import { hasOwnGitPublicationReceipt, readOwnGitPublicationOrigin } from "../persistence/task-publication-history.mjs";
 import { assertInstalledLocalSourceBaseline, installedNativeHistoryBaseline, publishedMetadataContext, assertInstalledAgreedMainOrigin, assertOwnGitPublicationOrigin, assertHistoricalChangelog } from "./local-source-baseline.mjs";
 import { readNativeUpstreamAdoptions, assertNativeUpstreamOrigin } from "./native-upstream-adoption.mjs";
 import { inspectPublishedNotesArchive, archivePublishedNotesCheckout } from "./native-await-published-notes-recovery.mjs";
@@ -946,8 +946,13 @@ export class TaskIntegrationGitService {
   }
 
   async deriveInstalledLocalSourceBaselineForSelection({ projectRoot, planRevision, tasks,
-    publishedRevision, adoptions = [], retainProof = false } = {}) {
+    publishedRevision, adoptions = [], retainProof = false, ordinarySelection = false } = {}) {
     this.#assertAvailable("deriveInstalledLocalSourceBaselineForSelection");
+    const needsLegacyPublication = ordinarySelection && !adoptions.length;
+    const taskIds = needsLegacyPublication ? tasks.map(task => task.taskId) : [];
+    if (needsLegacyPublication && !hasOwnGitPublicationReceipt({ dataDir: this.#publicationDataDir, taskIds })) {
+      return null;
+    }
     const initial = await primarySnapshot(projectRoot, { includeDirty: false });
     this.#assertAvailable("assertPrimaryInvariant");
     assertPrimarySnapshot(initial, "ordinary Await installed source binding");
@@ -961,6 +966,11 @@ export class TaskIntegrationGitService {
       ({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit }));
     if (JSON.stringify(pins) !== JSON.stringify(adoptions)) {
       throw new Error("Ordinary Await selected adoption evidence changed");
+    }
+    if (needsLegacyPublication) {
+      const originCommit = String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0];
+      if (!readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, repositoryRoot: initial.root,
+        localMainCommit: initial.mainCommit, publishedRevision, originCommit, taskIds })) return null;
     }
     let proof;
     const provenance = await installedNativeHistoryBaseline({ git,

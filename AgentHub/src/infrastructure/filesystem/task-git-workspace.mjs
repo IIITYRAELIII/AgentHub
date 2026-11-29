@@ -445,6 +445,16 @@ async function gitMaybe(args, options) {
   }
 }
 
+async function cleanBranchHead(git, branch) {
+  const status = await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch",
+    "--no-ahead-behind", "--no-show-stash", "-z", "--untracked-files=all"], { rawOutput: true });
+  const [oidHeader, branchHeader, ...entries] = String(status).split("\0");
+  const head = /^# branch\.oid ([a-f0-9]{40}|[a-f0-9]{64})$/u.exec(oidHeader)?.[1];
+  if (head && branchHeader === `# branch.head ${branch}` && entries.pop() === ""
+      && entries.every(entry => /^# branch\.(?:upstream|ab) /u.test(entry))) return head;
+  return null;
+}
+
 function taskBaseRef(taskId, repoKey) {
   return `${TASK_BASE_REF_PREFIX}${normalizedTaskId(taskId)}/${repoKey}`;
 }
@@ -3775,13 +3785,9 @@ export class TaskGitWorkspaceService {
     const selection = taskSparseCheckoutSelection(await worktreeRoot(projectRoot), projectRoot);
     const scopedRoot = canonicalPath(path.resolve(taskRoot, selection.relativePath));
     if (!pathInside(taskRoot, scopedRoot)) return null;
-    const git = (args) => this.#runOwned(args, { cwd: taskRoot, lease, rawOutput: true });
-    const status = await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch",
-      "--no-ahead-behind", "--no-show-stash", "-z", "--untracked-files=all"]);
-    const [oidHeader, branchHeader, ...entries] = String(status).split("\0");
-    const headCommit = /^# branch\.oid ([a-f0-9]{40}|[a-f0-9]{64})$/u.exec(oidHeader)?.[1];
-    if (!headCommit || branchHeader !== `# branch.head ${branch}` || entries.pop() !== ""
-        || !entries.every(entry => /^# branch\.(?:upstream|ab) /u.test(entry))) return null;
+    const headCommit = await cleanBranchHead(
+      (args, options) => this.#runOwned(args, { ...options, cwd: taskRoot, lease }), branch);
+    if (!headCommit) return null;
     const baseRef = this.#custodyBaseRef(id, repoKey);
     const [baseCommit, patterns, cone, mergePath, changelogs] = await Promise.all([
       gitMaybe(["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: repoRoot }),
@@ -4429,11 +4435,10 @@ export class TaskGitWorkspaceService {
     this.#assertAvailable("assertNativeIntegrationOwned");
     await requiredGuardLease(lease).assertOwned();
     await this.#assertNoProcessTreeGuard(snapshot.taskId);
-    const git = (args, cwd = snapshot.projectRoot) => this.#runOwned(args, { cwd, lease });
-    if (await git(["rev-parse", "HEAD^{commit}"]) !== snapshot.headCommit
-        || await git(["symbolic-ref", "-q", "HEAD"]) !== `refs/heads/${snapshot.branch}`
-        || await git(["rev-parse", `${this.#custodyBaseRef(snapshot.taskId, taskRepositoryKey(snapshot.repositoryRoot))}^{commit}`], snapshot.repositoryRoot) !== snapshot.baseCommit
-        || await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])) {
+    const git = (args, cwd = snapshot.projectRoot, options = {}) => this.#runOwned(args, { ...options, cwd, lease });
+    const baseRef = this.#custodyBaseRef(snapshot.taskId, taskRepositoryKey(snapshot.repositoryRoot));
+    if (await cleanBranchHead((args, options) => git(args, snapshot.projectRoot, options), snapshot.branch) !== snapshot.headCommit
+        || await git(["rev-parse", "--verify", `${baseRef}^{commit}`], snapshot.repositoryRoot) !== snapshot.baseCommit) {
       throw Object.assign(new Error("Native Test source changed before terminal persistence"), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
     }
     const record = operationId ? await this.pendingNativeIntegrationOwned({
@@ -4462,10 +4467,9 @@ export class TaskGitWorkspaceService {
       if (record.target) {
         if (lease[ordinaryTestCutover]) await this.#assertOrdinaryTestStage(record, lease[ordinaryTestCutover]);
         else await this.#nativeIntegrationComposition(record, lease);
-        if (await localMainCommit(snapshot.repositoryRoot) !== record.mainCommit) {
-          throw Object.assign(new Error("Native Test main changed before terminal persistence"), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
-        }
-        if (await git(["rev-parse", `refs/heads/${this.devBranch}^{commit}`], snapshot.repositoryRoot) !== record.target
+        const refs = await git(["rev-parse", "--revs-only", "refs/heads/main^{commit}",
+          `refs/heads/${this.devBranch}^{commit}`], snapshot.repositoryRoot);
+        if (refs !== `${record.mainCommit}\n${record.target}`
             || await git(["rev-parse", "HEAD^{commit}"], record.devRoot) !== record.target
             || await git(["write-tree"], record.devRoot) !== record.targetTree
             || await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], record.devRoot)) {
@@ -5057,13 +5061,9 @@ export class TaskGitWorkspaceService {
           await this.#assertSelectedAbsorptionGit(nativeAbsorptionInput, snapshot.repositoryRoot, ownedLease);
         }
         await this.#assertNoProcessTreeGuard(snapshot.taskId);
-        const status = String(await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch",
-          "--no-ahead-behind", "--no-show-stash", "-z", "--untracked-files=all"], snapshot.projectRoot, { rawOutput: true })).split("\0");
-        const [oidHeader, branchHeader, ...details] = status;
-        const clean = details.pop() === "" && details.every(line => /^# branch\.(?:upstream|ab) /u.test(line));
+        const head = await cleanBranchHead((args, options) => git(args, snapshot.projectRoot, options), snapshot.branch);
         const baseRef = this.#custodyBaseRef(snapshot.taskId, taskRepositoryKey(snapshot.repositoryRoot));
-        if (!clean || oidHeader !== `# branch.oid ${snapshot.headCommit}`
-            || branchHeader !== `# branch.head ${snapshot.branch}`
+        if (head !== snapshot.headCommit
             || await git(["rev-parse", "--revs-only", "refs/heads/main^{commit}", `${baseRef}^{commit}`],
               snapshot.repositoryRoot) !== `${record.mainCommit}\n${snapshot.baseCommit}`) {
           throw Object.assign(new Error("Native Test source/main changed; original remains unresolved"), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
@@ -5107,10 +5107,10 @@ export class TaskGitWorkspaceService {
         await git(["fetch", "--no-tags", record.stageRoot, record.target]);
         await sourceFence();
       }
-      const head = await git(["rev-parse", "HEAD^{commit}"]);
-      const ref = await git(["rev-parse", `refs/heads/${this.devBranch}^{commit}`]);
-      if (![record.before, record.target].includes(head) || ![record.before, record.target].includes(ref)
-          || await git(["write-tree"]) !== await git(["rev-parse", `${head}^{tree}`])
+      const [head, ref, tree, ...extra] = (await git(["rev-parse", "--revs-only", "HEAD^{commit}",
+        `refs/heads/${this.devBranch}^{commit}`, "HEAD^{tree}"])).split(/\r?\n/u);
+      if (!tree || extra.length || ![record.before, record.target].includes(head) || ![record.before, record.target].includes(ref)
+          || await git(["write-tree"]) !== tree
           || await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])) {
         throw Object.assign(new Error("Native Test materialization is unknown; foreign bytes retained"), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
       }

@@ -100,6 +100,18 @@ test("ordinary installed baseline transports exact retained history between sepa
   assert.deepEqual(await f.state(), before);
 });
 
+test("fresh ordinary Await does not inspect an unrelated installation", async t => {
+  const f = await fixture(t);
+  await save(f.runtimeRoot, "current.json", "invalid installed pointer");
+  assert.equal(await f.owner.deriveInstalledLocalSourceBaselineForSelection({
+    ...f.request, ordinarySelection: true,
+  }), null);
+  assert.equal(await git(f.primary, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+    input: f.source + "\n",
+  }), f.source + " missing");
+  await assert.rejects(f.owner.deriveInstalledLocalSourceBaselineForSelection(f.request), SyntaxError);
+});
+
 test("installed baseline proves retained object connectivity once per invocation", async t => {
   const f = await fixture(t);
   let walks = 0;

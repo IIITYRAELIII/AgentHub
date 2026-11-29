@@ -483,12 +483,14 @@ export class TaskIntegrationService {
         ...(lease ? { lease } : {}),
       });
       let localSource = null;
-      if ( (base.adoptions?.length
-          || !reviewed && base.baseCommit !== base.publishedBaseCommit)) {
+      const ordinarySelection = Boolean(acceptingTask && !nativeAwaitRecovery && !reviewed
+        && !prospectiveOnly && selectedRepositories.length === 1);
+      if (base.adoptions?.length || !reviewed && base.baseCommit !== base.publishedBaseCommit) {
         requiredMethod(this.releaseGitWorkspaces, "deriveInstalledLocalSourceBaselineForSelection");
         localSource = await this.releaseGitWorkspaces.deriveInstalledLocalSourceBaselineForSelection({
           projectRoot: repository.projectRoot, planRevision: plan.revision, tasks: evidence.tasks,
           publishedRevision: base.publishedBaseCommit, adoptions: base.adoptions ?? [], retainProof: true,
+          ordinarySelection,
         });
       }
       if (localSource) {

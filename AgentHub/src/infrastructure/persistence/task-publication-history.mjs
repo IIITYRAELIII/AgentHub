@@ -135,6 +135,20 @@ export function readPublishedReleaseServiceGeneration({ dataDir, workspaceId, re
   }
 }
 
+// Only the retired publisher's selected Tasks can need its partial Git receipt.
+export function hasOwnGitPublicationReceipt({ dataDir, taskIds }) {
+  const file = runtimeDatabasePath(dataDir);
+  if (!taskIds.length || !existsSync(file)) return false;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    if (db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('release_operation_tasks','release_step_receipts')").get().count !== 2) return false;
+    return Boolean(db.prepare(`SELECT 1 FROM release_operation_tasks t
+      JOIN release_step_receipts p ON p.operation_id=t.operation_id
+      WHERE t.task_id IN (${taskIds.map(() => "?").join(",")}) AND p.step_id LIKE 'publish:%'
+      LIMIT 1`).get(...taskIds));
+  } finally { db.close(); }
+}
+
 // Git publication is a narrower fact than successful runtime delivery. Reuse
 // existing immutable generation/receipt authority; never advance publication
 // state, main, an operation, or an installed runtime from this read.

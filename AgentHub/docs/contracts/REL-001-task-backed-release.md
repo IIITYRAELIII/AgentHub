@@ -318,8 +318,11 @@ after reading the same live Git authorities again. The broader multiple-base and
 publication policy from canceled work remains outside this mechanism. See
 [ADR-HUB-461](../decisions/ADR-HUB-461-fresh-acceptance-plan-pair.md).
 
-For a fresh ordinary Await in one repository, the native Git candidate owns
-the current main, selected adoption refs and publication checks at promotion.
+For a fresh ordinary Await in one repository, a local main behind the
+publication does not require inspecting the installed runtime. An exact selected
+adoption or a retained partial Git publication for the selected Tasks can still
+require the installed-source proof. The native Git candidate owns the current
+main, selected adoption refs and publication checks at promotion.
 The application checks the current Task plan first. The Git owner reads
 publication once after the mutable adoption and historical checks, using the
 same record for the publish base and metadata. Each effect boundary reads the
