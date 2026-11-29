@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
+import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { DesktopControlServer } from "../../src/infrastructure/process/desktop-control.mjs";
 
 function coordinator(overrides = {}) {
   const calls = [];
@@ -45,6 +50,7 @@ test("actual automatic initialize heals its startup failure without replaying co
     providerIsRunning: () => running,
   });
   await service.start();
+  await service.waitForBackgroundWork();
   const before = [...calls];
   running = true; // A running process alone is deliberately insufficient.
   assert.equal(health.snapshot().ready, false);
@@ -52,31 +58,22 @@ test("actual automatic initialize heals its startup failure without replaying co
   await service.waitForBackgroundWork();
   assert.equal(health.snapshot().ready, true);
   assert.equal(health.snapshot().startup.operations.find(operation => operation.id === "provider").state, "completed");
-  assert.deepEqual(calls.slice(before.length), ["backfill"]);
+  assert.deepEqual(calls.slice(before.length), ["timers", "projections", "notifications", "commands", "backfill"]);
   service.providerInitialized();
   await service.waitForBackgroundWork();
-  assert.deepEqual(calls.slice(before.length), ["backfill"]);
+  assert.deepEqual(calls.slice(before.length), ["timers", "projections", "notifications", "commands", "backfill"]);
 });
 
-test("automatic initialize cannot erase an unrelated recovery failure", async () => {
-  let running = false;
-  const { service, health } = coordinator({ telegramEnabled: false,
-    waitForever: async () => {},
-    initializeProvider: async () => { throw new Error("old provider unavailable"); },
-    providerIsRunning: () => running,
-    recoverRuns: async () => { throw new Error("original recovery persistence failure"); },
+test("old-run recovery is absent even when its former port throws", async () => {
+  let recoveries = 0;
+  const { service, health } = coordinator({
+    recoverRuns: async () => { recoveries++; throw new Error("old recovery must never run"); },
   });
-  await service.start(); running = true; service.providerInitialized();
-  assert.equal(health.snapshot().ready, false);
-  assert.equal(health.snapshot().startup.operations.find(operation => operation.id === "runs").error, "original recovery persistence failure");
-  assert.equal(health.snapshot().capabilities.find(capability => capability.name === "provider").error, "original recovery persistence failure");
-  const failure = service.captureRunRecoveryFailure();
-  service.runsRecovered({ ...failure, completedAtMs: failure.completedAtMs + 1 });
-  assert.equal(health.snapshot().ready, false);
-  // Only the matching successful canonical recovery can settle its own failure.
-  service.runsRecovered(failure);
-  assert.equal(health.snapshot().ready, true);
+  await service.start();
   await service.waitForBackgroundWork();
+  assert.equal(recoveries, 0);
+  assert.equal(health.snapshot().ready, true);
+  assert.equal(health.snapshot().startup.operations.some(row => row.id === "runs"), false);
 });
 
 test("failed provider retries once without repeating completed startup work", async () => {
@@ -93,6 +90,7 @@ test("failed provider retries once without repeating completed startup work", as
     providerIsRunning: () => available,
   });
   await service.start();
+  await service.waitForBackgroundWork();
   const before = [...calls];
   const startedAtMs = health.snapshot().startup.startedAtMs;
   service.requestRetry({ startedAtMs });
@@ -104,7 +102,7 @@ test("failed provider retries once without repeating completed startup work", as
   await service.waitForBackgroundWork();
   assert.equal(health.snapshot().ready, true);
   assert.equal(health.snapshot().startup.startedAtMs, startedAtMs);
-  assert.deepEqual(calls.slice(before.length), ["backfill"]);
+  assert.deepEqual(calls.slice(before.length), ["timers", "backfill", "projections", "notifications", "commands"]);
   assert.equal(health.snapshot().startup.operations.find((entry) => entry.id === "provider").state, "completed");
   service.requestRetry({ startedAtMs });
   await service.waitForRetry();
@@ -141,16 +139,15 @@ test("startup preserves control, recovery and readiness order", async () => {
     "mcp",
     "sanitize",
     "provider",
-    "recover",
-    "projections",
-    "notifications",
     "jobs",
-    "commands",
     "restart",
     "ready",
     "timers",
     "log:ready message",
     "poll",
+    "projections",
+    "notifications",
+    "commands",
     "backfill",
   ]);
   assert.deepEqual(
@@ -165,8 +162,9 @@ test("startup preserves control, recovery and readiness order", async () => {
       { id: "history", state: "completed" },
       { id: "provider", state: "completed" },
       { id: "provider-metadata", state: "completed" },
-      { id: "runs", state: "completed" },
       { id: "notifications", state: "completed" },
+      { id: "terminal-projections", state: "completed" },
+      { id: "telegram-delivery", state: "completed" },
       { id: "background-jobs", state: "completed" },
       { id: "timers", state: "completed" },
       { id: "telegram", state: "completed" },
@@ -177,14 +175,13 @@ test("startup preserves control, recovery and readiness order", async () => {
   );
 });
 
-test("startup isolates recoverable failures and still marks ready", async () => {
+test("startup isolates recoverable failures without starting Ready work prematurely", async () => {
   const captured = [];
   const { service, calls, health } = coordinator({
     captureException: (error, context) => captured.push([error.message, context.action]),
     startMiniApp: async () => { throw new Error("mini"); },
     initializeProvider: async () => { throw new Error("provider"); },
     providerIsRunning: () => false,
-    recoverRuns: async () => { throw new Error("runs"); },
     restoreBackgroundJobs: async () => { throw new Error("jobs"); },
     registerTelegramCommands: async () => { throw new Error("commands"); },
   });
@@ -193,6 +190,7 @@ test("startup isolates recoverable failures and still marks ready", async () => 
   assert.ok(calls.includes("poll"));
   assert.equal(calls.includes("log:ready message"), false);
   assert.match(calls.find((value) => value.startsWith("log:Agent Hub started unready")), /provider/u);
+  await service.waitForBackgroundWork();
   const { startup, ...healthSnapshot } = health.snapshot();
   assert.deepEqual(healthSnapshot, {
     live: true,
@@ -202,21 +200,18 @@ test("startup isolates recoverable failures and still marks ready", async () => 
     capabilities: [
       { name: "mini_app", critical: false, state: "failed", error: "mini" },
       { name: "provider", critical: true, state: "failed", error: "provider" },
-      { name: "telegram", critical: false, state: "failed", error: "commands" },
+      { name: "telegram", critical: false, state: "failed", error: "jobs" },
     ],
   });
   assert.deepEqual(
     startup.operations.filter(({ state }) => state === "failed").map(({ id }) => id),
-    ["web", "provider", "runs", "background-jobs", "telegram"],
+    ["web", "provider", "background-jobs"],
   );
-  assert.ok(calls.some((value) => value.includes("активные потоки: runs")));
   assert.ok(calls.some((value) => value.includes("медиа-задачи: jobs")));
   assert.deepEqual(captured, [
     ["mini", "web"],
     ["provider", "provider"],
-    ["runs", "runs"],
     ["jobs", "background-jobs"],
-    ["commands", "telegram"],
   ]);
 });
 
@@ -262,7 +257,8 @@ test("core-only startup restores runs but skips Telegram-only work", async () =>
     waitForever: async () => calls.push("wait"),
   });
   await service.start();
-  assert.equal(calls.includes("recover"), true);
+  assert.equal(calls.includes("recover"), false);
+  await service.waitForBackgroundWork();
   assert.equal(calls.includes("projections"), true);
   assert.equal(calls.includes("notifications"), false);
   assert.equal(calls.includes("commands"), false);
@@ -272,8 +268,36 @@ test("core-only startup restores runs but skips Telegram-only work", async () =>
     health.snapshot().startup.operations
       .filter(({ state }) => state === "skipped")
       .map(({ id }) => id),
-    ["background-jobs", "telegram", "restart", "recovery"],
+    ["telegram-delivery", "background-jobs", "telegram", "restart", "recovery"],
   );
+});
+
+test("both projection startup entry points wait for SQLite acknowledgement and actual Ready", async () => {
+  const entered = Promise.withResolvers();
+  const acknowledge = Promise.withResolvers();
+  const observations = [];
+  const { service, health, calls } = coordinator({
+    sqliteRecovery: { degraded: true, recoveryId: "held", message: "restored journal" },
+    acknowledgeSqliteRecovery: () => {
+      entered.resolve();
+      return acknowledge.promise;
+    },
+    startTimers: () => observations.push(["timers", health.snapshot().ready]),
+    retryTerminalProjections: async () => observations.push(["projections", health.snapshot().ready]),
+  });
+  const started = service.start();
+  try {
+    await entered.promise;
+    await setImmediate();
+    assert.equal(health.snapshot().ready, false);
+    assert.ok(calls.includes("ready"));
+    assert.deepEqual(observations, []);
+  } finally {
+    acknowledge.resolve();
+    await started;
+    await service.waitForBackgroundWork();
+  }
+  assert.deepEqual(observations, [["timers", true], ["projections", true]]);
 });
 
 test("replacement startup exposes sqlite recovery as degraded until acknowledgement", async () => {
@@ -359,27 +383,207 @@ test("optional metadata failure and retry never reset readiness", async () => {
 });
 
 
-test("startup trace exposes an unresolved mandatory recovery before readiness", async () => {
+test("Desktop Control boot traces file, ACL, pipe and publish phases under the same startup ID", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-desktop-startup-trace-"));
+  const databaseFile = path.join(root, "traces.sqlite");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const failing of [false, true]) {
+    await t.test(failing ? "publication failure is retained" : "fresh startup reaches Ready", async () => {
+      const startupTraceId = failing ? "desktop-failed" : "desktop-success";
+      const startupId = `startup:${startupTraceId}`;
+      let aclCalls = 0;
+      const error = new Error("fixture-private-acl-message");
+      const control = new DesktopControlServer({
+        runtimeRoot: path.join(root, startupTraceId),
+        handler: async () => ({}),
+        protectSecret: async () => {
+          if (++aclCalls === 2 && failing) throw error;
+        },
+      });
+      const store = new CommandTraceWorkerStore({ databaseFile });
+      try {
+        await store.initialize();
+        const { service, health } = coordinator({
+          commandTrace: new CommandTraceService({ store }), startupTraceId,
+          startDesktopControl: measurePhase => control.start(measurePhase),
+        });
+        if (failing) {
+          await assert.rejects(service.start(), cause => cause === error);
+        } else {
+          await service.start();
+          await service.waitForBackgroundWork();
+        }
+        assert.equal(health.snapshot().ready, !failing);
+      } finally {
+        await control.close();
+        await store.close();
+      }
+
+      const reader = new CommandTraceWorkerStore({ databaseFile });
+      let rows;
+      try {
+        await reader.initialize();
+        rows = await reader.readCommandTimeline(startupId);
+      } finally {
+        await reader.close();
+      }
+      const desktop = rows.filter(row => row.stage.startsWith("startup-desktop-control"));
+      assert.ok(desktop.every(row => row.commandId === startupId && row.metadata.startupTraceId === startupTraceId));
+      assert.doesNotMatch(JSON.stringify(desktop), /fixture-private-acl-message|hub-desktop-startup-trace/u);
+      const phases = desktop.filter(row => row.outcome !== "started").map(row =>
+        [row.stage.replace("startup-desktop-control", "").replace(/^-/, ""), row.outcome]);
+      const prefix = ["secret-read", "secret-write", "secret-acl", "secret-readback", "pipe-listen",
+        "endpoint-directory", "endpoint-write"].map(name => [name, "succeeded"]);
+      assert.deepEqual(phases, [...prefix, ["endpoint-temp-acl", failing ? "failed" : "succeeded"],
+        ...(failing ? [["endpoint-cleanup", "succeeded"], ["pipe-close-after-failure", "succeeded"]]
+          : [["endpoint-rename", "succeeded"], ["endpoint-acl", "succeeded"], ["endpoint-cleanup", "succeeded"]]),
+        ["", failing ? "failed" : "succeeded"]]);
+      const starts = desktop.filter(row => row.outcome === "started");
+      assert.equal(starts.length, phases.length);
+      for (const row of desktop.filter(row => row.outcome !== "started")) {
+        assert.ok(Number.isFinite(row.monotonicDurationMs));
+        assert.ok(starts.some(start => start.stage === row.stage
+          && start.metadata.operationSpanId === row.metadata.operationSpanId));
+      }
+    });
+  }
+});
+
+test("Ready and existing startup trace do not depend on a never-resolving old-run recovery port", async () => {
   const records = [];
-  let release;
-  let enter;
-  const entered = new Promise((resolve) => { enter = resolve; });
+  let recoveries = 0;
   const { service, health } = coordinator({
-    recoverRuns: () => { enter(); return new Promise((resolve) => { release = resolve; }); },
+    recoverRuns: () => { recoveries++; return new Promise(() => {}); },
     commandTrace: new CommandTraceService({ store: {
-      appendBestEffort: (span) => { records.push(span); return true; },
-    }, metadata: { instanceId: "runtime-1" } }),
-    startupTraceId: "startup-1",
+      appendBestEffort: span => { records.push(span); return true; },
+    }, metadata: { instanceId: "runtime-1" } }), startupTraceId: "startup-1",
   });
-  const started = service.start();
-  await entered;
-  const recovery = records.filter((record) => record.stage === "startup-runs");
-  assert.deepEqual(recovery.map((record) => record.outcome), ["started"]);
-  assert.equal(recovery[0].commandId, "startup:startup-1");
-  assert.equal(recovery[0].metadata.instanceId, "runtime-1");
-  assert.equal(health.snapshot().ready, false);
-  release();
-  await started;
+  await service.start();
   await service.waitForBackgroundWork();
-  assert.deepEqual(records.filter((record) => record.stage === "startup-runs").map((record) => record.outcome), ["started", "succeeded"]);
+  assert.equal(recoveries, 0);
+  assert.equal(health.snapshot().ready, true);
+  assert.equal(records.some(record => record.stage === "startup-runs"), false);
+  assert.ok(records.some(record => record.stage === "startup-readiness" && record.outcome === "succeeded"));
+});
+
+test("failed retry retains both selection attempts on the original provider startup trace", async () => {
+  const records = [];
+  const health = createRuntimeHealth();
+  const { service } = coordinator({
+    health,
+    initializeProvider: async () => {
+      const startedAtMs = Date.now();
+      health.setDiagnosticSource("codexExecutableUpdate", () => ({
+        startupSelection: {
+          startedAtMs, durationMs: 11, outcome: "failed", phases: { inspectionCustodyMs: 9 },
+          previousAttempt: { startedAtMs, durationMs: 25, outcome: "failed", phases: { canaryMs: 23 } },
+        },
+      }));
+      throw new Error("fixture provider failed");
+    },
+    providerIsRunning: () => false,
+    commandTrace: new CommandTraceService({ store: {
+      appendBestEffort: span => { records.push(span); return true; },
+    } }), startupTraceId: "startup-selection-1",
+  });
+  await service.start();
+  const failure = records.find(row => row.stage === "startup-provider" && row.outcome === "failed");
+  assert.equal(failure.commandId, "startup:startup-selection-1");
+  assert.equal(failure.metadata.codexSelection.outcome, "failed");
+  assert.deepEqual(failure.metadata.codexSelection.phases, { inspectionCustodyMs: 9 });
+  assert.equal(failure.metadata.codexSelection.previousAttempt.outcome, "failed");
+  assert.deepEqual(failure.metadata.codexSelection.previousAttempt.phases, { canaryMs: 23 });
+});
+
+test("Ready waits for admission and stays ready during blocked accounting and retry", async () => {
+  const accounting = Promise.withResolvers();
+  let failed = true;
+  let telegram = 0;
+  const { service, calls, health } = coordinator({
+    prepareStartupCommandAdmission: async () => calls.push("admission"),
+    retryTerminalProjections: async () => {
+      assert.equal(health.snapshot().ready, true);
+      await accounting.promise;
+      if (failed) throw new Error("journal busy");
+    },
+    retryNotifications: async () => { telegram++; },
+  });
+  await service.start();
+  assert.ok(calls.indexOf("admission") < calls.indexOf("ready"));
+  assert.equal(health.snapshot().ready, true);
+  accounting.resolve();
+  await service.waitForBackgroundWork();
+  const operation = () => health.snapshot().startup.operations.find(({ id }) => id === "terminal-projections");
+  assert.equal(operation().state, "failed");
+  failed = false;
+  service.requestRetry({ startedAtMs: health.snapshot().startup.startedAtMs });
+  await service.waitForRetry();
+  assert.equal(operation().state, "completed");
+  assert.equal(telegram, 1);
+});
+
+test("failed command admission prevents Ready and background delivery", async () => {
+  const { service, health, calls } = coordinator({
+    prepareStartupCommandAdmission: async () => { throw new Error("unresolved command"); },
+  });
+  await assert.rejects(service.start(), /unresolved command/);
+  assert.equal(health.snapshot().ready, false);
+  assert.equal(calls.includes("ready"), false);
+  assert.equal(calls.includes("notifications"), false);
+});
+
+test("transient Telegram registration retries after Ready and honors retry_after", async () => {
+  const attempts = [];
+  const { service, health } = coordinator({
+    async registerTelegramCommands({ signal }) {
+      signal.throwIfAborted();
+      assert.equal(health.snapshot().ready, true);
+      attempts.push(performance.now());
+      if (attempts.length === 1) throw Object.assign(new Error("rate limited"), {
+        retryable: true, retryAfterMs: 650,
+      });
+    },
+  });
+  await service.start();
+  assert.equal(health.snapshot().ready, true);
+  assert.deepEqual(attempts, []);
+  await service.waitForBackgroundWork();
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[1] - attempts[0] >= 620);
+  assert.equal(health.snapshot().startup.operations.find(({ id }) => id === "telegram").state, "completed");
+});
+
+test("permanent Telegram registration denial keeps Hub ready and does not retry", async () => {
+  let attempts = 0;
+  const { service, health } = coordinator({
+    async registerTelegramCommands() {
+      attempts++;
+      throw new Error("invalid Telegram credentials");
+    },
+  });
+  await service.start();
+  await service.waitForBackgroundWork();
+  assert.equal(attempts, 1);
+  assert.equal(health.snapshot().ready, true);
+  const operation = health.snapshot().startup.operations.find(({ id }) => id === "telegram");
+  assert.equal(operation.state, "failed");
+  assert.equal(operation.background, true);
+});
+
+test("shutdown cancels Telegram registration retry without sending again", async () => {
+  const started = Promise.withResolvers();
+  let attempts = 0;
+  const { service, health } = coordinator({
+    async registerTelegramCommands() {
+      attempts++;
+      started.resolve();
+      throw Object.assign(new Error("network unavailable"), { retryable: true, retryAfterMs: 60_000 });
+    },
+  });
+  await service.start();
+  await started.promise;
+  service.stopBackgroundWork();
+  await service.waitForBackgroundWork();
+  assert.equal(attempts, 1);
+  assert.equal(health.snapshot().startup.operations.find(({ id }) => id === "telegram").state, "skipped");
 });

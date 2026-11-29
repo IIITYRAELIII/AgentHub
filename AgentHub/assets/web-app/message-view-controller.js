@@ -5,16 +5,27 @@
   const DEFERRED_USER_MESSAGE_THRESHOLD = 4_000;
   const DEFERRED_USER_MESSAGE_PREVIEW_CHARS = 1_600;
 
+  function annotationLocatorField(target) {
+    return ["clientUserMessageId", "sourceOccurrenceId", "itemId"].find(key => target?.[key]);
+  }
+
+  function annotationLocatorKey(target) {
+    if (target?.unresolved === true) return "unresolved";
+    const field = annotationLocatorField(target);
+    return field ? `${field}\u001f${target[field]}` : "";
+  }
+
   function normalizedResponseAnnotationReferences(references) {
     const normalized = [];
     const seen = new Set();
     for (const reference of Array.isArray(references) ? references : []) {
       const index = Number(reference?.index);
-      if (!Number.isSafeInteger(index) || index < 1
-        || index > MAX_RESPONSE_ANNOTATION_INDEX || seen.has(index)) continue;
-      seen.add(index);
+      if (!Number.isSafeInteger(index) || index < 1 || index > MAX_RESPONSE_ANNOTATION_INDEX) continue;
+      const key = `${index}\u001f${annotationLocatorKey(reference.target)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       const position = reference?.position;
-      normalized.push({ index, ...(Number.isSafeInteger(position?.start) && Number.isSafeInteger(position?.end) && position.start >= 0
+      normalized.push({ index, ...(reference.target && typeof reference.target === "object" ? { target: reference.target } : {}), ...(Number.isSafeInteger(position?.start) && Number.isSafeInteger(position?.end) && position.start >= 0
         && position.end === position.start + `Цитата ${index}`.length
         ? { position: { start: position.start, end: position.end } } : {}) });
     }
@@ -72,27 +83,71 @@
     }
   }
 
-  function responseCitationPresentations(messages, messageIndex) {
+  function responseCitationPresentations(messages, messageIndex, capture = null) {
     const values = Array.isArray(messages) ? messages : [];
     const message = values[messageIndex];
     const references = message?.role === "agent" && Array.isArray(message.responseAnnotationReferences)
       ? normalizedResponseAnnotationReferences(message.responseAnnotationReferences)
       : [];
     if (!references.length) return [];
-    let targetIndex = -1;
-    for (let index = messageIndex - 1; index >= 0; index -= 1) {
-      if (values[index]?.role === "user" && Array.isArray(values[index].responseAnnotations)
-        && values[index].responseAnnotations.length) {
-        targetIndex = index;
-        break;
-      }
-    }
-    const target = values[targetIndex];
+    const scopeFields = ["provider", "threadId", "turnId"];
+    const scoped = scopeFields.every(field => Boolean(message[field]));
+    const anonymous = scopeFields.every(field => !message[field]);
+    const sameScope = candidate => scoped
+      ? scopeFields.every(field => candidate[field] === message[field])
+      : anonymous && scopeFields.every(field => !candidate[field]);
+    const batches = values.slice(0, messageIndex).flatMap((candidate, offset) => (
+      candidate?.role === "user" && Array.isArray(candidate.responseAnnotations) && candidate.responseAnnotations.length
+        && sameScope(candidate)
+        ? [{ candidate, offset }] : []
+    ));
+    const getAnnotation = (batch, index) => batch?.candidate.responseAnnotations[index - 1];
+    const visibleAnnotation = (batch, index) => {
+      const item = getAnnotation(batch, index);
+      return Boolean(String(item?.text ?? "").trim() || String(item?.annotation ?? "").trim());
+    };
+    const addressed = (locator) => {
+      const field = annotationLocatorField(locator);
+      if (!scoped || !field) return null;
+      const matches = batches.filter(batch => batch.candidate[field] === locator[field]);
+      return matches.length === 1 ? matches[0] : null;
+    };
+    // Old publishers copied one target onto all references, including indices
+    // that target could never contain. Repair that known shape by unique index.
+    const sample = references[0].target ?? capture;
+    const sampleKey = annotationLocatorKey(sample);
+    const oldTarget = sampleKey && !sample?.batchScoped && !capture?.byIndex ? addressed(sample) : null;
+    const legacyBlanket = oldTarget && references.every(ref => annotationLocatorKey(ref.target ?? capture) === sampleKey)
+      && references.some(ref => !visibleAnnotation(oldTarget, ref.index));
+
+    const owned = new Set();
     return references.flatMap((reference) => {
-      const index = Number(reference?.index);
-      const annotation = target?.responseAnnotations?.[index - 1];
+      const { index } = reference;
+      const indexed = capture?.byIndex?.[index - 1];
+      const locator = reference.target ?? (capture?.byIndex
+        ? indexed ? { ...indexed, batchScoped: true } : { unresolved: true }
+        : capture);
+      const eligible = batches.filter(batch => visibleAnnotation(batch, index));
+      const unique = eligible.length === 1 ? eligible[0] : null;
+      let target = null;
+      if (locator) {
+        const exact = addressed(locator);
+        if (exact && !locator.unresolved) {
+          if (locator.batchScoped) target = visibleAnnotation(exact, index) ? exact : null;
+          else if (legacyBlanket) target = unique;
+          else if (eligible[0] === exact) target = exact;
+        }
+      } else target = unique;
+
+      const annotation = getAnnotation(target, index);
       const interactive = Boolean(target && annotation);
-      const quote = String(annotation?.annotation ?? "").trim();
+      if (interactive) {
+        const key = `${target.offset}\u001f${index}`;
+        if (owned.has(key)) return [];
+        owned.add(key);
+      }
+      const comment = String(annotation?.annotation ?? "").trim();
+      const quote = comment || String(annotation?.text ?? "").trim();
       const source = globalThis.AgentHubMessageDisclosure?.normalizedResponseAnnotationSource?.(
         annotation?.source,
       );
@@ -101,8 +156,8 @@
         ...(reference.position ? { position: reference.position } : {}),
         label: `Цитата ${index}`,
         quote: interactive ? quote : "",
-        annotation: quote,
-        targetMessageKey: interactive ? messageKey(target, targetIndex) : "",
+        annotation: comment,
+        targetMessageKey: interactive ? messageKey(target.candidate, target.offset) : "",
         ...(interactive && source ? { source } : {}),
         interactive,
       }];
@@ -159,12 +214,17 @@
       else unpositioned.push(citation);
     }
     positioned.sort((a, b) => a.position.start - b.position.start);
-    if (positioned.some((citation, index) => index && citation.position.start < positioned[index - 1].position.end)) {
-      return { segments: [{ text }], unpositioned: Array.from(citations ?? []) };
+    const conflicting = new Set();
+    for (let index = 1; index < positioned.length; index += 1) {
+      if (positioned[index].position.start < positioned[index - 1].position.end) {
+        conflicting.add(positioned[index - 1]);
+        conflicting.add(positioned[index]);
+      }
     }
     const segments = [];
     let offset = 0;
     for (const citation of positioned) {
+      if (conflicting.has(citation)) continue;
       segments.push({ text: text.slice(offset, citation.position.start) }, { citation });
       offset = citation.position.end;
     }
@@ -648,6 +708,95 @@
     }
   }
 
+  // Clipboard text is a projection of the selected DOM, never a replacement
+  // for quote offsets or the message's canonical Markdown.
+  function messageSelectionClipboard(surface, range) {
+    if (!surface || !range || range.collapsed) return null;
+    const document = surface.ownerDocument;
+    const contents = document.createRange();
+    contents.selectNodeContents(surface);
+    range = range.cloneRange();
+    // Only an empty browser boundary outside this one message may be clipped.
+    // Whitespace selected INSIDE the message is body content, not quote trim.
+    if (range.compareBoundaryPoints(0, contents) < 0) {
+      const before = range.cloneRange();
+      before.setEnd(contents.startContainer, contents.startOffset);
+      if (before.toString().trim()) return null;
+      range.setStart(contents.startContainer, contents.startOffset);
+    }
+    if (range.compareBoundaryPoints(2, contents) > 0) {
+      const after = range.cloneRange();
+      after.setStart(contents.endContainer, contents.endOffset);
+      if (after.toString().trim()) return null;
+      range.setEnd(contents.endContainer, contents.endOffset);
+    }
+    if (!surface.contains(range.startContainer) || !surface.contains(range.endContainer)) return null;
+    const selected = (node) => range.intersectsNode(node);
+    const ordinals = new WeakMap();
+    function ordinal(item) {
+      const list = item.parentElement;
+      if (ordinals.has(item)) return ordinals.get(item);
+      const items = [...list.children].filter((child) => child.tagName === "LI");
+      const step = list.reversed ? -1 : 1;
+      let value = list.hasAttribute("start") ? list.start : list.reversed ? items.length : 1;
+      for (const sibling of items) {
+        if (sibling.hasAttribute("value")) value = sibling.value;
+        ordinals.set(sibling, value);
+        value += step;
+      }
+      return ordinals.get(item);
+    }
+    let ordered = false;
+    function cloneSelected(node) {
+      if (!selected(node)) return null;
+      if (node.nodeType === 3) {
+        const start = node === range.startContainer ? range.startOffset : 0;
+        const end = node === range.endContainer ? range.endOffset : node.length;
+        return end > start ? document.createTextNode(node.data.slice(start, end)) : null;
+      }
+      if (node.nodeType !== 1) return null;
+      const style = document.defaultView.getComputedStyle(node);
+      if (node.hidden || style.display === "none" || style.visibility === "hidden" || style.userSelect === "none") return null;
+      const clone = node.cloneNode(false);
+      for (const child of node.childNodes) {
+        const part = cloneSelected(child);
+        if (part) clone.append(part);
+      }
+      if (!clone.hasChildNodes() && node.tagName !== "BR") return null;
+      if (node.tagName === "LI" && node.parentElement?.tagName === "OL") {
+        clone.setAttribute("value", String(ordinal(node)));
+        ordered = true;
+      }
+      return clone;
+    }
+    const clone = cloneSelected(surface);
+    if (!clone || !ordered) return null;
+    const blocks = new Set(["P", "DIV", "BLOCKQUOTE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6"]);
+    const separator = (text) => ({ text, separator: true });
+    function trimSeparators(parts) {
+      while (parts[0]?.separator) parts.shift();
+      while (parts.at(-1)?.separator) parts.pop();
+      return parts;
+    }
+    function plain(node, depth = 0) {
+      if (node.nodeType === 3) return [{ text: node.data }];
+      if (node.tagName === "BR") return [{ text: "\n" }];
+      const list = node.tagName === "OL" || node.tagName === "UL";
+      const parts = [...node.childNodes].flatMap((child) => plain(child, depth + (list ? 1 : 0)));
+      if (node.tagName === "LI") {
+        const marker = node.parentElement.tagName === "OL" ? `${node.value}. ` : "- ";
+        return [{ text: `${"  ".repeat(Math.max(0, depth - 1))}${marker}` },
+          ...trimSeparators(parts), separator("\n")];
+      }
+      if (list) return [separator("\n"), ...parts];
+      if (blocks.has(node.tagName)) return [separator("\n"), ...parts, separator("\n")];
+      if (node.tagName === "TR") return [...parts, separator("\n")];
+      if (node.tagName === "TD" || node.tagName === "TH") return [...parts, separator("\t")];
+      return parts;
+    }
+    return { text: trimSeparators(plain(clone)).map((part) => part.text).join(""), html: clone.innerHTML };
+  }
+
   globalThis.AgentHubMessageView = Object.freeze({
     claimKeyedChildrenOwner,
     captureMarkdownDetailsState,
@@ -661,6 +810,7 @@
     extractTechnicalTails,
     messageTechnicalContent,
     messageCopyRequest,
+    messageSelectionClipboard,
     messageDisclosurePresentation,
     messageContentSignature,
     messageKey,

@@ -11,6 +11,8 @@ import {
   durableUserCommandItemId,
 } from "../../src/domain/stream-message-pin.mjs";
 import { TASK_EXECUTION_OWNERS } from "../../src/domain/task-execution-owner.mjs";
+import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
+import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { mergeDurableTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
@@ -264,6 +266,53 @@ test("history page keeps legacy undated turns in durable provider sequence", asy
   } finally {
     store.close();
     await rm(path.dirname(filePath), { recursive: true, force: true });
+  }
+});
+
+test("chat order links page rotated and overlapping Threads with the same exact cursors as filtered history", async t => {
+  const filePath = await storeFile();
+  const store = new LocalTaskSyncStore({ filePath });
+  await store.load();
+  t.after(() => store.close());
+  const threads = ["old", "middle", "head"].map(threadId => ({ ...task, threadId }));
+  const historic = (id, time) => ({
+    id, prompt: id, answer: id, completed: true,
+    ...(time == null ? {} : { startedAt: new Date(time).toISOString() }),
+  });
+  for (const [index, thread] of threads.entries()) {
+    const turns = Array.from({ length: index === 1 ? 12 : 36 }, (_, n) =>
+      historic(thread.threadId + n, (index * 50 + n) * 1000));
+    await store.recordHistory(thread, turns);
+  }
+  const compare = () => {
+    for (const refs of [threads, [...threads].reverse()]) {
+      for (const before of [undefined, 0, 1, 35, 47, 54, 65, 85]) {
+        const query = { ...CHAT_HISTORY_VISIBILITY, before, limit: 30 };
+        const indexed = store.historyPage(refs, query);
+        // The general SQL path additionally excludes a prompt absent from this fixture.
+        assert.deepEqual(indexed, store.historyPage(refs, { ...query, hiddenPrompts: ["absent-prompt"] }));
+      }
+    }
+  };
+  compare();
+  await store.recordHistory(threads[0], [
+    historic("overlap", 101000), historic("equal", 102000), historic("no-date", null),
+    historic("auto-compact-hidden", 150000),
+  ]);
+  compare();
+
+  const db = new DatabaseSync(path.join(path.dirname(filePath), "journal.sqlite"));
+  try {
+    db.prepare("UPDATE task_read_model_turns SET started_at = NULL WHERE id=?").run("head0");
+    compare();
+    // An older writer invalidated the stored order. Wait for the store's
+    // asynchronous repair, then compare the indexed result to canonical SQL again.
+    await t.waitFor(() => Boolean(db.prepare(
+      "SELECT 1 FROM chat_thread_totals WHERE thread_id=?",
+    ).get("head")));
+    compare();
+  } finally {
+    db.close();
   }
 });
 
@@ -1432,6 +1481,89 @@ test("startup backfills run once per version and commit their marker atomically"
   store.close();
 });
 
+test("startup searches only changed journal records and commits the cursor with the documents", async (t) => {
+  const filePath = await storeFile();
+  const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  let store = new LocalTaskSyncStore({ filePath, databaseFile });
+  let observer;
+  t.after(async () => {
+    store.close();
+    journal.close();
+    observer?.close();
+    await rm(path.dirname(filePath), { recursive: true, force: true });
+  });
+  const journalRecord = (turnId, body) => ({
+    provider: task.provider,
+    projectRoot: task.projectRoot,
+    threadId: task.threadId,
+    taskThreadId: task.threadId,
+    turnId,
+    status: "completed",
+    startedAt: "2026-09-06T10:00:00.000Z",
+    completedAt: "2026-09-06T10:01:00.000Z",
+    body,
+  });
+  await journal.upsertRecords([journalRecord("history", "preservedneedle")]);
+  await store.load();
+  store.close();
+
+  const key = "backfill_journal_message_search_version";
+  const readCheckpoint = (database) => database.prepare(
+    "SELECT value FROM task_read_model_meta WHERE key = ?",
+  ).get(key).value;
+  observer = new DatabaseSync(databaseFile);
+  const checkpoint = readCheckpoint(observer);
+  observer.exec(`
+    CREATE TRIGGER prohibit_unchanged_search_insert
+      BEFORE INSERT ON task_message_search_documents WHEN new.turn_id = 'history'
+      BEGIN SELECT RAISE(ABORT, 'unchanged history was replayed'); END;
+    CREATE TRIGGER fail_changed_search_insert
+      BEFORE INSERT ON task_message_search_documents WHEN new.turn_id = 'recent'
+      BEGIN SELECT RAISE(ABORT, 'changed document could not be indexed'); END;
+  `);
+  await journal.upsertRecords([
+    journalRecord("fresh", "transferredneedle"),
+    journalRecord("recent", "recentneedle"),
+  ]);
+  const journalRevision = observer.prepare("SELECT value FROM journal_store_meta WHERE key = 'revision'").get().value;
+
+  store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await assert.rejects(store.load(), /changed document could not be indexed/u);
+  store.close();
+  assert.equal(readCheckpoint(observer), checkpoint);
+  assert.equal(observer.prepare(
+    "SELECT count(*) AS count FROM task_message_search_documents WHERE turn_id != 'history'",
+  ).get().count, 0);
+
+  observer.exec("DROP TRIGGER fail_changed_search_insert");
+  store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await store.load();
+  for (const [query, turnId] of [
+    ["preservedneedle", "history"],
+    ["transferredneedle", "fresh"],
+    ["recentneedle", "recent"],
+  ]) {
+    const result = store.searchMessages({ references: [task], query });
+    assert.deepEqual(result.results.map((item) => item.turnId), [turnId]);
+  }
+  assert.match(readCheckpoint(observer), new RegExp(`^5:revision:${journalRevision}$`, "u"));
+  store.close();
+
+  await journal.upsertRecords([journalRecord("following", "followingneedle")]);
+  observer.exec(`
+    DROP TRIGGER prohibit_unchanged_search_insert;
+    DROP INDEX journal_records_changed_idx;
+    DELETE FROM task_message_search_documents WHERE turn_id = 'history';
+  `);
+  store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await store.load();
+  assert.deepEqual(store.searchMessages({ references: [task], query: "preservedneedle" })
+    .results.map((item) => item.turnId), ["history"]);
+  assert.deepEqual(store.searchMessages({ references: [task], query: "followingneedle" })
+    .results.map((item) => item.turnId), ["following"]);
+});
+
 test("message search indexes more than one hundred intermediate messages in one turn", async () => {
   const filePath = await storeFile();
   const store = new LocalTaskSyncStore({ filePath });
@@ -2580,6 +2712,13 @@ test("task sync pages multiple Thread histories directly in SQLite", async () =>
     { provider: "claude", threadId: "thread-current", id: "thread-current-turn-1" },
     { provider: "claude", threadId: "thread-current", id: "thread-current-turn-2" },
   ]);
+  const firstPageBoundary = store.historyPage(references, {
+    before: 0, hiddenProvider: "codex", hiddenTurnIdPrefixes: ["auto-compact-"],
+  });
+  assert.deepEqual(firstPageBoundary, { total: 8, messageTotal: 16, start: 0, end: 0, items: [] });
+  assert.deepEqual(store.historyPage([{ provider: "codex", threadId: "absent" }]), {
+    total: 0, messageTotal: 0, start: 0, end: 0, items: [],
+  });
 });
 
 test("task sync store preserves source occurrence identity across restart", async () => {
@@ -2897,4 +3036,39 @@ test("terminal identity recovery skips malformed newest rows within hard aggrega
     "reopen must stay idempotent while malformed newest rows remain present",
   );
   store.close();
+});
+
+test("an exact terminal date and status survive an older journal row and reopening the chat store", async t => {
+  const filePath = await storeFile();
+  const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
+  let store = new LocalTaskSyncStore({ filePath, databaseFile });
+  t.after(() => { store.close(); return rm(path.dirname(filePath), { force: true, recursive: true }); });
+  await store.load();
+  const oldDate = "2026-08-25T12:00:30.000Z";
+  const newDate = "2026-08-25T12:00:01.000Z";
+  const db = new DatabaseSync(databaseFile);
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS journal_records (
+      provider TEXT, thread_id TEXT, task_thread_id TEXT, turn_id TEXT, record_json TEXT,
+      project_root TEXT, completed_at_ms INTEGER, PRIMARY KEY(provider, thread_id, turn_id)
+    )`);
+    const insert = db.prepare(`INSERT INTO journal_records
+      (provider,thread_id,task_thread_id,turn_id,record_json,project_root,completed_at_ms) VALUES(?,?,?,?,?,?,?)`);
+    for (const id of ["corrected", "legacy"]) {
+      insert.run(task.provider, task.threadId, task.threadId, id,
+        JSON.stringify({ status: "completed", completedAt: oldDate }), task.projectRoot, Date.parse(oldDate));
+    }
+  } finally { db.close(); }
+  await store.recordHistory(task, [
+    { id: "corrected", answer: "Corrected", status: "aborted", completed: true, completedAtRevision: 2, completedAt: newDate },
+    { id: "legacy", status: "completed", completed: true },
+  ]);
+  store.close();
+  store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await store.load();
+  const corrected = store.history(task).find(turn => turn.id === "corrected");
+  assert.equal(corrected.answer, "Corrected");
+  assert.equal(corrected.status, "aborted");
+  assert.equal(corrected.completedAt, newDate);
+  assert.equal(store.history(task).find(turn => turn.id === "legacy").completedAt, oldDate);
 });

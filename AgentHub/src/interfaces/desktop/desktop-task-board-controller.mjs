@@ -41,14 +41,17 @@ export class DesktopTaskBoardController {
     };
   }
 
-  read({ id, operationRequestId, argumentsHash } = {}) {
+  read({ id, operationRequestId, argumentsHash, archivePreviewPage } = {}) {
+    if (archivePreviewPage) return { archivePreviewPage: this.hubMcpService.readDesktopArchivePreviewPage(
+      { id }, operationRequestId, argumentsHash, archivePreviewPage,
+    ) };
     const operation = operationRequestId
       ? this.hubMcpService.readDesktopTaskOperation({ id }, operationRequestId, argumentsHash) : null;
     let task = null;
     try { if (id) task = this.taskBoard.card(id); }
     catch (error) { if (!operation?.taskOperation?.terminal) throw error; }
     if (!operation && !task) task = this.taskBoard.card(id);
-    return { task, taskOperations: id ? this.hubMcpService?.taskOperationInterruption?.list(id) ?? [] : [],
+    return { task, taskOperations: id ? this.hubMcpService?.listTaskOperations?.(id) ?? [] : [],
       ...(operation ? { operation } : {}) };
   }
 
@@ -163,11 +166,14 @@ export class DesktopTaskBoardController {
   }
 
   checklist(params) {
-    if (params.releaseReference != null
-        || this.taskBoard.task(params.id).checklist?.find(item => item.id === params.itemId)?.releaseReference) {
-      throw new Error("Release references require the authenticated Release Manager tool");
+    const mutate = () => this.taskBoard.updateChecklist(params);
+    if (!params.releaseReference?.manualDelivery) return this.#mutate(mutate);
+    if (typeof this.taskLifecycle?.withManualDeliveryReleaseReference !== "function") {
+      throw new Error("Manual release reference owner is unavailable");
     }
-    return this.#mutate(() => this.taskBoard.updateChecklist(params));
+    return this.#mutate(() => this.taskLifecycle.withManualDeliveryReleaseReference({
+      taskId: params.linkedTaskId, reference: params.releaseReference, operationId: params.requestId,
+    }, mutate));
   }
 
   checklistLinkedTaskAction(params) {
@@ -206,7 +212,7 @@ export class DesktopTaskBoardController {
 
   async cancelOperation(params) {
     const owner = this.hubMcpService?.taskOperationInterruption;
-    if (!owner || params.confirmCancel !== true) throw new Error("Подтверди прерывание операции");
+    if (!owner) throw new Error("Сервис прерывания операции недоступен");
     const task = this.taskBoard.task(params.id);
     const cancellation = await owner.cancel({ actor: { user: true, workspaceId: task.workspaceId },
       taskId: task.id, operationRequestId: params.operationRequestId,
@@ -240,15 +246,24 @@ export class DesktopTaskBoardController {
   async complete(params, context = {}) {
     if (!this.taskLifecycle) throw new Error("Task lifecycle service is unavailable");
     const operationId = String(params.operationId ?? context.commandId ?? "").trim();
+    const parameters = {
+      confirm_cleanup: params.confirmCleanup ?? Boolean(params.expectedCleanupToken),
+      expected_cleanup_token: params.expectedCleanupToken ?? null,
+      completion_mode: params.completionMode === "archive" || params.retainArtifacts === true ? "archive" : "close",
+      ...(params.retainArtifacts === true ? { retain_artifacts: true } : {}),
+    };
     const run = () => this.taskLifecycle.complete({
       taskId: params.id, operationId,
-      confirmCleanup: params.confirmCleanup === true,
-      expectedCleanupToken: params.expectedCleanupToken ?? null,
+      confirmCleanup: parameters.confirm_cleanup,
+      expectedCleanupToken: parameters.expected_cleanup_token,
+      ...(parameters.completion_mode ? {
+        completionMode: parameters.completion_mode, retainArtifacts: parameters.retain_artifacts,
+        originalArguments: { request_id: operationId, task_id: params.id, ...parameters },
+      } : {}),
     });
     if (context.taskOperationReceipt && this.hubMcpService) return this.hubMcpService.runDesktopTaskOperation(
       this.taskBoard.task(params.id), operationId, null, run,
-      { receiptOnly: true, toolName: "hub_task_complete", parameters: { confirm_cleanup: params.confirmCleanup === true,
-        expected_cleanup_token: params.expectedCleanupToken ?? null } });
+      { receiptOnly: true, toolName: "hub_task_complete", parameters });
     const result = await run();
     return { ...await this.snapshot({ refresh: true }), lifecycleResult: result };
   }
@@ -258,12 +273,12 @@ export class DesktopTaskBoardController {
     const operationId = String(params.operationId ?? context.commandId ?? "").trim();
     const run = () => this.taskLifecycle.delete({
       taskId: params.id, operationId,
-      confirmCleanup: params.confirmCleanup === true,
+      confirmCleanup: params.confirmCleanup ?? Boolean(params.expectedCleanupToken),
       expectedCleanupToken: params.expectedCleanupToken ?? null,
     });
     if (context.taskOperationReceipt && this.hubMcpService) return this.hubMcpService.runDesktopTaskOperation(
       this.taskBoard.task(params.id), operationId, null, run,
-      { receiptOnly: true, toolName: "hub_task_delete", parameters: { confirm_cleanup: params.confirmCleanup === true,
+      { receiptOnly: true, toolName: "hub_task_delete", parameters: { confirm_cleanup: params.confirmCleanup ?? Boolean(params.expectedCleanupToken),
         expected_cleanup_token: params.expectedCleanupToken ?? null } });
     const result = await run();
     return { ...await this.snapshot({ refresh: true }), lifecycleResult: result };

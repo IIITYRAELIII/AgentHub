@@ -13,11 +13,12 @@ export function createRuntimeLifecycleComposition({
   startRuntimeCommand,
   startHubMcp,
   startMiniApp,
+  startMiniAppTransports,
   sanitizeRollouts,
   initializeProvider,
   providerIsRunning,
   backfillProviderMetadata,
-  recoverRuns,
+  prepareStartupCommandAdmission,
   retryTerminalProjections,
   retryNotifications,
   restoreBackgroundJobs,
@@ -32,6 +33,7 @@ export function createRuntimeLifecycleComposition({
   sqliteRecovery,
   acknowledgeSqliteRecovery,
   commandTrace = null,
+  startupTraceId,
 }) {
   if (telegramEnabled) {
     runtimeResources.register("quiesce", {
@@ -59,11 +61,12 @@ export function createRuntimeLifecycleComposition({
     startRuntimeCommand,
     startHubMcp,
     startMiniApp,
+    startMiniAppTransports,
     sanitizeRollouts,
     initializeProvider,
     providerIsRunning,
     backfillProviderMetadata,
-    recoverRuns,
+    prepareStartupCommandAdmission,
     retryTerminalProjections,
     retryNotifications,
     restoreBackgroundJobs,
@@ -78,6 +81,7 @@ export function createRuntimeLifecycleComposition({
     sqliteRecovery,
     acknowledgeSqliteRecovery,
     commandTrace,
+    startupTraceId,
   });
   runtimeResources.register("quiesce", {
     name: "optional provider metadata backfill",

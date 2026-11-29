@@ -80,7 +80,7 @@ test("file-backed publisher never hydrates full journal in the main-thread adapt
   assert.deepEqual(requests[0].body, requests[1].body);
   assert.equal(requests[0].headers["X-Agent-Hub-Sync-Id"], requests[1].headers["X-Agent-Hub-Sync-Id"]);
   assert.deepEqual(JSON.parse(gunzipSync(requests[1].body)), expected);
-  const complete = traces.filter((span) => span.outcome === "succeeded");
+  const complete = traces.filter((span) => span.stage === "journal-publication-prepare" && span.outcome === "succeeded");
   assert.equal(complete.length, 2);
   assert.equal(complete[0].commandId, complete[1].commandId);
   assert.ok(complete.every((span) => span.metadata.workerThreadId > 0));

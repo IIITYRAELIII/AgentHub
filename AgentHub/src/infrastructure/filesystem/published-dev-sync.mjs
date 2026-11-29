@@ -8,7 +8,9 @@ function unknown(message, cause) {
 // The existing native merge journal is also the delivery intent. No Task result,
 // publication receipt or second approval ledger is created by this owner.
 export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBranch, identity,
-  gitAt, readJson, writeJson, fence, beforeDelivery, afterDelivery }) {
+  gitAt, readJson, writeJson, fence, beforeDelivery, afterDelivery,
+  beforeCheckout = null, beforeRefUpdate = null, beforeReadback = null,
+  nativeResolutionReview = null, verifyManualReview = null }) {
   const git = (args, options) => gitAt(devRoot, args, options);
   const file = path.join(root, "merge.json");
   const previous = await readJson(file);
@@ -37,7 +39,7 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
     tasks: [{ taskId: `published:${identity.operationId}`,
       ...(Object.hasOwn(identity, "mergeBases") ? { mergeBases: identity.mergeBases } : { baseCommit: identity.mergeBase }),
       resultCommit: identity.publishedRevision }], identity, gitAt, readJson, writeJson,
-    deliveredHead: delivery?.commit ?? null });
+    deliveredHead: delivery?.commit ?? null, nativeResolutionReview, verifyManualReview });
   if (delivery && (delivery.commit !== composition.head || delivery.tree !== composition.tree)) {
     throw unknown("Published dev synchronization delivered binding changed");
   }
@@ -52,17 +54,28 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
   await git(["fetch", "--no-tags", "--no-write-fetch-head", composition.root, composition.head]);
   await fence();
   let state = await inspect(composition.head);
+  if (state.head !== composition.head && beforeCheckout) {
+    await beforeCheckout();
+    await fence();
+    state = await inspect(composition.head);
+  }
   try {
     if (state.head !== composition.head) {
       await git(["checkout", "--detach", "--no-overwrite-ignore", composition.head]);
     }
     await fence();
     state = await inspect(composition.head);
+    if (state.ref !== composition.head && beforeRefUpdate) {
+      await beforeRefUpdate();
+      await fence();
+      state = await inspect(composition.head);
+    }
     if (state.ref !== composition.head) {
       await git(["update-ref", `refs/heads/${devBranch}`, composition.head, identity.devCommit]);
     }
     await fence();
     await git(["symbolic-ref", "HEAD", `refs/heads/${devBranch}`]);
+    await beforeReadback?.();
     await fence();
     state = await inspect(composition.head);
     if (state.head !== composition.head || state.ref !== composition.head
@@ -74,7 +87,7 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
   }
   await afterDelivery();
   return { status: delivery ? "already_synchronized" : "synchronized", integrated: true,
-    repositoryRoot: sourceRoot, projectRoot: devRoot, branch: devBranch,
+    repositoryRoot: identity.repositoryRoot ?? sourceRoot, projectRoot: devRoot, branch: devBranch,
     devHeadBefore: identity.devCommit, mainCommit: identity.publishedRevision,
     headCommit: composition.head, tree: composition.tree, nativeRoot: composition.root };
 }

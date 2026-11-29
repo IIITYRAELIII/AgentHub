@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { CodexExecutableUpdateService } from "../../../src/infrastructure/process/codex-executable-update-service.mjs";
+import { acquireCodexExecutableCustody } from "../../../src/infrastructure/process/codex-executable-custody.mjs";
+import { codexBundleDigest } from "../../../src/infrastructure/process/codex-executable-bundle.mjs";
+import { discoverOfficialCodexExecutables, verifyOpenAiAuthenticode, verifyRecordedCodexExecutable }
+  from "../../../src/infrastructure/process/codex-executable.mjs";
 
 function candidate(version, source = "desktop") {
   return {
@@ -46,6 +51,372 @@ function service(stateFile, {
     readFileImpl,
     writeFileImpl,
     mkdirImpl,
+  });
+}
+
+test("a rejected update does not discard the exact last-known-good safe-tool proof", async context => {
+  const stateFile = await fixture(context);
+  const make = version => {
+    const root = path.join(path.dirname(stateFile), version);
+    const core = { ...candidate(version), path: path.join(root, "codex.exe") };
+    const files = [{ name: "codex.exe", sha256: core.sha256 }, { name: "codex-code-mode-host.exe", sha256: "C".repeat(64) }];
+    return { ...core, bundle: { schemaVersion: 1, root, installRoot: path.dirname(root), files,
+      codeModeHost: true, digest: codexBundleDigest(files, true) } };
+  };
+  const current = make("0.151.0");
+  const replacement = make("0.152.0");
+  await writeFile(stateFile, JSON.stringify({
+    schemaVersion: 1, active: current, lastKnownGood: current,
+    canary: { status: "passed", identity: current, evidence: { safeToolCount: 1 } },
+  }));
+  const canaries = [];
+  const ports = {
+    stateFile, platform: "win32",
+    verifyRecorded: async recorded => recorded,
+    discover: async () => ({ candidates: [replacement, current], rejected: [] }),
+    acquireCustody: async () => ({ assertAlive() {}, async release() {} }),
+    runCanary: async entry => {
+      canaries.push(entry.version);
+      return entry.version === current.version ? { ok: true, evidence: { safeToolCount: 1 } } : { ok: false };
+    },
+  };
+  const first = new CodexExecutableUpdateService(ports);
+  assert.equal(await first.selectForStart(), current.path);
+  await first.markStartupSuccess();
+  await first.releaseUnboundSelection();
+  await first.refreshInBackground();
+  assert.equal(first.diagnostics().failedIdentity.version, replacement.version);
+  const cold = new CodexExecutableUpdateService(ports);
+  try {
+    assert.equal(await cold.selectForStart(), current.path);
+    assert.equal(await cold.verifySelectedForLaunch(current.path), current.path);
+    assert.deepEqual(canaries, [replacement.version]);
+    assert.equal(cold.diagnostics().startupSelection.outcome, "succeeded");
+  } finally {
+    await cold.releaseUnboundSelection();
+  }
+
+  // Older state can have lost that proof already. It must earn it once.
+  const old = JSON.parse(await readFile(stateFile, "utf8"));
+  delete old.lastKnownGoodCanary;
+  await writeFile(stateFile, JSON.stringify(old));
+  const legacy = new CodexExecutableUpdateService(ports);
+  try {
+    assert.equal(await legacy.selectForStart(), current.path);
+    assert.deepEqual(canaries, [replacement.version, current.version]);
+    assert.ok(Number.isFinite(legacy.diagnostics().startupSelection.phases.canaryMs));
+  } finally {
+    await legacy.releaseUnboundSelection();
+  }
+});
+
+test("malformed optional canary evidence leaves the valid last-known-good proof and held lease usable", async context => {
+  const stateFile = await fixture(context);
+  const root = path.join(path.dirname(stateFile), "bin");
+  const current = { ...candidate("0.151.0"), path: path.join(root, "codex.exe") };
+  const files = [{ name: "codex.exe", sha256: current.sha256 }];
+  current.bundle = { schemaVersion: 1, root, installRoot: path.dirname(root), files,
+    codeModeHost: true, digest: codexBundleDigest(files, true) };
+  const good = { identity: current, status: "passed", evidence: { safeToolCount: 1 } };
+  await writeFile(stateFile, JSON.stringify({
+    schemaVersion: 1, lastKnownGood: current, lastKnownGoodCanary: good,
+    canary: { ...good, identity: { path: { toString: null } } },
+  }));
+  let acquired = 0;
+  let released = 0;
+  const owner = new CodexExecutableUpdateService({
+    stateFile, platform: "win32",
+    verifyRecorded: async (recorded, { retainCustody }) => {
+      acquired++;
+      retainCustody({ assertAlive() {}, async release() { released++; } });
+      return recorded;
+    },
+    acquireCustody: async () => assert.fail("the recorded lease was already acquired"),
+    runCanary: async () => assert.fail("the valid last-known-good proof should be reused"),
+  });
+  try {
+    assert.equal(await owner.selectForStart(), current.path);
+    assert.equal(await owner.verifySelectedForLaunch(current.path), current.path);
+    assert.deepEqual([acquired, released], [1, 0]);
+    await owner.markStartupSuccess();
+  } finally {
+    await owner.releaseUnboundSelection();
+  }
+  assert.deepEqual([acquired, released], [1, 1]);
+  const stored = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.deepEqual(stored.lastKnownGoodCanary, good);
+});
+
+test("unsigned rg remains eligible in discovery, preflight and cold startup with a legacy bundle", {
+  skip: process.platform !== "win32",
+}, async context => {
+  const stateFile = await fixture(context);
+  const stateDirectory = path.dirname(stateFile);
+  const requestedRoot = path.join(stateDirectory, "OpenAI", "Codex", "bin", "fixture");
+  await mkdir(requestedRoot, { recursive: true });
+  const root = await realpath(requestedRoot);
+  const main = path.join(root, "codex.exe");
+  const helper = path.join(root, "rg.exe");
+  await writeFile(main, "inert fixture main");
+  await writeFile(helper, "inert unsigned search helper");
+  const unsigned = await verifyOpenAiAuthenticode(helper);
+  assert.equal(unsigned.valid, false);
+  const publisher = 'CN="OpenAI Opco, LLC", O=OpenAI';
+  const signaturePaths = [];
+  let versionChecks = 0, featureChecks = 0, discoveries = 0, canaries = 0;
+  const inspection = {
+    environment: { LOCALAPPDATA: stateDirectory },
+    verifySignature: async file => {
+      signaturePaths.push(file);
+      return file === main ? { valid: true, status: "Valid", publisher } : unsigned;
+    },
+    readVersion: async file => {
+      assert.equal(file, main);
+      versionChecks++;
+      return "0.152.0";
+    },
+    readFeatures: async file => {
+      assert.equal(file, main);
+      featureChecks++;
+      return { codeModeHost: false };
+    },
+  };
+  const ownerOptions = {
+    stateFile,
+    discover: options => {
+      discoveries++;
+      return discoverOfficialCodexExecutables({ ...options, ...inspection });
+    },
+    verifyRecorded: (entry, options) => verifyRecordedCodexExecutable(entry, { ...options, ...inspection }),
+    runCanary: async () => { canaries++; return { ok: true }; },
+  };
+  const first = new CodexExecutableUpdateService(ownerOptions);
+  try {
+    assert.equal(await first.selectForStart(), main);
+    assert.equal(await first.verifySelectedForLaunch(main), main);
+    await first.markStartupSuccess();
+  } finally {
+    await first.releaseUnboundSelection();
+  }
+  assert.deepEqual(signaturePaths, [main]);
+  assert.equal(versionChecks, 1);
+  assert.equal(canaries, 1);
+  const recorded = first.diagnostics().lastKnownGood;
+  assert.equal(recorded.bundle.files.find(file => file.name === "rg.exe").publisher, undefined);
+  const files = recorded.bundle.files.map(file => ({ ...file, publisher }));
+  const legacy = { ...recorded, bundle: { ...recorded.bundle, files, digest: codexBundleDigest(files, false) } };
+  assert.notEqual(legacy.bundle.digest, recorded.bundle.digest);
+  const persisted = JSON.stringify({ schemaVersion: 1, active: legacy, lastKnownGood: legacy });
+  await writeFile(stateFile, persisted);
+  const beforeCold = { versionChecks, discoveries, canaries, featureChecks };
+
+  const restarted = new CodexExecutableUpdateService(ownerOptions);
+  assert.deepEqual(await restarted.inspectUpgradeReadiness(), { status: "eligible" });
+  assert.equal(await readFile(stateFile, "utf8"), persisted);
+  try {
+    assert.equal(await restarted.selectForStart(), main);
+    const timing = restarted.diagnostics().startupSelection.phases;
+    assert.ok(Number.isFinite(timing.inspectionCustodyMs));
+    assert.equal(timing.selectionCustodyMs, undefined);
+    assert.equal(timing.inspectionReleaseMs, undefined);
+    await assert.rejects(writeFile(helper, "must remain held until release"));
+    assert.equal(await restarted.verifySelectedForLaunch(main), main);
+    await restarted.markStartupSuccess();
+  } finally {
+    await restarted.releaseUnboundSelection();
+  }
+  assert.equal(restarted.diagnostics().lastKnownGood.bundle.digest, recorded.bundle.digest);
+  assert.deepEqual(signaturePaths, [main]);
+  assert.deepEqual({ versionChecks, discoveries, canaries, featureChecks }, {
+    ...beforeCold, featureChecks: beforeCold.featureChecks + 2,
+  });
+
+  const failedSave = new CodexExecutableUpdateService({
+    ...ownerOptions, writeFileImpl: async () => { throw new Error("selection state write refused"); },
+  });
+  await assert.rejects(failedSave.selectForStart(), /selection state write refused/u);
+  assert.equal(featureChecks, beforeCold.featureChecks + 3);
+  await writeFile(helper, "changed helper bytes");
+  await assert.rejects(verifyRecordedCodexExecutable(legacy, inspection), /Recorded Codex bundle identity changed/u);
+  assert.equal(featureChecks, beforeCold.featureChecks + 3);
+});
+
+test("recorded selection hashes once under native custody and refuses a replacement before probing", {
+  skip: process.platform !== "win32",
+}, async context => {
+  const stateFile = await fixture(context);
+  const environment = { LOCALAPPDATA: path.dirname(stateFile) };
+  const installRoot = path.join(environment.LOCALAPPDATA, "OpenAI", "Codex", "bin");
+  const install = path.join(installRoot, "fixture");
+  await mkdir(install, { recursive: true });
+  const root = await realpath(install);
+  const main = path.join(root, "codex.exe");
+  const helper = path.join(root, "rg.exe");
+  const original = "inert main bytes";
+  const adjacent = "inert helper bytes";
+  await writeFile(main, original);
+  await writeFile(helper, adjacent);
+  const digest = value => createHash("sha256").update(value).digest("hex").toUpperCase();
+  const publisher = 'CN="OpenAI OpCo, LLC"';
+  const files = [
+    { name: "codex.exe", sha256: digest(original), publisher },
+    { name: "rg.exe", sha256: digest(adjacent) },
+  ];
+  const recorded = { path: main, sha256: digest(original), publisher, source: "desktop", version: "0.152.0",
+    bundle: { schemaVersion: 1, installRoot: await realpath(installRoot), root, files, codeModeHost: false,
+      digest: codexBundleDigest(files, false) } };
+  let beforeCustody;
+  let featureProbes = 0;
+  const reads = [];
+  const options = { environment,
+    async hashFile(file) {
+      reads.push(file);
+      return digest(await readFile(file));
+    },
+    async acquireInspectionCustody(bundle) {
+      await beforeCustody?.();
+      return acquireCodexExecutableCustody(bundle);
+    },
+    async readFeatures() { featureProbes++; return { codeModeHost: false }; },
+  };
+  assert.equal((await verifyRecordedCodexExecutable(recorded, options)).bundle.digest, recorded.bundle.digest);
+  assert.deepEqual(reads, []);
+  assert.equal(featureProbes, 1);
+
+  await writeFile(stateFile, JSON.stringify({ schemaVersion: 1, active: recorded, lastKnownGood: recorded }));
+  let discoveryCalls = 0;
+  let recoveryChecks = 0;
+  const ownerOptions = {
+    stateFile,
+    verifyRecorded: (entry, inspection) => verifyRecordedCodexExecutable(entry, { ...inspection, ...options }),
+    discover: async () => { discoveryCalls++; return { candidates: [], rejected: [] }; },
+    canRecoverUnavailableSelection: () => { recoveryChecks++; return false; },
+    runCanary: async () => assert.fail("no verified replacement"),
+  };
+  beforeCustody = () => writeFile(main, "inert replacement");
+  const changed = new CodexExecutableUpdateService(ownerOptions);
+  await assert.rejects(changed.selectForStart(), /Codex executable changed during bundle verification/u);
+  assert.deepEqual(reads, []);
+  assert.equal(featureProbes, 1);
+  assert.equal(changed.diagnostics().status, "selection-rejected");
+  assert.equal(changed.diagnostics().reason, "recorded-identity-unverified");
+  assert.equal(discoveryCalls, 0);
+  assert.equal(recoveryChecks, 0);
+  assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).lastKnownGood, recorded);
+
+  // Failed native custody released the files. A recorded executable that
+  // disappears before custody still uses recovery/discovery.
+  await writeFile(main, original);
+  beforeCustody = () => unlink(main);
+  const missing = new CodexExecutableUpdateService(ownerOptions);
+  await assert.rejects(missing.selectForStart(), /No trusted installed official Codex/u);
+  assert.equal(missing.diagnostics().status, "no-trusted-candidate");
+  assert.equal(discoveryCalls, 1);
+  assert.equal(recoveryChecks, 1);
+  assert.equal(featureProbes, 1);
+});
+
+for (const policy of [
+  "fallback", "no-candidate", "pinned", "disabled", "timeout",
+  "rejected-alternative", "custody-unavailable", "missing-required-helper",
+]) {
+  test(`a missing recorded main executable preserves trust and upgrade policy: ${policy}`, {
+    skip: process.platform !== "win32",
+  }, async context => {
+    const stateFile = await fixture(context);
+    const stateDirectory = path.dirname(stateFile);
+    const installRoot = path.join(stateDirectory, "OpenAI", "Codex", "bin");
+    const environment = { LOCALAPPDATA: stateDirectory };
+    const oldRoot = path.join(installRoot, "old");
+    const newRoot = path.join(installRoot, "new");
+    await mkdir(oldRoot, { recursive: true });
+    const oldPath = path.join(await realpath(oldRoot), "codex.exe");
+    const sha256 = createHash("sha256").update("previous installed main bytes").digest("hex").toUpperCase();
+    const publisher = 'CN="OpenAI Opco, LLC", O=OpenAI';
+    const lastKnownGood = { ...candidate("0.151.0"), path: oldPath, sha256, publisher };
+    const persisted = JSON.stringify({ schemaVersion: 1, lastKnownGood });
+    await writeFile(stateFile, persisted);
+    let nextPath, genuineRejection;
+    if (policy !== "no-candidate") {
+      await mkdir(newRoot, { recursive: true });
+      nextPath = path.join(await realpath(newRoot), "codex.exe");
+      await writeFile(nextPath, "inert replacement fixture");
+      if (policy === "rejected-alternative") {
+        genuineRejection = await verifyOpenAiAuthenticode(nextPath);
+        assert.equal(genuineRejection.valid, false);
+      }
+    }
+    const checkedVersions = [], checkedFeatures = [];
+    let custodyHeld = false;
+    const inspected = {
+      environment,
+      verifySignature: async file => {
+        assert.equal(file, nextPath);
+        if (genuineRejection) return genuineRejection;
+        if (policy === "timeout") throw new Error("Process timed out after 5000 ms");
+        return { valid: true, status: "Valid", publisher };
+      },
+      acquireInspectionCustody: async ({ files }) => {
+        assert.ok(files.some(member => member.name === "codex.exe"));
+        assert.equal(custodyHeld, false);
+        if (policy === "custody-unavailable") {
+          throw Object.assign(new Error("Codex bundle custody could not be established"), { code: "CODEX_BUNDLE_UNAVAILABLE" });
+        }
+        custodyHeld = true;
+        return { assertAlive() { assert.equal(custodyHeld, true); }, async release() { custodyHeld = false; } };
+      },
+      readVersion: async file => {
+        assert.equal(file, nextPath);
+        assert.equal(custodyHeld, true);
+        checkedVersions.push(file);
+        return "0.152.0";
+      },
+      readFeatures: async file => {
+        assert.equal(file, nextPath);
+        assert.equal(custodyHeld, true);
+        checkedFeatures.push(file);
+        return { codeModeHost: policy === "missing-required-helper" };
+      },
+    };
+    const canaries = [];
+    const owner = new CodexExecutableUpdateService({ stateFile,
+      autoUpdateEnabled: policy !== "disabled", versionPin: policy === "pinned" ? "0.151.0" : "",
+      verifyRecorded: (entry, options) => verifyRecordedCodexExecutable(entry, { ...options, ...inspected }),
+      discover: options => discoverOfficialCodexExecutables({ ...options, ...inspected }),
+      acquireCustody: async () => ({ assertAlive() {}, async release() {} }),
+      runCanary: async entry => { canaries.push(entry.path); return { ok: true }; },
+    });
+    const check = await owner.inspectUpgradeReadiness();
+    const incomplete = ["timeout", "custody-unavailable"].includes(policy);
+    const expectedStatus = policy === "fallback" ? "eligible" : incomplete ? "unchecked" : "blocked";
+    assert.equal(check.status, expectedStatus);
+    if (incomplete) assert.equal(check.reason, "inspection-incomplete");
+    if (policy === "missing-required-helper") assert.equal(check.reason, "no-eligible-trusted-codex");
+    assert.equal(custodyHeld, false);
+    if (incomplete || policy === "rejected-alternative") {
+      assert.deepEqual(checkedVersions, []);
+      assert.deepEqual(checkedFeatures, []);
+    }
+    if (genuineRejection) assert.match(check.rejection, /^Codex executable signature is not trusted \(/u);
+    else assert.equal(check.rejection, "Codex executable inspection failed (ENOENT)");
+    assert.equal(await readFile(stateFile, "utf8"), persisted);
+    assert.deepEqual(canaries, []);
+    if (policy === "fallback") {
+      assert.equal(await owner.selectForStart(), nextPath);
+      await owner.verifySelectedForLaunch(nextPath);
+      await owner.markStartupSuccess();
+      await owner.releaseUnboundSelection();
+      assert.deepEqual(canaries, [nextPath]);
+      assert.equal(owner.diagnostics().lastKnownGood.path, nextPath);
+      assert.ok(checkedVersions.length > 0);
+    } else {
+      await assert.rejects(owner.selectForStart(), /trusted|disabled/u);
+      assert.deepEqual(canaries, []);
+      assert.equal(owner.diagnostics().lastKnownGood.path, oldPath);
+    }
+    if (genuineRejection) {
+      assert.ok(owner.diagnostics().rejected.some(({ error }) => error === check.rejection));
+    }
   });
 }
 
@@ -266,14 +637,22 @@ test("candidate startup failure permits exactly one last-known-good rollback", a
   const update = service(stateFile, { candidates: [newest, legacy] });
   await update.refreshInBackground();
   assert.equal(await update.selectForStart(), newest.path);
+  const firstSelection = update.diagnostics().startupSelection;
   assert.equal(await update.markStartupFailure(new Error("startup protocol failure")), true);
   assert.equal(await update.selectForStart(), legacy.path);
+  const rollbackSelection = update.diagnostics().startupSelection;
+  assert.equal(rollbackSelection.outcome, "succeeded");
+  assert.deepEqual(rollbackSelection.previousAttempt, firstSelection);
+  rollbackSelection.previousAttempt.phases.stateReadMs = -1;
+  assert.deepEqual(update.diagnostics().startupSelection.previousAttempt, firstSelection);
   assert.equal(update.diagnostics().status, "rollback-starting");
   await update.markStartupSuccess();
   assert.equal(update.diagnostics().status, "rolled-back");
   assert.equal(update.diagnostics().lastKnownGood.version, legacy.version);
   const saved = JSON.parse(await readFile(stateFile, "utf8"));
   assert.equal(JSON.stringify(saved).includes("auth"), false);
+  assert.equal(await update.selectForStart(), legacy.path);
+  assert.equal(update.diagnostics().startupSelection.previousAttempt, undefined);
 });
 
 test("launch verification rejects post-canary replacement and permits only verified last-known-good", async (context) => {

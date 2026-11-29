@@ -213,6 +213,10 @@ const composer = document.querySelector("[data-composer]");
 const composerGrow = document.querySelector("[data-composer-grow]");
 const composerInput = document.querySelector("[data-composer-input]");
 const composerSend = document.querySelector("[data-composer-send]");
+const composerEmojiPicker = window.AgentHubComposerEmojiPicker?.create(composer, {
+  onOpen: closeSlashMenu,
+  onSelect: (emoji) => insertTextAtCaret(composerInput, emoji),
+});
 const composerQuickMessages = document.querySelector("[data-composer-quick-messages]");
 const connectionQualityIndicator = document.querySelector("[data-connection-quality]");
 const annotationsBox = document.querySelector("[data-annotations]");
@@ -281,6 +285,8 @@ const serverStateDot = document.querySelector("[data-server-state-dot]");
 const serverFacts = document.querySelector("[data-server-facts]");
 const serverComponents = document.querySelector("[data-server-components]");
 const serverAccounts = document.querySelector("[data-server-accounts]");
+const githubAccountPanel = document.querySelector("[data-github-account]");
+let githubLocalAccess = false;
 const serverConfig = document.querySelector("[data-server-config]");
 
 const dialog = document.querySelector("[data-text-dialog]");
@@ -757,47 +763,17 @@ function applyActivityRailVisibility(value, { persist = false } = {}) {
   if (persist) activityRailPreference.persist(localStorage, selected);
 }
 
-function savedStreamStatusStyle() {
-  try {
-    const value = localStorage.getItem("agent-hub-stream-status-style")
-      ?? localStorage.getItem("agent-hub-context-flash-style");
-    return value === "fill" ? "fill" : "edge";
-  } catch {
-    return "edge";
-  }
-}
-
-function applyStreamStatusStyle(value, { persist = false } = {}) {
-  const style = value === "fill" ? "fill" : "edge";
-  root.dataset.streamStatusStyle = style;
-  if (persist) {
-    try {
-      localStorage.setItem("agent-hub-stream-status-style", style);
-      localStorage.removeItem("agent-hub-context-flash-style");
-    } catch {
-      // Настройка останется активной до закрытия WebView.
-    }
-  }
-}
-
-const STREAM_STATUS_EFFECTS = new Set([
-  "calm", "impulse", "scanner", "energy",
-  /* Наборы из stream-status.css: дыхание, нить, осадок и эхо. */
-  "breath", "thread", "sediment", "echo",
-  "off",
-]);
-
 function savedStreamStatusEffect() {
   try {
     const value = localStorage.getItem("agent-hub-stream-status-effect");
-    return STREAM_STATUS_EFFECTS.has(value) ? value : "impulse";
+    return window.AgentHubStreamTabs.normalizeStatusEffect(value);
   } catch {
-    return "impulse";
+    return "dynamic";
   }
 }
 
 function applyStreamStatusEffect(value, { persist = false } = {}) {
-  const effect = STREAM_STATUS_EFFECTS.has(value) ? value : "impulse";
+  const effect = window.AgentHubStreamTabs.normalizeStatusEffect(value);
   root.dataset.streamStatusEffect = effect;
   if (persist) {
     try {
@@ -973,7 +949,7 @@ applyActivityRailVisibility(activityRailPreference.stored(localStorage));
 const composerShortcuts = window.AgentHubComposerShortcuts.createSettings({
   document, storage: () => globalThis.localStorage, overlays: modalOverlays,
 });
-applyStreamStatusStyle(savedStreamStatusStyle());
+root.dataset.streamStatusStyle = "edge";
 applyStreamStatusEffect(savedStreamStatusEffect());
 applyActivityStreamDetailedCards(savedActivityStreamDetailedCards());
 applyStreamOrderMode("activity");
@@ -1338,11 +1314,11 @@ function el(tag, props = {}, children = []) {
   return node;
 }
 
-/* Анимации состояния живут на псевдоэлементах карточки, поэтому новый узел
+/* При обновлении карточки новый узел
    начинает их заново. Списки пересобираются целиком, и при частых обновлениях
    полоса активности не успевает пройти свой цикл. Узел с тем же ключом
    переиспользуется, а его анимации продолжаются с накопленного времени. */
-const STREAM_STATUS_LAYER_SELECTOR = ".stream-tab-status-layer";
+const STREAM_STATUS_LAYER_SELECTOR = ".stream-effect-layer";
 const STREAM_STATUS_ANIMATION_NAME = /(?:^|-)stream-/u;
 let reusableWorkspaceCards = new Map();
 let reusableStreamTabs = new Map();
@@ -1350,7 +1326,7 @@ let adoptedCardAnimations = [];
 const renderedCardAnswerIdentities = new WeakMap();
 
 function statusAnimationKey(animation) {
-  return `${animation.animationName} ${animation.effect?.pseudoElement ?? ""}`;
+  return `${animation.animationName} ${animation.effect?.target?.getAttribute("class") ?? ""} ${animation.effect?.pseudoElement ?? ""}`;
 }
 
 function statusAnimationSnapshot(node) {
@@ -1400,7 +1376,7 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
   const sameAnswer = Boolean(answerIdentity) && previous.answerIdentity === answerIdentity;
   // Обновление той же непрочитанной ревизии не обрывает конечную вспышку.
   // После её завершения, чтения или смены final прежний эффект не переносится.
-  if (sameAnswer && previous.answerAnimating && !next.hasAttribute("data-running")
+  if (sameAnswer && previous.answerAnimating
     && (next.hasAttribute("data-unread") || next.hasAttribute("data-answer-ready"))) {
     next.setAttribute("data-answer-arrived", "");
   }
@@ -1418,9 +1394,6 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
   }
   /* У вкладки Stream анимацию несёт собственный слой статуса, поэтому он
      переносится в обновлённое содержимое вместо заново созданного. */
-  const keptLayer = node.querySelector(STREAM_STATUS_LAYER_SELECTOR);
-  const nextLayer = next.querySelector(STREAM_STATUS_LAYER_SELECTOR);
-  if (keptLayer && nextLayer) nextLayer.replaceWith(keptLayer);
   node.replaceChildren(...next.childNodes);
   const times = next.hasAttribute("data-answer-arrived") && !sameAnswer
     ? new Map([...previous.times].filter(([key]) => !previous.answerKeys.has(key)))
@@ -1509,9 +1482,10 @@ function refreshTaskDurations() {
 }
 
 let toastTimer = 0;
-function showToast(message, action = null) {
+function showToast(message, action = null, { persistent = false } = {}) {
   if (!message) return;
-  toast.replaceChildren(el("span", { text: message }));
+  const label = el("span", { text: message });
+  toast.replaceChildren(label);
   if (action?.label && typeof action.onClick === "function") {
     const button = el("button", { type: "button", text: action.label });
     button.addEventListener("click", () => {
@@ -1525,6 +1499,13 @@ function showToast(message, action = null) {
   toast.hidden = false;
   toast.classList.add("visible");
   clearTimeout(toastTimer);
+  if (persistent) {
+    return () => {
+      if (label.parentNode !== toast) return;
+      toast.hidden = true;
+      toast.classList.remove("visible");
+    };
+  }
   toastTimer = window.setTimeout(() => {
     toast.classList.remove("visible");
     toastTimer = window.setTimeout(() => { toast.hidden = true; }, 220);
@@ -1955,7 +1936,7 @@ function removeComposerTask(taskId) {
   composerDraftReconciliation.remove(id);
   discardAttachmentPreviews(id);
   attachmentOperationSequences.delete(id);
-  annotationOperationSequences.delete(id);
+  clearPendingAnnotation(id);
 }
 
 function captureComposerTaskOperation(taskId = state.selectedId) {
@@ -1983,7 +1964,7 @@ function advanceComposerAsyncOperationFence(taskId) {
   const id = String(taskId ?? "").trim();
   if (!id) return;
   attachmentOperationSequences.set(id, (attachmentOperationSequences.get(id) ?? 0) + 1);
-  annotationOperationSequences.set(id, (annotationOperationSequences.get(id) ?? 0) + 1);
+  clearPendingAnnotation(id);
   discardAttachmentPreviews(id);
 }
 
@@ -4089,6 +4070,7 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, { folderMember = fal
     "data-answer-arrived": tasks.some((task) => transientAnswerArrivalTaskIds.has(task.id)) ? "" : null,
     "data-running": running ? "" : null,
     "data-maintenance": maintenance || null,
+    ...streamEffectAttributes(tasks),
     "data-folder-member": folderMember ? "" : null,
     role: "button",
     tabindex: "0",
@@ -4096,6 +4078,7 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, { folderMember = fal
     "aria-label": folderMember ? name : null,
     title: "ПКМ — редактировать Workspace",
   }, [
+    streamEffectLayer(reusableWorkspaceCards.get(id)),
     el("span", { class: "task-workspace-name", text: name }),
     el("span", {
       class: "task-workspace-time",
@@ -4133,6 +4116,7 @@ function streamAttentionKind(task, now = Date.now()) {
   if (task?.activityUnknown) return "unknown";
   if (task?.unread && !task?.running) return "completed";
   if (task?.running) return "running";
+  if (task?.openQuestion || streamMaintenanceKind(task)) return "running";
   const activityTime = streamActivityTime(task);
   const recentWindow = activityRecentPeriodMinutes * 60_000;
   if (recentWindow > 0 && activityTime > 0 && Math.max(0, now - activityTime) <= recentWindow) {
@@ -4173,6 +4157,57 @@ function streamPresentation(task) {
     ? formatRunningDuration(task.startedAt)
     : formatRelativeTime(task?.lastActivity);
   return { provider, agentLabel, running, answerReady, time, statusLabel };
+}
+
+function streamEffectAttributes(tasks) {
+  const active = tasks.filter(task => task?.running);
+  const ready = tasks.filter(task => task?.unread);
+  return {
+    "data-interstream-run": active.length && active.every(task => task.interstreamRun) ? "" : null,
+    "data-interstream-ready": ready.length && ready.every(task => task.latestFinal?.interstreamOnly) ? "" : null,
+    "data-open-question": tasks.some(task => task?.openQuestion) ? "" : null,
+  };
+}
+
+let streamFrameId = 0;
+
+function streamEffectLayer(previousCard, { activityRail = false } = {}) {
+  const existing = previousCard?.node.querySelector(STREAM_STATUS_LAYER_SELECTOR);
+  if (existing) return existing;
+  const outline = `stream-frame-${++streamFrameId}`;
+  const trail = [];
+  // Overlapping strokes end at the same head. The tail grows brighter along
+  // the path itself, including through corners and across the loop seam.
+  const steps = 16;
+  for (let i = 0; i < steps; i += 1) {
+    const start = i * 30 / steps;
+    trail.push(svgEl("use", {
+      href: "#" + outline, class: "stream-run-solid",
+      "stroke-dasharray": `0 ${start} ${30 - start} 70`,
+      "stroke-opacity": 1 / (steps - i),
+    }));
+  }
+  for (let i = 0; i < 6; i += 1) {
+    const start = i * 3;
+    trail.push(svgEl("use", {
+      href: "#" + outline, class: "stream-run-dot",
+      "stroke-dashoffset": `calc(-1px * (var(--stream-travel) + ${start}))`,
+      "stroke-opacity": (i + 1) / 6,
+    }));
+  }
+  return svgEl("svg", { class: "stream-effect-layer", "aria-hidden": "true" }, [
+    svgEl("defs", {}, [
+      svgEl("path", { id: outline, class: "stream-frame-outline", pathLength: 100 }),
+      svgEl("path", { id: outline + "-inner", class: "stream-frame-inner", pathLength: 100 }),
+    ]),
+    activityRail ? svgEl("g", { class: "activity-run-frame" }, [
+      svgEl("use", { href: "#" + outline }),
+      svgEl("use", { href: "#" + outline + "-inner", class: "activity-run-frame-inner" }),
+    ]) : null,
+    svgEl("g", { class: "stream-run-track" }, trail),
+    svgEl("use", { class: "stream-maintenance-track", href: "#" + outline + "-inner" }),
+    svgEl("line", { class: "stream-ready-strike", x1: "4%", x2: "96%", y1: "calc(100% - 9px)", y2: "calc(100% - 9px)" }),
+  ]);
 }
 
 function renderStreamStatusCard(task, title, presentation) {
@@ -4275,6 +4310,8 @@ function renderActivityRail() {
       || `Поток ${Math.max(1, Number(task.streamOrdinal) || 1)}`;
     const workspaceName = String(task.workspaceName || task.title || "Workspace").trim();
     const activityTitle = `${workspaceName} — ${streamName}`;
+    const isCurrentStream = selectedTask !== null && workspaceKey(task) === workspaceKey(selectedTask)
+      && streamKey(task) === streamKey(selectedTask);
     const provider = String(task?.provider ?? "none");
     const providerModelTitle = streamProviderModelTitle({
       provider,
@@ -4290,18 +4327,19 @@ function renderActivityRail() {
       "data-stream-provider-label": presentation.agentLabel,
       "data-stream-model": task?.modelLabel ?? "",
       "data-stream-title": title,
-      "data-current": task.id === state.selectedId ? "" : null,
+      "data-current": isCurrentStream ? "" : null,
       "data-running": presentation.running ? "" : null,
+      ...streamEffectAttributes([task]),
       "data-answer-ready": presentation.answerReady ? "" : null,
       "data-answer-arrived": transientAnswerArrivalTaskIds.has(task.id) ? "" : null,
       "data-recent": streamAttentionKind(task) === "recent" ? "" : null,
       "data-maintenance": streamMaintenanceKind(task) || null,
-      "aria-pressed": String(task.id === state.selectedId),
+      "aria-pressed": String(isCurrentStream),
       "aria-label": [workspaceName, streamName, presentation.agentLabel, presentation.statusLabel]
         .filter(Boolean).join(". "),
       title,
     }, [
-      el("span", { class: "stream-tab-status-layer", "aria-hidden": "true" }),
+      streamEffectLayer(reusableActivityCards.get(task.id), { activityRail: true }),
       renderStreamStatusCard(task, activityTitle, presentation),
     ]), cardAnswerIdentity([task]));
   };
@@ -4446,6 +4484,7 @@ function renderStreamTabs() {
       "aria-pressed": String(open.has(stream.id)),
       "data-current": task?.id === selected.id ? "" : null,
       "data-running": running ? "" : null,
+      ...streamEffectAttributes([task]),
       "data-answer-ready": answerReady ? "" : null,
       "data-answer-arrived": transientAnswerArrivalTaskIds.has(task?.id) ? "" : null,
       "data-state": statusState,
@@ -4477,7 +4516,7 @@ function renderStreamTabs() {
       class: "stream-tab",
       draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
     }, [
-      el("span", { class: "stream-tab-status-layer", "aria-hidden": "true" }),
+      streamEffectLayer(reusableStreamTabs.get(stream.id)),
       el("span", { class: "stream-tab-card" }, content()),
     ]), cardAnswerIdentity(task ? [task] : []));
     overflowItems.push(el("button", {
@@ -5016,6 +5055,7 @@ function openWorkspaceMessageSearch(requestedWorkspaceId = "") {
 }
 
 function closeWorkspaceMessageSearch({ restoreFocus = true } = {}) {
+  emit("workspace-search:cancel-open");
   state.workspaceMessageSearch.open = false;
   clearTimeout(workspaceMessageSearchIndexPollTimer);
   renderWorkspaceMessageSearch();
@@ -5053,6 +5093,7 @@ function requestWorkspaceMessageSearch({ append = false } = {}) {
 workspaceMessageSearchToggle?.addEventListener("click", openWorkspaceMessageSearch);
 workspaceMessageSearchClose?.addEventListener("click", () => closeWorkspaceMessageSearch());
 workspaceMessageSearchInput?.addEventListener("input", () => {
+  emit("workspace-search:cancel-open");
   clearTimeout(workspaceMessageSearchTimer);
   workspaceMessageSearchTimer = window.setTimeout(() => requestWorkspaceMessageSearch(), 250);
 });
@@ -5744,8 +5785,10 @@ function selectTaskFromUi(id, {
   }
   ensureTaskStreamVisible(currentTask());
   persistOpenStreams();
-  if (preserveTaskList) syncTaskListSelection();
-  else renderTasks();
+  if (preserveTaskList) {
+    syncTaskListSelection();
+    renderActivityRail();
+  } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
   emit("task:select", { id });
@@ -6005,6 +6048,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     chatPane.hidden = true;
+    if (activeChatId) clearPendingAnnotation(activeChatId);
     activeChatId = null;
     activeChatHistoryBinding = "";
     renderedStreamChatDeckKey = "";
@@ -6033,6 +6077,9 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
       distance: Math.max(0, chatScroll.scrollHeight - chatScroll.clientHeight - chatScroll.scrollTop),
       pinned: scrollContainerIsNearBottom(chatScroll),
     });
+  }
+  if (activeChatId && (activeChatId !== task.id || activeChatHistoryBinding !== historyBinding)) {
+    clearPendingAnnotation(activeChatId);
   }
   if (taskChanged) chatScrollControllers.get(chatScroll)?.noteUserIntent();
 
@@ -6334,7 +6381,7 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       generation,
       index,
       loaded: false,
-      message: "Не удалось загрузить изображение",
+      message: attachmentViewerGallery[index]?.loadError ?? "Не удалось загрузить изображение",
     });
   };
   attachmentViewerImage.src = resource;
@@ -6620,10 +6667,17 @@ function restoreRetainedChatScroll(snapshot) {
   window.requestAnimationFrame(apply);
 }
 
-function renderedMessageTarget({ turnId, itemId } = {}) {
+function matchesMessageTarget(message, { turnId, itemId, provider, threadId, role } = {}) {
+  return String(message.turnId ?? "") === String(turnId ?? "")
+    && String(message.itemId ?? "") === String(itemId ?? "")
+    && (!provider || message.provider === provider)
+    && (!threadId || message.threadId === threadId)
+    && (!role || message.role === role);
+}
+
+function renderedMessageTarget(identity) {
   return [...chatLog.querySelectorAll("[data-item-id]")].find((node) => (
-    String(node.dataset.turnId ?? "") === String(turnId ?? "")
-    && String(node.dataset.itemId ?? "") === String(itemId ?? "")
+    matchesMessageTarget(node.dataset, identity)
   )) ?? null;
 }
 
@@ -6636,13 +6690,14 @@ function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   });
   const scrollController = chatScrollControllers.get(chatScroll);
   const navigationGeneration = scrollController?.beginExactNavigation();
-  target.setAttribute("data-pin-highlight", "");
+  const highlight = identity.workspaceSearch ? "data-search-match" : "data-pin-highlight";
+  target.setAttribute(highlight, "");
   target.tabIndex = -1;
   target.scrollIntoView({ block: "center", behavior });
   target.focus({ preventScroll: true });
   scrollController?.completeExactNavigation(navigationGeneration);
-  if (messagePinStatus) messagePinStatus.textContent = "Закреплённое сообщение показано";
-  window.setTimeout(() => target.removeAttribute("data-pin-highlight"), 4_000);
+  if (messagePinStatus && !identity.workspaceSearch) messagePinStatus.textContent = "Закреплённое сообщение показано";
+  window.setTimeout(() => target.removeAttribute(highlight), 4_000);
   return true;
 }
 
@@ -6792,7 +6847,7 @@ window.AgentHubPruneComposerFiles = pruneComposerFiles;
 function syncMessageUploadActions(head, message) {
   const state = String(message.uploadState ?? "");
   let actions = head?.querySelector("[data-message-upload-actions]");
-  if (!state) { actions?.remove(); return; }
+  if (!state || state === "uploading") { actions?.remove(); return; }
   if (actions?.dataset.uploadState === state) return;
   actions?.remove();
   actions = el("span", { "data-message-upload-actions": "", "data-upload-state": state, class: "msg-upload-actions" });
@@ -6870,9 +6925,14 @@ function patchRenderedMessage(node, message) {
 
 function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = []) {
   const withDiff = index === lastAgentIndex && Boolean(taskDiff);
-  const renderedMessage = citationPresentations.length
+  let renderedMessage = citationPresentations.length
     ? { ...message, responseCitationPresentations: citationPresentations }
     : message;
+  if (message.role === "agent" && message.activityGroups?.some((group) => group.responseAnnotationPresentation)) {
+    renderedMessage = { ...renderedMessage,
+      activityGroups: message.activityGroups.map((group) => traceCitationPresentation(group, message)),
+    };
+  }
   return {
     key: MessageView.messageKey(message, index),
     signature: MessageView.messageContentSignature(renderedMessage, {
@@ -6930,9 +6990,26 @@ function renderMessagesContent({
     .filter(Boolean));
   const historyLoaded = state.messages.has(taskId);
   const allMessages = MessageView.conversationSurfaceMessages(state.messages.get(taskId) ?? []);
-  const visibleLimit = tailLimit > 0
+  let visibleLimit = tailLimit > 0
     ? tailLimit
     : (state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT);
+  const readingAnchor = anchor ?? (!stickToBottom && restoredScroll?.anchor);
+  if (readingAnchor?.id && allMessages.length > visibleLimit) {
+    const index = allMessages.findIndex(message => message.id === readingAnchor.id);
+    if (index >= 0 && index < allMessages.length - visibleLimit) {
+      visibleLimit = allMessages.length - index;
+      state.messageRenderLimits.set(taskId, visibleLimit);
+    }
+  }
+  const searchIndex = exactNavigation?.workspaceSearch
+    ? allMessages.findIndex((message) => message.provider === exactNavigation.provider
+      && message.threadId === exactNavigation.threadId && message.turnId === exactNavigation.turnId)
+    : -1;
+  const searchLimit = searchIndex >= 0 ? allMessages.length - searchIndex : 0;
+  if (searchLimit > visibleLimit) {
+    visibleLimit = searchLimit;
+    state.messageRenderLimits.set(taskId, visibleLimit);
+  }
   const messages = MessageView.messageTailWindow(allMessages, visibleLimit);
   renderHistoryLoader();
   if (messages.length === 0) {
@@ -7197,6 +7274,8 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
     : source;
   const taskReferenceLink = TaskReferences.link(value);
   if (taskReferenceLink) return taskReferenceLink;
+  const imageLink = projectedImageLink(value, fileContext.attachments);
+  if (imageLink) return imageLink;
   if (/^https?:\/\//iu.test(value)) {
     try {
       return { href: new URL(value).href };
@@ -7205,6 +7284,25 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
     }
   }
   return desktopFileLink(value, fileContext);
+}
+
+function projectedImageLink(value, attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return null;
+  let target;
+  try { target = new URL(value, window.location.href); }
+  catch { return null; }
+  if (!["http:", "https:"].includes(target.protocol) || target.username || target.password) return null;
+  for (const attachment of attachments) {
+    if (!attachment?.url || !resourceInteractions.isImageAttachment(attachment)) continue;
+    try {
+      if (new URL(attachment.url, window.location.href).href !== target.href) continue;
+      const imageMime = String(attachment.type || "image/*");
+      if (resourceInteractions.imageLinkPreview({ href: target.href, type: imageMime, attachmentName: attachment.name ?? "" })) {
+        return { href: target.href, imageMime };
+      }
+    } catch { /* Invalid attachment metadata has no authority. */ }
+  }
+  return null;
 }
 
 function codexFileCitation(raw) {
@@ -7242,6 +7340,7 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
           rel: "noopener noreferrer",
         });
         if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
+        if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
         target.append(link);
         appendLocalResourceOverflow(target, link, targetLink, citation?.label);
       } else {
@@ -7274,19 +7373,24 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
       appendInlineMarkdown(emphasis, token.slice(1, -1), fileContext);
       target.append(emphasis);
     } else {
-      const parts = token.match(/^\[([^\]\n]+)\]\(<([^>\n]+)>(?:\s+"([^"]*)")?\)$/u)
-        ?? token.match(/^\[([^\]\n]+)\]\(([^)\n]+?)(?:\s+"([^"]*)")?\)$/u);
-      const targetLink = markdownLink(parts?.[2], fileContext);
+      const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
+      const destination = parts?.[2] ?? "";
+      const title = destination.endsWith('"')
+        ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
+        : null;
+      const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
+      const targetLink = markdownLink(linkDestination, fileContext);
       if (targetLink) {
         const link = el("a", {
           href: targetLink.href,
           target: targetLink.taskId ? null : "_blank",
           rel: targetLink.taskId ? null : "noopener noreferrer",
           text: parts[1],
-          title: parts[3] || null,
+          title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
         });
         if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
         if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
+        if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
         target.append(link);
         appendLocalResourceOverflow(target, link, targetLink, parts[1]);
       } else {
@@ -7418,10 +7522,17 @@ function renderMarkdownCodeBlock(lines, language = "") {
   ]);
 }
 
+const visualizationResponseOwners = new WeakMap();
+
 function renderMarkdown(target, source, fileContext = currentFileLinkContext(), messageRole = "agent", detailsDepth = 0) {
   const disclosureState = MessageView.captureMarkdownDetailsState(target);
   target.replaceChildren();
   const lines = String(source ?? "").replace(/\r\n?/gu, "\n").split("\n");
+  const visualization = window.AgentHubVisualization;
+  const visualizationOwner = visualizationResponseOwners.get(target);
+  const isVisualizationLine = (line) => visualizationOwner && visualization?.markerLine(line);
+  const headingPattern = /^\s*(#{1,6})\s+(.+)$/u;
+  const listItemPattern = /^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u;
   let index = 0;
   while (index < lines.length) {
     const line = lines[index];
@@ -7438,11 +7549,23 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       target.append(renderMarkdownCodeBlock(code, fence.language));
       continue;
     }
+    if (isVisualizationLine(line)) {
+      const { provider, threadId, streamId, turnId, itemId } = visualizationOwner;
+      const load = provider === "codex" && threadId && streamId && turnId && itemId
+        ? (markerHash) => new Promise((resolve, reject) => emit("history:visualization", {
+            provider, threadId, streamId, turnId, itemId, markerHash, resolve, reject,
+          }))
+        : null;
+      target.append(visualization.card(line, load));
+      index += 1;
+      continue;
+    }
     const disclosure = detailsDepth < 32 ? MessageView.markdownDetailsAt(lines, index) : null;
     if (disclosure) {
       const summary = el("summary");
       appendInlineMarkdown(summary, disclosure.summary || "Подробнее", fileContext);
       const body = el("div", { class: "markdown-details-body" });
+      if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
       renderMarkdown(body, disclosure.body, fileContext, messageRole, detailsDepth + 1);
       const details = el("details", { class: "markdown-details" }, [summary, body]);
       details.agentHubMarkdownDetailsSource = JSON.stringify([disclosure.summary, disclosure.body]);
@@ -7468,7 +7591,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       target.append(renderTechnicalRows(rows));
       continue;
     }
-    const heading = line.match(/^\s*(#{1,6})\s+(.+)$/u);
+    const heading = line.match(headingPattern);
     if (heading) {
       const node = document.createElement(`h${heading[1].length}`);
       appendInlineMarkdown(node, heading[2], fileContext);
@@ -7482,13 +7605,13 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       index = table.nextIndex;
       continue;
     }
-    const list = line.match(/^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u);
+    const list = line.match(listItemPattern);
     if (list) {
       const ordered = Boolean(list[2]);
       const node = document.createElement(ordered ? "ol" : "ul");
       if (ordered && Number(list[2]) !== 1) node.start = Number(list[2]);
       while (index < lines.length) {
-        const item = lines[index].match(/^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u);
+        const item = lines[index].match(listItemPattern);
         if (!item || Boolean(item[2]) !== ordered) break;
         const entry = el("li");
         appendInlineMarkdown(entry, item[3], fileContext);
@@ -7496,7 +7619,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
         index += 1;
         let nextIndex = index;
         while (nextIndex < lines.length && !lines[nextIndex].trim()) nextIndex += 1;
-        const nextItem = lines[nextIndex]?.match(/^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u);
+        const nextItem = lines[nextIndex]?.match(listItemPattern);
         if (nextItem && Boolean(nextItem[2]) === ordered) index = nextIndex;
       }
       target.append(node);
@@ -7515,12 +7638,17 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       target.append(quote);
       continue;
     }
-    const paragraph = [];
+    // An unrecognized block marker is literal text. Consume the first line
+    // before looking for the next block so every pass advances the cursor.
+    const paragraph = [lines[index++]];
     while (index < lines.length
       && lines[index].trim()
+      && !isVisualizationLine(lines[index])
       && !MessageView.markdownFenceStart(lines[index])
-      && !/^\s*(?:#{1,6}\s|[-+*]\s+|\d+\.\s+|>\s?)/u.test(lines[index])
-      && !(paragraph.length && detailsDepth < 32 && MessageView.markdownDetailsAt(lines, index))
+      && !headingPattern.test(lines[index])
+      && !listItemPattern.test(lines[index])
+      && !/^\s*>\s?/u.test(lines[index])
+      && !(detailsDepth < 32 && MessageView.markdownDetailsAt(lines, index))
       && !markdownTableAt(lines, index)) {
       paragraph.push(lines[index++]);
     }
@@ -7606,16 +7734,46 @@ function visibleTurnTraceGroups(groups) {
 
 const traceDetailSources = new WeakMap();
 
-function traceReasoningNode(group) {
+function traceCitationPresentation(group, identity) {
+  const presentation = group.responseAnnotationPresentation;
+  if (!presentation || typeof presentation.text !== "string") return group;
+  const messages = state.messages.get(state.selectedId) ?? [];
+  const ownerIndex = identity ? messages.findIndex((message) => (
+    MessageView.messageKey(message) === MessageView.messageKey(identity)
+  )) : -1;
+  const live = state.live.get(state.selectedId);
+  const currentLive = identity && live && MessageView.messageKey({ ...identity, role: "agent" })
+    === MessageView.messageKey({ ...live, role: "agent" });
+  const preceding = ownerIndex >= 0 ? messages.slice(0, ownerIndex) : currentLive ? messages : [];
+  const message = { ...identity, ...presentation, role: "agent" };
+  return { ...group, responseAnnotationPresentation: { ...presentation,
+    responseCitationPresentations: MessageView.responseCitationPresentations(
+      [...preceding, message], preceding.length, group.responseAnnotationTarget,
+    ),
+  } };
+}
+
+function traceGroupWithCitationContext(group, identity) {
+  const matches = (identity?.activityGroups ?? []).filter((candidate) => candidate.id === group.id
+    && String(candidate.sourceItemId ?? "") === String(group.sourceItemId ?? ""));
+  const target = matches.length === 1 ? matches[0].responseAnnotationTarget : null;
+  return target ? { ...group, responseAnnotationTarget: target } : group;
+}
+
+function traceReasoningNode(group, identity = null) {
   const node = el("div", { class: "turn-trace-reasoning", "data-trace-group-id": group.id });
-  renderMarkdown(node, group.reasoning);
+  const presentation = traceCitationPresentation(group, identity).responseAnnotationPresentation;
+  if (presentation && typeof presentation.text === "string") {
+    const message = { ...identity, ...presentation, role: "agent" };
+    renderAgentResponseBody(node, message, presentation.text);
+  } else renderMarkdown(node, group.reasoning);
   traceDetailSources.set(node, group);
   return node;
 }
 
-function requestTracePage(identity, tracePage) {
+function requestTracePage(identity, tracePage, commandId) {
   const boundIdentity = { ...identity, streamId: identity.streamId || currentTask()?.streamId };
-  return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity, tracePage, resolve, reject }));
+  return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity, tracePage, commandId, resolve, reject }));
 }
 
 function traceArchiveNode(identity) {
@@ -7644,7 +7802,7 @@ function traceArchiveNode(identity) {
       if (direction === "previous") offsets.pop();
       page = result;
       content.replaceChildren(...page.groups.map((group) => el("section", {}, [
-        ...(group.reasoning ? [traceReasoningNode(group)] : []),
+        ...(group.reasoning ? [traceReasoningNode(group, identity)] : []),
         ...group.activities.map(activityItemNode),
       ])));
       status.textContent = "";
@@ -7680,7 +7838,7 @@ function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = [], identi
       class: "turn-trace-block",
       "data-trace-index": String(index),
     });
-    const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index]);
+    const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
     section.append(reasoningNode);
     return section;
   });
@@ -7730,7 +7888,7 @@ function turnTraceNode(groups, identity = null) {
     const omission = traceOmissionNode(values, identity);
     if (omission) target.append(omission);
     content.reasoningBlocks.forEach((reasoning, index) => {
-      const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index]);
+      const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
       target.append(el("section", {
         class: "turn-trace-block",
         "data-trace-index": String(index),
@@ -7856,7 +8014,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     "data-item-id": message.itemId ?? "",
     "data-message-key": message.messageKey ?? "",
     "data-delivery-state": message.deliveryState ?? "",
-    "data-provider": String(task?.provider ?? "none"),
+    "data-provider": String(message.provider ?? task?.provider ?? "none"),
     ...(maintenance && message.measurementKind === "estimated"
       ? { title: String(message.maintenanceDetail ?? "Предварительная оценка провайдера после свёртки") }
       : {}),
@@ -7910,13 +8068,20 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     target.replaceChildren();
     // Markdown собирается только безопасными DOM-узлами; сырой HTML не исполняется.
     if (renderResponseAnnotations(target, message)) return;
+    if (role === "agent" && (message.provider || task?.provider) === "codex"
+      && (!message.phase || message.phase === "final_answer")) {
+      visualizationResponseOwners.set(target, {
+        ...message, provider: message.provider || task?.provider, streamId: message.streamId || task?.streamId,
+      });
+    }
     const text = role === "system"
       ? MessageView.normalizeSystemEventText(message.text ?? "")
       : message.text ?? "";
+    const fileContext = { ...currentFileLinkContext(task), attachments: message.attachments };
     if (role === "agent" && Array.isArray(message.responseCitationPresentations)
       && message.responseCitationPresentations.length) {
-      renderAgentResponseBody(target, message, text, currentFileLinkContext(task));
-    } else renderMarkdown(target, text, currentFileLinkContext(task), role);
+      renderAgentResponseBody(target, message, text, fileContext);
+    } else renderMarkdown(target, text, fileContext, role);
   };
   const deferredPreview = MessageView.deferredUserMessagePreview(message);
   if (deferredPreview != null) {
@@ -8011,8 +8176,32 @@ document.addEventListener("click", (event) => {
     TaskReferences.open({ taskId: taskReferenceLink.dataset.agentHubTaskReference });
     return;
   }
-  const link = event.target.closest("a[data-agent-hub-local-link]");
+  const link = event.target.closest("a[href]");
   if (!link) return;
+  const localPath = link.dataset.agentHubLocalLink;
+  if (!event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey
+    && !event.metaKey && !event.shiftKey && link.closest("[data-chat-pane] .msg-body")) {
+    const preview = resourceInteractions.imageLinkPreview({
+      href: link.href,
+      localPath,
+      type: link.dataset.agentHubImageMime,
+    });
+    if (preview) {
+      event.preventDefault();
+      const name = preview.name || "Изображение";
+      const generation = openAttachmentViewer({
+        gallery: [{
+          name,
+          type: "image/*",
+          dataUrl: preview.url,
+          loadError: "Не удалось открыть изображение: файл недоступен или формат не поддерживается",
+        }],
+      });
+      if (preview.localPath) emit("resource:image-preview", { localPath, name, generation });
+      return;
+    }
+  }
+  if (!localPath) return;
   event.preventDefault();
   openResourceContextMenu(event, resourceInteractions.linkResource({
     href: link.href,
@@ -8065,29 +8254,72 @@ function renderResponseAnnotations(body, message) {
   return true;
 }
 
+function renderResponseCitation(citation) {
+  const control = MessageView.responseCitationControl(citation);
+  return el(control.tagName, {
+    class: control.className,
+    ...(control.interactive ? {
+      type: "button",
+      "data-response-citation-index": String(control.index),
+      "data-response-citation-target": control.targetMessageKey,
+      title: control.quote ? `Перейти к цитате: ${control.quote}` : "Перейти к цитате",
+    } : {}),
+  }, [
+    el("span", { class: "msg-response-citation-label", text: control.label }),
+    control.quote ? el("span", { class: "msg-response-citation-quote", text: control.quote }) : null,
+  ]);
+}
+
 function renderResponseCitations(message) {
-  const citations = Array.isArray(message?.responseCitationPresentations)
-    ? message.responseCitationPresentations
-    : [];
-  if (!citations.length) return null;
-  return el("div", { class: "msg-response-citations", "aria-label": "Цитаты ответа" }, citations.map((citation) => {
-    const control = MessageView.responseCitationControl(citation);
-    const node = el(control.tagName, {
-      class: control.className,
-      ...(control.interactive ? {
-        type: "button",
-        "data-response-citation-index": String(control.index),
-        "data-response-citation-target": control.targetMessageKey,
-        title: control.quote ? `Перейти к цитате: ${control.quote}` : "Перейти к цитате",
-      } : {}),
-    }, [
-      el("span", { class: "msg-response-citation-label", text: control.label }),
-      control.quote
-        ? el("span", { class: "msg-response-citation-quote", text: control.quote })
-        : null,
-    ]);
-    return node;
-  }));
+  const citations = Array.isArray(message?.responseCitationPresentations) ? message.responseCitationPresentations : [];
+  return citations.length
+    ? el("div", { class: "msg-response-citations", "aria-label": "Цитаты ответа" }, citations.map(renderResponseCitation))
+    : null;
+}
+
+function renderResponseListCitations(content, text, segments, legacyReferences, fileContext) {
+  // Substitute the exact owned positions, then parse the Markdown once. The
+  // slots stay inside their list items instead of splitting the list at a card.
+  let prefix = "\uE000";
+  while (text.includes(prefix)) prefix += "\uE000";
+  const suffix = "\uE001";
+  const citations = [];
+  let restoreBodyLine = false;
+  const markdown = segments.map((segment, index) => {
+    if (segment.citation) {
+      citations.push(segment.citation);
+      return `${prefix}${citations.length - 1}${suffix}`;
+    }
+    let part = segment.text;
+    if (restoreBodyLine && /^\n[ \t]*\S/u.test(part)
+      && !/^\n[ \t]*(?:(?:[-+*]|\d+\.)[ \t]|#{1,6}[ \t]|>|\x60{3}|~{3})/u.test(part)) {
+      part = part.replace(/^\n[ \t]*/u, " ");
+    }
+    restoreBodyLine = Boolean(segments[index + 1]?.citation
+      && /(^|\n)[ \t]*(?:[-+*]|\d+\.)[ \t]+\n$/u.test(part));
+    return restoreBodyLine ? part.slice(0, -1) : part;
+  }).join("");
+  renderMarkdown(content, MessageView.withoutResponseCitationFallbacks(markdown, legacyReferences), fileContext, "agent");
+
+  const slots = new RegExp(`${prefix}(\\d+)${suffix}`, "gu");
+  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.data.includes(prefix)) textNodes.push(node);
+  }
+  for (const node of textNodes) {
+    const fragment = document.createDocumentFragment();
+    let offset = 0;
+    for (const match of node.data.matchAll(slots)) {
+      const citation = citations[Number(match[1])];
+      fragment.append(node.data.slice(offset, match.index));
+      fragment.append(node.parentElement.closest("a, button, code, pre")
+        ? citation.label : renderResponseCitation(citation));
+      offset = match.index + match[0].length;
+    }
+    fragment.append(node.data.slice(offset));
+    node.replaceWith(fragment);
+  }
 }
 
 function renderAgentResponseBody(body, message, text, fileContext) {
@@ -8095,11 +8327,16 @@ function renderAgentResponseBody(body, message, text, fileContext) {
   const legacyReferences = references.filter((reference) => !reference.position);
   const { segments, unpositioned } = MessageView.responseCitationSegments(text, message.responseCitationPresentations);
   const content = el("div", { class: "msg-response-content" });
-  if (segments.some((segment) => segment.citation)) {
+  const visualizationOwner = visualizationResponseOwners.get(body);
+  if (visualizationOwner) visualizationResponseOwners.set(content, visualizationOwner);
+  if (segments.some(segment => segment.citation) && /^[ \t]*(?:[-+*]|\d+\.)[ \t]+/mu.test(text)) {
+    renderResponseListCitations(content, text, segments, legacyReferences, fileContext);
+  } else if (segments.some(segment => segment.citation)) {
     for (const segment of segments) {
       if (segment.citation) content.append(renderResponseCitations({ responseCitationPresentations: [segment.citation] }));
       else if (segment.text.trim()) {
         const part = el("div", { class: "msg-response-part" });
+        if (visualizationOwner) visualizationResponseOwners.set(part, visualizationOwner);
         renderMarkdown(part, MessageView.withoutResponseCitationFallbacks(segment.text, legacyReferences), fileContext, "agent");
         content.append(...part.childNodes);
       }
@@ -8148,8 +8385,31 @@ function selectedResponseAnnotationSourceMessages() {
   );
 }
 
+function compatibleCodexTraceProjections(messages, source, nativeItemId, selectedPrefix = "") {
+  const matches = messages.flatMap((message, index) => (
+    responseAnnotationSourceIdentity(message, source)?.messageKey === source.messageKey ? [{ message, index }] : []
+  ));
+  if (!matches.length || (matches.length > 1 && !nativeItemId)) return [];
+  const textCopies = [];
+  for (const { message } of matches) {
+    const groups = (message.activityGroups ?? []).filter(group => group.id === source.traceGroupId);
+    if (groups.length !== 1 || (nativeItemId && groups[0].sourceItemId !== nativeItemId)) return [];
+    const group = traceGroupWithCitationContext(groups[0], message);
+    textCopies.push(traceReasoningNode(group, message).textContent.trimEnd());
+  }
+  // Different live and final parent items may contain the same native group.
+  // Only compatible rendered copies can share the verified exact source.
+  const longest = textCopies.reduce((left, right) => left.length >= right.length ? left : right);
+  return textCopies.every(text => text.startsWith(selectedPrefix) && longest.startsWith(text)) ? matches : [];
+}
+
 function sourceMessageProjection(source) {
-  return responseAnnotationSourceProjection(selectedResponseAnnotationSourceMessages(), source);
+  const messages = selectedResponseAnnotationSourceMessages();
+  const unique = responseAnnotationSourceProjection(messages, source);
+  if (unique || source.provider !== "codex" || !source.traceGroupId) return unique;
+  return compatibleCodexTraceProjections(messages, source, source.itemId)
+    .find(({ message, index }) => renderedResponseAnnotationSourceRoot(MessageView.messageKey(message, index))?.isConnected)
+    ?? null;
 }
 
 function renderedResponseAnnotationSourceRoot(renderedKey) {
@@ -8204,11 +8464,11 @@ async function focusResponseCitationSource(button) {
         const page = await requestTracePage(projection.message, { turnId: source.turnId, groupId: source.traceGroupId });
         if (!article.isConnected) return false;
         if (page.groups?.length !== 1 || page.groups[0].id !== source.traceGroupId) return false;
-        group = page.groups[0];
+        group = traceGroupWithCitationContext(page.groups[0], projection.message);
         const candidate = { ...projection.message, activityGroups: [group] };
         if (await responseAnnotationSha256(responseAnnotationSourceContent(candidate, source)) !== source.contentHash) return false;
         article.querySelector("[data-citation-trace]")?.remove();
-        recoveredTraceSurface = traceReasoningNode(group);
+        recoveredTraceSurface = traceReasoningNode(group, projection.message);
         const target = el("section", { "data-citation-trace": "" }, [recoveredTraceSurface]);
         article.append(target);
       } catch { return false; }
@@ -8224,7 +8484,7 @@ async function focusResponseCitationSource(button) {
     responseAnnotationSha256(surface.textContent),
     responseAnnotationSha256(range.toString().trim()),
   ]);
-  if (!responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash })) return false;
+  if (!article.isConnected || !responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash })) return false;
   activeSourceCitationCleanup?.();
   const highlight = highlightResponseAnnotationRange(surface, source.start, source.end);
   if (!highlight) return false;
@@ -8299,7 +8559,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     durationNode.textContent = durationLabel;
     durationNode.hidden = !durationLabel;
   }
-  const groups = visibleTurnTraceGroups(live.activityGroups);
+  const groups = visibleTurnTraceGroups(live.activityGroups).map((group) => traceCitationPresentation(group, live));
   const stageDetail = node.querySelector("[data-live-stage-detail]");
   const standaloneStageDetail = standaloneLiveStageDetail({ stage: live.stage, traceGroups: groups });
   stageDetail.textContent = standaloneStageDetail;
@@ -8317,6 +8577,9 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       historyMessages.length,
     ),
   };
+  const visualizationOwner = liveMessage.provider === "codex" && liveMessage.responsePhase === "final_answer"
+    ? { ...liveMessage, streamId: liveMessage.streamId || task?.streamId }
+    : null;
   node.dataset.messageKey = MessageView.messageKey(liveMessage, historyMessages.length);
   const renderParts = window.AgentHubLiveCardRender.liveCardRenderParts({
     visibleText,
@@ -8325,7 +8588,11 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     activities,
     stageDetail: liveStage.detail,
     fileContext,
-    bodyState: liveMessage.responseCitationPresentations,
+    bodyState: visualizationOwner ? {
+      citations: liveMessage.responseCitationPresentations,
+      threadId: visualizationOwner.threadId, turnId: visualizationOwner.turnId,
+      itemId: visualizationOwner.itemId, streamId: visualizationOwner.streamId,
+    } : liveMessage.responseCitationPresentations,
   });
   liveCardRenderController.reconcile(node, "reasoning", renderParts.reasoning, () => {
     renderMarkdown(reasoning, standaloneReasoning, fileContext);
@@ -8355,6 +8622,8 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   liveTrace.hidden = groups.length === 0;
   const body = node.querySelector("[data-live-body]");
   liveCardRenderController.reconcile(node, "body", renderParts.body, () => {
+    if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
+    else visualizationResponseOwners.delete(body);
     if (liveMessage.responseCitationPresentations.length) {
       renderAgentResponseBody(body, liveMessage, visibleText, fileContext);
     } else renderMarkdown(body, visibleText, fileContext);
@@ -8499,6 +8768,25 @@ function renderApprovals() {
   });
 }
 
+const queueIconPaths = {
+  "pencil": "M12.146.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1 0 .708l-10 10a.5.5 0 0 1-.168.11l-5 2a.5.5 0 0 1-.65-.65l2-5a.5.5 0 0 1 .11-.168zM11.207 2.5 13.5 4.793 14.793 3.5 12.5 1.207zm1.586 3L10.5 3.207 4 9.707V10h.5a.5.5 0 0 1 .5.5v.5h.5a.5.5 0 0 1 .5.5v.5h.293zm-9.761 5.175-.106.106-1.528 3.821 3.821-1.528.106-.106A.5.5 0 0 1 5 12.5V12h-.5a.5.5 0 0 1-.5-.5V11h-.5a.5.5 0 0 1-.468-.325",
+  "arrow-up": "M8 15a.5.5 0 0 0 .5-.5V2.707l3.146 3.147a.5.5 0 0 0 .708-.708l-4-4a.5.5 0 0 0-.708 0l-4 4a.5.5 0 1 0 .708.708L7.5 2.707V14.5a.5.5 0 0 0 .5.5",
+  "arrow-down": "M8 1a.5.5 0 0 1 .5.5v11.793l3.146-3.147a.5.5 0 0 1 .708.708l-4 4a.5.5 0 0 1-.708 0l-4-4a.5.5 0 0 1 .708-.708L7.5 13.293V1.5A.5.5 0 0 1 8 1",
+  steer: "M3 8l5-5 5 5 M3 13l5-5 5 5",
+  pause: "M5.5 3.5v9 M10.5 3.5v9",
+  cancel: "M4 4l8 8 M12 4l-8 8",
+};
+
+function queueActionButton(label, symbol, attributes) {
+  const path = queueIconPaths[symbol];
+  const icon = path ? svgEl("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" }, [
+    svgEl("path", { d: path, "stroke-width": symbol === "pause" ? 3 : 2 }),
+  ]) : symbol;
+  return el("button", {
+    type: "button", class: "queue-action", title: label, "aria-label": label, ...attributes,
+  }, [icon]);
+}
+
 function renderQueueForTask(taskId, container) {
   const queued = (state.queue.get(taskId) ?? [])
     .slice()
@@ -8535,9 +8823,9 @@ function renderQueueForTask(taskId, container) {
       }));
       if (entry.uploadState) {
         for (const action of entry.uploadState === "paused" ? ["resume", "cancel"] : ["cancel"]) {
-          const button = el("button", {
-            type: "button", class: "queue-accept", [`data-upload-${action}`]: "",
-            text: action === "resume" ? "Продолжить загрузку" : "Отменить отправку",
+          const resume = action === "resume";
+          const button = queueActionButton(resume ? "Продолжить загрузку" : "Отменить отправку", resume ? "▶" : "cancel", {
+            [`data-upload-${action}`]: "",
           });
           button.addEventListener("click", () => emit(`message:upload-${action}`, {
             taskId, clientUserMessageId: entry.clientUserMessageId,
@@ -8546,10 +8834,9 @@ function renderQueueForTask(taskId, container) {
         }
       }
       if (entry.admissionRetryAvailable) {
-        const retry = el("button", {
-          type: "button", class: "queue-accept", "data-message-retry-unconfirmed": "",
-          text: "Повторить отправку",
-          title: "Повторить исходный запрос с тем же идентификатором; приём Hub пока не подтверждён",
+        const retry = queueActionButton("Повторить отправку", "↻", {
+          "data-message-retry-unconfirmed": "",
+          "aria-description": "Повторить исходный запрос с тем же идентификатором; приём Hub пока не подтверждён",
         });
         retry.addEventListener("click", () => emit("message:retry-unconfirmed", {
           taskId, clientUserMessageId: entry.clientUserMessageId,
@@ -8557,9 +8844,9 @@ function renderQueueForTask(taskId, container) {
         actions.push(retry);
       }
       if (entry.cancellationAvailable) {
-        actions.push(el("button", {
-          type: "button", class: "queue-remove", "data-action": "queue-remove", "data-queue-id": entry.id,
-          title: "Отменить отложенное сообщение", "aria-label": "Отменить отложенное сообщение", text: "Отменить",
+        actions.push(queueActionButton("Отменить", "cancel", {
+          "data-action": "queue-remove", "data-queue-id": entry.id,
+          "aria-description": "Отменить отложенное сообщение",
         }));
       }
     } else {
@@ -8568,87 +8855,64 @@ function renderQueueForTask(taskId, container) {
         && entry.attentionRequired === true
         && entry.conflictKind === "message-steer";
       if (!exactSteerDecision) {
-        actions.push(el("button", {
-          type: "button",
-          class: "queue-steer",
+        actions.push(queueActionButton("В текущий ход", "steer", {
           "data-action": "queue-steer",
           "data-queue-id": entry.id,
-          title: steerAvailable
+          "aria-description": steerAvailable
             ? (task.provider === "claude"
               ? "Прервать текущий ход и продолжить его этим сообщением"
               : "Добавить это сообщение в текущий ход")
             : "Доступно, пока эта задача выполняет ход",
           disabled: !steerAvailable,
-          text: "В текущий ход",
         }));
       }
-      actions.push(el("button", {
-        type: "button",
-        class: "queue-edit",
+      actions.push(queueActionButton("Изменить", "pencil", {
         "data-action": "queue-edit",
         "data-queue-id": entry.id,
-        title: "Вернуть весь исходный черновик в основной композер",
-        text: "Изменить",
+        "aria-description": "Вернуть весь исходный черновик в основной композер",
       }));
       if (["queued", "paused"].includes(entry.state)) {
         const movableIndex = movable.findIndex((candidate) => candidate.id === entry.id);
-        actions.push(el("button", {
-          type: "button",
-          class: "queue-move",
+        actions.push(queueActionButton("Поднять сообщение в очереди", "arrow-up", {
           "data-action": "queue-move",
           "data-direction": "up",
           "data-queue-id": entry.id,
-          title: "Поднять сообщение в очереди",
-          "aria-label": "Поднять сообщение в очереди",
           disabled: movableIndex <= 0,
-          text: "↑",
         }));
-        actions.push(el("button", {
-          type: "button",
-          class: "queue-move",
+        actions.push(queueActionButton("Опустить сообщение в очереди", "arrow-down", {
           "data-action": "queue-move",
           "data-direction": "down",
           "data-queue-id": entry.id,
-          title: "Опустить сообщение в очереди",
-          "aria-label": "Опустить сообщение в очереди",
           disabled: movableIndex < 0 || movableIndex >= movable.length - 1,
-          text: "↓",
         }));
-        actions.push(el("button", {
-          type: "button",
-          class: "queue-pause",
-          "data-action": entry.state === "paused" ? "queue-resume" : "queue-pause",
+        const paused = entry.state === "paused";
+        const recheck = paused && entry.waitReason === "provider-thread-active";
+        const pauseLabel = recheck ? "Проверить снова" : paused ? "Продолжить" : "Пауза";
+        const pauseIcon = recheck ? "↻" : paused ? "▶" : "pause";
+        actions.push(queueActionButton(pauseLabel, pauseIcon, {
+          "data-action": paused ? "queue-resume" : "queue-pause",
           "data-queue-id": entry.id,
-          text: entry.state === "paused"
-            ? entry.waitReason === "provider-thread-active" ? "Проверить снова" : "Продолжить"
-            : "Пауза",
         }));
       }
       if (entry.state === "pending") {
         if (entry.lastError) {
-          actions.push(el("button", {
-            type: "button",
-            class: "queue-accept",
+          actions.push(queueActionButton("Повторить", "↻", {
             "data-action": "queue-retry",
             "data-queue-id": entry.id,
-            title: "Повторить доставку в исходный ход с тем же идентификатором",
-            text: "Повторить",
+            "aria-description": "Повторить доставку в исходный ход с тем же идентификатором",
           }));
         }
         if (!entry.lastError || entry.queueAfterTurnAvailable === true) {
-          actions.push(el("button", {
-            type: "button",
-            class: "queue-accept",
+          actions.push(queueActionButton("После хода", "⇥", {
             "data-action": "queue-accept",
             "data-queue-id": entry.id,
-            title: "Явно разрешить отправку после завершения текущего хода",
-            text: "После хода",
+            "aria-description": "Явно разрешить отправку после завершения текущего хода",
           }));
         }
       }
-      actions.push(el("button", {
-        type: "button", class: "queue-remove", "data-action": "queue-remove", "data-queue-id": entry.id,
-        title: "Отменить отложенное сообщение", "aria-label": "Отменить отложенное сообщение", text: "Отменить",
+      actions.push(queueActionButton("Отменить", "cancel", {
+        "data-action": "queue-remove", "data-queue-id": entry.id,
+        "aria-description": "Отменить отложенное сообщение",
       }));
     }
     const entryAnnotations = Array.isArray(entry.annotations) ? entry.annotations : [];
@@ -8661,9 +8925,6 @@ function renderQueueForTask(taskId, container) {
     const content = el("div", { class: "queue-content" }, [
       entry.author ? el("strong", { class: "queue-author", text: entry.author }) : null,
       visibleText ? el("div", { class: "queue-text", text: visibleText }) : null,
-      (entry.waitReason === "managed-run-activity-unknown"
-        || task?.activityUnknown && [entry.waitReason, entry.conflictKind].includes("task-running"))
-        ? el("div", { class: "queue-status", text: "Поток занят исходным ходом: состояние уточняется после потери связи. Доступен Stop; сообщение повторно не отправляется." }) : null,
       entry.state === "paused" && entry.waitReason === "task-running"
         ? el("div", { class: "queue-status", text: 'Сообщение на паузе; нажми "Продолжить", чтобы вернуть его в очередь.' }) : null,
       entry.waitReason === "provider-thread-active"
@@ -8783,7 +9044,8 @@ function updateSendState() {
     || currentTaskReferences().length > 0
     || currentAnnotations().length > 0;
   const preparing = currentAttachmentPreviews().length > 0;
-  composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest()) || preparing;
+  composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest())
+    || preparing || Boolean(currentAnnotationPreview());
   composerQuickMessages?.querySelectorAll("button").forEach((button) => {
     button.disabled = !state.selectedId || Boolean(currentPendingComposerRequest()) || preparing;
   });
@@ -8885,6 +9147,8 @@ function sendComposerRequest({
   restoreOnReject = false,
 } = {}) {
   if (!state.selectedId || currentPendingComposerRequest()) return;
+  // An ordinary submit includes the draft. Quick-send owns its own text.
+  if (clearComposer && currentAnnotationPreview()) return;
   if (currentAttachmentPreviews().length) {
     showToast("Вложения ещё готовятся. Дождись подготовки или удали их перед отправкой.");
     return;
@@ -9541,7 +9805,7 @@ let annotations = [];
 let pendingAnnotationSelection = null;
 let lastAnnotationSelection = null;
 let lastTouchSelectionAt = 0;
-const annotationOperationSequences = new Map();
+const pendingAnnotationOperations = new Map();
 const TOUCH_CONTEXT_MENU_WINDOW_MS = 3_000;
 
 function currentAnnotations() {
@@ -9554,31 +9818,48 @@ function setAnnotations(next) {
   updateSendState();
 }
 
+function currentAnnotationPreview() {
+  return pendingAnnotationOperations.get(state.selectedId)?.preview ?? null;
+}
+
 function renderAnnotations() {
+  const preview = currentAnnotationPreview();
   annotationsBox.replaceChildren();
-  annotationsBox.hidden = annotations.length === 0;
-  annotations.forEach((annotation, index) => {
-    annotationsBox.append(el("div", { class: "annotation" }, [
-      el("div", { class: "annotation-content" }, [
-        el("span", { class: "annotation-quote", tabindex: "0", text: annotation.quote }),
-        el("textarea", {
-          class: "annotation-comment",
-          "data-annotation-comment-index": index,
-          rows: 1,
-          placeholder: "Комментарий к этой цитате…",
-          "aria-label": `Комментарий к цитате ${index + 1}`,
-          text: annotation.annotation ?? "",
-        }),
-      ]),
-      el("button", {
-        type: "button", class: "annotation-remove", "data-annotation-index": index,
-        title: "Убрать аннотацию", "aria-label": "Убрать аннотацию", text: "×",
+  annotationsBox.hidden = annotations.length === 0 && !preview;
+  annotations.forEach(appendAnnotation);
+  if (preview) annotationsBox.append(preview);
+}
+
+function appendAnnotation(annotation, index) {
+  const pending = index == null;
+  const card = el("div", { class: "annotation" }, [
+    el("div", { class: "annotation-content" }, [
+      el("span", { class: "annotation-quote", tabindex: "0", text: annotation.quote }),
+      pending ? el("small", { role: "status", text: "Проверяем источник цитаты…" }) : el("textarea", {
+        class: "annotation-comment",
+        "data-annotation-comment-index": index,
+        rows: 1,
+        placeholder: "Комментарий к этой цитате…",
+        "aria-label": `Комментарий к цитате ${index + 1}`,
+        text: annotation.annotation ?? "",
       }),
-    ]));
-  });
+    ]),
+    el("button", {
+      type: "button", class: "annotation-remove", "data-annotation-index": index,
+      "data-cancel-annotation-preview": pending,
+      title: "Убрать аннотацию", "aria-label": "Убрать аннотацию", text: "×",
+    }),
+  ]);
+  annotationsBox.append(card);
+  return card;
 }
 
 annotationsBox.addEventListener("click", (event) => {
+  if (event.target.closest("[data-cancel-annotation-preview]") && currentAnnotationPreview()) {
+    clearPendingAnnotation(state.selectedId);
+    composerInput.focus({ preventScroll: true });
+    return;
+  }
   const remove = event.target.closest("[data-annotation-index]");
   if (!remove) return;
   setAnnotations(annotations.filter((_, i) => Number(remove.dataset.annotationIndex) !== i));
@@ -9639,7 +9920,7 @@ function intersectedQuotableSelection(range) {
   return matches[0] ?? null;
 }
 
-function selectedQuotableSelection() {
+function selectedMessageDomRange() {
   const selection = window.getSelection();
   if (!selection || selection.rangeCount === 0) return null;
   const range = selection.getRangeAt(0);
@@ -9656,12 +9937,18 @@ function selectedQuotableSelection() {
   });
   if (!scope) return null;
   if (scope.startSurface !== scope.endSurface) return null;
-  const offsets = domRangeOffsets(scope.startSurface, range);
+  return { ...scope, range, rangeCount: selection.rangeCount };
+}
+
+function selectedQuotableSelection() {
+  const scope = selectedMessageDomRange();
+  if (!scope) return null;
+  const offsets = domRangeOffsets(scope.startSurface, scope.range);
   if (!offsets) return null;
   const exactRange = domRangeFromOffsets(scope.startSurface, offsets.start, offsets.end);
   const quote = quotableSelectionText({
     text: exactRange?.toString(),
-    rangeCount: selection.rangeCount,
+    rangeCount: scope.rangeCount,
     startMessage: scope.message,
     endMessage: scope.message,
     startSurface: scope.startSurface,
@@ -9694,6 +9981,24 @@ function selectedQuotableSelectionAt(target) {
 function normalizedAnnotationQuote(value) {
   return String(value ?? "").trim();
 }
+
+function selectedMessageClipboard(selection) {
+  const scope = selectedMessageDomRange();
+  if (!scope || scope.rangeCount !== 1 || (selection && scope.startSurface !== selection.surface)) return null;
+  return MessageView.messageSelectionClipboard(scope.startSurface, scope.range);
+}
+
+document.addEventListener("copy", (event) => {
+  if (event.defaultPrevented || !event.clipboardData) return;
+  if (document.activeElement?.matches("input, textarea, [contenteditable]:not([contenteditable='false'])")) return;
+  const selection = selectedMessageDomRange();
+  if (!selection || selection.rangeCount !== 1 || !selection.message.closest("[data-chat-log], [data-chat-live]")) return;
+  const clipboard = MessageView.messageSelectionClipboard(selection.startSurface, selection.range);
+  if (!clipboard) return;
+  event.clipboardData.setData("text/plain", clipboard.text);
+  event.clipboardData.setData("text/html", clipboard.html);
+  event.preventDefault();
+});
 
 function meaningfulAnnotationSelection(value) {
   return Boolean(String(value ?? "").trim());
@@ -9728,69 +10033,65 @@ function sourceMessageForSelection(selection) {
   return { message: group ? { ...messages[index], ...(groupIdentity ? { itemId: groupIdentity.itemId } : {}), activityGroups: [group] } : messages[index], root: renderedRoot };
 }
 
-function responseAnnotationRefusal(decision) {
+function responseAnnotationRefusal(decision, commandId) {
   try {
-    window.AgentHubCommandTrace?.record("ui-interaction", "annotation-source", 0, undefined,
+    window.AgentHubCommandTrace?.record("ui-interaction", "annotation-source", 0, commandId,
       { decision }, Date.now(), "failed");
   } catch { /* A bounded content-free diagnostic cannot affect the refusal. */ }
   return null;
 }
 
-async function responseAnnotationFromSelection(selection) {
+async function responseAnnotationFromSelection(selection, commandId) {
+  const refuse = (decision) => responseAnnotationRefusal(decision, commandId);
   const quote = normalizedAnnotationQuote(selection?.quote);
-  const projection = sourceMessageForSelection(selection);
+  const captured = selection?.traceSource;
+  if (captured && captured.taskId !== state.selectedId) return refuse("source-replaced");
+  const projection = captured?.projection ?? sourceMessageForSelection(selection);
   const identity = responseAnnotationSourceIdentity(projection?.message);
-  const locator = responseAnnotationSurfaceLocator(selection?.message, selection?.surface);
+  const locator = captured?.locator ?? responseAnnotationSurfaceLocator(selection?.message, selection?.surface);
   const start = Number(selection?.offsets?.start);
   const end = Number(selection?.offsets?.end);
-  if (!quote) return responseAnnotationRefusal("empty-selection");
-  if (!projection) return responseAnnotationRefusal("source-unavailable");
-  if (!identity) return responseAnnotationRefusal("item-identity-unavailable");
-  if (!locator) return responseAnnotationRefusal("surface-unavailable");
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return responseAnnotationRefusal("invalid-range");
+  if (!quote) return refuse("empty-selection");
+  if (!projection) return refuse("source-unavailable");
+  if (!identity) return refuse("item-identity-unavailable");
+  if (!locator) return refuse("surface-unavailable");
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return refuse("invalid-range");
   let sourceMessage = projection.message;
   let sourceSurface = selection.surface;
   const selectedTaskId = state.selectedId;
-  const selectedSurfaceText = String(sourceSurface.textContent ?? "");
-  // Streaming may replace the trace DOM while the exact source page is read.
-  // Rebind only the same unique provider item and unchanged rendered group.
+  const selectedSurfaceText = captured?.text ?? String(sourceSurface.textContent ?? "");
+  const selectedNativeItemId = captured?.nativeItemId ?? traceDetailSources.get(sourceSurface)?.sourceItemId;
+  const selectedPrefix = selectedSurfaceText.trimEnd();
+  // An exact native group can keep growing or move into collapsed history.
+  // Verify ownership and the captured rendering even if its DOM was replaced.
   const currentTraceSelection = () => {
     if (state.selectedId !== selectedTaskId) return null;
-    const messages = selectedResponseAnnotationSourceMessages().flatMap((message, index) => (
-      responseAnnotationSourceIdentity(message, { traceGroupId: locator.traceGroupId, itemId: identity.itemId })?.messageKey === identity.messageKey
-        ? [{ message, index }] : []
-    ));
-    if (messages.length !== 1) return null;
-    const root = renderedResponseAnnotationSourceRoot(MessageView.messageKey(messages[0].message, messages[0].index));
-    if (!root?.isConnected) return null;
-    const surfaces = Array.from(root.querySelectorAll(".turn-trace-reasoning"))
-      .filter((node) => node.dataset.traceGroupId === locator.traceGroupId);
-    if (!surfaces.length || surfaces.some((node) => node.textContent !== selectedSurfaceText)) return null;
-    return messages[0].message;
+    return compatibleCodexTraceProjections(selectedResponseAnnotationSourceMessages(),
+      { ...identity, traceGroupId: locator.traceGroupId }, selectedNativeItemId, selectedPrefix)[0]?.message ?? null;
   };
   if (locator.traceGroupId && identity.provider === "codex") {
     // Durable history is a bounded preview, including legacy rows with no
     // truncation marker. Bind new exact-group quotes to the source, not that copy.
     let page;
-    try { page = await requestTracePage(sourceMessage, { turnId: identity.turnId, groupId: locator.traceGroupId }); }
-    catch { return responseAnnotationRefusal("source-read-failed"); }
+    try { page = await requestTracePage(sourceMessage, { turnId: identity.turnId, groupId: locator.traceGroupId }, commandId); }
+    catch { return refuse("source-read-failed"); }
     const current = currentTraceSelection();
-    if (!current) return responseAnnotationRefusal("source-replaced");
-    if (page.groups?.length !== 1 || page.groups[0].id !== locator.traceGroupId) return responseAnnotationRefusal("source-group-mismatch");
-    const selectedNativeItemId = traceDetailSources.get(selection.surface)?.sourceItemId;
-    if (selectedNativeItemId && page.groups[0].sourceItemId !== selectedNativeItemId) return responseAnnotationRefusal("source-item-mismatch");
-    sourceMessage = { ...current, activityGroups: page.groups };
-    sourceSurface = traceReasoningNode(page.groups[0]);
+    if (!current) return refuse("source-replaced");
+    if (page.groups?.length !== 1 || page.groups[0].id !== locator.traceGroupId) return refuse("source-group-mismatch");
+    if (selectedNativeItemId && page.groups[0].sourceItemId !== selectedNativeItemId) return refuse("source-item-mismatch");
+    const fullGroup = traceGroupWithCitationContext(page.groups[0], current);
+    sourceMessage = { ...current, activityGroups: [fullGroup] };
+    sourceSurface = traceReasoningNode(fullGroup, sourceMessage);
     // A cut Markdown construct may render differently. Do not guess a new range.
-    if (!sourceSurface.textContent.startsWith(selectedSurfaceText.trimEnd())) return responseAnnotationRefusal("rendered-prefix-mismatch");
-    if (domRangeFromOffsets(sourceSurface, start, end)?.toString().trim() !== quote) return responseAnnotationRefusal("selected-range-mismatch");
+    if (!sourceSurface.textContent.startsWith(selectedPrefix)) return refuse("rendered-prefix-mismatch");
+    if (domRangeFromOffsets(sourceSurface, start, end)?.toString().trim() !== quote) return refuse("selected-range-mismatch");
   }
   const [contentHash, surfaceHash, selectionHash] = await Promise.all([
     responseAnnotationSha256(responseAnnotationSourceContent(sourceMessage, { ...locator, itemId: identity.itemId })),
     responseAnnotationSha256(sourceSurface.textContent),
     responseAnnotationSha256(quote),
   ]);
-  if (locator.traceGroupId && identity.provider === "codex" && !currentTraceSelection()) return responseAnnotationRefusal("source-replaced");
+  if (locator.traceGroupId && identity.provider === "codex" && !currentTraceSelection()) return refuse("source-replaced");
   const source = normalizedResponseAnnotationSource({
     version: 1,
     ...identity,
@@ -9801,7 +10102,7 @@ async function responseAnnotationFromSelection(selection) {
     surfaceHash,
     selectionHash,
   });
-  return source ? { quote, annotation: "", source } : responseAnnotationRefusal("hash-or-locator-unavailable");
+  return source ? { quote, annotation: "", source } : refuse("hash-or-locator-unavailable");
 }
 
 function duplicateResponseAnnotation(left, right) {
@@ -9811,6 +10112,17 @@ function duplicateResponseAnnotation(left, right) {
   return !leftSource && !rightSource && left?.quote === right?.quote;
 }
 
+function clearPendingAnnotation(taskId) {
+  const operation = pendingAnnotationOperations.get(taskId);
+  pendingAnnotationOperations.delete(taskId);
+  operation?.dismiss?.();
+  if (operation?.preview) {
+    operation.preview.remove();
+    annotationsBox.hidden = annotationsBox.childElementCount === 0;
+    if (state.selectedId === taskId) updateSendState();
+  }
+}
+
 async function addAnnotation(selection) {
   const quote = normalizedAnnotationQuote(selection?.quote);
   if (!quote) {
@@ -9818,39 +10130,80 @@ async function addAnnotation(selection) {
     return false;
   }
   const operation = captureComposerTaskOperation();
-  if (!operation) return false;
-  const operationSequence = (annotationOperationSequences.get(operation.taskId) ?? 0) + 1;
-  annotationOperationSequences.set(operation.taskId, operationSequence);
+  if (!operation || pendingAnnotationOperations.has(operation.taskId)) return false;
+  const { taskId } = operation;
+  const trace = window.AgentHubCommandTrace;
+  const commandId = trace.currentId() || trace.newId();
+  const started = trace.now();
+  const isSelectedOperation = () => state.selectedId === taskId
+    && composerTaskOperationCurrent(operation, { allowDraftEdits: true });
+  const captured = selection.traceSource ?? captureCodexTraceSelection(selection);
+  pendingAnnotationOperations.set(taskId, operation);
+  const isPending = () => pendingAnnotationOperations.get(taskId) === operation;
+  if (captured?.taskId === taskId) {
+    // The text is already visible at the source. Keep its composer copy outside
+    // the durable draft until the exact source and all three hashes are checked.
+    const preview = appendAnnotation({ quote }, null);
+    operation.preview = preview;
+    annotationsBox.hidden = false;
+    updateSendState();
+    trace.afterPaint("ui-render", "annotation-preview", started, commandId, {}, () => ({
+      outcome: preview.getClientRects().length && !preview.closest("[hidden]") ? "succeeded" : "cancelled",
+    }), () => isPending() && isSelectedOperation() && preview.isConnected);
+  } else {
+    const pendingMessage = "Проверяем источник цитаты…";
+    operation.dismiss = showToast(pendingMessage, null, { persistent: true });
+    trace.afterPaint("ui-render", "annotation-pending", started, commandId, {}, () => ({
+      outcome: !toast.hidden && toast.textContent === pendingMessage ? "succeeded" : "cancelled",
+    }), () => isPending() && isSelectedOperation());
+  }
+
   let next;
   try {
-    next = await responseAnnotationFromSelection(selection);
+    next = await trace.measure("ui-interaction", "annotation-source",
+      () => responseAnnotationFromSelection({ ...selection, traceSource: captured }, commandId), commandId,
+      result => ({ outcome: result ? "succeeded" : "failed" }));
   } catch {
-    next = responseAnnotationRefusal("source-error");
+    next = responseAnnotationRefusal("source-error", commandId);
+  }
+  const owned = isPending();
+  if (owned) clearPendingAnnotation(taskId);
+  if (!owned || !isSelectedOperation()) {
+    trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
+      { decision: "superseded" }, Date.now(), "cancelled");
+    return false;
   }
   if (!next) {
     showToast("Не удалось подтвердить источник выделенного фрагмента.");
+    trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
+      { decision: "source-refused" }, Date.now(), "failed");
     return false;
   }
-  if (annotationOperationSequences.get(operation.taskId) !== operationSequence
-    || !composerTaskOperationCurrent(operation)) return false;
-  const current = composerDraftSnapshot(operation.taskId);
+  const current = composerDraftSnapshot(taskId);
   if (current.annotations.some((annotation) => duplicateResponseAnnotation(annotation, next))) {
     showToast("Этот фрагмент уже добавлен.");
+    trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
+      { decision: "already-added" }, Date.now(), "cancelled");
     return false;
   }
+  const draftUnedited = composerTaskOperationCurrent(operation);
   const nextAnnotations = [...current.annotations, next];
-  composerDraftReconciliation.save(operation.taskId, {
-    ...current,
-    annotations: nextAnnotations,
-  }, { userEdited: true });
-  if (state.selectedId === operation.taskId) {
-    restoreDraft();
+  composerDraftReconciliation.save(taskId, { ...current, annotations: nextAnnotations }, { userEdited: true });
+  trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId);
+
+  // Keep the active input and caret intact if the user edited while waiting.
+  annotations = nextAnnotations;
+  annotationsBox.hidden = false;
+  const card = appendAnnotation(next, nextAnnotations.length - 1);
+  updateSendState();
+  if (draftUnedited) {
     lastAnnotationSelection = null;
     window.getSelection()?.removeAllRanges();
-    annotationsBox.querySelector(
-      `[data-annotation-comment-index="${nextAnnotations.length - 1}"]`,
-    )?.focus();
+    card.querySelector(".annotation-comment")?.focus();
   }
+  trace.afterPaint("ui-render", "annotation-card", started, commandId, {}, () => ({
+    outcome: card.getClientRects().length && !card.closest("[hidden]") ? "succeeded" : "failed",
+  }), () => isSelectedOperation() && card.isConnected);
   return true;
 }
 
@@ -9859,8 +10212,22 @@ function closeAnnotationContextMenu() {
   annotationContextMenu.hidden = true;
 }
 
+function captureCodexTraceSelection(selection) {
+  const group = traceDetailSources.get(selection.surface);
+  const projection = group ? sourceMessageForSelection(selection) : null;
+  if (projection?.message.provider !== "codex") return null;
+  const locator = responseAnnotationSurfaceLocator(selection.message, selection.surface);
+  if (!locator?.traceGroupId) return null;
+  return { taskId: state.selectedId, projection, locator, nativeItemId: group.sourceItemId,
+    text: String(selection.surface.textContent ?? "") };
+}
+
 function openAnnotationContextMenu(event, selection) {
-  pendingAnnotationSelection = selection;
+  pendingAnnotationSelection = {
+    ...selection,
+    clipboardText: selectedMessageClipboard(selection)?.text ?? selection.quote,
+    traceSource: captureCodexTraceSelection(selection),
+  };
   annotationContextMenu.hidden = false;
   const menuRect = annotationContextMenu.getBoundingClientRect();
   const chatRect = event.target.closest?.("[data-chat]")?.getBoundingClientRect();
@@ -9902,7 +10269,7 @@ annotationContextMenu.addEventListener("click", (event) => {
   const quote = selection?.quote ?? "";
   closeAnnotationContextMenu();
   if (action === "annotate-selection") void addAnnotation(selection);
-  else emit("clipboard:write", { text: quote });
+  else emit("clipboard:write", { text: selection?.clipboardText ?? quote });
 });
 
 document.addEventListener("pointerdown", (event) => {
@@ -10068,6 +10435,7 @@ function prepareForRuntimeReload() {
 }
 
 function restoreDraft() {
+  composerEmojiPicker?.close();
   const draft = drafts.get(state.selectedId) ?? {
     text: "", attachments: [], taskReferences: [], annotations: [],
   };
@@ -11094,6 +11462,7 @@ function renderServerStatus(payload = {}) {
     component.note ? el("small", { text: component.note }) : null,
   ].filter(Boolean))) : [el("span", { class: "setting-empty", text: "Компоненты не определены" })]));
   renderServerAccounts(payload.accounts);
+  window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, payload.githubAccount, emit, githubLocalAccess);
   /* Одно название вроде «Очередь входящих» ничего не объясняет, поэтому у
      плитки есть пояснение под значением и та же строка в подсказке. */
   const entries = Array.isArray(payload.configuration) ? payload.configuration : [];
@@ -11578,6 +11947,10 @@ async function handleAction(action, trigger) {
       });
       break;
     }
+    case "clear-ready-interstream":
+    case "clear-ready-all":
+      emit("activity:clear-ready", { interstreamOnly: action === "clear-ready-interstream" });
+      break;
     case "queue-remove":
       emit("queue:remove", { taskId, id: trigger.dataset.queueId });
       break;
@@ -11880,7 +12253,7 @@ const AgentHub = {
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
-      if (sameMessages && selectedSurfaceOwned) {
+      if (sameMessages && selectedSurfaceOwned && !exactNavigation.workspaceSearch) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         focusRenderedMessage(exactNavigation, { behavior: reducedMotion ? "auto" : "smooth" });
       } else {
@@ -12008,9 +12381,7 @@ const AgentHub = {
     const received = Array.isArray(payload?.results) ? payload.results : [];
     search.results = append ? [...search.results, ...received] : received;
     search.total = Math.max(0, Number(payload?.total) || 0);
-    search.nextOffset = Number.isSafeInteger(Number(payload?.nextOffset))
-      ? Number(payload.nextOffset)
-      : null;
+    search.nextOffset = Number.isSafeInteger(payload?.nextOffset) ? payload.nextOffset : null;
     search.indexing = payload?.indexing ?? null;
     search.loading = false;
     search.error = "";
@@ -12233,6 +12604,18 @@ const AgentHub = {
     lastServerPayload = payload ?? {};
     if (root.dataset.view === "server") renderServerStatus(lastServerPayload);
   },
+  setGitHubAccount(payload, error = "") {
+    if (payload) lastServerPayload = { ...(lastServerPayload ?? {}), githubAccount: payload };
+    window.AgentHubGitHubAccountPanel?.finish(githubAccountPanel, error);
+    window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit, githubLocalAccess);
+  },
+  setGitHubLocalAccess(value) {
+    githubLocalAccess = value === true;
+    window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit, githubLocalAccess);
+  },
+  setGitHubLogin(login) {
+    window.AgentHubGitHubAccountPanel?.setLogin(githubAccountPanel, login);
+  },
   /** Попытка и ссылка входа из локального ответа на запуск; снапшот их не содержит. */
   setProviderLoginUrl(provider, { attemptId = null, authUrl = null } = {}) {
     providerLoginCodeDrafts.delete(provider);
@@ -12439,8 +12822,7 @@ document.addEventListener("agenthub:stream-view-settings-change", (event) => {
   const value = event.detail?.value;
   if (key === "streamStatusEffect") {
     applyStreamStatusEffect(value, { persist: true });
-  } else if (key === "streamStatusStyle") {
-    applyStreamStatusStyle(value, { persist: true });
+
   } else if (key === "activityStreamDetailedCards") {
     applyActivityStreamDetailedCards(value, { persist: true });
   } else if (key === "activityRailVisibility") {
@@ -14368,7 +14750,13 @@ function renderUsageHistoryContent() {
   if (status === "ready") {
     buildUsageChart(payload);
     renderUsageBurnSummary(payload, burnAnalysis);
-    const scopeNote = "Учтён весь локальный расход; расход других устройств — только в интервалы активности того же аккаунта на этом компьютере.";
+    const undated = payload.undatedUsage;
+    const undatedNote = undated?.turnCount > 0
+      ? ` Время завершения неизвестно у ${undated.turnCount} ход(ов). Расход вне графика: ${
+        formatUsageValue(usageUnit === "qu" ? undated.quotaUnits : undated.credits, usageUnit)
+      }${undated.unpricedCount ? `, без тарифа: ${undated.unpricedCount}` : ""}.` : "";
+    const scopeNote = "Учтён весь локальный расход; расход других устройств — только в интервалы активности того же аккаунта на этом компьютере."
+      + undatedNote;
     if (intensity) {
       usageNote.textContent = burnAnalysis?.forecastAvailable
         ? `${scopeNote} EMA считает календарный темп расхода cr/мин; прогноз суток не использует неизвестные лимиты Codex или Claude.`
@@ -14385,9 +14773,7 @@ function renderUsageHistoryContent() {
           `${device.label} — ${formatUsageValue(device.credits)}`
         )).join("; ")}.`);
       }
-      if (unpriced) notes.push(usageUnit === "qu"
-        ? `Без модели или API-тарифа для токенного QU: ${unpriced}.`
-        : `Без тарифа и вне суммы: ${unpriced}.`);
+      if (unpriced) notes.push(`Вне суммы из-за неполных данных или отсутствия тарифа: ${unpriced}.`);
       if (rate && usageState.rateBasis === "task" && untimed) {
         notes.push(`Без длительности и вне скорости по времени задач: ${untimed}.`);
       }
@@ -18384,6 +18770,9 @@ if (journalPolling) {
 }
 if (vscodeMode) {
   window.addEventListener("message", (event) => {
+    const nativeHost = event.origin?.startsWith("vscode-webview://") && event.origin === window.location.origin;
+    if (event.origin === "null"
+      || (event.source && event.source !== window && event.source !== window.parent && !nativeHost)) return;
     if (event.data?.type === "agenthub:journal-changed") {
       if (journalRequested) void loadJournal({ force: event.data.force === true });
     }
@@ -18403,7 +18792,7 @@ mobileDialogs = window.AgentHubMobileDialogs.create({
   isMobile: () => surface === "mobile" && !vscodeMode,
   openSettings: openPanel,
   transientLayers: [streamContextMenu, workspaceContextMenu, workspaceFolderContextMenu,
-    annotationContextMenu, resourceContextMenu, dialog, settingsPanel, workspaceMessageSearch],
+    annotationContextMenu, resourceContextMenu, composerEmojiPicker?.layer, dialog, settingsPanel, workspaceMessageSearch],
   openWorkspaceCard, workspaceDialog: workspaceCardModal, renameWorkspaceFolder,
   textDialog: dialog, cancelTextDialog: () => closeDialog(null),
   createStream: (workspaceId) => emit("stream:new", { workspaceId }),
@@ -18414,6 +18803,7 @@ mobileDialogs = window.AgentHubMobileDialogs.create({
     return false;
   },
   closeTransient: () => {
+    if (composerEmojiPicker?.dismiss()) return true;
     const menus = [streamContextMenu, workspaceContextMenu, workspaceFolderContextMenu,
       annotationContextMenu, resourceContextMenu];
     const shown = menus.find((menu) => menu && !menu.hidden);

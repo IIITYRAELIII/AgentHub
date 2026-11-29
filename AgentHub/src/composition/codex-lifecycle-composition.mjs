@@ -4,10 +4,11 @@ import { CodexExecutableUpdateService } from "../infrastructure/process/codex-ex
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
+import { warmCodexAdmissionWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { runCodexAppServerCompatibilityCanary } from "./codex-app-server-canary.mjs";
 import { observeAgentHubProviderInitialized, observeAgentHubProviderInitializing,
-  observeAgentHubProviderInitializationFailure, observeAgentHubRunRecovery } from "../application/agent-hub-startup-coordinator.mjs";
+  observeAgentHubProviderInitializationFailure } from "../application/agent-hub-startup-coordinator.mjs";
 
 export function createCodexLifecycleComposition({
   config,
@@ -37,6 +38,7 @@ export function createCodexLifecycleComposition({
     verifyExecutableForLaunch: (command) => executableUpdates.verifySelectedForLaunch(command),
     onStartupSuccess: async () => {
       await executableUpdates.markStartupSuccess();
+      warmCodexAdmissionWorker();
       observeAgentHubProviderInitialized();
     },
     onStartupFailure: (error) => executableUpdates.markStartupFailure(error),
@@ -56,7 +58,6 @@ export function createCodexLifecycleComposition({
     providerSelected: runtimeDependencies.providerSelected,
     activeRuns: runtimeDependencies.activeRuns,
     setStage: runtimeDependencies.setStage,
-    recoverRuns: () => observeAgentHubRunRecovery(runtimeDependencies.recoverRuns),
     startTyping: runtimeDependencies.startTyping,
     attachSelectedThread: runtimeDependencies.attachSelectedThread,
     scheduleRetry: (operation, delayMs) => setTimeout(() => void operation(), delayMs),

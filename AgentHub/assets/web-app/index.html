@@ -26,10 +26,13 @@
   <script src="/messages/disclosure.js" defer></script>
   <script src="/live-card-render-controller.js" defer></script>
   <script src="/message-view-controller.js" defer></script>
+  <script src="/visualization-card.js" defer></script>
+  <link rel="agent-hub-visualization-frame" href="/visualization-frame.html">
   <script src="/chat-scroll-controller.js" defer></script>
   <script src="/chat-surface-preference.js" defer></script>
   <script src="/theme-preference.js" defer></script>
   <script src="/composer-shortcuts.js" defer></script>
+  <script src="/composer-emoji-picker.js" defer></script>
   <script src="/background-motion-preference.js" defer></script>
   <script src="/activity-rail-preference.js" defer></script>
   <script src="/background-image-resolver.js" defer></script>
@@ -42,12 +45,14 @@
   <script src="/connection-quality.js" defer></script>
   <script src="/snapshot-transport.js" defer></script>
   <script src="/provider-turn-telemetry.js" defer></script>
+  <script src="/command-trace.js" defer></script>
   <script src="/startup-screen.js" type="module"></script>
   <script src="/approval-form.js" defer></script>
   <script src="/runtime-reload-controller.js" defer></script>
   <script src="/journal-view-controller.js" defer></script>
   <script src="/journal-account-panel.js" defer></script>
   <script src="/provider-login-panel.js" defer></script>
+  <script src="/github-account-panel.js" defer></script>
   <script src="/journal-polling-policy.js" defer></script>
   <script src="/statistics-controls.js" defer></script>
   <script src="/attachments/interactions.js" defer></script>
@@ -61,7 +66,6 @@
   <script src="/usage-burn-rate.js" defer></script>
   <script src="/bug-report-flow.js" defer></script>
   <script src="/web-diagnostics.js" defer></script>
-  <script src="/command-trace.js" defer></script>
   <script src="/particle-style-controller.js" defer></script>
   <script src="/side-panel-resizer.js" defer></script>
   <script src="/task-references.js" defer></script>
@@ -367,7 +371,6 @@
       <div class="chat-pane" data-chat-pane hidden>
         <header class="stream-chat-header" data-stream-chat-header>
           <div class="stream-chat-identity" aria-label="Текущий поток">
-            <span class="stream-chat-workspace-label">Workspace</span>
             <span class="stream-chat-workspace" data-stream-header-workspace></span>
             <span aria-hidden="true" data-stream-identity-separator>/</span>
             <strong class="stream-chat-name" data-stream-header-name></strong>
@@ -553,14 +556,32 @@
                     <label class="setting-switch">
                       <input type="checkbox" data-dialog-stream-task-acceptance
                         aria-describedby="stream-task-acceptance-note">
-                      <span class="switch-text">Приёмка задач</span>
+                      <span class="switch-text">Релиз-менеджер</span>
                       <span class="switch-track" aria-hidden="true"></span>
                     </label>
                     <span class="stream-role-help-popover">
-                      <button type="button" class="stream-role-help" aria-label="Права приёмки задач"
+                      <button type="button" class="stream-role-help" aria-label="Инструкция роли Релиз-менеджер"
                         popovertarget="stream-task-acceptance-note">?</button>
                       <div class="stream-role-tooltip" id="stream-task-acceptance-note" popover>
-                        <p>Приёмка результатов задач и подтверждение адресных операций с их ветками и историей.</p>
+                        <p>Ты — релиз-менеджер Workspace.</p>
+                        <p>Ты собираешь, проверяешь и развёртываешь релизы.</p>
+                        <p>Только потоки с ролью «Релиз-менеджер» могут интегрировать и публиковать релизы Workspace.</p>
+                        <p>Не жди несвязанных черновых или заблокированных работ. Сразу выпускай готовый набор, но остановись, если неготовые, конфликтующие, пересекающиеся или незарегистрированные изменения влияют на зафиксированный состав релиза, целостность сборки или развёртывания.</p>
+                        <p>Последовательность проверки и ручной поставки релиза</p>
+                        <p>Когда пользователь явно разрешает релиз, действуй как интегратор релиза.</p>
+                        <p>В начале выпуска создай или продолжи одну задачу "Релиз [версия]". Подготовь версию и общую запись CHANGELOG в PreRelease. Весь принятый состав перенеси в связанный чек-лист с названиями и краткими результатами задач; при повторе используй ту же задачу выпуска.</p>
+                        <p>Получи сведения из origin без изменения локальной main, проверь входящие изменения и согласуй их с пользователем. При необходимости объединяй их в рабочей ветке задачи. Основной каталог сохраняй; релиз выполняй только в подготовленном релизном каталоге.</p>
+                        <p>Зафиксируй точную ревизию PreRelease, версию и общие notes. Проверь отсутствие непринятых коммитов и несохранённых изменений. Повтор использует ту же задачу релиза, состав и версию. Исполнителей, их задачи, ветки и рабочие папки не останавливай: они могут продолжать отдельно; поздние изменения не включай незаметно.</p>
+                        <p>Проверь незарегистрированные изменения рабочего дерева и определи затронутые компоненты и необходимые проверки.</p>
+                        <p>Проверь, что точная композиция PreRelease актуальна, содержит весь принятый состав и исключает непринятые изменения, используя сохранённые Task и Git-доказательства. Продолжай только если они подтверждают, что проверяемая композиция актуальна и содержит ровно выбранные изменения.</p>
+                        <p>Перед интеграцией релиза запускай только целевые тесты затронутого кода и выполни поиск по репозиторию устаревших проверок, контрактов, подписей и терминологии, связанных с изменённым поведением.</p>
+                        <p>Собери все результаты предварительной проверки и исправления в один согласованный пакет. Избегай последовательности отдельных коммитов, исправляющих только тесты.</p>
+                        <p>Собери установочный пакет из зафиксированной ревизии PreRelease в предназначенном для сборки каталоге, установи именно из него и проверь фактическую работающую версию/исходник, готовность и затронутое поведение. Сохрани путь восстановления и пользовательские данные.</p>
+                        <p>При проблемах используй полный отчёт о сбое и исправь все выявленные причины одним согласованным пакетом прямо в PreRelease, повторяй упавшие и затронутые проверки, заново собирай установочник с новым build и устанавливай его. Успешные незатронутые проверки без новой причины не повторяй; старые архивы и результаты попыток сохраняй. Изменения и исправления после уже опубликованного выпуска относятся к следующему выпуску; опубликованные исходники, файлы и первоначальные результаты сохраняй.</p>
+                        <p>Продолжай повторные попытки, пока релиз не завершится успешно или дальнейшему выполнению не помешает реальная внешняя блокировка. Повторные попытки, необходимые для завершения того же явно разрешённого релиза, не требуют дополнительного разрешения пользователя.</p>
+                        <p>После успешной установки и проверки перенеси ровно проверенную ревизию в main и выполни push, синхронизируй main в dev с сохранением поздней работы, затем опубликуй GitHub Release с проверенными установочными файлами и общими notes, только если этого требуют правила Workspace. Перед push проверь свежий origin/main; новые посторонние изменения разбери и согласуй.</p>
+                        <p>Подтверди все требуемые для Workspace этапы поставки: main содержит ровно проверенную ревизию и production-развёртывание исправно; если требуется публикация, она подтверждена и опубликованные файлы соответствуют установленной проверенной версии. Только после этого подтверди поставку, переведи включённые задачи в Done и закрой, сохранив карточки, историю, результаты и вложения.</p>
+                        <p>Очистку принадлежащих временных файлов и рабочих копий и ротацию резервных копий выполняй отдельно через существующего владельца хранения, сохраняя пользовательские данные и уникальную работу. Удали только проверенные ветки и рабочие папки после подтверждения preview. При неожиданных изменениях сохрани их и останови очистку; опубликованный релиз остаётся опубликованным. Сбой очистки не отменяет Done и не повторяет установку. Повторяй только незавершённые этапы. Следующий кандидат готовится при следующем принятии в Await.</p>
                       </div>
                     </span>
                   </span>
@@ -658,6 +679,13 @@
               data-bars="0" title="Связь: подключение" aria-label="Связь: подключение">
               <i></i><i></i><i></i><i></i>
             </span>
+            <button type="button" class="icon-button composer-emoji" data-composer-emoji-toggle
+              title="Вставить смайлик" aria-label="Вставить смайлик"
+              aria-controls="composer-emoji-picker" aria-expanded="false">
+              <svg data-phosphor-icon="smiley" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+                <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216ZM80,108a12,12,0,1,1,12,12A12,12,0,0,1,80,108Zm96,0a12,12,0,1,1-12-12A12,12,0,0,1,176,108Zm-1.07,48c-10.29,17.79-27.4,28-46.93,28s-36.63-10.2-46.92-28a8,8,0,1,1,13.84-8c7.47,12.91,19.21,20,33.08,20s25.61-7.1,33.07-20a8,8,0,0,1,13.86,8Z"/>
+              </svg>
+            </button>
             <label class="composer-input" data-composer-grow>
               <textarea data-composer-input rows="1"
                 placeholder="Сообщение агенту…"
@@ -693,6 +721,15 @@
               </svg>
             </button>
           </div>
+          <section id="composer-emoji-picker" class="composer-emoji-picker" data-composer-emoji-picker
+            aria-labelledby="composer-emoji-title" hidden>
+            <header>
+              <strong id="composer-emoji-title">Смайлики</strong>
+              <button type="button" data-composer-emoji-close>Закрыть</button>
+            </header>
+            <div class="composer-emoji-categories" data-composer-emoji-categories role="group" aria-label="Категории"></div>
+            <div class="composer-emoji-grid" data-composer-emoji-grid role="group" aria-label="Смайлики"></div>
+          </section>
           <input type="file" multiple data-file-input hidden aria-hidden="true">
         </form>
 
@@ -736,6 +773,22 @@
           <section class="activity-streams" aria-label="Потоки, требующие внимания">
             <header class="activity-section-head">
               <strong data-activity-rail-count>Активно</strong>
+              <span class="activity-read-pair" role="group" aria-label="Снять отметки готовности">
+                <button type="button" class="activity-read-button" data-action="clear-ready-interstream"
+                  title="Снять отметки с межпоточных ответов" aria-label="Снять отметки с межпоточных ответов">
+                  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <path d="M16 8s-3-5.5-8-5.5S0 8 0 8s3 5.5 8 5.5S16 8 16 8M1.173 8a13 13 0 0 1 1.66-2.043C4.12 4.668 5.88 3.5 8 3.5s3.879 1.168 5.168 2.457A13 13 0 0 1 14.828 8q-.086.13-.195.288c-.335.48-.83 1.12-1.465 1.755C11.879 11.332 10.119 12.5 8 12.5s-3.879-1.168-5.168-2.457A13 13 0 0 1 1.172 8z"/>
+                    <path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M4.5 8a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0"/>
+                  </svg>
+                </button>
+                <button type="button" class="activity-read-button" data-action="clear-ready-all"
+                  title="Снять отметки со всех готовых ответов" aria-label="Снять отметки со всех готовых ответов">
+                  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <path d="M10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0"/>
+                    <path d="M0 8s3-5.5 8-5.5S16 8 16 8s-3 5.5-8 5.5S0 8 0 8m8 3.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7"/>
+                  </svg>
+                </button>
+              </span>
             </header>
             <div class="activity-stream-list" data-activity-stream-list></div>
             <p class="activity-stream-empty" data-activity-stream-empty>Нет активных потоков</p>
@@ -1015,15 +1068,18 @@
     <footer class="board-task-actions" data-task-card-actions></footer>
   </dialog>
 
-  <dialog class="task-delete-modal" data-task-delete-modal aria-labelledby="task-delete-title">
+  <div class="task-lifecycle-status" data-task-lifecycle-status role="status" aria-live="polite" aria-atomic="true"></div>
+  <dialog class="task-delete-modal" data-task-delete-modal aria-labelledby="task-delete-title"
+    aria-describedby="task-delete-description">
     <section>
       <p class="eyebrow">Удаление задачи</p>
-      <h2 id="task-delete-title">Вы уверены?</h2>
-      <p>Задача будет удалена без возможности восстановления.</p>
+      <h2 id="task-delete-title">Удалить задачу безвозвратно?</h2>
+      <p id="task-delete-description" data-task-delete-description></p>
+      <p class="task-delete-error" data-task-delete-error role="alert" hidden></p>
     </section>
     <footer>
       <button type="button" class="board-task-quiet" data-task-delete-cancel>Отмена</button>
-      <button type="button" class="task-delete-confirm" data-task-delete-confirm>Удалить</button>
+      <button type="button" class="task-delete-confirm" data-task-delete-confirm>Удалить задачу</button>
     </footer>
   </dialog>
 
@@ -1150,12 +1206,12 @@
         <div class="workspace-task-workflow-setting">
           <label class="setting-switch workspace-task-workflow-switch">
             <input type="checkbox" data-workspace-task-workflow>
-            <span class="switch-text">Ветки задач</span>
+            <span class="switch-text">Релизный процесс</span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
           <details class="workspace-task-workflow-help-popover">
             <summary class="workspace-task-workflow-help"
-              aria-label="Ветки и интеграция задач"
+              aria-label="Что включает релизный процесс"
               aria-describedby="workspace-task-workflow-tooltip">?</summary>
             <div id="workspace-task-workflow-tooltip" class="workspace-task-workflow-tooltip"
               data-workspace-task-workflow-tooltip role="tooltip"></div>
@@ -1754,6 +1810,8 @@
             <summary class="root-agents-summary">Hub Agent Guide</summary>
             <div class="root-agents-body">
               <p class="root-agents-note">Обязательные инструкции текущей версии Agent Hub. Обновляются вместе с релизом.</p>
+              <p class="root-agents-note"><a href="https://github.com/IIITYRAELIII/AgentHub/blob/main/AgentHub/docs/recurring-errors.md"
+                target="_blank" rel="noopener noreferrer">Реестр повторяющихся ошибок разработки Agent Hub</a></p>
               <textarea class="root-agents-input" data-agent-hub-guide-input spellcheck="false"
                 aria-label="Hub Agent Guide" readonly disabled></textarea>
               <div class="root-agents-actions">
@@ -1802,6 +1860,7 @@
             <div class="server-component-grid" data-server-accounts>
               <span class="setting-empty">Загрузка…</span>
             </div>
+            <div class="server-component github-account" data-github-account></div>
           </section>
 
           <section class="server-card" aria-labelledby="server-components-title">
@@ -2131,7 +2190,7 @@
     </button>
     <div class="attachment-viewer-stage">
       <div class="attachment-viewer-loading" data-attachment-viewer-loading role="status" aria-live="polite">Загрузка…</div>
-      <img data-attachment-viewer-image alt="" hidden>
+      <img data-attachment-viewer-image alt="" referrerpolicy="no-referrer" hidden>
     </div>
     <button type="button" class="attachment-viewer-arrow is-next" data-attachment-viewer-next
       aria-label="Следующее изображение" title="Следующее изображение">

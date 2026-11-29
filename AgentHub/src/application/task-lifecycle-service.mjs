@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { TaskCleanupConfirmationRejectedError } from "../domain/task-cleanup-confirmation.mjs";
+import { TaskCleanupConfirmationRejectedError, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
 import { selectedCompositionFields, selectedAbsorptionHandoff, normalizedSelectedAbsorption,
-  assertSelectedAbsorptionTasks } from "../domain/task-selected-composition.mjs";
+  assertSelectedAbsorptionTasks, originalNativeAbsorption } from "../domain/task-selected-composition.mjs";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 
@@ -12,6 +12,10 @@ import { normalizedTaskSquashCutover } from "../domain/task-squash-cutover.mjs";
 import { TaskGitHistoryRejectedError, normalizedInitialNativeTest, normalizedTaskGitReferences } from "../domain/task-git-reference.mjs";
 import { nativeTestMetadataDrift, sameTaskWorkflowState } from "../domain/native-test-terminal-recovery.mjs";
 import { mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
+import { taskGitIdentityHash } from "../domain/task-git-reference.mjs";
+
+const needsAwaitOwnership = Symbol("needs Await ownership");
+const ordinaryTestSources = new Set(["new", "in_progress", "blocked", "testing"]);
 
 export class TaskIntegrationRejectedError extends Error {
   constructor(cause) {
@@ -102,9 +106,13 @@ function confirmation(task, action, preview) {
     gitReferences: preview.gitReferences ?? [],
     absorbedInto: preview.absorbedInto ?? null,
     releaseService: preview.releaseService ?? null,
+    ...(preview.manualDelivery ? { manualDelivery: preview.manualDelivery } : {}),
+    ...(preview.manualCleanup ? { manualCleanup: preview.manualCleanup,
+      publishedCleanupReferences: preview.publishedCleanupReferences ?? [] } : {}),
     ...(preview.publishedDelivery ? { publishedDelivery: preview.publishedDelivery,
       publishedCleanupReferences: preview.publishedCleanupReferences ?? [] } : {}),
     deleting: preview.deleting ?? [],
+    ...(preview.archive ? { archive: true, retainArtifacts: preview.retainArtifacts, remainingArtifacts: preview.remainingArtifacts } : {}),
   })).digest("hex");
   return {
     confirmationRequired: true,
@@ -193,6 +201,21 @@ export class TaskLifecycleService {
     }
   }
 
+  async withManualDeliveryReleaseReference({ taskId, reference, operationId }, operation) {
+    requiredMethod(this.taskBoard, "manualDeliveryReleaseReference");
+    requiredMethod(this.taskGitWorkspaces, "verifyManualDeliveryReferenceSourceOwned");
+    const run = () => this.#withLock(taskId, async lease => {
+      const read = () => this.taskBoard.manualDeliveryReleaseReference({ taskId, reference });
+      const accepted = read();
+      await this.taskGitWorkspaces.verifyManualDeliveryReferenceSourceOwned({ task: this.#task(taskId), accepted, lease });
+      await this.#assertOwned(lease);
+      if (taskGitIdentityHash(read()) !== taskGitIdentityHash(accepted)) throw Error("Manual release reference outcome changed");
+      return operation(); // Existing short checklist transaction rechecks canonical evidence and CAS.
+    });
+    return this.taskGitWorkspaces.withOperationTrace
+      ? this.taskGitWorkspaces.withOperationTrace({ operationId, taskId }, run) : run();
+  }
+
   async updateWorkflowStatus(options = {}) {
     const operation = () => this.#updateWorkflowStatusTraced(options);
     return this.taskGitWorkspaces?.withOperationTrace
@@ -202,12 +225,30 @@ export class TaskLifecycleService {
 
   async #updateWorkflowStatusTraced(options) {
     const task = this.#task(options.taskId);
-    const workspace = task.workspaceId ? this.workspaceCatalog.workspace(task.workspaceId) : null;
+    if (options.manualDelivery) {
+      if (options.status !== "done") throw Error("Manual delivery proof applies only to workflow Done");
+      return this.#updateWorkflowStatusLocked(options);
+    }
+    let workspace = task.workspaceId ? this.workspaceCatalog.workspace(task.workspaceId) : null;
     if (workspace?.settings?.releaseWorkflowEnabled !== true) {
       return this.#updateWorkflowStatusLocked(options);
     }
     if (!this.releasePreflight) {
       throw new Error("Release preflight is unavailable; workflow status was not changed");
+    }
+    if (String(options.status ?? "").trim() === "testing" && ordinaryTestSources.has(task.workflowStatus)
+        && !options.selectedAbsorptionHandoff && !options.operationEvidence?.initialNativeTest
+        && this.taskGitWorkspaces?.withOrdinaryTestRepository) {
+      const result = await this.#updateWorkflowStatusLocked(options,
+        { releaseWorkflow: true, ordinaryTestWorkspaceId: workspace.id });
+      if (result !== needsAwaitOwnership) return result;
+      // The Task may have entered Await while this invocation was queued.
+      // Drop Task ownership before taking the Workspace lease in its usual order.
+      const current = this.#task(options.taskId);
+      workspace = current.workspaceId ? this.workspaceCatalog.workspace(current.workspaceId) : null;
+      if (workspace?.settings?.releaseWorkflowEnabled !== true) {
+        return this.#updateWorkflowStatusLocked(options);
+      }
     }
     let entered = false, result;
     try {
@@ -846,30 +887,35 @@ export class TaskLifecycleService {
   async #updateWorkflowStatusLocked({
     taskId, status, operationId, binding = {}, projectRoot = null,
     expectedRevision = null, expectedWorkflowStatus = null, operationEvidence = null,
-    admissionReceipt = null,
+    admissionReceipt = null, manualDelivery = null,
     selectedAbsorptionHandoff: handoffInput = null,
-  } = {}, { releaseWorkflow = false } = {}) {
+  } = {}, { releaseWorkflow = false, ordinaryTestWorkspaceId = null } = {}) {
     const handoff = selectedAbsorptionHandoff(handoffInput);
     if (handoff && (!releaseWorkflow || status !== "testing" || expectedRevision == null
         || expectedWorkflowStatus !== "in_progress")) throw new Error("Native absorption requires exact Test admission");
     const operation = (lease = {}) => {
       const task = this.#task(taskId);
+      if (ordinaryTestWorkspaceId != null && (
+        task.workspaceId !== ordinaryTestWorkspaceId
+        || this.workspaceCatalog.workspace(task.workspaceId)?.settings?.releaseWorkflowEnabled !== true
+        || !ordinaryTestSources.has(task.workflowStatus)
+      )) return needsAwaitOwnership;
       const refs = (task.gitReferences ?? []).filter(ref => samePath(ref.projectRoot, projectRoot || this.#projectRoot(task)));
-      const prior = !handoff && releaseWorkflow && status === "testing" && refs.length === 1
+      const prior = handoff && refs.length === 1
         ? this.taskBoard.selectedCompositionForRelease({ taskId, projectRoot: refs[0].projectRoot,
           resultCommit: refs[0].resultCommit })?.selectedComposition : null;
-      const history = prior?.kind === "native-task-integration-v1" ? prior.absorptionHistory ?? prior : null;
+      const history = prior?.kind === "native-task-integration-v1" ? originalNativeAbsorption(prior) : null;
       return this.#updateWorkflowStatusWithLease({
         taskId, status, operationId, binding, projectRoot, expectedRevision, expectedWorkflowStatus,
-        admissionReceipt,
-        operationEvidence: handoff ? { ...(operationEvidence ?? {}), nativeAbsorptionInput:
-          this.#selectedAbsorptionBinding(task, handoffInput, operationId) }
-          : history ? { ...(operationEvidence ?? {}), nativeAbsorptionHistory: history } : operationEvidence,
-      }, { releaseWorkflow, lease });
+        admissionReceipt, manualDelivery,
+        operationEvidence: handoff || history ? { ...(operationEvidence ?? {}),
+          ...(handoff ? { nativeAbsorptionInput: this.#selectedAbsorptionBinding(task, handoffInput, operationId) } : {}),
+          ...(history ? { nativeAbsorptionHistory: history } : {}) } : operationEvidence,
+      }, { releaseWorkflow, lease, ordinaryTest: ordinaryTestWorkspaceId != null });
     };
     return handoff
       ? this.taskGitWorkspaces.withTaskLocks([taskId, handoff.declaration.sourceTaskId], operation, { guardTaskId: taskId })
-      : this.#withLock(taskId, operation, { git: releaseWorkflow });
+      : this.#withLock(taskId, operation, { git: releaseWorkflow || !!manualDelivery });
   }
 
   async #refuseWorkflowAdmission({ taskId, admissionReceipt, projectRoot, status,
@@ -888,10 +934,10 @@ export class TaskLifecycleService {
   async #updateWorkflowStatusWithLease({
     taskId, status, operationId, binding = {}, projectRoot = null,
     expectedRevision = null, expectedWorkflowStatus = null, operationEvidence = null,
-    admissionReceipt = null,
+    admissionReceipt = null, manualDelivery = null,
 
     initialNativeTestSource = null, initialNativeTestRecovery = false, nativeAwaitRecovery = null,
-  } = {}, { releaseWorkflow = false, lease = {} } = {}) {
+  } = {}, { releaseWorkflow = false, lease = {}, ordinaryTest = false } = {}) {
       const task = this.#task(taskId);
       const workflowStatus = String(status ?? "").trim();
       const revisionChanged = expectedRevision != null && task.revision !== Number(expectedRevision);
@@ -906,6 +952,12 @@ export class TaskLifecycleService {
         }
         throw new Error(revisionChanged ? "Task workflow cutover revision changed" : "Task workflow cutover status changed");
       }
+      const operationProofs = manualDelivery ? new Map() : null;
+      const readManual = () => this.taskGitWorkspaces.manualDeliveryPreviewOwned({
+        task, input: manualDelivery, lease, operationProofs,
+      });
+      const manualProof = manualDelivery ? await readManual() : null;
+      if (manualProof) operationEvidence = { ...(operationEvidence ?? {}), manualDelivery: manualProof };
       const snapshotsResult = releaseWorkflow && workflowStatus === "testing";
       const withdrawsResult = releaseWorkflow && ["new", "in_progress", "blocked"].includes(workflowStatus)
         && ["testing", "awaiting_implementation"].includes(task.workflowStatus);
@@ -925,17 +977,20 @@ export class TaskLifecycleService {
           { record, lease, recovery: initialNativeTestRecovery });
       } : null;
       await validateInitialNativeTest?.();
-      const validateAbsorption = nativeAbsorptionHistory ? () => {
-        const original = this.taskBoard.selectedCompositionForRelease({ taskId: task.id,
-          projectRoot: nativeAbsorptionHistory.repositoryRoot, resultCommit: nativeAbsorptionHistory.taskCommit });
-        if (JSON.stringify(original?.selectedComposition) !== JSON.stringify(nativeAbsorptionHistory)) {
-          throw new Error("Native absorption accepted history changed");
+      const validateAbsorption = nativeAbsorptionHistory || nativeAbsorptionInput ? () => {
+        if (nativeAbsorptionHistory) {
+          const original = this.taskBoard.selectedCompositionForRelease({ taskId: task.id,
+            projectRoot: nativeAbsorptionHistory.repositoryRoot, resultCommit: nativeAbsorptionHistory.taskCommit });
+          if (JSON.stringify(original?.selectedComposition) !== JSON.stringify(nativeAbsorptionHistory)) {
+            throw new Error("Native absorption accepted history changed");
+          }
         }
-      } : nativeAbsorptionInput ? () => {
-        const fresh = this.#selectedAbsorptionBinding(this.#task(task.id),
-          { requestId: nativeAbsorptionInput.requestId, text: nativeAbsorptionInput.text }, operationId);
-        if (JSON.stringify(fresh) !== JSON.stringify(nativeAbsorptionInput)) {
-          throw new Error("Native absorption original handoff changed");
+        if (nativeAbsorptionInput) {
+          const fresh = this.#selectedAbsorptionBinding(this.#task(task.id),
+            { requestId: nativeAbsorptionInput.requestId, text: nativeAbsorptionInput.text }, operationId);
+          if (JSON.stringify(fresh) !== JSON.stringify(nativeAbsorptionInput)) {
+            throw new Error("Native absorption original handoff changed");
+          }
         }
       } : null;
       validateAbsorption?.();
@@ -1048,6 +1103,7 @@ export class TaskLifecycleService {
           };
         }
         if (!snapshotsResult) {
+          if (manualProof && JSON.stringify(await readManual()) !== JSON.stringify(manualProof)) throw Error("Manual delivery changed before Done");
           if (releaseWorkflow && workflowStatus === "awaiting_implementation") {
             requiredMethod(this.taskGitWorkspaces, "withTaskRepositoryRecoveryLock");
             requiredMethod(this.releasePreflight, "prepareAwaitAcceptance");
@@ -1065,6 +1121,22 @@ export class TaskLifecycleService {
                   lease: repositoryLease,
                   operationId,
                   nativeAwaitRecovery,
+                  readAcceptedAwaitOutcome: originalId => this.taskBoard.lifecycleOutcome(originalId),
+                  admitAwaitPromotion: nativeAwaitRecovery?.preparedPromotion ? async () => {
+                    await this.#assertOwned(repositoryLease);
+                    const { manifestHash, head, tree } = nativeAwaitRecovery.preparedPromotion;
+                    return this.#mutation(() => this.taskBoard.admitInterruptedAwaitPromotion({
+                      operationId, taskId: task.id, taskRevision: task.revision, workspaceId: task.workspaceId,
+                      argumentsHash: nativeAwaitRecovery.argumentsHash, manifestHash, head, tree,
+                    }), operationId);
+                  } : null,
+                  validateAwaitOriginal: nativeAwaitRecovery?.preparedPromotion ? async () => {
+                    const { receipt } = this.#readPendingNativeAwait(task.id, operationId);
+                    if (receipt.argumentsHash !== nativeAwaitRecovery.argumentsHash
+                        || receipt.taskExecution?.cancellation) throw new Error("Original Await receipt or cancellation changed");
+                    await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
+                    await this.#assertOwned(repositoryLease);
+                  } : null,
 
                   commitPrepared: async (prepared) => {
                     if (prepared.task.resultCommit !== acceptedReference.resultCommit) {
@@ -1088,6 +1160,7 @@ export class TaskLifecycleService {
                           ...(nativeAwaitRecovery ? { nativeAwaitRecovery } : {}),
                           resultCommit: acceptedReference.resultCommit,
                           releaseIntegration: prepared.task,
+                          ...(prepared.nativeAwaitProof ? { nativeAwaitProof: prepared.nativeAwaitProof } : {}),
                           response: { releaseCandidate: {
                             status: "prepared", reason: "LiveIntegration includes the accepted result",
                             planRevision: prepared.planRevision,
@@ -1138,7 +1211,7 @@ export class TaskLifecycleService {
             ...binding,
             evidence: {
               ...(operationEvidence ?? {}),
-              outcome: acceptsExistingResult ? "accepted_existing_result" : "not_required",
+              outcome: manualProof ? "verified_manual_delivery" : acceptsExistingResult ? "accepted_existing_result" : "not_required",
               ...(acceptedReference ? { resultCommit: acceptedReference.resultCommit } : {}),
               ...(affectsAwait ? { response: { releaseCandidate: {
                 status: "pending", reason: "Await membership changed; candidate preparation requires readback or retry",
@@ -1154,7 +1227,10 @@ export class TaskLifecycleService {
         if (!selectedProjectRoot || !this.taskGitWorkspaces) {
           throw new Error("Task Git workspace is unavailable; workflow status was not changed");
         }
-        const { snapshot, integration } = await this.taskGitWorkspaces.snapshotAndMergeOwned({
+        const validateOrdinaryTask = ordinaryTest ? () => {
+          if (!sameTaskWorkflowState(this.#task(task.id), task)) throw new Error("Task changed while Test was prepared");
+        } : null;
+        const testInput = {
           operationId,
           taskId: task.id,
           taskNumber: task.taskNumber,
@@ -1163,79 +1239,87 @@ export class TaskLifecycleService {
           summary: task.title,
           expectedResultReferences: task.workflowStatus === "testing" ? task.gitReferences ?? [] : null,
           nativeAbsorptionInput, nativeAbsorptionHistory, expectedTaskRevision: task.revision, validateAbsorption,
-          initialNativeTest, validateInitialNativeTest,
-
-          lease,
-        });
-        if (!integration.resultProved || !integration.integrated) {
-          if (integration.devRestored === true && integration.conflicts?.length) {
-            const failure = new TaskIntegrationConflictError({
-              taskId: task.id, operationId, projectRoot: snapshot.projectRoot,
-              resultCommit: snapshot.headCommit, devCommit: integration.dev.headCommit,
-              conflicts: integration.conflicts, devRestored: true,
-              nativeConflictRoot: integration.nativeConflictRoot,
-            });
-            await this.#assertOwned(lease);
-            await this.#mutation(() => this.taskBoard.failLifecycleTransition(operationId, failure), operationId);
-            const terminal = this.taskBoard.lifecycleTransition(operationId);
-            if (terminal?.phase !== "failed" || terminal.taskId !== task.id || terminal.error !== failure.message.slice(0, 4000)) {
-              throw new Error("Task conflict outcome could not be confirmed");
+          initialNativeTest, validateInitialNativeTest, validateOrdinaryTask,
+        };
+        const integrate = async (lease, merge = () => this.taskGitWorkspaces.snapshotAndMergeOwned({ ...testInput, lease })) => {
+          validateOrdinaryTask?.();
+          const { snapshot, integration } = await merge();
+          if (!integration.resultProved || !integration.integrated) {
+            if (integration.devRestored === true && integration.conflicts?.length) {
+              const failure = new TaskIntegrationConflictError({
+                taskId: task.id, operationId, projectRoot: snapshot.projectRoot,
+                resultCommit: snapshot.headCommit, devCommit: integration.dev.headCommit,
+                conflicts: integration.conflicts, devRestored: true,
+                nativeConflictRoot: integration.nativeConflictRoot,
+              });
+              await this.#assertOwned(lease);
+              await this.#mutation(() => this.taskBoard.failLifecycleTransition(operationId, failure), operationId);
+              const terminal = this.taskBoard.lifecycleTransition(operationId);
+              if (terminal?.phase !== "failed" || terminal.taskId !== task.id || terminal.error !== failure.message.slice(0, 4000)) {
+                throw new Error("Task conflict outcome could not be confirmed");
+              }
+              throw failure;
             }
-            throw failure;
+            throw new Error(integration.error || "Task result was not integrated into dev");
           }
-          throw new Error(integration.error || "Task result was not integrated into dev");
-        }
-        await this.#assertOwned(lease);
-        const gitWorkspaceResult = {
-          branch: snapshot.branch,
-          projectRoot: snapshot.projectRoot,
-          baseCommit: snapshot.baseCommit,
-          headCommit: snapshot.headCommit,
-        };
-        const gitIntegrationResult = {
-          outcome: integration.outcome,
-          integrated: true,
-          alreadyIntegrated: integration.alreadyIntegrated === true,
-          devBranch: integration.dev?.branch ?? "dev",
-          devHeadCommit: integration.dev?.headCommit ?? null,
-          conflicts: [],
-          error: null,
-        };
-        const terminal = (nativeDescriptor = null) => this.#mutation(() => this.taskBoard.commitWorkflowTransition({
-          operationId,
-          gitReferences: [{
-            projectRoot: snapshot.repositoryRoot,
-            resultCommit: snapshot.headCommit,
+          await this.#assertOwned(lease);
+          const gitWorkspaceResult = {
             branch: snapshot.branch,
-          }],
-          ...binding,
-          evidence: {
-            ...(operationEvidence ?? {}),
+            projectRoot: snapshot.projectRoot,
+            baseCommit: snapshot.baseCommit,
+            headCommit: snapshot.headCommit,
+          };
+          const gitIntegrationResult = {
             outcome: integration.outcome,
-            resultCommit: snapshot.headCommit,
+            integrated: true,
+            alreadyIntegrated: integration.alreadyIntegrated === true,
+            devBranch: integration.dev?.branch ?? "dev",
             devHeadCommit: integration.dev?.headCommit ?? null,
-            ...(nativeDescriptor ? { selectedCompositionRequired: true, selectedComposition: nativeDescriptor } : {}),
-            response: {
-              gitWorkspace: gitWorkspaceResult, gitIntegration: gitIntegrationResult,
-              ...(affectsAwait ? { releaseCandidate: {
-                status: "pending", reason: "Await result changed; candidate preparation requires readback or retry",
-              } } : {}),
+            conflicts: [],
+            error: null,
+          };
+          const terminal = (nativeDescriptor = null) => this.#mutation(() => this.taskBoard.commitWorkflowTransition({
+            operationId,
+            gitReferences: [{
+              projectRoot: snapshot.repositoryRoot,
+              resultCommit: snapshot.headCommit,
+              branch: snapshot.branch,
+            }],
+            ...binding,
+            evidence: {
+              ...(operationEvidence ?? {}),
+              outcome: integration.outcome,
+              resultCommit: snapshot.headCommit,
+              devHeadCommit: integration.dev?.headCommit ?? null,
+              ...(nativeDescriptor ? { selectedCompositionRequired: true, selectedComposition: nativeDescriptor } : {}),
+              response: {
+                gitWorkspace: gitWorkspaceResult, gitIntegration: gitIntegrationResult,
+                ...(affectsAwait ? { releaseCandidate: {
+                  status: "pending", reason: "Await result changed; candidate preparation requires readback or retry",
+                } } : {}),
+              },
             },
-          },
-        }), operationId);
-        const current = this.taskGitWorkspaces.withNativeIntegrationTerminalOwned
-          ? await this.taskGitWorkspaces.withNativeIntegrationTerminalOwned(snapshot,
-            { operationId, lease, nativeAbsorptionInput, nativeAbsorptionHistory, validateAbsorption,
-              initialNativeTest, validateInitialNativeTest }, terminal)
-          : await terminal();
-        return {
-          task: current,
-          gitWorkspace: gitWorkspaceResult,
-          gitIntegration: gitIntegrationResult,
-          ...(affectsAwait ? {
-            releaseCandidate: { status: "invalidated", reason: "Await result changed" },
-          } : {}),
+          }), operationId);
+          const current = this.taskGitWorkspaces.withNativeIntegrationTerminalOwned
+            ? await this.taskGitWorkspaces.withNativeIntegrationTerminalOwned(snapshot,
+              { operationId, lease, nativeAbsorptionInput, nativeAbsorptionHistory, validateAbsorption,
+                initialNativeTest, validateInitialNativeTest }, terminal)
+            : await terminal();
+          return {
+            task: current,
+            gitWorkspace: gitWorkspaceResult,
+            gitIntegration: gitIntegrationResult,
+            ...(affectsAwait ? {
+              releaseCandidate: { status: "invalidated", reason: "Await result changed" },
+            } : {}),
+          };
         };
+        // Keep this repository's exact dev ref and checkout stable from the
+        // Git effect through its terminal proof and durable Task commit.
+        return ordinaryTest
+          ? await this.taskGitWorkspaces.withOrdinaryTestRepository(
+            { ...testInput, lease }, integrate)
+          : await integrate(lease);
       } catch (error) {
         if (["TASK_WITHDRAWAL_UNKNOWN", "AWAIT_ACCEPTANCE_UNKNOWN", "AWAIT_PREPARATION_UNKNOWN", "TASK_NATIVE_INTEGRATION_UNKNOWN"].includes(error?.code)) throw error;
         if (releaseWorkflow && workflowStatus === "testing" && this.taskGitWorkspaces.pendingNativeIntegrationOwned) {
@@ -1298,8 +1382,7 @@ export class TaskLifecycleService {
     return Boolean(await this.taskGitWorkspaces.pendingNativeIntegrationOwned({ taskId, operationId, projectRoot, lease }));
   }
 
-  async #pendingNativeAwaitRecovery({ taskId, operationId, projectRoot, lease }) {
-    await this.#assertOwned(lease);
+  #readPendingNativeAwait(taskId, operationId) {
     const task = this.#task(taskId), transition = this.taskBoard.lifecycleTransition(operationId);
     const receipt = this.workspaceCatalog.mcpOperation(operationId);
     if (transition?.taskId !== task.id || transition.operationId !== operationId
@@ -1311,6 +1394,27 @@ export class TaskLifecycleService {
         || receipt.toolName !== "hub_task_status_update" || receipt.workspaceId !== task.workspaceId) {
       throw new Error("Original native Await identity or Task state changed");
     }
+    return { task, receipt };
+  }
+
+  async finalizeInterruptedAwait({ taskId, operationId, projectRoot, lease }) {
+    await this.#assertOwned(lease);
+    const task = this.#task(taskId);
+    const outcome = this.taskBoard.lifecycleOutcome(operationId);
+    const original = outcome?.result?.evidence?.nativeAwaitRecovery;
+    const planRevision = outcome?.result?.evidence?.response?.releaseCandidate?.planRevision;
+    if (!original?.preparedPromotion || original.operationId !== operationId || original.taskId !== taskId
+        || original.workspaceId !== task.workspaceId || outcome.taskId !== taskId
+        || task.workflowStatus !== "awaiting_implementation" || task.revision !== outcome.result.task.revision
+        || !planRevision) throw new Error("Interrupted Await committed original changed");
+    await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(taskId, { lease });
+    await this.#assertOwned(lease);
+    return this.releasePreflight.finalizeInterruptedAwait({ projectRoot, original, planRevision });
+  }
+
+  async #pendingNativeAwaitRecovery({ taskId, operationId, projectRoot, lease }) {
+    await this.#assertOwned(lease);
+    const { task, receipt } = this.#readPendingNativeAwait(taskId, operationId);
     await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease });
     const references = task.gitReferences.filter(reference => samePath(reference.projectRoot, projectRoot));
     if (references.length !== 1) throw new Error("Original native Await requires its unique result");
@@ -1318,7 +1422,9 @@ export class TaskLifecycleService {
       argumentsHash: receipt.argumentsHash, taskRevision: task.revision, resultCommit: references[0].resultCommit };
     const proof = await this.releasePreflight.pendingNativeAwaitRecovery({ workspaceId: task.workspaceId,
       acceptingTask: { id: task.id, revision: task.revision }, projectRoot, lease, original });
-    return { ...original, originMainCommit: proof.original.originMainCommit };
+    return { ...original, originMainCommit: proof.original.originMainCommit,
+      ...(proof.preparedPromotion ? { preparedPromotion: proof.preparedPromotion,
+        interruptedError: String(receipt.error ?? "").slice(0, 4000) } : {}) };
   }
 
   #assertFailedAwaitPredecessor(task, original, projectRoot) {
@@ -1364,9 +1470,6 @@ export class TaskLifecycleService {
         text: absorptionInput.text }).declaration.sourceTaskId;
     }
     const workspace = task.workspaceId ? this.workspaceCatalog.workspace(task.workspaceId) : null;
-    if (workspace?.settings?.releaseWorkflowEnabled !== true || !this.releasePreflight) {
-      throw new Error("Unknown workflow reconciliation requires an enabled release workflow");
-    }
     requiredMethod(this.taskGitWorkspaces, "withTaskRecoveryLock");
     if (sourceTaskId) requiredMethod(this.taskGitWorkspaces, "withTaskRecoveryLocks");
     requiredMethod(this.taskGitWorkspaces, "withTaskRepositoryRecoveryLock");
@@ -1383,7 +1486,11 @@ export class TaskLifecycleService {
           task.id, projectRoot, taskLease, operation,
         )
         )));
-    return this.releasePreflight.withAwaitTransition(workspace.id, locked);
+    if (workspace && typeof this.releasePreflight?.withAwaitTransition === "function") {
+      return this.releasePreflight.withAwaitTransition(workspace.id, locked);
+    }
+    if (workspace?.settings?.releaseWorkflowEnabled === true) throw new Error("Release operation owner is unavailable");
+    return locked();
   }
 
   async refuseUnadmittedAwaitOwned({ taskId, receipt, projectRoot, lease, beforeRecord = () => {} } = {}) {
@@ -1488,7 +1595,7 @@ export class TaskLifecycleService {
         throw new Error("Selected composition original Task lifecycle identity changed");
       }
       const recovery = guardId ? await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, {
-        repositoryRoot: projectRoot, guardId, proof, lease,
+        repositoryRoot: projectRoot, guardId, proof, operationId, lease,
       }) : null;
       if (!guardId) await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(current.id, { lease });
       const validateAbsorption = selectedComposition.absorptionInput ? () => {
@@ -1551,7 +1658,7 @@ export class TaskLifecycleService {
         throw new Error("Unknown squash transfer identity or two-Task CAS does not match");
       }
       const recovery = guardId ? await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, {
-        repositoryRoot: projectRoot, guardId, proof, lease,
+        repositoryRoot: projectRoot, guardId, proof, operationId, lease,
       }) : null;
       if (!guardId) {
         await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(current.id, { lease });
@@ -1602,7 +1709,7 @@ export class TaskLifecycleService {
       }
       const pending = await this.taskGitWorkspaces.pendingWithdrawal({ projectRoot, taskId, operationId });
       const recovery = pending && guardId ? await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, {
-        repositoryRoot: projectRoot, guardId, proof, lease,
+        repositoryRoot: projectRoot, guardId, proof, operationId, lease,
       }) : null;
       if (pending) {
         await this.taskGitWorkspaces.withdrawResultOwned({
@@ -1622,7 +1729,7 @@ export class TaskLifecycleService {
       }
       const native = await this.taskGitWorkspaces.pendingNativeIntegrationOwned({ taskId, projectRoot, operationId, lease });
       if (!native) throw new Error("Native Test recovery has no original Git intent");
-      if (guardId) await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, { repositoryRoot: projectRoot, guardId, proof, lease });
+      if (guardId) await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, { repositoryRoot: projectRoot, guardId, proof, operationId, lease });
       else await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(current.id, { lease });
       return { result: await this.#updateWorkflowStatusWithLease({ taskId, status: "testing", operationId, projectRoot,
         operationEvidence: transition.evidence, initialNativeTestSource: verifyInitialNativeTest,
@@ -1649,6 +1756,7 @@ export class TaskLifecycleService {
       repositoryRoot: projectRoot,
       guardId,
       proof,
+      operationId,
       lease,
     }) : null;
     const result = await this.#updateWorkflowStatusWithLease({
@@ -2008,6 +2116,43 @@ export class TaskLifecycleService {
     });
   }
 
+  async #completeAbandonedReleaseService({ taskId, operationId, confirmCleanup, expectedCleanupToken, abandonedRelease, originalArguments }) {
+    requiredMethod(this.taskGitWorkspaces, "abandonedReleaseServiceEvidenceOwned");
+    requiredMethod(this.releasePreflight, "withAwaitTransition");
+    const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
+    if (outcome?.taskId === taskId && outcome.kind === "complete"
+        && outcome.result?.evidence?.releaseService?.mode === "abandoned_release_service"
+        && JSON.stringify(outcome.result.evidence.originalArguments) === JSON.stringify(originalArguments)) return outcome.result.result;
+    const workspaceId = this.#task(taskId).workspaceId;
+    // Same resource/order as release continuation and composition. This path only
+    // archives the service card; it neither schedules nor mutates the release.
+    return this.releasePreflight.withAwaitTransition(workspaceId, () => this.#withLock(taskId, async lease => {
+      const task = this.#task(taskId), resumed = this.taskBoard.lifecycleTransition?.(operationId), prior = resumed?.evidence;
+      if (task.status === "done" || !["new", "in_progress", "blocked"].includes(task.workflowStatus)) throw new Error("Abandoned release service must remain open outside Test/Await");
+      const read = () => this.taskGitWorkspaces.abandonedReleaseServiceEvidenceOwned({ source: task, input: abandonedRelease, lease });
+      const releaseService = await read();
+      const cleanup = { taskId, workspaces: [], gitReferences: [], dirty: false, unpublished: [], deleting: [],
+        preserving: releaseService.preserving, releaseService };
+      const preview = confirmation(task, "complete", cleanup);
+      preview.warning = "Archive this abandoned release service card only. FAILED and unknown effects remain unchanged; no publication or source deletion.";
+      if (confirmCleanup !== true) {
+        if (resumed) throw new Error("Closure already admitted; reconcile the original confirmed operation");
+        return preview;
+      }
+      if (expectedCleanupToken !== preview.cleanupToken) throw new Error("Abandoned release confirmation is stale");
+      if (resumed && (resumed.taskId !== taskId || resumed.kind !== "complete" || resumed.phase !== "cleanup"
+          || resumed.expectedRevision !== task.revision || JSON.stringify(prior?.releaseService) !== JSON.stringify(releaseService)
+          || JSON.stringify(prior?.originalArguments) !== JSON.stringify(originalArguments))) throw new Error("Original abandoned release closure differs");
+      const evidence = prior ?? { releaseService, cleanup, originalArguments };
+      await this.#assertOwned(lease);
+      if (!resumed) await this.#mutation(() => this.taskBoard.beginLifecycleTransition({ id: taskId, operationId,
+        kind: "complete", expectedRevision: task.revision, evidence }), operationId);
+      if (JSON.stringify(await read()) !== JSON.stringify(releaseService)) throw new Error("Abandoned release changed before archive");
+      await this.#assertOwned(lease);
+      return this.#mutation(() => this.taskBoard.finalizeCleanupTransition(operationId, { receiptEvidence: evidence }), operationId);
+    }));
+  }
+
   async #completePublishedDelivery({ taskId, operationId, confirmCleanup, expectedCleanupToken, publishedDelivery, originalArguments, operational = false, completedOperationRequestId = null }) {
     requiredMethod(this.taskGitWorkspaces, "publishedDeliveryPreviewOwned");
     const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
@@ -2093,18 +2238,207 @@ export class TaskLifecycleService {
     });
   }
 
+  async #completeManualDelivery({ taskId, operationId, confirmCleanup, expectedCleanupToken, manualDelivery, originalArguments, retainedRepositories, completedOperationRequestId }) {
+    requiredMethod(this.taskGitWorkspaces, "manualDeliveryCleanupPreviewOwned");
+    const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
+    if (outcome?.taskId === taskId && outcome.kind === "complete" && outcome.result?.evidence?.manualDelivery) return outcome.result.result;
+    return this.#withLock(taskId, async lease => {
+      const task = this.#task(taskId);
+      if (task.workflowStatus !== "done" && task.status !== "done") throw Error("Manual delivery completion requires workflow Done or an already closed archive");
+      const resumed = this.taskBoard.lifecycleTransition?.(operationId), prior = resumed?.evidence;
+      if (resumed && (resumed.taskId !== taskId || resumed.kind !== "complete" || resumed.phase !== "cleanup"
+          || resumed.expectedRevision !== task.revision
+          || JSON.stringify(prior?.originalArguments) !== JSON.stringify(originalArguments))) throw Error("Manual completion original changed");
+      let acceptedSource = null;
+      if (completedOperationRequestId) {
+        const completed = this.taskBoard.lifecycleOutcome(completedOperationRequestId);
+        acceptedSource = completed?.result?.evidence?.manualDelivery;
+        if (task.status !== "done" || completed?.taskId !== taskId || completed.kind !== "complete"
+            || acceptedSource?.taskId !== taskId || completed.result?.result?.status !== "done") {
+          throw Error("Historical manual cleanup requires its exact canonical completed outcome");
+        }
+      }
+      // A previously admitted preserve-only original keeps its original meaning.
+      // New cleanup is never retrofitted to that old confirmation.
+      const legacy = Boolean(prior && !prior.cleanup?.manualCleanup);
+      const operationProofs = confirmCleanup ? new Map() : null;
+      const read = () => legacy
+        ? this.taskGitWorkspaces.manualDeliveryPreviewOwned({ task, input: manualDelivery, lease, retainedRepositories, operationProofs })
+        : this.taskGitWorkspaces.manualDeliveryCleanupPreviewOwned({ task, input: manualDelivery, lease, retainedRepositories,
+          admitted: prior?.cleanup?.manualCleanup ?? null, acceptedSource, operationProofs });
+      const cleanup = await read(), retained = cleanup.manualCleanup?.source ?? cleanup;
+      const preview = confirmation(task, "complete", cleanup);
+      preview.warning = legacy
+        ? "Finish the original preserve-only confirmation; its branches, worktrees and local data remain preserved."
+        : "Remove only the listed verified published clean Task branches/worktrees, then close the card. Local data or later work blocks cleanup; history remains.";
+      if (!confirmCleanup) return preview;
+      if (expectedCleanupToken !== (prior?.confirmationToken ?? preview.cleanupToken)) throw new TaskCleanupConfirmationRejectedError(taskId, "complete");
+      if (originalArguments?.task_id !== taskId || originalArguments.request_id !== operationId
+          || originalArguments.completion_mode !== "manual_delivery" || !taskCleanupIsConfirmed(originalArguments)) {
+        throw Error("Manual completion requires its exact original business arguments");
+      }
+      if (legacy && JSON.stringify(prior.manualDelivery) !== JSON.stringify(retained)) throw Error("Manual completion original changed");
+      if (prior?.cleanup) {
+        const before = prior.cleanup, pin = r => JSON.stringify({ ...r, branchHeadCommit: null });
+        if (cleanup.workspaces.some(w => !before.workspaces.some(p => JSON.stringify(w) === JSON.stringify(p)))
+            || cleanup.deleting.some(d => !before.deleting.some(p => JSON.stringify(d) === JSON.stringify(p)))
+            || [...cleanup.gitReferences, ...(cleanup.publishedCleanupReferences ?? [])].some(r =>
+              ![...before.gitReferences, ...(before.publishedCleanupReferences ?? [])].some(p => pin(r) === pin(p)))) {
+          throw Error("Remaining manual cleanup artifacts differ from the admitted original");
+        }
+      }
+      if (!legacy && (cleanup.dirty || cleanup.unpublished.length || cleanup.retainedIgnored.length)) {
+        throw Error("Manual cleanup blocked: unpublished or local data requires preservation by its artifact owner");
+      }
+      if (JSON.stringify(await read()) !== JSON.stringify(cleanup)) throw Error("Manual delivery or retained artifacts changed before closure");
+      await this.#assertOwned(lease);
+      const evidence = prior ?? { manualDelivery: retained, cleanup, confirmationToken: preview.cleanupToken, originalArguments };
+      if (!resumed) await this.#mutation(() => this.taskBoard.beginLifecycleTransition({
+        id: taskId, operationId, kind: "complete", expectedRevision: task.revision, evidence,
+      }), operationId);
+      // Preserve the admitted cleanup phase on partial Git or SQL failure.
+      // Existing addressed reconciliation continues only this original intent.
+      if (!legacy) await this.taskGitWorkspaces.cleanupOwned(taskId, { lease, allowDirty: false, requirePublished: true,
+        gitReferences: task.gitReferences, expectedPreview: cleanup, manualCleanup: cleanup.manualCleanup });
+      await this.#assertOwned(lease);
+      return this.#mutation(() => this.taskBoard.finalizeCleanupTransition(operationId, {
+        receiptEvidence: evidence, preserveCompletedTask: task.status === "done",
+      }), operationId);
+    });
+  }
+
+  async #archiveTask({ taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, originalArguments }) {
+    const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
+    if (outcome?.taskId === taskId && outcome.kind === "complete" && outcome.result?.evidence?.archive
+        && JSON.stringify(outcome.result.evidence.originalArguments) === JSON.stringify(originalArguments)) {
+      return outcome.result.result.confirmationRequired ? outcome.result.result
+        : { ...outcome.result.result, archive: { remainingArtifacts: outcome.result.evidence.remainingArtifacts }, cleanupToken: expectedCleanupToken };
+    }
+    return this.#withLock(taskId, async lease => {
+      const task = this.#task(taskId);
+      const transition = this.taskBoard.lifecycleTransition?.(operationId);
+      const admitted = transition?.evidence;
+      if (transition && (transition.taskId !== taskId || transition.kind !== "complete" || transition.phase !== "cleanup"
+          || transition.expectedRevision !== task.revision || admitted?.archive !== true
+          || JSON.stringify(admitted.originalArguments) !== JSON.stringify(originalArguments))) {
+        throw new Error("Original Task archive authority changed");
+      }
+      const read = async (retain) => {
+        const plan = await this.taskGitWorkspaces.archiveCleanupPreview(task, {
+          retainArtifacts: retain, registeredProjectRoot: this.#projectRoot(task),
+        });
+        return { ...plan, confirmation: confirmation(task, "complete", {
+          ...(plan.cleanup ?? {}), archive: true, retainArtifacts: retain,
+          remainingArtifacts: plan.remainingArtifacts,
+        }) };
+      };
+      // Once cleanup was admitted, an interrupted owner may only observe it.
+      // A new explicit confirmation is needed before closing with leftovers.
+      const plan = await read(retainArtifacts || Boolean(transition));
+      if (!confirmCleanup) {
+        if (Buffer.byteLength(JSON.stringify(plan.confirmation.preview)) > 48 * 1024) {
+          await this.#assertOwned(lease);
+          await this.#mutation(() => this.taskBoard.recordArchivePreview(task.id, operationId, plan.confirmation,
+            { archive: true, originalArguments }), operationId);
+        }
+        return plan.confirmation;
+      }
+      if (!transition && expectedCleanupToken !== plan.confirmation.cleanupToken) {
+        throw new TaskCleanupConfirmationRejectedError(task.id, "complete");
+      }
+      const evidence = admitted ?? { archive: true, originalArguments, cleanup: plan.cleanup,
+        remainingArtifacts: plan.remainingArtifacts };
+      if (!transition) {
+        await this.#assertOwned(lease);
+        await this.#mutation(() => this.taskBoard.beginLifecycleTransition({
+          id: task.id, operationId, kind: "complete", expectedRevision: task.revision, evidence,
+        }), operationId);
+      }
+      let current = plan;
+      if (plan.cleanup) {
+        try {
+          await this.taskGitWorkspaces.cleanupOwned(task.id, { lease, allowDirty: false, requirePublished: true,
+            gitReferences: task.gitReferences, squashAbsorbedBy: task.squashAbsorbedBy,
+            archiveTaskNumber: task.taskNumber ?? "", expectedPreview: plan.cleanup });
+        } catch {
+          await this.#assertOwned(lease);
+        }
+        current = await read(true);
+      }
+      await this.#assertOwned(lease);
+      const remainingArtifacts = current.remainingArtifacts;
+      const approved = !remainingArtifacts.length || (!plan.cleanup && (!transition
+        || JSON.stringify(remainingArtifacts) === JSON.stringify(evidence.remainingArtifacts)));
+      const result = await this.#mutation(() => this.taskBoard.finalizeCleanupTransition(operationId, {
+        preserveCompletedTask: task.status === "done",
+        archiveConfirmation: approved ? null : current.confirmation,
+        receiptEvidence: { ...evidence, remainingArtifacts },
+      }), operationId);
+      return approved ? { ...result, archive: { remainingArtifacts }, cleanupToken: expectedCleanupToken } : result;
+    });
+  }
+
+  async #closeTask({ taskId, operationId, originalArguments }) {
+    return this.#withLock(taskId, async lease => {
+      const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
+      if (outcome?.taskId === taskId && outcome.kind === "complete" && outcome.result.evidence?.directClose) {
+        return outcome.result.result;
+      }
+      const task = this.#task(taskId);
+      const transition = this.taskBoard.lifecycleTransition?.(operationId);
+      let evidence = transition?.evidence;
+      if (transition) {
+        if (transition.taskId !== task.id || transition.kind !== "complete" || transition.phase !== "cleanup"
+            || transition.expectedRevision !== task.revision || evidence?.directClose !== true
+            || !Array.isArray(evidence.targets?.repositories)
+            || JSON.stringify(evidence.originalArguments) !== JSON.stringify(originalArguments)) {
+          throw Error("Original Task close intent changed");
+        }
+      } else {
+        const targets = await this.taskGitWorkspaces.planCloseArtifactsOwned(task, {
+          registeredProjectRoot: this.#projectRoot(task), lease,
+        });
+        evidence = { directClose: true, originalArguments, targets };
+        await this.#assertOwned(lease);
+        await this.#mutation(() => this.taskBoard.beginLifecycleTransition({
+          id: task.id, operationId, kind: "complete", expectedRevision: task.revision, evidence,
+        }), operationId);
+      }
+      const removed = await this.taskGitWorkspaces.removeClosedTaskArtifactsOwned(task, {
+        targets: evidence.targets, lease,
+      });
+      await this.#assertOwned(lease);
+      return this.#mutation(() => this.taskBoard.finalizeCleanupTransition(operationId, {
+        preserveCompletedTask: true, receiptEvidence: { ...evidence, removed },
+      }), operationId);
+    });
+  }
+
   async complete({
-    taskId, operationId, confirmCleanup = false, expectedCleanupToken = null,
-    absorbedIntoTaskId = null, absorptionMode = null, completionMode = null, publishedDelivery = null, originalArguments = null, completedOperationRequestId = null,
+    taskId, operationId, confirmCleanup = false, expectedCleanupToken = null, retainArtifacts = false,
+    absorbedIntoTaskId = null, absorptionMode = null, completionMode = null, publishedDelivery = null, manualDelivery = null, retainedRepositories = [], originalArguments = null, completedOperationRequestId = null,
+    abandonedRelease = null,
   } = {}) {
-    if (completionMode != null && !["published_release_service", "published_delivery", "operational"].includes(completionMode)) {
+    if (completionMode != null && !["close", "published_release_service", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"].includes(completionMode)) {
       throw new Error("Unsupported Task completion mode");
     }
     if (completionMode && (absorptionMode || absorbedIntoTaskId)) {
       throw new Error("Release service completion cannot absorb another Task");
     }
     if (publishedDelivery && completionMode !== "published_delivery") throw Error("Direct publication evidence requires its explicit completion mode");
-    if (completedOperationRequestId && completionMode !== "operational") throw Error("Historical completion proof requires operational cleanup mode");
+    if (manualDelivery && completionMode !== "manual_delivery") throw Error("Manual delivery requires its explicit completion mode");
+    if (retainedRepositories.length && completionMode !== "manual_delivery") throw Error("Repository retention pins require manual delivery mode");
+    if (completedOperationRequestId && !["operational", "manual_delivery"].includes(completionMode)) throw Error("Historical completion proof requires operational or manual cleanup mode");
+    if (retainArtifacts && completionMode !== "archive") throw Error("Artifact retention requires archive mode");
+    if (abandonedRelease && completionMode !== "abandoned_release_service") throw Error("Abandoned release proof requires its explicit completion mode");
+    if (completionMode === "abandoned_release_service") return this.#completeAbandonedReleaseService({ taskId, operationId,
+      confirmCleanup, expectedCleanupToken, abandonedRelease, originalArguments });
+    if (completionMode === "close") return this.#closeTask({ taskId, operationId, originalArguments });
+    if (completionMode === "archive") return this.#archiveTask({
+      taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, originalArguments,
+    });
+    if (completionMode === "manual_delivery") return this.#completeManualDelivery({ taskId, operationId,
+      confirmCleanup, expectedCleanupToken, manualDelivery, originalArguments, retainedRepositories, completedOperationRequestId });
     if (["published_delivery", "operational"].includes(completionMode)) return this.#completePublishedDelivery({ taskId, operationId,
       confirmCleanup, expectedCleanupToken, publishedDelivery, originalArguments, operational: completionMode === "operational", completedOperationRequestId });
     if (completionMode === "published_release_service") return this.#completePublishedReleaseService({

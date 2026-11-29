@@ -30,12 +30,12 @@ terminal.
 
 - Terminal status, final content, usage identity and last-message identity are
   committed before ordinary provider completion releases admission or queue ownership.
-  The administrative local-only reboot disposition below is not provider completion.
+  The administrative local-only disposition below is not provider completion.
 - Ordinary Claude turns remain background work on Windows: starting a turn or
   any console descendant must not expose a console window or steal foreground
-  focus. The durable worker survives an Agent Hub restart, retains redirected
-  file output and stream input, and cancellation still owns its complete process
-  tree.
+  focus. Redirected file output and provider process evidence remain retained.
+  A new Hub does not reattach the previous worker; current-process cancellation
+  still owns its exact complete process tree.
 - The post-turn reservation is acquired before admission release. Once the
   terminal is durable, admission completion starts reserved post-turn
   maintenance independently of outbox delivery. A stalled delivery cannot hold
@@ -54,40 +54,41 @@ terminal.
   successful empty answer. Exact-turn, tail and historical readers retain the
   same outcome. A promptless `task_started`, a missing active-turn projection,
   an App Server `interrupted` status, a lost connection and rollout age are not
-  terminal evidence. Observer and restart recovery keep the exact run and its
-  admission lane until an exact terminal event, the narrowly proven current
-  recovery interruption below, or the local-only reboot disposition is committed; a late terminal
-  releases that lane once. Current context maintenance does not generate a user
-  turn. The retired probe is a bounded historical exception identified only by
-  its generated reserved `client_id`, never by prompt or response text (ADR-0073).
-- Restart recovery may establish a new interrupted outcome for an exact managed
-  accepted run through the existing cancellation owner (ADR-0125, ADR-HUB-392).
-  A fresh idle provider Thread with that exact interrupted turn is only eligibility.
-  An exact retained `inProgress` turn is also eligible only with positive Hub
-  ownership and an accepted/observed provider-start bound to the same turn: fresh
-  provider/native inactivity, definite rejection of the original exact interrupt,
-  a second fresh inactivity check and unchanged ownership are required. Missing
-  or failed snapshot/terminal persistence keeps admission. This does not infer a
-  historical success, rewrite the rollout, replay the old prompt or authorize a
-  different run. Terminal persistence still precedes admission release.
-- Ordinary managed UNKNOWN observation re-enters that same recovery owner at its
-  existing cadence. Inconclusive/live prechecks cannot cache a negative recovery
-  result forever. Concurrent checks share one attempt; an accepted or ambiguous
-  interrupt remains fenced and cannot be repeated by polling. Its ACK is not a
-  terminal. Another live turn or external owner in the same Thread keeps the
-  original blocked; mailbox read/cancellation cannot establish provider terminal.
-- The canonical managed lifecycle may durably retire only an old local Codex Hub
-  execution after trusted later system boot and exact canonical saved-run provenance
-  (run, command, Thread, turn and captured admission/request/acceptance times).
-  This administrative record is stored separately from provider terminals within
-  the existing lifecycle store/mutation owner. It preserves providerStart, UNKNOWN,
-  raw history and accepted input; it never creates a terminal/outbox or post-turn
-  maintenance. Durable write precedes removal of only local admission ownership.
-  Exact old run/turn lookup and retained runtime snapshot survive for later real
-  provider evidence. New starts/steers still cross fresh current/external guards.
-  Missing/ambiguous proof, same boot, foreign/new identity, registry replacement
-  and failed persistence retain the fence. PID absence/reuse never authorizes
-  retirement or interruption. See ADR-HUB-392.
+  terminal evidence. Current-process observation retains exact identity until
+  ordinary provider completion or explicit cancellation. Restart never restores
+  an old user run as current execution (ADR-HUB-476).
+  Current context maintenance does not generate a user turn. The retired probe
+  is a bounded historical exception identified only by its generated reserved
+  `client_id`, never by prompt or response text (ADR-0073).
+- Automatic old-user-turn recovery is removed: there is no startup recovery
+  stage, provider recovery port, reconnect replay, old-run preparation, completion
+  lookup or retry through the observer. A failed old Thread read cannot hold Ready
+  or new input because no such read is performed for local execution recovery.
+- Canonical runtime restoration records each previous local execution's exact
+  local disposition in the existing lifecycle store before registering it as
+  retained-only. This covers accepted, pre-ACK, legacy and observer records for
+  both providers. The local admission owner is gone; the provider outcome remains
+  unchanged/unknown. No terminal/outbox, raw history rewrite, prompt replay,
+  worker reattachment, native interruption or post-turn maintenance is fabricated.
+  Provider-independent history/context reads remain separate operations.
+- The disposition binds the canonical saved run/provider/Thread/turn/command/
+  Stream identity, including explicit absent legacy fields. A current-process
+  run is not restored custody and cannot be released by that proof. A changed
+  record or failed durable write refuses the local transition. Startup fails
+  explicitly on disposition persistence failure rather than overwriting saved
+  state with empty defaults. Historical later-system-boot dispositions retain
+  their existing interpretation.
+  The saved local disposition preserves its full original custody identity across
+  late acceptance telemetry and subsequent snapshots; mutable provider acceptance
+  times do not replace it. All run/provider/Thread/turn/command/Stream/start bindings
+  still match and the canonical lifecycle store verifies the complete original key.
+- Retained old records survive subsequent snapshots/cold starts and cannot
+  reacquire the active registry index. Late exact provider events may contribute
+  genuine terminal evidence through the existing terminal owner; they cannot
+  adopt a newer input or reserve old maintenance over it. Automatic selection
+  watchers no longer adopt independently running external work. A new explicit
+  input keeps ordinary fresh external-activity/ownership checks and its original
+  receipt, queue and attachment identities.
   A generic completion call cannot settle a locally retired UNKNOWN. Only an
   exact durable terminal with the original provider/Thread/turn/run identity
   and committed terminal revision may finalize it. Late nonterminal events keep
@@ -200,9 +201,12 @@ terminal.
   Shared journal input keeps the original page order. After the flush, individual
   persistence fences are admitted together through the existing state owner so
   it can coalesce snapshots; each ACK still waits for its covered durable save.
-  The next batch starts only after every admitted delivery has settled. Startup
-  awaits that same recovery drain before readiness; it neither skips pending
-  projections nor increases the replacement readiness deadline.
+  The next batch starts only after every admitted delivery has settled.
+  Startup reconciles outstanding command intents before Ready. History, journal,
+  usage and Telegram recovery start after Ready. Writing repaired history leaves
+  the outbox pending until its durable readback and ACK. A verified
+  terminal completion date retains its revision in chat history across restart
+  while the journal catches up.
 - The durable terminal outbox is the sole retry owner for terminal projection.
   A projection revision is acknowledged only after canonical readback confirms
   its exact journal record, matching immutable accounting fields in the
@@ -212,6 +216,38 @@ terminal.
   An already-complete projection is acknowledged without rewriting richer
   display metadata or account attribution. Projection-only recovery never
   repeats the provider turn, command trace or Telegram delivery.
+  An older terminal payload can omit the completion time or carry no reported
+  usage. If the preceding exact terminal revision has a completion time for the
+  same identity and status within the recorded time bounds, recovery uses that
+  time to correct the journal, turn index and usage fact before ACK. Otherwise it
+  can retain the valid time already stored for the exact journal turn. Both
+  paths preserve independently reported journal usage. The managed history and
+  completed answer list use the same proven time without changing retained raw
+  terminal evidence. The index and usage fact
+  must match the journal record. Explicit image counts and accounting
+  estimates must also be covered according to the same normalization and merge
+  rules used for a journal write. Recovery persists the exact terminal
+  history and checks its current revision before saving and acknowledging the
+  outbox. Terminal payloads retain their original time and usage evidence.
+- Ordinary Codex terminal revisions retain the completion time of the same
+  exact provider, thread and turn, including when the in-memory completion is
+  gone. Recovery of an older outbox revision with a missing time reads the
+  latest valid prior revision of that identity, then exact provider terminal
+  telemetry. A verified later status correction still owns its own time.
+  Observation, retry and commit clocks are separate from completion time.
+- The configured `TurnEndDeliveryService.recoverJournalCompletion` supports a
+  read-only preview and an explicit addressable apply for a legacy Codex
+  terminal revision with missing time. The caller pins the current terminal
+  revision and the exact erroneous journal timestamp. The standalone
+  `turn-completion-recovery.mjs` command supports only read-only preview.
+  Apply uses the configured owner through `recoverCompletionFromDatabase`.
+  A turn-local interprocess lock protects the pinned revision through mutation
+  and readback. Writers changing a legacy revision with a missing timestamp
+  share the lock, and ordinary valid first or repeat commits keep their existing
+  SQLite path. The journal owner preserves the original timestamp and updates the same
+  local usage fact and rebuilds the affected day indexes. Retries can finish
+  the projection after an interrupted apply. The operation does not reopen
+  the outbox or replay provider, history, command or Telegram effects.
 - Transient SQLite busy/locked and journal-revision conflicts receive one
   runtime-scoped, bounded single-flight retry with capped backoff. Conflict
   recovery re-reads the exact projection before another write. A retry of an
