@@ -37,10 +37,19 @@ test("backup original discovery pages are read-only under a live SQLite writer r
     const first = store.listPackageBackupOriginsReadonly({ limit: 1000 });
     assert.equal(first.items.length, 32); assert.equal(first.done, false);
     assert.equal(first.items[0].operationId, "backup-00");
+    const cooperative = store.listPackageBackupOriginsReadonly({ cooperative: true });
+    assert.deepEqual(cooperative.items, first.items.slice(0, 4));
+    assert.equal(cooperative.cursor, "backup-03");
+    assert.equal(cooperative.done, false);
     const last = store.listPackageBackupOriginsReadonly({ after: first.cursor });
     assert.equal(last.items.length, 3); assert.equal(last.done, true);
     assert.equal(store.latestStorageArtifactReadonly("runtime-update-backup", "backup-00"), null);
   } finally { writer.exec("ROLLBACK"); writer.close(); }
+  const legacy = new DatabaseSync(path.join(directory, "runtime.sqlite"));
+  try { legacy.exec("DROP INDEX maintenance_operations_backup_origin_idx"); }
+  finally { legacy.close(); }
+  assert.deepEqual(store.listPackageBackupOriginsReadonly({ cooperative: true }),
+    store.listPackageBackupOriginsReadonly());
 });
 
 test("indexed backup discovery preserves legacy cursor, invalid rows and installer evidence", async (t) => {
