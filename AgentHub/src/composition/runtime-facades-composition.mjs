@@ -106,8 +106,8 @@ export function createRuntimeFacadesComposition({
     auditClaudeTranscriptSnapshots(snapshots) {
       return claudeTranscriptAudit.audit(snapshots);
     },
-    finalizeTaskCatalog(mergedEntries) {
-      return taskCatalogFinalization.finalize(mergedEntries);
+    finalizeTaskCatalog(mergedEntries, context) {
+      return taskCatalogFinalization.finalize(mergedEntries, context);
     },
     refreshTaskCatalog({ force = false } = {}) {
       return taskCatalogService.refresh({ force });

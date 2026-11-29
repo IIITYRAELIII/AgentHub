@@ -397,6 +397,7 @@ export async function createProviderApplicationComposition({
   });
   const taskCatalogFinalization = createTaskCatalogFinalizationComposition({
     projects,
+    commandTrace: commandTraceService,
     titleReconcileIntervalMs: taskTitleReconcileIntervalMs,
     journalDatabaseFile,
     projectionProjectRoots: globalWorkLogProjectRoots,
@@ -527,6 +528,7 @@ export async function createProviderApplicationComposition({
     taskCatalogCacheMs,
     runProject: taskServices.runProject,
     finalizeTaskCatalog: api.finalizeTaskCatalog,
+    reconcileTaskCatalogTitles: taskCatalogFinalization.reconcileTitles,
     findProject,
     saveState: api.saveState,
     ...providerOperations,

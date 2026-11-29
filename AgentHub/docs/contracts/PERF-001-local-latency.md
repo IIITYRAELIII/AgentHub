@@ -30,6 +30,20 @@ contain no record content, SQL values or paths and do not change retry bounds,
 transaction/CAS behavior or errors. These observations are not a latency fix or
 proof that an overlapping historical request held a particular SQLite lock.
 
+Provider catalog refresh saves and publishes its approved catalog revision
+before scheduling journal title reconciliation. The background owner keeps
+one active reconciliation and the latest published catalog. A failed derived
+write stays eligible on the next catalog refresh. Cold workers reconstruct from
+SQLite. Within a worker lifetime, previously checked titles read only the
+journal revision delta. Changed titles retain exact task seeks, and a write
+still uses the journal owner's mutation grant and SQLite revision CAS.
+A CAS conflict releases that grant before the bounded reread and takes a new
+grant only if the reread finds a write to commit.
+One catalog refresh ID relates the durable save, in-memory publication,
+reconciliation queue and project spans to the worker round trip, mutation
+grant wait, metadata reads, SQLite and journal projection. The publication
+span records server visibility, not a browser paint.
+
 Workflow enum validation records a bounded original-ID input phase before the
 lifecycle owner. Deterministic historical malformed-original reconciliation
 separates validation, execution-retirement checks and receipt settlement through

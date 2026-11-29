@@ -45,14 +45,19 @@ async function assertContourTargetIdentity() {
   return current;
 }
 
-async function synchronizeTaskTitles(payload, measurements = {}) {
+// An unchanged title only needs journal rows changed after its last successful
+// pass. A cold worker reconstructs the checkpoint from the existing SQLite owner.
+const checkedTaskTitlesByProject = new Map();
+
+async function synchronizeTaskTitles(payload, measurements = {}, acquireMutation) {
   const startedAt = performance.now();
   const phases = Object.assign(measurements, { metadataReadMs: 0, recordReadMs: 0, normalizeMs: 0, commitMs: 0,
     workerProcessId: process.pid, workerThreadId: threadId, sqlWriteAttempts: 0,
     sqlRowPreparationMs: 0, sqlBeginMs: 0, sqlTransactionMs: 0, sqlTransactionCount: 0,
     sqlFirstLockAtMs: 0, sqlFirstReleaseAtMs: 0, sqlLastLockAtMs: 0, sqlLastReleaseAtMs: 0, sqlUnreleasedTransactions: 0,
     sqlQueueWaitMs: 0, sqlExecutionMs: 0, sqlRetries: 0, sqlExhausted: 0,
-    sqlBeginRefused: 0, sqlRolledBack: 0, sqlCommitted: 0, sqlRollbackRefused: 0 });
+    sqlBeginRefused: 0, sqlRolledBack: 0, sqlCommitted: 0, sqlRollbackRefused: 0,
+    titleMetadataPointReads: 0, titleMetadataDeltaReads: 0, titleMetadataRows: 0, mutationOwnerWaitMs: 0 });
   const recordMutationTiming = sample => {
     phases.sqlWriteAttempts += 1;
     phases.sqlRowPreparationMs += sample.rowPreparationMs;
@@ -91,44 +96,61 @@ async function synchronizeTaskTitles(payload, measurements = {}) {
     return provider && threadId && taskTitle
       ? [`${provider}\0${threadId}`, { provider, threadId, taskTitle }] : null;
   }).filter(Boolean));
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const expectedRevision = await journalOperations.run(() => journal.currentRevision());
-    const source = await journal.projectionSource();
-    const covered = source && (!source.projectRoots.some(Boolean)
-      || source.projectRoots.some((root) => sameProjectRoot(root, payload.projectRoot)));
-    let projectionRequired = false;
-    const records = [];
-    for (const title of titles.values()) {
-      const metadataRows = await measure("metadataReadMs", () => journal.taskTitleMetadata(title));
-      for (const metadata of metadataRows) {
-        if (!sameProjectRoot(metadata.projectRoot, payload.projectRoot)) continue;
-        projectionRequired ||= !covered || metadata.changedRevision > source.revision;
-        if (metadata.taskTitle === title.taskTitle) continue;
-        const record = await measure("recordReadMs", () => journal.getRecord(metadata));
-        if (!record) continue;
-        const key = `${record.provider}\0${record.threadId}\0${record.turnId}`;
-        const normalized = await measure("normalizeMs", () => normalizePersistedWorkLog({ version: 9, turns: { [key]: record } }, {
-          defaultProjectRoot: payload.defaultProjectRoot,
-        }));
-        if (!normalized.ledger.turns[key]) continue;
-        records.push({ ...record, taskTitle: title.taskTitle });
+  const expectedRevision = await journalOperations.run(() => journal.currentRevision());
+  const source = await journal.projectionSource();
+  const covered = source && (!source.projectRoots.some(Boolean)
+    || source.projectRoots.some((root) => sameProjectRoot(root, payload.projectRoot)));
+  let previous = checkedTaskTitlesByProject.get(payload.projectRoot);
+  if (previous && (previous.revision > expectedRevision
+    || [...previous.titles.keys()].some(key => !titles.has(key)))) previous = null;
+  let latestRelevantRevision = previous?.latestRelevantRevision ?? null;
+  const records = [];
+  const accountForMetadata = async (title, metadata) => {
+    if (!sameProjectRoot(metadata.projectRoot, payload.projectRoot)) return;
+    latestRelevantRevision = Math.max(latestRelevantRevision ?? 0, metadata.changedRevision);
+    if (metadata.taskTitle === title.taskTitle) return;
+    const record = await measure("recordReadMs", () => journal.getRecord(metadata));
+    if (!record) return;
+    const key = `${record.provider}\0${record.threadId}\0${record.turnId}`;
+    const normalized = await measure("normalizeMs", () => normalizePersistedWorkLog({ version: 9, turns: { [key]: record } }, {
+      defaultProjectRoot: payload.defaultProjectRoot,
+    }));
+    if (normalized.ledger.turns[key]) records.push({ ...record, taskTitle: title.taskTitle });
+  };
+  for (const [key, title] of titles) {
+    if (previous?.titles.get(key)?.taskTitle === title.taskTitle) continue;
+    phases.titleMetadataPointReads += 1;
+    const rows = await measure("metadataReadMs", () => journal.taskTitleMetadata(title));
+    phases.titleMetadataRows += rows.length;
+    for (const metadata of rows) await accountForMetadata(title, metadata);
+  }
+  if (previous && previous.revision < expectedRevision) {
+    phases.titleMetadataDeltaReads += 1;
+    const delta = await measure("metadataReadMs",
+      () => journal.taskTitleMetadataSince(previous.revision, expectedRevision));
+    phases.titleMetadataRows += delta.length;
+    for (const metadata of delta) {
+      const key = `${metadata.provider}\0${metadata.taskThreadId}`;
+      const title = titles.get(key);
+      if (title && previous.titles.get(key)?.taskTitle === title.taskTitle) {
+        await accountForMetadata(title, metadata);
       }
     }
-    try {
-      const result = records.length
-        ? await measure("commitMs", () => journalOperations.run(() => journal.upsertRecords(records,
-          { expectedRevision, recordMutationTiming }), { recordMutationTiming: recordQueueTiming }))
-        : { revision: expectedRevision };
-      return {
-        updated: records.length, revision: result.revision,
-        projectionRequired: records.length > 0 || projectionRequired,
-        ...phases,
-        workerThreadId: threadId, durationMs: performance.now() - startedAt,
-      };
-    } catch (error) {
-      if (error.code !== "JOURNAL_REVISION_CONFLICT" || attempt === 1) throw error;
-    }
   }
+  if (records.length && acquireMutation) await measure("mutationOwnerWaitMs", acquireMutation);
+  const result = records.length
+    ? await measure("commitMs", () => journalOperations.run(() => journal.upsertRecords(records,
+      { expectedRevision, recordMutationTiming }), { recordMutationTiming: recordQueueTiming }))
+    : { revision: expectedRevision };
+  if (records.length) latestRelevantRevision = result.revision;
+  checkedTaskTitlesByProject.set(payload.projectRoot, { titles, revision: result.revision, latestRelevantRevision });
+  return {
+    updated: records.length, revision: result.revision,
+    projectionRequired: records.length > 0
+      || (latestRelevantRevision !== null && (!covered || latestRelevantRevision > source.revision)),
+    ...phases,
+    workerThreadId: threadId, durationMs: performance.now() - startedAt,
+  };
 }
 
 async function projectJournal(payload, id) {
@@ -460,20 +482,24 @@ async function handle(message) {
       return { ...result, candidateCount: result.candidates.length, workerThreadId: threadId,
         queueWaitMs: message.queueWaitMs };
     }
-    case "synchronize-turn-metadata":
     case "synchronize-task-titles": {
+      message.measurements = { queueWaitMs: message.queueWaitMs };
+      const acquireMutation = message.payload.serializeMutation ? () => new Promise((resolve, reject) => {
+        mutationRequests.set(message.id, { resolve, reject });
+        parentPort.postMessage({ id: message.id, type: "journal-mutation" });
+      }) : null;
+      return { ...await synchronizeTaskTitles(message.payload, message.measurements, acquireMutation),
+        queueWaitMs: message.queueWaitMs };
+    }
+    case "synchronize-turn-metadata": {
       if (message.payload.serializeMutation) {
         await new Promise((resolve, reject) => {
           mutationRequests.set(message.id, { resolve, reject });
           parentPort.postMessage({ id: message.id, type: "journal-mutation" });
         });
       }
-      if (message.type === "synchronize-turn-metadata") {
-        const result = await synchronizeTurnMetadata(journal, journalOperations, message.payload);
-        return { ...result, workerThreadId: threadId, queueWaitMs: message.queueWaitMs };
-      }
-      message.measurements = { queueWaitMs: message.queueWaitMs };
-      return { ...await synchronizeTaskTitles(message.payload, message.measurements), queueWaitMs: message.queueWaitMs };
+      const result = await synchronizeTurnMetadata(journal, journalOperations, message.payload);
+      return { ...result, workerThreadId: threadId, queueWaitMs: message.queueWaitMs };
     }
     case "usage-sync-snapshot": return usageSyncSnapshot(message.payload);
     case "usage-sync-state": return store.usageSyncState();
