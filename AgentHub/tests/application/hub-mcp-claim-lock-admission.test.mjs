@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { chmodSync, writeFileSync } from "node:fs";
 import { completionPersistenceFailure } from "../helpers/mcp-completion-persistence.fixture.mjs";
 import { spawn, execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm, access, lstat, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, access, lstat, readFile, cp, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,11 +16,12 @@ import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/work
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { prepareTaskWorktreeDependencies } from "../../src/infrastructure/filesystem/task-worktree-dependencies.mjs";
+import { withTaskOperationTiming } from "../../src/infrastructure/process/task-operation-timing.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { TaskClaimLockAdmissionError } from "../../src/domain/task-board-task.mjs";
 
 const execute = promisify(execFile);
-async function fixture(t, { dependencies = false } = {}) {
+async function fixture(t, { dependencies = false, dependencyPackage = null } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "claim-lock-"));
   const repo = path.join(root, "repo"), dataDir = path.join(root, "data");
   await mkdir(repo);
@@ -27,8 +29,14 @@ async function fixture(t, { dependencies = false } = {}) {
   await git("init", "--initial-branch=main");
   await writeFile(path.join(repo, "source.txt"), "untouched\n");
   if (dependencies) {
-    await writeFile(path.join(repo, "package.json"), JSON.stringify({ name: "fixture", version: "1.0.0" }));
-    await writeFile(path.join(repo, "package-lock.json"), JSON.stringify({ name: "fixture", version: "1.0.0", lockfileVersion: 3, packages: {} }));
+    const manifest = { name: "fixture", version: "1.0.0" };
+    const packages = {};
+    if (dependencyPackage) {
+      manifest.dependencies = { [dependencyPackage.name]: dependencyPackage.version };
+      packages[`node_modules/${dependencyPackage.name}`] = { version: dependencyPackage.version };
+    }
+    await writeFile(path.join(repo, "package.json"), JSON.stringify(manifest));
+    await writeFile(path.join(repo, "package-lock.json"), JSON.stringify({ name: "fixture", version: "1.0.0", lockfileVersion: 3, packages }));
   }
   await git("add", ".");
   await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "main");
@@ -98,7 +106,8 @@ async function holdRepository(f, target = path.join(f.dataDir, "locks", `task-gi
 }
 
 test("a stopped Claim's exact owner seals and reuses its retained input without another npm", { timeout: 45000 }, async t => {
-  const f = await fixture(t, { dependencies: true });
+  const dependencyPackage = { name: "recovery-fixture", version: "1.0.0" };
+  const f = await fixture(t, { dependencies: true, dependencyPackage });
   let installed = 0, retained, reachedMarker;
   const markerWritten = new Promise(resolve => { reachedMarker = resolve; });
   const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -107,8 +116,11 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
     runNpm: async (_args, { cwd }) => {
       installed++;
       assert.equal(installed, 1);
-      await mkdir(path.join(cwd, "node_modules"));
-      await writeFile(path.join(cwd, "node_modules/.package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+      const dependencyRoot = path.join(cwd, "node_modules", dependencyPackage.name);
+      await mkdir(dependencyRoot, { recursive: true });
+      await writeFile(path.join(dependencyRoot, "package.json"), JSON.stringify(dependencyPackage));
+      const lock = JSON.parse(await readFile(path.join(cwd, "package-lock.json"), "utf8"));
+      await writeFile(path.join(cwd, "node_modules/.package-lock.json"), JSON.stringify(lock));
     },
     sharedDependencies: (fingerprint, operation) => opts.sharedDependencies(fingerprint, input => {
       if (opts.recovery || retained) return operation(input);
@@ -162,6 +174,57 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   await assert.rejects(recover({ ...request, request_id: "changed-installed-lock" }), /installation evidence differs/u);
   await assert.rejects(access(proofFile), { code: "ENOENT" });
   await writeFile(nestedLock, nestedLockBytes);
+
+  for (const trigger of ["start", "end"]) {
+    let changed = false;
+    const changedBytes = Buffer.from("different from the installed npm success marker");
+    await assert.rejects(withTaskOperationTiming({
+      operationId: `late-lock-${trigger}`, taskId: f.prior.id,
+      record: event => {
+        if (!changed && event.stage === "dependency-inventory" && event.phase === trigger) {
+          chmodSync(nestedLock, 0o644);
+          writeFileSync(nestedLock, changedBytes);
+          changed = true;
+        }
+      },
+    }, () => recover({ ...request, request_id: `late-lock-${trigger}` })), /before publication|installation evidence differs/u);
+    assert.ok(changed);
+    assert.deepEqual(await readFile(nestedLock), changedBytes);
+    await assert.rejects(access(proofFile), { code: "ENOENT" });
+    chmodSync(nestedLock, 0o644);
+    await writeFile(nestedLock, nestedLockBytes);
+  }
+
+  const packageManifest = path.join(retained.root, "node_modules", dependencyPackage.name, "package.json");
+  let graphReads = 0;
+  const changedManifest = JSON.stringify({ ...dependencyPackage, description: "changed during the final graph read" });
+  await assert.rejects(withTaskOperationTiming({
+    operationId: "late-graph", taskId: f.prior.id,
+    record: event => {
+      if (event.stage === "dependency-full-proof" && event.phase === "start" && ++graphReads === 2) {
+        chmodSync(packageManifest, 0o644);
+        writeFileSync(packageManifest, changedManifest);
+      }
+    },
+  }, () => recover({ ...request, request_id: "late-graph" })), /graph evidence differs from the dependency inventory/u);
+  assert.equal(graphReads, 2);
+  assert.equal(await readFile(packageManifest, "utf8"), changedManifest);
+  await assert.rejects(access(proofFile), { code: "ENOENT" });
+  await writeFile(packageManifest, JSON.stringify(dependencyPackage));
+
+  const backup = retained.root + "-pre-stop";
+  const stoppedAt = originalAfterStop.taskExecution.cancellation.stoppedAtMs;
+  await rename(retained.root, backup);
+  await cp(backup, retained.root, { recursive: true, preserveTimestamps: true });
+  assert.ok((await lstat(path.join(retained.root, "intent.json"))).birthtimeMs > stoppedAt);
+  const copiedMarker = await lstat(retained.marker);
+  assert.ok(copiedMarker.birthtimeMs > stoppedAt);
+  assert.ok(Math.floor(copiedMarker.mtimeMs) <= stoppedAt);
+  await assert.rejects(recover({ ...request, request_id: "late-copy" }), /recovery pins/u);
+  await assert.rejects(access(proofFile), { code: "ENOENT" });
+  await rm(retained.root, { recursive: true });
+  await rename(backup, retained.root);
+
   const complete = f.rawCatalog.completeMcpOperation.bind(f.rawCatalog);
   f.rawCatalog.completeMcpOperation = (id, ...args) => {
     if (id === request.request_id) throw new Error("recovery reply persistence lost");

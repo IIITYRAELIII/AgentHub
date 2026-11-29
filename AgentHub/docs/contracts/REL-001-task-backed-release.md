@@ -265,7 +265,10 @@ A retained shared input with an npm success marker and no published proof can
 be recovered explicitly after the addressed Claim has durably stopped. Under
 the Task, dependency and shared input leases, recovery confirms the project,
 runtime compatibility, intent, pinned marker, installed lock, package graph
-and bounded inventory. A successful recovery atomically publishes the proof
+and bounded inventory. The intent and marker must originate within the
+original Claim's lifetime. The final graph reads must match the lock and
+package metadata identities and hashes in the inventory before publication.
+A successful recovery atomically publishes the proof
 without starting npm or attaching to the Task. The usual subsequent ensure
 can use that proof. A different input, incompatible install or unresolved
 process guard refuses and preserves the retained slot.

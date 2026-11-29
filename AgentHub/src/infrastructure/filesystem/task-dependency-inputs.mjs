@@ -79,6 +79,7 @@ async function retainedInputEvidence(root, { fingerprint, manifestContent, lockf
   const { requestId, argumentsHash, createdAtMs, stoppedAtMs } = recovery.original;
   if (!Number.isSafeInteger(createdAtMs) || !Number.isSafeInteger(stoppedAtMs)
       || intent.entry.birthtimeMs < createdAtMs || marker.entry.birthtimeMs < intent.entry.birthtimeMs
+      || intent.entry.birthtimeMs > stoppedAtMs || marker.entry.birthtimeMs > stoppedAtMs
       || marker.entry.mtimeMs > stoppedAtMs || digest(marker.bytes) !== recovery.markerSha256
       || !intent.bytes.equals(Buffer.from(JSON.stringify({ fingerprint })))
       || !manifest.bytes.equals(manifestContent) || !lock.bytes.equals(lockfileContent)) {
@@ -345,6 +346,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       await exclusive(path.join(input, "package.json"), manifestContent);
       await exclusive(path.join(input, "package-lock.json"), lockfileContent);
     };
+    const recoverySignal = recovery && AbortSignal.any([lease?.signal, sharedLease.signal].filter(Boolean));
     const seal = async (input, evidence = null) => {
       await assertCurrent();
       const modules = path.join(input, "node_modules"), content = await inventory(modules, limits, payloads);
@@ -361,6 +363,11 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
         const observed = { ...computed, recoveredFrom: evidence.installed.recoveredFrom };
         if (!same(observed, evidence.installed)) throw fail("Retained dependency input identity changed");
         const recheck = async () => {
+          const currentContent = await inventory(modules, limits, payloads, recoverySignal);
+          if (!same(content, currentContent)) throw fail("Retained dependency input changed before publication");
+          // Bind the graph reader's lock and manifest bytes to the proof that
+          // is about to be published under the same owner.
+          await recovery.verifyInstallation(root, evidence.marker, sharedLease, content);
           const current = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
           if (!same(observed, current.installed)) throw fail("Retained dependency input identity changed");
           await assertCurrent();
@@ -385,7 +392,6 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       const inputSha256 = digest(bytes);
       // A new publication already proved its payload under this lease. A
       // continuation after a lost reply has to verify its published proof.
-      const recoverySignal = AbortSignal.any([lease?.signal, sharedLease.signal].filter(Boolean));
       recoverySignal.throwIfAborted();
       const contentMatches = publishedHash ? inputSha256 === publishedHash
         : same(content, await inventory(path.join(root, "node_modules"), limits, payloads, recoverySignal));
