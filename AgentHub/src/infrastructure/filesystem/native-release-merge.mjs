@@ -981,7 +981,7 @@ export async function prepareNativeGitObjects({ git: invokeGit, baseCommit, task
     throw error;
   });
   if (await localAttributes()
-      || await git(["config", "--name-only", "--get-regexp", "^merge[.].*[.]driver$"],
+      || await git(["config", "--name-only", "--get-regexp", "^(merge[.].*[.]driver|core[.]attributesfile)$"],
         { acceptableExitCodes: [1] })) return null;
   let head = prefix?.head ?? baseCommit;
   let tree = prefix?.tree;

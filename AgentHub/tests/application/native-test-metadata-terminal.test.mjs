@@ -61,7 +61,8 @@ test("original native Test metadata recovery is terminal-only, fenced and idempo
     assert.notEqual(await git(primary, "rev-parse", "dev"), head);
     await git(primary, "gc", "--prune=now");
     assert.equal(await git(primary, "rev-parse", head + "^{commit}"), head);
-    assert.equal(await git(primary, "for-each-ref", "--format=%(objectname)", "refs/agent-hub/test-prepared"), head);
+    assert.match(capture.preparedTargetRef, /^refs\/agent-hub\/test-prepared\//u);
+    assert.equal(await git(primary, "rev-parse", capture.preparedTargetRef), head);
     prunedBeforeCheckout = true;
   };
   const args = { request_id: operationId, status: "testing", task_id: task.id };

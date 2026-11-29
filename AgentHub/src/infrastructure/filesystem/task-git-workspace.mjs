@@ -4625,6 +4625,11 @@ export class TaskGitWorkspaceService {
       : JSON.parse(await readFile(path.join(root, "merge.json"), "utf8"));
     const repository = record.ordinaryGitObjects ? record.snapshot.repositoryRoot : path.join(root, "repository");
     const step = captured.merges?.[0];
+    if (record.preparedTargetRef !== undefined
+        && (!record.ordinaryGitObjects || record.target === record.before
+          || record.preparedTargetRef !== this.#preparedTestRef(record))) {
+      throw new Error("Native Test prepared target reference changed");
+    }
     if (!samePath(record.stageRoot, repository) || JSON.stringify(captured.identity) !== JSON.stringify(identity)
         || captured.next !== 1 || captured.head !== record.target || captured.conflict || captured.merging
         || captured.merges?.length !== 1 || step.taskId !== record.snapshot.taskId
@@ -4992,7 +4997,8 @@ export class TaskGitWorkspaceService {
             // Preserve the exact admitted commit before the durable journal is
             // written. The dev CAS transfers reachability in one transaction.
             if (record.target !== record.before) {
-              await git(["update-ref", this.#preparedTestRef(record), record.target], snapshot.repositoryRoot);
+              record.preparedTargetRef = this.#preparedTestRef(record);
+              await git(["update-ref", record.preparedTargetRef, record.target], snapshot.repositoryRoot);
             }
             record.ordinaryGitObjects = composition.merges;
           }
@@ -5028,9 +5034,9 @@ export class TaskGitWorkspaceService {
         await sourceFence();
         if (ref !== record.target) {
           const devRef = `refs/heads/${this.devBranch}`;
-          if (record.ordinaryGitObjects) {
+          if (record.preparedTargetRef) {
             const input = `update ${devRef} ${record.target} ${record.before}\n`
-              + `delete ${this.#preparedTestRef(record)} ${record.target}\n`;
+              + `delete ${record.preparedTargetRef} ${record.target}\n`;
             await git(["update-ref", "--stdin"], dev.projectRoot, { input });
           } else {
             await git(["update-ref", devRef, record.target, record.before]);
