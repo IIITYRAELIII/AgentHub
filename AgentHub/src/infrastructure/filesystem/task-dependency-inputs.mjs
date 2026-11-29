@@ -385,8 +385,10 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       const inputSha256 = digest(bytes);
       // A new publication already proved its payload under this lease. A
       // continuation after a lost reply has to verify its published proof.
+      const recoverySignal = AbortSignal.any([lease?.signal, sharedLease.signal].filter(Boolean));
+      recoverySignal.throwIfAborted();
       const contentMatches = publishedHash ? inputSha256 === publishedHash
-        : same(content, await inventory(path.join(root, "node_modules"), limits, payloads));
+        : same(content, await inventory(path.join(root, "node_modules"), limits, payloads, recoverySignal));
       if (!contentMatches || !same(evidence.installed,
         (await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery })).installed)) {
         throw fail("Published dependency input changed during recovery readback");
