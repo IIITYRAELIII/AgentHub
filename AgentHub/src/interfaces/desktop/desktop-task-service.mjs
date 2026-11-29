@@ -308,12 +308,11 @@ export class DesktopTaskService {
     if (!taskThread || !turnThread || !turnId) throw new Error("Укажите корректный ход");
     const targetProvider = String(params.provider ?? entry.provider).trim();
     const currentBindingMatches = entry.provider === targetProvider && entry.threadId === taskThread;
-    const historicalBinding = entry.streamId && !currentBindingMatches
-      ? this.threadsForStream(entry.streamId).find((thread) => (
-        String(thread?.provider ?? "") === targetProvider
-        && String(thread?.threadId ?? "") === taskThread
-      ))
-      : null;
+    const findThreadBinding = () => this.threadsForStream(entry.streamId).find((thread) => (
+      String(thread?.provider ?? "") === targetProvider
+      && String(thread?.threadId ?? "") === taskThread
+    ));
+    const historicalBinding = entry.streamId && !currentBindingMatches ? findThreadBinding() : null;
     const taskBelongsToStream = currentBindingMatches || Boolean(historicalBinding);
     if (entry.streamId && !taskBelongsToStream) {
       throw new Error("Ход не относится к выбранному Stream");
@@ -343,9 +342,13 @@ export class DesktopTaskService {
     if (!record && !indexedMessage) throw new Error("Ход не найден в журнале");
     const recordedTaskThread = String(record?.taskThreadId ?? record?.threadId ?? "").trim();
     const owningProjectRoot = String(historicalBinding?.projectRoot ?? entry.projectRoot ?? "").trim();
-    if (record && (recordedTaskThread !== taskThread
-      || (record.projectRoot && owningProjectRoot && !this.samePath(record.projectRoot, owningProjectRoot)))) {
-      throw new Error("Ход не относится к выбранному потоку");
+    if (record && recordedTaskThread !== taskThread) throw new Error("Ход не относится к выбранному потоку");
+    if (record?.projectRoot && owningProjectRoot && !this.samePath(record.projectRoot, owningProjectRoot)) {
+      // A current catalog entry may show the workspace root while its terminal uses the bound project.
+      const boundRoot = queuedAnswer && currentBindingMatches && entry.streamId && findThreadBinding()?.projectRoot;
+      if (!boundRoot || !this.samePath(record.projectRoot, boundRoot)) {
+        throw new Error("Ход не относится к выбранному потоку");
+      }
     }
     const selection = await measure("open-turn-selection", () => this.dispatchCommand(
       "task.select",

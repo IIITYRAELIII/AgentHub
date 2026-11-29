@@ -215,6 +215,25 @@ test("ready-answer button opens its revision during an active run without buildi
   assert.equal(result.focusedTurn.answer, "first unread answer");
 });
 
+test("queued turn uses its current Thread binding when the catalog shows a different root", async () => {
+  const { service, calls } = fixture();
+  const root = "C:/workspace/project";
+  service.threadsForStream = () => [
+    { provider: "codex", threadId: "thread-1", projectRoot: root },
+    { provider: "codex", threadId: "other-thread", projectRoot: "C:/other" },
+  ];
+  let recordRoot = "C:/other";
+  service.committedAnswer = identity => ({ ...identity, projectRoot: recordRoot,
+    terminalRevision: 1, text: "queued answer", updatedAt: "2026-11-29T12:00:00Z" });
+  const request = { streamId: "stream-1", turnId: "ready-turn", answerRevision: 1 };
+  await assert.rejects(service.openTurn(request), /Ход не относится/u);
+  assert.equal(calls.some(([name]) => name === "dispatch"), false);
+  recordRoot = root;
+  const result = await service.openTurn(request);
+  assert.equal(result.focusedTurn.turnId, request.turnId);
+  assert.equal(result.focusedTurn.answer, "queued answer");
+});
+
 test("openTurn defers oversized snapshot while retaining exact focused-message identity", async () => {
   const { service } = fixture();
   service.dispatchCommand = async () => ({ payload: "s".repeat(3_650_000) });
