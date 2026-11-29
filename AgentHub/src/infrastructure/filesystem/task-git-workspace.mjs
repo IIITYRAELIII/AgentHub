@@ -1396,19 +1396,32 @@ export class TaskGitWorkspaceService {
       if (error?.code === "ENOENT") return [];
       throw error;
     });
-    for (const taskDirectory of taskDirectories.filter((entry) => entry.isDirectory())) {
-      for (const file of await this.#processGuards(taskDirectory.name)) {
-        const guard = await readFile(file, "utf8").then(JSON.parse, () => null);
-        if (guard?.scope !== "task" && guard?.repositoryRoot && samePath(guard.repositoryRoot, repositoryRootValue)) {
-          const error = new Error(`${CLAIM_REPOSITORY_GUARD_ERROR_PREFIX} (${file})`);
-          error.code = "TASK_GIT_REPOSITORY_GUARD_ADMISSION_NO_EFFECT";
-          error.taskGitAdmission = {
-            version: CLAIM_REPOSITORY_GUARD_NO_EFFECT_VERSION,
-            repositoryRoot: canonicalPath(repositoryRootValue),
-            guardPath: canonicalPath(file),
-          };
-          throw error;
+    const directories = taskDirectories.filter(entry => entry.isDirectory());
+    const batchSize = 16;
+    for (let offset = 0; offset < directories.length; offset += batchSize) {
+      const batch = directories.slice(offset, offset + batchSize);
+      const candidates = await Promise.allSettled(batch.map(async directory => {
+        for (const file of await this.#processGuards(directory.name)) {
+          const guard = await readFile(file, "utf8").then(JSON.parse, () => null);
+          if (guard?.scope !== "task" && guard?.repositoryRoot && samePath(guard.repositoryRoot, repositoryRootValue)) {
+            return file;
+          }
         }
+        return null;
+      }));
+      // Join all reads under the lease and preserve the existing guard order.
+      for (const candidate of candidates) {
+        if (candidate.status === "rejected") throw candidate.reason;
+        const file = candidate.value;
+        if (!file) continue;
+        const error = new Error(`${CLAIM_REPOSITORY_GUARD_ERROR_PREFIX} (${file})`);
+        error.code = "TASK_GIT_REPOSITORY_GUARD_ADMISSION_NO_EFFECT";
+        error.taskGitAdmission = {
+          version: CLAIM_REPOSITORY_GUARD_NO_EFFECT_VERSION,
+          repositoryRoot: canonicalPath(repositoryRootValue),
+          guardPath: canonicalPath(file),
+        };
+        throw error;
       }
     }
   }
