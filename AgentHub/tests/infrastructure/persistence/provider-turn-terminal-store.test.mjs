@@ -1337,6 +1337,7 @@ test("startup admits only the current command revision before and after legacy c
   try {
     database.exec(`
       DROP INDEX provider_turn_terminal_outbox_command_intent_idx;
+      DROP INDEX IF EXISTS provider_turn_terminal_outbox_legacy_command_idx;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_state;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_client_user_message_id;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_last_error;
@@ -1369,6 +1370,55 @@ test("startup admits only the current command revision before and after legacy c
     assert.equal(pending.state, "pending");
   } finally {
     database.close();
+  }
+});
+
+test("opening the terminal owner reads only legacy command identities and retains exact channel decisions", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-legacy-command-"));
+  let database;
+  t.after(async () => {
+    database?.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const seed = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const cases = [
+    ["preferred", "  history  ", "completion", "history"],
+    ["fallback", null, "  completion  ", "completion"],
+    ["empty", "", "unused", null],
+    ["nul", "bad\0id", "unused", null],
+    ["wide", "😀".repeat(101), "unused", null],
+    ["ordinary", null, null, null],
+    ["malformed", null, null, null],
+    ["acked", null, null, null],
+  ];
+  for (const [turnId] of cases) await seed.commit(completion({ turnId }));
+  database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  database.exec("DROP INDEX IF EXISTS provider_turn_terminal_outbox_legacy_command_idx");
+  const update = database.prepare(`UPDATE provider_turn_terminal_outbox SET command_state=?,
+    command_updated_at=NULL, command_client_user_message_id=NULL, payload_json=? WHERE turn_id=?`);
+  const sentinel = "unrelated-legacy-body-".repeat(2048);
+  for (const [turnId, history, completionId] of cases) {
+    const payload = JSON.stringify({ history: { clientUserMessageId: history },
+      completion: { clientUserMessageId: completionId }, finalAnswer: sentinel });
+    update.run(turnId === "acked" ? "acked" : "not-required",
+      turnId === "malformed" ? "{invalid" : payload, turnId);
+  }
+  const originalParse = JSON.parse;
+  const parses = [];
+  t.mock.method(JSON, "parse", (value, ...args) => {
+    if (typeof value === "string" && value.includes(sentinel)) parses.push(value.length);
+    return originalParse(value, ...args);
+  });
+  for (let pass = 0; pass < 2; pass++) {
+    const store = new ProviderTurnTerminalStore({ dataDir });
+    await store.committedProjectionKeys([completion({ turnId: "preferred" })]);
+    for (const [turnId, , , id] of cases) {
+      const row = database.prepare(`SELECT command_state, command_client_user_message_id
+        FROM provider_turn_terminal_outbox WHERE turn_id=?`).get(turnId);
+      assert.equal(row.command_state, id ? "intent" : turnId === "acked" ? "acked" : "not-required", turnId);
+      assert.equal(row.command_client_user_message_id, id, turnId);
+    }
+    assert.deepEqual(parses, []);
   }
 });
 

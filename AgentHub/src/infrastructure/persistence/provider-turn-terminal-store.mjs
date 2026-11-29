@@ -231,30 +231,42 @@ function configure(database) {
   ]) {
     if (!columns.has(name)) database.exec(`ALTER TABLE provider_turn_terminal_outbox ADD COLUMN ${name} ${definition};`);
   }
+  // The terminal writer stamps every command decision, including not-required.
+  // Only unstamped rows from before the command channel need their payload inspected.
+  const legacyCommandId = `COALESCE(
+    NULLIF(payload_json -> '$.history.clientUserMessageId', 'null'),
+    payload_json -> '$.completion.clientUserMessageId'
+  )`;
+  const legacyCommandCandidate = `command_state = 'not-required' AND command_updated_at IS NULL
+    AND CASE WHEN json_valid(payload_json) THEN ${legacyCommandId} NOT IN ('null', '""') ELSE 0 END`;
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_legacy_command_idx
+      ON provider_turn_terminal_outbox(provider, thread_id, turn_id, terminal_revision)
+      WHERE ${legacyCommandCandidate};
+  `);
   const legacyCommandRows = database.prepare(`
-    SELECT provider, thread_id, turn_id, terminal_revision, outbox.payload_json
-    FROM provider_turn_terminal_outbox AS outbox
+    SELECT provider, thread_id, turn_id, terminal_revision, legacy.command_id_json
+    FROM (
+      SELECT provider, thread_id, turn_id, terminal_revision, ${legacyCommandId} AS command_id_json
+      FROM provider_turn_terminal_outbox INDEXED BY provider_turn_terminal_outbox_legacy_command_idx
+      WHERE ${legacyCommandCandidate}
+    ) AS legacy
     JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
-    WHERE command_state = 'not-required'
   `).all();
   const migrateCommand = database.prepare(`
-    UPDATE provider_turn_terminal_outbox
-    SET command_state = 'intent', command_client_user_message_id = ?, command_updated_at = ?
+    UPDATE provider_turn_terminal_outbox AS o
+    SET command_state = ?, command_client_user_message_id = ?, command_updated_at = ?
     WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
-      AND command_state = 'not-required'
+      AND command_state = 'not-required' AND command_updated_at IS NULL
+      AND EXISTS (SELECT 1 FROM provider_turn_terminals t
+        WHERE (t.provider, t.thread_id, t.turn_id, t.terminal_revision) =
+          (o.provider, o.thread_id, o.turn_id, o.terminal_revision))
   `);
   const migrationAt = new Date().toISOString();
   for (const row of legacyCommandRows) {
-    const payload = parseJson(row.payload_json, {});
-    const clientUserMessageId = boundedClientUserMessageId(
-      payload?.history?.clientUserMessageId ?? payload?.completion?.clientUserMessageId,
-    );
-    if (clientUserMessageId) {
-      migrateCommand.run(
-        clientUserMessageId, migrationAt,
-        row.provider, row.thread_id, row.turn_id, row.terminal_revision,
-      );
-    }
+    const id = boundedClientUserMessageId(parseJson(row.command_id_json));
+    migrateCommand.run(id ? "intent" : "not-required", id || null, migrationAt,
+      row.provider, row.thread_id, row.turn_id, row.terminal_revision);
   }
   database.exec(`
     CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_command_intent_idx
