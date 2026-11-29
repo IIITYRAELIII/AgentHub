@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import path from "node:path";
 import { packageFile } from "../filesystem/runtime-package-target.mjs";
 import { deleteVerifiedWindowsEntry } from "./windows-delete-verified-entry.mjs";
@@ -37,6 +38,18 @@ async function ancestors(directory) {
 async function assertDirectories(entries) {
   for (const entry of entries) {
     if (!same(entry, await plainDirectory(entry.file))) throw new Error("backup-ancestor-changed");
+  }
+}
+
+async function discoverStorageRows(readPage) {
+  const rows = [];
+  let after = "";
+  for (;;) {
+    const { items, cursor, done } = readPage({ after, cooperative: true });
+    rows.push(...items);
+    await yieldToEventLoop();
+    if (done) return rows;
+    after = cursor;
   }
 }
 
@@ -129,16 +142,9 @@ export class RuntimeUpdateBackupRetention {
       throw new Error("backup-runtime-root-changed");
     }
     this.#runtimePin ??= physical;
-    const rows = []; let cursor = "", done = false;
-    while (!done) {
-      const page = this.store.listPackageBackupOriginsReadonly({ after: cursor });
-      rows.push(...page.items); cursor = page.cursor; done = page.done;
-    }
-    const evidenceRows = []; let evidenceCursor = "", evidenceDone = false;
-    while (this.store.listInstallerStorageEvidenceReadonly && !evidenceDone) {
-      const page = this.store.listInstallerStorageEvidenceReadonly({ after: evidenceCursor });
-      evidenceRows.push(...page.items); evidenceCursor = page.cursor; evidenceDone = page.done;
-    }
+    const rows = await discoverStorageRows((options) => this.store.listPackageBackupOriginsReadonly(options));
+    const evidenceRows = this.store.listInstallerStorageEvidenceReadonly
+      ? await discoverStorageRows((options) => this.store.listInstallerStorageEvidenceReadonly(options)) : [];
     const entries = [], migrations = []; let unverified = 0;
     const expanded = [];
     for (const operation of rows) {
