@@ -1290,6 +1290,20 @@ Report selection-response waiting separately from SQLite lock waiting. A held
 selection reply in an isolated fixture establishes the dependency cost, while
 actual database contention needs its own writer/queue evidence.
 
+Cold selection updates the route and starts its history loader independently
+of both replies. A superseded cold HTTP read is aborted and its result cannot
+change the selected chat. Direct Web selection with retained history defers
+the global snapshot to the existing background refresh. The cold shell paint uses
+`stream-shell-paint` under the same original ID as the history read.
+
+Selection and Stop join the browser request timing to the Hub receive span
+by the HTTP attempt ID and preserve the original command ID. Report the local
+session wait, available browser resource phases and server handler separately.
+Stop further measures target resolution, provider cancellation, maintenance
+cancellation and observer finalization. The UI reports the control result
+after applying the requested queue pauses. The subsequent snapshot refresh
+does not gate that feedback.
+
 Measure the full latest request/final DOM and exact read-clear receipt with the
 ordinary and heavy canonical pages. Record request/body sizes, renderer task and
 script work, heap/long tasks and separately qualified test-process CPU/I/O counts.

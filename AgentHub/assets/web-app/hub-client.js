@@ -156,6 +156,7 @@ let connectionLatencyProbe = null;
 let connectionLatencyProbedAt = 0;
 let snapshotTransportPrepared = false;
 let pendingSelectionId = "";
+let coldSelectionRead = null;
 let selectionTail = Promise.resolve();
 let initialRouteOpening = true;
 const historyRefreshAtByTask = new Map();
@@ -644,6 +645,12 @@ function invalidateHistoryRequests(id) {
 
 function beginNavigation(identity = null) {
   const generation = navigationIntents.begin();
+  if (coldSelectionRead) {
+    const { id, controller } = coldSelectionRead;
+    coldSelectionRead = null;
+    controller.abort();
+    syncHistoryPagination(id);
+  }
   for (const state of historyLoadStates.values()) {
     if (state.selectionRead && !sameIdentity(state.selectionRead.identity, identity)) {
       state.selectionRead.controller.abort();
@@ -1530,7 +1537,8 @@ function syncHistoryPagination(taskIdValue) {
   const page = historyPageByTask.get(taskIdValue);
   agentHub.setHistoryPagination(taskIdValue, {
     hasOlder: page?.nextBefore != null,
-    loading: page?.loading === true || (!page && visibleHistoryLoads.has(taskIdValue)),
+    loading: page?.loading === true || coldSelectionRead?.id === taskIdValue
+      || (!page && visibleHistoryLoads.has(taskIdValue)),
     messageTotal: page?.messageTotal,
   });
 }
@@ -2046,11 +2054,11 @@ function recordHttpResource(response, traceId, requestId, surface, observed, met
   return false;
 }
 
-async function readTracedHttpJson(response, traceId, requestId, surface) {
+async function readTracedHttpJson(response, traceId, requestId, surface, { recordResource = true } = {}) {
   try {
     return await commandTrace.measure("ui-control", `http-${surface}-json`, () => response.json(), traceId);
   } finally {
-    recordHttpResource(response, traceId, requestId, surface);
+    if (recordResource) recordHttpResource(response, traceId, requestId, surface);
   }
 }
 
@@ -2064,15 +2072,15 @@ async function readHistoryHttpResponse(response, traceId, requestId, { recordRes
   }
 }
 
-function exactHistoryHttpAttempt(traceRequestId, wireRequestId) {
+function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, trigger, exactTracePage = false }) {
   // Keep the observation addressable even when the shared resource timing buffer is full.
-  const pathname = `/api/control?historyTrace=${encodeURIComponent(wireRequestId)}`;
+  const pathname = `/api/control?${query}=${encodeURIComponent(wireRequestId)}`;
   const takeResource = commandTrace.watchResource?.(new URL(pathname, location.href).href);
   const started = performance.now();
   let fetchCount = 0;
   let fetchInvokedAtMs;
   return {
-    pathname, traceRequestId, exactTracePage: true,
+    pathname, traceRequestId, exactTracePage,
     onFetch() {
       fetchCount += 1;
       fetchInvokedAtMs = Date.now();
@@ -2080,11 +2088,11 @@ function exactHistoryHttpAttempt(traceRequestId, wireRequestId) {
     finish(response, outcome) {
       try {
         const observed = takeResource?.();
-        const metadata = { httpRequestId: wireRequestId, trigger: "exact-quote", fetchCount, fetchInvokedAtMs,
+        const metadata = { httpRequestId: wireRequestId, trigger, fetchCount, fetchInvokedAtMs,
           ...(response ? { statusCode: response.status } : {}) };
         if (response && recordHttpResource(response, traceRequestId, wireRequestId,
-          "history", observed, metadata, outcome)) return;
-        commandTrace.record("ui-control", "http-history-resource", performance.now() - started,
+          surface, observed, metadata, outcome)) return;
+        commandTrace.record("ui-control", `http-${surface}-resource`, performance.now() - started,
           traceRequestId, { ...metadata, decision: "resource-unavailable" }, Date.now(), outcome);
       } catch { /* Browser telemetry cannot change command delivery. */ }
     },
@@ -2095,13 +2103,19 @@ async function httpControl(action, params = {}, signal) {
   if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
+  const interactiveTrigger = action === "select-task" ? "stream-selection"
+    : action === "cancel-run" ? "stop-run" : "";
+  const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);
+  } else if (interactiveTraceId) {
+    await commandTrace.measure("ui-control", "http-interactive-local-session", () => localSessionReady,
+      interactiveTraceId);
   } else {
     await localSessionReady;
   }
   const commandId = crypto.randomUUID();
-  const tracedControl = ["send-message", "runtime-health", "snapshot"].includes(action);
+  const tracedControl = Boolean(interactiveTrigger) || ["send-message", "runtime-health", "snapshot"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
     signal?.throwIfAborted();
@@ -2118,8 +2132,12 @@ async function httpControl(action, params = {}, signal) {
         }
       : params;
     const attempt = action === "mark-task-read" ? readMarkerHttpAttempt(params) : null;
-    const historyAttempt = exactTracePage ? exactHistoryHttpAttempt(historyTraceId, wireRequestId) : null;
-    const transportTrace = attempt ?? historyAttempt ?? params.clientTraceId;
+    const addressedAttempt = exactTracePage
+      ? addressedHttpAttempt(historyTraceId, wireRequestId,
+        { surface: "history", query: "historyTrace", trigger: "exact-quote", exactTracePage: true })
+      : interactiveTraceId ? addressedHttpAttempt(interactiveTraceId, wireRequestId,
+        { surface: "control", query: "controlTrace", trigger: interactiveTrigger }) : null;
+    const transportTrace = attempt ?? addressedAttempt ?? params.clientTraceId;
     let outcome = "failed";
     let response;
     try {
@@ -2135,8 +2153,9 @@ async function httpControl(action, params = {}, signal) {
       }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS,
       transportTrace);
       const result = await (historyTraceId
-        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId, { recordResource: !historyAttempt })
-        : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control")
+        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId, { recordResource: !addressedAttempt })
+        : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control",
+          { recordResource: !addressedAttempt })
         : response.json()).catch(() => ({}));
       signal?.throwIfAborted();
       if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
@@ -2144,7 +2163,7 @@ async function httpControl(action, params = {}, signal) {
       return result;
     } finally {
       attempt?.finish(outcome, response?.status);
-      historyAttempt?.finish(response, outcome);
+      addressedAttempt?.finish(response, outcome);
     }
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
@@ -3846,7 +3865,7 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-agentHub.on("task:select", ({ id }) => {
+agentHub.on("task:select", ({ id, selectionStarted }) => {
   const identity = taskIdentity(id);
   if (!identity) {
     const draft = emptyStreamModels(lastSnapshot ?? {}, id).find((task) => task.id === id);
@@ -3864,7 +3883,7 @@ agentHub.on("task:select", ({ id }) => {
   const retained = page && sameIdentity(page.identity, identity)
     && historyWindowByTask.has(id) && !focusedHistoryWindowByTask.has(id);
   const traceId = commandTrace.newId();
-  const started = performance.now();
+  const started = Number.isFinite(selectionStarted) ? selectionStarted : performance.now();
   selectionTail = runNavigation(
     identity,
     async () => {
@@ -3883,26 +3902,35 @@ agentHub.on("task:select", ({ id }) => {
         // Selection keeps its ordered mutation; the canonical, versioned
         // history refresh is independent of that mutation and the first paint.
         void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
-        const snapshot = await control("select-task", taskOpenParams(identity, { clientTraceId: traceId }));
+        const snapshot = await control("select-task", taskOpenParams(identity, {
+          clientTraceId: traceId, ...(!vscode && { deferSnapshot: true }),
+        }));
         return { retainedHistory: true, snapshot };
       }
       const generation = navigationIntents.capture();
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
+      const historyRead = { id, controller: new AbortController() };
+      coldSelectionRead = historyRead;
+      syncHistoryPagination(id);
+      replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+      agentHub.selectTask(id);
+      commandTrace.afterPaint("ui-render", "stream-shell-paint", started, traceId, identity, null,
+        () => stillOpening() && selectedTaskId === id && !document.hidden
+          && document.documentElement.dataset.view === "chat");
       const knownFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
       const [selection, history] = await Promise.allSettled([
         control("select-task", taskOpenParams(identity, { clientTraceId: traceId, deferSnapshot: true })),
         control("task-history", { ...identity, limit: 30, coldHistory: true, clientTraceId: traceId,
           ...(knownFinal && { knownFinal: { provider: knownFinal.provider, threadId: knownFinal.threadId,
             turnId: knownFinal.turnId, revision: knownFinal.revision } }),
-        }).then((history) => {
+        }, { signal: historyRead.controller.signal }).then((history) => {
           verifiedTaskHistory(history, identity);
           if (stillOpening()) {
             const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
               responseSnapshotBaselines.get(history));
             applyOpened(opened, { skipSnapshot: true, settleHistory: false });
-            replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
             const paintedPage = historyPageByTask.get(id);
             commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
               { ...identity, clientAssetRevision: "hub517.history.1", trigger: "cold-page",
@@ -3926,6 +3954,10 @@ agentHub.on("task:select", ({ id }) => {
             else window.requestAnimationFrame(() => window.requestAnimationFrame(settle));
           }
           return history;
+        }).finally(() => {
+          if (coldSelectionRead !== historyRead) return;
+          coldSelectionRead = null;
+          syncHistoryPagination(id);
         }),
       ]);
       if (history.status === "rejected") throw history.reason;
@@ -5032,6 +5064,7 @@ agentHub.on("task:archive", ({ id } = {}) => runAction(async () => applySnapshot
   await control("archive-task", id ? exactTaskParams(id) : exactSelectedTaskParams()),
 )));
 agentHub.on("task:stop", ({ id } = {}) => runAction(async () => {
+  const traceId = commandTrace.currentId() || commandTrace.newId();
   const targetId = id || selectedTaskId;
   const target = targetId ? exactTaskParams(targetId) : exactSelectedTaskParams();
   const queued = (lastSnapshot?.deferredInputs ?? []).filter((item) => (
@@ -5039,17 +5072,17 @@ agentHub.on("task:stop", ({ id } = {}) => runAction(async () => {
     && taskId(item.provider, item.threadId, item.streamId) === targetId
   ));
   const stopped = await window.AgentHubMessageLifecycle.stopTaskControls({
-    cancel: () => control("cancel-run", target),
+    cancel: () => control("cancel-run", { ...target, clientTraceId: traceId }),
     pause: (item) => control("deferred-input", { id: item.id, action: "pause" }),
     queued,
   });
-  applySnapshot(await control("snapshot"));
   const stoppedMessage = stopped.result?.message ?? "Остановка запрошена";
   agentHub.toast(stopped.pauseFailures
-    ? `${stoppedMessage}. Ход остановлен; ${stopped.pauseFailures} сообщений очереди не удалось приостановить.`
+    ? `${stoppedMessage}. Сообщений очереди, которые не удалось приостановить: ${stopped.pauseFailures}.`
     : queued.length
       ? `${stoppedMessage}. Очередь приостановлена.`
       : stoppedMessage);
+  void refresh();
 }));
 agentHub.on("task:diff", ({ id }) => runAction(async () => {
   const targetId = id || selectedTaskId;

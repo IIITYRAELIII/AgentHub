@@ -5778,6 +5778,7 @@ function selectTaskFromUi(id, {
   preservePane = false,
 } = {}) {
   if (!id) return;
+  const selectionStarted = performance.now();
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
@@ -5793,7 +5794,7 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
-  emit("task:select", { id });
+  emit("task:select", { id, selectionStarted });
 }
 
 /* ================================================================== чат */

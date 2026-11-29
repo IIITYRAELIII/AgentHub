@@ -7,6 +7,79 @@ import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructur
 import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("a cold Stream opens its shell while selection and history responses are held", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const released = Promise.withResolvers();
+  const dispatched = Promise.withResolvers();
+  const requests = new Map();
+  const traceEvents = [];
+  try {
+    page.on("request", request => {
+      if (request.url().endsWith("/api/command-trace/client-events")) traceEvents.push(...request.postDataJSON().events);
+    });
+    const assetOverrides = process.env.AGENT_HUB_TEST_CLIENT_ASSET
+      ? { "hub-client.js": await readFile(process.env.AGENT_HUB_TEST_CLIENT_ASSET, "utf8") } : {};
+    const errors = await openFixture(page, { surface: "web", assetOverrides });
+    await page.route(url => url.pathname === "/api/control", async route => {
+      const { action, params, clientHttpRequestId } = route.request().postDataJSON();
+      if (params.streamId !== "stream-b" || !["select-task", "task-history"].includes(action)) return route.fallback();
+      requests.set(action, { traceId: params.clientTraceId, clientHttpRequestId, url: route.request().url() });
+      if (requests.size === 2) dispatched.resolve();
+      await released.promise;
+      await route.fulfill({
+        headers: { "Server-Timing": `hub-${action === "select-task" ? "control" : "history"};desc="${clientHttpRequestId}"` },
+        json: { ok: true, result: action === "select-task" ? { snapshotDeferred: true } : {
+        provider: "codex", streamId: "stream-b", threadId: "thread-b",
+        start: 0, end: 1, total: 1, nextBefore: null, version: "late-b",
+        items: [{ id: "late-final-b", status: "completed", prompt: "Late B question", answer: "Late B answer" }],
+      } } }).catch(() => {});
+    });
+    await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+    await dispatched.promise;
+    const pane = page.locator("[data-chat-pane]");
+    await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-b",
+      null, { timeout: 2000 });
+    assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-b");
+    assert.equal(new URL(page.url()).hash, "#/chat/stream/stream-b");
+    assert.equal(await page.locator("[data-history-loader][data-loading]:visible").count(), 1);
+    assert.equal(await pane.getByText("Late B answer").count(), 0);
+    const selection = requests.get("select-task");
+    assert.ok(selection.traceId);
+    assert.equal(selection.traceId, requests.get("task-history").traceId);
+    assert.ok(selection.clientHttpRequestId);
+    assert.equal(new URL(selection.url).searchParams.get("controlTrace"), selection.clientHttpRequestId);
+    await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const trace = window.AgentHubCommandTrace;
+      while (trace.diagnostics().pending || trace.diagnostics().flushing) {
+        await trace.flush();
+        if (trace.diagnostics().failedBatches) throw new Error("fixture trace reporter failed");
+        if (trace.diagnostics().flushing) await new Promise(requestAnimationFrame);
+      }
+    });
+    assert.ok(traceEvents.some(event => event.commandId === selection.traceId
+      && event.metadata?.action === "stream-shell-paint" && event.outcome === "succeeded"));
+    const abortedHistory = page.waitForEvent("requestfailed", {
+      predicate: request => request.url().includes("/api/control")
+        && request.postDataJSON()?.action === "task-history"
+        && request.postDataJSON()?.params.streamId === "stream-b",
+      timeout: 3000,
+    });
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-a");
+    await abortedHistory;
+    released.resolve();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-a");
+    assert.equal(await pane.getByText("Late B answer").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    released.resolve();
+    await browser.close();
+  }
+});
+
 for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary", true]]) {
   test(`cold ${shape} ${mobile ? "mobile" : "desktop"} chat displays its full exchange and confirms read before selection reply`,
     { timeout: 30000 }, async () => {
@@ -207,7 +280,7 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
           await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
           await page.waitForFunction(() => document.querySelector('[data-chat-pane]')?.dataset.streamChatTaskId === "stream-a");
           const replyReceived = page.waitForResponse(response => {
-            if (!response.url().endsWith("/api/control")) return false;
+            if (new URL(response.url()).pathname !== "/api/control") return false;
             const body = response.request().postDataJSON();
             return body.action === "select-task" && body.params.streamId === "stream-b";
           });

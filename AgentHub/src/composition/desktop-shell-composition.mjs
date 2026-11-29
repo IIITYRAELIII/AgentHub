@@ -433,6 +433,7 @@ export function createDesktopShellComposition({
         refresh: runtime.refreshTaskDiff,
       },
       providerCancel: (run) => agentProviders.call(run.provider, "cancelRun", run),
+      commandTrace: commandTraceService,
       progress: {
         setStage: (...args) => taskProgress.setStage(...args),
         finish: (...args) => taskProgress.finish(...args),

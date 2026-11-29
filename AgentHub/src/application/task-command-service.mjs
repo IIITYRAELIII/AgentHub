@@ -21,6 +21,7 @@ export class TaskCommandService {
     restoreCodexSettings,
     diffs,
     providerCancel,
+    commandTrace = null,
     cancelContextMaintenance = () => null,
     progress,
     dismissedExternalTasks,
@@ -56,6 +57,7 @@ export class TaskCommandService {
       restoreCodexSettings,
       diffs,
       providerCancel,
+      commandTrace,
       cancelContextMaintenance,
       progress,
       dismissedExternalTasks,
@@ -148,11 +150,16 @@ export class TaskCommandService {
   }
 
   async cancel(params) {
-    const target = await this.resolveTarget(params);
+    const commandId = params.clientTraceId;
+    const measure = (stage, operation, metadata) => commandId && this.commandTrace?.measureBestEffort
+      ? this.commandTrace.measureBestEffort({ commandId, stage, transport: "runtime", metadata }, operation)
+      : operation();
+    const target = await measure("cancel-run-target", () => this.resolveTarget(params));
     const run = this.runForTask(target);
-    if (!run) return await this.cancelContextMaintenance(target)
+    if (!run) return await measure("cancel-run-preparation", () => this.cancelContextMaintenance(target))
       ?? { accepted: false, message: "В выбранном потоке сейчас ничего не выполняется" };
-    const result = await this.providerCancel(run);
+    const result = await measure("cancel-run-provider", () => this.providerCancel(run),
+      { provider: run.provider, threadId: run.threadId, turnId: run.turnId, runId: run.id });
     if (result.interruptFailed) {
       if (run.observer) {
         this.progress.setStage(run, result.message);
@@ -165,7 +172,7 @@ export class TaskCommandService {
       await this.progress.finish(run, result.stopRequested
         ? "Остановка запрошена; наблюдение отключено."
         : "Наблюдение отключено; внешний ход продолжает работу.");
-      await this.completeRun(run);
+      await measure("cancel-run-observer-finalize", () => this.completeRun(run));
       return {
         accepted: true,
         message: result.stopRequested
@@ -175,7 +182,7 @@ export class TaskCommandService {
     }
     if (!result.detach) return result;
     await this.progress.finish(run, "Наблюдение отключено; внешний Claude продолжает работу.");
-    await this.completeRun(run);
+    await measure("cancel-run-observer-finalize", () => this.completeRun(run));
     return result;
   }
 
