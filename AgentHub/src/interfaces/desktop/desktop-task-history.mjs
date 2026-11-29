@@ -713,7 +713,23 @@ export function createDesktopTaskHistoryFactory({
         attachments: running.messageAttachments ?? [],
       });
     }
-    const savedCompletion = latestMessage(binding);
+    let savedCompletion = latestMessage(binding);
+    if (savedCompletion?.turnId && historyReader.supersededAnswer?.({
+      provider: binding.provider, threadId: binding.threadId, turnId: savedCompletion.turnId,
+      revision: savedCompletion.terminalRevision || 1,
+    })) savedCompletion = null;
+    let committedOpening = false;
+    const expected = params.knownFinal;
+    if (expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
+      && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
+      const terminal = historyReader.committedAnswer?.(expected);
+      if (terminal && terminal.terminalRevision >= expected.revision
+        && (!savedCompletion || terminal.turnId === savedCompletion.turnId
+          || Date.parse(terminal.updatedAt) >= Date.parse(savedCompletion.updatedAt))) {
+        savedCompletion = terminal;
+        committedOpening = true;
+      }
+    }
     const completed = savedCompletion?.threadId
       && String(savedCompletion.threadId) !== String(binding.threadId)
       ? null
@@ -753,7 +769,7 @@ export function createDesktopTaskHistoryFactory({
       binding.provider === "codex" && isEmptyTurnCompletionPlaceholder({
         answer: completed.text,
       })
-    ) && (matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
+    ) && (committedOpening || matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
       historyMerger.mergeCompleted(history, {
         turnId: completed.turnId,
         answer: completed.text,
@@ -761,7 +777,7 @@ export function createDesktopTaskHistoryFactory({
         status: completed.status,
         terminalRevision: completed.terminalRevision,
       }, {
-        matchSingleActive: !unrelatedActiveTurnVisible,
+        matchSingleActive: !committedOpening && !unrelatedActiveTurnVisible,
       });
     }
 

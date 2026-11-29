@@ -39,6 +39,11 @@ function truncateTitle(value, limit = TURN_END_TITLE_LIMIT) {
   return `${shortened.trimEnd()}…`;
 }
 
+export function readyAnswerTitle(value) {
+  const firstLine = String(value ?? "").slice(0, 512).trimStart().split(/[\r\n]/u, 1)[0];
+  return plainLine(firstLine);
+}
+
 function structuredTitle(value) {
   const lines = String(value ?? "").replace(/\r\n?/gu, "\n").split("\n");
   const first = lines.findIndex((line) => line.trim());

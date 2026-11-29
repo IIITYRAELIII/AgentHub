@@ -213,6 +213,7 @@ test("cached navigation paints before selection; only an explicit queue click cl
     }, history("b", 2));
     await page.getByText("Loaded answer b/11 revision 2", { exact: false }).first().waitFor();
     assert.equal(await page.evaluate(() => window.__critical.acknowledgements.length), 1);
+    await drainTrace();
     await answerButton.click();
     await page.waitForFunction(() => window.__critical.acknowledgements.length === 2);
     const painted = await page.evaluate(start => ({ elapsedMs: performance.now() - start,

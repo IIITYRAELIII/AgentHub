@@ -8,12 +8,12 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
+import { createCommandTraceComposition } from "../../src/composition/command-trace-composition.mjs";
 import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
 import { RunJournalService } from "../../src/application/run-journal-service.mjs";
 import { createWorkLogUsageStore } from "../../src/application/work-log-usage-store.mjs";
-import { createCommandTraceComposition } from "../../src/composition/command-trace-composition.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { WorkLogUsageRepository } from "../../src/infrastructure/persistence/work-log-usage-repository.mjs";
@@ -874,6 +874,7 @@ test("canonical recovery preserves enriched partial success and does not infer a
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM usage_sync_events WHERE event_id LIKE 'usage:%'").get().count, 2);
     assert.equal(reader.prepare("SELECT input_tokens FROM usage_sync_events WHERE event_id LIKE 'usage:%' ORDER BY completed_ms LIMIT 1").get().input_tokens, 100);
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM journal_turn_index WHERE thread_id = ?").get(base.threadId).count, 2);
+    assert.equal(state.rows().filter((row) => row.state === "delivered" && row.terminal_revision === 1).length, 2);
     assert.equal(state.rows().filter((row) => row.state === "delivered").length, 3);
   } finally {
     reader.close();

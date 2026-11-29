@@ -4,7 +4,7 @@ import {
 import {
   IMAGE_GENERATION_ESTIMATE_CREDITS, looksLikeImageGenerationPrompt,
 } from "../domain/codex-usage-estimate.mjs";
-import { normalizeServiceTier } from "../domain/token-usage.mjs";
+import { needsMeasuredPricingUsage, normalizeServiceTier, restoreMeasuredPricingUsage } from "../domain/token-usage.mjs";
 
 function canonicalRecord(record, defaultProjectRoot) {
   const key = workLogTurnKey(record);
@@ -23,13 +23,14 @@ export async function readTurnMetadataCandidates(journal, payload) {
     const record = canonicalRecord(raw, payload.defaultProjectRoot);
     if (!record) continue;
     const missing = payload.kind === "pricing"
-      ? !record.model || !record.pricingMetadataResolved
+      ? !record.model || !record.pricingMetadataResolved || needsMeasuredPricingUsage(raw)
       : payload.allUnestimated === true
         || (normalizeEstimatedCredits(record.estimatedCredits) === 0
           && looksLikeImageGenerationPrompt(record.prompt));
     if (missing) candidates.push({
       provider: record.provider, threadId: record.threadId, turnId: record.turnId,
       projectRoot: record.projectRoot, startedAt: record.startedAt,
+      ...(payload.kind === "pricing" && needsMeasuredPricingUsage(raw) ? { recoverUsage: true } : {}),
     });
   }
   return { candidates, inspected, durationMs: performance.now() - startedAt };
@@ -74,7 +75,7 @@ export async function synchronizeTurnMetadata(journal, journalOperations, payloa
         turnId: String(item?.turnId ?? "").trim(),
       };
       const patch = metadataPatch(item, payload.kind);
-      if (!identity.provider || !identity.threadId || !identity.turnId || !patch) continue;
+      if (!identity.provider || !identity.threadId || !identity.turnId) continue;
       const key = workLogTurnKey(identity);
       const raw = records.get(key) ?? await journal.getRecord(identity);
       if (!raw) continue;
@@ -82,8 +83,10 @@ export async function synchronizeTurnMetadata(journal, journalOperations, payloa
       if (!record || !sameProjectRoot(record.projectRoot, payload.projectRoot)) continue;
       projectionRequired ||= !covered
         || await journal.recordRevision(identity) > source.revision;
-      if (Object.entries(patch).every(([field, value]) => record[field] === value)) continue;
-      records.set(key, { ...raw, ...patch });
+      const usage = payload.kind === "pricing" ? restoreMeasuredPricingUsage(raw, item.exactUsage) : null;
+      const pricingPatch = payload.kind === "pricing" && item.recoverUsage && raw.pricingMetadataResolved ? null : patch;
+      if (!usage && Object.entries(pricingPatch ?? {}).every(([field, value]) => record[field] === value)) continue;
+      records.set(key, { ...raw, ...pricingPatch, ...(usage ? { usage } : {}) });
       updated += 1;
     }
     try {

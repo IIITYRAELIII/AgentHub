@@ -2046,7 +2046,7 @@ async function httpControl(action, params = {}, signal) {
     await localSessionReady;
   }
   const commandId = crypto.randomUUID();
-  const tracedControl = ["send-message", "runtime-health", "snapshot"].includes(action);
+  const tracedControl = ["send-message", "runtime-health", "snapshot", "open-turn"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
     signal?.throwIfAborted();
@@ -2303,7 +2303,7 @@ function priorityOnOpen(task) {
 }
 
 function loadPriorityTurn(identity, final) {
-  return loadAddressedTurn({ ...identity, turnId: final.turnId,
+  return loadAddressedTurn({ ...identity, turnId: final.turnId, answerRevision: final.revision,
     turnThreadId: final.threadId, taskThreadId: final.threadId, limit: 20 });
 }
 
@@ -3871,10 +3871,10 @@ agentHub.on("task:select", ({ id }) => {
             }
           }
           if (fallback) return { ...await loadPriorityTurn(identity, fallback), fallbackAnswer: fallback };
-          return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 20 })), { missingTurn: true });
+          return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30 })), { missingTurn: true });
         }
         const [opened, around] = await Promise.all([
-          control("open-task", taskOpenParams(identity, { limit: 20 })),
+          control("open-task", taskOpenParams(identity, { limit: 30 })),
           control("task-history", { ...identity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20 }),
         ]);
         const aroundMessages = historyMessages(verifiedTaskHistory(around, identity));
@@ -4728,8 +4728,8 @@ agentHub.on("answer:open", ({ id, final }) => runAction(async () => {
   if (selectedTaskId === id && agentHub.hasVisibleAnswer(final)) await acknowledgeQueueThrough(id, final);
 }));
 
-agentHub.on("history:return-bottom", ({ taskId: id, working }) => runAction(async () => {
-  const final = working && unreadAnswerQueue(snapshotTask(lastSnapshot, id))?.at(-1);
+agentHub.on("history:return-bottom", ({ taskId: id }) => runAction(async () => {
+  const final = unreadAnswerQueue(snapshotTask(lastSnapshot, id))?.at(-1);
   if (id === selectedTaskId) beginNavigation(taskIdentity(id));
   if (clearFocusedHistoryWindow(id)) renderTaskMessages(id);
   if (final) await acknowledgeQueueThrough(id, final);
@@ -6302,7 +6302,7 @@ async function loadAddressedTurn(params) {
     if (!String(error.message).includes("Ход не найден в журнале")) throw error;
     const identity = { provider: params.provider, threadId: params.taskThreadId,
       ...(params.streamId ? { streamId: params.streamId } : {}) };
-    return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 20 })), { missingTurn: true });
+    return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30 })), { missingTurn: true });
   }
 }
 

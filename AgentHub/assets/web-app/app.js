@@ -4607,7 +4607,7 @@ function renderAnswerQueue(list, task) {
   const previous = answerQueueLists.get(list);
   const same = (answer, other) => answer.turnId === other?.turnId && answer.threadId === other.threadId
     && answer.provider === other.provider && answer.revision === other.revision
-    && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt;
+    && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt && answer.title === other.title;
   if (previous && previous.id === task?.id && previous.answers.length === answers.length
     && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
   answerQueueLists.set(list, { id: task?.id, answers });
@@ -4618,7 +4618,7 @@ function renderAnswerQueue(list, task) {
     const batch = answers.slice(count, count + 32);
     count += batch.length;
     list.append(...batch.map(final => {
-      const label = final.interstreamOnly ? "Межпоточный ответ" : "Ответ готов";
+      const label = final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
       const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
         title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
         "data-ready-turn": final.turnId });
@@ -4636,8 +4636,7 @@ function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
-    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId,
-      working: button.hasAttribute("data-working") }),
+    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
 }
 
@@ -6091,6 +6090,7 @@ function renderChat({ preserveStreamTabs = false } = {}) {
 function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
   const historyBinding = chatBinding(task);
+  chatScrollControllers.get(chatScroll)?.setWorking(task?.running === true);
   renderAnswerQueue(document.querySelector("[data-chat-answer-list]"), task);
   const hasTask = Boolean(task);
   if (!hasTask) {
@@ -12661,7 +12661,6 @@ const AgentHub = {
   /** running=true подсвечивает индикатор и показывает «Стоп». */
   setRunning(taskId, running) {
     this.patchTask(taskId, { running: Boolean(running) });
-    if (taskId === state.selectedId) chatScrollControllers.get(chatScroll)?.setWorking(Boolean(running));
   },
   setApprovals(taskId, approvals) {
     const next = Array.isArray(approvals) ? approvals : [];

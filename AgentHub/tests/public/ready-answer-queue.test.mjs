@@ -8,24 +8,25 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot } from "./composer-production.fixture.mjs";
 
-test("the oldest queued answer opens without reading; clicked answers and the running turn consume only their observed prefix", async t => {
+for (const running of [false, true]) test(`queued answers and the ${running ? "running" : "idle"} chat tail consume only their observed prefix`, async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "hub-ready-queue-"));
   const terminals = new ProviderTurnTerminalStore({ dataDir });
   const store = new TaskReadStateStore({ dataDir });
   await store.initialize();
   const browser = await launchBrowser();
   t.after(async () => { await browser.close(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
-  const entry = { ...snapshot().tasks[1], running: true, run: { operationKind: "user-turn", turnId: "working",
-    prompt: "in progress", startedAt: "2026-11-24T08:05:00Z", projectionState: "active" } };
-  const turnIds = ["mine", "sub-one", "sub-two"];
+  const entry = { ...snapshot().tasks[1], running, run: running ? { operationKind: "user-turn", turnId: "working",
+    prompt: "in progress", startedAt: "2026-11-24T08:05:00Z", projectionState: "active" } : null };
+  const turnIds = ["mine", "mine-next", "sub-one", "sub-two"];
   let last;
   const items = [];
   for (const [index, turnId] of turnIds.entries()) {
     const updatedAt = new Date(Date.parse("2026-11-24T08:00:00Z") + index * 1000).toISOString();
     const origin = { workspaceId: "w", workspaceName: "W", streamId: "s", streamName: "S", requestId: turnId };
-    const source = index ? { messageOrigin: origin, clientUserMessageId: "mcp:" + turnId } : {};
-    last = { turnId, updatedAt, terminalRevision: 1, interstreamOnly: index > 0 };
-    const answer = turnId + "\n\n" + "Long answer. ".repeat(1800);
+    const source = index >= 2 ? { messageOrigin: origin, clientUserMessageId: "mcp:" + turnId } : {};
+    last = { turnId, updatedAt, terminalRevision: 1, interstreamOnly: index >= 2 };
+    const heading = ["Первый ответ", "Второй ответ?", "Итог ревью", "Ещё один итог"][index];
+    const answer = "## " + heading + "\n\n" + "Long answer. ".repeat(1800);
     await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId, status: "completed",
       finalAnswer: answer, lastMessage: { text: answer, updatedAt }, payload: { history: source } });
     items.push({ id: turnId, completed: true, terminalRevision: 1, status: "completed", completedAt: updatedAt, answer });
@@ -36,12 +37,17 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
     snapshot: ({ projectTask }) => { const s = snapshot(); s.tasks = [projectTask(s.tasks[0]), projectTask(entry)]; return s; } });
   const first = await service.snapshot();
   assert.deepEqual(first.tasks[1].readyAnswers.map(x => [x.turnId, !!x.interstreamOnly]), [
-    ["mine", false], ["sub-one", true], ["sub-two", true]]);
+    ["mine", false], ["mine-next", false], ["sub-one", true], ["sub-two", true]]);
   const history = { provider: entry.provider, threadId: entry.threadId, streamId: entry.streamId, start: 0,
-    end: 3, total: 3, version: "queued", items };
+    end: items.length, total: items.length, version: "queued", items };
   const page = await browser.newPage();
   const reads = [];
-  await page.exposeFunction("__queueRead", p => { reads.push(p); return service.markTaskRead(p); });
+  let holdRead;
+  await page.exposeFunction("__queueRead", async p => {
+    reads.push(p);
+    if (holdRead) await holdRead;
+    return service.markTaskRead(p);
+  });
   const errors = await openFixture(page, {fixtureSnapshot: first});
   await page.evaluate(history => {
     const bridge = window.__agentHubVscode, original = bridge.postMessage;
@@ -57,7 +63,7 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
       }
       if (m.action === "open-turn") {
         const item = history.items.find(x => x.id === m.params.turnId);
-        queueMicrotask(() => respond({history, snapshot: window.__agentHubFixture.snapshot,
+        queueMicrotask(() => respond({history, snapshot: null, snapshotDeferred: true,
           focusedTurn: {turnId: item.id, provider: history.provider, taskThreadId: history.threadId,
             turnThreadId: history.threadId, answer: item.answer, status: item.status, terminalRevision: 1, completedAt: item.completedAt} }));
         return;
@@ -69,7 +75,7 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
   await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
   const list = page.locator("[data-chat-answer-list]");
   await list.locator("[data-ready-turn=mine]").waitFor();
-  assert.deepEqual(await list.locator("button").allTextContents(), ["Ответ готов", "Межпоточный ответ", "Межпоточный ответ"]);
+  assert.deepEqual(await list.locator("button").allTextContents(), ["Первый ответ", "Второй ответ?", "Межпоточный ответ", "Межпоточный ответ"]);
   const visible = id => page.evaluate(id => {
     const r = document.querySelector('[data-chat-log] [data-role=agent][data-turn-id="' + id + '"]').getBoundingClientRect();
     const v = document.querySelector("[data-chat-scroll]").getBoundingClientRect();
@@ -77,6 +83,40 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
   }, id);
   assert.equal(await visible("mine"), true);
   assert.equal(reads.length, 0);
+  await page.locator("[data-chat-scroll]").evaluate(scroll => { scroll.scrollTop = scroll.scrollHeight; });
+  assert.equal(await visible("mine"), false);
+  await list.locator("button").first().click();
+  await list.locator("[data-ready-turn=mine]").waitFor({state:"detached"});
+  assert.equal(await visible("mine"), true);
+  assert.equal(await list.locator("button").first().getAttribute("data-ready-turn"), "mine-next");
+  assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
+  if (!running) {
+    const down = page.getByRole("button", { name: "Прокрутить чат вниз", exact: true });
+    assert.equal(await down.innerText(), "Вниз");
+    let releaseRead;
+    holdRead = new Promise(resolve => { releaseRead = resolve; });
+    t.after(releaseRead);
+    await down.click();
+    await page.waitForFunction(() => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 2;
+    });
+    assert.deepEqual(reads.map(read => read.final.turnId), ["mine", "sub-two"]);
+    const updatedAt = "2026-11-24T08:06:00Z";
+    await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId: "late",
+      status: "completed", finalAnswer: "New answer", lastMessage: { text: "New answer", updatedAt }, payload: {} });
+    await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "answer-after-down" });
+    await list.locator("[data-ready-turn=late]").waitFor();
+    releaseRead();
+    await list.locator("[data-ready-turn=sub-two]").waitFor({state: "detached"});
+    assert.deepEqual(await list.locator("button").allTextContents(), ["New answer"]);
+    assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(final => final.turnId), ["late"]);
+    assert.deepEqual(errors, []);
+    return;
+  }
+  await list.getByRole("button", { name: "Второй ответ?", exact: true }).click();
+  await list.locator("[data-ready-turn=mine-next]").waitFor({state:"detached"});
+  assert.equal(await visible("mine-next"), true);
   await page.evaluate(() => { window.__loseQueueAck = true; });
   await list.locator("[data-ready-turn=sub-one]").click();
   await page.waitForFunction(() => window.__persistedQueueRead === true);
@@ -85,7 +125,7 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
   await list.locator("[data-ready-turn=sub-one]").waitFor({state:"detached"});
   assert.equal(await visible("sub-one"), true);
   assert.deepEqual(await list.locator("button").allTextContents(), ["Межпоточный ответ"]);
-  assert.equal((await service.markTaskRead(reads[0])).marked, true);
+  assert.equal((await service.markTaskRead(reads[2])).marked, true);
   assert.equal(store.get({accountId:"local",provider:entry.provider,threadId:entry.threadId}).answerTurnId, "sub-one");
   const late = {...first, version:"late-before-click"};
   await applyFixtureSnapshot(page, late);
@@ -95,7 +135,7 @@ test("the oldest queued answer opens without reading; clicked answers and the ru
   await list.locator("button").waitFor({state:"detached"});
   assert.equal(await working.isVisible(), true);
   await page.waitForFunction(() => { const p=document.querySelector("[data-chat-scroll]"); return p.scrollHeight-p.clientHeight-p.scrollTop<2; });
-  assert.deepEqual(reads.map(r => r.final.turnId), ["sub-one","sub-two"]);
+  assert.deepEqual(reads.map(r => r.final.turnId), ["mine","mine-next","sub-one","sub-two"]);
   assert.equal((await service.snapshot()).tasks[1].unread,false);
   assert.deepEqual(errors,[]);
 

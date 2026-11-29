@@ -230,6 +230,7 @@ export async function createProviderApplicationComposition({
 
   const completion = createRunCompletionComposition({
     config,
+    lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id),
     taskRuns: runtimeData.taskRuns,
     currentTarget: () => ({
       provider: selectedProvider(),

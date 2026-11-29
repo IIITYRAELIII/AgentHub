@@ -185,6 +185,8 @@ export function createDesktopReadSystemWiring({
       historyReader: {
         read: services.readCachedHistory,
         readTurn: services.readExactHistoryTurn,
+        committedAnswer: services.committedAnswer,
+        supersededAnswer: services.supersededAnswer,
         readVisualization: services.readVisualization,
         readPage: services.readHistoryPage,
         refresh: services.refreshHistory,
