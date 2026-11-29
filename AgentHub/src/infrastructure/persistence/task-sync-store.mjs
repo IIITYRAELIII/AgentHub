@@ -1306,6 +1306,11 @@ const HISTORY_CHRONOLOGY = `, turn_groups AS (
     FROM turn_groups
   )`;
 
+function hasHistoryTotals(database, { provider, threadId }) {
+  return Boolean(database.prepare("SELECT 1 FROM chat_thread_totals WHERE provider=? AND thread_id=?")
+    .get(provider, threadId));
+}
+
 function rebuildHistoryOrder(database, task, positions = null) {
   const keys = [task.provider, task.threadId];
   const { base, params } = historyPageQuery([{ ...task, sourceOrder: 0 }], CHAT_HISTORY_VISIBILITY, positions);
@@ -1810,6 +1815,7 @@ export class LocalTaskSyncStore {
         FROM message_commands WHERE client_user_message_id = ?
       `);
       const histories = new Map();
+      const pageOrderUpdates = new Map();
       let recovered = 0;
       let inspectedBytes = 0;
       let acceptedBytes = 0;
@@ -1858,10 +1864,19 @@ export class LocalTaskSyncStore {
           );
           if (nextTurn === turn) continue;
           const cleaned = cleanHistory([nextTurn], 1, { provider });
-          this.#writeHistory({ provider, threadId }, cleaned, [Number(rows[0].position)]);
+          const task = { provider, threadId };
+          const key = `${provider}\0${threadId}`;
+          let update = pageOrderUpdates.get(key);
+          if (!update) {
+            update = { task, positions: hasHistoryTotals(this.#database, task) ? [] : null };
+            pageOrderUpdates.set(key, update);
+          }
+          const position = Number(rows[0].position);
+          this.#writeHistory(task, cleaned, [position], { rebuildOrder: false });
+          update.positions?.push(position);
           // Invalidate the whole-Thread search fingerprint; update only this
           // turn's history documents, leaving journal and other turns intact.
-          this.#writeSearchHistory({ provider, threadId }, cleaned, "");
+          this.#writeSearchHistory(task, cleaned, "");
           recovered += 1;
           continue;
         }
@@ -1879,6 +1894,11 @@ export class LocalTaskSyncStore {
         if (JSON.stringify(nextTurn) === JSON.stringify(history[position])) continue;
         history[position] = nextTurn;
         recovered += 1;
+      }
+      // Turn/message writes invalidate the Thread summary. Restore it once
+      // for all repaired positions before this transaction commits.
+      for (const { task, positions } of pageOrderUpdates.values()) {
+        rebuildHistoryOrder(this.#database, task, positions);
       }
       for (const [key, history] of histories) {
         const [provider, threadId] = key.split("\0");
@@ -1956,12 +1976,10 @@ export class LocalTaskSyncStore {
     );
   }
 
-  #writeHistory(task, history, positions = null) {
+  #writeHistory(task, history, positions = null, { rebuildOrder = true } = {}) {
     const provider = task.provider;
     const threadId = task.threadId;
-    const indexedPositions = positions && this.#database.prepare(
-      "SELECT 1 FROM chat_thread_totals WHERE provider=? AND thread_id=?",
-    ).get(provider, threadId) ? positions : null;
+    const indexedPositions = rebuildOrder && positions && hasHistoryTotals(this.#database, task) ? positions : null;
     if (positions) {
       const remove = this.#database.prepare(`
         DELETE FROM task_read_model_turns WHERE provider = ? AND thread_id = ? AND position = ?
@@ -2046,7 +2064,7 @@ export class LocalTaskSyncStore {
         );
       });
     });
-    rebuildHistoryOrder(this.#database, task, indexedPositions);
+    if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions);
   }
 
   #writeSearchDocument(document, { replace = true } = {}) {
