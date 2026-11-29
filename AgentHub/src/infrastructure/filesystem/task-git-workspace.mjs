@@ -21,7 +21,7 @@ import { readSelectedCheckoutAuthority, verifySelectedCompositionFiles, verifySe
 import { canonicalPath } from "./config.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
-import { mergeSelectedResults, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
+import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
 import { synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
 import { manualDeliveryReferenceSourceBinding } from "../../domain/task-checklist.mjs";
@@ -1639,6 +1639,16 @@ export class TaskGitWorkspaceService {
       const stageRoot = this.#nativeIntegrationStaging(record).root;
       const stage = await measureTaskOperation("test-detached-stage", async () => {
         try {
+          const direct = await prepareNativeGitObjects({
+            git: (args, options = {}) => this.#runOwned(args, { ...options, cwd: root, lease: reader,
+              guardRepositoryRoot: root, timeoutMs: 300_000 }),
+            baseCommit: record.before,
+            tasks: [{ taskId, baseCommit: snapshot.baseCommit, resultCommit: snapshot.headCommit }],
+            identity: this.#nativeIntegrationStaging(record).identity,
+          });
+          if (direct) {
+            return { root, record, composition: { ...direct, root }, proof, direct: true };
+          }
           const composition = await this.#nativeIntegrationComposition(record, lease, { ordinaryStage: "detached" });
           const journal = await readFile(path.join(stageRoot, "merge.json"));
           // Import only immutable objects. Fetch does not write FETCH_HEAD or any branch.
@@ -4283,17 +4293,12 @@ export class TaskGitWorkspaceService {
           }
           const historyAuthority = successor.nativeHistoryAuthority ? await this.#nativeHistoryAuthority(successor.snapshot,
             { mainCommit: successor.mainCommit, headCommit: successor.before }, ownedLease, successor.nativeHistoryAuthority) : null;
-          const staging = this.#nativeIntegrationStaging(successor);
-          const captured = JSON.parse(await readFile(path.join(staging.root, "merge.json"), "utf8"));
-          if (!samePath(successor.stageRoot, path.join(staging.root, "repository"))
-              || JSON.stringify(captured.identity) !== JSON.stringify(staging.identity)
-              || captured.next !== 1 || captured.head !== tip || captured.conflict || captured.merging
-) throw new Error("Native Test successor capture changed");
+          const captured = await this.#readNativeTestCapture(successor);
           await assertNativePreparedComposition({
             git: (args, options = {}) => this.#runOwned(args, { ...options, cwd: successor.stageRoot, lease: ownedLease }),
             baseCommit: successor.before, tasks: [{ taskId: proof.taskId, baseCommit: successor.snapshot.baseCommit,
               resultCommit: proof.resultCommit }], merges: captured.merges, head: tip, tree: successor.targetTree,
-            identity: staging.identity, historyAuthority,
+            identity: captured.identity, historyAuthority,
           });
           await this.#nativeHistoryOrigin(successor.snapshot, successor.nativeHistoryAuthority, ownedLease);
           tip = successor.before;
@@ -4305,16 +4310,11 @@ export class TaskGitWorkspaceService {
           throw new Error("Native Test managed source binding changed");
         }
         const git = (args, cwd = repoRoot) => this.#runOwned(["--no-optional-locks", ...args], { cwd, lease: ownedLease });
-        const { root, identity } = this.#nativeIntegrationStaging(record);
-        const capture = JSON.parse(await readFile(path.join(root, "merge.json"), "utf8"));
-        if (!samePath(record.stageRoot, path.join(root, "repository"))
-            || JSON.stringify(capture.identity) !== JSON.stringify(identity)
-            || capture.next !== 1 || capture.head !== record.target || capture.conflict || capture.merging
-            || capture.merges?.length !== 1 || capture.merges[0].taskId !== taskId
-            || capture.merges[0].resultCommit !== s.headCommit || capture.merges[0].commit !== record.target
-            || await git(["rev-parse", "refs/heads/main^{commit}"]) !== record.mainCommit
+        const capture = await this.#readNativeTestCapture(record);
+        if (await git(["rev-parse", "refs/heads/main^{commit}"]) !== record.mainCommit
             || await git(["rev-parse", `${s.baseRef}^{commit}`]) !== s.baseCommit
-            || await git(["show", "-s", "--format=%P", record.target]) !== `${record.before} ${s.headCommit}`
+            || (!capture.merges[0].contained
+              && await git(["show", "-s", "--format=%P", record.target]) !== `${record.before} ${s.headCommit}`)
             || await git(["rev-parse", `${record.target}^{tree}`]) !== record.targetTree
             || await git(["rev-parse", "refs/heads/dev^{commit}"]) !== currentDev
             || await git(["symbolic-ref", "-q", "HEAD"], s.projectRoot) !== `refs/heads/${s.branch}`
@@ -4323,7 +4323,8 @@ export class TaskGitWorkspaceService {
             || await git(["symbolic-ref", "-q", "HEAD"], record.devRoot) !== "refs/heads/dev") {
           throw new Error("Applied native Test Git binding changed");
         }
-        for (const cwd of [record.devRoot, record.stageRoot]) {
+        const checkouts = record.ordinaryGitObjects ? [record.devRoot] : [record.devRoot, record.stageRoot];
+        for (const cwd of checkouts) {
           const expected = cwd === record.devRoot ? currentDev : record.target;
           if (await git(["rev-parse", "HEAD^{commit}"], cwd) !== expected
               || await git(["rev-parse", "HEAD^{tree}"], cwd) !== await git(["rev-parse", `${expected}^{tree}`])
@@ -4339,7 +4340,7 @@ export class TaskGitWorkspaceService {
             baseCommit: record.before,
             tasks: [{ taskId, baseCommit: s.baseCommit, resultCommit: s.headCommit }],
             merges: capture.merges, head: record.target, tree: record.targetTree,
-            identity, historyAuthority,
+            identity: capture.identity, historyAuthority,
           });
         await this.#nativeHistoryOrigin(s, record.nativeHistoryAuthority, ownedLease);
         await ownedLease.assertOwned();
@@ -4515,7 +4516,7 @@ export class TaskGitWorkspaceService {
         if (!file.isFile() || file.isSymbolicLink() || !/^[a-f0-9]{64}\.json$/u.test(file.name)) throw new Error("Native integration custody entry changed");
         const pathname = path.join(directory, key.name, file.name), bytes = await readFile(pathname);
         const record = JSON.parse(bytes);
-        if (!samePath(this.#nativeIntegrationStaging(record).root, root)) continue;
+        if (record.ordinaryGitObjects || !samePath(this.#nativeIntegrationStaging(record).root, root)) continue;
         if (record.kind !== "native-task-integration-v1" || record.snapshot.taskId !== taskId
             || file.name !== createHash("sha256").update(record.operationId).digest("hex") + ".json"
             || JSON.stringify(this.#nativeIntegrationStaging(record).identity) !== JSON.stringify(state.identity)) throw new Error("Original native capture binding changed");
@@ -4612,7 +4613,35 @@ export class TaskGitWorkspaceService {
     });
   }
 
+  async #readNativeTestCapture(record) {
+    const { root, identity } = this.#nativeIntegrationStaging(record);
+    const captured = record.ordinaryGitObjects
+      ? { identity, next: 1, head: record.target, merges: record.ordinaryGitObjects }
+      : JSON.parse(await readFile(path.join(root, "merge.json"), "utf8"));
+    const repository = record.ordinaryGitObjects ? record.snapshot.repositoryRoot : path.join(root, "repository");
+    const step = captured.merges?.[0];
+    if (!samePath(record.stageRoot, repository) || JSON.stringify(captured.identity) !== JSON.stringify(identity)
+        || captured.next !== 1 || captured.head !== record.target || captured.conflict || captured.merging
+        || captured.merges?.length !== 1 || step.taskId !== record.snapshot.taskId
+        || step.resultCommit !== record.snapshot.headCommit || step.commit !== record.target) {
+      throw new Error("Native Test capture changed");
+    }
+    return captured;
+  }
+
   async #assertOrdinaryTestStage(record, stage) {
+    if (stage.direct) {
+      const { composition, record: input } = stage;
+      if (record.operationId !== input.operationId || record.before !== input.before || record.mainCommit !== input.mainCommit
+          || record.snapshot.headCommit !== input.snapshot.headCommit || record.snapshot.baseCommit !== input.snapshot.baseCommit
+          || !samePath(record.snapshot.repositoryRoot, composition.root)
+          || (record.target && (record.target !== composition.head || record.targetTree !== composition.tree
+            || !samePath(record.stageRoot, composition.root)
+            || JSON.stringify(record.ordinaryGitObjects) !== JSON.stringify(composition.merges)))) {
+        throw new Error("Ordinary Test object proof binding changed");
+      }
+      return;
+    }
     const { root, identity } = this.#nativeIntegrationStaging(record);
     const { composition, journal } = stage;
     const repository = path.join(root, "repository");
@@ -4652,6 +4681,14 @@ export class TaskGitWorkspaceService {
     }
     const ownedGitAt = (cwd, args, options = {}) => this.#runOwned(args, { ...options, cwd, lease, guardScope,
       guardRepositoryRoot: snapshot.repositoryRoot, timeoutMs: 300_000 });
+    if (record.ordinaryGitObjects) {
+      const capture = await this.#readNativeTestCapture(record);
+      const git = (args, options) => ownedGitAt(snapshot.repositoryRoot, args, options);
+      await assertNativeMergedResults({ git, baseCommit: record.before,
+        tasks: [{ taskId: snapshot.taskId, baseCommit: snapshot.baseCommit, resultCommit: snapshot.headCommit }],
+        merges: capture.merges, head: record.target, tree: record.targetTree, identity });
+      return { root: snapshot.repositoryRoot, head: record.target, tree: record.targetTree, merges: capture.merges };
+    }
     const objectStore = record.objectStorage
       ? this.#createNativeObjectStore({ sourceRoot: snapshot.repositoryRoot, lease }, guardScope) : null;
     const retirementDatabase = record.target && await lstat(path.join(this.dataDir, "runtime.sqlite")).catch(error => {
@@ -4842,7 +4879,7 @@ export class TaskGitWorkspaceService {
     // lifecycle calls always supply their original durable operation id.
     operationId ??= `native:${snapshot.taskId}:${snapshot.headCommit}`;
     return this.#withClearDevLock(snapshot.repositoryRoot, lease, async (ownedLease) => {
-      await this.#importCustodySnapshotOwned(snapshot, ownedLease);
+      if (!ordinaryTestStage?.direct) await this.#importCustodySnapshotOwned(snapshot, ownedLease);
       const file = this.#nativeIntegrationFile(snapshot.taskId, snapshot.repositoryRoot, operationId);
       let record = await this.pendingNativeIntegrationOwned({ taskId: snapshot.taskId,
         projectRoot: snapshot.repositoryRoot, operationId, lease: ownedLease });
@@ -4946,6 +4983,7 @@ export class TaskGitWorkspaceService {
           record.target = composition.head;
           record.targetTree = composition.tree;
           record.stageRoot = composition.root;
+          if (ordinaryTestStage?.direct) record.ordinaryGitObjects = composition.merges;
         } catch (error) {
           if (error.code !== "RELEASE_NATIVE_MERGE_CONFLICT") throw error;
           if (await git(["rev-parse", `refs/heads/${this.devBranch}^{commit}`]) !== record.before
@@ -4962,7 +5000,7 @@ export class TaskGitWorkspaceService {
       }
       // The target is journaled before import. Reopen must also finish that
       // import when the process stopped between these two steps.
-      if (!ordinaryTestStage?.composition) {
+      if (!ordinaryTestStage?.composition && !record.ordinaryGitObjects) {
         await git(["fetch", "--no-tags", record.stageRoot, record.target]);
         await sourceFence();
       }
@@ -4978,9 +5016,12 @@ export class TaskGitWorkspaceService {
         await sourceFence();
         if (ref !== record.target) await git(["update-ref", `refs/heads/${this.devBranch}`, record.target, record.before]);
         await git(["symbolic-ref", "HEAD", `refs/heads/${this.devBranch}`]);
-        await sourceFence();
-        await this.assertNativeIntegrationOwned(snapshot,
-          { operationId, lease: ownedLease, nativeAbsorptionInput, nativeAbsorptionHistory, validateAbsorption });
+        // An ordinary live cutover keeps this dev lease through its single terminal readback.
+        if (!ordinaryTestStage?.direct) {
+          await sourceFence();
+          await this.assertNativeIntegrationOwned(snapshot,
+            { operationId, lease: ownedLease, nativeAbsorptionInput, nativeAbsorptionHistory, validateAbsorption });
+        }
       } catch (error) {
         throw Object.assign(new Error(`Native Test original Git effect requires readback: ${error.message}`), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
       }

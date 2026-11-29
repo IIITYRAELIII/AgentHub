@@ -80,6 +80,12 @@ test("original native Test metadata recovery is terminal-only, fenced and idempo
     createHash("sha256").update(operationId).digest("hex") + ".json");
   const nativeBytes = await readFile(nativeFile);
   const native = JSON.parse(nativeBytes);
+  assert.equal(native.stageRoot, primary);
+  assert.equal(native.ordinaryGitObjects.length, 1);
+  assert.equal(native.ordinaryGitObjects[0].commit, before);
+  assert.equal(await git(primary, "show", "-s", "--format=%P", before),
+    native.before + " " + sourceHead);
+  await assert.rejects(readdir(path.join(dataDir, "task-native-merges")), { code: "ENOENT" });
   for (const [name, dir] of [["source", source.projectRoot], ["dev", native.devRoot]]) {
     await t.test("reject changed " + name, async () => {
       const file = path.join(dir, "unexpected.txt"); await writeFile(file, "drift");

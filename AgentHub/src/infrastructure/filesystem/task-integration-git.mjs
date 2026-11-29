@@ -25,7 +25,7 @@ import { canonicalPath } from "./config.mjs";
 import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../process/interprocess-lock.mjs";
 import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 import { publicationStateFile, publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
-import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, mergeSelectedResults, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
+import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
 
 const RELEASE_MARKER = "agent-hub-release-clone.json";
 const RELEASE_BRANCH = "PreRelease";
@@ -1675,6 +1675,7 @@ export class TaskIntegrationGitService {
         }
         return { root: oldRoot, identityHash: taskGitIdentityHash(oldIdentity), head: retained.preReleaseHead,
           tree: retained.tree, journalHash: sha256(bytes), mergesHash: taskGitIdentityHash(old.merges),
+          ordinaryGitObjects: state.ordinaryGitObjects === true, merges: old.merges,
           verifyInRepository: retainedGit => assertNativePreparedComposition({ git: retainedGit, baseCommit,
             tasks: oldTasks, merges: old.merges, head: retained.preReleaseHead, tree: retained.tree,
              identity: oldIdentity, historyAuthority: oldAuthority, testRepositoryRoot: initial.root }),
@@ -1688,20 +1689,62 @@ export class TaskIntegrationGitService {
         if (state.version !== 1 || stableManifest(state.identity) !== stableManifest(identity)
             || state.next !== tasks.length || state.conflict || state.merging || state.provisioningObjects
             || state.head !== head) throw interruptedAwaitRefusal("completed native selection differs");
-        await preparationObjectStore().withInputMath({
-          sourceRoot: clone.releaseRoot, inputs: [head, baseCommit, ...tasks.map(task => task.resultCommit)],
-        }, ({ repository }) => assertNativeMergedResults({
-          git: (args, options = {}) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repository }),
-          baseCommit, tasks, merges: state.merges, head, tree, identity,
-        }));
+        if (state.ordinaryGitObjects === true) {
+          await assertNativeMergedResults({ git: historyGit, baseCommit, tasks, merges: state.merges, head, tree, identity });
+        } else {
+          await preparationObjectStore().withInputMath({
+            sourceRoot: clone.releaseRoot, inputs: [head, baseCommit, ...tasks.map(task => task.resultCommit)],
+          }, ({ repository }) => assertNativeMergedResults({
+            git: (args, options = {}) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repository }),
+            baseCommit, tasks, merges: state.merges, head, tree, identity,
+          }));
+        }
         return { head, tree, merges: state.merges };
       };
-      const composition = preparedPromotion ? await readPreparedComposition() : await mergeSelectedResults({
+      let directComposition = null, acceptedPrefix;
+      if (!preparedPromotion) {
+        const stateFile = path.join(mergeRoot, "merge.json");
+        await assertPlainIsolationPath(mergeRoot);
+        const saved = await awaitEvidenceBytes(stateFile, { optional: true });
+        const state = saved ? JSON.parse(saved) : null;
+        if (state?.ordinaryGitObjects === true) {
+          if (state.version !== 1 || stableManifest(state.identity) !== stableManifest(identity)
+              || state.next !== tasks.length || state.conflict || state.merging || state.provisioningObjects) {
+            throw interruptedAwaitRefusal("completed native selection differs");
+          }
+          const { head, tree, merges } = state;
+          await assertNativeMergedResults({ git: historyGit, baseCommit, tasks, merges, head, tree, identity });
+          directComposition = { head, tree, merges };
+        } else if (!state && awaitOperationId && commitPrepared && !nativeAwaitRecovery
+            && !forwardPreparation && !preparationGuard) {
+          acceptedPrefix = await readAcceptedPrefix?.();
+          if (checkpoint && !acceptedPrefix) {
+            const legacy = await readLegacyReuseBinding();
+            if (legacy?.ordinaryGitObjects) {
+              await legacy.verifyInRepository(historyGit);
+              if (!await legacy.unchanged()) throw new Error("Retained prepared prefix custody changed");
+              acceptedPrefix = { head: legacy.head, tree: legacy.tree, merges: legacy.merges };
+              recordTaskOperationTiming("native:prefix-reused", { count: legacy.merges.length });
+            }
+          }
+          if (!checkpoint || acceptedPrefix) {
+            directComposition = await prepareNativeGitObjects({
+              git: historyGit, baseCommit, tasks, identity, prefix: acceptedPrefix,
+            });
+            if (directComposition) {
+              await mkdir(mergeRoot, { recursive: true });
+              await writeJsonAtomic(stateFile, { version: 1, identity, next: tasks.length,
+                ...directComposition, ordinaryGitObjects: true });
+            }
+          }
+        }
+      }
+      const composition = preparedPromotion ? await readPreparedComposition() : directComposition ?? await mergeSelectedResults({
         root: mergeRoot, sourceRoot: clone.releaseRoot, baseCommit, tasks, identity,
         reuseContext: { repositoryRoot: initial.root, primaryGitCommonDir: initial.commonDir,
           baseProvenance: provenance ?? null, historyAuthority: historyAuthority ?? null },
         readLegacyReuseBinding,
-        readAcceptedPrefix,
+        readAcceptedPrefix: acceptedPrefix === undefined ? readAcceptedPrefix : () => acceptedPrefix,
         deliveredHead: checkpoint?.preReleaseHead ?? null,
         deferEmptyPrefixDiscovery: Boolean(awaitOperationId && !checkpoint && !forwardPreparation
           && !preparationGuard && !nativeAwaitRecovery),
@@ -1862,7 +1905,9 @@ export class TaskIntegrationGitService {
         if (await git(["rev-parse", `${branchRef}^{commit}`]) !== composition.head) throw new Error("Native candidate ref changed");
         await requireCheckout(composition.head);
       } else {
-        if (!preparedPromotion) await git(["-c", "fetch.unpackLimit=1", "fetch", "--no-tags", composition.root, composition.head]);
+        if (!preparedPromotion && !directComposition) {
+          await git(["-c", "fetch.unpackLimit=1", "fetch", "--no-tags", composition.root, composition.head]);
+        }
         if (!journal || ["completed", "rolled_back"].includes(journal.phase)) {
           const before = {
             head: await git(["rev-parse", "HEAD^{commit}"]),

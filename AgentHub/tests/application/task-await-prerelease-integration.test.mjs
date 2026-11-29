@@ -213,6 +213,13 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
   assert.ok(first.proof.manifestHash);
   const second = await accept("second", "second.txt", "second-accepted");
   assert.ok(second.proof.manifestHash);
+  const prepared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const preparedMerges = path.join(path.dirname(prepared.releaseRoot), "native-merges");
+  for (const name of await readdir(preparedMerges)) {
+    const capture = path.join(preparedMerges, name);
+    assert.equal(JSON.parse(await readFile(path.join(capture, "merge.json"), "utf8")).ordinaryGitObjects, true);
+    await assert.rejects(readdir(path.join(capture, "repository")), { code: "ENOENT" });
+  }
   assert.equal(timings.filter(event => event.operationId === "second-accepted"
     && event.stage === "native:promotion-authority" && event.phase === "end").length, 3);
   assert.equal(timings.find(event => event.operationId === "second-accepted"
