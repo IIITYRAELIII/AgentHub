@@ -408,18 +408,24 @@ export async function assertInstalledLocalSourceBaseline({
   const changed = String(await git(["diff", "--name-only", "--no-renames", "-z", publishedRevision, p.sourceBaseCommit]))
     .split("\0").filter(Boolean);
   const objects = await readAgentHubSourceTree(git, p.sourceBaseCommit);
-  const runtimePaths = changed.filter(file => file.startsWith("AgentHub/") && !metadata(file.slice(9))
+  const changedSources = changed.filter(file => file.startsWith("AgentHub/") && !metadata(file.slice(9))
     && !file.slice(9).startsWith("RuntimeHost/") && !hostInputs.has(file.slice(9)));
-  for (const file of runtimePaths) {
+  // Portable source proves the checkout separately from the packaged runtime.
+  // A changed runtime input must still be present in the installed manifest.
+  const retainedOnly = new Set(portable ? changedSources.filter(file => {
+    const relative = file.slice(9);
+    return !files.has(relative) && !isRuntimeSourceFile(relative);
+  }) : []);
+  for (const file of changedSources) {
     if (objects.get(file)?.mode !== "100644") reject("carry requires regular non-executable Git source entries");
   }
   const needsHost = changed.some(file => file.startsWith("AgentHub/") && hostInputs.has(file.slice(9)));
-  const sources = await sourceBlobs(git, objects, [...new Set([...runtimePaths,
+  const sources = await sourceBlobs(git, objects, [...new Set([...changedSources,
     ...(needsHost ? [...hostInputs].map(relative => `AgentHub/${relative}`) : [])])]);
   const observedFiles = onVerified ? await observeRuntimeContent([
     path.join(releaseRoot, "runtime-manifest.json"), path.join(runtimeRoot, "current.json"),
     ...(publishedOnly ? manifest.files.map(file => releasePath(releaseRoot, file.path))
-      : runtimePaths.map(relative => releasePath(releaseRoot, relative.slice(9)))),
+      : changedSources.map(file => releasePath(retainedOnly.has(file) ? manifest.sourceRoot : releaseRoot, file.slice(9)))),
     ...(needsHost ? [
       path.join(releaseRoot, "AgentHub.RuntimeHost.exe"),
       path.join(releaseRoot, "AgentHub.RuntimeHost.source.sha256"),
@@ -444,12 +450,17 @@ export async function assertInstalledLocalSourceBaseline({
     if (metadata(relative)) continue;
     if (objects.get(file)?.mode !== "100644") reject("carry requires regular non-executable Git source entries");
     if (hostInputs.has(relative)) { hostChanged = true; continue; }
+    const source = sources.get(file);
+    if (retainedOnly.has(file)) {
+      if (!sourceMatches(source, await regular(releasePath(manifest.sourceRoot, relative)), relative)) {
+        reject("retained source checkout changed (physical bytes): " + relative);
+      }
+      continue;
+    }
     const installed = files.get(relative);
-    // Non-runtime executable/source changes cannot hide in a carry envelope.
     if (!installed) reject(`carry path is absent from the installed runtime: ${relative}`);
     const physical = await regular(path.join(releaseRoot, relative));
     if (sha(physical) !== installed.sha256 || physical.length !== installed.bytes) reject(`installed bytes changed: ${relative}`);
-    const source = sources.get(file);
     if (!sourceMatches(source, physical, relative)) reject("source differs from installed bytes: " + relative);
     if (portable && !sourceMatches(source, await regular(path.join(manifest.sourceRoot, relative)), relative)) {
       reject("retained source checkout changed (physical bytes): " + relative);

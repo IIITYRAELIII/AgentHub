@@ -32,7 +32,8 @@ async function commit(root, message) {
   await git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message]);
   return git(root, ["rev-parse", "HEAD"]);
 }
-async function fixture(t, { conflict = false, retainedSource = false, selectedCount = 1, compiledHost = false } = {}) {
+async function fixture(t, { conflict = false, retainedSource = false, selectedCount = 1, compiledHost = false,
+  sourceOnlyInstaller = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-local-source-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const origin = path.join(root, "origin.git"), primary = path.join(root, "primary"), carry = path.join(root, "carry");
@@ -55,6 +56,7 @@ async function fixture(t, { conflict = false, retainedSource = false, selectedCo
   const published = await commit(carry, "OWN publication");
   await git(carry, ["push", "origin", "HEAD:main"]);
   await save(carry, "AgentHub/server.mjs", "export const repair = 1;\n");
+  if (sourceOnlyInstaller) await save(carry, "AgentHub/distribution/install_release.py", "# dev-only installer\n");
   const source = await commit(carry, "installed local repair");
   const feature = path.join(root, "feature");
   await git(primary, ["worktree", "add", "-b", "selected-feature", feature, main]);
@@ -132,7 +134,7 @@ async function portableSourceFixture(t, options = {}) {
 }
 
 test("portable installation prepares a PUBLIC candidate using the exact retained manifest", async t => {
-  const f = await portableSourceFixture(t, { selectedCount: 2 });
+  const f = await portableSourceFixture(t, { selectedCount: 2, sourceOnlyInstaller: true });
   const before = await Promise.all([f.currentFile, f.installedFile, f.preparedFile].map(file => readFile(file)));
   const provenance = await f.derive();
   assert.equal(provenance.installedManifestSha256, hash(f.installed));
@@ -151,10 +153,38 @@ test("portable installation prepares a PUBLIC candidate using the exact retained
     "export const selected = 1;");
   await assert.rejects(git(candidate.releaseRoot, ["merge-base", "--is-ancestor", f.source, candidate.preReleaseHead]),
     { code: 1 });
+  await assert.rejects(git(candidate.releaseRoot,
+    ["cat-file", "-e", candidate.preReleaseHead + ":AgentHub/distribution/install_release.py"]), { code: 128 });
   assert.deepEqual(await Promise.all([f.currentFile, f.installedFile, f.preparedFile].map(file => readFile(file))), before);
   assert.deepEqual(await readFile(path.join(f.release, "server.mjs")), f.physical);
   assert.equal(await git(f.carry, ["rev-parse", "HEAD"]), f.source);
   assert.equal(await git(f.primary, ["rev-parse", "HEAD"]), f.main);
+});
+
+test("portable dev verifies excluded installer source and still requires changed runtime files", async t => {
+  const f = await portableSourceFixture(t, { sourceOnlyInstaller: true });
+  const relative = "AgentHub/distribution/install_release.py";
+  const original = await readFile(path.join(f.carry, relative));
+  let recheck;
+  const proof = await installedNativeHistoryBaseline({ ...f.input, onVerified: (_proof, verify) => { recheck = verify; } });
+  assert.equal(proof.sourceBaseCommit, f.source);
+  assert.equal(proof.compositionBaseCommit, f.published);
+  assert.equal(typeof recheck, "function");
+  await recheck();
+
+  await git(f.carry, ["update-index", "--assume-unchanged", relative]);
+  await save(f.carry, relative, "# substituted source\n");
+  assert.equal(await git(f.carry, ["status", "--porcelain=v1"]), "");
+  await assert.rejects(recheck(), /file changed after content proof/u);
+  await assert.rejects(installedNativeHistoryBaseline(f.input), /retained source checkout changed \(physical bytes\)/u);
+  await save(f.carry, relative, original);
+  await git(f.carry, ["update-index", "--no-assume-unchanged", relative]);
+
+  const prepared = JSON.parse(await readFile(f.preparedFile));
+  prepared.files = prepared.files.filter(file => file.path !== "server.mjs");
+  const omitted = await installPortableManifest(f, Buffer.from(JSON.stringify(prepared)));
+  await assert.rejects(installedNativeHistoryBaseline({ ...f.input, environment: omitted.environment }),
+    /carry path is absent from the installed runtime: server.mjs/u);
 });
 
 test("portable installation refuses absent or substituted prepared evidence, source and physical bytes", async t => {

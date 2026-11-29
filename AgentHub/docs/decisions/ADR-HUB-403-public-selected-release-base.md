@@ -50,8 +50,10 @@ path or assert source authority.
 Ordinary Test and Await still verify the original Git commit/tree/patch,
 checkout, physical installed and source bytes, compiled Host provenance,
 trusted origin and selection. Revalidation reads both manifests, the current
-pointer, and the retained checkout again. The published or exact OWN proof
-supplies composition and metadata bases. The local installed source remains
+pointer, and the retained checkout again. An excluded source file changed in a portable dev build, such as an installer
+script, is verified against the retained Git checkout. A changed runtime input
+still requires installed manifest and byte proof. The published or exact OWN
+proof supplies composition and metadata bases. The local installed source remains
 operational provenance; a separately selected result is required to deliver
 its change. The operator environment is unnecessary once the exact installed
 source is already the published baseline.
