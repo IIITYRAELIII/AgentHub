@@ -118,6 +118,42 @@ test("process death recovers running work as unknown, never as running fact", as
   })?.status, "reconciling");
 });
 
+test("scoped active lookup preserves original order and committed visibility before and after indexing", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-maintenance-active-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "runtime.sqlite");
+  const scope = { kind: "restart", streamId: "agent-hub-installer", threadId: "runtime-root" };
+  const at = "2026-11-30T03:00:00.000Z";
+  const store = new MaintenanceOperationStore({ dataDir: directory, now: () => at });
+  const first = store.create({ ...scope, operationId: "a-active", status: "blocked" });
+  const last = store.create({ ...scope, operationId: "z-active", status: "requested" });
+  store.create({ ...scope, operationId: "later-terminal", status: "succeeded", updatedAt: "2026-11-30T04:00:00.000Z" });
+  store.create({ ...scope, operationId: "later-other", threadId: "other-root", status: "running",
+    updatedAt: "2026-11-30T05:00:00.000Z" });
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec("DROP INDEX IF EXISTS maintenance_operations_active_scope_idx");
+    const reopened = new MaintenanceOperationStore({ dataDir: directory, now: () => at });
+    writer.exec("BEGIN IMMEDIATE");
+    try {
+      writer.prepare("UPDATE maintenance_operations SET status = 'failed' WHERE operation_id = ?").run(first.operationId);
+      assert.equal(reopened.activeForReadonly(scope).operationId, first.operationId);
+    } finally {
+      writer.exec("ROLLBACK");
+    }
+    assert.equal(reopened.activeFor(scope).operationId, first.operationId);
+    assert.equal(reopened.latestRestart(scope).operationId, first.operationId);
+    const changed = reopened.transition(last.operationId, { status: "running" }, { expectedRevision: last.revision });
+    assert.equal(changed.applied, true);
+    assert.equal(reopened.activeForReadonly(scope).operationId, last.operationId);
+    reopened.settle(last.operationId, { succeeded: true });
+    reopened.settle(first.operationId, { succeeded: false });
+    assert.equal(reopened.activeForReadonly(scope), null);
+  } finally {
+    writer.close();
+  }
+});
+
 test("a reordered stale transition cannot overwrite a newer revision", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-maintenance-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
