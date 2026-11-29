@@ -218,6 +218,7 @@ export class ManagedRunHistoryService {
             outcome,
             transport,
             monotonicDurationMs: finishedAt - traceStartedAt,
+            queueDepth: writeTiming?.queueDepth,
             sqliteBusyWaitMs: writeTiming?.contentionWaitMs,
             metadata: {
               provider: run.provider, threadId: run.threadId, turnId,

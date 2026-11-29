@@ -266,6 +266,7 @@ test("the committed final returns while a later history write is still waiting",
     assert.equal(extra, undefined);
     assert.equal(span.commandId, run.clientUserMessageId);
     assert.equal(span.outcome, "succeeded");
+    assert.equal(span.queueDepth, 0);
     assert.equal(span.metadata.terminalRevision, 1);
     for (const key of ["prepareMs", "captureMs", "queueWaitMs", "transactionMs", "postCommitMs"]) {
       const time = span.metadata[key];
@@ -277,6 +278,39 @@ test("the committed final returns while a later history write is still waiting",
     await Promise.allSettled([persist, foreignWrite]);
   }
   assert.equal(store.historyTurn(later)?.answer, "Later answer");
+});
+
+test("terminal trace persists the number of preceding writes at enqueue", async (t) => {
+  const { store, writer, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
+  const recordHistory = store.recordHistory.bind(store);
+  const enqueued = Promise.withResolvers();
+  store.recordHistory = (...args) => {
+    const pending = recordHistory(...args);
+    enqueued.resolve();
+    return pending;
+  };
+  writer.exec("BEGIN IMMEDIATE");
+  const earlier = recordHistory({ ...run, threadId: "thread-earlier" }, [
+    { id: "turn-earlier", answer: "Earlier answer", completed: true },
+  ]);
+  const persist = service.persist(run, completion);
+  try {
+    await Promise.race([enqueued.promise, persist.then(() => assert.fail("no history write was enqueued"))]);
+    assert.equal(store.mutationDiagnostics().queued, 2);
+    assert.equal(store.historyTurn(run), null);
+    writer.exec("ROLLBACK");
+    await earlier;
+    assert.deepEqual(await persist, { absorbed: false, terminalRevision: 1 });
+    assert.equal(store.historyTurn(run)?.answer, completion.answer);
+    const traces = await traceStore.readCommandTimeline(run.clientUserMessageId);
+    const span = traces.find((trace) => trace.stage === "terminal-history-phases");
+    assert.equal(span.outcome, "succeeded");
+    assert.equal(span.queueDepth, 1);
+    assert.ok(span.metadata.queueWaitMs > 0);
+  } finally {
+    if (writer.isTransaction) writer.exec("ROLLBACK");
+    await Promise.allSettled([earlier, persist]);
+  }
 });
 
 test("a rolled-back history write reports failure without a commit or a success marker", async (t) => {
@@ -295,6 +329,7 @@ test("a rolled-back history write reports failure without a commit or a success 
   const [span] = traces;
   assert.equal(span.commandId, run.clientUserMessageId);
   assert.equal(span.outcome, "failed");
+  assert.equal(span.queueDepth, 0);
   assert.equal(span.metadata.attempts, 1);
   assert.ok(Number.isFinite(span.metadata.transactionMs));
   assert.equal("postCommitMs" in span.metadata, false);
