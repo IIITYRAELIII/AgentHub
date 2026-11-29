@@ -2105,7 +2105,9 @@ async function httpControl(action, params = {}, signal) {
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
   const interactiveTrigger = action === "select-task" ? "stream-selection"
-    : action === "cancel-run" ? "stop-run" : "";
+    : action === "cancel-run" ? "stop-run"
+    : action === "move-stream" ? "move-stream"
+    : action === "deferred-input" ? "deferred-input" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);
@@ -2275,7 +2277,9 @@ async function control(action, params = {}, { signal } = {}) {
     ])] };
   }
   const snapshotBaseline = currentSnapshotBaseline();
-  const commandId = params.clientTraceId || params.clientUserMessageId || commandTrace.currentId() || commandTrace.newId();
+  const commandId = params.clientTraceId
+    || (action !== "deferred-input" && params.clientUserMessageId)
+    || commandTrace.currentId() || commandTrace.newId();
   const taskOperationId = ["board-task-create", "board-task-update", "board-task-status", "board-task-complete", "board-task-remove"].includes(action)
     ? params.operationId || commandTrace.newId() : null;
   const started = performance.now();

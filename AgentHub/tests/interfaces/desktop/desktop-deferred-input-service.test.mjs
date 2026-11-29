@@ -7,6 +7,8 @@ import { RuntimeStateStore } from "../../../src/infrastructure/persistence/runti
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import { DeferredInputPresentationService } from "../../../src/interfaces/desktop/deferred-input-presentation-service.mjs";
 import { DesktopDeferredInputService } from "../../../src/interfaces/desktop/desktop-deferred-input-service.mjs";
+import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
 import { DeferredComposerTransferRegistry } from "../../../src/application/deferred-composer-transfer-registry.mjs";
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
@@ -215,6 +217,57 @@ function createService(item, overrides = {}) {
   };
   return new DesktopDeferredInputService(dependencies);
 }
+
+test("queue control traces retain the action IDs and distinguish waiting from a failed save", async () => {
+  const item = { id: "row-id", clientUserMessageId: "original-message-id", input: "private item text" };
+  const entered = Promise.withResolvers();
+  const save = Promise.withResolvers();
+  const failure = new Error("private reason");
+  const spans = [];
+  const trace = new CommandTraceService({
+    store: { appendBestEffort: (span) => { spans.push(span); return true; } },
+  });
+  let saves = 0;
+  const service = createService(item, {
+    commandTrace: trace, pendingInputs: new Map(), queuedInputs: new Map([[item.id, item]]),
+    saveState() {
+      if (saves++ > 0) return;
+      entered.resolve();
+      return save.promise;
+    },
+  });
+  const { handleDesktopControl } = createDesktopControlRouter({
+    handlers: { "deferred-input": service.handle.bind(service) },
+    mutationActions: ["deferred-input"],
+    concurrentMutationActions: ["deferred-input"],
+    commandTrace: trace,
+  });
+  const act = (action) => handleDesktopControl({
+    action: "deferred-input",
+    params: { id: item.id, action, clientUserMessageId: item.clientUserMessageId, clientTraceId: `click-${action}` },
+    context: { source: "local-mini-app", commandId: `durable-${action}`, traceWireId: `wire-${action}` },
+  });
+  const first = assert.rejects(act("pause"), (error) => error === failure);
+  await entered.promise;
+  const second = act("resume");
+  const stages = (id, stage) => spans.filter((span) =>
+    span.commandId === `click-${id}` && span.stage === stage);
+  assert.deepEqual(stages("resume", "deferred-action").map((span) => span.outcome), ["started"]);
+  assert.deepEqual(stages("resume", "deferred-execute"), []);
+  save.reject(failure);
+  await first;
+  assert.equal((await second).accepted, true);
+  assert.deepEqual(stages("pause", "deferred-state-save").map((span) => span.outcome), ["started", "failed"]);
+  assert.deepEqual(stages("resume", "deferred-state-save").map((span) => span.outcome), ["started", "succeeded"]);
+  for (const subaction of ["pause", "resume"]) {
+    const [start, terminal] = stages(subaction, "deferred-action");
+    assert.equal(terminal.metadata.operationSpanId, start.metadata.operationSpanId);
+    assert.equal(terminal.metadata.subaction, subaction);
+    assert.equal(terminal.metadata.wireRequestId, `wire-${subaction}`);
+    assert.equal(stages(subaction, "control-handler").length, 2);
+  }
+  assert.doesNotMatch(JSON.stringify(spans), /private|original-message-id|row-id/u);
+});
 
 test("an existing queued release event steers under its original IDs and an accepted retry has no effect", async () => {
   const item = { id: "original-deferred", provider: "codex", threadId: "thread-original", streamId: "stream-original",
