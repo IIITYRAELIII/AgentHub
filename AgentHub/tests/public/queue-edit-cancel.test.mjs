@@ -18,6 +18,101 @@ const oldReceipt = {
   displayText: "Original queued text",
 };
 
+for (const surface of ["web", "vscode"]) {
+  test(`trusted queue clicks keep the same trace through ${surface} transport and readback`, { timeout: 30_000 }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      const initial = snapshot();
+      initial.deferredInputs = ["cancel-item", "edit-item"].map((id) => ({
+        id, clientUserMessageId: `message-${id}`, provider: "codex", threadId: "thread-a",
+        streamId: "stream-a", state: "queued", conflictKind: "task-running",
+        clientProjectionIntent: "queue", text: id, createdAt: "2026-11-30T00:00:00.000Z",
+      }));
+      const events = [], http = [], httpReads = [];
+      page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (request.method() === "GET" && url.pathname === "/api/snapshot") {
+          httpReads.push(url.searchParams.get("clientTraceId"));
+        }
+        if (request.method() !== "POST") return;
+        if (url.pathname === "/api/command-trace/client-events") events.push(...request.postDataJSON().events);
+        if (url.pathname === "/api/control" && request.postDataJSON().action === "deferred-input") {
+          http.push({ wireId: request.postDataJSON().clientHttpRequestId, echo: url.searchParams.get("controlTrace") });
+        }
+        if (url.pathname === "/api/control" && request.postDataJSON().action === "snapshot") {
+          httpReads.push(request.postDataJSON().params.clientTraceId);
+        }
+      });
+      await page.addInitScript(() => {
+        window.__queueTrustedClicks = {};
+        document.addEventListener("click", (event) => {
+          const action = event.target.closest("[data-action]")?.dataset.action;
+          if (event.isTrusted && ["queue-remove", "queue-edit"].includes(action)) {
+            window.__queueTrustedClicks[action] = window.AgentHubCommandTrace.interactionFor(event)?.commandId;
+          }
+        });
+      });
+      await openFixture(page, { fixtureSnapshot: initial, surface, webAppRoot });
+      await page.evaluate(() => {
+        const bridge = window.__fixtureBridge;
+        const previous = bridge.postMessage.bind(bridge);
+        const fixture = window.__agentHubFixture;
+        bridge.postMessage = (message) => {
+          if (message.action !== "deferred-input") return previous(message);
+          fixture.log.push(structuredClone(message));
+          localStorage.setItem("fixture:bridge-log", JSON.stringify(fixture.log));
+          const { action, id, clientUserMessageId } = message.params;
+          const result = action === "composer-prepare" ? {
+            token: "transfer-token", binding: { provider: "codex", threadId: "thread-a", streamId: "stream-a" },
+            draft: { text: "Returned draft", attachments: [] },
+          } : action === "cancel" ? { accepted: true, id, clientUserMessageId, cancelled: true }
+            : { accepted: true, id, committed: true };
+          if (action !== "composer-prepare") {
+            fixture.snapshot = {
+              ...fixture.snapshot, version: action,
+              deferredInputs: fixture.snapshot.deferredInputs.filter((item) => item.id !== id),
+            };
+          }
+          window.dispatchEvent(new MessageEvent("message", {
+            data: { type: "agenthub:control-result", id: message.id, ok: true, result },
+          }));
+        };
+      });
+      await page.locator("[data-action='queue-remove'][data-queue-id='cancel-item']").click();
+      await page.locator("[data-action='queue-remove'][data-queue-id='cancel-item']").waitFor({ state: "detached" });
+      await page.locator("[data-action='queue-edit'][data-queue-id='edit-item']").click();
+      await page.locator("[data-action='queue-edit'][data-queue-id='edit-item']").waitFor({ state: "detached" });
+      const clicks = await page.evaluate(async () => {
+        const trace = window.AgentHubCommandTrace;
+        for (let count = 0; count < 16 && trace.diagnostics().pending; count++) await trace.flush();
+        return window.__queueTrustedClicks;
+      });
+      const cancelId = clicks["queue-remove"], editId = clicks["queue-edit"];
+      assert.ok(cancelId && editId && cancelId !== editId);
+      for (const id of [cancelId, editId]) {
+        assert.ok(events.some((span) => span.commandId === id && span.stage === "ui-interaction"
+          && span.metadata.trigger === "click"));
+      }
+      const calls = await bridgeCalls(page, "deferred-input");
+      assert.deepEqual(calls.map(({ params }) => [params.action, params.id, params.clientTraceId]), [
+        ["cancel", "cancel-item", cancelId],
+        ["composer-prepare", "edit-item", editId],
+        ["composer-commit", "edit-item", editId],
+      ]);
+      assert.equal(calls[0].params.clientUserMessageId, "message-cancel-item");
+      if (surface === "web") {
+        assert.equal(new Set(http.map(({ wireId }) => wireId)).size, 3);
+        assert.ok(http.every(({ wireId, echo }) => wireId && wireId === echo));
+        assert.ok([cancelId, editId].every((id) => httpReads.includes(id)));
+      } else {
+        const reads = await bridgeCalls(page, "snapshot");
+        assert.ok([cancelId, editId].every((id) => reads.some(({ params }) => params.clientTraceId === id)));
+      }
+    } finally { await browser.close(); }
+  });
+}
+
 async function openEditFixture(page) {
   const initial = snapshot([oldReceipt]);
   initial.deferredInputs = [{

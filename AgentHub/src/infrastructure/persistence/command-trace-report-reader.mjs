@@ -25,12 +25,114 @@ function safeMetrics(serialized) {
   ).slice(0, 64));
 }
 
+function safeProfileStack(serialized) {
+  let frames;
+  try { frames = JSON.parse(serialized ?? "null"); } catch { return []; }
+  if (!Array.isArray(frames)) return [];
+  return frames.slice(0, 8).flatMap((frame) => {
+    const file = frame?.file;
+    if (typeof file !== "string" || !/^(?:external|node:[A-Za-z0-9_./-]+|[A-Za-z0-9_@+-][A-Za-z0-9_./@+-]*)$/u.test(file)
+      || file.length > 160 || file.split("/").includes("..")) return [];
+    const name = frame.function;
+    return [{
+      file,
+      function: typeof name === "string" && /^(?:\([a-z ]{1,30}\)|[A-Za-z_$][A-Za-z0-9_.$:# <>-]{0,99})$/u.test(name)
+        ? name : "(anonymous)",
+      line: Number.isSafeInteger(frame.line) && frame.line >= 0 ? frame.line : 0,
+    }];
+  });
+}
+
+function readCommandProfile(database, commandId, fromMs, toMs) {
+  const maxSpans = 1024;
+  const rows = database.prepare(`
+    SELECT span_id AS spanId, stage, outcome, transport, observed_at_ms AS observedAtMs,
+      monotonic_duration_ms AS durationMs, queue_depth AS queueDepth,
+      lock_wait_ms AS lockWaitMs, sqlite_busy_wait_ms AS sqliteBusyWaitMs,
+      json_extract(metadata_json, '$.startedAtMs') AS startedAtMs,
+      json_extract(metadata_json, '$.instanceId') AS instanceId,
+      json_extract(metadata_json, '$.releaseId') AS releaseId,
+      json_extract(metadata_json, '$.operationSpanId') AS operationSpanId,
+      json_extract(metadata_json, '$.wireRequestId') AS wireRequestId,
+      json_extract(metadata_json, '$.action') AS action,
+      json_extract(metadata_json, '$.subaction') AS subaction
+    FROM command_trace_spans WHERE command_id = ? AND observed_at_ms BETWEEN ? AND ?
+    ORDER BY observed_at_ms, sequence LIMIT ?
+  `).all(commandId, fromMs, toMs, maxSpans + 1);
+  const timeline = rows.slice(0, maxSpans).map((row) => {
+    for (const key of ["instanceId", "releaseId", "operationSpanId", "wireRequestId", "action", "subaction"]) {
+      row[key] = safeIdentity(row[key]);
+    }
+    if (!Number.isSafeInteger(row.startedAtMs) || row.startedAtMs < 0
+      || row.startedAtMs > row.observedAtMs) row.startedAtMs = null;
+    return row;
+  });
+  const windows = new Map();
+  for (const row of timeline) {
+    if (!row.instanceId || !row.releaseId) continue;
+    const key = JSON.stringify([row.instanceId, row.releaseId]);
+    if (!windows.has(key)) windows.set(key, { instanceId: row.instanceId, releaseId: row.releaseId,
+      fromMs: row.observedAtMs, toMs: row.observedAtMs });
+    const window = windows.get(key);
+    window.fromMs = Math.min(window.fromMs, row.startedAtMs ?? row.observedAtMs);
+    window.toMs = Math.max(window.toMs, row.observedAtMs);
+  }
+  const selectSamples = database.prepare(`
+    SELECT observed_at_ms AS endedAtMs,
+      json_extract(metadata_json, '$.startedAtMs') AS startedAtMs,
+      json_extract(metadata_json, '$.operationSpanId') AS operationSpanId,
+      json_extract(metadata_json, '$.sampledMs') AS sampledMs
+    FROM command_trace_spans WHERE command_id = ? AND stage = 'runtime-cpu-sample'
+      AND outcome = 'succeeded' AND observed_at_ms >= ?
+      AND json_extract(metadata_json, '$.instanceId') = ?
+      AND json_extract(metadata_json, '$.releaseId') = ?
+      AND json_type(metadata_json, '$.startedAtMs') = 'integer'
+      AND json_extract(metadata_json, '$.startedAtMs') <= observed_at_ms
+      AND json_extract(metadata_json, '$.startedAtMs') <= ?
+    ORDER BY observed_at_ms DESC, sequence DESC LIMIT 17
+  `);
+  const selectHotspots = database.prepare(`
+    SELECT json_extract(metadata_json, '$.rank') AS rank,
+      json_extract(metadata_json, '$.sampledMs') AS sampledMs,
+      json_extract(metadata_json, '$.stack') AS stack
+    FROM command_trace_spans WHERE command_id = ? AND stage = 'runtime-cpu-hotspot'
+      AND outcome = 'succeeded' AND json_extract(metadata_json, '$.instanceId') = ?
+      AND json_extract(metadata_json, '$.releaseId') = ?
+      AND json_extract(metadata_json, '$.operationSpanId') = ?
+    ORDER BY rank, sequence LIMIT 20
+  `);
+  const cpuWindows = [];
+  let cpuTruncated = windows.size > 8;
+  for (const window of [...windows.values()].slice(0, 8)) {
+    const { instanceId, releaseId } = window;
+    const runtimeId = `runtime:${instanceId}`;
+    const samples = selectSamples.all(runtimeId, window.fromMs, instanceId, releaseId, window.toMs);
+    cpuTruncated ||= samples.length > 16;
+    for (const sample of samples.slice(0, 16)) {
+      const operationSpanId = safeIdentity(sample.operationSpanId);
+      if (!operationSpanId) continue;
+      const hotspots = selectHotspots.all(runtimeId, instanceId, releaseId, operationSpanId)
+        .map((row) => ({ rank: Number.isSafeInteger(row.rank) ? row.rank : null,
+          sampledMs: Number.isFinite(row.sampledMs) ? row.sampledMs : null,
+          stack: safeProfileStack(row.stack) }));
+      cpuWindows.push({ instanceId, releaseId, operationSpanId, startedAtMs: sample.startedAtMs,
+        endedAtMs: sample.endedAtMs, sampledMs: Number.isFinite(sample.sampledMs) ? sample.sampledMs : null, hotspots });
+    }
+  }
+  return {
+    commandId, fromMs, toMs, timeline, cpuWindows,
+    truncated: rows.length > maxSpans || cpuTruncated,
+    caveat: "Durations are monotonic. CPU samples cover overlapping wall-clock windows in the same runtime and can include unrelated work. Missing samples or spans are incomplete evidence.",
+  };
+}
+
 // This is an offline/read-only diagnostic view, never an owner of command state.
 export function readCommandTraceReport(databaseFile, {
   fromMs = Date.now() - 24 * 60 * 60 * 1_000,
   toMs = Date.now(),
   limit = 25,
   maxRows = 250_000,
+  commandId,
 } = {}) {
   if (!databaseFile) throw new TypeError("databaseFile is required");
   for (const [name, value] of Object.entries({ fromMs, toMs, limit, maxRows })) {
@@ -47,6 +149,11 @@ export function readCommandTraceReport(databaseFile, {
   let runtimeHealth;
   try {
     database.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 0; BEGIN");
+    if (commandId) {
+      const profile = readCommandProfile(database, commandId, fromMs, toMs);
+      database.exec("COMMIT");
+      return profile;
+    }
     retained = database.prepare(`SELECT COUNT(*) AS rows, MIN(observed_at_ms) AS oldestMs,
       MAX(observed_at_ms) AS newestMs FROM command_trace_spans`).get();
     rows = database.prepare(`

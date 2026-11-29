@@ -166,6 +166,7 @@ export function createDesktopRunRouterWiring({
       commandTrace: services.commandTrace,
     },
     desktopDeferredInput: {
+      commandTrace: services.commandTrace,
       pendingInputs: services.pendingInputs,
       queuedInputs: services.queuedInputs,
       findReceiptByResultId: services.findReceiptByResultId,

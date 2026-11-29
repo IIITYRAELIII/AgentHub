@@ -426,6 +426,11 @@ a new sample after cooldown. See ADR-HUB-583-repeat-runtime-cpu-sample.
 This temporary owning-operator diagnostic is removable once the common runtime
 stall is localized and its corrected production path has verified AFTER evidence;
 it is not itself a latency fix or a new event-loop monitor.
+The read-only command report pairs an exact command timeline with retained CPU
+sample windows that overlap it in the same instance and release. Reported stack
+locations describe sampled work across the process. Timing spans separately
+describe the command and its elapsed waits. Overlap alone gives no attribution
+and missing coverage remains explicit.
 
 Restart readiness checkpoints use the original restart operation ID and bounded
 content-free blocker run IDs/counts, pending-admission state and request time.
@@ -911,6 +916,13 @@ echoed HTTP request identity on the observed same-origin response. Resource
 queue, time to headers, body delivery and JSON read remain diagnostic evidence
 under the original command ID. Missing or aborted entries supply no fabricated
 timing and never affect recovery or acknowledgement.
+Queue controls and Stream moves use the same browser and HTTP timing. A queue
+control keeps the interaction ID separate from the addressed message ID and
+records its bounded subaction. The captured queue click ID follows deferred
+controls, composer transfer and its readback across asynchronous boundaries.
+Separate started and terminal spans distinguish
+per-item action waiting from execution and the awaited persistence, provider,
+composer, cleanup and presentation phases. Trace writes are best effort.
 Synchronous SQLite stores on the Hub loop reuse initialized handles,
 batch hierarchy metadata reads and use immediate `SQLITE_BUSY` failure with
 asynchronous retry rather than blocking busy waits. Mutation retries are
