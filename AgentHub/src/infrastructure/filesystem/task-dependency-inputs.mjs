@@ -351,21 +351,24 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       // Package payload is immutable. Every Task owns its own directory, stamp
       // and mutable .cache; package/bin aliases retain their relative layout.
       for (const file of content.files) if (!file.target) await chmod(path.join(modules, file.path), 0o444);
-      if (evidence) {
-        const recheck = async () => {
-          const current = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
-          if (!same(evidence.installed, current.installed)) throw fail("Retained dependency input identity changed");
-          await assertCurrent();
-        };
-        const bytes = JSON.stringify({ ...evidence.installed, content });
-        await publishRecoveredInput(path.join(input, "input.json"), bytes, recheck);
-        return digest(bytes);
-      }
       const marker = await readFile(path.join(modules, MARKER));
       const installed = { fingerprint, root: await plainRoot(input),
         modules: await plainRoot(modules), manifestSha256: digest(manifestContent), lockSha256: digest(lockfileContent),
         markerSha256: digest(marker), content };
       await assertCurrent();
+      if (evidence) {
+        const { content: _, ...computed } = installed;
+        const observed = { ...computed, recoveredFrom: evidence.installed.recoveredFrom };
+        if (!same(observed, evidence.installed)) throw fail("Retained dependency input identity changed");
+        const recheck = async () => {
+          const current = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
+          if (!same(observed, current.installed)) throw fail("Retained dependency input identity changed");
+          await assertCurrent();
+        };
+        const bytes = JSON.stringify({ ...observed, content });
+        await publishRecoveredInput(path.join(input, "input.json"), bytes, recheck);
+        return digest(bytes);
+      }
       await exclusive(path.join(input, "input.json"), JSON.stringify(installed));
     };
     const slotFile = path.join(root, "input.json");
