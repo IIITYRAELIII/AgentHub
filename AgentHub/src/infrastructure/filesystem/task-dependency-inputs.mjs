@@ -92,11 +92,11 @@ export async function snapshotInstalledDependencies({ projectRoot, source, desti
   }
   if (!same(root, await plainRoot(source))) throw fail("Installed dependency root changed while being reused");
 }
-async function inventory(root, limits, payloads = new Map()) {
-  return measureTaskOperation("dependency-inventory", () => inventoryOwned(root, limits, payloads), { detail: true });
+async function inventory(root, limits, payloads, signal) {
+  return measureTaskOperation("dependency-inventory", () => inventoryOwned(root, limits, payloads, signal), { detail: true });
 }
 
-async function inventoryOwned(root, limits, payloads) {
+async function inventoryOwned(root, limits, payloads, signal) {
   const files = [], directories = [], pending = [""];
   let entries = 0;
   let payloadReadBytes = 0;
@@ -121,7 +121,7 @@ async function inventoryOwned(root, limits, payloads) {
       payload = (async () => {
         const hash = createHash("sha256");
         let bytes = 0;
-        for await (const chunk of createReadStream(file)) {
+        for await (const chunk of createReadStream(file, { signal })) {
           hash.update(chunk);
           bytes += chunk.length;
         }
@@ -138,6 +138,7 @@ async function inventoryOwned(root, limits, payloads) {
     return { path: key, ...content, identity: physical(after) };
   }
   while (pending.length) {
+    signal.throwIfAborted();
     const relative = pending.pop(), dir = path.join(root, relative);
     await plainRoot(dir);
     const names = await readdir(dir);
@@ -146,6 +147,7 @@ async function inventoryOwned(root, limits, payloads) {
     entries += included.length;
     if (entries > limits.maxTotalDirectoryEntries) throw fail("Dependency input exceeds existing tree bound");
     for (let offset = 0; offset < included.length; offset += FILE_BATCH_SIZE) {
+      signal.throwIfAborted();
       const batch = included.slice(offset, offset + FILE_BATCH_SIZE);
       const results = await Promise.allSettled(batch.map(name => inspect(relative, name)));
       for (const result of results) {
@@ -158,6 +160,7 @@ async function inventoryOwned(root, limits, payloads) {
       }
     }
   }
+  signal.throwIfAborted();
   recordTaskOperationTiming("dependency-inventory-result", { entries, payloadReads, payloadReadBytes, reusedPayloads }, { detail: true });
   return { directories: directories.sort(), files: files.sort((a,b) => a.path.localeCompare(b.path)) };
 }
@@ -261,6 +264,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
   assertSourceContext = async () => {} }) {
   return withOwner(fingerprint, async ({ root, lease: sharedLease, coveredLease }) => {
     const payloads = new Map();
+    const signal = AbortSignal.any([lease?.signal, sharedLease.signal].filter(Boolean));
     const assertOwners = async () => {
       if (coveredLease !== lease) await lease?.assertOwned();
       await sharedLease.assertOwned();
@@ -284,10 +288,16 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
     };
     const seal = async input => {
       await assertCurrent();
-      const modules = path.join(input, "node_modules"), content = await inventory(modules, limits, payloads);
+      const modules = path.join(input, "node_modules"), content = await inventory(modules, limits, payloads, signal);
       // Package payload is immutable. Every Task owns its own directory, stamp
       // and mutable .cache; package/bin aliases retain their relative layout.
-      for (const file of content.files) if (!file.target) await chmod(path.join(modules, file.path), 0o444);
+      const regularFiles = content.files.filter(file => !file.target);
+      for (let offset = 0; offset < regularFiles.length; offset += FILE_BATCH_SIZE) {
+        signal.throwIfAborted();
+        const batch = regularFiles.slice(offset, offset + FILE_BATCH_SIZE);
+        const outcomes = await Promise.allSettled(batch.map(file => chmod(path.join(modules, file.path), 0o444)));
+        for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+      }
       const marker = await readFile(path.join(modules, MARKER));
       const installed = { fingerprint, root: await plainRoot(input),
         modules: await plainRoot(modules), manifestSha256: digest(manifestContent), lockSha256: digest(lockfileContent),
@@ -326,7 +336,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
     if (slot.fingerprint !== fingerprint || slot.manifestSha256 !== digest(manifestContent)
         || slot.lockSha256 !== digest(lockfileContent) || !same(slot.root, await plainRoot(root))
         || !same(slot.modules, await plainRoot(modules))
-        || ((!directoryReuse || verify) && !same(slot.content, await inventory(modules, limits, payloads)))
+        || ((!directoryReuse || verify) && !same(slot.content, await inventory(modules, limits, payloads, signal)))
         || slot.markerSha256 !== digest(await readFile(path.join(modules, MARKER)))) throw fail("Published dependency input custody changed");
     await assertCurrent();
     if (directoryReuse) return measureTaskOperation("dependency-directory-attach", () => attachTaskDependencyDirectories({
@@ -374,7 +384,7 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
     }
     const marker = JSON.parse(await readFile(stamp));
     if (marker.attaching || !same(marker.sharedStorage, sharedStorage)) throw fail("Incomplete dependency alias attachment; retained");
-    const attached = await inventory(target, limits, payloads);
+    const attached = await inventory(target, limits, payloads, signal);
     if (!same(attached, slot.content)) throw fail("Task dependency aliases or content differ from their input; retained");
     await assertCurrent();
     return { prepared, reused: true, sharedStorage, linkedBytes, copiedPackageBytes: 0 };

@@ -1223,6 +1223,37 @@ test("shared dependency proof reads each unchanged physical payload once per lea
   assert.equal(installs, 1);
 });
 
+test("cancellation stops shared input inventory before it publishes or attaches dependencies", async context => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), "hub-shared-cancel-"));
+  context.after(() => rmTree(parent));
+  const root = path.join(parent, "task");
+  await writeNpmProject(root, { dependencies: { tiny: "1.0.0" },
+    packageEntries: { "node_modules/tiny": { version: "1.0.0", resolved: "https://registry.example.invalid/tiny.tgz", integrity: "sha512-fixture" } } });
+  const controller = new AbortController();
+  const reason = new Error("original Claim cancelled");
+  const lease = { assertOwned: async () => {} };
+  const events = [];
+  let sharedRoot;
+  await assert.rejects(withTaskOperationTiming({
+    operationId: "cancel-shared-inventory", taskId: "task",
+    record: event => {
+      events.push(event);
+      if (event.stage === "dependency-inventory" && event.phase === "start") controller.abort(reason);
+    },
+  }, () => prepareTaskWorktreeDependencies({
+    projectRoot: root, lockfiles: [path.join(root, "package-lock.json")], lease,
+    sharedDependencies: (key, operation) => {
+      sharedRoot = path.join(parent, "inputs", key);
+      return operation({ root: sharedRoot, lease: { ...lease, signal: controller.signal } });
+    },
+    runNpm: async (_args, { cwd }) => materializeLockedState(cwd),
+  })), error => error === reason);
+  assert.ok(events.some(event => event.stage === "dependency-inventory" && event.phase === "start"));
+  assert.equal(events.some(event => event.stage === "dependency-inventory-result"), false);
+  await assert.rejects(lstat(path.join(sharedRoot, "input.json")), { code: "ENOENT" });
+  await assert.rejects(lstat(path.join(root, "node_modules")), { code: "ENOENT" });
+});
+
 test("shared owner delegates only its exact already-combined lease and preserves every fresh resource fence", async context => {
   const parent = await mkdtemp(path.join(os.tmpdir(), "hub-delegated-deps-"));
   context.after(() => rmTree(parent));
