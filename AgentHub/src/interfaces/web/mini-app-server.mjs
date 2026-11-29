@@ -1382,6 +1382,7 @@ export class MiniAppServer {
             && params.refreshSource !== true && !params.tracePage,
           interactive: (action === "task-history" && params.before == null
             && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
+            || action === "open-task" || action === "open-turn"
             || (action === "snapshot" && params.compactSnapshot === true),
           loopback,
         });
