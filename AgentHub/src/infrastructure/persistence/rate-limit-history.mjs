@@ -612,7 +612,7 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
   const rows = database.prepare(`
     WITH filtered AS (
       SELECT id, observed_ms, provider, account_key
-      FROM rate_limit_snapshots
+      FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
       WHERE ${timeClause}
     ), numbered AS (
       SELECT *,
@@ -645,58 +645,85 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
   const latestCodex = database.prepare(`
     SELECT id, observed_at, provider, account_key, account_label, account_type,
       account_plan, response_json FROM rate_limit_snapshots
-    WHERE provider = 'codex' AND observed_ms <= ? ORDER BY observed_ms DESC, id DESC LIMIT 1
+    WHERE id = (
+      SELECT id FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
+      WHERE provider = 'codex' AND observed_ms <= ?
+      ORDER BY observed_ms DESC, id DESC LIMIT 1
+    )
   `).get(nowMs);
-  const accountTimeline = `
-    SELECT observed_at, observed_ms, account_key, account_label,
-      account_type, account_plan, 0 AS event_priority, id AS stable_order
-    FROM rate_limit_snapshots
-    WHERE provider = 'codex'
+  // For a bounded range, only the last event at/before its start can
+  // influence the first transition. Keep the historical -1 cutoff for all.
+  const cutoff = fromMs ?? -1;
+  const boundary = database.prepare(`
+    WITH snapshot_seed AS (
+      SELECT observed_ms, id AS stable_order, 0 AS event_priority
+      FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
+      WHERE provider = 'codex' AND observed_ms <= :cutoff
+      ORDER BY observed_ms DESC, id DESC LIMIT 1
+    ), manual_seed AS (
+      SELECT observed_ms, observed_ms AS stable_order, 1 AS event_priority
+      FROM rate_limit_account_events WHERE observed_ms <= :cutoff
+      ORDER BY observed_ms DESC LIMIT 1
+    ), seed AS (
+      SELECT * FROM snapshot_seed UNION ALL SELECT * FROM manual_seed
+      ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC LIMIT 1
+    )
+    SELECT seed.observed_ms,
+      COALESCE(snapshot.account_key, manual.account_key) AS account_key
+    FROM seed
+    LEFT JOIN rate_limit_snapshots AS snapshot
+      ON seed.event_priority = 0 AND snapshot.id = seed.stable_order
+    LEFT JOIN rate_limit_account_events AS manual
+      ON seed.event_priority = 1 AND manual.observed_ms = seed.stable_order
+  `).get({ cutoff });
+  const seed = fromMs == null ? null : boundary;
+
+  // The time index covers the window inputs, including snapshot rowid.
+  // Fetch display metadata only for changes and the latest row per account.
+  const accountTimeline = (timeFilter) => `
+    SELECT observed_ms, account_key, 0 AS event_priority, id AS stable_order
+    FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
+    WHERE provider = 'codex' AND ${timeFilter}
     UNION ALL
-    SELECT observed_at, observed_ms, account_key, account_label,
-      account_type, account_plan, 1 AS event_priority, observed_ms AS stable_order
-    FROM rate_limit_account_events
+    SELECT observed_ms, account_key, 1 AS event_priority, observed_ms AS stable_order
+    FROM rate_limit_account_events WHERE ${timeFilter}
   `;
-  const seed = fromMs == null ? null : database.prepare(`
-    WITH timeline AS (${accountTimeline})
-    SELECT observed_at, observed_ms, account_key, account_label,
-      account_type, account_plan
-    FROM timeline
-    WHERE observed_ms <= ?
-    ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC LIMIT 1
-  `).get(fromMs);
   const transitions = database.prepare(`
-    WITH timeline AS (${accountTimeline}), ordered AS (
-      SELECT observed_at, observed_ms, account_key, account_label,
-        account_type, account_plan, event_priority, stable_order,
-        LAG(account_key) OVER (
+    WITH timeline AS (${accountTimeline("observed_ms > :cutoff AND observed_ms <= :now")}),
+    ordered AS (
+      SELECT *,
+        LAG(account_key, 1, :boundaryKey) OVER (
           ORDER BY observed_ms, event_priority, stable_order
         ) AS previous_account_key
       FROM timeline
-      WHERE observed_ms <= ?
     )
-    SELECT observed_at, observed_ms, account_key, account_label,
-      account_type, account_plan
+    SELECT observed_ms, account_key
     FROM ordered
-    WHERE observed_ms > ? AND (
-      previous_account_key IS NULL OR account_key <> previous_account_key
-    )
+    WHERE previous_account_key IS NULL OR account_key <> previous_account_key
     ORDER BY observed_ms, event_priority, stable_order
-  `).all(nowMs, fromMs == null ? -1 : fromMs);
+  `).all({ cutoff, now: nowMs, boundaryKey: boundary?.account_key ?? null });
   const knownAccounts = database.prepare(`
-    WITH timeline AS (${accountTimeline}), ranked AS (
-      SELECT account_key, account_label, account_type, account_plan,
+    WITH timeline AS (${accountTimeline("observed_ms <= :now AND account_key <> ''")}),
+    ranked AS (
+      SELECT *,
         ROW_NUMBER() OVER (
           PARTITION BY account_key
           ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC
         ) AS account_sequence
       FROM timeline
-      WHERE account_key <> '' AND observed_ms <= ?
     )
-    SELECT account_key, account_label, account_type, account_plan
-    FROM ranked WHERE account_sequence = 1
-    ORDER BY account_label, account_key
-  `).all(nowMs);
+    SELECT ranked.account_key,
+      COALESCE(snapshot.account_label, manual.account_label) AS account_label,
+      COALESCE(snapshot.account_type, manual.account_type) AS account_type,
+      COALESCE(snapshot.account_plan, manual.account_plan) AS account_plan
+    FROM ranked
+    LEFT JOIN rate_limit_snapshots AS snapshot
+      ON ranked.event_priority = 0 AND snapshot.id = ranked.stable_order
+    LEFT JOIN rate_limit_account_events AS manual
+      ON ranked.event_priority = 1 AND manual.observed_ms = ranked.stable_order
+    WHERE ranked.account_sequence = 1
+    ORDER BY account_label, ranked.account_key
+  `).all({ now: nowMs });
   if (latestCodex && !rows.some((row) => row.id === latestCodex.id)) rows.unshift(latestCodex);
   const history = historyFromRecords(rows.map((row) => ({
     observedAt: row.observed_at,
@@ -710,14 +737,8 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
     response: JSON.parse(row.response_json),
   })), { ...options, range: normalizedRange, nowMs });
   const accountActivity = accountActivityFromSnapshots((seed ? [seed, ...transitions] : transitions).map((row) => ({
-    observedAt: row.observed_at,
     observedMs: row.observed_ms,
-    account: row.account_key ? {
-      key: row.account_key,
-      label: row.account_label,
-      type: row.account_type,
-      planType: row.account_plan,
-    } : null,
+    account: row.account_key ? { key: row.account_key } : null,
   })), { fromMs, toMs: nowMs });
   return {
     ...history,

@@ -169,6 +169,68 @@ test("manual account event defines an exact activity boundary between snapshots"
   }
 });
 
+test("account history preserves boundary ties, unknown gaps, and the newest metadata", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-limit-account-ties-"));
+  const store = new RateLimitHistoryStore({
+    databaseFile: path.join(directory, "journal.sqlite"),
+    rawFile: path.join(directory, "rate-limits-raw.jsonl"),
+    csvFile: path.join(directory, "rate-limits.csv"),
+  });
+  const cutoff = Date.parse("2026-07-07T10:00:00.000Z");
+  const nowMs = cutoff + 24 * 3_600_000;
+  const iso = (minutes) => new Date(cutoff + minutes * 60_000).toISOString();
+  const account = (email, planType = "plus") => ({
+    account: { type: "chatgpt", email, planType },
+  });
+  const a = account("a@example.test");
+  const b = account("b@example.test");
+  const c = account("c@example.test");
+  const key = (value) => codexAccountDimension(value).key;
+  const response = { rateLimits: { limitId: "codex", primary: { usedPercent: 20 } } };
+  const record = (value, minutes, provider = "codex") => (
+    store.record(response, iso(minutes), provider, value)
+  );
+  try {
+    await record(a, -30);
+    await record(b, 0);
+    await record(c, 0);
+    await store.recordAccountEvent(a, iso(0), "user-backfill");
+    await record(c, 10, "claude");
+    await record(null, 20);
+    await record(b, 30);
+    await record(c, 30);
+    await record(b, 40);
+    await store.recordAccountEvent(account("b@example.test", "pro"), iso(40), "user-backfill");
+    await record(account("b@example.test", "future-plan"), 24 * 60 + 1);
+
+    const history = await store.read({ range: "24h", nowMs });
+    assert.deepEqual(history.accountActivity, [
+      { accountKey: key(a), intervals: [{ from: iso(0), to: iso(20) }] },
+      { accountKey: key(c), intervals: [{ from: iso(30), to: iso(40) }] },
+      { accountKey: key(b), intervals: [{ from: iso(40), to: iso(24 * 60) }] },
+    ]);
+    assert.deepEqual(history.accounts, [
+      codexAccountDimension(a),
+      codexAccountDimension(account("b@example.test", "pro")),
+      codexAccountDimension(c),
+    ]);
+    assert.deepEqual(history.currentAccount, codexAccountDimension(b));
+
+    const all = await store.read({ range: "all", nowMs });
+    assert.deepEqual(all.accounts, history.accounts);
+    assert.deepEqual(all.accountActivity, [
+      { accountKey: key(a), intervals: [
+        { from: iso(-30), to: iso(0) },
+        { from: iso(0), to: iso(20) },
+      ] },
+      ...history.accountActivity.slice(1),
+    ]);
+  } finally {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("SQLite rate-limit history migrates the pre-account snapshot table", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-limit-account-migration-"));
   const databaseFile = path.join(directory, "journal.sqlite");
