@@ -531,8 +531,13 @@ export class TaskIntegrationService {
         ...(!nativeAwaitRecovery && !localSource && !reviewed && selectedRepositories.length === 1
           && readAcceptedAwaitOutcome ? { readAcceptedAwaitOutcome } : {}),
 
-        validateBeforeCommit: async ({ final = false } = {}) => {
-          if (final) {
+        validateBeforeCommit: async ({ final = false, deferGitBaseValidation = false } = {}) => {
+          if (deferGitBaseValidation && acceptingTask && !prospectiveOnly && !nativeAwaitRecovery
+              && !localSource && !reviewed && selectedRepositories.length === 1) {
+            // This Git candidate checks the exact same base and the adoption
+            // refs after the callback and before each effect.
+            await validatePlan();
+          } else if (final) {
             await validatePlan();
             await validateBases();
           } else await validateAcceptanceInputs();

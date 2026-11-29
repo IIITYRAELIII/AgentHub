@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import childProcess, { execFile, execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +10,7 @@ import { promisify } from "node:util";
 import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { defaultRuntimeRoot } from "../../../src/infrastructure/filesystem/runtime-layout.mjs";
+import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
 
 const run = promisify(execFile);
 const git = async (cwd, ...args) => (await run("git", args, { cwd, windowsHide: true })).stdout.trim();
@@ -148,3 +151,43 @@ test("ordinary candidate refuses publication record drift before the owning comm
   assert.equal(committed, false);
   assert.equal(await git(f.primary, "rev-parse", "refs/heads/main"), f.main);
 });
+
+for (const input of ["publication generation", "adoption ref"]) {
+  test(`ordinary Await refuses late ${input} drift before Task persistence`, async t => {
+    const f = await fixture(t);
+    const candidate = new TaskIntegrationGitService({ dataDir: f.dataDir, environment: f.environment });
+    const originalSpawn = childProcess.spawn;
+    let armed = false, injected = 0, committed = false;
+    childProcess.spawn = function (bin, args, options) {
+      if (armed && args?.includes("for-each-ref") && args.includes("refs/agent-hub/upstream-adoptions/")) {
+        armed = false;
+        injected++;
+        if (input === "publication generation") {
+          writeFileSync(path.join(f.runtimeRoot, "publication-state.json"),
+            JSON.stringify({ ...f.publication(), generation: "changed-during-adoption-read" }));
+        } else {
+          const ref = `refs/agent-hub/upstream-adoptions/${f.taskId}/${taskRepositoryKey(f.primary)}/${f.task.resultCommit}/${f.published}`;
+          // A late selected ref with a non-receipt object must refuse promotion.
+          execFileSync("git", ["update-ref", ref, f.published], { cwd: f.primary, windowsHide: true });
+        }
+      }
+      return originalSpawn.call(this, bin, args, options);
+    };
+    syncBuiltinESMExports();
+    t.after(() => {
+      childProcess.spawn = originalSpawn;
+      syncBuiltinESMExports();
+    });
+    await assert.rejects(candidate.prepareCandidate({ projectRoot: f.primary, workspaceId: "fixture",
+      planRevision: "late-authority-change", frozenTasks: [f.task], approvedBaseCommit: f.main,
+      awaitOperationId: "same-await-original", readAcceptedAwaitOutcome: async () => null,
+      validateBeforeCommit: async ({ final, deferGitBaseValidation } = {}) => {
+        assert.equal(deferGitBaseValidation, true);
+        if (final) armed = true;
+      },
+      commitPrepared: async () => { committed = true; },
+    }), input === "publication generation" ? /published metadata authority changed/u : /upstream adoption receipt/u);
+    assert.equal(injected, 1);
+    assert.equal(committed, false);
+  });
+}
