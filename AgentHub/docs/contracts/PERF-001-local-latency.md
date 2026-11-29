@@ -970,6 +970,10 @@ at preview/admission, not rehashed before every deleted entry. A large copy may
 require multiple cooperative batches; observed pending excess is not a claim that
 five copies already remain. No production speed or disk saving is inferred from
 private fixture timings, and no periodic whole-disk scan is introduced.
+Backup original and installer evidence pages use their exact partial indexes in
+operation-ID order. Legacy read-only databases retain the same page query until
+the owning writable schema initialization creates the indexes. Candidate
+eligibility and the artifact owner's deletion validation stay unchanged.
 
 
 The existing directory-security owner may avoid a repeated icacls invocation

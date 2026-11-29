@@ -15,6 +15,14 @@ import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { packageBindingDigest } from "../../domain/runtime-package-identity.mjs";
 
+const BACKUP_ORIGIN_INDEX = "maintenance_operations_backup_origin_idx";
+const INSTALLER_EVIDENCE_INDEX = "maintenance_operations_installer_evidence_idx";
+const BACKUP_ORIGIN_SCOPE = `kind='restart' AND CASE WHEN json_valid(operation_json)
+  THEN (json_type(operation_json, '$.metadata.packageBackup') IS NOT NULL
+    OR json_type(operation_json, '$.metadata.autonomousInstaller') IS NOT NULL) ELSE 1 END`;
+const INSTALLER_EVIDENCE_SCOPE = `kind='storage-retention' AND stream_id='agent-hub-runtime'
+  AND CASE WHEN json_valid(operation_json)
+    THEN json_type(operation_json, '$.metadata.installerStorageEvidence') IS NOT NULL ELSE 0 END`;
 const LEGACY_RESTART_MIGRATION_KEY = "maintenance-operations:legacy-restart:v1";
 
 function operationFromRow(row) {
@@ -40,6 +48,10 @@ function configure(database) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS ${BACKUP_ORIGIN_INDEX}
+      ON maintenance_operations(operation_id) WHERE ${BACKUP_ORIGIN_SCOPE};
+    CREATE INDEX IF NOT EXISTS ${INSTALLER_EVIDENCE_INDEX}
+      ON maintenance_operations(operation_id) WHERE ${INSTALLER_EVIDENCE_SCOPE};
     CREATE INDEX IF NOT EXISTS maintenance_operations_scope_idx
       ON maintenance_operations(kind, stream_id, thread_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS maintenance_operations_status_idx
@@ -67,6 +79,16 @@ function writeOperation(database, operation) {
     operation.createdAt,
     operation.updatedAt,
   );
+}
+
+function readStorageDiscoveryRows(database, { index, scope, after, count }) {
+  // A read-only consumer of a legacy database may run before writable schema
+  // initialization. Once present, force the exact index to avoid a full sort
+  // and repeated JSON predicates through the broader scope index.
+  const exists = database.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(index);
+  return database.prepare(`SELECT operation_id, operation_json FROM maintenance_operations
+    ${exists ? `INDEXED BY ${index}` : ""}
+    WHERE ${scope} AND operation_id > ? ORDER BY operation_id LIMIT ?`).all(after, count + 1);
 }
 
 export class MaintenanceOperationStore {
@@ -153,11 +175,9 @@ export class MaintenanceOperationStore {
     const count = Math.min(32, Math.max(1, Math.trunc(limit) || 32));
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
-      const rows = database.prepare(`SELECT operation_id, operation_json FROM maintenance_operations
-        WHERE kind='restart' AND operation_id > ? AND CASE WHEN json_valid(operation_json)
-          THEN (json_type(operation_json, '$.metadata.packageBackup') IS NOT NULL
-            OR json_type(operation_json, '$.metadata.autonomousInstaller') IS NOT NULL) ELSE 1 END
-        ORDER BY operation_id LIMIT ?`).all(after, count + 1);
+      const rows = readStorageDiscoveryRows(database, {
+        index: BACKUP_ORIGIN_INDEX, scope: BACKUP_ORIGIN_SCOPE, after, count,
+      });
       const page = rows.slice(0, count);
       return { items: page.map(row => operationFromRow(row) ?? { operationId: row.operation_id, invalid: true }),
         cursor: page.at(-1)?.operation_id ?? after, done: rows.length <= count };
@@ -168,10 +188,9 @@ export class MaintenanceOperationStore {
     const count = Math.min(32, Math.max(1, Math.trunc(limit) || 32));
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
-      const rows = database.prepare(`SELECT operation_id, operation_json FROM maintenance_operations
-        WHERE kind='storage-retention' AND stream_id='agent-hub-runtime'
-          AND CASE WHEN json_valid(operation_json) THEN json_type(operation_json, '$.metadata.installerStorageEvidence') IS NOT NULL ELSE 0 END
-          AND operation_id > ? ORDER BY operation_id LIMIT ?`).all(after, count + 1);
+      const rows = readStorageDiscoveryRows(database, {
+        index: INSTALLER_EVIDENCE_INDEX, scope: INSTALLER_EVIDENCE_SCOPE, after, count,
+      });
       const page = rows.slice(0, count);
       return { items: page.map(operationFromRow).filter(Boolean), cursor: page.at(-1)?.operation_id ?? after, done: rows.length <= count };
     } finally { database.close(); }
