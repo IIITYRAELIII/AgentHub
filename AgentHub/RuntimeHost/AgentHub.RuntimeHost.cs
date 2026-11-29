@@ -318,6 +318,23 @@ namespace AgentHub.RuntimeHost
             out IntPtr target, uint access, bool inherit, uint options);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFilePointerEx(IntPtr file, long distance, out long position, uint origin);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint GetFileType(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(IntPtr handle, out NativeFileInformation information);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeFileInformation
+        {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -1376,6 +1393,23 @@ namespace AgentHub.RuntimeHost
             return name.ToString();
         }
 
+        private static string LegacyPointerFileIdentity(IntPtr file)
+        {
+            NativeFileInformation info;
+            if (!GetFileInformationByHandle(file, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return String.Format(CultureInfo.InvariantCulture, "{0:x8}:{1:x8}{2:x8}", info.Volume, info.IndexHigh, info.IndexLow);
+        }
+
+        private static bool IsLegacyPointerGuard(IntPtr file, Dictionary<string, object> guard)
+        {
+            uint type = GetFileType(file);
+            if (type == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (type != 1 || LegacyPointerFileIdentity(file) != RequiredString(guard, "fileIdentity")) return false;
+            long position;
+            if (!SetFilePointerEx(file, 0, out position, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return position.ToString(CultureInfo.InvariantCulture) == RequiredString(guard, "position");
+        }
+
         private static void ReleaseLegacyPointerGuard(string root, string original, string release, Process host)
         {
             string record = LocalWindowReceipt(root, original, ".legacy-pointer");
@@ -1387,24 +1421,41 @@ namespace AgentHub.RuntimeHost
                 throw new InvalidOperationException("The legacy pointer owner changed");
             IntPtr inherited = new IntPtr(Int64.Parse(RequiredString(guard, "handle"), CultureInfo.InvariantCulture));
             IntPtr local = GetCurrentProcess();
+            string intent = LocalWindowReceipt(root, original, ".legacy-pointer-releasing");
+            string consumed = LocalWindowReceipt(root, original, ".legacy-pointer-consumed");
+            bool releasing = File.Exists(intent);
+            if (releasing && File.ReadAllText(intent) != release)
+                throw new InvalidOperationException("The legacy pointer release intent changed");
             IntPtr pinned;
             if (!DuplicateHandle(host.Handle, inherited, local, out pinned, 0, false, 2))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            try
             {
-                using (var pointer = File.OpenRead(Path.Combine(root, "current.json")))
-                    if (!String.Equals(FinalPathOfFileHandle(pinned), FinalPathOfFileHandle(pointer.SafeFileHandle.DangerousGetHandle()),
-                        StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("The retained handle belongs to a different pointer");
-                // Consume the handle identity before closing it, since Windows
-                // may recycle the handle value immediately after a successful close.
-                try { File.Move(record, LocalWindowReceipt(root, original, ".legacy-pointer-consumed")); }
-                catch (IOException) { if (!File.Exists(record)) return; throw; }
-                IntPtr closed;
-                if (DuplicateHandle(host.Handle, inherited, local, out closed, 0, false, 3)) CloseHandle(closed);
-                else throw new Win32Exception(Marshal.GetLastWin32Error());
+                int error = Marshal.GetLastWin32Error();
+                if (!releasing || error != 6) throw new Win32Exception(error);
             }
-            finally { CloseHandle(pinned); }
+            else
+            {
+                try
+                {
+                    if (IsLegacyPointerGuard(pinned, guard))
+                    {
+                        using (var pointer = File.OpenRead(Path.Combine(root, "current.json")))
+                        {
+                            IntPtr current = pointer.SafeFileHandle.DangerousGetHandle();
+                            if (LegacyPointerFileIdentity(current) != RequiredString(guard, "fileIdentity")
+                                || !String.Equals(FinalPathOfFileHandle(pinned), FinalPathOfFileHandle(current), StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("The retained handle belongs to a different pointer");
+                        }
+                        if (!releasing) WriteLocalWindowReceipt(root, original, ".legacy-pointer-releasing", release);
+                        IntPtr closed;
+                        if (!DuplicateHandle(host.Handle, inherited, local, out closed, 0, false, 3))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        CloseHandle(closed);
+                    }
+                    else if (!releasing) throw new InvalidOperationException("The retained pointer handle changed before release");
+                }
+                finally { CloseHandle(pinned); }
+            }
+            File.Move(record, consumed);
         }
 
         private static int RunLocalWindowWorker(string root, string[] args)
@@ -1433,7 +1484,9 @@ namespace AgentHub.RuntimeHost
                         || RequiredString(instance, "releaseId") != args[4]
                         || !Object.Equals(instance["ready"], true))
                         throw new InvalidOperationException("Ready process lost custody before pointer release");
-                    ReleaseLegacyPointerGuard(root, args[3], args[4], host);
+                    Mutex gate = EnterPackageGate(root);
+                    try { ReleaseLegacyPointerGuard(root, args[3], args[4], host); }
+                    finally { LeaveAcceptanceGate(ref gate); }
                 }
                 return 0;
             }
@@ -1528,6 +1581,12 @@ namespace AgentHub.RuntimeHost
             // A legacy entry reads plain current.json itself. The suspended
             // child owns a duplicate of the share-denying handle across Resume,
             // even if the panel and its worker disappear.
+            // Duplicates share the kernel file object's offset. A newly opened
+            // handle for this same file has a different offset even if Windows
+            // recycles its numeric slot after an interrupted release.
+            long nonce = (BitConverter.ToInt64(Guid.NewGuid().ToByteArray(), 0) & 0x3FFFFFFFFFFFFFFFL) | 0x4000000000000000L;
+            long position;
+            if (!SetFilePointerEx(file, nonce, out position, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
             IntPtr inherited;
             if (!DuplicateHandle(GetCurrentProcess(), file, prepared.Process, out inherited, 0, false, 2))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -1535,7 +1594,9 @@ namespace AgentHub.RuntimeHost
                 WriteLocalWindowReceipt(root, original, ".legacy-pointer", new JavaScriptSerializer().Serialize(new {
                     original, release, hostPid = prepared.ProcessId,
                     hostStarted = process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
-                    handle = inherited.ToInt64().ToString(CultureInfo.InvariantCulture)
+                    handle = inherited.ToInt64().ToString(CultureInfo.InvariantCulture),
+                    fileIdentity = LegacyPointerFileIdentity(file),
+                    position = position.ToString(CultureInfo.InvariantCulture)
                 }));
         }
 
