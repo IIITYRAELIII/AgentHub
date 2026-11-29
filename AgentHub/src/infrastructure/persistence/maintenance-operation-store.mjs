@@ -46,6 +46,9 @@ function configure(database) {
       ON maintenance_operations(status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS maintenance_operations_provider_turn_idx
       ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS maintenance_operations_settled_restart_idx
+      ON maintenance_operations(updated_at DESC, revision DESC)
+      WHERE kind = 'restart' AND status IN ('succeeded', 'failed');
   `);
 }
 
@@ -450,16 +453,13 @@ export class MaintenanceOperationStore {
   }
 
   latestSettledRestart({ since = "" } = {}) {
+    // SQLite otherwise can choose the global status index and sort unrelated operations.
     return this.#withDatabase((database) => operationFromRow(database.prepare(`
       SELECT operation_json FROM maintenance_operations
-      WHERE kind = ? AND status IN (?, ?) AND updated_at >= ?
+      INDEXED BY maintenance_operations_settled_restart_idx
+      WHERE kind = 'restart' AND status IN ('succeeded', 'failed') AND updated_at >= ?
       ORDER BY updated_at DESC, revision DESC LIMIT 1
-    `).get(
-      MAINTENANCE_OPERATION_KINDS.RESTART,
-      MAINTENANCE_OPERATION_STATUSES.SUCCEEDED,
-      MAINTENANCE_OPERATION_STATUSES.FAILED,
-      String(since ?? ""),
-    )));
+    `).get(String(since ?? ""))));
   }
 
   settle(operationId, { succeeded, phase, metadata = {} } = {}) {

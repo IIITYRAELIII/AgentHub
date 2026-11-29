@@ -219,10 +219,19 @@ test("a recent failed restart explains itself until a later restart succeeds", a
   assert.ok(failure.failedAt);
   assert.equal(store.latestSettledRestart({ since: "2026-09-13T20:00:00.000Z" }), null);
 
+  const database = new DatabaseSync(path.join(directory, "runtime.sqlite"));
+  try {
+    database.exec("DROP INDEX IF EXISTS maintenance_operations_settled_restart_idx");
+  } finally { database.close(); }
+  const upgraded = new MaintenanceOperationStore({ dataDir: directory, now: () => new Date(clock).toISOString() });
   clock += 60_000;
-  const succeeded = store.create({ kind: "restart", streamId: "stream-a", threadId: "thread-a", status: "requested", phase: "requested" });
+  const succeeded = upgraded.create({ kind: "restart", streamId: "stream-a", threadId: "thread-a", status: "requested", phase: "requested" });
+  upgraded.create({ kind: "context-compaction", streamId: "stream-a", threadId: "thread-a", status: "succeeded" });
+  assert.equal(upgraded.latestSettledRestart({ since }).operationId, failed.operationId);
   clock += 1_000;
-  store.settle(succeeded.operationId, { succeeded: true, phase: "completed" });
-  assert.equal(store.latestSettledRestart({ since }).operationId, succeeded.operationId);
-  assert.equal(restartFailureProjection(store.latestSettledRestart({ since })), null);
+  upgraded.settle(succeeded.operationId, { succeeded: true, phase: "completed" });
+  const competing = upgraded.create({ kind: "restart", streamId: "stream-b", threadId: "thread-b", status: "failed" });
+  assert.ok(upgraded.latestSettledRestart().revision > competing.revision);
+  assert.equal(upgraded.latestSettledRestart({ since }).operationId, succeeded.operationId);
+  assert.equal(restartFailureProjection(upgraded.latestSettledRestart({ since })), null);
 });
