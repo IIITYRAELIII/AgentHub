@@ -69,12 +69,15 @@ function validationReceiptIdentity(receipt) {
 
 // STOPPED is a durable execution disposition, not authority to rewrite past
 // effects. Compare the entire retained receipt before reporting it read-only.
-function stoppedWorkflowReceipt(receipt, task) {
+export function stoppedWorkflowReceipt(receipt, task, { allowStoppedProjection = false } = {}) {
   const execution = receipt.taskExecution, stop = execution?.cancellation;
   if (!stop) return false;
   const { taskExecution: priorExecution, ...prior } = stop.original ?? {};
   const { taskExecution: currentExecution, ...current } = receipt;
   const { cancellation, ...binding } = currentExecution;
+  const expected = allowStoppedProjection && ["pending", "reconciling"].includes(prior.receiptState)
+    ? { ...prior, status: "failed", operationStatus: "failed", receiptState: "failed" }
+    : prior;
   const same = (a, b) => JSON.stringify(canonicalValue(a)) === JSON.stringify(canonicalValue(b));
   const aware = binding.protocol === "task-operation-interruption-v1" && typeof binding.ownerId === "string" && binding.ownerId;
   const retirement = stop.retirement;
@@ -90,7 +93,7 @@ function stoppedWorkflowReceipt(receipt, task) {
       || (execution.taskWorkspaceId != null && execution.taskWorkspaceId !== task.workspaceId)
       || binding.arguments?.request_id !== receipt.requestId || binding.arguments?.task_id !== task.id
       || mcpArgumentsHash(binding.arguments) !== receipt.argumentsHash
-      || !same(current, prior)
+      || !same(current, expected)
       || (priorExecution ? !same(binding, priorExecution)
         : !same(binding, { version: 1, taskId: task.id, arguments: binding.arguments }))) {
     throw new Error("Stopped workflow receipt or retained retirement identity differs");

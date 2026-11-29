@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
@@ -8,6 +8,7 @@ import { measureTaskOperation, recordTaskOperationTiming } from "../process/task
 const MARKER = ".agent-hub-task-dependencies.json";
 export const DIRECTORY_INPUT = "owned-dependency-directories-v1";
 const FILE_BATCH_SIZE = 16;
+const MAX_RECOVERY_PROOF_BYTES = 64 * 1024 * 1024;
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const physical = stat => ({ dev: String(stat.dev), ino: String(stat.ino), birthtimeMs: stat.birthtimeMs });
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -24,6 +25,68 @@ async function plainRoot(root) {
 async function exclusive(file, bytes) {
   const h = await open(file, "wx");
   try { await h.writeFile(bytes); await h.sync(); } finally { await h.close(); }
+}
+
+async function readRecoveryEvidence(file, maxBytes) {
+  const entry = await lstat(file);
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.size > maxBytes) {
+    throw fail("Retained dependency evidence is not a bounded local file");
+  }
+  const handle = await open(file, "r");
+  try {
+    const unchanged = stat => same(physical(entry), physical(stat)) && stat.size === entry.size
+      && stat.mtimeMs === entry.mtimeMs && stat.ctimeMs === entry.ctimeMs;
+    if (!unchanged(await handle.stat())) throw fail("Retained dependency evidence changed before read");
+    const bytes = Buffer.alloc(entry.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== bytes.length || !unchanged(await handle.stat()) || !unchanged(await lstat(file))) {
+      throw fail("Retained dependency evidence changed during read");
+    }
+    return { bytes, entry };
+  } finally { await handle.close(); }
+}
+
+async function publishRecoveredInput(file, bytes, assertCurrent) {
+  if (Buffer.byteLength(bytes) > MAX_RECOVERY_PROOF_BYTES) throw fail("Dependency input proof exceeds its readback bound");
+  const stage = await mkdtemp(path.join(path.dirname(file), "recover-"));
+  const staged = path.join(stage, "input.json");
+  try {
+    await exclusive(staged, bytes);
+    await assertCurrent();
+    // Publish the flushed bytes in one no-replace operation.
+    await link(staged, file);
+  } finally {
+    await rm(staged, { force: true });
+    await rmdir(stage);
+  }
+}
+
+async function retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery }) {
+  const rootIdentity = await plainRoot(root);
+  const modules = path.join(root, "node_modules");
+  const modulesIdentity = await plainRoot(modules);
+  const [intent, manifest, lock, marker] = await Promise.all([
+    readRecoveryEvidence(path.join(root, "intent.json"), 1024),
+    readRecoveryEvidence(path.join(root, "package.json"), manifestContent.length),
+    readRecoveryEvidence(path.join(root, "package-lock.json"), lockfileContent.length),
+    readRecoveryEvidence(path.join(modules, MARKER), 64 * 1024),
+  ]);
+  const { requestId, argumentsHash, createdAtMs, stoppedAtMs } = recovery.original;
+  if (!Number.isSafeInteger(createdAtMs) || !Number.isSafeInteger(stoppedAtMs)
+      || intent.entry.birthtimeMs < createdAtMs || marker.entry.birthtimeMs < intent.entry.birthtimeMs
+      || marker.entry.mtimeMs > stoppedAtMs || digest(marker.bytes) !== recovery.markerSha256
+      || !intent.bytes.equals(Buffer.from(JSON.stringify({ fingerprint })))
+      || !manifest.bytes.equals(manifestContent) || !lock.bytes.equals(lockfileContent)) {
+    throw fail("Retained dependency input evidence differs from the recovery pins");
+  }
+  const installed = { fingerprint, root: rootIdentity, modules: modulesIdentity, manifestSha256: digest(manifestContent),
+    lockSha256: digest(lockfileContent), markerSha256: recovery.markerSha256, recoveredFrom: { requestId, argumentsHash } };
+  return { installed, marker: JSON.parse(marker.bytes) };
 }
 
 function containedBy(root, file) {
@@ -258,7 +321,7 @@ async function usableProjection(target, roots) {
 // existing TaskGit durable process-tree owner for this exact compatibility key.
 export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, manifestContent, lockfileContent,
   withOwner, lease, limits, prepare, prepareFromMain = null, directoryReuse = false, verify = true, previousDependencyMarker = null,
-  assertSourceContext = async () => {} }) {
+  assertSourceContext = async () => {}, recovery = null }) {
   return withOwner(fingerprint, async ({ root, lease: sharedLease, coveredLease }) => {
     const payloads = new Map();
     const assertOwners = async () => {
@@ -276,18 +339,28 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
     };
     await assertCurrent();
     const parent = path.dirname(root);
-    await mkdir(parent, { recursive: true });
+    if (!recovery) await mkdir(parent, { recursive: true });
     await plainRoot(parent);
     const writeInputs = async input => {
       await exclusive(path.join(input, "package.json"), manifestContent);
       await exclusive(path.join(input, "package-lock.json"), lockfileContent);
     };
-    const seal = async input => {
+    const seal = async (input, evidence = null) => {
       await assertCurrent();
       const modules = path.join(input, "node_modules"), content = await inventory(modules, limits, payloads);
       // Package payload is immutable. Every Task owns its own directory, stamp
       // and mutable .cache; package/bin aliases retain their relative layout.
       for (const file of content.files) if (!file.target) await chmod(path.join(modules, file.path), 0o444);
+      if (evidence) {
+        const recheck = async () => {
+          const current = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
+          if (!same(evidence.installed, current.installed)) throw fail("Retained dependency input identity changed");
+          await assertCurrent();
+        };
+        const bytes = JSON.stringify({ ...evidence.installed, content });
+        await publishRecoveredInput(path.join(input, "input.json"), bytes, recheck);
+        return digest(bytes);
+      }
       const marker = await readFile(path.join(modules, MARKER));
       const installed = { fingerprint, root: await plainRoot(input),
         modules: await plainRoot(modules), manifestSha256: digest(manifestContent), lockSha256: digest(lockfileContent),
@@ -296,6 +369,28 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
       await exclusive(path.join(input, "input.json"), JSON.stringify(installed));
     };
     const slotFile = path.join(root, "input.json");
+    if (recovery) {
+      const evidence = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
+      let publishedHash = null;
+      if (await missing(slotFile)) {
+        await recovery.verifyInstallation(root, evidence.marker, sharedLease);
+        publishedHash = await seal(root, evidence);
+      }
+      const { bytes } = await readRecoveryEvidence(slotFile, MAX_RECOVERY_PROOF_BYTES);
+      const { content, ...published } = JSON.parse(bytes);
+      if (!same(published, evidence.installed)) throw fail("Published dependency input does not belong to this recovery");
+      const inputSha256 = digest(bytes);
+      // A new publication already proved its payload under this lease. A
+      // continuation after a lost reply has to verify its published proof.
+      const contentMatches = publishedHash ? inputSha256 === publishedHash
+        : same(content, await inventory(path.join(root, "node_modules"), limits, payloads));
+      if (!contentMatches || !same(evidence.installed,
+        (await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery })).installed)) {
+        throw fail("Published dependency input changed during recovery readback");
+      }
+      await assertCurrent();
+      return { fingerprint, inputSha256 };
+    }
     if (prepareFromMain && await missing(root)) {
       // A failed read or copy from main has no npm effects to recover. Keep it
       // outside the canonical slot until the whole installation is proved.

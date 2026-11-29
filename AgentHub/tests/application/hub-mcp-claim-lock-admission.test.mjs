@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { completionPersistenceFailure } from "../helpers/mcp-completion-persistence.fixture.mjs";
 import { spawn, execFile } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm, access } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, access, lstat, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,6 +14,7 @@ import { createPersistenceMutationCapabilities } from "../../src/composition/per
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { prepareTaskWorktreeDependencies } from "../../src/infrastructure/filesystem/task-worktree-dependencies.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { TaskClaimLockAdmissionError } from "../../src/domain/task-board-task.mjs";
 
@@ -94,6 +96,108 @@ async function holdRepository(f, target = path.join(f.dataDir, "locks", `task-gi
   });
   return { async release() { child.stdin.end(); await exit; } };
 }
+
+test("a stopped Claim's exact owner seals and reuses its retained input without another npm", { timeout: 45000 }, async t => {
+  const f = await fixture(t, { dependencies: true });
+  let installed = 0, retained, reachedMarker;
+  const markerWritten = new Promise(resolve => { reachedMarker = resolve; });
+  const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+  f.taskGit.prepareDependencies = opts => prepareTaskWorktreeDependencies({
+    ...opts,
+    runNpm: async (_args, { cwd }) => {
+      installed++;
+      assert.equal(installed, 1);
+      await mkdir(path.join(cwd, "node_modules"));
+      await writeFile(path.join(cwd, "node_modules/.package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+    },
+    sharedDependencies: (fingerprint, operation) => opts.sharedDependencies(fingerprint, input => {
+      if (opts.recovery || retained) return operation(input);
+      const marker = path.join(input.root, "node_modules/.agent-hub-task-dependencies.json");
+      return operation({ ...input, lease: { ...input.lease, assertOwned: async () => {
+        await input.lease.assertOwned();
+        const exists = await access(marker).then(() => true, error => {
+          if (error.code === "ENOENT") return false;
+          throw error;
+        });
+        if (exists && !retained) {
+          retained = { fingerprint, marker, root: input.root, project: opts.projectRoot };
+          reachedMarker();
+          const { signal } = opts.lease;
+          await new Promise((_, reject) => {
+            if (signal.aborted) reject(signal.reason);
+            else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
+        }
+      } } });
+    }),
+  });
+  const original = f.hub.call("hub_task_claim", f.input);
+  const stoppedWorker = assert.rejects(original, /explicitly interrupted/u);
+  await markerWritten;
+  const pending = f.catalog.mcpOperation(f.input.request_id);
+  const markerBytes = await readFile(retained.marker);
+  const proofFile = path.join(retained.root, "input.json");
+  const request = { context_token: f.input.context_token, request_id: "seal-original", task_id: f.prior.id,
+    operation_request_id: f.input.request_id, expected_arguments_hash: pending.argumentsHash,
+    dependency_input_recovery: { fingerprint: retained.fingerprint, marker_sha256: sha256(markerBytes),
+      project_root: retained.project, lockfile: "package-lock.json" } };
+  const recover = args => f.hub.call("hub_task_operation_reconcile", args);
+  await assert.rejects(recover({ ...request, request_id: "while-active" }), /still active/u);
+  const cancel = await f.hub.call("hub_task_operation_cancel", { context_token: f.input.context_token,
+    request_id: "stop-after-success-marker", task_id: f.prior.id, operation_request_id: pending.requestId,
+    expected_arguments_hash: pending.argumentsHash, expected_task_revision: f.prior.revision, confirm_cancel: true });
+  await stoppedWorker;
+  assert.equal(cancel.phase, "stopped");
+  const originalAfterStop = f.catalog.mcpOperation(pending.requestId);
+  assert.equal(originalAfterStop.status, "failed");
+  assert.deepEqual(originalAfterStop.taskExecution.cancellation.original, pending);
+  await assert.rejects(recover({ ...request, request_id: "other-caller",
+    context_token: f.hub.contextToken({ provider: "codex", threadId: f.manager.id }) }), /original dependency Claim and caller/u);
+  await assert.rejects(recover({ ...request, request_id: "wrong-marker", dependency_input_recovery: {
+    ...request.dependency_input_recovery, marker_sha256: "0".repeat(64),
+  } }), /evidence differs/u);
+  const nestedLock = path.join(retained.root, "node_modules/.package-lock.json");
+  const nestedLockBytes = await readFile(nestedLock);
+  await writeFile(nestedLock, "tampered");
+  await assert.rejects(recover({ ...request, request_id: "changed-installed-lock" }), /installation evidence differs/u);
+  await assert.rejects(access(proofFile), { code: "ENOENT" });
+  await writeFile(nestedLock, nestedLockBytes);
+  const complete = f.rawCatalog.completeMcpOperation.bind(f.rawCatalog);
+  f.rawCatalog.completeMcpOperation = (id, ...args) => {
+    if (id === request.request_id) throw new Error("recovery reply persistence lost");
+    return complete(id, ...args);
+  };
+  const [, next] = await Promise.all([
+    assert.rejects(recover(request), error => /receipt reconciliation is required/u.test(error.message)
+      && error.cause?.message === "recovery reply persistence lost"),
+    recover({ ...request, request_id: "seal-concurrent" }),
+  ]);
+  assert.equal(next.outcome, "dependency-input-recovered");
+  assert.equal(f.catalog.mcpOperation(request.request_id).status, "unknown");
+  const published = await lstat(proofFile);
+  const bytes = await readFile(proofFile);
+  assert.equal(next.inputSha256, sha256(bytes));
+  const reopened = await f.open();
+  const hub = f.service(reopened, true);
+  const recovered = await hub.call("hub_task_operation_reconcile", request);
+  const { operatorReconciliation, ...proof } = recovered;
+  assert.deepEqual(proof, next);
+  assert.equal(operatorReconciliation.previousReceipt.status, "unknown");
+  assert.equal(operatorReconciliation.originalRequestId, pending.requestId);
+  assert.deepEqual(await hub.call("hub_task_operation_reconcile", request), recovered);
+  assert.deepEqual(await hub.call("hub_task_operation_reconcile", {
+    ...request, request_id: "readback-through-owner",
+  }), next);
+  assert.equal((await lstat(proofFile)).ino, published.ino);
+  assert.deepEqual(await readFile(retained.marker), markerBytes);
+  assert.deepEqual(reopened.catalog.mcpOperation(pending.requestId), originalAfterStop);
+  assert.deepEqual(reopened.tasks.task(f.prior.id), f.prior);
+  assert.equal(reopened.tasks.claimBindingForOperation(pending.requestId), null);
+  await assert.rejects(access(path.join(retained.project, "node_modules")), { code: "ENOENT" });
+  const claimed = await hub.call("hub_task_claim", { ...f.input, request_id: "ordinary-ensure-after-seal" });
+  assert.equal(claimed.id, f.prior.id);
+  assert.equal(installed, 1);
+});
 
 test("real repository lock timeout seals pre-effect claim refusal and exact readback never assigns", { timeout: 90000 }, async t => {
   let holder; t.after(async () => holder?.release());

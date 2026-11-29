@@ -713,6 +713,21 @@ async function installedLockHash(packageRoot, limits, fileSystem) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+async function verifyRetainedInstallation(root, marker, { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease }) {
+  if (marker.sharedStorage || marker.policy !== INSTALL_POLICY || marker.lockfileSha256 !== fingerprint
+      || !/^[a-f0-9]{64}$/u.test(marker.installedLockSha256 ?? "")
+      || await optionalLstat(path.join(root, "node_modules", FAILURE_MARKER_NAME))
+      || marker.installedLockSha256 !== await installedLockHash(root, limits, fileSystem)) {
+    throw new Error("Retained npm installation evidence differs");
+  }
+  const validation = await validateInstalledState({ projectRoot: root, packageRoot: root, resolvedPackageRoot: root,
+    expectedPackages, rootOptionalPackages, limits, fileSystem });
+  await assertLeaseOwned(lease);
+  if (!validation.valid || marker.installedStateSha256 !== validation.fingerprint) {
+    throw new Error("Retained npm package graph differs from its success marker");
+  }
+}
+
 async function hasProjectNpmConfiguration(packageRoot, projectRoot) {
   // Config bytes may contain credentials. Presence alone keeps the existing
   // source-local npm cwd; never copy/read project config into shared inputs.
@@ -803,6 +818,7 @@ async function prepareNpmProjectTraced({
   sharedDependencies = null,
   directoryReuse = false,
   resolveMainProjectRoot = null,
+  recovery = null,
 }) {
   await assertLeaseOwned(lease);
   const packageRoot = path.dirname(lockfile);
@@ -865,6 +881,19 @@ async function prepareNpmProjectTraced({
     && !await hasProjectNpmConfiguration(packageRoot, projectRoot)
     && !manifest.workspaces && [...expectedPackages.values()].every(value => !value.link
       && !/^(?:file:|link:|workspace:)/u.test(String(value.resolved ?? "")));
+  const assertSourceContext = async () => {
+    if (await hasProjectNpmConfiguration(packageRoot, projectRoot)) throw new Error("Task npm configuration changed during shared input preparation");
+  };
+  if (recovery) {
+    if (!sharedDependencies || !reusable || fingerprint !== recovery.fingerprint) {
+      throw new Error("Exact recovery compatibility does not match the managed package");
+    }
+    return reuseTaskDependencyInputs({ packageRoot, fingerprint, manifestContent, lockfileContent,
+      withOwner: sharedDependencies, lease, limits, assertSourceContext, recovery: {
+        ...recovery, verifyInstallation: (root, marker, sharedLease) => verifyRetainedInstallation(root, marker,
+          { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease: sharedLease }),
+      } });
+  }
   let nodeModulesExists = await assertLocalNodeModules(packageRoot, resolvedPackageRoot);
   let existingShared = await readMarker(packageRoot, MARKER_NAME, { fileSystem });
   if (existingShared?.sharedStorage && !reusable) {
@@ -880,9 +909,7 @@ async function prepareNpmProjectTraced({
       withOwner: sharedDependencies, lease, limits, verify,
       directoryReuse: directoryReuse || existingShared?.sharedStorage?.kind === DIRECTORY_INPUT,
       previousDependencyMarker: existingShared,
-      assertSourceContext: async () => {
-        if (await hasProjectNpmConfiguration(packageRoot, projectRoot)) throw new Error("Task npm configuration changed during shared input preparation");
-      },
+      assertSourceContext,
       prepareFromMain: resolveMainProjectRoot ? async (root, sharedLease) => {
         const mainProjectRoot = await resolveMainProjectRoot();
         return !!mainProjectRoot && seedFromInstalledMain({
@@ -1012,6 +1039,7 @@ export async function prepareTaskWorktreeDependencies({
   sharedDependencies = null,
   directoryReuse = false,
   resolveMainProjectRoot = null,
+  recovery = null,
 } = {}) {
   if (lockPath && lease) {
     throw new Error("Task dependency caller must combine its owner with the dependency lock lease");
@@ -1028,6 +1056,9 @@ export async function prepareTaskWorktreeDependencies({
     const limits = resolvedTreeLimits(limitOverrides);
     const fileSystem = { ...DEFAULT_FILE_SYSTEM, ...fileSystemOverrides };
     const normalizedLockfiles = [...new Set(lockfiles.map((lockfile) => path.resolve(lockfile)))].sort();
+    if (recovery && (!activeLease || normalizedLockfiles.length !== 1)) {
+      throw new Error("Dependency input recovery requires one lockfile and its Task lease");
+    }
     const results = [];
     for (const lockfile of normalizedLockfiles) {
       await assertLeaseOwned(activeLease);
@@ -1043,6 +1074,7 @@ export async function prepareTaskWorktreeDependencies({
         sharedDependencies,
         directoryReuse,
         resolveMainProjectRoot,
+        recovery,
       }));
       await assertLeaseOwned(activeLease);
     }
