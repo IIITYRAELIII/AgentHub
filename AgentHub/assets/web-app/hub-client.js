@@ -5111,7 +5111,7 @@ agentHub.on("task:stop", ({ id } = {}) => runAction(async () => {
   ));
   const stopped = await window.AgentHubMessageLifecycle.stopTaskControls({
     cancel: () => control("cancel-run", { ...target, clientTraceId: traceId }),
-    pause: (item) => control("deferred-input", { id: item.id, action: "pause" }),
+    pause: (item) => control("deferred-input", { id: item.id, action: "pause", clientTraceId: traceId }),
     queued,
   });
   const stoppedMessage = stopped.result?.message ?? "Остановка запрошена";
@@ -5371,7 +5371,7 @@ agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async (
     if (question) answeringAsyncQuestions.delete(id);
   }
 }));
-agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () => {
+agentHub.on("queue:remove", ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(async () => {
   const displayId = String(id ?? "");
   const localAlias = displayId.startsWith("local:");
   const localMessages = outgoingByTask.get(taskIdValue);
@@ -5406,7 +5406,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
     // Keep this intent's diagnostic UUID through transport/ACK, independently
     // of the addressed message's opaque business idempotency identity.
     const result = await control("deferred-input", { id: addressedId, action: "cancel",
-      clientTraceId: commandTrace.currentId(),
+      clientTraceId,
       ...(clientUserMessageId ? { clientUserMessageId } : {}) });
     const cancelled = result?.accepted === true && result?.cancelled === true && result.id === addressedId
       && (!clientUserMessageId || result.clientUserMessageId === clientUserMessageId);
@@ -5420,13 +5420,13 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
       renderTaskMessages(deferredTaskId);
     }
     if (cancelled && localAlias) renderTaskQueue(cancellationTaskId);
-    applySnapshot(await control("snapshot"));
+    applySnapshot(await control("snapshot", { clientTraceId }));
     agentHub.toast(result?.message ?? "Отложенное сообщение удалено");
   } finally {
     queueActionsInFlight.delete(key);
   }
 }));
-async function runQueueAction(id, taskIdValue, operation) {
+async function runQueueAction(id, taskIdValue, clientTraceId, operation) {
   const key = String(id ?? "").trim();
   if (!key || queueActionsInFlight.has(key) || acknowledgedQueueRemovals.has(key)) return null;
   queueActionsInFlight.add(key);
@@ -5434,7 +5434,7 @@ async function runQueueAction(id, taskIdValue, operation) {
     return await operation();
   } finally {
     try {
-      applySnapshot(await control("snapshot"));
+      applySnapshot(await control("snapshot", { clientTraceId }));
     } finally {
       queueActionsInFlight.delete(key);
       optimisticQueueSteerIds.delete(key);
@@ -5444,11 +5444,11 @@ async function runQueueAction(id, taskIdValue, operation) {
   }
 }
 
-agentHub.on("queue:accept", ({ id, taskId: taskIdValue }) => runAction(() => runQueueAction(id, taskIdValue, async () => {
-  const result = await control("deferred-input", { id, action: "queue" });
+agentHub.on("queue:accept", ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(id, taskIdValue, clientTraceId, async () => {
+  const result = await control("deferred-input", { id, action: "queue", clientTraceId });
   agentHub.toast(result?.message ?? "Сообщение будет отправлено после текущего хода");
 })));
-agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQueueAction(id, taskIdValue, async () => {
+agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(id, taskIdValue, clientTraceId, async () => {
   const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
     ?? [...(outgoingByTask.get(taskIdValue)?.values() ?? [])].find((item) => item.queueAdmission?.id === id);
   const clientUserMessageId = String(deferred?.clientUserMessageId ?? "").trim();
@@ -5467,6 +5467,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQ
   let result;
   try {
     result = await control("deferred-input", { id, action: "steer",
+      clientTraceId,
       ...(clientUserMessageId ? { clientUserMessageId } : {}) });
     if (result?.accepted !== true || result.steered !== true
       || (result.id != null && result.id !== id)
@@ -5498,8 +5499,8 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQ
   renderTaskQueue(taskIdValue);
   agentHub.toast(result.message ?? "Сообщение добавлено в текущий ход");
 })));
-async function composerAttachmentFromQueue(attachment) {
-  const { blob, name, type } = await attachmentBlob(attachment);
+async function composerAttachmentFromQueue(attachment, clientTraceId) {
+  const { blob, name, type } = await attachmentBlob(attachment, clientTraceId);
   return {
     name: String(name ?? attachment?.name ?? "attachment.bin"),
     type: String(type ?? blob.type ?? attachment?.type ?? "application/octet-stream"),
@@ -5509,10 +5510,10 @@ async function composerAttachmentFromQueue(attachment) {
 }
 
 const queueComposerReturn = window.AgentHubQueueComposerReturn.create({
-  prepare: (id) => control("deferred-input", { id, action: "composer-prepare" }),
-  commit: (id, token) => control("deferred-input", { id, action: "composer-commit", token }),
-  release: (id, token) => control("deferred-input", { id, action: "composer-release", token }),
-  readSnapshot: () => control("snapshot"),
+  prepare: (id, clientTraceId) => control("deferred-input", { id, action: "composer-prepare", clientTraceId }),
+  commit: (id, token, clientTraceId) => control("deferred-input", { id, action: "composer-commit", token, clientTraceId }),
+  release: (id, token, clientTraceId) => control("deferred-input", { id, action: "composer-release", token, clientTraceId }),
+  readSnapshot: (clientTraceId) => control("snapshot", { clientTraceId }),
   itemPresent: (snapshot, id) => (snapshot.deferredInputs ?? []).some((item) => item.id === id),
   bindingTaskId: (binding) => taskId(binding?.provider, binding?.threadId, binding?.streamId),
   materializeAttachment: composerAttachmentFromQueue,
@@ -5522,26 +5523,30 @@ const queueComposerReturn = window.AgentHubQueueComposerReturn.create({
   notify: (message) => agentHub.toast(message),
 });
 
-agentHub.on("queue:edit", (request) => runAction(() => queueComposerReturn.run(request)));
+agentHub.on("queue:edit", ({ clientTraceId = commandTrace.newId(), ...request }) => runAction(
+  () => queueComposerReturn.run({ ...request, clientTraceId }),
+));
 for (const [event, action, fallback] of [
   ["queue:pause", "pause", "Сообщение приостановлено"],
   ["queue:resume", "resume", "Очередь возобновлена"],
   ["queue:retry", "retry", "Повтор сообщения запланирован"],
 ]) {
-  agentHub.on(event, ({ id, taskId: taskIdValue }) => runAction(() => runQueueAction(
+  agentHub.on(event, ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(
     id,
     taskIdValue,
+    clientTraceId,
     async () => {
-      const result = await control("deferred-input", { id, action });
+      const result = await control("deferred-input", { id, action, clientTraceId });
       agentHub.toast(result?.message ?? fallback);
       return result;
     },
   )));
 }
-agentHub.on("queue:move", ({ id, direction, taskId: taskIdValue }) => runAction(() => runQueueAction(
+agentHub.on("queue:move", ({ id, direction, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(
   id,
   taskIdValue,
-  async () => control("deferred-input", { id, action: "move", direction }),
+  clientTraceId,
+  () => control("deferred-input", { id, action: "move", direction, clientTraceId }),
 )));
 function downloadBlob(blob, name) {
   const objectUrl = URL.createObjectURL(blob);
@@ -5560,7 +5565,7 @@ async function saveBlob(blob, name) {
   downloadBlob(blob, name);
 }
 
-async function attachmentBlob(attachment) {
+async function attachmentBlob(attachment, clientTraceId) {
   const id = String(attachment?.id ?? "").trim();
   const directDataUrl = String(attachment?.dataUrl ?? "").trim();
   if (directDataUrl) {
@@ -5568,7 +5573,7 @@ async function attachmentBlob(attachment) {
     return { blob: await response.blob(), name: attachment?.name, type: attachment?.type };
   }
   const access = id && !String(attachment?.url ?? "").trim()
-    ? await control("open-attachment", { id })
+    ? await control("open-attachment", { id, clientTraceId })
     : attachment;
   const url = String(access?.url ?? attachment?.url ?? "").trim()
     || `/api/attachment/view?id=${encodeURIComponent(String(access?.id ?? ""))}`;

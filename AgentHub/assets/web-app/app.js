@@ -12023,7 +12023,13 @@ document.addEventListener("click", (event) => {
   handleAction(action, trigger, event);
 });
 
-async function handleAction(action, trigger) {
+function emitQueueAction(type, detail, event) {
+  const trace = window.AgentHubCommandTrace;
+  const clientTraceId = trace.interactionFor(event)?.commandId ?? trace.newId();
+  emit(type, { ...detail, clientTraceId }, clientTraceId);
+}
+
+async function handleAction(action, trigger, event) {
   const taskId = trigger.closest("[data-stream-chat-task-id]")?.dataset.streamChatTaskId
     || state.selectedId;
   switch (action) {
@@ -12091,36 +12097,36 @@ async function handleAction(action, trigger) {
       emit("activity:clear-ready", { interstreamOnly: action === "clear-ready-interstream" });
       break;
     case "queue-remove":
-      emit("queue:remove", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:remove", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-accept":
-      emit("queue:accept", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:accept", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-steer":
-      emit("queue:steer", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:steer", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-edit": {
       const entry = (state.queue.get(taskId) ?? []).find((item) => item.id === trigger.dataset.queueId);
       if (!entry) break;
       const guard = queueComposerTransfer.begin(taskId);
-      if (guard) emit("queue:edit", { taskId, id: entry.id, guard });
+      if (guard) emitQueueAction("queue:edit", { taskId, id: entry.id, guard }, event);
       break;
     }
     case "queue-move":
-      emit("queue:move", {
+      emitQueueAction("queue:move", {
         taskId,
         id: trigger.dataset.queueId,
         direction: trigger.dataset.direction,
-      });
+      }, event);
       break;
     case "queue-pause":
-      emit("queue:pause", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:pause", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-resume":
-      emit("queue:resume", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:resume", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-retry":
-      emit("queue:retry", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:retry", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "hub-restart":
       emit("hub:restart", {});

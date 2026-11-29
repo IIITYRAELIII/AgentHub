@@ -959,7 +959,9 @@ under the original command ID. Missing or aborted entries supply no fabricated
 timing and never affect recovery or acknowledgement.
 Queue controls and Stream moves use the same browser and HTTP timing. A queue
 control keeps the interaction ID separate from the addressed message ID and
-records its bounded subaction. Separate started and terminal spans distinguish
+records its bounded subaction. The captured queue click ID follows deferred
+controls, composer transfer and its readback across asynchronous boundaries.
+Separate started and terminal spans distinguish
 per-item action waiting from execution and the awaited persistence, provider,
 composer, cleanup and presentation phases. Trace writes are best effort.
 Synchronous SQLite stores on the Hub loop reuse initialized handles,
