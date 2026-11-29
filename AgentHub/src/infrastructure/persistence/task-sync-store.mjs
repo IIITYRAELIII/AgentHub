@@ -1667,8 +1667,17 @@ export class LocalTaskSyncStore {
         FROM matched
         CROSS JOIN journal_records AS journal ON journal.provider = matched.provider
           AND journal.thread_id IS matched.thread_id AND journal.turn_id = matched.turn_id
-        ORDER BY matched.thread_id, matched.turn_id
       `).all(JSON.stringify(turnIds), provider, threadId, provider, threadId, threadId);
+      // Only a second physical row for a turn makes the legacy query order observable.
+      if (new Set(rows.map((row) => row.turn_id)).size !== rows.length) {
+        const placeholders = turnIds.map(() => "?").join(", ");
+        rows = this.#database.prepare(`
+          SELECT turn_id, record_json FROM journal_records
+          WHERE provider = ?
+            AND (task_thread_id = ? OR thread_id = ?)
+            AND turn_id IN (${placeholders})
+        `).all(provider, threadId, threadId, ...turnIds);
+      }
     } catch (error) {
       if (missingJournalOkay && /no such table:\s*journal_records/iu.test(String(error?.message ?? ""))) {
         return turns;
