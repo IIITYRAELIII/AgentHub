@@ -122,8 +122,6 @@ function cleanActivityGroups(groups) {
       ...(normalizedResponseAnnotationItemId(group?.sourceItemId) ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
       reasoning,
       activities,
-      ...(reasoning === group.reasoning && /^[a-f0-9]{64}$/u.test(group.completedCommentarySha256 ?? "")
-        ? { completedCommentarySha256: group.completedCommentarySha256 } : {}),
       ...(Number(group?.omittedGroupsBefore) > 0
         ? { omittedGroupsBefore: Math.min(1_000_000, Math.floor(Number(group.omittedGroupsBefore))) } : {}),
       ...(Number(group?.omittedActivities) > 0
@@ -402,15 +400,9 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       const matches = nativeId ? (existingTurn.activityGroups ?? []).filter(previous => (
         previous.id === group.id && previous.sourceItemId === nativeId
       )) : [];
-      const previous = matches.length === 1 ? matches[0] : null;
-      const target = preferredResponseAnnotationTarget(previous?.responseAnnotationTarget, group.responseAnnotationTarget);
-      const digest = group.completedCommentarySha256 ?? (previous?.reasoning === group.reasoning
-        ? previous?.completedCommentarySha256 : null);
-      return {
-        ...group,
-        ...(target ? { responseAnnotationTarget: target } : {}),
-        ...(digest ? { completedCommentarySha256: digest } : {}),
-      };
+      const target = preferredResponseAnnotationTarget(matches.length === 1 ? matches[0].responseAnnotationTarget : null,
+        group.responseAnnotationTarget);
+      return target ? { ...group, responseAnnotationTarget: target } : group;
     });
     if (Array.isArray(turn?.messages)) {
       next.messages = turn.messages.map((message) => {

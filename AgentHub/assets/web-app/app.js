@@ -10085,29 +10085,17 @@ async function responseAnnotationFromSelection(selection, commandId) {
     return compatibleCodexTraceProjections(selectedResponseAnnotationSourceMessages(),
       { ...identity, traceGroupId: locator.traceGroupId }, selectedNativeItemId, selectedPrefix)[0]?.message ?? null;
   };
-  const exactTrace = locator.traceGroupId && identity.provider === "codex";
-  const completedGroupFor = (message) => message?.activityGroups?.find(group => (
-    group.id === locator.traceGroupId && group.sourceItemId === selectedNativeItemId
-  ));
-  let completedGroup;
-  if (exactTrace) {
-    const candidate = selectedNativeItemId ? completedGroupFor(sourceMessage) : null;
-    let group;
-    if (candidate?.completedCommentarySha256
-      && await responseAnnotationSha256(candidate.reasoning) === `sha256:${candidate.completedCommentarySha256}`) {
-      completedGroup = group = candidate;
-    } else {
-      // Old or incomplete projections still need the exact source group.
-      let page;
-      try { page = await requestTracePage(sourceMessage, { turnId: identity.turnId, groupId: locator.traceGroupId }, commandId); }
-      catch { return refuse("source-read-failed"); }
-      if (page.groups?.length !== 1 || page.groups[0].id !== locator.traceGroupId) return refuse("source-group-mismatch");
-      if (selectedNativeItemId && page.groups[0].sourceItemId !== selectedNativeItemId) return refuse("source-item-mismatch");
-      group = page.groups[0];
-    }
+  if (locator.traceGroupId && identity.provider === "codex") {
+    // Durable history is a bounded preview, including legacy rows with no
+    // truncation marker. Bind new exact-group quotes to the source, not that copy.
+    let page;
+    try { page = await requestTracePage(sourceMessage, { turnId: identity.turnId, groupId: locator.traceGroupId }, commandId); }
+    catch { return refuse("source-read-failed"); }
     const current = currentTraceSelection();
     if (!current) return refuse("source-replaced");
-    const fullGroup = traceGroupWithCitationContext(group, current);
+    if (page.groups?.length !== 1 || page.groups[0].id !== locator.traceGroupId) return refuse("source-group-mismatch");
+    if (selectedNativeItemId && page.groups[0].sourceItemId !== selectedNativeItemId) return refuse("source-item-mismatch");
+    const fullGroup = traceGroupWithCitationContext(page.groups[0], current);
     sourceMessage = { ...current, activityGroups: [fullGroup] };
     sourceSurface = traceReasoningNode(fullGroup, sourceMessage);
     // A cut Markdown construct may render differently. Do not guess a new range.
@@ -10119,15 +10107,7 @@ async function responseAnnotationFromSelection(selection, commandId) {
     responseAnnotationSha256(sourceSurface.textContent),
     responseAnnotationSha256(quote),
   ]);
-  const currentTrace = exactTrace ? currentTraceSelection() : null;
-  if (exactTrace && !currentTrace) return refuse("source-replaced");
-  if (completedGroup) {
-    const currentGroup = completedGroupFor(currentTrace);
-    if (!currentGroup || currentGroup.reasoning !== completedGroup.reasoning
-      || currentGroup.completedCommentarySha256 !== completedGroup.completedCommentarySha256) {
-      return refuse("source-replaced");
-    }
-  }
+  if (locator.traceGroupId && identity.provider === "codex" && !currentTraceSelection()) return refuse("source-replaced");
   const source = normalizedResponseAnnotationSource({
     version: 1,
     ...identity,

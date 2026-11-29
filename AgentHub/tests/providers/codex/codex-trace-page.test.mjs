@@ -113,6 +113,29 @@ test("worker preview stays bounded; explicit pages recover every exact block wit
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test("large-turn exact reuse verifies bytes and rejects a duplicate in the appended suffix", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub583-exact-large-turn-"));
+  const file = path.join(directory, "rollout.jsonl");
+  const groupId = "commentary:analysis-300";
+  const request = { turnId, groupId };
+  const source = jsonl([meta, ...Array.from({ length: 600 }, (_, index) => row(index))]);
+  try {
+    await writeFile(file, source);
+    const exact = await readCodexTracePageInWorker(file, request);
+    assert.equal(exact.groups[0].reasoning, "block-300");
+    assert.deepEqual(await readCodexTracePageInWorker(file, request), exact);
+    const other = await readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-599" });
+    assert.equal(other.groups[0].reasoning, "block-599");
+    await appendFile(file, jsonl([row(300)]));
+    await assert.rejects(readCodexTracePageInWorker(file, request), /missing or ambiguous/);
+    await writeFile(file, source.replace("block-300", "other-300"));
+    assert.equal((await readCodexTracePageInWorker(file, request)).groups[0].reasoning, "other-300");
+    await assert.rejects(readCodexTracePageInWorker(file, { ...request, sourceHash: exact.sourceHash }), /prefix changed/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("exact trace resolves a complete first session record beyond the ordinary provenance window", async () => {
   const folder = await mkdtemp(path.join(os.tmpdir(), "agent-hub-long-trace-provenance-"));
   const file = path.join(folder, "rollout.jsonl");

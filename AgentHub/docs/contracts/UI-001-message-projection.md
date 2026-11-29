@@ -428,11 +428,8 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   invent an item identity. Commentary group IDs agree across those owners.
   A source read may outlive a streaming DOM replacement: the same unique
   provider/Thread/turn/item and exact group may be rebound only to an unchanged
-  rendered surface, followed by a prefix/range/hash check and a final
-  current-source check. Completed Codex commentary with an exact native identity
-  and a matching digest from the provider projection supplies the complete source
-  text directly (ADR-HUB-583-chat-source-and-queue). Older, incomplete and
-  mismatched projections use the exact-group reader. Changed, missing or ambiguous source
+  rendered surface, followed by the existing full-source prefix/range/hash
+  checks and a final current-source check. Changed, missing or ambiguous source
   still refuses. Refusal diagnostics contain only bounded stage codes through
   the existing client trace, never quote content or dependency errors.
   Retained trace locators and legacy groups without native item metadata keep

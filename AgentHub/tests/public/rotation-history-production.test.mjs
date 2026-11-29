@@ -112,6 +112,26 @@ async function holdTerminalPaint(page) {
   });
 }
 
+test("a continuous active handoff retrieves the previous exact final before last-answer metadata changes", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const { state, diagnostics, advance } = await setup(page);
+    const old = state.snapshot.tasks[0];
+    const running = turnId => ({ ...old, running: true, run: { turnId, executionOwner: "hub",
+      operationKind: "user-turn", projectionState: "active", prompt: turnId + " prompt" } });
+    await advance({ ...state.snapshot, version: "first-active", tasks: [running("first"), state.snapshot.tasks[1]] });
+    await page.getByText("first prompt", { exact: true }).waitFor();
+    state.turns.get("thread-a").push(turn("thread-a", "first", "Final before metadata catches up"));
+    const callsBeforeHandoff = state.calls.length;
+    await advance({ ...state.snapshot, version: "second-active", tasks: [running("second"), state.snapshot.tasks[1]] });
+    await page.getByText("Final before metadata catches up", { exact: true }).waitFor();
+    assert.ok(state.calls.slice(callsBeforeHandoff).some(call =>
+      call.kind === "history" && call.threadId === "thread-a" && call.refreshSource === false));
+    assert.deepEqual(diagnostics, []);
+  } finally { await page.close(); await browser.close(); }
+});
+
 test("a final keeps its snapshot trace when it joins an already queued history refresh", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();

@@ -865,7 +865,8 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
     const info = await handle.stat();
     const requestedChunkBytes = Math.max(1, Number(chunkBytes) || DEFAULT_TURN_START_SEARCH_BYTES);
     let cursor = info.size;
-    let rightPartial = Buffer.alloc(0);
+    const rightParts = [];
+    let rightBytes = 0;
 
     while (cursor > 0) {
       const start = Math.max(0, cursor - requestedChunkBytes);
@@ -882,37 +883,53 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
         bytesRead += current.bytesRead;
       }
       const chunk = buffer.subarray(0, bytesRead);
-      const combined = rightPartial.length ? Buffer.concat([chunk, rightPartial]) : chunk;
-      const firstNewline = combined.indexOf(0x0a);
-      const completeStart = start > 0 ? firstNewline + 1 : 0;
-
-      if (start === 0 || firstNewline >= 0) {
-        let lineEnd = combined.length;
-        while (lineEnd > completeStart) {
-          const newline = combined.lastIndexOf(0x0a, lineEnd - 1);
-          const lineStart = Math.max(completeStart, newline + 1);
-          const line = combined.subarray(lineStart, lineEnd).toString("utf8").replace(/\r$/u, "");
-          if (line) {
-            try {
-              const entry = JSON.parse(line);
-              if (entry?.type === "event_msg"
-                && entry.payload?.type === "task_started"
-                && String(entry.payload?.turn_id ?? "").trim() === requestedTurnId) {
-                return start + lineStart;
-              }
-            } catch {
-              // Continue toward the beginning; only complete JSONL records are candidates.
-            }
-          }
-          if (newline < completeStart) break;
-          lineEnd = newline;
+      const firstNewline = chunk.indexOf(0x0a);
+      cursor = start;
+      if (start > 0 && firstNewline < 0) {
+        // A long record can span many chunks. Keep views until the left
+        // boundary is known so each byte is copied at most once.
+        if (chunk.length) {
+          rightParts.push(chunk);
+          rightBytes += chunk.length;
         }
+        continue;
       }
 
-      rightPartial = start > 0 && firstNewline >= 0
-        ? combined.subarray(0, firstNewline)
-        : combined;
-      cursor = start;
+      const completeStart = start > 0 ? firstNewline + 1 : 0;
+      let lineEnd = chunk.length;
+      while (lineEnd > completeStart || rightBytes > 0) {
+        const newline = lineEnd > 0 ? chunk.lastIndexOf(0x0a, lineEnd - 1) : -1;
+        const lineStart = Math.max(completeStart, newline + 1);
+        const fragment = chunk.subarray(lineStart, lineEnd);
+        let line = fragment;
+        if (rightBytes) {
+          rightParts.push(fragment);
+          line = Buffer.concat(rightParts.reverse(), fragment.length + rightBytes);
+          rightParts.length = 0;
+          rightBytes = 0;
+        }
+        // An escaped JSON key or value can still contain the lifecycle
+        // marker after decoding, so those records always use JSON.parse.
+        if (line.includes("task_started") || line.includes("\\u")) {
+          try {
+            const entry = JSON.parse(line.toString("utf8"));
+            if (entry?.type === "event_msg"
+              && entry.payload?.type === "task_started"
+              && String(entry.payload?.turn_id ?? "").trim() === requestedTurnId) {
+              return start + lineStart;
+            }
+          } catch {
+            // Continue toward the beginning; only complete JSONL records are candidates.
+          }
+        }
+        if (newline < completeStart) break;
+        lineEnd = newline;
+      }
+
+      if (start > 0 && firstNewline > 0) {
+        rightParts.push(chunk.subarray(0, firstNewline));
+        rightBytes = firstNewline;
+      }
     }
     return 0;
   } finally {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { boundedTraceId } from "../domain/codex-trace-budget.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
-import { codexSubagentActivity, completedCodexCommentarySha256 } from "../domain/run-activity.mjs";
+import { codexSubagentActivity } from "../domain/run-activity.mjs";
 import {
   interstreamOriginAuthor,
   normalizeInterstreamOrigin,
@@ -375,13 +375,10 @@ export function codexTurnActivityGroups(turn) {
     const reasoning = codexVisibleReasoning(item);
     if (reasoning) {
       const target = responseAnnotationTargetForMessages(annotationMessages);
-      const digest = turn?.status === "completed" && item.type === "agentMessage" && typeof item.text === "string"
-        ? completedCodexCommentarySha256(reasoning, item.id) : null;
       current = {
         id: `${item?.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
         ...(normalizedResponseAnnotationItemId(item.id) ? { sourceItemId: normalizedResponseAnnotationItemId(item.id) } : {}),
         reasoning,
-        ...(digest ? { completedCommentarySha256: digest } : {}),
         ...(target ? { responseAnnotationTarget: target } : {}),
         activities: [],
       };

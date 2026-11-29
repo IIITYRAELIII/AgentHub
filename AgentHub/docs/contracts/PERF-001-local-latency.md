@@ -240,15 +240,14 @@ budget for agent evidence or change automatic preview reads
   rehashing the same bytes from the opened file. Any appended bytes in the
   requested snapshot still pass through the parser. The response carries the
   complete prefix hash and the same group and ambiguity checks (ADR-HUB-546).
+  If a turn exceeds the shared projection budget, the worker can retain the
+  exact requested group for reuse on the same group only. Reuse still requires
+  rehashing the bytes and rejects a duplicate in any newly scanned suffix.
   Filesystem reads are batched independently of the bounded parser chunks.
   Creating a quote renders the complete selection on the first click while
   this exact read runs. The original client trace ID links provisional
   quote paint, source read, verified draft binding and confirmed paint.
-  A completed Codex commentary item with an exact native identity and a digest
-  of the complete text can be verified from the displayed projection. This path
-  reads no rollout. Missing or changed proof uses the exact-group worker
-  (ADR-HUB-583-chat-source-and-queue). Provisional paint alone does not indicate
-  that the quote can be submitted.
+  Provisional paint alone does not indicate that the quote can be submitted.
 Pages return at most 50 groups and 512 KiB. An oversized block fails visibly,
 without truncation. Exact provider/Thread/turn/item and duplicate-source checks
 remain mandatory.
@@ -1345,6 +1344,11 @@ response. If identity is refused, the response continues to require an
 acceptable encoding. The terminal read and paint record the actual history
 request ID alongside the original user command ID. The queued history read
 records the triggering snapshot request ID when available.
+
+If consecutive snapshots of the same binding show different exact active
+turn IDs, the browser starts a local history read for the preceding turn even
+while the last-answer metadata still points to an older turn. The snapshot
+transition triggers a read. Only canonical history can supply the final.
 
 A background Web refresh of the newest history page can return an available
 SQLite page before the provider refresh finishes. The existing provider refresh

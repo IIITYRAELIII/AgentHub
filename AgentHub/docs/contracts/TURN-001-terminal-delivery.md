@@ -107,6 +107,8 @@ terminal.
 - Optional rollout usage, pricing and tool-metadata reconstruction never delays
   terminal commit or admission release. The terminal audit resumes from its
   durable append-only byte checkpoint and reconciles that metadata afterward.
+  A cold exact-turn lookup assembles a record spanning multiple chunks once
+  and decodes possible lifecycle records, including escaped event names.
   A cold exact-turn lookup locates the matching turn start by scanning backward
   from the rollout tail, then reads forward only from that boundary.
 - Turn-start hooks, managed-run admission, observers and terminal audit never

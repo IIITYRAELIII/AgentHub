@@ -1,8 +1,6 @@
 # ADR-HUB-546 — Verify an exact trace prefix before reusing its projection
 
-Quotes without a completed native source proof use the exact-group worker.
-The direct projection path is described in ADR-HUB-583-chat-source-and-queue.
-A cold worker request
+Each interactive quote uses its existing exact-group worker. A cold request
 validates and hashes the requested source prefix. The worker may retain up to
 four projections, each covering at most 256 trace groups and 1 MiB of serialized
 group data for one turn. A prefix ending in an incomplete line or whose

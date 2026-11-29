@@ -1,11 +1,10 @@
-# ADR-HUB-583 — Completed commentary and post-turn checks
+# ADR-HUB-583 — Exact commentary and post-turn checks
 
-Codex commentary can be attested by the exact provider item completion or
-the exact completed turn payload. The resulting digest describes the complete
-raw commentary text. It follows that native item only while the text and identity
-match. The browser checks the digest, the selected range and all three original
-citation hashes. The original source identity remains the locator for the saved
-citation. A preview without matching evidence uses the exact-group worker.
+Quote confirmation reads the exact group from the current rollout. A displayed
+provider item can be a merged projection or outlive a rewrite of the source.
+For a turn above the shared projection budget the exact-group worker can
+retain its validated result for that group, rehash the same prefix on reuse,
+and inspect any suffix. The retained result cannot authorize a different group.
 Archived-page prefix hashes and legacy quote validation keep their semantics.
 
 Post-turn compaction checks the latest context reading against the configured

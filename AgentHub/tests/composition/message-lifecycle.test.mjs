@@ -3090,6 +3090,18 @@ test("run completion starts history catch-up even when answer metadata has not c
   assert.equal(lifecycle.latestAnswerTransition(current, current), false);
 });
 
+test("the next active turn triggers local history before the last-answer projection changes", () => {
+  const previous = { provider: "codex", threadId: "thread-1", running: true,
+    run: { turnId: "turn-a" }, lastAnswerTurnId: "older" };
+  const current = { ...previous, run: { turnId: "turn-b" } };
+  assert.equal(lifecycle.latestAnswerTransition(previous, current), true);
+  assert.equal(lifecycle.completionCatchUpTurnId(previous, current), "turn-a");
+  assert.equal(lifecycle.latestAnswerTransition(current, current), false);
+  assert.equal(lifecycle.latestAnswerTransition(previous, { ...current, run: {} }), false);
+  assert.equal(lifecycle.latestAnswerTransition(previous, { ...current, threadId: "thread-2" }), false);
+  assert.equal(lifecycle.completionCatchUpTurnId(previous, { ...current, threadId: "thread-2" }), "");
+});
+
 test("snapshot before history cannot acknowledge a final before render", () => {
   const taskId = "codex:thread-1";
   const final = {

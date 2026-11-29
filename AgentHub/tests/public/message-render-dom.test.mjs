@@ -1133,43 +1133,6 @@ test("active quote binds native reasoning before response item and survives draf
   }
 });
 
-test("completed native commentary can be quoted without reading the rollout", { timeout: 15000 }, async () => {
-  const page = await browser.newPage();
-  try {
-    await openWebApp(page);
-    await seedMessages(page, [], { running: true, status: "running" });
-    const result = await page.evaluate(async () => {
-      const api = window.AgentHubMessageDisclosure;
-      const group = { id: "commentary:native-quote", sourceItemId: "native-quote",
-        reasoning: "Exact **commentary** 🦊.", activities: [] };
-      group.completedCommentarySha256 = (await api.responseAnnotationSha256(group.reasoning)).slice(7);
-      let historyReads = 0;
-      window.AgentHub.on("history:trace-page", ({ resolve }) => {
-        historyReads += 1;
-        resolve({ groups: [group] });
-      });
-      const run = { provider: "codex", threadId: "thread-1", turnId: "bounded-quote", itemId: null,
-        text: "", activityGroups: [group] };
-      const quote = async (proof) => {
-        window.AgentHub.setLive("task-1", { ...run, activityGroups: [{ ...group, completedCommentarySha256: proof }] });
-        const surface = document.querySelector("[data-live-trace] .turn-trace-reasoning");
-        const text = surface.textContent;
-        return responseAnnotationFromSelection({ message: surface.closest("[data-role]"), surface,
-          quote: text, offsets: { start: 0, end: text.length } });
-      };
-      const local = await quote(group.completedCommentarySha256);
-      const localReads = historyReads;
-      const fallback = await quote("0".repeat(64));
-      return { local, fallback, localReads, historyReads };
-    });
-    assert.equal(result.localReads, 0);
-    assert.equal(result.historyReads, 1);
-    assert.equal(result.local.quote, "Exact commentary 🦊.");
-    assert.equal(result.local.source.itemId, "native-quote");
-    assert.deepEqual(result.local, result.fallback);
-  } finally { await page.close(); }
-});
-
 test("active quote refuses missing foreign changed and mismatched sources with bounded payload-free reasons",{timeout:20000},async()=>{
   const page=await browser.newPage();
   try {
