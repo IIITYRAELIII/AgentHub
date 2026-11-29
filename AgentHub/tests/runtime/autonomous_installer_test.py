@@ -16,7 +16,7 @@ import tempfile
 from threading import Event
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[2] / "distribution/install_release.py"
 spec = importlib.util.spec_from_file_location("installer", SOURCE)
@@ -1147,8 +1147,12 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             installer.selected_runtime_job_scope(base, node_handle)
 
     def test_scoped_stop_refusal_cannot_retire_or_replace_a_changed_host_during_recovery(self):
-        for mode in ("force", "wait"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+        for mode, atomic_wait, change_after_attempt in (
+            ("force", False, False), ("wait", False, False),
+            ("wait", True, False), ("wait", True, True),
+        ):
+            with self.subTest(mode=mode, atomic_wait=atomic_wait, change_after_attempt=change_after_attempt), \
+                    tempfile.TemporaryDirectory() as temp:
                 base = Path(temp).resolve()
                 root, cache = base/"hub", base/"cache"
                 root.mkdir()
@@ -1167,8 +1171,11 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 (cache/"verified").mkdir()
                 (cache/"verified/package-manifest.json").touch()
                 calls = []
+                process = dict(pid=node["pid"], releaseId=previous["releaseId"], instanceId="same-runtime")
+                claimed = False
 
                 def owner(args, **options):
+                    nonlocal claimed
                     if args[1] == "-e":
                         return subprocess.CompletedProcess(args, 0, "", "")
                     action = args[5]
@@ -1177,16 +1184,29 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         value = installer._read_record(Path(args[6]))
                         result = dict(metadata=dict(autonomousInstaller=value))
                     else:
+                        if action == "wait-close": claimed = True
                         result = {
                             "previous": previous,
                             "codex-preflight": dict(status="eligible"),
-                            "wait-probe": dict(live=True, ready=True, installerCutover=dict(protocol=1), process=node),
+                            "wait-probe": dict(live=True, ready=True, installerCutover=dict(
+                                protocol=1, waitAdmissionProtocol=2 if atomic_wait else 1,
+                                operationId="same-original", mode="wait", admissionClosed=claimed or not atomic_wait,
+                                activeCount=0, unknownCount=0, pendingAdmission=False), process=process),
+                            "wait-close": dict(live=True, ready=True, installerCutover=dict(
+                                protocol=1, waitAdmissionProtocol=2, operationId="same-original", mode="wait",
+                                admissionClosed=True, activeCount=0, unknownCount=0, pendingAdmission=False),
+                                process=process),
                             "wait-complete": {},
+                            "wait-failed": {},
+                            "wait-wake": {},
                             "unknown": {},
                         }[action]
                     return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
 
                 new_host = dict(ProcessId=202, ParentProcessId=33, Created="2000", ExecutablePath=image)
+                old_host = dict(ProcessId=host["pid"], ParentProcessId=33, Created=host["created"],
+                                ExecutablePath=image)
+                snapshots = [[old_host], [old_host], [new_host]] if change_after_attempt else [[new_host]]
                 with ExitStack() as mocks:
                     for name, kwargs in {
                         "verified_worker_scope": dict(return_value=dict(pid=os.getpid(), outsideAllJobs=False,
@@ -1194,22 +1214,38 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         "selected_runtime_job_scope": dict(return_value=retired_scope),
                         "read_update_original": dict(return_value=None),
                         "ready_process_proof": dict(return_value=([host, node], (root, root))),
-                        "wait_for_current_turns": dict(return_value=dict(activeCount=0)),
-                        "process_snapshot": dict(return_value=[new_host]),
+                        "process_snapshot": dict(side_effect=snapshots),
                         "extract_verified": dict(return_value=dict(releaseId="new")),
                     }.items():
                         mocks.enter_context(patch.object(installer, name, **kwargs))
                     mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=owner))
                     launch = mocks.enter_context(patch.object(installer.subprocess, "Popen"))
                     stop = mocks.enter_context(patch.object(installer, "stop_selected", wraps=installer.stop_selected))
+                    terminate = mocks.enter_context(patch.object(installer, "terminate_retained"))
+                    if change_after_attempt:
+                        kernel = Mock(GetCurrentProcess=Mock(return_value=1), OpenProcess=Mock(return_value=2),
+                                      WaitForSingleObject=Mock(return_value=0))
+                        mocks.enter_context(patch.object(installer, "native_api", return_value=(None, None, kernel)))
+                        mocks.enter_context(patch.object(installer, "process_exited", return_value=False))
+                        mocks.enter_context(patch.object(installer, "process_birth", return_value=host["created"]))
+                        mocks.enter_context(patch.object(installer, "process_identity",
+                            return_value=dict(created=host["created"], image=image)))
                     with self.assertRaisesRegex(installer.RetirementScopeChanged, "Host changed"):
                         installer.autonomous_worker(request)
                     stop.assert_called_once()
                     self.assertEqual(stop.call_args.kwargs["expected_host"], host)
                     launch.assert_not_called()
-                self.assertEqual(calls, ["previous","create","codex-preflight","unknown"] if mode == "force"
-                                 else ["previous","wait-probe","create","codex-preflight","wait-complete","unknown"])
-                self.assertTrue((cache/"failure.json").exists())
+                    self.assertEqual(terminate.call_count, int(change_after_attempt))
+                prefix = ["previous","create","codex-preflight"] if mode == "force" else [
+                    "previous","wait-probe","create","codex-preflight","wait-probe",
+                    "wait-close" if atomic_wait else "wait-complete",
+                ]
+                pre_stop_refusal = atomic_wait and not change_after_attempt
+                self.assertEqual(calls, prefix + (["wait-failed", "wait-wake"] if pre_stop_refusal else ["unknown"]))
+                self.assertEqual(installer._read_record(cache/"failure.json")["effectsAdmitted"], not pre_stop_refusal)
+                samples = [json.loads(line) for line in (cache/"stop-timing.jsonl").read_text(encoding="utf-8").splitlines()]
+                retirement = [sample for sample in samples if sample["stage"] == "stop-selected"]
+                self.assertEqual([sample["nativeStopAttempted"] for sample in retirement], [change_after_attempt])
 
     def test_recovery_refuses_a_launch_address_for_a_host_discovered_only_at_retirement(self):
         with tempfile.TemporaryDirectory() as temp:

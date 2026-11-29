@@ -1268,7 +1268,8 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
     known_rows = scope.setdefault("rows",{}) if scope is not None else {}
     authorized = scope.setdefault("authorized",set()) if scope is not None else set()
     started = time.monotonic(); deadline = started + 45
-    metrics = dict(snapshotCalls=0, snapshotMs=0, captureMs=0, terminateMs=0, waitMs=0, captured=0)
+    metrics = dict(snapshotCalls=0, snapshotMs=0, captureMs=0, terminateMs=0, waitMs=0, captured=0,
+                   nativeStopAttempted=False)
     def budget():
         if time.monotonic() >= deadline:
             raise RuntimeError("Selected process retirement did not converge")
@@ -1417,6 +1418,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             pending={}
             for pid, handle, identity in sorted(live,key=lambda item:depth(item[0]),reverse=True):
                 budget()
+                metrics["nativeStopAttempted"] = True
                 try: records.append(terminate_retained(pid,handle,identity))
                 except OSError as error:
                     native_failure(pid,handle,identity,error)
@@ -1440,6 +1442,8 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             metrics["waitMs"] += (time.monotonic()-before)*1000
     except BaseException:
         emit("failed")
+        if scope is not None:
+            scope["refusedBeforeNativeStop"] = not metrics["nativeStopAttempted"]
         raise
     finally:
         if scope is None:
@@ -2198,8 +2202,14 @@ def autonomous_worker(request_file):
         admitted = True; stage("stopping-selected-runtime")
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)
-        stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
-                                expected_host=expected_previous_host)
+        try:
+            stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
+                                    expected_host=expected_previous_host)
+        except BaseException:
+            if atomic_wait_admission and retirement_scope.get("refusedBeforeNativeStop") is True:
+                waiting = True
+                admitted = False
+            raise
         if previous_observed_stopped and not stopped:
             previous_launch_root = root
         _write_record(cache/"retired.json",dict(processes=stopped))
