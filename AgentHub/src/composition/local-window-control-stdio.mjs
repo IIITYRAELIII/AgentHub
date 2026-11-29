@@ -15,6 +15,13 @@ const form = String.raw`
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class HubPanelPresentation {
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr handle, int mode);
+}
+'@
 [Windows.Forms.Application]::EnableVisualStyles()
 $window = [Windows.Forms.Form]::new()
 $window.Text = 'Agent Hub — аварийная панель'
@@ -150,7 +157,11 @@ $timer.Add_Tick({
     }
   } elseif (!$script:pending -and $script:refreshAt -le [DateTime]::UtcNow) { Send-Request 'status' }
 })
-$window.Add_Shown({ Send-Request 'status'; $timer.Start() })
+$window.Add_Shown({
+  [void][HubPanelPresentation]::ShowWindow($window.Handle, 5)
+  Send-Request 'status'
+  $timer.Start()
+})
 $window.Add_FormClosed({ $timer.Stop(); $writer.Dispose(); $controller.Dispose() })
 $window.Show()
 [Windows.Forms.Application]::Run($window)

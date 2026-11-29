@@ -6,6 +6,31 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+test("only a protected local browser may open the Windows emergency panel", async () => {
+  const secret = "s".repeat(43);
+  let opened = 0;
+  const server = new MiniAppServer({ port: 0, localAccessSecret: secret,
+    journalDatabase: memoryJournal(), openLocalWindow: async () => { opened += 1; } });
+  try {
+    const { url } = await server.start();
+    const endpoint = new URL("api/local-window", url);
+    assert.equal((await fetch(endpoint, { method: "POST", headers: { "Sec-Fetch-Site": "same-origin" } })).status, 401);
+    const session = await fetch(new URL("api/local-session", url), { method: "POST",
+      headers: { Authorization: `local ${secret}`, "Content-Type": "application/json" }, body: "{}" });
+    const cookie = session.headers.get("set-cookie").split(";", 1)[0];
+    for (const headers of [
+      { Cookie: cookie, "Sec-Fetch-Site": "cross-site" },
+      { Cookie: cookie, "Sec-Fetch-Site": "same-origin", "X-Forwarded-For": "192.0.2.20" },
+    ]) {
+      assert.equal((await fetch(endpoint, { method: "POST", headers })).status, 403);
+    }
+    assert.equal(opened, 0);
+    assert.equal((await fetch(endpoint, { method: "POST",
+      headers: { Cookie: cookie, "Sec-Fetch-Site": "same-origin" } })).status, 202);
+    assert.equal(opened, 1);
+  } finally { await server.close(); }
+});
+
 import {
   createJsonResponder,
   extractWorkLogHtml,

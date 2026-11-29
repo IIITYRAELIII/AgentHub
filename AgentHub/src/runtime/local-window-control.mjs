@@ -31,6 +31,7 @@ export async function observeLocalRuntime(runtimeRoot, { isAlive = processIsAliv
     const { manifest } = await readRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, release)).catch(() => ({}));
     commit = manifest?.distributionSource?.commit ?? manifest?.publicationRevision ?? null;
   }
+  if (instance && (!Number.isSafeInteger(instance.pid) || instance.pid <= 0)) return { state: "unknown", release, commit };
   if (!instance || !isAlive(instance.pid)) return { state: "stopped", release, commit };
   if (!idPattern.test(instance.instanceToken) || instance.releaseId !== release) return { state: "unknown", release, commit };
   const health = await control("runtime-health", {}, { runtimeRoot, timeoutMs: 750 }).catch(() => null);

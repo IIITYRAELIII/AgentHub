@@ -94,6 +94,13 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   // This owner uses a detached checkout of the immutable OID. It never checks
   // out a named ref, runs the selected branch's CLI, or alters the primary index.
   await git(subject.repository, "-c", "core.hooksPath=NUL", "worktree", "add", "--detach", scratch, subject.commit);
+  const assertSource = async () => {
+    if (await git(scratch, "rev-parse", "HEAD") !== subject.commit
+        || await git(scratch, "status", "--porcelain=v1", "--untracked-files=all")) {
+      throw new Error("Исходные файлы ветки изменились во время сборки");
+    }
+  };
+  await assertSource();
   const nested = await readFile(path.join(scratch, "AgentHub", "package.json"), "utf8").catch(error => {
     if (error.code === "ENOENT") return null;
     throw error;
@@ -101,6 +108,7 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   const sourceRoot = nested ? path.join(scratch, "AgentHub") : scratch;
   await prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit });
   await tool.assertUnchanged();
+  await assertSource();
   const actual = await readRuntimeManifest(releaseRoot);
   if (actual.manifest.publicationRevision !== subject.commit) throw new Error("Сборка относится к другому коммиту");
   await verifyRuntimeManifest(releaseRoot, releaseId);
