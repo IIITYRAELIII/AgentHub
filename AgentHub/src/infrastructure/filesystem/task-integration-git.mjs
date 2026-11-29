@@ -13,7 +13,7 @@ import { TaskPreparationRejectedError } from "../../domain/task-preparation-erro
 import { assertPreparationCheckpoint } from "./release-preparation-guard.mjs";
 import { createSelectedGitBundle } from "./selected-git-bundle.mjs";
 import { runOwnedGit, TaskGitWorkspaceService } from "./task-git-workspace.mjs";
-import { readOwnGitPublicationOrigin } from "../persistence/task-publication-history.mjs";
+import { hasOwnGitPublicationReceipt, readOwnGitPublicationOrigin } from "../persistence/task-publication-history.mjs";
 import { assertInstalledLocalSourceBaseline, installedNativeHistoryBaseline, publishedMetadataContext, assertInstalledAgreedMainOrigin, assertOwnGitPublicationOrigin, assertHistoricalChangelog } from "./local-source-baseline.mjs";
 import { readNativeUpstreamAdoptions, assertNativeUpstreamOrigin } from "./native-upstream-adoption.mjs";
 import { inspectPublishedNotesArchive, archivePublishedNotesCheckout } from "./native-await-published-notes-recovery.mjs";
@@ -284,6 +284,10 @@ const normalizedBaseProvenance = normalizedReleaseBaseProvenance;
 // receipt cannot retroactively repair a candidate that lacks it.
 async function durablePublishedRevision(environment, primaryRoot) {
   const state = await readPublicationState(publicationStateFile(environment));
+  return publicationRevisionForRepository(state, primaryRoot);
+}
+
+function publicationRevisionForRepository(state, primaryRoot) {
   const entry = publicationStateRepositories(state ?? {}).find((item) => samePath(item.root, primaryRoot));
   return entry?.revision ?? null;
 }
@@ -992,7 +996,13 @@ export class TaskIntegrationGitService {
   }
 
   async deriveInstalledLocalSourceBaselineForSelection({ projectRoot, planRevision, tasks,
-    publishedRevision, adoptions = [], retainProof = false } = {}) {
+    publishedRevision, adoptions = [], retainProof = false, ordinarySelection = false, agreedMainCommit = null } = {}) {
+    const needsLegacyPublication = ordinarySelection && !adoptions.length;
+    const taskIds = needsLegacyPublication ? tasks.map(task => task.taskId) : [];
+    if (needsLegacyPublication && !hasOwnGitPublicationReceipt({
+      dataDir: this.#publicationDataDir, repositoryRoot: projectRoot, publishedRevision, taskIds,
+      localMainCommit: agreedMainCommit ?? await runGit(["rev-parse", "--verify", "refs/heads/main^{commit}"], { cwd: projectRoot }),
+    })) return null;
     const initial = await primarySnapshot(projectRoot, { includeDirty: false });
     assertPrimarySnapshot(initial, "ordinary Await installed source binding");
     if (publishedRevision !== await durablePublishedRevision(this.#environment, initial.root)) {
@@ -1005,6 +1015,11 @@ export class TaskIntegrationGitService {
       ({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit }));
     if (JSON.stringify(pins) !== JSON.stringify(adoptions)) {
       throw new Error("Ordinary Await selected adoption evidence changed");
+    }
+    if (needsLegacyPublication) {
+      const originCommit = String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0];
+      if (!readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, repositoryRoot: initial.root,
+        localMainCommit: initial.mainCommit, publishedRevision, originCommit, taskIds })) return null;
     }
     let proof;
     const provenance = await installedNativeHistoryBaseline({ git,
@@ -1066,7 +1081,8 @@ export class TaskIntegrationGitService {
     });
   }
 
-  async #nativeHistoryAuthority({ projectRoot, provenance, planRevision, tasks, expectedPublishedMetadata = undefined, primary = null, verifiedLocalSource = null }) {
+  async #nativeHistoryAuthority({ projectRoot, provenance, planRevision, tasks, expectedPublishedMetadata = undefined,
+    expectedPublishedRevision = undefined, primary = null, verifiedLocalSource = null }) {
     return measureTaskOperation("native:history-authority", async () => {
     // Isolated composition keeps original Test and publication receipts at the parent owner.
     const dataDir = this.#publicationDataDir;
@@ -1088,9 +1104,17 @@ export class TaskIntegrationGitService {
     // New incoming plus an installed carry must be sealed together in the
     // existing exact local-source envelope, not inferred from a moving origin.
     if (adoptions.length) throw new Error("Native adopted history requires its exact installed-source preparation binding");
+    if (provenance?.kind !== NATIVE_MAIN_PROVENANCE && expectedPublishedRevision === undefined) return null;
+    // Read publication after the mutable Git inputs. An earlier read would miss
+    // a generation change even when the published commit stayed the same.
+    const publication = await readPublicationState(publicationStateFile(this.#environment));
+    if (expectedPublishedRevision !== undefined
+        && publicationRevisionForRepository(publication, initial.root) !== expectedPublishedRevision) {
+      throw new Error("Publication authority changed during native release preparation");
+    }
     if (provenance?.kind !== NATIVE_MAIN_PROVENANCE) return null;
-    const publishedMetadata = await publishedMetadataContext({ repositoryRoot: initial.root,
-      publication: await readPublicationState(publicationStateFile(this.#environment)),
+    const publishedMetadata = await publishedMetadataContext({ repositoryRoot: initial.root, publication,
+      verified: expectedPublishedMetadata,
       git: (args, options = {}) => runGit(args, { ...options, cwd: initial.root }) });
     if (!publishedMetadata && expectedPublishedMetadata === undefined) return null;
     if (!publishedMetadata || publishedMetadata.commit !== provenance.publishedBaseCommit
@@ -1894,12 +1918,14 @@ export class TaskIntegrationGitService {
         throw Object.assign(new Error("A different native preparation remains unresolved"), { code: "AWAIT_PREPARATION_UNKNOWN" });
       }
       const validate = async ({ final = false } = {}) => measureTaskOperation("native:promotion-authority", async () => {
-        if (typeof validateBeforeCommit === "function") await validateBeforeCommit({ final });
+        if (typeof validateBeforeCommit === "function") {
+          await validateBeforeCommit({ final, ...(ordinaryAwait && canWitness ? { deferGitBaseValidation: true } : {}) });
+        }
         await validatePreparationMain();
         const current = await primarySnapshot(initial.root, primaryOptions);
         assertPrimarySnapshot(current, "native release promotion");
         if (current.mainCommit !== ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) || current.headCommit !== initial.headCommit
-            || current.branchRef !== initial.branchRef
+            || current.branchRef !== initial.branchRef || !samePath(current.commonDir, initial.commonDir)
             || (!ordinaryAwait && (current.dirty.indexFingerprint !== initial.dirty.indexFingerprint
               || current.dirty.fingerprint !== initial.dirty.fingerprint))) {
           throw new Error("Registered primary changed during native release preparation");
@@ -1911,21 +1937,23 @@ export class TaskIntegrationGitService {
             throw new Error("reviewed main authority changed during native PreRelease preparation");
           }
         }
-        if (await durablePublishedRevision(this.#environment, initial.root) !== published) {
-          throw new Error("Publication authority changed during native release preparation");
-        }
         if (assertLegacyMetadataCurrent) await assertLegacyMetadataCurrent();
         if (verifiedLocalSource) await assertLocalSourceCurrent();
-        else {
-          const currentAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, primary: current });
-          if (taskGitIdentityHash(currentAuthority) !== taskGitIdentityHash(historyAuthority)) {
-            throw new Error("Native Task history authority changed during release preparation");
-          }
-        }
         if (nativeAwaitRecovery) {
           const remote = await git(["ls-remote", "origin", "refs/heads/main"]);
           if (remote.split(/\s/u)[0] !== nativeAwaitRecovery.originMainCommit) {
             throw Object.assign(new Error("Original Await origin pin changed"), { code: "AWAIT_PREPARATION_UNKNOWN" });
+          }
+        }
+        if (verifiedLocalSource) {
+          if (await durablePublishedRevision(this.#environment, current.root) !== published) {
+            throw new Error("Publication authority changed during native release preparation");
+          }
+        } else {
+          const currentAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, primary: current,
+            expectedPublishedRevision: published });
+          if (taskGitIdentityHash(currentAuthority) !== taskGitIdentityHash(historyAuthority)) {
+            throw new Error("Native Task history authority changed during release preparation");
           }
         }
       });
