@@ -403,6 +403,17 @@ export class TerminalTurnCommitService {
     return terminal;
   }
 
+  async getRevision(identity) {
+    if (typeof this.store.readRevision === "function") {
+      const current = await this.store.readRevision(identity);
+      if (!current) return null;
+      // A successful acknowledgement belongs to this exact revision.
+      // Pending and legacy commands still use the reconciliation read.
+      if (!this.messageCommands || current.commandAcknowledged) return current.terminalRevision;
+    }
+    return (await this.get(identity))?.terminalRevision ?? null;
+  }
+
   isTerminal(identity) {
     return this.get(identity).then(Boolean);
   }

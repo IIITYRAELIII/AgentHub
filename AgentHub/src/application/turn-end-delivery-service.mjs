@@ -350,6 +350,11 @@ export class TurnEndDeliveryService {
         claimed = await measure("terminal-claim", item, () => this.terminalCommits.claim(item));
         if (claimed) {
           const terminalRevision = claimed.terminalRevision;
+          const readRevision = typeof this.terminalCommits.getRevision === "function"
+            ? () => this.terminalCommits.getRevision(claimed)
+            : typeof this.terminalCommits.get === "function"
+              ? async () => (await this.terminalCommits.get(claimed))?.terminalRevision
+              : null;
           const { rawCompletion, completion, history, body: notificationBody, recoveredCompletedAt } = await this.#projectionInputs(claimed);
           const notificationTitle = completion.message?.title
             || conciseTurnTitle(notificationBody, completion.status);
@@ -368,10 +373,9 @@ export class TurnEndDeliveryService {
             // Publish its existing last-message projection before accounting or
             // the global journal index can stall. This is not an outbox ACK:
             // all projection checks below still own acknowledgement/recovery.
-            if (typeof this.terminalCommits.get === "function") {
-              const latest = await measure("terminal-revision-read", claimed,
-                () => this.terminalCommits.get(claimed));
-              if (latest?.terminalRevision !== terminalRevision) return false;
+            if (readRevision) {
+              const currentRevision = await measure("terminal-revision-read", claimed, readRevision);
+              if (currentRevision !== terminalRevision) return false;
             }
             this.rememberCompletion(completion, notificationBody);
             if (journalCurrent) {
@@ -428,9 +432,9 @@ export class TurnEndDeliveryService {
             }
             if (!this.readTurnProjection && flushFailure) throw flushFailure;
           }
-          if (typeof this.terminalCommits.get === "function") {
-            const latest = await measure("terminal-revision-read", claimed, () => this.terminalCommits.get(claimed));
-            if (latest?.terminalRevision !== terminalRevision) return false;
+          if (readRevision) {
+            const currentRevision = await measure("terminal-revision-read", claimed, readRevision);
+            if (currentRevision !== terminalRevision) return false;
           }
           if (repairHistoryDate) {
             // The history owner merges existing journal records. Publish the corrected date

@@ -603,6 +603,27 @@ export class ProviderTurnTerminalStore {
     });
   }
 
+  readRevision(value) {
+    const key = identity(value);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        const row = database.prepare(`
+          SELECT terminal.terminal_revision AS revision, outbox.command_state, outbox.command_last_error
+          FROM provider_turn_terminals AS terminal
+          LEFT JOIN provider_turn_terminal_outbox AS outbox
+            ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
+            AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
+          WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
+        `).get(key.provider, key.threadId, key.turnId);
+        return row ? {
+          terminalRevision: Number(row.revision),
+          commandAcknowledged: row.command_state === "acked" && !row.command_last_error,
+        } : null;
+      } finally { database.close(); }
+    });
+  }
+
   completionTime(value) {
     const key = identity(value);
     const revision = Number(value?.terminalRevision);

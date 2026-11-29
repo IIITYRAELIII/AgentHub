@@ -49,23 +49,22 @@ export class ManagedRunHistoryService {
     let prepareMs = null;
     let writeTiming = null;
     try {
-      const committedTerminal = await this.terminalCommits?.get({
-        provider: run.provider,
-        threadId: run.threadId,
-        turnId,
-      });
-      if (active && committedTerminal) {
+      const identity = { provider: run.provider, threadId: run.threadId, turnId };
+      const committedRevision = typeof this.terminalCommits?.getRevision === "function"
+        ? await this.terminalCommits.getRevision(identity)
+        : (await this.terminalCommits?.get(identity))?.terminalRevision;
+      if (active && committedRevision != null) {
         return {
           absorbed: true,
-          terminalRevision: committedTerminal.terminalRevision,
+          terminalRevision: committedRevision,
         };
       }
-      if (terminalRevision && committedTerminal && terminalRevision < committedTerminal.terminalRevision) {
+      if (terminalRevision && committedRevision != null && terminalRevision < committedRevision) {
         outcome = "absorbed";
-        return { absorbed: true, terminalRevision: committedTerminal.terminalRevision };
+        return { absorbed: true, terminalRevision: committedRevision };
       }
       resolvedTerminalRevision = Number(terminalRevision)
-        || Number(committedTerminal?.terminalRevision)
+        || Number(committedRevision)
         || null;
       const activityAtMs = this.nowMs();
       const exactCompletionMs = Date.parse(String(completedAt ?? ""));
