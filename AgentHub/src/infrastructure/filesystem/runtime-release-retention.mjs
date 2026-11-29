@@ -43,7 +43,7 @@ export class RuntimeReleaseRetention {
     const entries = await readdir(runtimeLayout(this.runtimeRoot).releasesDir, { withFileTypes: true });
     if (entries.length > 256) return "runtime-pin-inventory-budget";
     const retired = new Set(pointer.runtimeRetention?.retired?.map(r => r.releaseId) ?? []);
-    const keep = new Set([pointer.current, pointer.previous, runningReleaseId].filter(Boolean));
+    const keep = new Set([pointer.current, pointer.previous, pointer.localWindowRelease, runningReleaseId].filter(Boolean));
     for (const entry of entries) {
       // Every unretired/prepared manifest remains a conservative source pin.
       if (retired.has(entry.name) && !keep.has(entry.name)) continue;

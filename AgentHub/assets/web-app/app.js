@@ -283,6 +283,24 @@ const serverState = document.querySelector("[data-server-state]");
 const serverStateNote = document.querySelector("[data-server-state-note]");
 const serverStateDot = document.querySelector("[data-server-state-dot]");
 const serverFacts = document.querySelector("[data-server-facts]");
+const localWindowAction = document.querySelector("[data-local-window-action]");
+if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) {
+  localWindowAction.hidden = false;
+  const button = localWindowAction.querySelector("button");
+  const status = localWindowAction.querySelector("[role=status]");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    status.textContent = "";
+    try {
+      const result = await fetch("/api/local-window", { method: "POST", credentials: "same-origin",
+        signal: AbortSignal.timeout(5000) });
+      if (!result.ok) throw new Error("Панель не открылась. Запусти её через RuntimeHost.");
+      status.textContent = "RuntimeHost получил запрос.";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally { button.disabled = false; }
+  });
+}
 const serverComponents = document.querySelector("[data-server-components]");
 const serverAccounts = document.querySelector("[data-server-accounts]");
 const githubAccountPanel = document.querySelector("[data-github-account]");

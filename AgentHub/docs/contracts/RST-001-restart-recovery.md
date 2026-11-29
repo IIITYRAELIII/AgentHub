@@ -1,5 +1,23 @@
 # RST-001 — Restart and maintenance recovery
 
+## Independent local emergency panel
+
+The Windows installation has an independent RuntimeHost entry for emergency
+control. The installed panel release remains pinned separately from the selected
+server release so a failed or older branch cannot remove access to the panel.
+The browser's Server tab may open that entry only from an authenticated local
+browser session. It has no web action that forces retirement or chooses a
+branch. A disconnected health endpoint does not establish process absence.
+
+Explicit emergency restart joins the exact installed Host Job and can end
+active turns immediately. The durable local original precedes retirement, has
+one native launch permit, and settles Ready only for the selected release and
+the newly launched Host/Node pair. Interrupted turns and durable commands keep
+the existing recovery semantics. Ordinary restart keeps its drain policy.
+Branch preparation uses the selected connected Git reference and exact commit,
+a detached source checkout, and the pinned external builder. Preparation
+precedes retirement. Existing installation ownership publishes the candidate.
+
 ## Application and independent package boundary (ADR-HUB-463)
 
 The application owns status, Ready evidence, maintenance admission, package
