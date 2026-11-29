@@ -235,3 +235,18 @@ test("a recent failed restart explains itself until a later restart succeeds", a
   assert.equal(upgraded.latestSettledRestart({ since }).operationId, succeeded.operationId);
   assert.equal(restartFailureProjection(upgraded.latestSettledRestart({ since })), null);
 });
+
+test("a failed restart remains visible on a complete timestamp and revision tie", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-maintenance-restart-tie-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const at = "2026-09-13T19:30:00.000Z";
+  const store = new MaintenanceOperationStore({ dataDir: directory, now: () => at });
+  const restart = { kind: "restart", streamId: "stream-a", threadId: "thread-a" };
+  const succeeded = store.settle(store.create({ ...restart, operationId: "a-success" }).operationId,
+    { succeeded: true });
+  const failed = store.settle(store.create({ ...restart, operationId: "z-failure" }).operationId,
+    { succeeded: false, metadata: { error: "replacement failed" } });
+  assert.equal(succeeded.updatedAt, failed.updatedAt);
+  assert.equal(succeeded.revision, failed.revision);
+  assert.equal(restartFailureProjection(store.latestSettledRestart({ since: at }))?.operationId, failed.operationId);
+});
