@@ -206,7 +206,7 @@ export function createRuntimeRestartComposition({
           : action(),
       });
     },
-    recoverPrevious: (error, { lockReleased }) => restorePreviousBotAfterFailedReplacement({
+    recoverPrevious: (error, { lockReleased, request = getRestartRequest() }) => restorePreviousBotAfterFailedReplacement({
       replacementError: error,
       acquireLock: () => (lockReleased ? instanceGuard.acquire() : undefined),
       startCommandServer: async () => {
@@ -222,27 +222,23 @@ export function createRuntimeRestartComposition({
           await initializeCodex({ attachSelectedThread: false });
         }
       },
-      updateMessage: (message) => updateRestartMessage(message).catch(() => {}),
-      failRestartOperation,
-      clearRestartRequest: () => setRestartRequest(null),
+      updateMessage: (message) => updateRestartMessage(message, {}, request).catch(() => {}),
+      failRestartOperation: (cause) => failRestartOperation(cause, undefined, request?.operationId),
+      clearRestartRequest: () => {
+        if (getRestartRequest()?.operationId === request?.operationId) setRestartRequest(null);
+      },
       saveState,
       startTimers: startRuntimeTimers,
       markReady: () => instanceGuard.markReady(),
     }),
-    abortRestart: async (error, evidence) => {
+    abortRestart: async (error, evidence, request) => {
       setStopping(false);
-      await failRestartOperation(error, evidence);
-      setRestartRequest(null);
-      let saveError = null;
-      try {
-        await saveState();
-      } catch (stateError) {
-        saveError = stateError;
-      }
-      await updateRestartMessage(
+      await failRestartOperation(error, evidence, request.operationId);
+      void restartNotifications.update(
         `⚠️ Перезапуск отменён: ${error.message}\n\nAgent Hub продолжает работу.`,
+        {},
+        request,
       ).catch(() => {});
-      if (saveError) throw saveError;
     },
     finishSuccessfulReplacement: async () => {
       await delay(500);

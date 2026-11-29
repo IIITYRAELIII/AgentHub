@@ -305,7 +305,11 @@ test("manual restart leaves dispatch open while the original retention owner is 
       commandTrace,
       setStopping: (value) => f.host.setStopping(value),
       setRestartRequest: (value) => f.host.setRestartRequest(value),
-      failRestartOperation: async () => operations.settle(operation.operationId, { succeeded: false }),
+      failRestartOperation: async (_error, _evidence, id) => {
+        assert.equal(id, operation.operationId);
+        operations.settle(id, { succeeded: false });
+        if (f.host.restartRequest?.operationId === id) f.host.setRestartRequest(null);
+      },
     });
     const registry = f.wiring.runtimeResources;
     registry.phaseTimeoutMs = 50;
