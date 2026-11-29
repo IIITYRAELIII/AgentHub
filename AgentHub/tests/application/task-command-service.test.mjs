@@ -3,6 +3,8 @@ import test from "node:test";
 
 import { TaskCommandService } from "../../src/application/task-command-service.mjs";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
+import { TaskDismissalRegistry, TaskRunRegistry } from "../../src/domain/task-runs.mjs";
+import { TaskProgressController } from "../../src/interfaces/telegram/task-progress-controller.mjs";
 import { ProviderCancellationService } from "../../src/providers/provider-turn-services.mjs";
 
 function fixture({ run = null, createTask = null, provider: fixtureProvider = "codex" } = {}) {
@@ -144,7 +146,7 @@ test("stop without a user run delegates exact maintenance cancellation without k
   assert.equal((await service.cancel({})).accepted, false);
 });
 
-test("provider Stop trace distinguishes a fulfilled refusal from a requested stop, reconciliation and detach", async () => {
+test("provider Stop trace distinguishes a fulfilled refusal from a requested stop, reconciliation and detach intent", async () => {
   const events = [];
   const trace = new CommandTraceService({
     store: { appendBestEffort: span => events.push(span) },
@@ -153,7 +155,7 @@ test("provider Stop trace distinguishes a fulfilled refusal from a requested sto
     "interrupt-unconfirmed": { provider: "codex", interruptError: true, active: true, outcome: "failed" },
     "stop-requested": { provider: "codex", active: true, outcome: "succeeded" },
     "already-ended-reconciled": { provider: "codex", interruptError: true, active: false, outcome: "succeeded" },
-    "observer-detached": { provider: "claude", observer: true, active: true, outcome: "succeeded" },
+    "observer-detach-required": { provider: "claude", observer: true, active: true, outcome: "succeeded" },
   })) {
     const run = { provider, observer, id: "run-1", threadId: "thread-1", turnId: "turn-1" };
     const cancellation = new ProviderCancellationService({
@@ -176,6 +178,51 @@ test("provider Stop trace distinguishes a fulfilled refusal from a requested sto
     assert.equal(spans[1].metadata.observer, Boolean(observer));
     assert.ok(!JSON.stringify(spans).includes("private provider detail"));
     assert.equal(result.accepted, outcome === "succeeded");
+  }
+});
+
+test("observer Stop traces progress persistence and release under the same command", async () => {
+  for (const persistFails of [true, false]) {
+    const run = {
+      id: "observed-run", provider: "claude", streamId: "stream-1", threadId: "thread-1", turnId: "turn-1",
+      observer: true, status: "running", progressMessageIds: [1],
+    };
+    const registry = new TaskRunRegistry([run]);
+    const dismissal = new TaskDismissalRegistry();
+    const trace = [];
+    const commandId = persistFails ? "stop-progress-failed" : "stop-observer-finished";
+    const finalize = () => trace.filter(span => span.stage === "cancel-run-observer-finalize");
+    const persistError = new Error("private progress persistence error");
+    let duringPersist;
+    const { service } = fixture({ run, provider: "claude" });
+    service.commandTrace = new CommandTraceService({ store: { appendBestEffort: span => trace.push(span) } });
+    service.dismissedExternalTasks = dismissal;
+    service.progress = new TaskProgressController({
+      render: () => "Finishing external observation",
+      editMessage: async () => {},
+      persist: async () => {
+        duringPersist = { outcomes: finalize().map(span => span.outcome), registered: registry.size };
+        if (persistFails) throw persistError;
+      },
+    });
+    service.providerCancel = async () => ({ accepted: true, stopRequested: false });
+    let releases = 0;
+    service.completeRun = async value => { releases += 1; registry.remove(value); };
+    const stop = service.cancel({ clientTraceId: commandId });
+    if (persistFails) await assert.rejects(stop, error => error === persistError);
+    else assert.deepEqual(await stop, {
+      accepted: true,
+      message: "Отключил наблюдение. Внешний Claude продолжает работу; новые сообщения будут сохранены до его завершения.",
+    });
+    assert.ok(trace.every(span => span.commandId === commandId));
+    assert.ok(!JSON.stringify(trace).includes(persistError.message));
+    assert.deepEqual(duringPersist, { outcomes: ["started"], registered: 1 });
+    assert.deepEqual(finalize().map(span => span.outcome), ["started", persistFails ? "failed" : "succeeded"]);
+    assert.equal(trace.find(span => span.stage === "cancel-run-provider" && span.outcome === "succeeded")
+      ?.metadata.decision, "observer-detach-required");
+    assert.equal(dismissal.has(run), true);
+    assert.equal(releases, persistFails ? 0 : 1);
+    assert.equal(registry.size, persistFails ? 1 : 0);
   }
 });
 

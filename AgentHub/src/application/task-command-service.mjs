@@ -169,11 +169,11 @@ export class TaskCommandService {
       span?.finish({ outcome: "failed", metadata: { decision: "provider-error", observer: Boolean(run.observer) } });
       throw error;
     }
+    const observer = Boolean(run.observer);
     if (span) {
-      const observer = Boolean(run.observer);
       const decision = result.stopRequested ? "stop-requested"
         : result.interruptFailed ? (result.accepted ? "already-ended-reconciled" : "interrupt-unconfirmed")
-        : observer || result.detach ? "observer-detached"
+        : observer || result.detach ? "observer-detach-required"
         : result.accepted ? "provider-accepted" : "provider-declined";
       span.finish({
         outcome: result.accepted || result.detach ? "succeeded" : "failed",
@@ -181,29 +181,29 @@ export class TaskCommandService {
       });
     }
     if (result.interruptFailed) {
-      if (run.observer) {
+      if (observer) {
         this.progress.setStage(run, result.message);
         return { ...result, message: `${result.message}. Параллельный ход не будет запущен.` };
       }
       return result;
     }
-    if (run.observer) {
-      this.dismissedExternalTasks.add(run);
-      await this.progress.finish(run, result.stopRequested
+    if (!observer && !result.detach) return result;
+    if (observer) this.dismissedExternalTasks.add(run);
+    await measure("cancel-run-observer-finalize", async () => {
+      await this.progress.finish(run, observer && result.stopRequested
         ? "Остановка запрошена; наблюдение отключено."
-        : "Наблюдение отключено; внешний ход продолжает работу.");
-      await measure("cancel-run-observer-finalize", () => this.completeRun(run));
-      return {
-        accepted: true,
-        message: result.stopRequested
-          ? "Запрошена остановка этого потока. Пока внешний ход фактически активен, новые сообщения будут сохранены, а не запущены параллельно."
-          : "Отключил наблюдение. Внешний Claude продолжает работу; новые сообщения будут сохранены до его завершения.",
-      };
-    }
-    if (!result.detach) return result;
-    await this.progress.finish(run, "Наблюдение отключено; внешний Claude продолжает работу.");
-    await measure("cancel-run-observer-finalize", () => this.completeRun(run));
-    return result;
+        : observer
+          ? "Наблюдение отключено; внешний ход продолжает работу."
+          : "Наблюдение отключено; внешний Claude продолжает работу.");
+      await this.completeRun(run);
+    });
+    if (!observer) return result;
+    return {
+      accepted: true,
+      message: result.stopRequested
+        ? "Запрошена остановка этого потока. Пока внешний ход фактически активен, новые сообщения будут сохранены, а не запущены параллельно."
+        : "Отключил наблюдение. Внешний Claude продолжает работу; новые сообщения будут сохранены до его завершения.",
+    };
   }
 
   async create(params = {}, context = {}) {
