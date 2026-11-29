@@ -51,6 +51,37 @@ test("a lost reply reads the original, without retiring or launching again", asy
   assert.deepEqual(effects, ["--local-window-retire", "--local-window-launch", "--local-window-parent"]);
 });
 
+for (const interrupted of [false, true]) {
+  test(interrupted ? "reconciliation fences an interrupted original before a fresh restart"
+    : "a native refusal before launch permits a fresh restart", async (t) => {
+    const runtimeRoot = await root();
+    t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+    const directory = path.join(runtimeRoot, "data", "local-window");
+    const state = { state: "stopped", release: "old", commit };
+    const effects = [];
+    const controller = new LocalWindowControl({ runtimeRoot, observe: async () => state,
+      runHost: async (action, id, release) => {
+        effects.push([action, id]);
+        if (action === "--local-window-cancel-unstarted" || !interrupted) {
+          await writeFile(path.join(directory, id + ".launching"),
+            JSON.stringify({ original: id, release, error: "Native refused the original" }), { flag: "wx" });
+        }
+        if (action === "--local-window-launch") throw new Error("Native helper exited");
+      },
+    });
+    const request = { action: "restart-now", id: original };
+    assert.equal((await controller.request(request)).operation.phase, interrupted ? "unknown" : "failed");
+    assert.equal((await controller.request({ action: "reconcile", id: original })).operation.phase, "failed");
+    assert.equal((await controller.request(request)).operation.phase, "failed");
+    await controller.request({ action: "restart-now", id: next });
+    assert.deepEqual(effects, [
+      ["--local-window-launch", original],
+      ...(interrupted ? [["--local-window-cancel-unstarted", original]] : []),
+      ["--local-window-launch", next],
+    ]);
+  });
+}
+
 test("a branch build failure preserves the live runtime and allows retry with another exact selection", async (t) => {
   const runtimeRoot = await root();
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));

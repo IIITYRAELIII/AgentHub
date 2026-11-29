@@ -77,11 +77,24 @@ export class LocalWindowControl {
       .catch(error => { if (error.code === "ENOENT") return "0"; throw error; }));
   }
 
+  async confirmedLaunchRefusal(original) {
+    for (const suffix of [".refused", ".launching"]) {
+      const refusal = await readJson(path.join(this.directory, original.id + suffix)).catch(error => {
+        if (error instanceof SyntaxError && suffix === ".launching") return null;
+        throw error;
+      });
+      if (refusal?.original === original.id && refusal.release === original.release &&
+          typeof refusal.error === "string") return refusal.error;
+    }
+    return null;
+  }
+
   async ownsReady(current, original, host) {
     if (!host || current.release !== original.release || current.state !== "ready"
         || current.commit !== original.commit) return false;
     if (current.launch && current.launch !== original.id) return false;
-    return this.runHost("--local-window-parent", String(current.pid), String(host)).then(() => true, () => false);
+    return this.runHost("--local-window-parent", String(current.pid), String(host), original.id, original.release)
+      .then(() => true, () => false);
   }
 
   async request({ action, id, branch = null }, onProgress = () => {}) {
@@ -101,7 +114,13 @@ export class LocalWindowControl {
         const current = await this.observe();
         if (!settled.has(original.phase)) {
           const host = await this.hostPid(id);
+          // Ask native custody to fence an original which never acquired its
+          // launch permit, rather than inferring a refusal from missing files.
+          if (!host && reconcile && !await this.confirmedLaunchRefusal(original))
+            await this.runHost("--local-window-cancel-unstarted", id, original.release).catch(() => {});
+          const refusal = await this.confirmedLaunchRefusal(original);
           if (await this.ownsReady(current, original, host)) original = { ...original, phase: "ready", error: null };
+          else if (refusal) original = { ...original, phase: "failed", error: refusal };
           else if (host && !this.isAlive(host) && current.state === "stopped") {
             original = { ...original, phase: "failed", error: "Выбранная сборка завершилась до Ready" };
           }
@@ -166,7 +185,8 @@ export class LocalWindowControl {
         }
         throw new Error("Готовность запущенной сборки ещё не подтверждена");
       } catch (error) {
-        await update(possibleLaunch ? "unknown" : "failed", { error: error.message });
+        const refusal = possibleLaunch && await this.confirmedLaunchRefusal(original);
+        await update(possibleLaunch && !refusal ? "unknown" : "failed", { error: refusal || error.message });
         return { ...await this.observe().catch(() => ({ state: "unknown" })), operation: original };
       }
     });
