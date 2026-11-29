@@ -63,6 +63,25 @@ test("page fitting preserves a short complete final before trimming activity det
   }
 });
 
+test("page fitting shrinks the unused answer field before the displayed exact final", () => {
+  const answer = "А".repeat(20_000);
+  const knownFinal = { provider: "codex", threadId: "thread", turnId: "turn", revision: 2 };
+  const item = { provider: "codex", threadId: "thread", id: "turn", terminalRevision: 2,
+    completed: true, answer, activities: [{ detail: "x".repeat(40_000) }],
+    messages: [{ itemId: "final", role: "agent", phase: "final", text: answer }] };
+  const page = { start: 4, end: 5, total: 5, nextBefore: 4, items: [item] };
+  for (const options of [{}, { preferCompleteTail: true, knownFinal }]) {
+    const fitted = fitTaskHistoryPayload(page, { ...options, maxBytes: 65_536,
+      includeTruncationProof: true });
+    const [final] = fitted.items;
+    assert.equal(final.messages[0].text === answer, true);
+    assert.equal(final.messages[0].transportOriginalTextSha256, undefined);
+    assert.ok(utf8ByteLength(final.answer) < utf8ByteLength(answer));
+    assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= 65_536);
+    assert.deepEqual([fitted.start, fitted.end, fitted.nextBefore], [4, 5, 4]);
+  }
+});
+
 test("task history is fitted by bytes and keeps the newest identity", () => {
   const payload = {
     provider: "codex",

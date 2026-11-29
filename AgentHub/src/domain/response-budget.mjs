@@ -36,29 +36,31 @@ export function truncateUtf8(value, maxBytes, suffix = ELLIPSIS) {
   return `${source.subarray(0, end).toString("utf8")}${suffix}`;
 }
 
-function isAgentFinal(message) {
-  return message.role === "agent" && message.kind !== "subagent"
-    && (!message.phase || ["final", "final_answer", "finalAnswer"].includes(message.phase));
-}
+const isParentAgent = (message) => message.role === "agent" && message.kind !== "subagent";
+const isFinalPhase = (message) => ["final", "final_answer", "finalAnswer"].includes(message.phase);
 
 function textSlots(payload, includeTruncationProof, protectedFinal, budget) {
   const slots = [];
   for (const item of payload.items ?? []) {
+    const displayedFinal = item === protectedFinal
+      ? item.messages?.findLast(message => isParentAgent(message) && isFinalPhase(message))
+        ?? item.messages?.findLast(isParentAgent)
+      : null;
     for (const key of ["prompt", "answer"]) {
       if (typeof item[key] === "string") {
-        if (item === protectedFinal && key === "answer" && utf8ByteLength(item[key]) <= budget) continue;
+        if (item === protectedFinal && key === "answer" && !displayedFinal
+          && utf8ByteLength(item[key]) <= budget) continue;
         slots.push({ read: () => item[key], write: (value) => { item[key] = value; },
           ...(includeTruncationProof && item.completed === true && key === "answer"
-            && !item.messages?.some(message => message.role === "agent" && message.kind !== "subagent")
+            && !item.messages?.some(isParentAgent)
             ? { proofOwner: item, proofKey: "transportOriginalAnswerSha256" } : {}) });
       }
     }
     for (const message of item.messages ?? []) {
       if (typeof message.text === "string") {
-        if (item === protectedFinal && isAgentFinal(message) && utf8ByteLength(message.text) <= budget) continue;
+        if (message === displayedFinal && utf8ByteLength(message.text) <= budget) continue;
         slots.push({ read: () => message.text, write: (value) => { message.text = value; },
-          ...(includeTruncationProof && item.completed === true && message.role === "agent"
-            && message.kind !== "subagent"
+          ...(includeTruncationProof && item.completed === true && isParentAgent(message)
             ? { proofOwner: message, proofKey: "transportOriginalTextSha256" } : {}) });
       }
     }
@@ -76,7 +78,8 @@ function coldPageFinal(items, knownFinal) {
     && item.provider === knownFinal.provider && item.threadId === knownFinal.threadId
     && (!knownFinal.revision || item.terminalRevision === knownFinal.revision));
   return exact ?? items.findLast(item => item.completed && (item.answer
-    || item.messages?.some(message => message.text && isAgentFinal(message))));
+    || item.messages?.some(message => message.text && isParentAgent(message)
+      && (!message.phase || isFinalPhase(message)))));
 }
 
 function shrinkTextToBudget(page, excessBytes, minimum, proofs, protectedFinal, budget) {
