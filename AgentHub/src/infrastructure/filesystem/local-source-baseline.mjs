@@ -46,7 +46,7 @@ async function ensureRetainedSourceHistory({ git, sourceGit, sourceRoot, commit,
   const sourceIdentity = await assertSource();
   const present = String(await git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], { input: `${commit}\n` }));
   if (present === `${commit} commit`) {
-    const graph = String(await git(["rev-list", "--objects", "--missing=print", commit]));
+    const graph = String(await git(["rev-list", "--objects", "--quiet", "--missing=print", commit]));
     if (!graph.split(/\r?\n/u).some(line => line.startsWith("?"))) return;
   } else if (present !== `${commit} missing`) reject("consumer source object identity changed");
 
@@ -63,7 +63,7 @@ async function ensureRetainedSourceHistory({ git, sourceGit, sourceRoot, commit,
     await git(["bundle", "unbundle", bundle]);
     if (await git(["rev-parse", `${commit}^{commit}`]) !== commit
         || await git(["rev-parse", `${commit}^{tree}`]) !== tree
-        || String(await git(["rev-list", "--objects", "--missing=print", commit]))
+        || String(await git(["rev-list", "--objects", "--quiet", "--missing=print", commit]))
           .split(/\r?\n/u).some(line => line.startsWith("?"))) reject("imported source graph changed");
     const finalSource = await assertSource();
     if (finalSource.dev !== sourceIdentity.dev || finalSource.ino !== sourceIdentity.ino

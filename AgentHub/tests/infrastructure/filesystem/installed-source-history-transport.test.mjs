@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -97,6 +97,56 @@ test("ordinary installed baseline transports exact retained history between sepa
   // Availability alone grants no runtime authority.
   await save(f.runtimeRoot, `releases/${f.releaseId}/server.mjs`, "foreign installed bytes\n");
   await assert.rejects(f.owner.validateLocalSourceBaseline({ ...f.request, provenance: p }), /installed bytes changed/u);
+  assert.deepEqual(await f.state(), before);
+});
+
+test("retained source scans report missing objects and refuse an incomplete import", async t => {
+  const f = await fixture(t), before = await f.state();
+  const pack = await git(f.retained, ["pack-objects", "--stdout", "--revs"], {
+    input: f.source + "\n", rawOutput: true,
+  });
+  await git(f.primary, ["unpack-objects"], { input: pack });
+  const blob = await git(f.retained, ["rev-parse", f.source + ":AgentHub/server.mjs"]);
+  const objectDirectory = await git(f.primary, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]);
+  await rename(path.join(objectDirectory, blob.slice(0, 2), blob.slice(2)), path.join(f.root, "missing-blob"));
+  assert.equal(await git(f.primary, ["cat-file", "-t", f.source]), "commit");
+  assert.equal(await git(f.retained, ["cat-file", "-t", blob]), "blob");
+
+  const scans = [];
+  let interruptImport = true, imports = 0;
+  const input = { ...f.input, git: async (args, options) => {
+    if (args[0] === "bundle" && args[1] === "unbundle") {
+      imports++;
+      if (interruptImport) return "";
+    }
+    const output = await f.input.git(args, options);
+    if (args[0] === "rev-list" && args.includes("--missing=print")) scans.push(output);
+    return output;
+  } };
+
+  await assert.rejects(installedNativeHistoryBaseline(input), error => {
+    assert.match(error.message, /imported source graph changed/u);
+    const transport = error.installedHistoryTransportRoot;
+    assert.equal(path.dirname(transport), os.tmpdir());
+    assert.match(path.basename(transport), /^hub-installed-history-/u);
+    t.after(async () => {
+      await unlink(path.join(transport, "source.bundle"));
+      await rmdir(transport);
+    });
+    return true;
+  });
+  assert.deepEqual(scans.splice(0), ["?" + blob, "?" + blob]);
+  assert.equal(imports, 1);
+
+  interruptImport = false;
+  const verified = await installedNativeHistoryBaseline(input);
+  assert.equal(verified.sourceBaseCommit, f.source);
+  assert.equal(await git(f.primary, ["cat-file", "-t", blob]), "blob");
+  assert.deepEqual(scans.splice(0), ["?" + blob, "", ""]);
+  assert.equal(imports, 2);
+  assert.deepEqual(await installedNativeHistoryBaseline(input), verified);
+  assert.deepEqual(scans, ["", ""]);
+  assert.equal(imports, 2);
   assert.deepEqual(await f.state(), before);
 });
 
