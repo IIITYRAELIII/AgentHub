@@ -1100,6 +1100,11 @@ arguments, content, tokens or paths. Client admission and final-result projectio
 join that original. Existing TaskGit traces retain queue/lease, composition,
 Git/I/O and persistence timings; do not count nested spans as additional wall
 time. Fast receipt delivery does not claim that composition became faster.
+Release planning seeks durable selected Test outcomes by Task in the existing
+journal. The partial index limits reads to outcomes that claim selected Test
+evidence. Exact result and repository validation, ordering and the existing
+proof limit still apply. The writable Task store creates the index for existing
+journals. A read-only Task store can read the same outcomes before migration.
 Transport deadlines remain distinct from real operation outcomes. Only read
 reconnection uses the existing transport cadence; valid work receives no new
 total deadline, arbitrary size cap or global execution lane.
