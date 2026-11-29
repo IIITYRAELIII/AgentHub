@@ -1864,6 +1864,28 @@ test("cold exact-turn lookup searches backward and scans forward from task start
   assert.equal(result.usage.inputTokens, 70);
 });
 
+test("backward lookup crosses a long record and respects escaped starts and byte boundaries", async () => {
+  const prefix = Buffer.from('{"padding":"🦊"}\r\n\r\n');
+  const started = Buffer.from(String.raw`{"type":"event_msg","payload":{"type":"task_\u0073tarted","turn_id":"turn-1"}}`);
+  const source = Buffer.concat([
+    prefix, started, Buffer.from('\r\n' + JSON.stringify({ payload: "x".repeat(16384) }) + '\n{"bad"'),
+  ]);
+  const openImpl = async () => ({
+    stat: async () => ({ size: source.length }),
+    read: async (buffer, offset, length, position) => {
+      const chunk = source.subarray(position, position + length);
+      chunk.copy(buffer, offset);
+      return { bytesRead: chunk.length };
+    },
+    close: async () => {},
+  });
+  for (const chunkBytes of [17, started.length, 1024, source.length]) {
+    assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "turn-1", {
+      openImpl, chunkBytes,
+    }), prefix.length);
+  }
+});
+
 test("incremental scanner handles a large JSONL record split into tiny chunks", async () => {
   const largeEntry = `${line({
     type: "event_msg",

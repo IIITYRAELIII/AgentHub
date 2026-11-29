@@ -314,9 +314,11 @@ export class RunJournalService {
         ? restoredTurnEndSnapshot.completions.map((completion) => completion?.message)
         : []),
     ].filter(Boolean);
-    await this.usageStore.mergeTurnTexts(restoredTurnMessages).catch((error) => {
-      this.logger.error("Cannot restore journal turn texts:", error.message);
-    });
+    if (restoredTurnMessages.length) {
+      await this.usageStore.mergeTurnTexts(restoredTurnMessages).catch((error) => {
+        this.logger.error("Cannot restore journal turn texts:", error.message);
+      });
+    }
     let projectionReady = false;
     try {
       await this.usageStore.project(null, {

@@ -47,7 +47,10 @@ terminal.
 - Post-turn context idle checks bound awaited rollout discovery and observation
   by one deadline. If the check cannot establish inactivity before that deadline,
   no compaction is started; its reservation is released and the original queued
-  input is woken through normal admission checks. Late read completion cannot
+  input is woken through normal admission checks. The context threshold is
+  rechecked before idle observation. Only observations of the same unchanged
+  file snapshot may reuse parsed activity during one check
+  (ADR-HUB-583-chat-source-and-queue). Late read completion cannot
   resume the abandoned check or start provider work. A read timeout is not
   evidence that an already-started provider operation has finished.
 - A Codex `task_complete` event carrying an error is a failed terminal, not a
@@ -104,6 +107,8 @@ terminal.
 - Optional rollout usage, pricing and tool-metadata reconstruction never delays
   terminal commit or admission release. The terminal audit resumes from its
   durable append-only byte checkpoint and reconciles that metadata afterward.
+  A cold exact-turn lookup assembles a record spanning multiple chunks once
+  and decodes possible lifecycle records, including escaped event names.
   A cold exact-turn lookup locates the matching turn start by scanning backward
   from the rollout tail, then reads forward only from that boundary.
 - Turn-start hooks, managed-run admission, observers and terminal audit never

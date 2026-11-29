@@ -43,6 +43,7 @@ export class CodexRunFinalizer {
     deliverTerminal,
     markRunCompleted,
     completeRun,
+    commandTrace = null,
     resolveTerminalAttachments = async () => [],
     formatUsage = formatTurnTokenUsage,
     titleForAnswer = conciseTurnTitle,
@@ -61,6 +62,7 @@ export class CodexRunFinalizer {
     this.deliverTerminal = deliverTerminal;
     this.markRunCompleted = markRunCompleted;
     this.completeRun = completeRun;
+    this.commandTrace = commandTrace;
     this.resolveTerminalAttachments = resolveTerminalAttachments;
     this.formatUsage = formatUsage;
     this.titleForAnswer = titleForAnswer;
@@ -219,11 +221,17 @@ export class CodexRunFinalizer {
       ),
     );
     run.terminalRevision = Number(committed.terminal?.terminalRevision) || null;
-    await this.markRunCompleted(run);
+    const measureCompletion = (stage, operation) => this.commandTrace?.measureBestEffort?.({
+      commandId: completion.clientUserMessageId,
+      stage,
+      transport: "server-runtime",
+      metadata: { provider: "codex", threadId: run.threadId, turnId: completedTurnId },
+    }, operation) ?? operation();
+    await measureCompletion("terminal-prepare-admission-release", () => this.markRunCompleted(run));
     this.turnStarts.delete(startKey);
     // The durable terminal owns delivery retries. Release admission and start
     // reserved post-turn maintenance before optional outbox materialization.
-    await this.completeRun(run);
+    await measureCompletion("terminal-admission-release", () => this.completeRun(run));
     let deliveryResult = null;
     try {
       deliveryResult = await this.deliverTerminal(committed.outbox);

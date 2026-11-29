@@ -394,3 +394,37 @@ test("a missing or ambiguous compaction boundary refuses the transfer", () => {
     (error) => error instanceof CodexCompactionBoundaryError && error.reason === "missing-compaction",
   );
 });
+
+test("idle observations in one check reuse only the same unchanged file snapshot", async () => {
+  const observation = {};
+  const file = { dev: 1n, ino: 2n, birthtimeNs: 3n, size: 4n, mtimeNs: 5n, ctimeNs: 6n };
+  let reads = 0;
+  let duringRead = null;
+  const evt = (type, turn_id) => JSON.stringify({ type: "event_msg", payload: { type, turn_id } });
+  let text = [evt("task_started", "turn"), evt("task_complete", "turn")].join("\n");
+  const read = (turn = "turn") => readCodexTurnIdle("rollout.jsonl", turn, {
+    observation,
+    statImpl: async () => ({ ...file }),
+    readTail: async () => { reads++; duringRead?.(); return text; },
+  });
+  assert.equal(await read(), true);
+  assert.equal(await read(), true);
+  assert.equal(reads, 1);
+  assert.equal(await read("foreign"), false);
+  assert.equal(reads, 2);
+  assert.equal(await read(), true);
+  text += "\n" + evt("task_started", "later");
+  file.size++;
+  assert.equal(await read(), false);
+  assert.equal(await read(), false);
+  assert.equal(reads, 4);
+  text += "\n" + evt("task_complete", "later");
+  file.size++;
+  duringRead = () => { file.ctimeNs++; };
+  assert.equal(await read(), false);
+  duringRead = null;
+  assert.equal(await read(), true);
+  file.ino++;
+  assert.equal(await read(), true);
+  assert.equal(reads, 7);
+});

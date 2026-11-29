@@ -160,9 +160,16 @@ export class StreamContextMaintenanceService {
     let queueTarget = run;
     let compactionId = null;
     try {
-      const idleOperationId = reservation.reason === "automatic-post-turn-rotation"
-        ? this.#completedTurnCompaction(run)?.id : null;
-      if (await this.#traceStep(idleOperationId, "context-rotation-idle-wait", () => this.provider.waitForTurnIdle?.(run, run.turnId, {
+      const rotating = reservation.reason === "automatic-post-turn-rotation";
+      if (!rotating) {
+        const beforePercent = contextUsagePercent(this.latestContextUsage(run.threadId, run.provider));
+        if (beforePercent === null || beforePercent <= Number(this.autoCompactThreshold())) {
+          return { compacted: false, beforePercent };
+        }
+      }
+      const idleOperationId = rotating ? this.#completedTurnCompaction(run)?.id : run.clientUserMessageId;
+      const idleStage = rotating ? "context-rotation-idle-wait" : "context-compaction-idle-wait";
+      if (await this.#traceStep(idleOperationId, idleStage, () => this.provider.waitForTurnIdle?.(run, run.turnId, {
         timeoutMs: 5_000,
       })) === false) {
         return { compacted: false, deferred: true, reason: "turn-still-active" };
@@ -210,25 +217,21 @@ export class StreamContextMaintenanceService {
         compactionId = null;
         return { compacted: true, rotated: true, deferredRotation: true, afterPercent, ...rotated };
       }
-      const before = this.latestContextUsage(run.threadId, run.provider);
-      const beforePercent = contextUsagePercent(before);
+      const beforePercent = contextUsagePercent(this.latestContextUsage(run.threadId, run.provider));
       if (beforePercent === null || beforePercent <= Number(this.autoCompactThreshold())) {
         return { compacted: false, beforePercent };
       }
       this.registry.update?.(reservation, { phase: "starting" });
-      const started = await this.provider.start(run, {
-        captureRawItem: true,
-        origin: "automatic",
-        beforePercent,
-      });
+      const started = await this.#traceStep(run.clientUserMessageId, "context-compaction-start-request", () => (
+        this.provider.start(run, { captureRawItem: true, origin: "automatic", beforePercent })
+      ));
       if (!started.accepted) return { compacted: false, reason: started.message };
       compactionId = started.compactionId;
       this.registry.update?.(reservation, { phase: "running" });
       this.provider.compactions.annotate?.(run.threadId, compactionId, { beforePercent });
-      const settled = await this.provider.compactions.waitForSettlement(
-        run.threadId,
-        started.compactionId,
-      );
+      const settled = await this.#traceStep(run.clientUserMessageId, "context-compaction-settlement-wait", () => (
+        this.provider.compactions.waitForSettlement(run.threadId, started.compactionId)
+      ));
       if (settled?.status !== "completed") {
         throw new Error(settled?.status === "timeout"
           ? "Автосвёртка контекста не завершилась вовремя"

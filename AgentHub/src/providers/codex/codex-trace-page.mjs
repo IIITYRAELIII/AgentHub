@@ -18,10 +18,11 @@ function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino && left.birthtimeMs === right.birthtimeMs;
 }
 
-async function verifyExactPrefix(file, before, source, size) {
+async function verifyExactPrefix(file, before, source, groupId, size) {
   let candidate;
   for (const prefix of exactPrefixes.values()) {
-    if (prefix.source === source && prefix.size <= size && sameFile(prefix.file, before)
+    if (prefix.source === source && (!prefix.groupId || prefix.groupId === groupId)
+      && prefix.size <= size && sameFile(prefix.file, before)
       && (!candidate || prefix.size > candidate.size)) candidate = prefix;
   }
   if (!candidate) return null;
@@ -41,7 +42,7 @@ async function verifyExactPrefix(file, before, source, size) {
 }
 
 function retainExactPrefix(prefix) {
-  const key = JSON.stringify([prefix.source, prefix.size]);
+  const key = JSON.stringify([prefix.source, prefix.size, prefix.groupId ?? ""]);
   exactPrefixes.delete(key);
   exactPrefixes.set(key, prefix);
   if (exactPrefixes.size > EXACT_PREFIX_LIMIT) exactPrefixes.delete(exactPrefixes.keys().next().value);
@@ -79,23 +80,24 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
   if (!Number.isSafeInteger(size) || size < 0 || size > before.size
     || (request.generation && request.generation !== generation)) throw new Error("Trace source changed");
   const source = groupId ? JSON.stringify([rolloutPath, generation, turnId]) : null;
-  const verified = source && await verifyExactPrefix(file, before, source, size);
+  const verified = source && await verifyExactPrefix(file, before, source, groupId, size);
   const prefix = verified?.candidate;
   const hash = verified?.hash ?? createHash("sha256");
   const start = prefix?.size ?? 0;
   let endedAtNewline = Boolean(prefix);
-  let prefixGroups = source ? prefix?.groups.slice() ?? [] : null;
+  let prefixGroups = source && !prefix?.groupId ? prefix?.groups.slice() ?? [] : null;
   let prefixGroupBytes = prefix?.groupBytes ?? 0;
   let pending = [];
   let pendingBytes = 0;
   let ignoredRecord = null;
   let currentTurnId = prefix?.currentTurnId ?? "";
   let sequence = prefix?.sequence ?? 0;
-  let position = prefix?.groups.length ?? 0;
+  let position = prefix?.position ?? 0;
   let bytes = 0;
   let nextOffset = null;
   let pageFull = false;
   const groups = [];
+  let exactGroup = null;
 
   function collectGroup(group, index, measuredBytes = null) {
     if (pageFull || (groupId ? group.id !== groupId : index < offset)) return;
@@ -107,10 +109,11 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
       return;
     }
     groups.push(group);
+    if (groupId) exactGroup = { group, bytes: groupBytes, index };
     bytes += groupBytes;
   }
 
-  prefix?.groups.forEach(({ group, bytes }, index) => collectGroup(group, index, bytes));
+  prefix?.groups.forEach(({ group, bytes, index }) => collectGroup(group, index, bytes));
   const chunks = start < size ? file.createReadStream({
     start, end: size - 1, highWaterMark: SOURCE_READ_BYTES, autoClose: false,
   }) : [];
@@ -167,7 +170,7 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
         if (prefixGroups.length === EXACT_PREFIX_GROUPS || prefixGroupBytes > EXACT_PREFIX_GROUP_BYTES) {
           prefixGroups = null;
         } else {
-          prefixGroups.push({ group, bytes: groupBytes });
+          prefixGroups.push({ group, bytes: groupBytes, index: position });
         }
       }
       collectGroup(group, position++, groupBytes);
@@ -186,9 +189,12 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
   // Exact-ID lookups reject repeated provider IDs rather than guessing which
   // occurrence a citation meant. Ordinary browsing preserves both records.
   if (groupId && (groups.length !== 1 || nextOffset !== null)) throw new Error("Trace block is missing or ambiguous");
-  if (prefixGroups && endedAtNewline) {
-    retainExactPrefix({ source, size, sourceHash, file: before, groups: prefixGroups,
-      groupBytes: prefixGroupBytes, currentTurnId, sequence });
+  if (source && endedAtNewline) {
+    // A long turn can exceed the shared projection budget. The validated
+    // prefix still proves this one group, provided its bytes rehash on reuse.
+    retainExactPrefix({ source, size, sourceHash, file: before, currentTurnId, sequence, position,
+      ...(prefixGroups ? { groups: prefixGroups, groupBytes: prefixGroupBytes }
+        : { groupId, groups: [exactGroup] }) });
   }
   return { turnId, generation, sourceSize: size, sourceHash, offset, nextOffset,
     groups: groupId ? structuredClone(groups) : groups };

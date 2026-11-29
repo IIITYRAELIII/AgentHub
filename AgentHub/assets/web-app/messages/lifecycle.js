@@ -258,12 +258,19 @@ function authoritativeRunMessageReceipts(tasks) {
   }));
 }
 
+function supersededActiveTurnId(previous, current) {
+  const previousTurnId = previous?.running ? String(previous.run?.turnId ?? "").trim() : "";
+  const currentTurnId = current?.running ? String(current.run?.turnId ?? "").trim() : "";
+  return previousTurnId && currentTurnId && previousTurnId !== currentTurnId ? previousTurnId : "";
+}
+
 function latestAnswerTransition(previous, current) {
   if (!previous || !current) return false;
   if (String(previous.provider ?? "") !== String(current.provider ?? "")
     || String(previous.threadId ?? "") !== String(current.threadId ?? "")) return false;
   if (Number(current.lastAnswerRevision) > Number(previous.lastAnswerRevision)) return true;
   return Boolean(previous.running && !current.running)
+    || Boolean(supersededActiveTurnId(previous, current))
     || String(previous.lastAnswerAt ?? "") !== String(current.lastAnswerAt ?? "")
     || String(previous.lastAnswerTurnId ?? "") !== String(current.lastAnswerTurnId ?? "")
     || String(previous.lastAnswer ?? "") !== String(current.lastAnswer ?? "");
@@ -486,7 +493,9 @@ function completionCatchUpTurnId(previous, current) {
   if (previous.running && !current.running) {
     return String(previous.run?.turnId ?? previous.turnId ?? "").trim();
   }
-  return String(current.lastAnswerTurnId ?? "").trim();
+  const latestTurn = String(current.lastAnswerTurnId ?? "").trim();
+  if (latestTurn && latestTurn !== String(previous.lastAnswerTurnId ?? "").trim()) return latestTurn;
+  return supersededActiveTurnId(previous, current) || latestTurn;
 }
 
 function nextHistoryCatchUpDeadline({
