@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { TaskCommandService } from "../../src/application/task-command-service.mjs";
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
+import { ProviderCancellationService } from "../../src/providers/provider-turn-services.mjs";
 
 function fixture({ run = null, createTask = null, provider: fixtureProvider = "codex" } = {}) {
   const events = [];
@@ -140,6 +142,41 @@ test("stop without a user run delegates exact maintenance cancellation without k
   assert.equal(target.threadId, "thread-1");
   service.cancelContextMaintenance = () => null;
   assert.equal((await service.cancel({})).accepted, false);
+});
+
+test("provider Stop trace distinguishes a fulfilled refusal from a requested stop, reconciliation and detach", async () => {
+  const events = [];
+  const trace = new CommandTraceService({
+    store: { appendBestEffort: span => events.push(span) },
+  });
+  for (const [decision, { provider, observer, interruptError, active, outcome }] of Object.entries({
+    "interrupt-unconfirmed": { provider: "codex", interruptError: true, active: true, outcome: "failed" },
+    "stop-requested": { provider: "codex", active: true, outcome: "succeeded" },
+    "already-ended-reconciled": { provider: "codex", interruptError: true, active: false, outcome: "succeeded" },
+    "observer-detached": { provider: "claude", observer: true, active: true, outcome: "succeeded" },
+  })) {
+    const run = { provider, observer, id: "run-1", threadId: "thread-1", turnId: "turn-1" };
+    const cancellation = new ProviderCancellationService({
+      interruptCodex: async () => { if (interruptError) throw new Error("private provider detail"); },
+      runForTask: () => active ? run : null,
+      taskExternalActivity: async () => ({ state: active ? "active" : "inactive" }),
+      readCodexSnapshot: async () => null, finishObserved: async () => {}, completeManaged: async () => {},
+      stopClaudeRun: async () => true, processIsAlive: () => false, claudeCancellationKey: () => null,
+      saveState: async () => {},
+    });
+    const { service } = fixture({ run, provider });
+    service.commandTrace = trace;
+    service.providerCancel = value => provider === "codex"
+      ? cancellation.cancelCodex(value) : cancellation.cancelClaude(value);
+    const commandId = `stop-${decision}`;
+    const result = await service.cancel({ clientTraceId: commandId });
+    const spans = events.filter(span => span.commandId === commandId && span.stage === "cancel-run-provider");
+    assert.deepEqual(spans.map(span => span.outcome), ["started", outcome], decision);
+    assert.equal(spans[1].metadata.decision, decision);
+    assert.equal(spans[1].metadata.observer, Boolean(observer));
+    assert.ok(!JSON.stringify(spans).includes("private provider detail"));
+    assert.equal(result.accepted, outcome === "succeeded");
+  }
 });
 
 test("task command service protects the title before awaiting the provider rename", async () => {

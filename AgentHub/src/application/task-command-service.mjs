@@ -158,8 +158,28 @@ export class TaskCommandService {
     const run = this.runForTask(target);
     if (!run) return await measure("cancel-run-preparation", () => this.cancelContextMaintenance(target))
       ?? { accepted: false, message: "В выбранном потоке сейчас ничего не выполняется" };
-    const result = await measure("cancel-run-provider", () => this.providerCancel(run),
-      { provider: run.provider, threadId: run.threadId, turnId: run.turnId, runId: run.id });
+    const span = commandId ? this.commandTrace?.startBestEffortSpan?.({
+      commandId, stage: "cancel-run-provider", transport: "runtime", recordStarted: true,
+      metadata: { provider: run.provider, threadId: run.threadId, turnId: run.turnId, runId: run.id },
+    }) : null;
+    let result;
+    try {
+      result = await this.providerCancel(run);
+    } catch (error) {
+      span?.finish({ outcome: "failed", metadata: { decision: "provider-error", observer: Boolean(run.observer) } });
+      throw error;
+    }
+    if (span) {
+      const observer = Boolean(run.observer);
+      const decision = result.stopRequested ? "stop-requested"
+        : result.interruptFailed ? (result.accepted ? "already-ended-reconciled" : "interrupt-unconfirmed")
+        : observer || result.detach ? "observer-detached"
+        : result.accepted ? "provider-accepted" : "provider-declined";
+      span.finish({
+        outcome: result.accepted || result.detach ? "succeeded" : "failed",
+        metadata: { decision, observer },
+      });
+    }
     if (result.interruptFailed) {
       if (run.observer) {
         this.progress.setStage(run, result.message);
