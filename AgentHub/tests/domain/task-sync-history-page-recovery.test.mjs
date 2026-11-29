@@ -188,13 +188,20 @@ for (const invalid of ["missing", "conflict", "oversized"]) {
     const before = f.store.historyPage([task], { limit: 1 });
     assert.equal(before.items[0].turn.userMessageAuthority, undefined);
     const stages = [];
+    const mutationTimings = [];
     const timing = {
       sync(stage, run) { stages.push(stage); return run(); },
       measure(stage, run) { stages.push(stage); return run(); },
+      sqliteMutation: stage => metrics => mutationTimings.push({ stage, ...metrics }),
     };
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1, timing }), before);
     assert.ok(stages.includes("history-terminal-identity-repair"));
     assert.ok(!stages.includes("history-sqlite-reread"));
+    assert.equal(mutationTimings.length, 1);
+    assert.equal(mutationTimings[0].stage, "history-terminal-identity-repair-sqlite");
+    assert.equal(mutationTimings[0].outcome, "ok");
+    assert.equal(mutationTimings[0].attempts, 1);
+    assert.equal(mutationTimings[0].contentionWaitMs, 0);
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);
     await f.reopen();
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);

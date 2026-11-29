@@ -842,6 +842,11 @@ not repeat terminal payload reads or enter the mutation lane solely for recovery
 This attachment upgrade does not invalidate the completed global Journal
 terminal-history backfill. Recent startup recovery and old-page repair retain
 their own bounded recovery version instead of rewriting unopened Threads.
+The history trace records one SQLite repair outcome under the original request
+ID for each page mutation. It separates time before
+dequeue, execution, persistence attempts and SQLite contention. The enclosing
+history repair span still measures the user-visible wait; these intervals are
+nested and must not be added to it.
 
 Runtime durability saves coalesce pending requests before snapshot capture while
 preserving each caller's persistence fence. After the durable command ledger has
