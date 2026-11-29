@@ -1,5 +1,5 @@
 import path from "node:path";
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import {
   pendingInputKeyboard,
 } from "../domain/deferred-input.mjs";
@@ -19,7 +19,7 @@ export function createDesktopRunRouterWiring({
   services,
   desktop,
 }) {
-  const removeRuntimeFile = createRuntimeFileRemoval(config);
+  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   const compactContext = async (params) => (
     services.startManualCompaction(await desktop.messageTarget(params))
   );
@@ -138,7 +138,6 @@ export function createDesktopRunRouterWiring({
       },
     },
     messageController: {
-      commandMapping: services.contourCommandMapping ?? null,
       attachmentPaths: services.attachmentPaths,
       describeAttachments: services.describeAttachments,
       resolveTaskReferences: async (values, target) => {
@@ -246,7 +245,6 @@ export function createDesktopRunRouterWiring({
     snapshot: desktop.snapshot,
   });
   const router = createDesktopRouterComposition({
-    canonicalizeRequest: services.contourCommandMapping?.request,
     handlers: {
       snapshot: desktop.snapshot,
       refreshModelCatalog: desktop.refreshModelCatalog,

@@ -1,7 +1,6 @@
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { codexTraceEntry, rolloutObservationGeneration } from "./codex-rollout-activity.mjs";
 import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
 
@@ -13,7 +12,6 @@ const PAGE_ITEMS = 50;
 // a fixed prefix with bounded buffers; retain only the requested page. The
 // source stays authoritative and no detailed history cache is introduced.
 export async function readCodexTracePage(rolloutPath, request = {}) {
-  assertCodexRolloutReadAllowed("readCodexTracePage");
   const turnId = String(request.turnId ?? "").trim();
   const offset = request.offset ?? 0;
   const groupId = String(request.groupId ?? "");

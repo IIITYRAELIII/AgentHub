@@ -640,7 +640,7 @@ test("detached historical Threads remain resolvable but cannot become active", a
   try {
     let store = new WorkspaceCatalogStore({ databaseFile, now: () => 100 });
     await store.load();
-    const workspace = store.createWorkspace({ name: "Test Contour history" });
+    const workspace = store.createWorkspace({ name: "Test secondary history" });
     const stream = store.createStream({ workspaceId: workspace.id });
     store.bindThread({
       provider: "codex",
@@ -664,15 +664,15 @@ test("detached historical Threads remain resolvable but cannot become active", a
     }).thread.detachedAtMs, 200);
     store.bindThread({
       provider: "codex",
-      threadId: "contour-thread",
+      threadId: "secondary-thread",
       streamId: stream.id,
-      projectRoot: "D:/contour",
+      projectRoot: "D:/secondary",
       source: "rebirth",
     });
-    assert.equal(store.activeThread(stream.id).threadId, "contour-thread");
+    assert.equal(store.activeThread(stream.id).threadId, "secondary-thread");
     assert.deepEqual(
       store.threadsForStream(stream.id).map((thread) => thread.threadId),
-      ["production-thread", "contour-thread"],
+      ["production-thread", "secondary-thread"],
     );
     store.close();
   } finally {

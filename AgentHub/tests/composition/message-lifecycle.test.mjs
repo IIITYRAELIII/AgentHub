@@ -1334,7 +1334,7 @@ test("an item id alone never collapses an unacknowledged optimistic steer", () =
       clientUserMessageId: "client-steer",
       role: "user",
       text: "Аннотации к ответу: 1",
-      responseAnnotations: [{ text: "Скрин, похоже, из Test Contour", annotation: "нет" }],
+      responseAnnotations: [{ text: "Скрин, похоже, из другого окна", annotation: "нет" }],
       time: "2026-08-25T08:10:59.000Z",
       deliveryState: "sending",
     },
@@ -1344,7 +1344,7 @@ test("an item id alone never collapses an unacknowledged optimistic steer", () =
   assert.equal(values[1].clientUserMessageId, "client-steer");
   assert.equal(values[0].time, "2026-08-25T08:11:00.000Z");
   assert.deepEqual(JSON.parse(JSON.stringify(values[1].responseAnnotations)), [
-    { text: "Скрин, похоже, из Test Contour", annotation: "нет" },
+    { text: "Скрин, похоже, из другого окна", annotation: "нет" },
   ]);
 });
 

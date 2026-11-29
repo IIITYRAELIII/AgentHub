@@ -1,4 +1,3 @@
-import { assertContourExternalEffects } from "../ports/contour-external-effects.mjs";
 import { randomUUID } from "node:crypto";
 
 const TIMER_NAME = "work-log-usage-sync";
@@ -87,7 +86,6 @@ export class UsageSyncAutoService {
     antiEntropyIntervalMs = DEFAULT_ANTI_ENTROPY_INTERVAL_MS,
     trace = null,
     suggestedDeviceLabel = null,
-    externalEffects = null,
     isStopping = () => false,
     now = () => new Date(),
     logger = console,
@@ -124,11 +122,9 @@ export class UsageSyncAutoService {
     this.now = typeof now === "function" ? now : () => new Date();
     this.logger = logger;
     this.syncInFlight = null;
-    this.externalEffects = assertContourExternalEffects(externalEffects);
   }
 
   schedule(delayMs = this.intervalMs) {
-    if (this.externalEffects) return this.externalEffects.exclude("usage-sync", "schedule");
     if (this.isStopping()) return;
     this.timers.schedule(TIMER_NAME, () => {
       void this.sync().catch((error) => {
@@ -146,7 +142,6 @@ export class UsageSyncAutoService {
   }
 
   sync() {
-    if (this.externalEffects) return Promise.resolve(this.externalEffects.exclude("usage-sync", "sync"));
     if (this.syncInFlight) return this.syncInFlight;
     const operationId = `usage-sync:${randomUUID()}`;
     this.syncInFlight = this.#measure(operationId, "total", () => this.#syncOnce(operationId)).finally(() => {
@@ -157,7 +152,6 @@ export class UsageSyncAutoService {
   }
 
   async createEnrollmentCode({ ttlSeconds = 10_800 } = {}) {
-    if (this.externalEffects) return this.externalEffects.exclude("usage-sync", "create-enrollment-code");
     const remoteConfig = await this.remoteConfigStore.load();
     const serverUrl = String(remoteConfig?.serverUrl ?? "").trim();
     if (!serverUrl || !remoteConfig?.enrolledAt) {
@@ -168,7 +162,6 @@ export class UsageSyncAutoService {
   }
 
   async enroll({ serverUrl = "", code = "" } = {}) {
-    if (this.externalEffects) return this.externalEffects.exclude("usage-sync", "enroll");
     const normalizedServerUrl = String(serverUrl ?? "").trim()
       || String((await this.remoteConfigStore.load())?.serverUrl ?? "").trim();
     if (!normalizedServerUrl) throw new Error("Usage sync server URL is required");
@@ -448,10 +441,6 @@ export class UsageSyncAutoService {
   }
 
   async #suggestDeviceLabel() {
-    if (this.externalEffects) {
-      this.externalEffects.exclude("usage-sync", "account-label-suggestion");
-      return "";
-    }
     if (!this.suggestedDeviceLabel) return "";
     try {
       return String(await this.suggestedDeviceLabel() ?? "").trim();

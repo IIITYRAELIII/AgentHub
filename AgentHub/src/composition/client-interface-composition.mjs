@@ -1,4 +1,4 @@
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import path from "node:path";
 
 import { BugReportTaskCapture } from "../application/bug-report-task-capture.mjs";
@@ -91,7 +91,7 @@ export async function createClientInterfaceComposition({
   taskProgress,
   mcpAdmissionCoordinator,
 }) {
-  const removeRuntimeFile = createRuntimeFileRemoval(config);
+  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   let mediaController;
   const telegramClient = new TelegramClient({
     token,

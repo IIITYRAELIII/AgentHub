@@ -1,4 +1,4 @@
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import {
   deferredInputMatchesRun,
   pendingInputKeyboard,
@@ -79,7 +79,7 @@ export function createRunAdmissionComposition({
   runtimeStateStore = null,
   workspaceCatalogStore = null,
 }) {
-  const removeRuntimeFile = createRuntimeFileRemoval(config);
+  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   if (typeof stageLaunchAdmission !== "function") {
     throw new TypeError("stageLaunchAdmission is required");
   }

@@ -726,7 +726,6 @@ export class ClaudeRunController {
 
   async attachAfterRestart(run) {
     if (this.processAuthority && !this.processAuthority.owns(run)) {
-      run.contourRecoveryExclusion = "captured-process-and-output-not-owned";
       await this.onPersist(run);
       await this.onRecoveryUnavailable(run);
       return false;

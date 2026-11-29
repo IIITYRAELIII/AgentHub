@@ -10,7 +10,6 @@ import { setTimeout as wait } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import {
-  prepareTaskContourSource,
   runOwnedGit,
   runTaskGitCommand,
   stopTaskProcessTree,
@@ -653,20 +652,6 @@ async function reviewedDevBootstrapFixture(context, {
   };
 }
 
-test("Test Contour source refuses a repository without dev", async (context) => {
-  const root = await repository(context);
-  const agentHubRoot = path.join(root, "AgentHub");
-  await mkdir(agentHubRoot);
-  await writeFile(path.join(agentHubRoot, "package.json"), "{}\n", "utf8");
-  await git(root, "add", "AgentHub/package.json");
-  await git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "agent hub");
-
-  await assert.rejects(
-    prepareTaskContourSource({ sourceRoot: agentHubRoot, integrationRoot: path.join(root, "data") }),
-    /requires branch dev/u,
-  );
-});
-
 test("repeated Test reuses only the clean exact result still integrated into dev", async (context) => {
   const root = await repository(context);
   const dataDir = path.join(root, "..", `${path.basename(root)}-repeat-data`);
@@ -813,24 +798,7 @@ test("Task Git workspace commits one Task branch and merges it into dev", async 
     resultCommit: result.snapshot.headCommit,
   }), /branch does not match/u);
 
-  const contour = await prepareTaskContourSource({ sourceRoot: agentHubRoot, integrationRoot: dataDir });
-  assert.equal(contour.branch, "dev");
-  assert.equal(contour.headCommit, result.integration.dev.headCommit);
-  assert.equal(contour.sourceRoot, path.join(result.integration.dev.projectRoot, "AgentHub"));
-  assert.equal(await readFile(path.join(contour.sourceRoot, "package.json"), "utf8"), "{}\n");
 
-  const releaseRoot = path.join(root, "..", `${path.basename(root)}-release`);
-  await git(root, "worktree", "add", "-b", "release-fixture", releaseRoot, "HEAD");
-  try {
-    const linkedContour = await prepareTaskContourSource({
-      sourceRoot: path.join(releaseRoot, "AgentHub"),
-      integrationRoot: dataDir,
-    });
-    assert.equal(linkedContour.sourceRoot, path.join(result.integration.dev.projectRoot, "AgentHub"));
-    assert.equal(await readFile(path.join(linkedContour.sourceRoot, "package.json"), "utf8"), "{}\n");
-  } finally {
-    await git(root, "worktree", "remove", "--force", releaseRoot);
-  }
 });
 
 test("a foreign live repository guard waits for the shared dev lock and then admits", async (context) => {

@@ -18,7 +18,7 @@ test("installed production factories wire every retention owner through ready, t
   await Promise.all(["data", "project", "profile", "temp"].map(name => mkdir(path.join(root, name))));
   const config = path.join(root, "config.json");
   await writeFile(config, JSON.stringify({
-    components: { telegram: false, miniApp: false, androidApp: false, testContour: false },
+    components: { telegram: false, miniApp: false, androidApp: false },
     provider: "codex", projectRoot: path.join(root, "project"), dataDir: path.join(root, "data"),
     projects: [{ name: "Private startup fixture", path: path.join(root, "project") }],
     codexExecutable: process.execPath,

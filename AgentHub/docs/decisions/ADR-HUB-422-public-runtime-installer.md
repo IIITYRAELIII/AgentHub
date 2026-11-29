@@ -9,7 +9,7 @@ restart controller to drain the managed cohort. The public CLI preserves this
 acknowledgement as its final JSON output and same-original readback repeats it
 only for an exact known pending package binding. It does not poll Ready while
 holding its own active turn. Native Host remains the independent continuation
-owner. The isolated `whole_update.mjs` inside-hub scenario uses a real managed
+owner. The isolated inside-Hub validation used a real managed
 provider Job, public CLI, canonical maintenance store and native backup/install/
 launch with controlled external providers and download peers. Actual recipient
 and production delivery remain separately observed outcomes.

@@ -31,4 +31,4 @@ loss, a non-descendant base, publication identity and automatic graph drift.
 The saved original Test graph is separately verified through the public native
 owner with exact eight source/publication entries and actual automatic absence.
 Historical UNKNOWN and supported-stop receipts remain historical; diagnostic
-proof is separate from normal Test, Contour, acceptance and publication.
+proof is separate from normal Test, acceptance and publication.

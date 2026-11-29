@@ -1,5 +1,5 @@
 // Run the actual production composition in a private child; observers delegate
-// to the real owners. No source rewriting, Test Contour or dependency substitutes.
+// to the real owners. It uses the real source and dependencies.
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { StorageRetentionService } from "../../src/application/storage-retention-service.mjs";

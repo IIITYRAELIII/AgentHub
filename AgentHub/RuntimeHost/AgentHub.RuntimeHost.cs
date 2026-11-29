@@ -1427,19 +1427,12 @@ namespace AgentHub.RuntimeHost
             object version;
             object ownerRoot;
             object id;
-            if (!marker.TryGetValue("schemaVersion", out version) || (Convert.ToInt32(version) != 1 && Convert.ToInt32(version) != 2)
+            if (!marker.TryGetValue("schemaVersion", out version) || Convert.ToInt32(version) != 1
                 || !marker.TryGetValue("root", out ownerRoot)
                 || !String.Equals(Path.GetFullPath(Convert.ToString(ownerRoot)), Path.GetFullPath(runtimeRoot), StringComparison.OrdinalIgnoreCase)
                 || !marker.TryGetValue("id", out id) || String.IsNullOrWhiteSpace(Convert.ToString(id)))
             {
                 throw new InvalidOperationException("Release acceptance root identity mismatch");
-            }
-            if (Convert.ToInt32(version) == 2)
-            {
-                EnsureAcceptanceFile(runtimeRoot, markerFile);
-                RequireAcceptanceRoot(marker, "root", runtimeRoot);
-                if (RequiredString(marker, "profile") != "recording") throw new InvalidOperationException("Unknown release acceptance profile");
-                RequireAcceptanceRoot(marker, "recordingRoot", Path.Combine(runtimeRoot, "recording"));
             }
             string productionRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentHub");
             if (String.Equals(Path.GetFullPath(runtimeRoot), Path.GetFullPath(productionRoot), StringComparison.OrdinalIgnoreCase))
@@ -1447,15 +1440,6 @@ namespace AgentHub.RuntimeHost
                 throw new InvalidOperationException("Release acceptance cannot use the production root");
             }
             return marker;
-        }
-
-        private static void RequireAcceptanceRoot(Dictionary<string, object> value, string key, string expected)
-        {
-            string actual = RequiredString(value, key);
-            if (!Path.IsPathRooted(actual)
-                || !String.Equals(Path.GetPathRoot(actual), Path.GetPathRoot(expected), StringComparison.OrdinalIgnoreCase)
-                || !String.Equals(Path.GetFullPath(actual), Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Recording acceptance root identity mismatch: " + key);
         }
 
         private static void EnsureAcceptanceDirectory(string directory)
@@ -1489,47 +1473,12 @@ namespace AgentHub.RuntimeHost
             return value;
         }
 
-        private static string VerifyRecordingAcceptance(string runtimeRoot, Dictionary<string, object> acceptance)
-        {
-            string recordingRoot = Path.Combine(runtimeRoot, "recording");
-            EnsureAcceptanceDirectory(recordingRoot);
-            string providerHash = RequiredString(acceptance, "recordingMarkerSha256");
-            string projectsHash = RequiredString(acceptance, "projectConfigurationSha256");
-            Dictionary<string, object> provider = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(recordingRoot, "recording-provider.json"), providerHash);
-            Dictionary<string, object> preparation = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(runtimeRoot, "contour-preparation.json"), RequiredString(acceptance, "preparationSha256"));
-            Dictionary<string, object> projects = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(recordingRoot, "recording-projects.json"), projectsHash);
-            Dictionary<string, object> config = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(runtimeRoot, "config.json"), RequiredString(acceptance, "configSha256"));
-            RequireAcceptanceRoot(provider, "root", recordingRoot);
-            RequireAcceptanceRoot(preparation, "root", runtimeRoot);
-            RequireAcceptanceRoot(projects, "root", recordingRoot);
-            RequireAcceptanceRoot(config, "dataDir", Path.Combine(runtimeRoot, "data"));
-            object raw;
-            Dictionary<string, object> profile = config.TryGetValue("testContourRecording", out raw) ? raw as Dictionary<string, object> : null;
-            if (profile == null) throw new InvalidOperationException("Recording acceptance config has no profile");
-            RequireAcceptanceRoot(profile, "root", recordingRoot);
-            if (!profile.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || !provider.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || RequiredString(provider, "kind") != "literal-recording-provider" || RequiredString(provider, "externalEffects") != "deny"
-                || !preparation.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || RequiredString(preparation, "kind") != "owned-contour-preparation" || RequiredString(preparation, "phase") != "prepared"
-                || !preparation.TryGetValue("bootable", out raw) || !(raw is bool) || (bool)raw
-                || RequiredString(preparation, "recordingMarkerSha256") != providerHash || RequiredString(preparation, "configSha256") != projectsHash
-                || !projects.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || RequiredString(projects, "kind") != "recording-project-configuration" || RequiredString(projects, "markerSha256") != providerHash)
-                throw new InvalidOperationException("Recording acceptance profile identity mismatch");
-            foreach (string database in new[] { "journal.sqlite", "runtime.sqlite", "message-command-ledger.sqlite" })
-                EnsureAcceptanceFile(runtimeRoot, Path.Combine(runtimeRoot, "data", database));
-            return recordingRoot;
-        }
-
         private static void ApplyReleaseAcceptanceEnvironment(string runtimeRoot, ProcessStartInfo start)
         {
             Dictionary<string, object> acceptance = ReadAcceptanceMarker(runtimeRoot);
             if (acceptance == null) return;
             if (File.Exists(Path.Combine(runtimeRoot, ".agent-hub-release-acceptance.closed")))
                 throw new InvalidOperationException("Release acceptance is closed; no later runtime may start");
-            bool recording = Convert.ToInt32(acceptance["schemaVersion"]) == 2;
-            string recordingRoot = recording ? VerifyRecordingAcceptance(runtimeRoot, acceptance) : null;
             // The existing admission probe has already checked this lifecycle
             // identity. Isolation removes secrets/overrides, not the original
             // needed by replacement instance/Ready settlement.
@@ -1543,7 +1492,6 @@ namespace AgentHub.RuntimeHost
             {
                 // A controlled transport/interleaving belongs to the persistent
                 // private acceptance root, never to inherited NODE_OPTIONS.
-                if (recording) throw new InvalidOperationException("Recording acceptance does not allow nodeImport");
                 Dictionary<string, object> import = rawImport as Dictionary<string, object>;
                 if (import == null || import.Count != 2) throw new InvalidOperationException("Invalid acceptance nodeImport");
                 string file = RequiredString(import, "file");
@@ -1559,24 +1507,11 @@ namespace AgentHub.RuntimeHost
             Dictionary<string, string> system = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string key in new[] { "SystemRoot", "WINDIR", "SystemDrive", "PATH", "PATHEXT", "COMSPEC", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE" })
             {
-                if (recording && (key == "PATH" || key == "SystemDrive")) continue;
                 string value = start.EnvironmentVariables[key];
                 if (value != null) system[key] = value;
             }
             start.EnvironmentVariables.Clear();
             foreach (KeyValuePair<string, string> entry in system) start.EnvironmentVariables[entry.Key] = entry.Value;
-            if (recording)
-            {
-                // Node's Windows ACL/process owners invoke OS utilities by name.
-                // Resolve their search path from Windows, never ambient PATH or homes.
-                string systemDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
-                if (String.IsNullOrWhiteSpace(systemDirectory) || !Path.IsPathRooted(systemDirectory))
-                    throw new InvalidOperationException("Windows system directory is unavailable for recording acceptance");
-                string powershellDirectory = Path.Combine(systemDirectory, "WindowsPowerShell", "v1.0");
-                EnsureAcceptanceDirectory(systemDirectory);
-                EnsureAcceptanceDirectory(powershellDirectory);
-                start.EnvironmentVariables["PATH"] = systemDirectory + Path.PathSeparator + powershellDirectory;
-            }
             // ACL ownership is the actual process identity, independent of the
             // isolated profile paths and of caller-provided identity variables.
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
@@ -1587,31 +1522,19 @@ namespace AgentHub.RuntimeHost
                 start.EnvironmentVariables["USERDOMAIN"] = separator >= 0 ? owner.Substring(0, separator) : "";
                 start.EnvironmentVariables["USERNAME"] = separator >= 0 ? owner.Substring(separator + 1) : owner;
             }
-            string home = Path.Combine(recordingRoot ?? runtimeRoot, "home");
-            string temporary = Path.Combine(recordingRoot ?? runtimeRoot, recording ? "tmp" : "temp");
-            if (recording)
-            {
-                foreach (string name in new[] { "home", "appdata", "localappdata", "tmp", "codex-home", "claude-home" })
-                {
-                    string directory = Path.Combine(recordingRoot, name);
-                    if (Directory.Exists(directory)) EnsureAcceptanceDirectory(directory);
-                    Directory.CreateDirectory(directory);
-                    EnsureAcceptanceDirectory(directory);
-                }
-            }
+            string home = Path.Combine(runtimeRoot, "home");
+            string temporary = Path.Combine(runtimeRoot, "temp");
             Directory.CreateDirectory(home);
             Directory.CreateDirectory(temporary);
             start.EnvironmentVariables["USERPROFILE"] = home;
             start.EnvironmentVariables["HOME"] = home;
-            start.EnvironmentVariables["LOCALAPPDATA"] = recording ? Path.Combine(recordingRoot, "localappdata") : Path.Combine(home, "AppData", "Local");
-            start.EnvironmentVariables["APPDATA"] = recording ? Path.Combine(recordingRoot, "appdata") : Path.Combine(home, "AppData", "Roaming");
-            start.EnvironmentVariables["CODEX_HOME"] = recording ? Path.Combine(recordingRoot, "codex-home") : Path.Combine(home, ".codex");
-            start.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = recording ? Path.Combine(recordingRoot, "claude-home") : Path.Combine(home, ".claude");
+            start.EnvironmentVariables["LOCALAPPDATA"] = Path.Combine(home, "AppData", "Local");
+            start.EnvironmentVariables["APPDATA"] = Path.Combine(home, "AppData", "Roaming");
+            start.EnvironmentVariables["CODEX_HOME"] = Path.Combine(home, ".codex");
+            start.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = Path.Combine(home, ".claude");
             start.EnvironmentVariables["TEMP"] = temporary;
             start.EnvironmentVariables["TMP"] = temporary;
-            start.EnvironmentVariables["AGENT_HUB_TEST_CONTOUR"] = "1";
-            start.EnvironmentVariables["AGENT_HUB_TEST_CONTOUR_PROFILE"] = recording ? "recording" : "fake-codex";
-            if (recording) start.EnvironmentVariables["AGENT_HUB_RECORDING_PROVIDER_ROOT"] = recordingRoot;
+            start.EnvironmentVariables["AGENT_HUB_ISOLATED_ACCEPTANCE"] = "1";
             if (nodeImport != null) start.EnvironmentVariables["NODE_OPTIONS"] = "--import=" + nodeImport;
             if (!String.IsNullOrEmpty(restartOperationId)) start.EnvironmentVariables["AGENT_HUB_RESTART_OPERATION_ID"] = restartOperationId;
         }

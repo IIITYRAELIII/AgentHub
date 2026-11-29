@@ -88,7 +88,7 @@ async function commit(cwd, message) {
 
 
 function fixture({
-  planRevision = "plan-1", contourHead = "dev-head", rejectDev = null, rejectPrimary = null,
+  planRevision = "plan-1", rejectDev = null, rejectPrimary = null,
   publishedRevision = "published-head",
 } = {}) {
   const calls = [];
@@ -189,19 +189,8 @@ function fixture({
       repositories: [{ root: projectRoot, revision: publishedRevision }],
     }),
     resolveReleaseValidationSource: async (repositories) => {
-      calls.push(["resolve-contour", repositories]);
+      calls.push(["resolve-source", repositories]);
       return { kind: "workspace-release-pipeline", ...repositories[0], sourceRoot: path.resolve("D:/dev-worktree/AgentHub") };
-    },
-    refreshTestContour: async (request) => {
-      calls.push(["refresh-contour", request]);
-    },
-    readTestContourStatus: async () => {
-      calls.push(["read-contour"]);
-      return {
-        running: true,
-        root: "D:/test-contour",
-        source: { branch: "dev", headCommit: contourHead },
-      };
     },
   });
   service.releaseGitWorkspaces.frozenCandidate = async (root) => {

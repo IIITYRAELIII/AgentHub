@@ -16,16 +16,14 @@ Shared environments check combined work. Reuse the required ready version. If
 the project provides a shared-environment lock, acquire it only immediately
 before testing after checking that exact version, then release it on success,
 failure or cancellation. Do not hold it during coding, fixes, local tests,
-review or waiting for another agent or person. ADR-0064 supersedes the earlier
-coordination wording with this concrete optional lock lifecycle.
+review or waiting for another agent or person.
 Workspace rules define commands and readiness; release validation remains
 mandatory. No skill or additional live Workspace/Stream rule block is added.
 
 ## Scope and compatibility
 
-This remains conditional agent workflow policy for arbitrary Workspaces. Agent
-HUB additionally provides the concrete manual lock described in ADR-0064 for its
-single rolling dev contour. Exact preflight checks remain unchanged. Generated
+This remains conditional workflow policy for arbitrary Workspaces.
+Exact preflight checks remain unchanged. Generated
 prefix replacement recognizes the previous exact policy; authored rule edits
 remain untouched. This compatibility entry can be removed when supported stored
 rules no longer contain that generated prefix.

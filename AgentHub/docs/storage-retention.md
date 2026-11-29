@@ -12,9 +12,8 @@ alternate cleanup database or generic pathname-delete API is added.
 
 Normal installed Hub startup schedules policy v3 after readiness and periodically
 every six hours. The installer does not start the application to run cleanup.
-No per-user external scheduled task or Codex automation is required. Test Contour,
-recording, release acceptance and development runtimes do not run production
-cleanup. Active user turns defer admission.
+No per-user external scheduled task or Codex automation is required. Cleanup runs
+in ordinary installed runtimes. Release acceptance uses isolated storage. Active user turns defer admission.
 
 The production composition passes the existing Task board, Task/Release Git
 services and release-operation proof owner into the provider application, then

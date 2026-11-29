@@ -1,4 +1,4 @@
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import {
   forwardBundleAttachmentPaths,
   restoreForwardBundle,
@@ -83,7 +83,7 @@ export async function createRuntimeStateRestorationComposition({
   restoreContext,
   snapshotContext,
 }) {
-  const removeRuntimeFile = createRuntimeFileRemoval(config);
+  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   const deferredInputTtlMs = config.deferredInputTtlHours * 60 * 60 * 1000;
   const lifecycleStore = new ProviderRunTerminalStore({ dataDir: config.dataDir });
   const runtimeStateCoordinator = new HubRuntimeStateCoordinator({

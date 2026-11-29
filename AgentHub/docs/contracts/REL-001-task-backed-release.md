@@ -44,9 +44,7 @@ Test integrates the addressed Task result into dev through the existing native
 Git owner. A conflict issues a bound native checkout; a normal resolution commit
 must match the captured parents/stages, preserve automatic clean context and
 retain all earlier and new owned content. Test failure/unknown does not imply
-acceptance. Required Task test-contour operation remains separate and binds the
-exact dev runtime/readiness identity. The removed release-candidate contour
-mode is not a Task dev contour.
+acceptance.
 
 Await uses `TaskIntegrationService`, `TaskCompositionPlanService` and
 `TaskIntegrationGitService`. It reads the current selected Task set, canonical

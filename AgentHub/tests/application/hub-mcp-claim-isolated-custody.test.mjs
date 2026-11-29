@@ -9,7 +9,6 @@ import { TaskCompositionPlanService } from "../../src/application/task-compositi
 import { TaskIntegrationService } from "../../src/application/task-integration-service.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { cloneJournalToTestContour } from "../../src/infrastructure/persistence/test-contour-data-clone.mjs";
 
 async function fixture(t) {
   const f = await claimCustodyFixture(t);
@@ -158,19 +157,12 @@ test("two isolated intents have one winner; queued old owner and foreign calls c
   assert.deepEqual(f.catalog.mcpOperation(f.original.requestId), f.original);
 });
 
-test("an isolated contour data copy retains UNKNOWN but cannot use production namespace capability", { timeout: 60000 }, async t => {
+test("a foreign data root cannot use the original claim namespace capability", { timeout: 60000 }, async t => {
   const f = await fixture(t);
   const plan = await f.hub.call("hub_task_operation_reconcile", f.prepare);
   await f.hub.call("hub_task_operation_reconcile", f.fence(plan));
   await f.hub.call("hub_task_claim", f.consume);
-  const destination = path.join(f.root, "contour", "hub.sqlite");
-  await cloneJournalToTestContour({ sourceDatabaseFile: path.join(f.root, "hub.sqlite"), destinationDatabaseFile: destination,
-    projectRoot: path.join(f.root, "contour-project"), detachedGitRoot: path.join(f.root, "detached"), model: "fixture" });
-  const db = new DatabaseSync(destination, { readOnly: true });
-  try {
-    assert.equal(db.prepare("SELECT receipt_state FROM hub_mcp_operations WHERE request_id=?").get(f.original.requestId).receipt_state, "unknown");
-  } finally { db.close(); }
-  const foreign = new TaskGitWorkspaceService({ dataDir: path.join(f.root, "contour-data"), recordTiming: () => {},
+  const foreign = new TaskGitWorkspaceService({ dataDir: path.join(f.root, "foreign-data"), recordTiming: () => {},
     readClaimCustodyNamespace: id => f.catalog.claimCustodyNamespaceForTask(id) });
   await assert.rejects(foreign.describe(f.prior.id), /data root does not own/);
   assert.deepEqual(f.catalog.mcpOperation(f.original.requestId), f.original);

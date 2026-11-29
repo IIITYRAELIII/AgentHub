@@ -381,7 +381,7 @@ test("standalone inline code is promoted to a copyable block", async () => {
     api.standaloneInlineCode('  `Set-CASMailbox -Identity "mailbox@example.invalid"`  '),
     'Set-CASMailbox -Identity "mailbox@example.invalid"',
   );
-  assert.equal(api.standaloneInlineCode("Команда: `npm run contour:refresh`"), null);
+  assert.equal(api.standaloneInlineCode("Команда: `npm run check`"), null);
   assert.equal(api.standaloneInlineCode("`один` и `два`"), null);
 });
 

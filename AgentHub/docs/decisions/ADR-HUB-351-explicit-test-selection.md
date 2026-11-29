@@ -20,7 +20,7 @@ plans. Old generation identities and default authorization serializations are
 unchanged. Exact file IDs include the existing E2E and VS Code groups,
 `syntax-check.mjs`, `install_test.py`; optional profile variants use
 `profile:<profile>:<file>`. Publication checks have explicit IDs
-`check:release-candidate`, `check:contour`, `check:worker`. Explicit all includes
+`check:release-candidate` and `check:worker`. Explicit all includes
 these optional variants; omission retains the ordinary prescribed policy.
 
 The generation runner verifies inventory against the exact candidate. Explicit
@@ -38,7 +38,7 @@ Agent interfaces (from AgentHub directory):
 - `node test-suite.mjs selected --selection='{"mode":"include","ids":["tests/domain/release-operation.test.mjs"]}'` runs exactly those file IDs.
 - Existing `publish:changed -- --resume --operation <original> --validation=none`
   amends and continues that original; `--test-selection=<JSON>` supports all four
-  modes. No `--full-tests`/quick/contour flag can silently override an explicit plan.
+  modes. No `--full-tests`/quick flag can silently override an explicit plan.
 - Existing MCP `hub_release_continue` takes `operation_id`, unique `request_id`,
   `expected_revision`, `expected_generation`, and
   `test_selection:{"mode":"none","ids":[]}`. Read the current original first.

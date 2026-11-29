@@ -5,9 +5,6 @@ import { createRuntimeTimersComposition } from "./runtime-timers-composition.mjs
 import { createTaskInteractionWiring } from "./task-interaction-wiring-composition.mjs";
 import { createRuntimeRestartWiring } from "./runtime-restart-wiring-composition.mjs";
 import { taskDisplayTitle } from "../domain/task-display-title.mjs";
-import { TestContourJournalSyncService } from "../application/test-contour-journal-sync-service.mjs";
-import { testContourRuntimeAlive } from "../runtime/test-contour-manager.mjs";
-import { readMissingTestContourJournalRecords } from "../infrastructure/persistence/test-contour-journal-source.mjs";
 
 export function createRuntimeOrchestrationComposition({
   config,
@@ -33,7 +30,6 @@ export function createRuntimeOrchestrationComposition({
     botMenu,
     globalWorkLogProjectRoots,
     journalDatabaseFile,
-    testContourJournalDatabaseFile,
   } = constants;
   const {
     hostState,
@@ -155,17 +151,6 @@ export function createRuntimeOrchestrationComposition({
     taskObserverLogger,
   } = lifecycle;
 
-  const testContourJournalSync = new TestContourJournalSyncService({
-    timers: runtimeTimers,
-    workLogUsageStore,
-    sourceDatabaseFile: testContourJournalDatabaseFile,
-    targetDatabaseFile: journalDatabaseFile,
-    projectionProjectRoots: globalWorkLogProjectRoots,
-    readRecords: readMissingTestContourJournalRecords,
-    sourceRuntimeAlive: () => testContourRuntimeAlive(),
-    enabled: config.components?.testContour === true
-      && process.env.AGENT_HUB_TEST_CONTOUR !== "1",
-  });
 
   const selectedTaskCandidates = () => {
     const candidates = hostState.clientTaskSelectionsSnapshot().map(([clientId, binding]) => {
@@ -191,7 +176,6 @@ export function createRuntimeOrchestrationComposition({
     observation: {
       ensureThreadNamed: provider.hubThreadNaming.recoverThreadNaming,
       dataDir: config.dataDir,
-      recordingContourRoot: config.testContourRecording?.root ?? null,
       claudeOutputPollIntervalMs,
       taskRuns,
       isStopping: () => hostState.stopping,
@@ -279,7 +263,6 @@ export function createRuntimeOrchestrationComposition({
     rateLimitTelemetry,
     usageSyncAuto,
     storageRetention,
-    testContourJournalSync,
     providerLogin,
   });
 

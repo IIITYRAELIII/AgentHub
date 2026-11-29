@@ -139,7 +139,7 @@ export class DesktopTaskService {
       && String(thread?.threadId ?? "") === String(entry.threadId ?? "")
     )) : null;
     if (binding?.detachedAtMs != null) {
-      throw new Error("Это исторический Thread тестового контура. Сначала создай новый Thread в этом Stream");
+      throw new Error("Этот Thread отсоединён. Сначала создай новый Thread в этом Stream");
     }
     const settings = entry.streamId ? this.streamSettings(entry.streamId) : null;
     const settingsProvider = String(settings?.provider ?? "").trim();
