@@ -2830,6 +2830,10 @@ export class LocalTaskSyncStore {
 
   async readHistoryPage(references, options = {}) {
     const { timing } = options;
+    const database = this.#database;
+    const localRevision = this.#revision;
+    const externalVersion = database?.prepare("PRAGMA data_version");
+    const versionBeforeRead = externalVersion?.get().data_version;
     const read = () => this.historyPage(references, options);
     const page = timing ? timing.sync("history-sqlite-page", read) : read();
     const candidates = page.items.filter(({ turn }) => (
@@ -2840,12 +2844,13 @@ export class LocalTaskSyncStore {
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
       this.#recoverTerminalCommandIdentities(candidates)
     )), { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:page-terminal-recovery" });
-    if (!timing) {
-      await repair();
-      return read();
-    }
-    await timing.measure("history-terminal-identity-repair", repair);
-    return timing.sync("history-sqlite-reread", read);
+    if (timing) await timing.measure("history-terminal-identity-repair", repair);
+    else await repair();
+    // The transaction revision covers this writer, and data_version covers
+    // commits by other connections while recovery was waiting or running.
+    if (this.#database === database && this.#revision === localRevision
+      && externalVersion.get().data_version === versionBeforeRead) return page;
+    return timing ? timing.sync("history-sqlite-reread", read) : read();
   }
 
   historyPage(references, {
