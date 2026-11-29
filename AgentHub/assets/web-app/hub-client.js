@@ -244,7 +244,8 @@ function retainReadMarker(map, key, value) {
   map.delete(key);
   map.set(key, value);
 }
-const { isUserRunningProjection, projectCanonicalMessages, prependOlderHistory, projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
+const { isUserRunningProjection, projectCanonicalMessages, prependOlderHistory, retainCompleteHistoryFinals,
+  projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
 const {
   activeRunSubmissionTiming,
   activeRunMessageReceipts,
@@ -3551,9 +3552,17 @@ function applyOpened(result, {
   } else if (selectTask && focusedHistoryWindowByTask.get(id)?.searchHit) {
     clearFocusedHistoryWindow(id);
   }
-  const newest = historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
+  const snapshotFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
+  const snapshotFinalIdentity = readMarker.finalIdentity(snapshotFinal);
+  const messages = historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
+  // A legacy row has no durable revision. Use the snapshot only if it
+  // identified the same final when both versions of the page were applied.
+  const newest = previousPage && !result.focusedTurn && history.transportTruncated === true
+    ? retainCompleteHistoryFinals(historyWindowByTask.get(id) ?? [], messages,
+      snapshotFinalIdentity && previousPage.snapshotFinalIdentity === snapshotFinalIdentity ? snapshotFinal : null)
+    : messages;
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
   if (retainsPinnedFocus && previousPage) {
     historyByTask.set(id, displayedHistory(id));
@@ -3562,6 +3571,7 @@ function applyOpened(result, {
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
+      snapshotFinalIdentity,
       reusable: previousPage?.reusable === true,
       ranges,
       total: history.total,

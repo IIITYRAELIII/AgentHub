@@ -19,6 +19,36 @@ function plain(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+test("a clipped refresh keeps the complete text of the same authoritative final", async () => {
+  const { retainCompleteHistoryFinals } = await projectionApi();
+  const complete = {
+    role: "agent", provider: "codex", threadId: "thread", turnId: "turn", itemId: "item",
+    projectionAuthority: "canonical", projectionState: "completed", terminalRevision: 7,
+    text: "Начало ответа. Полное окончание.", historyOrder: 2_001,
+  };
+  const suffix = "\n…[усечено по лимиту транспорта]";
+  const clipped = { ...complete, text: "Начало отв" + suffix, historyOrder: 3_001 };
+  assert.deepEqual(plain(retainCompleteHistoryFinals([complete], [clipped])), [
+    { ...clipped, text: complete.text },
+  ]);
+  for (const unrelated of [
+    { ...clipped, threadId: "other-thread" }, { ...clipped, itemId: "other-item" },
+    { ...clipped, terminalRevision: 8 }, { ...clipped, terminalRevisionMigrationGuard: "legacy-terminal-revision" },
+    { ...clipped, text: "Новое начало" + suffix }, { ...clipped, text: "Обычный короткий ответ" },
+    { ...clipped, kind: "subagent" }, { ...clipped, projectionState: "active" },
+  ]) {
+    assert.deepEqual(plain(retainCompleteHistoryFinals([complete], [unrelated])), [unrelated]);
+  }
+  assert.deepEqual(plain(retainCompleteHistoryFinals([{ ...clipped, text: "Начало ответа" + suffix }], [clipped])),
+    [clipped]);
+  const legacy = { ...complete, terminalRevision: 1, terminalRevisionMigrationGuard: "legacy-terminal-revision" };
+  const legacyClipped = { ...legacy, text: clipped.text };
+  const snapshotFinal = { provider: "codex", threadId: "thread", turnId: "turn", revision: 1 };
+  assert.deepEqual(plain(retainCompleteHistoryFinals([legacy], [legacyClipped], snapshotFinal)), [legacy]);
+  assert.deepEqual(plain(retainCompleteHistoryFinals([legacy], [legacyClipped], { ...snapshotFinal, revision: 2 })),
+    [legacyClipped]);
+});
+
 test("terminal client messages without provider item IDs remain distinct including interstream input", async () => {
   const projection = await projectionApi();
   const users = Array.from({ length: 6 }, (_, index) => ({

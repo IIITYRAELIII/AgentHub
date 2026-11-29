@@ -2,6 +2,7 @@
   "use strict";
 
   const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+  const HISTORY_TRUNCATION_SUFFIX = "\n…[усечено по лимиту транспорта]";
   const STATE_RANK = new Map([
     ["optimistic", 0],
     ["queued", 1],
@@ -101,6 +102,30 @@
 
   function isTerminal(value) {
     return TERMINAL_STATES.has(projectionState(value));
+  }
+
+  function historyFinalKey(message, legacyFinal) {
+    if (message.role !== "agent" || message.kind === "subagent" || !text(message.itemId)
+      || message.projectionAuthority !== "canonical" || message.projectionState !== "completed") return "";
+    const identity = providerEntityIdentity(message);
+    const revision = terminalRevision(message);
+    if (message.terminalRevisionMigrationGuard && (!legacyFinal || revision !== Number(legacyFinal.revision)
+      || providerTurnIdentity(message) !== providerTurnIdentity(legacyFinal))) return "";
+    return identity && revision ? `${identity}\0${revision}` : "";
+  }
+
+  function retainCompleteHistoryFinals(previous, incoming, legacyFinal) {
+    let previousByKey;
+    return incoming.map(message => {
+      if (typeof message.text !== "string" || !message.text.endsWith(HISTORY_TRUNCATION_SUFFIX)) return message;
+      const key = historyFinalKey(message, legacyFinal);
+      if (!key) return message;
+      previousByKey ??= new Map(previous.map(final => [historyFinalKey(final, legacyFinal), final]));
+      const complete = previousByKey.get(key)?.text;
+      const prefix = message.text.slice(0, -HISTORY_TRUNCATION_SUFFIX.length);
+      return prefix && typeof complete === "string" && complete.startsWith(prefix) && complete.length > prefix.length
+        && !complete.endsWith(HISTORY_TRUNCATION_SUFFIX) ? { ...message, text: complete } : message;
+    });
   }
 
   function authorityRank(value) {
@@ -259,6 +284,7 @@
     projectionState,
     providerTurnIdentity,
     reduceProjectionEntity,
+    retainCompleteHistoryFinals,
     submissionAliases,
   });
 })(globalThis);
