@@ -54,7 +54,6 @@ function scanRolloutInWorker(workerData, {
 }
 
 export function scanPricingUsageInWorker(transcriptPath, threadId, turnIds, recoverUsageIds, { signal } = {}) {
-  assertCodexRolloutReadAllowed("scanCodexTurnPricingMetadata");
   return scanRolloutInWorker({ mode: "pricing", transcriptPath, threadId, turnIds, recoverUsageIds }, { signal });
 }
 

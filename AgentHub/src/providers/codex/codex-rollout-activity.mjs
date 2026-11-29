@@ -2025,7 +2025,6 @@ function codexActivityReadKey(rolloutPath, {
 }
 
 export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineAt) {
-  assertCodexRolloutReadAllowed("readCodexAdmissionActivity");
   return readCodexAdmissionActivityInWorker(rolloutPath, `${codexActivityReadPathKey(rolloutPath)}\0${threadId}`, threadId, deadlineAt);
 }
 
