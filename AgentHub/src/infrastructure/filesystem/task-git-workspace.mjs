@@ -1673,7 +1673,7 @@ export class TaskGitWorkspaceService {
         } catch (error) {
           // Only the current dev owner can admit this capture as a Task conflict.
           if (error.code !== "RELEASE_NATIVE_MERGE_CONFLICT") throw error;
-          return { root: stageRoot };
+          return { root: stageRoot, record, proof };
         }
       });
       try {
@@ -4945,18 +4945,19 @@ export class TaskGitWorkspaceService {
           validateAbsorption();
           await this.#assertSelectedAbsorptionGit(nativeAbsorptionInput, snapshot.repositoryRoot, ownedLease);
         }
-        if (ordinaryTestStage?.composition) {
+        if (ordinaryTestStage?.record) {
           const prepared = ordinaryTestStage.record;
           if (dev.headCommit !== prepared.before || dev.mainCommit !== prepared.mainCommit
               || !samePath(dev.projectRoot, prepared.devRoot)) throw staleOrdinaryTestStage;
           record = { ...prepared };
-          await this.#assertOrdinaryTestStage(record, ordinaryTestStage);
+          if (ordinaryTestStage.composition) await this.#assertOrdinaryTestStage(record, ordinaryTestStage);
         } else {
           record = await this.#prepareNativeIntegrationRecord(snapshot, dev, { lease: ownedLease, operationId,
             nativeAbsorptionInput, nativeAbsorptionHistory, expectedTaskRevision, initialNativeTest });
-          if (ordinaryTestStage && !samePath(ordinaryTestStage.root, this.#nativeIntegrationStaging(record).root)) {
-            throw staleOrdinaryTestStage;
-          }
+        }
+        if (ordinaryTestStage && !ordinaryTestStage.composition
+            && !samePath(ordinaryTestStage.root, this.#nativeIntegrationStaging(record).root)) {
+          throw staleOrdinaryTestStage;
         }
         await mkdir(path.dirname(file), { recursive: true });
         if (detached) await this.#replaceNativeIntegrationRecord(file, { ...record, detachedOrdinaryTest: true });

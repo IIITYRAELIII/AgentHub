@@ -129,6 +129,12 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   await writeFile(path.join(a.root, "app.txt"), "A\n");
   await f.status(a.task.id, "testing", "test-a");
   const devBefore = await git(f.primary, "rev-parse", "dev");
+  const readPublication = f.taskGitWorkspaces.readPublication;
+  let publicationReads = 0;
+  f.taskGitWorkspaces.readPublication = (...args) => {
+    publicationReads += 1;
+    return readPublication(...args);
+  };
   let conflictRoot;
   await writeFile(path.join(b.root, "app.txt"), "B\n");
   await assert.rejects(f.status(b.task.id, "testing", "test-b"), (error) => {
@@ -143,6 +149,7 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(f.taskBoard.task(b.task.id).workflowStatus, "new");
   assert.equal(await git(f.primary, "status", "--porcelain"), "");
   assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
+  assert.equal(publicationReads, 2, "read authority at preparation and recheck it under the dev lease");
   assert.equal(await git(conflictRoot, "rev-parse", "MERGE_HEAD"), await git(b.root, "rev-parse", "HEAD"));
   assert.equal(f.timings.find(event => event.operationId === "test-b" && event.stage === "workflow" && event.phase === "end").outcome, "error");
 });
