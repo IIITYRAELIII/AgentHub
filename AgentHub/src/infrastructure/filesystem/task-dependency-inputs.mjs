@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, linkSync, lstatSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -12,6 +12,8 @@ const MAX_RECOVERY_PROOF_BYTES = 64 * 1024 * 1024;
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const physical = stat => ({ dev: String(stat.dev), ino: String(stat.ino), birthtimeMs: stat.birthtimeMs });
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const unchangedFile = (before, after) => after?.isFile() && same(physical(before), physical(after))
+  && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 const samePath = (left, right) => left !== null && path.relative(left, right) === "";
 const missing = async file => lstat(file).then(() => false, e => { if (e.code === "ENOENT") return true; throw e; });
 const fail = message => Object.assign(new Error(message), { code: "TASK_DEPENDENCY_INPUT_UNPROVEN" });
@@ -34,8 +36,7 @@ async function readRecoveryEvidence(file, maxBytes) {
   }
   const handle = await open(file, "r");
   try {
-    const unchanged = stat => same(physical(entry), physical(stat)) && stat.size === entry.size
-      && stat.mtimeMs === entry.mtimeMs && stat.ctimeMs === entry.ctimeMs;
+    const unchanged = stat => unchangedFile(entry, stat);
     if (!unchanged(await handle.stat())) throw fail("Retained dependency evidence changed before read");
     const bytes = Buffer.alloc(entry.size);
     let offset = 0;
@@ -47,7 +48,7 @@ async function readRecoveryEvidence(file, maxBytes) {
     if (offset !== bytes.length || !unchanged(await handle.stat()) || !unchanged(await lstat(file))) {
       throw fail("Retained dependency evidence changed during read");
     }
-    return { bytes, entry };
+    return { file, bytes, entry };
   } finally { await handle.close(); }
 }
 
@@ -57,9 +58,20 @@ async function publishRecoveredInput(file, bytes, assertCurrent) {
   const staged = path.join(stage, "input.json");
   try {
     await exclusive(staged, bytes);
-    await assertCurrent();
-    // Publish the flushed bytes in one no-replace operation.
-    await link(staged, file);
+    const stagedEntry = await lstat(staged);
+    const { directories, files, signal } = await assertCurrent();
+    signal.throwIfAborted();
+    // Keep the final observations and the no-replace link in one callback.
+    // Cooperative writers are already fenced by the Task and shared leases.
+    for (const [dir, identity] of directories) {
+      const entry = lstatSync(dir, { throwIfNoEntry: false });
+      if (!entry?.isDirectory() || !same(identity, physical(entry))) throw fail("Recovery directory changed at publication");
+    }
+    for (const [name, expected] of [...files, [staged, stagedEntry]]) {
+      const entry = lstatSync(name, { throwIfNoEntry: false });
+      if (expected ? !unchangedFile(expected, entry) : entry) throw fail("Recovery evidence changed at publication");
+    }
+    linkSync(staged, file);
   } finally {
     await rm(staged, { force: true });
     await rmdir(stage);
@@ -87,7 +99,8 @@ async function retainedInputEvidence(root, { fingerprint, manifestContent, lockf
   }
   const installed = { fingerprint, root: rootIdentity, modules: modulesIdentity, manifestSha256: digest(manifestContent),
     lockSha256: digest(lockfileContent), markerSha256: recovery.markerSha256, recoveredFrom: { requestId, argumentsHash } };
-  return { installed, marker: JSON.parse(marker.bytes) };
+  return { installed, marker: JSON.parse(marker.bytes),
+    files: [intent, manifest, lock, marker].map(({ file, entry }) => [file, entry]) };
 }
 
 function containedBy(root, file) {
@@ -367,10 +380,12 @@ export async function reuseTaskDependencyInputs({ packageRoot, fingerprint, mani
           if (!same(content, currentContent)) throw fail("Retained dependency input changed before publication");
           // Bind the graph reader's lock and manifest bytes to the proof that
           // is about to be published under the same owner.
-          await recovery.verifyInstallation(root, evidence.marker, sharedLease, content);
+          const graphFiles = await recovery.verifyInstallation(root, evidence.marker, sharedLease, content);
           const current = await retainedInputEvidence(root, { fingerprint, manifestContent, lockfileContent, recovery });
           if (!same(observed, current.installed)) throw fail("Retained dependency input identity changed");
           await assertCurrent();
+          return { directories: [[root, observed.root], [modules, observed.modules]],
+            files: [...evidence.files, ...graphFiles], signal: recoverySignal };
         };
         const bytes = JSON.stringify({ ...observed, content });
         await publishRecoveredInput(path.join(input, "input.json"), bytes, recheck);

@@ -212,6 +212,29 @@ test("a stopped Claim's exact owner seals and reuses its retained input without 
   await assert.rejects(access(proofFile), { code: "ENOENT" });
   await writeFile(packageManifest, JSON.stringify(dependencyPackage));
 
+  for (const [name, file, drift] of [
+    ["lock", nestedLock, Buffer.from("different lock after the final graph")],
+    ["manifest", packageManifest, Buffer.from(changedManifest)],
+  ]) {
+    const originalBytes = await readFile(file);
+    let completedGraphs = 0;
+    const requestId = `post-graph-${name}`;
+    await assert.rejects(withTaskOperationTiming({
+      operationId: requestId, taskId: f.prior.id,
+      record: event => {
+        if (event.stage === "dependency-full-proof" && event.phase === "end" && event.outcome === "ok"
+            && ++completedGraphs === 2) {
+          chmodSync(file, 0o644);
+          writeFileSync(file, drift);
+        }
+      },
+    }, () => recover({ ...request, request_id: requestId })), /evidence changed at publication/u);
+    assert.equal(completedGraphs, 2);
+    assert.deepEqual(await readFile(file), drift);
+    await assert.rejects(access(proofFile), { code: "ENOENT" });
+    await writeFile(file, originalBytes);
+  }
+
   const backup = retained.root + "-pre-stop";
   const stoppedAt = originalAfterStop.taskExecution.cancellation.stoppedAtMs;
   await rename(retained.root, backup);

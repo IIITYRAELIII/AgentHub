@@ -718,14 +718,16 @@ async function installedLockHash(packageRoot, limits, fileSystem) {
 }
 
 async function verifyRetainedInstallation(root, marker, { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease, content }) {
+  const modules = path.join(root, "node_modules");
+  const failurePath = path.join(modules, FAILURE_MARKER_NAME);
   if (marker.sharedStorage || marker.policy !== INSTALL_POLICY || marker.lockfileSha256 !== fingerprint
       || !/^[a-f0-9]{64}$/u.test(marker.installedLockSha256 ?? "")
-      || await optionalLstat(path.join(root, "node_modules", FAILURE_MARKER_NAME))
+      || await optionalLstat(failurePath)
       || marker.installedLockSha256 !== await installedLockHash(root, limits, fileSystem)) {
     throw new Error("Retained npm installation evidence differs");
   }
   const files = content && new Map(content.files.map(file => [file.path, file]));
-  const modules = path.join(root, "node_modules");
+  const attestedFiles = [[failurePath, null]];
   const attestFile = files && ((file, entry, bytes) => {
     const relative = path.relative(modules, file).split(path.sep).join("/");
     const inventoried = files.get(relative);
@@ -736,6 +738,7 @@ async function verifyRetainedInstallation(root, marker, { fingerprint, expectedP
         || (relative === ".package-lock.json" && digest !== marker.installedLockSha256)) {
       throw new Error("Retained npm graph evidence differs from the dependency inventory");
     }
+    attestedFiles.push([file, entry]);
   });
   const validation = await validateInstalledState({ projectRoot: root, packageRoot: root, resolvedPackageRoot: root,
     expectedPackages, rootOptionalPackages, limits, fileSystem, attestFile });
@@ -743,6 +746,7 @@ async function verifyRetainedInstallation(root, marker, { fingerprint, expectedP
   if (!validation.valid || marker.installedStateSha256 !== validation.fingerprint) {
     throw new Error("Retained npm package graph differs from its success marker");
   }
+  return attestedFiles;
 }
 
 async function hasProjectNpmConfiguration(packageRoot, projectRoot) {
