@@ -3916,7 +3916,7 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
-      const historyRead = { id, controller: new AbortController() };
+      const historyRead = { id, identity, controller: new AbortController() };
       coldSelectionRead = historyRead;
       syncHistoryPagination(id);
       replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
@@ -6563,7 +6563,11 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot, snapshotT
       const completedTurnId = completionCatchUpTurnId(previousTask, currentTask);
       if (completedTurnId) historyCatchUpTurnIds.set(id, completedTurnId);
     }
-    const historyMissing = Boolean(previousTask) && !historyPageByTask.has(id);
+    // The selected cold read already owns the missing page for this binding.
+    // A real binding or answer transition still follows its independent wake.
+    const firstPagePending = coldSelectionRead?.id === id
+      && sameIdentity(coldSelectionRead.identity, currentTask);
+    const historyMissing = Boolean(previousTask) && !historyPageByTask.has(id) && !firstPagePending;
     const externalLive = currentTask.running && !["hub", "telegram"].includes(String(
       currentTask.run?.executionOwner ?? currentTask.executionOwner ?? "",
     ));

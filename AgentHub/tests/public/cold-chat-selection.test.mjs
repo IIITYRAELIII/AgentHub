@@ -13,6 +13,7 @@ test("a cold Stream opens its shell while selection and history responses are he
   const released = Promise.withResolvers();
   const dispatched = Promise.withResolvers();
   const requests = new Map();
+  const historyRequests = [];
   const traceEvents = [];
   try {
     page.on("request", request => {
@@ -24,7 +25,10 @@ test("a cold Stream opens its shell while selection and history responses are he
     await page.route(url => url.pathname === "/api/control", async route => {
       const { action, params, clientHttpRequestId } = route.request().postDataJSON();
       if (params.streamId !== "stream-b" || !["select-task", "task-history"].includes(action)) return route.fallback();
-      requests.set(action, { traceId: params.clientTraceId, clientHttpRequestId, url: route.request().url() });
+      if (action === "task-history") historyRequests.push(params);
+      if (!requests.has(action)) requests.set(action, {
+        traceId: params.clientTraceId, clientHttpRequestId, url: route.request().url(),
+      });
       if (requests.size === 2) dispatched.resolve();
       await released.promise;
       await route.fulfill({
@@ -49,6 +53,20 @@ test("a cold Stream opens its shell while selection and history responses are he
     assert.equal(selection.traceId, requests.get("task-history").traceId);
     assert.ok(selection.clientHttpRequestId);
     assert.equal(new URL(selection.url).searchParams.get("controlTrace"), selection.clientHttpRequestId);
+    const refreshWhileCold = async (version, completed = false) => {
+      const snapshotReply = page.waitForResponse(response => new URL(response.url()).pathname === "/api/snapshot",
+        { timeout: 7000 });
+      await page.evaluate(({ version, completed }) => {
+        const fixture = window.__agentHubFixture;
+        const tasks = completed ? fixture.snapshot.tasks.map(task => task.streamId === "stream-b"
+          ? { ...task, lastAnswerTurnId: "late-final-b", lastAnswerAt: "2026-11-29T20:00:00.000Z" }
+          : task) : fixture.snapshot.tasks;
+        fixture.snapshot = { ...fixture.snapshot, version, tasks };
+        window.emit("connection:retry", {});
+      }, { version, completed });
+      assert.equal((await (await snapshotReply).json()).version, version);
+    };
+    await refreshWhileCold("snapshot-during-cold-selection");
     await page.evaluate(async () => {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const trace = window.AgentHubCommandTrace;
@@ -60,10 +78,20 @@ test("a cold Stream opens its shell while selection and history responses are he
     });
     assert.ok(traceEvents.some(event => event.commandId === selection.traceId
       && event.metadata?.action === "stream-shell-paint" && event.outcome === "succeeded"));
+    assert.equal(historyRequests.length, 1, "the unchanged snapshot must not dispatch a second cold page");
+    const notificationRead = page.waitForRequest(request => {
+      if (new URL(request.url()).pathname !== "/api/control") return false;
+      const body = request.postDataJSON();
+      return body?.action === "task-history" && body.params?.streamId === "stream-b"
+        && body.params.coldHistory !== true;
+    }, { timeout: 7000 });
+    await refreshWhileCold("answer-completed-during-cold-selection", true);
+    await notificationRead;
     const abortedHistory = page.waitForEvent("requestfailed", {
       predicate: request => request.url().includes("/api/control")
         && request.postDataJSON()?.action === "task-history"
-        && request.postDataJSON()?.params.streamId === "stream-b",
+        && request.postDataJSON()?.params.streamId === "stream-b"
+        && request.postDataJSON()?.params.coldHistory === true,
       timeout: 3000,
     });
     await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
