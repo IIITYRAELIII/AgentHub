@@ -338,7 +338,9 @@ export class TurnEndDeliveryService {
     const legacy = this.legacy.values().filter(item => item.clientUserMessageId);
     const committed = new Set((await this.terminalCommits.committedProjectionKeys(legacy)).map(turnEndKey));
     await this.#migrateLegacyProjections(legacy.filter(item => !committed.has(turnEndKey(item))), { required: true });
-    return this.terminalCommits.reconcileStartupCommands();
+    return this.terminalCommits.reconcileStartupCommands({
+      activeRun: identity => (this.taskRuns?.values?.() ?? []).some(run => turnEndKey(run) === turnEndKey(identity)),
+    });
   }
 
   async deliverOutbox(item, { waitForProjection = null, projectionOnly = false, startupTraceId = null } = {}) {

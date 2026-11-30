@@ -1316,6 +1316,50 @@ export class MessageCommandLedgerStore {
     };
   }
 
+  acceptedTerminalCommands(identity = null) {
+    const rows = identity
+      ? this.#database.prepare(`
+        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding, occupancy_key
+        FROM message_commands
+        WHERE state = 'started'
+          AND (CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.turnId') END = ?
+            OR CASE WHEN json_valid(receipt_json) THEN json_extract(receipt_json, '$.result.turnId') END = ?)
+      `).all(identity.turnId, identity.turnId)
+      : this.#database.prepare(`
+        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding, occupancy_key
+        FROM message_commands WHERE state = 'started'
+      `).all();
+    return rows.flatMap(row => {
+      const receipt = parseJson(row.receipt_json);
+      if (receipt?.clientUserMessageId && receipt.clientUserMessageId !== row.client_user_message_id) return [];
+      const result = parseJson(row.result_json);
+      const accepted = [result, receipt?.result].filter(candidate => candidate?.providerAccepted === true);
+      const evidence = accepted[0];
+      if (!evidence || accepted.some(other => other.steered === true
+        || !other.provider || !other.threadId || !other.turnId || other.provider !== evidence.provider
+        || other.threadId !== evidence.threadId || other.turnId !== evidence.turnId
+        || (other.runId && evidence.runId && other.runId !== evidence.runId))) return [];
+      if (identity && (evidence.provider !== identity.provider || evidence.threadId !== identity.threadId
+        || evidence.turnId !== identity.turnId)) return [];
+      const occupancy = taskOccupancyIdentity({ ...evidence,
+        streamId: result?.streamId ?? receipt?.streamId, projectRoot: result?.projectRoot ?? receipt?.projectRoot });
+      const exactReceipt = accepted.length === 2 && receipt.clientUserMessageId === row.client_user_message_id
+        && evidence.runId && evidence.runId === receipt.result.runId
+        && row.occupancy_binding === "exact" && occupancy?.key === row.occupancy_key;
+      return [{
+        clientUserMessageId: row.client_user_message_id,
+        revision: row.revision,
+        exactReceipt: Boolean(exactReceipt),
+        provider: evidence.provider,
+        threadId: evidence.threadId,
+        turnId: evidence.turnId,
+        runId: evidence.runId ?? null,
+        providerAcceptedAt: Object.hasOwn(evidence, "providerAcceptedAt")
+          ? evidence.providerAcceptedAt : evidence.deliveredAt ?? null,
+      }];
+    });
+  }
+
   get(id) {
     return recordFromRow(this.#database.prepare(`
       SELECT * FROM message_commands WHERE client_user_message_id = ?

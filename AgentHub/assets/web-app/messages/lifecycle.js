@@ -1130,6 +1130,9 @@ function receiptDeliveryState(receipt) {
   return null;
 }
 
+const commandCapacityCode = "MESSAGE_COMMAND_CAPACITY_EXHAUSTED";
+const commandCapacityMessage = "Очередь сообщений Agent Hub заполнена. Сообщение не принято.";
+
 function messageReceiptProjection(receipt, { deliveryState = receiptDeliveryState(receipt) } = {}) {
   const submittedAt = receipt?.submittedAt ?? receipt?.createdAt ?? null;
   const startedAt = receipt?.startedAt ?? receipt?.deliveredAt ?? null;
@@ -1145,6 +1148,10 @@ function messageReceiptProjection(receipt, { deliveryState = receiptDeliveryStat
     failed: `Ошибка ${receipt?.provider === "codex" ? "Codex" : receipt?.provider === "claude" ? "Claude" : "провайдера"}. Проверь соединение и подробности ответа; повторная отправка — через поле ввода`,
     completed: "Ход завершён", cancelled: "Ход остановлен", unconfirmed: "Исход неизвестен",
   };
+  if (deliveryState === "failed" && receipt?.providerAccepted !== true
+    && (receipt?.errorCode ?? receipt?.code) === commandCapacityCode) {
+    labels.failed = commandCapacityMessage;
+  }
   if (["queued", "deferred"].includes(deliveryState)
     && String(receipt?.reason ?? receipt?.conflictKind ?? "").trim() === "runtime-restart") {
     labels[deliveryState] = "В очереди · Ожидает перезапуска Hub";
@@ -1716,6 +1723,7 @@ function httpControlError(status, payload = {}) {
   const responseStatus = Number(status) || 0;
   const payloadError = String(payload?.error ?? "").trim();
   const error = new Error(payloadError || `Agent Hub: HTTP ${responseStatus}`);
+  if (payload?.errorCode === commandCapacityCode) error.code = commandCapacityCode;
   if ([502, 503, 504].includes(responseStatus) && !payloadError) {
     error.code = "AGENT_HUB_HTTP_GATEWAY";
     return markConnectionFailure(error);
@@ -1788,6 +1796,7 @@ async function stopTaskControls({ cancel, pause, queued = [] }) {
 
 function hubErrorMessage(error) {
   const message = String(error?.message ?? error ?? "Неизвестная ошибка").trim();
+  if (error?.code === commandCapacityCode) return commandCapacityMessage;
   if (String(error?.code ?? "").trim().toUpperCase() === "AGENT_HUB_CONTROL_TIMEOUT") {
     return "Agent Hub не подтвердил приём вовремя. Статус сообщения уточняется.";
   }

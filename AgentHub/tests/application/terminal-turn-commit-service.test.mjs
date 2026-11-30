@@ -582,3 +582,103 @@ test("terminal commit drops conflicting top-level and root interstream identity"
   assert.equal(stored.payload.history.messageOrigin, undefined);
   assert.equal(stored.payload.history.userMessages[0].clientUserMessageId, undefined);
 });
+
+test("terminal acceptance repairs one started command and sparse revisions retain its start", async t => {
+  const { RuntimeStateStore } = await import("../../src/infrastructure/persistence/runtime-state-store.mjs");
+  const { messageCommandFixture } = await import("../fixtures/message-command-ledger.mjs");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-capacity-"));
+  const commands = new RuntimeStateStore({ dataDir, messageCommandOptions: { maxActiveCommands: 1 } });
+  t.after(async () => { await commands.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "turn-exact" };
+  const id = "accepted-command";
+  const first = messageCommandFixture({ clientUserMessageId: id });
+  await commands.saveDeferredIntake({ ...first, destination: "queued" });
+  await commands.transitionMessageCommand({ clientUserMessageId: id, state: "started",
+    result: { ...identity, providerAccepted: true, runId: "run-exact", providerAcceptedAt: null } });
+  const next = messageCommandFixture({ clientUserMessageId: "another-command", fingerprint: "next-fingerprint" });
+  assert.throws(() => commands.saveDeferredIntake({ ...next, destination: "queued" }),
+    { code: "MESSAGE_COMMAND_CAPACITY_EXHAUSTED" });
+
+  const previousWriter = new TerminalTurnCommitService({ store });
+  const completion = { ...identity, status: "completed", finalAnswer: "first" };
+  const providerStart = { state: "observed", turnId: identity.turnId, clientUserMessageId: id };
+  await previousWriter.commit(completion, { run: { ...identity, id: "run-exact", providerStart } });
+  const sparse = await previousWriter.commit({ ...completion, finalAnswer: "corrected" });
+  assert.equal(sparse.terminal.terminalRevision, 2);
+  assert.deepEqual(sparse.terminal.payload.history.providerStart, providerStart);
+  assert.equal(sparse.outbox.channels.command.clientUserMessageId, id);
+  const service = new TerminalTurnCommitService({ store, messageCommands: commands });
+  await service.reconcileStartupCommands();
+  const after = commands.messageCommand(id);
+  assert.equal(after.state, "completed");
+  assert.equal(after.result.terminalRevision, 2);
+  assert.equal(after.result.providerAccepted, true);
+  assert.equal(after.result.providerAcceptedAt, null);
+  assert.deepEqual(await service.reconcileStartupCommands(), { reconciled: 0 });
+  assert.equal(commands.messageCommand(id).revision, after.revision);
+  assert.equal((await commands.saveDeferredIntake({ ...next, destination: "queued" })).duplicate, false);
+  assert.equal((await commands.saveDeferredIntake({ ...first, destination: "queued" })).duplicate, true);
+  assert.equal(commands.messageCommand(id).state, "completed");
+  await service.commit({ ...completion, finalAnswer: "another correction" });
+  const corrected = commands.messageCommand(id);
+  assert.equal(corrected.result.terminalRevision, 3);
+  assert.equal(corrected.result.providerAccepted, true);
+  assert.equal(corrected.result.providerAcceptedAt, null);
+});
+
+test("legacy recovery matches a unique accepted binding and preserves ambiguous or foreign commands", async t => {
+  const { RuntimeStateStore, runtimeDatabasePath } = await import("../../src/infrastructure/persistence/runtime-state-store.mjs");
+  const { messageCommandFixture } = await import("../fixtures/message-command-ledger.mjs");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-recover-"));
+  const commands = new RuntimeStateStore({ dataDir });
+  t.after(async () => { await commands.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const record = async (id, threadId, turnId, { accepted = true, exactReceipt = false, steered = false } = {}) => {
+    const result = { provider: "codex", threadId, turnId, providerAccepted: accepted,
+      runId: "run-" + id, streamId: "stream-1", steered };
+    const input = messageCommandFixture({ clientUserMessageId: id, itemId: id,
+      item: { threadId, streamId: result.streamId }, receipt: { streamId: result.streamId,
+        ...(exactReceipt ? { result } : {}) } });
+    await commands.saveDeferredIntake({ ...input, destination: "queued" });
+    await commands.transitionMessageCommand({ clientUserMessageId: id, state: "started", result });
+  };
+  await record("unique", "thread-1", "same-turn", { exactReceipt: true });
+  await record("other-thread", "thread-2", "same-turn", { exactReceipt: true });
+  await record("unique-no-proof", "thread-1", "same-turn", { accepted: false });
+  await record("ambiguous-a", "thread-1", "ambiguous", { exactReceipt: true });
+  await record("ambiguous-b", "thread-1", "ambiguous", { exactReceipt: true });
+  await record("no-receipt", "thread-1", "empty");
+  await record("steered", "thread-1", "empty", { exactReceipt: true, steered: true });
+  await record("previous-exact", "thread-1", "sparse");
+  await record("wrong-command", "thread-1", "conflict", { exactReceipt: true });
+  const identity = { provider: "codex", threadId: "thread-1" };
+  for (const turnId of ["same-turn", "ambiguous", "empty", "sparse", "conflict"]) {
+    const previousId = turnId === "sparse" ? "previous-exact" : turnId === "conflict" ? "another-id" : null;
+    await store.commit({ ...identity, turnId, status: "completed", finalAnswer: "previous",
+      ...(previousId ? { payload: { history: { ...identity, turnId, id: "run-" + previousId,
+        providerStart: { state: "observed", turnId, clientUserMessageId: previousId } } } } : {}) });
+    await store.commit({ ...identity, turnId, status: "completed", finalAnswer: "current" });
+  }
+  const database = new DatabaseSync(runtimeDatabasePath(dataDir));
+  try {
+    database.exec("UPDATE provider_turn_terminal_outbox SET payload_json = '' WHERE terminal_revision = 1 AND turn_id IN ('same-turn', 'empty')");
+    database.exec("UPDATE provider_turn_terminals SET payload_json = json_remove(payload_json, '$.history', '$.commandIdentityConflicted') WHERE terminal_revision = 2 AND turn_id IN ('sparse', 'conflict')");
+    database.exec("UPDATE provider_turn_terminal_outbox SET command_state = 'not-required', command_client_user_message_id = NULL WHERE terminal_revision = 2");
+  } finally { database.close(); }
+  const service = new TerminalTurnCommitService({ store, messageCommands: commands });
+  assert.deepEqual(await service.reconcileStartupCommands({ activeRun: command => command.turnId === "sparse" }),
+    { reconciled: 1 });
+  assert.equal(commands.messageCommand("previous-exact").state, "started");
+  assert.deepEqual(await service.reconcileStartupCommands(), { reconciled: 1 });
+  for (const id of ["unique", "previous-exact"]) {
+    assert.equal(commands.messageCommand(id).state, "completed", id);
+    assert.equal(commands.messageCommand(id).result.terminalRevision, 2, id);
+  }
+  for (const id of ["other-thread", "unique-no-proof", "ambiguous-a", "ambiguous-b", "no-receipt", "steered", "wrong-command"]) {
+    assert.equal(commands.messageCommand(id).state, "started", id);
+  }
+  assert.equal((await store.readRevision({ ...identity, turnId: "same-turn" })).commandAcknowledged, true);
+  assert.equal((await store.readRevision({ ...identity, turnId: "ambiguous" })).commandAcknowledged, false);
+  assert.deepEqual(await service.reconcileStartupCommands(), { reconciled: 0 });
+});

@@ -1422,8 +1422,9 @@ export class MiniAppServer {
       } catch (error) {
         const statusCode = Number(error?.statusCode) === 409 ? 409 : 400;
         if (statusCode !== 409) this.#reportUnexpected(error, "control");
-        json(response, statusCode, { ok: false, error: String(error?.message ?? error) }, method,
-          { timing, headers: traceHeaders });
+        json(response, statusCode, { ok: false, error: String(error?.message ?? error),
+          ...(error?.code === "MESSAGE_COMMAND_CAPACITY_EXHAUSTED" ? { errorCode: error.code } : {}),
+        }, method, { timing, headers: traceHeaders });
       }
       return;
     }

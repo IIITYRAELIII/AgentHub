@@ -30,3 +30,25 @@ export function providerRunTerminalIdentity(run) {
 export function providerRunTerminalStatusSupported(value) {
   return TERMINAL_STATUSES.has(String(value ?? "").trim().toLowerCase());
 }
+
+export function terminalMessageCommandEvidence(payload, terminal) {
+  const cleanId = value => typeof value === "string" && value.trim().length <= 200 && !value.includes("\0")
+    ? value.trim() : "";
+  const history = payload?.history;
+  const completion = payload?.completion;
+  const start = history?.providerStart;
+  const exactStart = start && history.provider === terminal.provider && history.threadId === terminal.threadId
+    && history.turnId === terminal.turnId && start.turnId === terminal.turnId
+    && ["observed", "accepted-awaiting-first-event"].includes(start.state);
+  const explicitIds = [history?.clientUserMessageId, completion?.clientUserMessageId];
+  const values = [...explicitIds, ...(exactStart ? [start.clientUserMessageId] : [])];
+  const ids = new Set(values.filter(value => value != null && value !== "").map(cleanId));
+  const conflicted = payload?.commandIdentityConflicted === true || history?.commandIdentityConflicted === true
+    || ids.has("") || ids.size > 1 || Boolean(start?.clientUserMessageId && !exactStart);
+  return {
+    id: !conflicted ? [...ids][0] ?? "" : "",
+    conflicted,
+    start: exactStart && !conflicted ? start : null,
+    explicit: explicitIds.some(cleanId),
+  };
+}

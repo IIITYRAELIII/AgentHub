@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 
 import { readJsonWithBackup } from "./state-store.mjs";
+import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import {
   MessageCommandLedgerStore,
   overlayMessageCommandLedgerSync,
@@ -281,6 +282,7 @@ async function archiveLegacyFiles(dataDir, files, label) {
 export class RuntimeStateStore {
   #database;
   #messageCommands;
+  #snapshotWrites = new AsyncSqliteMutationQueue();
   #scopedDeferredRuns = new WeakSet();
   #messageCommandExpiry = null;
   #writer;
@@ -354,9 +356,14 @@ export class RuntimeStateStore {
   }
 
   save(value) {
-    this.#messageCommands.projectSnapshot(value);
-    const compacted = this.#messageCommands.withoutOwnedProjections(value);
-    return this.#writer.request("save-state", { content: JSON.stringify(compacted) });
+    let content;
+    return this.#snapshotWrites.run(() => {
+      if (content === undefined) {
+        this.#messageCommands.projectSnapshot(value);
+        content = JSON.stringify(this.#messageCommands.withoutOwnedProjections(value));
+      }
+      return this.#writer.request("save-state", { content });
+    }, { timeoutMs: 5_000 });
   }
 
   saveDeferredIntake({ item, destination = "pending", receipt = null }) {
@@ -491,8 +498,13 @@ export class RuntimeStateStore {
     return this.#messageCommands.get(clientUserMessageId);
   }
 
+  acceptedTerminalCommands(identity) {
+    return this.#messageCommands.acceptedTerminalCommands(identity);
+  }
+
   async close() {
     try {
+      await this.#snapshotWrites.idle();
       await this.#writer?.close();
     } finally {
       this.#writer = null;
