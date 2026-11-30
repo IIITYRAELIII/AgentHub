@@ -789,6 +789,35 @@ export class ProviderTurnTerminalStore {
     });
   }
 
+  withCurrentCommandRevision(value, commandId, operation) {
+    const key = identity(value);
+    return this.#enqueue(async () => {
+      const database = this.#database();
+      try {
+        // The ledger uses a separate SQLite file. Hold the terminal writer
+        // through its command CAS so a new revision cannot invalidate the proof.
+        database.exec("BEGIN IMMEDIATE");
+        const row = database.prepare(`
+          SELECT terminal.terminal_revision AS revision, outbox.command_client_user_message_id AS command_id
+          FROM provider_turn_terminals AS terminal
+          LEFT JOIN provider_turn_terminal_outbox AS outbox
+            ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
+            AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
+          WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
+        `).get(key.provider, key.threadId, key.turnId);
+        const current = row?.revision === value.terminalRevision && (!row.command_id || row.command_id === commandId);
+        const outcome = current ? await operation() : null;
+        database.exec("COMMIT");
+        return outcome;
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
+      } finally {
+        database.close();
+      }
+    }, commandId);
+  }
+
   commandRecoveryEvidence(value, terminalRevision) {
     const key = identity(value);
     return this.#enqueue(() => {
@@ -892,7 +921,7 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  startupPendingCommands() {
+  startupPendingCommands({ after = null } = {}) {
     return this.#enqueue(() => {
       const database = this.#database();
       try {
@@ -900,9 +929,10 @@ export class ProviderTurnTerminalStore {
           SELECT outbox.* FROM provider_turn_terminal_outbox AS outbox
           JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
           WHERE command_state = 'intent'
+            ${after ? "AND (outbox.provider, outbox.thread_id, outbox.turn_id) > (?, ?, ?)" : ""}
           ORDER BY provider, thread_id, turn_id, terminal_revision
           LIMIT 100
-        `).all().map(outboxRow);
+        `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
       } finally {
         database.close();
       }

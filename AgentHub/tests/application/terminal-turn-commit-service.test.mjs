@@ -682,3 +682,50 @@ test("legacy recovery matches a unique accepted binding and preserves ambiguous 
   assert.equal((await store.readRevision({ ...identity, turnId: "ambiguous" })).commandAcknowledged, false);
   assert.deepEqual(await service.reconcileStartupCommands(), { reconciled: 0 });
 });
+
+test("startup skips active intents, inconsistent receipt occupancy and an intervening terminal revision", async t => {
+  const { RuntimeStateStore } = await import("../../src/infrastructure/persistence/runtime-state-store.mjs");
+  const { messageCommandFixture } = await import("../fixtures/message-command-ledger.mjs");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-fence-"));
+  const commands = new RuntimeStateStore({ dataDir });
+  t.after(async () => { await commands.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const writer = new TerminalTurnCommitService({ store });
+  const add = async (label, { withIntent = false, foreignReceipt = false } = {}) => {
+    const id = "command-" + label;
+    const completion = { provider: "codex", threadId: "thread-1", turnId: label, status: "completed", finalAnswer: label };
+    const result = { ...completion, streamId: "stream-1", providerAccepted: true, runId: "run-" + label };
+    const receiptResult = foreignReceipt ? { ...result, streamId: "stream-other" } : result;
+    const input = messageCommandFixture({ clientUserMessageId: id, itemId: id, item: { streamId: "stream-1" },
+      receipt: { streamId: receiptResult.streamId, result: receiptResult } });
+    await commands.saveDeferredIntake({ ...input, destination: "queued" });
+    await commands.transitionMessageCommand({ clientUserMessageId: id, state: "started", result });
+    await writer.commit(completion, withIntent ? { run: { ...completion, id: result.runId,
+      providerStart: { state: "observed", turnId: label, clientUserMessageId: id } } } : {});
+    return completion;
+  };
+  const active = await add("a-active", { withIntent: true });
+  await add("b-healthy", { withIntent: true });
+  await add("c-foreign", { foreignReceipt: true });
+  const late = await add("d-late");
+  const readRevision = store.readRevision.bind(store);
+  let correction;
+  store.readRevision = async (identity, options) => {
+    const snapshot = await readRevision(identity, options);
+    if (!correction && identity.turnId === late.turnId) {
+      correction = await store.commit({ ...late, status: "failed", finalAnswer: "corrected",
+        payload: { completion: { clientUserMessageId: "another-command" } } });
+    }
+    return snapshot;
+  };
+  const terminal = new TerminalTurnCommitService({ store, messageCommands: commands });
+  const report = await terminal.reconcileStartupCommands({ activeRun: key => key.turnId === active.turnId });
+  assert.deepEqual(report, { reconciled: 1 });
+  assert.equal(commands.messageCommand("command-b-healthy").state, "completed");
+  for (const label of [active.turnId, "c-foreign", late.turnId]) {
+    assert.equal(commands.messageCommand("command-" + label).state, "started", label);
+  }
+  assert.equal((await readRevision(active)).commandAcknowledged, false);
+  assert.equal((await readRevision(late)).terminalRevision, 2);
+  assert.equal(correction.terminal.status, "failed");
+});

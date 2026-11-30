@@ -429,19 +429,23 @@ export class TerminalTurnCommitService {
 
   async reconcileStartupCommands({ activeRun = () => false } = {}) {
     let reconciled = 0;
+    let after = null;
     for (;;) {
-      const page = await this.store.startupPendingCommands();
+      const page = await this.store.startupPendingCommands({ after });
       if (!page.length) break;
       for (const item of page) {
+        if (activeRun(item)) continue;
         const current = await this.store.get(item);
-        if (current?.terminalRevision !== item.terminalRevision) continue;
-        if (!await this.#reconcileTerminal(current, {
-          pendingCommandId: item.channels.command.clientUserMessageId,
-        })) {
+        if (current?.terminalRevision !== item.terminalRevision || activeRun(current)) continue;
+        const result = await this.#reconcileTerminal(current, {
+          pendingCommandId: item.channels.command.clientUserMessageId, activeRun,
+        });
+        if (result === false) {
           throw new Error(`Cannot reconcile startup command for ${item.provider}/${item.threadId}/${item.turnId}`);
         }
-        reconciled++;
+        if (result) reconciled++;
       }
+      after = page.at(-1);
     }
     // Old not-required outbox rows cannot seed the intent scan. Walk only the
     // bounded active ledger, and point-read the current terminal for each
@@ -452,9 +456,10 @@ export class TerminalTurnCommitService {
         const key = terminalKey(command);
         groups.set(key, groups.has(key) ? null : command);
       }
-      for (const command of groups.values()) {
-        if (!command || activeRun(command)) continue;
-        if (await this.#recoverCommand(command, activeRun)) reconciled++;
+      const candidates = [...groups.values()].filter(Boolean);
+      for (const identity of await this.store.committedProjectionKeys(candidates)) {
+        const command = groups.get(terminalKey(identity));
+        if (!activeRun(command) && await this.#recoverCommand(command, activeRun)) reconciled++;
       }
     }
     return { reconciled };
@@ -556,10 +561,12 @@ export class TerminalTurnCommitService {
     const latest = await this.store.readRevision(current, { includeCommandId: true });
     if (latest?.terminalRevision !== current.terminalRevision || activeRun(command)
       || (latest.commandId && latest.commandId !== command.clientUserMessageId)) return false;
-    return this.#reconcileTerminal(current, { startupCommand: command, recoveryReadMs: performance.now() - started });
+    return this.#reconcileTerminal(current, { startupCommand: command, recoveryReadMs: performance.now() - started, activeRun });
   }
 
-  async #reconcileTerminal(terminal, { startupCommand = null, recoveryReadMs = null, pendingCommandId = "" } = {}) {
+  async #reconcileTerminal(terminal, {
+    startupCommand = null, recoveryReadMs = null, pendingCommandId = "", activeRun = () => false,
+  } = {}) {
     if (!terminal || !this.messageCommands) return false;
     const completion = terminal.payload?.completion ?? {};
     const history = terminal.payload?.history ?? {};
@@ -586,6 +593,8 @@ export class TerminalTurnCommitService {
       && terminalKey(result) !== terminalKey(terminal))
       || (matching && (matching.revision !== record.revision
         || (matching.runId && (history.id ?? completion.runId) && matching.runId !== (history.id ?? completion.runId))))
+      || (!matching && record.state === "started" && boundResults.some(result =>
+        result.providerAccepted === true && result.provider && result.threadId && result.turnId))
       || (!evidence.explicit && !matching && !boundResults.some(result =>
         result.terminalRevision > 0 && terminalKey(result) === terminalKey(terminal))))) {
       await this.store.acknowledgeCommand?.(terminal, { error: "terminal command acceptance does not match", readback: false });
@@ -608,7 +617,7 @@ export class TerminalTurnCommitService {
         ...(recoveryReadMs === null ? {} : { recoveryReadMs }) },
     });
     try {
-      const outcome = await this.messageCommands.transitionMessageCommand({
+      const command = {
         clientUserMessageId,
         ...(record ? { expectedRevision: record.revision } : {}),
         expectedStates: [
@@ -638,7 +647,19 @@ export class TerminalTurnCommitService {
             ? acceptedAt : completion.startedAt ?? history.startedAt ?? null,
           completedAt: completion.completedAt ?? null,
         },
-      });
+      };
+      const transition = async () => {
+        if (activeRun(terminal)) return null;
+        return { outcome: await this.messageCommands.transitionMessageCommand(command) };
+      };
+      const applied = this.store.withCurrentCommandRevision
+        ? await this.store.withCurrentCommandRevision(terminal, clientUserMessageId, transition)
+        : await transition();
+      if (!applied) {
+        trace?.finish({ outcome: "cancelled", metadata: { reason: "active-claim-or-stale-terminal" } });
+        return null;
+      }
+      const { outcome } = applied;
       trace?.finish({ outcome: outcome?.conflict ? "failed" : "succeeded" });
       if (outcome?.conflict) {
         this.logger.error(`Cannot reconcile terminal message command ${clientUserMessageId}: state conflict`);

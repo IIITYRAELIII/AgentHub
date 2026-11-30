@@ -1341,11 +1341,19 @@ export class MessageCommandLedgerStore {
         || (other.runId && evidence.runId && other.runId !== evidence.runId))) return [];
       if (identity && (evidence.provider !== identity.provider || evidence.threadId !== identity.threadId
         || evidence.turnId !== identity.turnId)) return [];
-      const occupancy = taskOccupancyIdentity({ ...evidence,
-        streamId: result?.streamId ?? receipt?.streamId, projectRoot: result?.projectRoot ?? receipt?.projectRoot });
+      const receiptBinding = receipt?.result?.providerAccepted === true ? {
+        ...receipt.result, streamId: receipt.result.streamId ?? receipt.streamId,
+        projectRoot: receipt.result.projectRoot ?? receipt.projectRoot,
+      } : null;
+      const resultBinding = result?.providerAccepted === true ? result : null;
+      const bindings = [resultBinding, receiptBinding].filter(Boolean);
+      const exactOccupancy = row.occupancy_binding === "exact";
+      if ((receiptBinding && receipt.streamId && receiptBinding.streamId !== receipt.streamId)
+        || (exactOccupancy && bindings.some(binding => (binding.streamId || binding.projectRoot)
+          && taskOccupancyIdentity(binding)?.key !== row.occupancy_key))) return [];
       const exactReceipt = accepted.length === 2 && receipt.clientUserMessageId === row.client_user_message_id
-        && evidence.runId && evidence.runId === receipt.result.runId
-        && row.occupancy_binding === "exact" && occupancy?.key === row.occupancy_key;
+        && evidence.runId && evidence.runId === receipt.result.runId && exactOccupancy
+        && bindings.every(binding => taskOccupancyIdentity(binding)?.key === row.occupancy_key);
       return [{
         clientUserMessageId: row.client_user_message_id,
         revision: row.revision,
