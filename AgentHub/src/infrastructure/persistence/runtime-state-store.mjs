@@ -433,6 +433,10 @@ export class RuntimeStateStore {
     return this.#messageCommands.reserveSteer(item);
   }
 
+  restoreDeferredSteerRetry(item) {
+    this.#messageCommands.restoreSteerRetry(item);
+  }
+
   transitionMessageCommand(transition) {
     const outcome = this.#messageCommands.transition(transition);
     return Promise.resolve(outcome);

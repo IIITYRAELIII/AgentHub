@@ -1,6 +1,6 @@
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { taskOccupancyIdentity } from "../../domain/task-runs.mjs";
+import { taskOccupancyIdentity, taskRunKey } from "../../domain/task-runs.mjs";
 import { MESSAGE_COMMAND_LIFETIME_MS } from "../../domain/message-command-expiry.mjs";
 import { streamMessageDelivery } from "../../domain/deferred-input.mjs";
 
@@ -575,6 +575,7 @@ function overlayRecords(value, records) {
 export class MessageCommandLedgerStore {
   #database;
   #now;
+  #restoredSteerRetries = new WeakMap();
   #maxActiveCommands;
   #terminalHotLimit;
   #terminalHotRetentionMs;
@@ -759,15 +760,35 @@ export class MessageCommandLedgerStore {
     return this.#projectSnapshot(value);
   }
 
+  restoreSteerRetry(item) {
+    const record = this.get(item.clientUserMessageId);
+    if (record?.item?.id === item.id && record.item.manualAction === "steer") {
+      this.#restoredSteerRetries.set(item, record.revision);
+    }
+  }
+
   reserveSteer(item) {
     const record = this.get(item?.clientUserMessageId);
     if (!record) return false;
     const occupancy = taskOccupancyIdentity(item);
+    const original = record.item;
+    const originalProvider = String(original?.provider ?? "").trim().toLowerCase();
+    const originalThread = String(original?.threadId ?? "").trim();
+    const originalStream = String(original?.streamId ?? "").trim();
+    const bindingChanged = record.occupancyBinding === "exact"
+      ? occupancy?.key !== record.occupancyKey
+      : (record.occupancyBinding === "provisional" && taskRunKey({ streamId: item.streamId }) !== record.occupancyKey)
+        || (originalStream && String(item.streamId ?? "").trim() !== originalStream)
+        || (originalProvider && String(item.provider ?? "").trim().toLowerCase() !== originalProvider)
+        || (originalThread && String(item.threadId ?? "").trim() !== originalThread)
+        || (original?.projectRoot && (!item.projectRoot || taskRunKey({ projectRoot: original.projectRoot })
+          !== taskRunKey({ projectRoot: item.projectRoot })));
     if (item.manualAction !== "steer" || item.id !== record.item?.id
       || !["accepted", "queued", "attention-required"].includes(record.state)
       || record.dispatchRun || record.result?.providerAccepted === true
       || record.receipt?.result?.providerAccepted === true
-      || (record.occupancyBinding === "exact" && occupancy?.key !== record.occupancyKey)) {
+      || bindingChanged
+      || (original.manualAction === "steer" && this.#restoredSteerRetries.get(item) !== record.revision)) {
       throw Object.assign(new Error("Deferred command changed before steer reservation"), {
         code: "ERR_DEFERRED_STEER_CONFLICT",
       });
@@ -776,6 +797,7 @@ export class MessageCommandLedgerStore {
     if (changed !== 1) throw Object.assign(new Error("Deferred steer reservation was not committed"), {
       code: "ERR_DEFERRED_STEER_CONFLICT",
     });
+    this.#restoredSteerRetries.delete(item);
     return true;
   }
 

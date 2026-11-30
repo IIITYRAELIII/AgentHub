@@ -191,7 +191,7 @@ export class DesktopDeferredInputService {
         d.pendingInputs.delete(id);
         this.#restoreItemState(item, previous);
         (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
-        if (wasScheduled && destination === "queued") d.scheduleQueued(item, 0);
+        if (wasScheduled) d.scheduleQueued(item, 0);
         throw error;
       }
       try {

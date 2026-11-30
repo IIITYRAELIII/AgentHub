@@ -3,6 +3,8 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { messageCommandLedgerPath } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { RuntimeStateStore } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import { DeferredInputPresentationService } from "../../../src/interfaces/desktop/deferred-input-presentation-service.mjs";
@@ -322,6 +324,7 @@ test("manual steer checkpoints the exact ledger row before the provider and save
   await store.saveDeferredIntake({ item, destination: "queued", receipt });
   await store.save({ activeThreadTitle: "original", queuedInputs: [item] });
   const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+  const staleItem = { ...item };
   const calls = [];
   const service = createService(item, {
     pendingInputs, queuedInputs,
@@ -343,6 +346,14 @@ test("manual steer checkpoints the exact ledger row before the provider and save
         const recovered = await reopened.load();
         assert.equal(recovered.value.pendingInputs[0].clientUserMessageId, original.clientUserMessageId);
         assert.equal(recovered.value.queuedInputs.length, 0);
+        const staleService = createService(staleItem, {
+          reserveSteer: (value) => reopened.reserveDeferredSteer(value),
+          saveState: () => assert.fail("An owned reservation cannot fall back to the snapshot"),
+          steerActiveInput: () => assert.fail("An in-flight reservation cannot reach the provider again"),
+        });
+        await assert.rejects(staleService.handle({ id: staleItem.id, action: "steer" }),
+          { code: "ERR_DEFERRED_STEER_CONFLICT" });
+        assert.deepEqual(reopened.messageCommand(original.clientUserMessageId), record);
       } finally { await reopened.close(); }
       return { steered: true, turnId: "current-turn", clientUserMessageId: original.clientUserMessageId };
     },
@@ -372,6 +383,52 @@ test("a refused steer checkpoint restores the queue before an explicit retry", a
   assert.equal(pendingInputs.size, 0);
   assert.equal(item.manualAction, undefined);
   assert.deepEqual(calls, [item.id]);
+});
+
+test("a busy steer reservation restores a pending input and its existing wake", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub-steer-wake-"));
+  const store = new RuntimeStateStore({ dataDir: directory });
+  const writer = new DatabaseSync(messageCommandLedgerPath(directory));
+  t.after(async () => {
+    writer.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const item = { id: "pending", clientUserMessageId: "original", provider: "codex",
+    streamId: "stream", threadId: "thread", projectRoot: directory,
+    conflictKind: "task-running", input: "synthetic" };
+  const receipt = { clientUserMessageId: item.clientUserMessageId, fingerprint: "fixed" };
+  await store.saveDeferredIntake({ item, destination: "pending", receipt });
+  const before = store.messageCommand(item.clientUserMessageId);
+  const pendingInputs = new Map([[item.id, item]]), queuedInputs = new Map();
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, isBlocked: async () => true,
+    persist: () => assert.fail("An unsuccessful reservation cannot persist the runtime snapshot"),
+    setTimeoutImpl: (callback, delay) => ({ callback, delay }),
+    clearTimeoutImpl: () => {},
+  });
+  const service = createService(item, {
+    pendingInputs, queuedInputs,
+    reserveSteer: (value) => store.reserveDeferredSteer(value),
+    cancelSchedule: (id) => controller.cancelSchedule(id),
+    scheduleQueued: (value, delay) => controller.schedule(value, delay),
+    saveState: () => assert.fail("No fallback for a busy ledger"),
+    steerActiveInput: () => assert.fail("No provider call for a busy ledger"),
+  });
+  controller.schedule(item, 150);
+  const originalTimer = controller.timers.get(item.id);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    await assert.rejects(service.handle({ id: item.id, action: "steer" }), /locked|busy/iu);
+    assert.equal(pendingInputs.get(item.id), item);
+    assert.equal(queuedInputs.size, 0);
+    assert.equal(item.manualAction, undefined);
+    assert.equal(controller.timers.get(item.id)?.delay, 0);
+    assert.notEqual(controller.timers.get(item.id), originalTimer);
+    assert.deepEqual(store.messageCommand(item.clientUserMessageId), before);
+  } finally {
+    writer.exec("ROLLBACK");
+  }
 });
 
 test("Desktop deferred composer transfer preserves the whole structured draft before removal", async () => {
