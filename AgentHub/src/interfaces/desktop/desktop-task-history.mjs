@@ -496,7 +496,7 @@ export function createDesktopTaskHistoryFactory({
             { replace: true },
           );
         }
-        return true;
+        return refreshed?.sourceFresh ?? null;
       })
       .catch((error) => {
         warn(`Cannot refresh ${binding.provider} history ${binding.threadId}: ${error?.message ?? error}`);

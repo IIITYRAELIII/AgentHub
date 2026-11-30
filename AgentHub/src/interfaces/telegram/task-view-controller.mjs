@@ -614,6 +614,7 @@ export class TaskViewController {
     });
     if (cachedOnly || detachedThread?.detachedAtMs != null) {
       return {
+        sourceFresh: false,
         history: withoutCodexInspectionAttachments(d.taskSyncStore.history(task, {
           ...(limit == null ? {} : { limit }),
         })
@@ -675,7 +676,8 @@ export class TaskViewController {
           await materializeHistoryAttachments(history, d.attachmentImporter);
           await d.taskSyncStore.recordHistory(task, history, snapshot);
           await d.taskSyncStore.save();
-          return { history: rebaseActiveCodexUsers(d.taskSyncStore.history(task), history), snapshot };
+          return { history: rebaseActiveCodexUsers(d.taskSyncStore.history(task), history), snapshot,
+            sourceFresh: Boolean(rolloutActivity && !rolloutActivity.sourceUnavailable) };
         }
         await d.ensureCodex();
         const result = await d.readCodexThread(binding.threadId, { fresh: true });
@@ -706,7 +708,8 @@ export class TaskViewController {
         await materializeHistoryAttachments(history, d.attachmentImporter);
         await d.taskSyncStore.recordHistory(task, history, snapshot);
         await d.taskSyncStore.save();
-        return { history: rebaseActiveCodexUsers(d.taskSyncStore.history(task), history), snapshot };
+        return { history: rebaseActiveCodexUsers(d.taskSyncStore.history(task), history), snapshot,
+          sourceFresh: Array.isArray(result.thread?.turns) || Boolean(rolloutActivity && !rolloutActivity.sourceUnavailable) };
       }
       const snapshot = await d.readClaudeSnapshot(binding.threadId, { includeHistory: true });
       const cached = d.taskSyncStore.history(task);
@@ -763,7 +766,7 @@ export class TaskViewController {
         } : null);
       await d.taskSyncStore.recordHistory(task, history, persistenceSnapshot);
       await d.taskSyncStore.save();
-      return { history, snapshot: completedOnly ? null : snapshot };
+      return { history, snapshot: completedOnly ? null : snapshot, sourceFresh: Array.isArray(snapshot?.history) };
     } catch (error) {
       const history = withoutCodexInspectionAttachments(d.taskSyncStore.history(task)
         .filter((item) => (
@@ -773,6 +776,7 @@ export class TaskViewController {
       if (!history.length) throw error;
       d.logger.warn(`Using cached local history for ${binding.provider} task ${binding.threadId}:`, error.message);
       return {
+        sourceFresh: false,
         history,
         snapshot: completedOnly ? null : d.taskSyncStore.snapshot(task),
       };

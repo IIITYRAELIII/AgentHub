@@ -1497,7 +1497,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
   } catch (error) {
     if (error?.code === "ENOENT") {
       return {
-        ...(activityOnly ? { sourceUnavailable: true } : {}),
+        sourceUnavailable: true,
         running: false,
         activeTurnIds: [],
         activeVscodeTurnIds: [],

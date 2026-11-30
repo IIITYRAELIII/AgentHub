@@ -1617,6 +1617,7 @@ test("desktop Stream history refreshes only its current Thread and exposes a fai
       refresh: async ({ threadId }) => {
         refreshes.push(threadId);
         if (unavailable) throw new Error("provider is starting");
+        return { sourceFresh: true };
       },
     },
     runs: { forTask: () => null },
