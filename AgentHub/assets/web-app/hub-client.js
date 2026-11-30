@@ -156,6 +156,7 @@ let connectionLatencyProbe = null;
 let connectionLatencyProbedAt = 0;
 let snapshotTransportPrepared = false;
 let pendingSelectionId = "";
+let coldSelectionRead = null;
 let selectionTail = Promise.resolve();
 let initialRouteOpening = true;
 const historyRefreshAtByTask = new Map();
@@ -208,7 +209,9 @@ const liveCardsByTask = new Map();
 const completionOverlaysByTask = new Map();
 const completionBoundariesByTask = new Map();
 const queueActionsInFlight = new Set();
-const acknowledgedQueueCancels = new Set();
+const acknowledgedQueueRemovals = new Set();
+const answeredAsyncQuestions = new Set();
+const answeringAsyncQuestions = new Set();
 const optimisticQueueSteerIds = new Set();
 const optimisticDeferredClientUserMessageIds = new Set();
 const requestedContextCompactions = new Set();
@@ -218,7 +221,7 @@ const pendingStreamRotations = new Map();
 const activeMaintenanceByTask = new Map();
 const batchedMessageRenders = new Map();
 let deferredClientUserMessageIds = new Set();
-let activeRunClientUserMessageIds = new Set();
+let acceptedRunQueueKeys = new Set();
 let previousCanonicalCompletionKeys = new Set();
 let composerRecoveryReady = false;
 const composerRecoveryBarrier = agentHub.whenComposerRecoveryReady().then(() => {
@@ -232,6 +235,7 @@ const sendTaskGenerationById = new Map();
 let messageRenderBatchDepth = 0;
 const MAX_OUTGOING_MESSAGES_PER_TASK = 100;
 const acknowledgedFinalByTask = new Map();
+const explicitReadRequests = new Map();
 const confirmedReadCursorByThread = new Map();
 const readMarker = window.AgentHubReadMarker;
 const READ_MARKER_CODE = "hub500.read-marker.1";
@@ -241,11 +245,12 @@ function retainReadMarker(map, key, value) {
   map.delete(key);
   map.set(key, value);
 }
-const { isUserRunningProjection, projectCanonicalMessages, prependOlderHistory, projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
+const { isUserRunningProjection, projectCanonicalMessages, prependOlderHistory, retainCompleteHistoryFinals,
+  projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
 const {
   activeRunSubmissionTiming,
   activeRunMessageReceipts,
-  authoritativeActiveRunMessageReceipts,
+  authoritativeRunMessageReceipts,
   activeStageLabel,
   activeTaskRun,
   chronologicalMessages,
@@ -642,6 +647,12 @@ function invalidateHistoryRequests(id) {
 
 function beginNavigation(identity = null) {
   const generation = navigationIntents.begin();
+  if (coldSelectionRead) {
+    const { id, controller } = coldSelectionRead;
+    coldSelectionRead = null;
+    controller.abort();
+    syncHistoryPagination(id);
+  }
   for (const state of historyLoadStates.values()) {
     if (state.selectionRead && !sameIdentity(state.selectionRead.identity, identity)) {
       state.selectionRead.controller.abort();
@@ -821,13 +832,36 @@ function patchOutgoing(taskIdValue, clientUserMessageId, patch) {
   renderTaskMessages(resolvedTaskId);
 }
 
-function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false } = {}) {
+function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, conversation = true } = {}) {
   try {
     if (queue) renderTaskQueue(taskIdValue);
-    renderTaskMessages(taskIdValue);
+    if (conversation) renderTaskMessages(taskIdValue);
   } catch (error) {
     console.error("Agent Hub outgoing message render failed", error);
   }
+}
+
+const firstResponsePaints = new Map();
+
+function observeFirstResponsePaint(taskIdValue, live, started) {
+  const commandId = liveUserMessagesByTask.get(taskIdValue)?.clientUserMessageId;
+  const turnId = live?.turnId;
+  if (!commandId || !turnId || !live?.text?.trim() || firstResponsePaints.get(taskIdValue) === turnId) return;
+  const showing = () => selectedTaskId === taskIdValue && document.documentElement.dataset.view === "chat";
+  if (!showing()) return;
+  firstResponsePaints.delete(taskIdValue);
+  firstResponsePaints.set(taskIdValue, turnId);
+  if (firstResponsePaints.size > 128) firstResponsePaints.delete(firstResponsePaints.keys().next().value);
+  const clear = () => {
+    if (firstResponsePaints.get(taskIdValue) === turnId) firstResponsePaints.delete(taskIdValue);
+  };
+  const scheduled = commandTrace.afterPaint("ui-render", "message-first-content-paint", started, commandId,
+    { turnId, clientAssetRevision, documentInstanceId }, () => {
+      const body = document.querySelector(".msg-live:not(.stream-chat-preview-live-card) [data-live-body]");
+      return { outcome: body?.textContent?.trim() && body.getClientRects().length ? "succeeded" : "failed" };
+    }, () => showing() && liveCardsByTask.get(taskIdValue)?.turnId === turnId,
+    outcome => { if (outcome !== "succeeded") clear(); });
+  if (!scheduled) clear();
 }
 
 function liveUserMessagesSignature(run) {
@@ -933,14 +967,21 @@ function reconciledMessages(taskIdValue) {
   return chronologicalMessages([...canonical, searchHit], boundaries);
 }
 
+function queueMessageIdentity({ provider, threadId, streamId, clientUserMessageId, clientMessageId }) {
+  return JSON.stringify([provider, threadId, streamId, clientUserMessageId ?? clientMessageId]
+    .map((value) => String(value ?? "").trim()));
+}
+
 function deferredEntriesForTask(snapshot, taskIdValue) {
   const acceptedHistoryIds = new Set(providerAcceptedHistoryClientUserMessageIds(
     historyByTask.get(taskIdValue),
   ));
   return (snapshot?.deferredInputs ?? []).filter((item) => (
     queuedCommandUsesQueue(item, snapshot?.messageReceipts)
+    && !acceptedRunQueueKeys.has(queueMessageIdentity(item))
     && !acceptedHistoryIds.has(String(item?.clientUserMessageId ?? item?.clientMessageId ?? "").trim())
     && !optimisticQueueSteerIds.has(String(item.id ?? ""))
+    && !acknowledgedQueueRemovals.has(String(item.id ?? ""))
     && (!item.provider || taskId(item.provider, item.threadId, item.streamId) === taskIdValue)
   ));
 }
@@ -955,33 +996,41 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
   return [...outgoingMessages(taskIdValue).values()]
     .filter((message) => (
       !acceptedHistoryIds.has(String(message?.clientUserMessageId ?? "").trim())
-      && !acknowledgedQueueCancels.has(String(message.itemId ?? "").trim())
+      && !acceptedRunQueueKeys.has(queueMessageIdentity(message))
+      && !acknowledgedQueueRemovals.has(String(message.queueAdmission?.id ?? message.itemId ?? "").trim())
+      && !optimisticQueueSteerIds.has(String(message.queueAdmission?.id ?? ""))
       && (
         optimisticDeferredClientUserMessageIds.has(message.clientUserMessageId)
         || serverClientIds.has(message.clientUserMessageId)
         || messageAwaitsProviderAcceptance(message)
       )
     ))
-    .map((message) => ({
-      id: `local:${message.clientUserMessageId}`,
-      state: message.deliveryState === "unconfirmed" ? "pending" : message.deliveryState === "steering"
-        ? "steering"
-        : message.deliveryState === "sending" ? "dispatching" : "queued",
-      clientUserMessageId: message.clientUserMessageId,
-      text: message.responseAnnotationRequest
-        || (message.responseAnnotations?.length ? "" : message.text),
-      annotations: message.responseAnnotations ?? [],
-      attachments: message.attachments ?? [],
-      createdAt: message.submittedAt ?? message.time,
-      delivery: message.delivery,
-      deliveryState: message.deliveryState,
-      uploadState: message.uploadState,
-      admissionRetryAvailable: message.deliveryState === "unconfirmed" && Boolean(message.retryRequest),
-      remoteCommandId: message.remoteCommandId,
-      cancellationAvailable: message.projectionAuthority === "canonical" && message.projectionState === "queued"
-        && message.providerAccepted !== true && Boolean(message.itemId),
-      optimistic: !serverClientIds.has(message.clientUserMessageId),
-    }));
+    .map((message) => {
+      const admission = message.projectionState === "queued" ? message.queueAdmission : null;
+      const hasServerEntry = serverClientIds.has(message.clientUserMessageId);
+      return {
+        id: admission?.id ?? `local:${message.clientUserMessageId}`,
+        state: message.deliveryState === "unconfirmed" ? "pending" : message.deliveryState === "steering"
+          ? "steering"
+          : message.deliveryState === "sending" ? "dispatching" : "queued",
+        clientUserMessageId: message.clientUserMessageId,
+        text: message.responseAnnotationRequest
+          || (message.responseAnnotations?.length ? "" : message.text),
+        ...(!hasServerEntry && message.kind === "interstream" ? { author: message.author } : {}),
+        annotations: message.responseAnnotations ?? [],
+        attachments: message.attachments ?? [],
+        createdAt: admission?.createdAt ?? message.submittedAt ?? message.time,
+        ...(admission?.queueOrder !== undefined ? { queueOrder: admission.queueOrder } : {}),
+        delivery: message.delivery,
+        deliveryState: message.deliveryState,
+        uploadState: message.uploadState,
+        admissionRetryAvailable: message.deliveryState === "unconfirmed" && Boolean(message.retryRequest),
+        remoteCommandId: message.remoteCommandId,
+        cancellationAvailable: message.projectionAuthority === "canonical" && message.projectionState === "queued"
+          && message.providerAccepted !== true && Boolean(message.itemId),
+        optimistic: !admission && !hasServerEntry,
+      };
+    });
 }
 
 function renderTaskQueue(taskIdValue, snapshot = lastSnapshot) {
@@ -1447,9 +1496,27 @@ function renderTaskMessagesNow(taskIdValue, {
   }));
 }
 
+function answerTarget(messages, final) {
+  return messages.findLast(message => message.provider === final.provider
+  && message.threadId === final.threadId && message.turnId === final.turnId
+  && message.role === "agent" && message.kind !== "subagent" && (!final.revision || Number(message.terminalRevision) === final.revision)
+  && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+    || (!message.phase && (!final.revision || ["completed", "failed", "cancelled"].includes(message.projectionState)))))
+  ?? (!final.revision && messages.find(message => message.turnId === final.turnId
+    && message.threadId === final.threadId && message.role === "user"));
+}
+
 function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigation }) {
   const messages = reconciledMessages(taskIdValue);
-  if (exactNavigation) {
+  if (exactNavigation?.turnTarget) {
+    const final = exactNavigation.turnTarget;
+    const target = answerTarget(messages, final);
+    if (target) agentHub.setMessagesForExactNavigation(taskIdValue, messages, { ...exactNavigation, itemId: target.itemId });
+    else {
+      agentHub.setMessagesPreservingScroll(taskIdValue, messages);
+      if (selectedTaskId === taskIdValue) agentHub.pinChatToBottom();
+    }
+  } else if (exactNavigation) {
     agentHub.setMessagesForExactNavigation(taskIdValue, messages, exactNavigation);
   } else if (preserveScroll) agentHub.setMessagesPreservingScroll(taskIdValue, messages);
   else agentHub.setMessages(taskIdValue, messages);
@@ -1490,7 +1557,8 @@ function syncHistoryPagination(taskIdValue) {
   const page = historyPageByTask.get(taskIdValue);
   agentHub.setHistoryPagination(taskIdValue, {
     hasOlder: page?.nextBefore != null,
-    loading: page?.loading === true || (!page && visibleHistoryLoads.has(taskIdValue)),
+    loading: page?.loading === true || coldSelectionRead?.id === taskIdValue
+      || (!page && visibleHistoryLoads.has(taskIdValue)),
     messageTotal: page?.messageTotal,
   });
 }
@@ -1981,11 +2049,13 @@ function readMarkerHttpAttempt(params) {
   };
 }
 
-function recordHttpResource(response, traceId, requestId, surface) {
+function recordHttpResource(response, traceId, requestId, surface, observed, metadata = {}, outcome) {
   try {
     if (surface !== "history" && new URL(response.url).origin !== window.location.origin) return;
-    const entry = performance.getEntriesByName?.(response.url, "resource")?.findLast(resource =>
-      resource.serverTiming?.some(metric => metric.name === `hub-${surface}` && metric.description === requestId));
+    const matchesRequest = resource => resource?.serverTiming?.some(
+      metric => metric.name === `hub-${surface}` && metric.description === requestId);
+    const entry = matchesRequest(observed) ? observed
+      : performance.getEntriesByName?.(response.url, "resource")?.findLast(matchesRequest);
     if (entry?.requestStart > 0 && entry.responseEnd >= entry.responseStart && entry.responseStart >= entry.requestStart) {
       commandTrace.record("ui-control", `http-${surface}-resource`, entry.duration, traceId, {
         httpRequestId: requestId,
@@ -1994,40 +2064,78 @@ function recordHttpResource(response, traceId, requestId, surface) {
         browserBodyTransferMs: entry.responseEnd - entry.responseStart,
         encodedBodyBytes: entry.encodedBodySize,
         decodedBodyBytes: entry.decodedBodySize,
-      });
+        ...(metadata.fetchCount === 1
+          ? { browserRequestStartedAtMs: Math.round(performance.timeOrigin + entry.requestStart) } : {}),
+        ...metadata,
+      }, Date.now(), outcome);
+      return true;
     }
   } catch { /* Browser telemetry cannot change command delivery. */ }
+  return false;
 }
 
-async function readTracedHttpJson(response, traceId, requestId, surface) {
+async function readTracedHttpJson(response, traceId, requestId, surface, { recordResource = true } = {}) {
   try {
     return await commandTrace.measure("ui-control", `http-${surface}-json`, () => response.json(), traceId);
   } finally {
-    recordHttpResource(response, traceId, requestId, surface);
+    if (recordResource) recordHttpResource(response, traceId, requestId, surface);
   }
 }
 
-async function readHistoryHttpResponse(response, traceId, requestId) {
+async function readHistoryHttpResponse(response, traceId, requestId, { recordResource = true } = {}) {
   const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
   try {
     const text = await measure("http-history-body", () => response.text());
     return measure("http-history-json-parse", () => JSON.parse(text));
   } finally {
-    recordHttpResource(response, traceId, requestId, "history");
+    if (recordResource) recordHttpResource(response, traceId, requestId, "history");
   }
+}
+
+function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, trigger, exactTracePage = false }) {
+  // Keep the observation addressable even when the shared resource timing buffer is full.
+  const pathname = `/api/control?${query}=${encodeURIComponent(wireRequestId)}`;
+  const takeResource = commandTrace.watchResource?.(new URL(pathname, location.href).href);
+  const started = performance.now();
+  let fetchCount = 0;
+  let fetchInvokedAtMs;
+  return {
+    pathname, traceRequestId, exactTracePage,
+    onFetch() {
+      fetchCount += 1;
+      fetchInvokedAtMs = Date.now();
+    },
+    finish(response, outcome) {
+      try {
+        const observed = takeResource?.();
+        const metadata = { httpRequestId: wireRequestId, trigger, fetchCount, fetchInvokedAtMs,
+          ...(response ? { statusCode: response.status } : {}) };
+        if (response && recordHttpResource(response, traceRequestId, wireRequestId,
+          surface, observed, metadata, outcome)) return;
+        commandTrace.record("ui-control", `http-${surface}-resource`, performance.now() - started,
+          traceRequestId, { ...metadata, decision: "resource-unavailable" }, Date.now(), outcome);
+      } catch { /* Browser telemetry cannot change command delivery. */ }
+    },
+  };
 }
 
 async function httpControl(action, params = {}, signal) {
   if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
+  const interactiveTrigger = action === "select-task" ? "stream-selection"
+    : action === "cancel-run" ? "stop-run" : "";
+  const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);
+  } else if (interactiveTraceId) {
+    await commandTrace.measure("ui-control", "http-interactive-local-session", () => localSessionReady,
+      interactiveTraceId);
   } else {
     await localSessionReady;
   }
   const commandId = crypto.randomUUID();
-  const tracedControl = ["send-message", "runtime-health", "snapshot"].includes(action);
+  const tracedControl = Boolean(interactiveTrigger) || ["send-message", "runtime-health", "snapshot", "open-turn"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
     signal?.throwIfAborted();
@@ -2044,12 +2152,16 @@ async function httpControl(action, params = {}, signal) {
         }
       : params;
     const attempt = action === "mark-task-read" ? readMarkerHttpAttempt(params) : null;
-    const transportTrace = attempt ?? (exactTracePage
-      ? { traceRequestId: historyTraceId, exactTracePage } : params.clientTraceId);
+    const addressedAttempt = exactTracePage
+      ? addressedHttpAttempt(historyTraceId, wireRequestId,
+        { surface: "history", query: "historyTrace", trigger: "exact-quote", exactTracePage: true })
+      : interactiveTraceId ? addressedHttpAttempt(interactiveTraceId, wireRequestId,
+        { surface: "control", query: "controlTrace", trigger: interactiveTrigger }) : null;
+    const transportTrace = attempt ?? addressedAttempt ?? params.clientTraceId;
     let outcome = "failed";
-    let statusCode;
+    let response;
     try {
-      const response = await hubFetchWithin(attempt?.pathname ?? "/api/control", {
+      response = await hubFetchWithin(transportTrace?.pathname ?? "/api/control", {
         method: "POST",
         headers: {
           ...authorizationHeaders(),
@@ -2060,17 +2172,18 @@ async function httpControl(action, params = {}, signal) {
           ...(wireRequestId ? { clientHttpRequestId: wireRequestId } : {}) }),
       }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS,
       transportTrace);
-      statusCode = response.status;
       const result = await (historyTraceId
-        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId)
-        : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control")
+        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId, { recordResource: !addressedAttempt })
+        : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control",
+          { recordResource: !addressedAttempt })
         : response.json()).catch(() => ({}));
       signal?.throwIfAborted();
       if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
       outcome = "succeeded";
       return result;
     } finally {
-      attempt?.finish(outcome, statusCode);
+      attempt?.finish(outcome, response?.status);
+      addressedAttempt?.finish(response, outcome);
     }
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
@@ -2261,6 +2374,43 @@ async function controlTransport(action, params = {}, signal) {
 
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
 
+function unreadAnswerQueue(task) {
+  if (!Array.isArray(task?.readyAnswers)) return null;
+  const receipt = confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal));
+  return task.readyAnswers.filter(answer => readMarker.finalIdentity(answer)
+    && answer.threadId === task.threadId && answer.provider === task.provider && !readMarker.cursorCovers(answer, receipt));
+}
+
+function readyFinal(task, queue = unreadAnswerQueue(task)) {
+  if (queue) return queue.findLast(answer => !answer.interstreamOnly) ?? queue.at(-1) ?? task.latestFinal;
+  const priority = task?.priorityFinal;
+  return priority && !readMarker.cursorCovers(priority,
+    confirmedReadCursorByThread.get(readMarker.threadIdentity(priority))) ? priority : task?.latestFinal;
+}
+
+function priorityOnOpen(task) {
+  if (!task?.unread) return null;
+  const id = taskId(task.provider, task.threadId, task.streamId);
+  if (agentHub.savedChatPosition(id)) return null;
+  const queue = unreadAnswerQueue(task);
+  return queue ? queue[0] : task.priorityFinal && readyFinal(task) === task.priorityFinal ? task.priorityFinal : null;
+}
+
+function loadPriorityTurn(identity, final) {
+  return loadAddressedTurn({ ...identity, turnId: final.turnId, answerRevision: final.revision,
+    turnThreadId: final.threadId, taskThreadId: final.threadId, limit: 20 });
+}
+
+function snapshotServerSelectedId(snapshot) {
+  const selected = (snapshot?.tasks ?? []).find((task) => task.selected);
+  return selected ? taskId(selected.provider, selected.threadId, selected.streamId) : "";
+}
+
+function projectedTaskApprovals(snapshot, task, serverSelected) {
+  return window.AgentHubApprovalForm.approvalsForTask(snapshot.pendingApprovals, task, { serverSelected })
+    .filter((approval) => !answeredAsyncQuestions.has(approval.id));
+}
+
 function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
   const id = taskId(task.provider, task.threadId, task.streamId);
   const streamId = String(task.streamId ?? "").trim()
@@ -2269,7 +2419,11 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
   const activity = window.AgentHubMessageProjection.userRunActivity(projectedActiveUserRun(id, task));
   const running = activity.running;
   const unknown = activity.unknown || task.activityUnknown === true;
-  const unread = task.unread === true && !readMarker.cursorCovers(
+  const queue = unreadAnswerQueue(task);
+  const localView = acknowledgedFinalByTask.get(id);
+  const locallyViewed = localView?.locallyViewed === true
+    && localView.identity === readMarker.finalIdentity(task.latestFinal);
+  const unread = queue ? queue.length > 0 : task.unread === true && !locallyViewed && !readMarker.cursorCovers(
     task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal)),
   );
   const serverSelected = id === serverSelectedId;
@@ -2317,7 +2471,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     startedAt: running ? activeRunSubmissionTiming(task.run).startedAt : null,
     unread,
     interstreamRun: task.run?.interstreamOnly === true,
-    openQuestion: window.AgentHubApprovalForm.approvalsForTask(snapshot.pendingApprovals, task, { serverSelected })
+    openQuestion: projectedTaskApprovals(snapshot, task, serverSelected)
       .some(approval => approval.questions?.length && approval.state !== "dispatching"),
     running,
     selected: id === effectiveSelectedId,
@@ -2326,6 +2480,8 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     providerStart: task.run?.providerStart ?? null,
     providerTurnTelemetry: task.providerTurnTelemetry ?? null,
     latestFinal: task.latestFinal ?? null,
+    readyFinal: readyFinal(task, queue) ?? null,
+    readyAnswers: queue,
     streamSettings: { ...(catalogStream?.settings ?? {}) },
     workspaceSettings: { ...(workspace?.settings ?? {}) },
     streamDeveloperRules: catalogStream?.developerRules ?? null,
@@ -2897,16 +3053,16 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       appliedSnapshotGeneration += 1;
     }
     lastSnapshot = snapshot;
-    if (acknowledgedQueueCancels.size && Array.isArray(snapshot.deferredInputs)) {
+    if (acknowledgedQueueRemovals.size && Array.isArray(snapshot.deferredInputs)) {
       const currentQueueIds = new Set(snapshot.deferredInputs.map((item) => String(item.id ?? "").trim()));
       for (const receipt of snapshot.messageReceipts ?? []) {
         const id = String(receipt?.id ?? "").trim();
-        if (acknowledgedQueueCancels.has(id) && queueHistoryReceiptProjection(receipt).ownsDeferredQueue) {
+        if (acknowledgedQueueRemovals.has(id) && queueHistoryReceiptProjection(receipt).ownsDeferredQueue) {
           currentQueueIds.add(id);
         }
       }
-      for (const id of acknowledgedQueueCancels) {
-        if (!currentQueueIds.has(id)) acknowledgedQueueCancels.delete(id);
+      for (const id of acknowledgedQueueRemovals) {
+        if (!currentQueueIds.has(id)) acknowledgedQueueRemovals.delete(id);
       }
     }
     const representativeTasks = representativeSnapshotTasks(snapshot.tasks);
@@ -2918,7 +3074,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     ]));
     for (const [id, entry] of acknowledgedFinalByTask) {
       const current = currentReadTasks.get(id);
-      const currentFinal = readMarker.finalIdentity(current?.latestFinal);
+      const currentFinal = readMarker.finalIdentity(readyFinal(current));
       if (current && String(current.provider ?? "").trim().toLowerCase() === String(entry.final.provider).trim().toLowerCase()
         && String(current.threadId ?? "").trim() === String(entry.final.threadId).trim()
         && (!currentFinal || currentFinal === entry.identity)) continue;
@@ -2933,10 +3089,20 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     for (const key of confirmedReadCursorByThread.keys()) if (!readThreads.has(key)) confirmedReadCursorByThread.delete(key);
     for (const task of snapshot.tasks ?? []) {
       const receipt = { final: task.latestFinal, cursor: task.readCursor };
-      if (!readMarker.cursorCovers(task.latestFinal, receipt)) continue;
+      const cursor = receipt.cursor;
+      if (!readMarker.finalIdentity(task.latestFinal) || task.provider !== task.latestFinal.provider
+        || task.threadId !== task.latestFinal.threadId || !Number.isSafeInteger(cursor?.answerAtMs)
+        || cursor.answerAtMs <= 0 || !Number.isSafeInteger(cursor.answerRevision) || cursor.answerRevision <= 0
+        || typeof cursor.answerTurnId !== "string" || !cursor.answerTurnId.trim()) continue;
       const key = readMarker.threadIdentity(task.latestFinal);
       retainReadMarker(confirmedReadCursorByThread, key,
         readMarker.newerReceipt(confirmedReadCursorByThread.get(key), receipt));
+    }
+    for (const [key, request] of explicitReadRequests) {
+      const owner = currentReadTasks.get(request.id);
+      if (!owner || owner.provider !== request.final.provider || owner.threadId !== request.final.threadId
+        || readMarker.cursorCovers(request.final, confirmedReadCursorByThread.get(readMarker.threadIdentity(request.final)))
+        || !owner.readyAnswers?.some(answer => readMarker.finalIdentity(answer) === key)) explicitReadRequests.delete(key);
     }
     for (const session of attachmentSendSessions.values()) {
       try { assertCurrentSendTaskOperation(session.operation); }
@@ -2964,15 +3130,21 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
         acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now() });
       });
     }
+    const acceptedRunReceipts = authoritativeRunMessageReceipts(snapshot.tasks);
+    const acceptedRunClientUserMessageIds = new Set(
+      acceptedRunReceipts.map((receipt) => receipt.clientUserMessageId),
+    );
+    // A live provider acceptance can reach the client before the queue row
+    // and receipt projections catch up. Both chat and queue use that proof.
+    acceptedRunQueueKeys = new Set(acceptedRunReceipts.map(queueMessageIdentity));
+    const deferredInputs = (snapshot.deferredInputs ?? []).filter((item) => (
+      !acceptedRunQueueKeys.has(queueMessageIdentity(item))
+    ));
     const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
-      snapshot.deferredInputs,
+      deferredInputs,
       snapshot.messageReceipts,
     ));
-    const activeRunReceipts = authoritativeActiveRunMessageReceipts(snapshot.tasks);
-    const nextActiveRunClientUserMessageIds = new Set(
-      activeRunReceipts.map((receipt) => receipt.clientUserMessageId),
-    );
-    activeRunClientUserMessageIds = nextActiveRunClientUserMessageIds;
+    const previouslyDeferredClientUserMessageIds = deferredClientUserMessageIds;
     for (const clientUserMessageId of optimisticDeferredClientUserMessageIds) {
       for (const messages of outgoingByTask.values()) {
         const message = messages.get(clientUserMessageId);
@@ -2980,17 +3152,14 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       }
       if (
         serverDeferredClientUserMessageIds.has(clientUserMessageId)
-        || activeRunClientUserMessageIds.has(clientUserMessageId)
+        || acceptedRunClientUserMessageIds.has(clientUserMessageId)
       ) optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
     }
     deferredClientUserMessageIds = new Set([
       ...serverDeferredClientUserMessageIds,
       ...optimisticDeferredClientUserMessageIds,
     ]);
-    const serverSelected = (snapshot.tasks ?? []).find((task) => task.selected);
-    const serverSelectedId = serverSelected
-      ? taskId(serverSelected.provider, serverSelected.threadId, serverSelected.streamId)
-      : "";
+    const serverSelectedId = snapshotServerSelectedId(snapshot);
     const emptyStreamIds = (snapshot.workspaces ?? []).flatMap((workspace) => (
       (workspace.streams ?? []).filter((stream) => !(stream.threads ?? []).length).map((stream) => String(stream.id))
     ));
@@ -3036,7 +3205,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     if (maintenanceChanged.has(effectiveSelectedId)) {
       renderTaskMessages(effectiveSelectedId, { preserveScroll: true });
     }
-    for (const deferred of snapshot.deferredInputs ?? []) {
+    for (const deferred of deferredInputs) {
       const clientUserMessageId = String(deferred.clientUserMessageId ?? "");
       const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
       if (!clientUserMessageId
@@ -3080,6 +3249,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
         providerAccepted: true,
         ...deliveryPatch("running"),
       });
+      if (previouslyDeferredClientUserMessageIds.has(clientUserMessageId)) {
+        renderTaskMessages(runTaskId, { preserveScroll: true });
+      }
     }
     const selected = representativeTasks.find(
       (task) => taskId(task.provider, task.threadId, task.streamId) === effectiveSelectedId,
@@ -3087,7 +3259,10 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     rememberSelectedTaskId(effectiveSelectedId);
     for (const task of representativeTasks) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
-      agentHub.setLive(stableTaskId, updateLiveMessage(stableTaskId, task));
+      const liveStarted = commandTrace.now();
+      const live = updateLiveMessage(stableTaskId, task);
+      agentHub.setLive(stableTaskId, live);
+      if (stableTaskId === effectiveSelectedId) observeFirstResponsePaint(stableTaskId, live, liveStarted);
       agentHub.setRunning(stableTaskId, window.AgentHubMessageProjection.userRunActivity(
         projectedActiveUserRun(stableTaskId, task)).running);
     }
@@ -3097,9 +3272,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     for (const id of focusedHistoryChanged) renderTaskMessages(id, { preserveScroll: true });
     for (const task of representativeTasks) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
-      agentHub.setApprovals(stableTaskId, window.AgentHubApprovalForm.approvalsForTask(
-        snapshot.pendingApprovals, task, { serverSelected: stableTaskId === serverSelectedId },
-      ));
+      agentHub.setApprovals(stableTaskId, projectedTaskApprovals(snapshot, task, stableTaskId === serverSelectedId));
     }
   });
   for (const { taskId, clientId, intakeId, started } of acceptedQueuePaints) {
@@ -3248,6 +3421,9 @@ function focusedHistoryMessages(focusedTurn) {
 
 function displayedHistory(id, base = historyWindowByTask.get(id) ?? []) {
   const focused = focusedHistoryWindowByTask.get(id);
+  if (focused?.turnTarget && base.some(message => message.threadId === focused.turnTarget.threadId
+    && message.provider === focused.turnTarget.provider && message.turnId === focused.turnId
+    && message.role === "agent" && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision))) return base;
   return focused && !focused.searchHit ? mergeNewestHistory(base, focused.messages) : base;
 }
 
@@ -3268,6 +3444,8 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     turnId: String(exactNavigation.turnId ?? ""),
     itemId: String(exactNavigation.itemId ?? ""),
     role: String(exactNavigation.role ?? ""),
+    ...(exactNavigation.turnTarget ? { turnTarget: exactNavigation.turnTarget } : {}),
+    ...(exactNavigation.priorityFinal ? { priorityFinal: exactNavigation.priorityFinal } : {}),
     messages: focusedHistoryMessages(result.focusedTurn),
   });
 }
@@ -3292,7 +3470,7 @@ function reconcileFocusedHistoryWindows(pins) {
   if (!Array.isArray(pins)) return [];
   const changed = [];
   for (const [id, focused] of focusedHistoryWindowByTask) {
-    if (focused.searchHit || pins.some((pin) => pinMatchesFocusedHistory(pin, focused))) continue;
+    if (focused.searchHit || focused.savedAnchor || focused.turnTarget || pins.some((pin) => pinMatchesFocusedHistory(pin, focused))) continue;
     if (clearFocusedHistoryWindow(id)) changed.push(id);
   }
   return changed;
@@ -3383,9 +3561,10 @@ function applyOpened(result, {
   selectTask = true,
   exactNavigation = null,
   settleHistory = true,
+  preparedHistory = null,
 } = {}) {
-  const historyReceivedAtMs = Date.now();
-  const historyProjectionStarted = commandTrace.now();
+  const historyReceivedAtMs = preparedHistory?.receivedAtMs ?? Date.now();
+  const historyProjectionStarted = preparedHistory?.projectionStarted ?? commandTrace.now();
   const history = result?.history;
   if (!history) {
     applySnapshot(result?.snapshot);
@@ -3393,7 +3572,8 @@ function applyOpened(result, {
   }
   const id = taskId(history.provider, history.threadId, history.streamId);
   const staleSnapshot = !result?.focusedTurn && snapshotResponseIsStale(result);
-  const firstCurrentPage = staleSnapshot && selectTask && !exactNavigation
+  const firstCurrentPage = staleSnapshot && selectTask && (!exactNavigation || (exactNavigation.turnTarget
+    && readMarker.finalIdentity(exactNavigation.turnTarget) === readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal)))
     && firstCurrentLatestHistory(result, id);
   if (staleSnapshot) {
     const commandId = commandTrace.objectId(result);
@@ -3428,7 +3608,7 @@ function applyOpened(result, {
     if (page) page.version = history.version;
     return;
   }
-  const retainsPinnedFocus = Boolean(result.focusedTurn && exactNavigation?.pinId);
+  const retainsPinnedFocus = Boolean(result.focusedTurn && (exactNavigation?.pinId || exactNavigation?.turnTarget));
   if (exactNavigation?.searchHit) {
     focusedHistoryWindowByTask.set(id, {
       searchHit: exactNavigation.searchHit,
@@ -3438,17 +3618,20 @@ function applyOpened(result, {
   } else if (selectTask && focusedHistoryWindowByTask.get(id)?.searchHit) {
     clearFocusedHistoryWindow(id);
   }
-  const newest = historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
+  const snapshotFinalIdentity = readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal);
+  const newest = preparedHistory?.messages
+    ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
-  if (retainsPinnedFocus && previousPage) {
+  if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));
   } else {
-    const ranges = refreshHistoryRanges(result.focusedTurn ? [] : previousPage?.ranges ?? [], history, newest);
+    const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [], history, newest);
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
+      snapshotFinalIdentity,
       reusable: previousPage?.reusable === true,
       ranges,
       total: history.total,
@@ -3495,7 +3678,7 @@ function applyOpened(result, {
   if (rootUser?.clientUserMessageId) {
     const metadata = { streamId: history.streamId, provider: finalMessage.provider,
       threadId: finalMessage.threadId, turnId: finalMessage.turnId,
-      terminalRevision: finalMessage.terminalRevision };
+      terminalRevision: finalMessage.terminalRevision, requestTraceId: historyTraceId };
     commandTrace.record("ui-control", "history-retrieved", 0, rootUser.clientUserMessageId,
       metadata, historyReceivedAtMs);
     if (selectedTaskId === id && document.documentElement.dataset.view === "chat"
@@ -3555,26 +3738,36 @@ function readMarkerSurfaces(id) {
 
 function displayedReadCard(id, final) {
   if (document.visibilityState !== "visible" || document.documentElement.dataset.view !== "chat"
-    || selectedTaskId !== id || focusedHistoryWindowByTask.has(id)) return null;
-  const current = snapshotTask(lastSnapshot, id)?.latestFinal;
+    || selectedTaskId !== id) return null;
+  const focused = focusedHistoryWindowByTask.get(id);
+  if (focused && !focused.priorityFinal) return null;
+  const selected = snapshotTask(lastSnapshot, id);
+  const current = readyFinal(selected);
   if (readMarker.finalIdentity(current) !== readMarker.finalIdentity(final)) return null;
   // Only canonical opened history proves the exact final, never snapshot arrival.
-  if (!displayedFinalAcknowledgement({ messages: historyWindowByTask.get(id), final,
+  if (!displayedFinalAcknowledgement({ messages: displayedHistory(id), final,
     selectedTaskId, taskId: id })) return null;
   const pane = document.querySelector("[data-chat-pane]");
   if (pane?.dataset.streamChatTaskId !== id || !pane.getClientRects().length) return null;
-  return [...pane.querySelectorAll("[data-role='agent'][data-turn-id]")].find((node) => (
+  const card = [...pane.querySelectorAll("[data-role='agent'][data-turn-id]")].findLast((node) => (
     node.dataset.provider === final.provider && node.dataset.threadId === final.threadId
     && node.dataset.turnId === final.turnId && Number(node.dataset.terminalRevision) === Number(final.revision)
     && node.getClientRects().length
   )) ?? null;
+  if (card && (focused?.priorityFinal || selected?.priorityFinal)) {
+    const viewport = document.querySelector("[data-chat-scroll]")?.getBoundingClientRect();
+    const rect = card.getBoundingClientRect();
+    if (!viewport || rect.top >= viewport.bottom || rect.bottom <= viewport.top) return null;
+  }
+  return card;
 }
 
-function projectReadReceipt(id, entry) {
+function projectReadReceipt(id, entry, tracePaint = true) {
   const current = snapshotTask(lastSnapshot, id);
   if (!current) return;
   const model = modelTask(current, lastSnapshot, selectedTaskId, selectedTaskId);
-  agentHub.patchTask(id, { unread: model.unread, status: model.status, statusLabel: model.statusLabel });
+  agentHub.patchTask(id, { unread: model.unread, readyAnswers: model.readyAnswers, readyFinal: model.readyFinal, status: model.status, statusLabel: model.statusLabel });
+  if (!tracePaint) return;
   commandTrace.afterPaint("ui-render", "read-marker-clear", entry.viewedAt, entry.commandId,
     readMarkerMetadata(id, entry.final), () => {
       if (readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal) !== entry.identity) {
@@ -3589,7 +3782,8 @@ function projectReadReceipt(id, entry) {
 
 async function acknowledgeTaskFinal(id, entry) {
   const final = entry.final;
-  const result = await control("mark-task-read", { final, streamId: id, clientTraceId: entry.commandId });
+  const result = await control("mark-task-read", { final, streamId: id, clientTraceId: entry.commandId,
+    ...(entry.scope ? { scope: entry.scope } : {}) });
   const confirmed = result?.marked === true
     && readMarker.finalIdentity(result.final) === entry.identity
     && readMarker.cursorCovers(entry.final, result);
@@ -3602,19 +3796,21 @@ async function acknowledgeTaskFinal(id, entry) {
       retainReadMarker(confirmedReadCursorByThread, key,
         readMarker.newerReceipt(confirmedReadCursorByThread.get(key), { final: result.final, cursor: result.cursor }));
     }
-    projectReadReceipt(id, entry);
+    projectReadReceipt(id, entry, !entry.locallyViewed);
   } else if (result?.reason === "stale-final") void refresh();
   return result;
 }
 
 agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () => {
   const targets = (lastSnapshot?.tasks ?? []).filter(task => task.unread && task.latestFinal
-    && (!interstreamOnly || task.latestFinal.interstreamOnly)
-    && !readMarker.cursorCovers(task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal))));
+    && (!interstreamOnly || readyFinal(task)?.interstreamOnly)
+    && (Array.isArray(task.readyAnswers) ? unreadAnswerQueue(task).length > 0
+      : !readMarker.cursorCovers(task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal)))));
   const results = await Promise.allSettled(targets.map(task => {
-    const final = task.latestFinal;
+    const final = unreadAnswerQueue(task)?.at(-1) ?? task.latestFinal;
     return acknowledgeTaskFinal(taskId(task.provider, task.threadId, task.streamId), {
-      final, identity: readMarker.finalIdentity(final), commandId: commandTrace.newId(), viewedAt: commandTrace.now(),
+      final, scope: interstreamOnly ? "interstream" : "all", identity: readMarker.finalIdentity(final),
+      commandId: commandTrace.newId(), viewedAt: commandTrace.now(),
     });
   }));
   const failed = results.find(result => result.status === "rejected");
@@ -3623,7 +3819,8 @@ agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () 
 
 function considerDisplayedFinal(id) {
   const task = snapshotTask(lastSnapshot, id);
-  const final = task?.latestFinal;
+  if (Array.isArray(task?.readyAnswers)) return; // Queue reads require an explicit action.
+  const final = readyFinal(task);
   const identity = readMarker.finalIdentity(final);
   if (!identity || task.unread !== true || !displayedReadCard(id, final)
     || readMarker.cursorCovers(final, confirmedReadCursorByThread.get(readMarker.threadIdentity(final)))) return;
@@ -3648,7 +3845,10 @@ function considerDisplayedFinal(id) {
       }
       entry.phase = "pending";
       entry.viewedAt = commandTrace.now();
+      const firstLocalView = !entry.locallyViewed;
+      entry.locallyViewed = true;
       const rect = card.getBoundingClientRect();
+      if (firstLocalView) projectReadReceipt(id, entry);
       void acknowledgeTaskFinal(id, entry).catch(() => { entry.phase = "retry"; });
       commandTrace.record("ui-render", "read-marker-view", commandTrace.now() - entry.paintStarted,
         entry.commandId, { ...readMarkerMetadata(id, final), render: "viewed",
@@ -3656,6 +3856,10 @@ function considerDisplayedFinal(id) {
     });
   });
 }
+
+document.querySelector("[data-chat-scroll]")?.addEventListener("scroll", () => {
+  if (focusedHistoryWindowByTask.get(selectedTaskId)?.priorityFinal) considerDisplayedFinal(selectedTaskId);
+}, { passive: true });
 
 function cancelReadPaint(id, entry, render) {
   if (entry.paintFrame != null) window.cancelAnimationFrame(entry.paintFrame);
@@ -3748,7 +3952,7 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-agentHub.on("task:select", ({ id }) => {
+agentHub.on("task:select", ({ id, selectionStarted }) => {
   const identity = taskIdentity(id);
   if (!identity) {
     const draft = emptyStreamModels(lastSnapshot ?? {}, id).find((task) => task.id === id);
@@ -3763,18 +3967,50 @@ agentHub.on("task:select", ({ id }) => {
   pendingSelectionId = id;
   rememberSelectedTaskId(id);
   const page = historyPageByTask.get(id);
-  const retained = page && sameIdentity(page.identity, identity)
-    && historyWindowByTask.has(id) && !focusedHistoryWindowByTask.has(id);
+  const task = snapshotTask(lastSnapshot, id);
+  const priority = priorityOnOpen(task);
+  const saved = agentHub.savedChatPosition(id);
+  if (!saved && focusedHistoryWindowByTask.get(id)?.turnTarget) clearFocusedHistoryWindow(id);
+  const retained = page && sameIdentity(page.identity, identity) && historyWindowByTask.has(id)
+    && (!focusedHistoryWindowByTask.has(id) || saved);
   const traceId = commandTrace.newId();
-  const started = performance.now();
+  const started = Number.isFinite(selectionStarted) ? selectionStarted : performance.now();
   selectionTail = runNavigation(
     identity,
     async () => {
+      if (priority && (retained || readMarker.finalIdentity(priority) !== readMarker.finalIdentity(task?.latestFinal))
+        && !(retained && displayedFinalAcknowledgement({
+        messages: displayedHistory(id), final: priority, selectedTaskId: id, taskId: id,
+      }))) return loadPriorityTurn(identity, priority);
+      if (saved && !saved.pinned && !displayedHistory(id).some(message => message.id === saved.anchor.id)) {
+        const fallback = unreadAnswerQueue(task)?.[0];
+        if (!Number.isSafeInteger(saved.historyOrder)) {
+          if (saved.turnId) {
+            const opened = await loadAddressedTurn({ ...identity, taskThreadId: identity.threadId,
+              turnThreadId: identity.threadId, turnId: saved.turnId });
+            if (opened.focusedTurn && focusedHistoryMessages(opened.focusedTurn).some(m => m.id === saved.anchor.id)) {
+              return Object.assign(opened, { restoreTurnPosition: true });
+            }
+          }
+          if (fallback) return { ...await loadPriorityTurn(identity, fallback), fallbackAnswer: fallback };
+          return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30 })), { missingTurn: true });
+        }
+        const [opened, around] = await Promise.all([
+          control("open-task", taskOpenParams(identity, { limit: 30 })),
+          control("task-history", { ...identity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20 }),
+        ]);
+        const aroundMessages = historyMessages(verifiedTaskHistory(around, identity));
+        if (!aroundMessages.some(m => m.id === saved.anchor.id) && fallback) {
+          return { ...await loadPriorityTurn(identity, fallback), fallbackAnswer: fallback };
+        }
+        return Object.assign(opened, { aroundMessages });
+      }
       if (retained) {
         replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
         agentHub.selectTask(id);
         syncHistoryPagination(id);
-        renderTaskMessages(id, { preserveScroll: true });
+        renderTaskMessages(id, { preserveScroll: true, ...(priority ? { exactNavigation: {
+          turnId: priority.turnId, turnTarget: priority, streamId: id } } : {}) });
         const generation = navigationIntents.capture();
         commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
           { ...identity, clientAssetRevision: "hub414.history.1", trigger: "retained-page",
@@ -3785,26 +4021,41 @@ agentHub.on("task:select", ({ id }) => {
         // Selection keeps its ordered mutation; the canonical, versioned
         // history refresh is independent of that mutation and the first paint.
         void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
-        const snapshot = await control("select-task", taskOpenParams(identity, { clientTraceId: traceId }));
+        const snapshot = await control("select-task", taskOpenParams(identity, {
+          clientTraceId: traceId, ...(!vscode && { deferSnapshot: true }),
+        }));
         return { retainedHistory: true, snapshot };
       }
       const generation = navigationIntents.capture();
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
+      const historyRead = { id, identity, controller: new AbortController() };
+      coldSelectionRead = historyRead;
+      syncHistoryPagination(id);
+      replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+      agentHub.selectTask(id);
+      commandTrace.afterPaint("ui-render", "stream-shell-paint", started, traceId, identity, null,
+        () => stillOpening() && selectedTaskId === id && !document.hidden
+          && document.documentElement.dataset.view === "chat");
       const knownFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
       const [selection, history] = await Promise.allSettled([
         control("select-task", taskOpenParams(identity, { clientTraceId: traceId, deferSnapshot: true })),
         control("task-history", { ...identity, limit: 30, coldHistory: true, clientTraceId: traceId,
           ...(knownFinal && { knownFinal: { provider: knownFinal.provider, threadId: knownFinal.threadId,
             turnId: knownFinal.turnId, revision: knownFinal.revision } }),
-        }).then((history) => {
+        }, { signal: historyRead.controller.signal }).then((history) => {
           verifiedTaskHistory(history, identity);
           if (stillOpening()) {
             const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
               responseSnapshotBaselines.get(history));
             applyOpened(opened, { skipSnapshot: true, settleHistory: false });
-            replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+            if (priority && historyPageByTask.has(id)) {
+              agentHub.showSelectedTask();
+              const exact = { streamId: id, turnId: priority.turnId, turnTarget: priority };
+              const target = answerTarget(displayedHistory(id), priority);
+              if (target && !agentHub.focusLoadedAnswer(exact, target.itemId)) renderTaskMessages(id, { exactNavigation: exact });
+            }
             const paintedPage = historyPageByTask.get(id);
             commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
               { ...identity, clientAssetRevision: "hub517.history.1", trigger: "cold-page",
@@ -3828,6 +4079,10 @@ agentHub.on("task:select", ({ id }) => {
             else window.requestAnimationFrame(() => window.requestAnimationFrame(settle));
           }
           return history;
+        }).finally(() => {
+          if (coldSelectionRead !== historyRead) return;
+          coldSelectionRead = null;
+          syncHistoryPagination(id);
         }),
       ]);
       if (history.status === "rejected") throw history.reason;
@@ -3840,6 +4095,22 @@ agentHub.on("task:select", ({ id }) => {
         else applySnapshot(result.snapshot);
         if (result.openedEarly) agentHub.selectTask(id);
       }
+      else if (result.aroundMessages) {
+        const messages = result.aroundMessages;
+        if (messages.some(message => message.id === saved.anchor.id)) {
+          focusedHistoryWindowByTask.set(id, { savedAnchor: saved.anchor.id, messages });
+        }
+        applyOpened(result);
+        agentHub.restoreChatPosition(saved);
+      }
+      else if (result.restoreTurnPosition) {
+        presentOpenedTurn(result);
+        agentHub.restoreChatPosition(saved);
+      }
+      else if (result.fallbackAnswer) presentOpenedTurn(result, result.fallbackAnswer);
+      else if (priority && result.focusedTurn?.turnId === priority.turnId) {
+        presentOpenedTurn(result, priority);
+      } else if (result.missingTurn) presentOpenedTurn(result);
       else applyOpened(result);
       pendingSelectionId = "";
       const route = window.AgentHubNavigationTabs.resolvedChatRoute(result, identity);
@@ -3866,6 +4137,8 @@ function mergeHistoryLoadRequest(previous, next) {
     ...next,
     traceId: previous.traceId,
     queuedAt: previous.queuedAt,
+    snapshotTraceId: previous.snapshotTraceId || next.snapshotTraceId,
+    terminalSnapshotTraceId: next.terminalSnapshotTraceId || previous.terminalSnapshotTraceId,
     refreshSource: previous.refreshSource || next.refreshSource,
     preserveScroll: previous.preserveScroll || next.preserveScroll,
     onlyWhenSelected: previous.onlyWhenSelected && next.onlyWhenSelected,
@@ -3877,6 +4150,8 @@ function enqueueTaskHistoryLoad(id, identity, {
   preserveScroll = true,
   onlyWhenSelected = false,
   traceId = commandTrace.newId(),
+  snapshotTraceId = "",
+  terminalSnapshotTraceId = "",
 } = {}) {
   let state = historyLoadStates.get(id);
   if (!state) {
@@ -3888,6 +4163,8 @@ function enqueueTaskHistoryLoad(id, identity, {
     generation: historyRequestGenerationByTask.get(id) ?? 0,
     traceId,
     queuedAt: performance.now(),
+    snapshotTraceId,
+    terminalSnapshotTraceId,
     refreshSource,
     preserveScroll,
     onlyWhenSelected,
@@ -3918,14 +4195,20 @@ function enqueueTaskHistoryLoad(id, identity, {
           () => {
             controller?.signal.throwIfAborted();
             commandTrace.record("ui-control", "history-queue", performance.now() - pending.queuedAt,
-              pending.traceId, { ...pending.identity, clientAssetRevision: "hub333.history.1" });
+              pending.traceId, { ...pending.identity,
+                requestTraceId: pending.terminalSnapshotTraceId || pending.snapshotTraceId,
+                clientAssetRevision: "hub333.history.1" });
+            const page = historyPageByTask.get(id);
+            const sourceRefreshId = sameIdentity(page?.identity, pending.identity) ? page.sourceRefreshId : undefined;
+            const refreshSource = pending.refreshSource || Boolean(sourceRefreshId);
             return control("task-history", {
               ...pending.identity,
               clientTraceId: pending.traceId,
               limit: 30,
               includeActive: true,
-              refreshSource: pending.refreshSource,
-              knownVersion: historyPageByTask.get(id)?.version ?? "",
+              refreshSource,
+              ...(refreshSource ? { preferLocalHistory: true, sourceRefreshId } : {}),
+              knownVersion: page?.version ?? "",
             }, { signal: controller?.signal });
           },
         ));
@@ -3950,12 +4233,37 @@ function enqueueTaskHistoryLoad(id, identity, {
           if (page) page.version = history.version;
           continue;
         }
+        let preparedHistory = null;
+        const pageBeforeProof = historyPageByTask.get(id);
+        const retained = historyWindowByTask.get(id);
+        if (retained?.length && pageBeforeProof && sameIdentity(pageBeforeProof.identity, history)
+          && history.transportTruncated === true && history.items?.some(item => (
+            item.transportOriginalAnswerSha256 || item.messages?.some(message => message.transportOriginalTextSha256)
+          ))) {
+          const receivedAtMs = Date.now();
+          const projectionStarted = commandTrace.now();
+          const final = snapshotTask(lastSnapshot, id)?.latestFinal;
+          const finalIdentity = readMarker.finalIdentity(final);
+          const legacyFinal = finalIdentity && pageBeforeProof.snapshotFinalIdentity === finalIdentity ? final : null;
+          const messages = await retainCompleteHistoryFinals(retained, historyMessages(history), legacyFinal);
+          if (!currentHistoryRequest(request) || !sameIdentity(taskIdentity(id), history)
+            || (pending.onlyWhenSelected && selectedTaskId !== id)
+            || (id === selectedTaskId && directChatRoute())) continue;
+          if (historyPageByTask.get(id) === pageBeforeProof && historyWindowByTask.get(id) === retained
+            && readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal) === finalIdentity) {
+            preparedHistory = { messages, receivedAtMs, projectionStarted };
+          }
+        }
         applyOpened({ history }, {
           preserveScroll: pending.preserveScroll,
           skipSnapshot: true,
           selectTask: false,
+          preparedHistory,
         });
         const paintedPage = historyPageByTask.get(id);
+        if (paintedPage && sameIdentity(paintedPage.identity, history)) {
+          paintedPage.sourceRefreshId = history.sourceRefreshId;
+        }
         commandTrace.afterPaint("ui-render", "history-page-paint", pending.queuedAt, pending.traceId,
           { ...pending.identity, clientAssetRevision: "hub333.history.1", count: history.items?.length ?? 0 },
           () => {
@@ -4218,7 +4526,17 @@ function sendUserMessage(request, frozenParams = null) {
     optimisticDeferredClientUserMessageIds.add(request.requestId);
     deferredClientUserMessageIds.add(request.requestId);
   }
-  renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
+  const queueOnlyUpload = usesQueueOptimistically && requestAttachments.length > 0 && !previousAttempt;
+  renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically, conversation: !queueOnlyUpload });
+  if (queueOnlyUpload) {
+    const showing = () => selectedTaskId === request.taskId && document.documentElement.dataset.view === "chat";
+    if (showing()) commandTrace.afterPaint("ui-render", "message-upload-queue-paint",
+      Number.isFinite(request.submittedMonotonicMs) ? request.submittedMonotonicMs : commandTrace.now(),
+      request.requestId, { clientAssetRevision, documentInstanceId }, () => ({
+        outcome: [...document.querySelectorAll(".queue-item[data-queue-id]")].some(row =>
+          row.dataset.queueId === optimisticId && row.getClientRects().length) ? "succeeded" : "failed",
+      }), showing);
+  }
   return runAction(() => sendTransaction.run({
     send: async () => {
       if (frozenParams) {
@@ -4262,7 +4580,7 @@ function sendUserMessage(request, frozenParams = null) {
         let uploaded = 0;
         const project = (uploadState, delivery) => {
           updateOutgoing(request.taskId, request.requestId, { uploadState, delivery });
-          renderOutgoingWithoutBlockingSend(request.taskId, { queue: true });
+          renderOutgoingWithoutBlockingSend(request.taskId, { queue: true, conversation: !queueOnlyUpload });
         };
         attachmentSendSessions.set(request.requestId, session);
         try {
@@ -4319,6 +4637,10 @@ function sendUserMessage(request, frozenParams = null) {
         }
         assertCurrentSendTaskOperation(sendTaskOperation);
         updateOutgoing(request.taskId, request.requestId, { uploadedPaths: paths.slice() });
+        if (requestAttachments.length && Number.isFinite(request.submittedMonotonicMs)) {
+          commandTrace.record("ui-interaction", "message-upload-bytes-ready",
+            commandTrace.now() - request.submittedMonotonicMs, request.requestId, { render: clientProjectionIntent });
+        }
         renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
       }
       assertCurrentSendTaskOperation(sendTaskOperation);
@@ -4362,13 +4684,22 @@ function sendUserMessage(request, frozenParams = null) {
     receive: (result) => {
       const projection = queueHistoryReceiptProjection(result);
       const projectionStarted = commandTrace.now();
+      const admitted = result?.queueAdmission;
+      const exactQueuedAdmission = projection.ownsDeferredQueue && result?.queued === true
+        && result?.duplicate !== true && result?.remoteQueued !== true
+        && result?.clientUserMessageId === request.requestId
+        && result.provider === identity?.provider && result.threadId === identity?.threadId
+        && (result.streamId ?? "") === (identity?.streamId ?? "")
+        && typeof admitted?.id === "string" && admitted.id && admitted.id === result.id
+        && !admitted.id.startsWith("local:");
       agentHub.completeSend(request.requestId, { outcome: "accepted", taskId: request.taskId });
       updateOutgoing(request.taskId, request.requestId, {
         provider: identity?.provider ?? "",
         threadId: result?.threadId ?? identity?.threadId ?? "",
         streamId: result?.streamId ?? identity?.streamId ?? request.streamId,
         turnId: result?.turnId ?? "",
-        itemId: result?.itemId ?? request.requestId,
+        itemId: exactQueuedAdmission ? admitted.id : result?.itemId ?? request.requestId,
+        ...(exactQueuedAdmission ? { queueAdmission: { ...admitted, observedAt: performance.now() } } : {}),
         remoteQueued: result?.remoteQueued === true,
         remoteCommandId: result?.remoteCommandId ?? "",
         projectionAuthority: "canonical",
@@ -4557,10 +4888,47 @@ agentHub.on("message-pin:open", ({ pin }) => runAction(async () => {
   });
 }));
 
-agentHub.on("history:return-bottom", ({ taskId: id }) => {
-  if (!clearFocusedHistoryWindow(id)) return;
-  renderTaskMessages(id);
-});
+function acknowledgeQueueThrough(id, final) {
+  const identity = readMarker.finalIdentity(final);
+  let entry = explicitReadRequests.get(identity);
+  if (!entry) {
+    entry = { id, final, identity, scope: "queue", commandId: commandTrace.newId(), viewedAt: commandTrace.now() };
+    explicitReadRequests.set(identity, entry);
+  }
+  if (entry.pending) return entry.pending;
+  commandTrace.record("ui-render", "read-marker-view", 0, entry.commandId,
+    { ...readMarkerMetadata(id, final), render: "explicit" });
+  entry.pending = acknowledgeTaskFinal(id, entry).then(result => {
+    if (entry.phase === "confirmed" && explicitReadRequests.get(identity) === entry) explicitReadRequests.delete(identity);
+    return result;
+  }).finally(() => { entry.pending = null; });
+  return entry.pending;
+}
+
+agentHub.on("answer:open", ({ id, final }) => runAction(async () => {
+  const task = snapshotTask(lastSnapshot, id);
+  const identity = taskIdentity(id);
+  if (!identity || !unreadAnswerQueue(task)?.some(answer => readMarker.finalIdentity(answer) === readMarker.finalIdentity(final))) return;
+  const exact = { streamId: id, turnId: final.turnId, turnTarget: final };
+  const locallyRendered = id === selectedTaskId && answerTarget(displayedHistory(id), final);
+  if (locallyRendered) {
+    beginNavigation(identity);
+    if (!agentHub.focusLoadedAnswer(exact, locallyRendered.itemId)) renderTaskMessages(id, { exactNavigation: exact });
+  } else {
+    const result = await runNavigation(identity, () => loadPriorityTurn(identity, final),
+      opened => presentOpenedTurn(opened, final));
+    if (!result || result.missingTurn) return;
+    replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+  }
+  if (selectedTaskId === id && agentHub.hasVisibleAnswer(final)) await acknowledgeQueueThrough(id, final);
+}));
+
+agentHub.on("history:return-bottom", ({ taskId: id }) => runAction(async () => {
+  const final = unreadAnswerQueue(snapshotTask(lastSnapshot, id))?.at(-1);
+  if (id === selectedTaskId) beginNavigation(taskIdentity(id));
+  if (clearFocusedHistoryWindow(id)) renderTaskMessages(id);
+  if (final) await acknowledgeQueueThrough(id, final);
+}));
 
 agentHub.on("task:rename", ({ id, title }) => runAction(async () => {
   const targetId = id || selectedTaskId;
@@ -4903,6 +5271,7 @@ agentHub.on("task:archive", ({ id } = {}) => runAction(async () => applySnapshot
   await control("archive-task", id ? exactTaskParams(id) : exactSelectedTaskParams()),
 )));
 agentHub.on("task:stop", ({ id } = {}) => runAction(async () => {
+  const traceId = commandTrace.currentId() || commandTrace.newId();
   const targetId = id || selectedTaskId;
   const target = targetId ? exactTaskParams(targetId) : exactSelectedTaskParams();
   const queued = (lastSnapshot?.deferredInputs ?? []).filter((item) => (
@@ -4910,17 +5279,17 @@ agentHub.on("task:stop", ({ id } = {}) => runAction(async () => {
     && taskId(item.provider, item.threadId, item.streamId) === targetId
   ));
   const stopped = await window.AgentHubMessageLifecycle.stopTaskControls({
-    cancel: () => control("cancel-run", target),
+    cancel: () => control("cancel-run", { ...target, clientTraceId: traceId }),
     pause: (item) => control("deferred-input", { id: item.id, action: "pause" }),
     queued,
   });
-  applySnapshot(await control("snapshot"));
   const stoppedMessage = stopped.result?.message ?? "Остановка запрошена";
   agentHub.toast(stopped.pauseFailures
-    ? `${stoppedMessage}. Ход остановлен; ${stopped.pauseFailures} сообщений очереди не удалось приостановить.`
+    ? `${stoppedMessage}. Сообщений очереди, которые не удалось приостановить: ${stopped.pauseFailures}.`
     : queued.length
       ? `${stoppedMessage}. Очередь приостановлена.`
       : stoppedMessage);
+  void refresh();
 }));
 agentHub.on("task:diff", ({ id }) => runAction(async () => {
   const targetId = id || selectedTaskId;
@@ -5132,8 +5501,44 @@ agentHub.on("selection:set", async ({ key, value, mutationId = "" }) => {
   }
 });
 agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async () => {
-  await control("resolve-approval", { key: id, decision, ...(answers ? { answers } : {}) });
-  applySnapshot(await control("snapshot"));
+  const question = decision === "submit" && lastSnapshot?.pendingApprovals?.find((approval) => (
+    (approval.key ?? approval.id) === id && approval.kind === "async-user-input"
+  ));
+  if (question && (answeredAsyncQuestions.has(id) || answeringAsyncQuestions.has(id))) return;
+  if (question) answeringAsyncQuestions.add(id);
+  const traceId = commandTrace.currentId() || commandTrace.newId();
+  try {
+    const receipt = await control("resolve-approval", {
+      key: id, decision, clientTraceId: traceId, ...(answers ? { answers } : {}),
+    });
+    if (!question || receipt?.decision !== "submitted"
+      || receipt.clientUserMessageId !== "question-answer:" + id.slice("question:".length)
+      || !id.startsWith("question:")) {
+      applySnapshot(await control("snapshot"));
+      return;
+    }
+    const started = commandTrace.now();
+    answeredAsyncQuestions.add(id);
+    const task = snapshotTask(lastSnapshot, question.streamId);
+    if (task) {
+      const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
+      const approvals = projectedTaskApprovals(lastSnapshot, task, stableTaskId === snapshotServerSelectedId(lastSnapshot));
+      agentHub.setApprovals(stableTaskId, approvals);
+      agentHub.patchTask(stableTaskId, {
+        openQuestion: approvals.some((approval) => approval.questions?.length && approval.state !== "dispatching"),
+      });
+      commandTrace.afterPaint("ui-render", "approval-answer-paint", started, traceId,
+        { streamId: question.streamId }, () => ({
+          outcome: document.querySelector('[data-approvals] .approval[data-approval-id="' + CSS.escape(id) + '"]')
+            ? "failed" : "succeeded",
+        }), () => selectedTaskId === stableTaskId && document.documentElement.dataset.view === "chat");
+    }
+    // The exact durable ACK is authoritative for the question. The usual
+    // refresh can reconcile the rest of the Stream after the card closes.
+    void refresh();
+  } finally {
+    if (question) answeringAsyncQuestions.delete(id);
+  }
 }));
 agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () => {
   const displayId = String(id ?? "");
@@ -5163,7 +5568,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
   // A receipt-only card displays a local alias, which is never an RPC address.
   const addressedId = localAlias ? deferred?.itemId : deferred?.itemId ?? deferred?.id ?? id;
   const key = String(addressedId ?? "").trim();
-  if (!key || key.startsWith("local:") || queueActionsInFlight.has(key) || acknowledgedQueueCancels.has(key)) return;
+  if (!key || key.startsWith("local:") || queueActionsInFlight.has(key) || acknowledgedQueueRemovals.has(key)) return;
   queueActionsInFlight.add(key);
   try {
     const clientUserMessageId = String(deferred?.clientUserMessageId ?? "");
@@ -5176,7 +5581,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
       && (!clientUserMessageId || result.clientUserMessageId === clientUserMessageId);
     if (cancelled) {
       // A failed readback does not undo an exact positive acknowledgement.
-      acknowledgedQueueCancels.add(key);
+      acknowledgedQueueRemovals.add(key);
     }
     if (clientUserMessageId) {
       const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
@@ -5192,7 +5597,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue }) => runAction(async () 
 }));
 async function runQueueAction(id, taskIdValue, operation) {
   const key = String(id ?? "").trim();
-  if (!key || queueActionsInFlight.has(key)) return null;
+  if (!key || queueActionsInFlight.has(key) || acknowledgedQueueRemovals.has(key)) return null;
   queueActionsInFlight.add(key);
   try {
     return await operation();
@@ -5213,11 +5618,12 @@ agentHub.on("queue:accept", ({ id, taskId: taskIdValue }) => runAction(() => run
   agentHub.toast(result?.message ?? "Сообщение будет отправлено после текущего хода");
 })));
 agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQueueAction(id, taskIdValue, async () => {
-  const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id);
+  const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
+    ?? [...(outgoingByTask.get(taskIdValue)?.values() ?? [])].find((item) => item.queueAdmission?.id === id);
   const clientUserMessageId = String(deferred?.clientUserMessageId ?? "").trim();
+  const deferredTaskId = deferred ? taskId(deferred.provider, deferred.threadId, deferred.streamId) : taskIdValue;
   optimisticQueueSteerIds.add(String(id ?? ""));
   if (clientUserMessageId) {
-    const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
     optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
     deferredClientUserMessageIds.delete(clientUserMessageId);
     patchOutgoing(deferredTaskId, clientUserMessageId, {
@@ -5227,25 +5633,39 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue }) => runAction(() => runQ
     });
   }
   renderTaskQueue(taskIdValue);
+  let result;
   try {
-    const result = await control("deferred-input", { id, action: "steer" });
-    if (clientUserMessageId) {
-      const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
-      patchOutgoing(deferredTaskId, clientUserMessageId, {
-        turnId: String(result?.turnId ?? ""),
-        ...deliveryPatch("accepted"),
-      });
+    result = await control("deferred-input", { id, action: "steer",
+      ...(clientUserMessageId ? { clientUserMessageId } : {}) });
+    if (result?.accepted !== true || result.steered !== true
+      || (result.id != null && result.id !== id)
+      || (clientUserMessageId && result.clientUserMessageId !== clientUserMessageId)
+      || (deferred?.threadId && result.threadId !== deferred.threadId)) {
+      throw new Error(result?.message ?? "Перенос сообщения в текущий ход не подтверждён");
     }
-    agentHub.toast(result?.message ?? "Сообщение добавлено в текущий ход");
   } catch (error) {
     if (clientUserMessageId) {
-      const deferredTaskId = taskId(deferred.provider, deferred.threadId, deferred.streamId);
       optimisticDeferredClientUserMessageIds.add(clientUserMessageId);
       deferredClientUserMessageIds.add(clientUserMessageId);
       patchOutgoing(deferredTaskId, clientUserMessageId, deliveryPatch("queued"));
     }
     throw error;
   }
+  // A confirmed move retires this queue address even if snapshot readback fails.
+  acknowledgedQueueRemovals.add(id);
+  if (clientUserMessageId) {
+    const projection = queueHistoryReceiptProjection({ ...result, clientProjectionIntent: "conversation" });
+    patchOutgoing(deferredTaskId, clientUserMessageId, {
+      turnId: String(result.turnId ?? ""),
+      queueAdmission: null,
+      projectionAuthority: "canonical",
+      projectionState: projection.projectionState,
+      providerAccepted: projection.providerAccepted,
+      ...deliveryPatch(projection.deliveryState, projection),
+    });
+  }
+  renderTaskQueue(taskIdValue);
+  agentHub.toast(result.message ?? "Сообщение добавлено в текущий ход");
 })));
 async function composerAttachmentFromQueue(attachment) {
   const { blob, name, type } = await attachmentBlob(attachment);
@@ -5422,6 +5842,7 @@ function beginAttachmentViewerLoad(generation, index) {
   const current = {
     generation,
     index,
+    clientTraceId: authority.clientTraceId,
     controller,
     timer: null,
     timedOut: false,
@@ -5466,6 +5887,7 @@ function sameOriginResource(value) {
 async function loadAttachmentImage(attachment, index, generation) {
   const viewerResource = beginAttachmentViewerLoad(generation, index);
   if (!viewerResource) return false;
+  const clientTraceId = viewerResource.clientTraceId || commandTrace.currentId() || commandTrace.newId();
   try {
     const directDataUrl = String(attachment?.dataUrl ?? "").trim();
     const directResourceUrl = String(attachment?.url ?? "").trim();
@@ -5475,7 +5897,7 @@ async function loadAttachmentImage(attachment, index, generation) {
       : vscode && id
         ? await bridgeCall("resolve-attachment", { id })
         : id
-          ? await control("open-attachment", { id })
+          ? await control("open-attachment", { id, clientTraceId })
           : null;
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     const resourceUrl = directDataUrl || String(access?.url ?? directResourceUrl).trim();
@@ -5498,14 +5920,16 @@ async function loadAttachmentImage(attachment, index, generation) {
       if (!shown) disposeAttachmentViewerResource({ generation, index, resource: viewerResource });
       return shown;
     }
-    const response = await hubFetch(resourceUrl || attachmentAccessUrl(access), {
-      headers: authorizationHeaders(),
-      cache: "no-store",
-      signal: viewerResource.controller.signal,
-    });
+    const response = await commandTrace.http("attachment-viewer-headers",
+      () => hubFetch(resourceUrl || attachmentAccessUrl(access), {
+        headers: authorizationHeaders(),
+        cache: "no-store",
+        signal: viewerResource.controller.signal,
+      }), clientTraceId);
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     if (!response.ok) throw new Error(`Файл изображения недоступен: HTTP ${response.status}`);
-    const blob = await response.blob();
+    const blob = await commandTrace.measure("ui-control", "attachment-viewer-body",
+      () => response.blob(), clientTraceId);
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     if (!String(blob.type).toLowerCase().startsWith("image/")) {
       throw new Error("Сервер вернул не изображение");
@@ -5533,6 +5957,7 @@ async function loadAttachmentImage(attachment, index, generation) {
       message,
       index,
       generation,
+      failureKind: viewerResource.timedOut ? "timeout" : "error",
     });
     disposeAttachmentViewerResource({ generation, index, resource: viewerResource });
     throw error;
@@ -5561,7 +5986,7 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
   }
 })());
 
-agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0 }) => runAction(async () => {
+agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction }) => runAction(async () => {
   const image = String(attachment?.type ?? "").toLowerCase().startsWith("image/") || attachment?.isImage;
   if (image) {
     const viewerGallery = window.AgentHubResourceInteractions.viewerGallery(
@@ -5574,6 +5999,7 @@ agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0 }) => runA
       index,
       dataUrl: viewerAttachment?.dataUrl,
       name: viewerAttachment?.name,
+      interaction,
     });
     if (!viewerAttachment?.dataUrl) await loadAttachmentImage(viewerAttachment, index, generation);
     return;
@@ -6122,17 +6548,44 @@ agentHub.on("context:compact", () => runAction(async () => {
   agentHub.toast(result?.message ?? "Свёртка контекста запущена");
   applySnapshot(await control("snapshot"));
 }));
-agentHub.on("turn:open", (params) => runNavigation(
-  { provider: params.provider, threadId: params.taskThreadId },
-  () => control("open-turn", { ...params, limit: 20 }),
-  (opened) => {
+async function loadAddressedTurn(params) {
+  try {
+    return await control("open-turn", { ...params, limit: 20 });
+  } catch (error) {
+    if (!String(error.message).includes("Ход не найден в журнале")) throw error;
+    const identity = { provider: params.provider, threadId: params.taskThreadId,
+      ...(params.streamId ? { streamId: params.streamId } : {}) };
+    return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30 })), { missingTurn: true });
+  }
+}
+
+function presentOpenedTurn(opened, priorityFinal = null) {
+  if (opened.missingTurn) {
+    agentHub.showSelectedTask();
     applyOpened(opened);
-    document.querySelector("[data-view-button='chat']")?.click();
-    replaceRoute("#/chat/"
-      + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
-      + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
-  },
-));
+    agentHub.pinChatToBottom();
+    return;
+  }
+  const turn = opened.focusedTurn;
+  const turnTarget = priorityFinal ?? { provider: turn.provider, threadId: focusedTurnTaskThreadId(turn), turnId: turn.turnId };
+  agentHub.showSelectedTask();
+  applyOpened(opened, { exactNavigation: { streamId: opened.history.streamId, turnId: turn.turnId,
+    turnTarget, ...(priorityFinal ? { priorityFinal } : {}) } });
+}
+
+function openJournalTurn(params) {
+  return runNavigation(
+    { provider: params.provider, threadId: params.taskThreadId },
+    () => loadAddressedTurn(params),
+    (opened) => {
+      presentOpenedTurn(opened);
+      replaceRoute("#/chat/"
+        + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
+        + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
+    },
+  );
+}
+agentHub.on("turn:open", openJournalTurn);
 
 document.addEventListener("click", (event) => {
   const openTask = event.target.closest("[data-open-task]");
@@ -6182,18 +6635,35 @@ document.addEventListener("click", (event) => {
     turnId: entry?.dataset.workLogTurnId,
     limit: 20,
   };
-  void runNavigation(
-    { provider: params.provider, threadId: params.taskThreadId },
-    () => control("open-turn", params),
-    (opened) => {
-      applyOpened(opened);
-      document.querySelector("[data-view-button='chat']")?.click();
-      replaceRoute("#/chat/"
-        + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
-        + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
-    },
-  );
+  void openJournalTurn(params);
 });
+
+function openChatAtReadingPosition(identity, task = null) {
+  return runNavigation(identity, async () => {
+    const first = priorityOnOpen(task);
+    if (first && first.turnId !== task.latestFinal?.turnId) {
+      return { ...await loadPriorityTurn(identity, first), openingAnswer: first };
+    }
+    const opened = await control("open-task", taskOpenParams(identity, { limit: 30 }));
+    const id = taskId(identity.provider, identity.threadId, opened.history?.streamId);
+    const answer = first ?? priorityOnOpen(snapshotTask(opened.snapshot, id));
+    if (answer && opened.history && !answerTarget(historyMessages(opened.history), answer)) {
+      return { ...await loadPriorityTurn({ ...identity, streamId: id }, answer), openingAnswer: answer };
+    }
+    return Object.assign(opened, { openingAnswer: answer });
+  }, opened => {
+    if (opened.focusedTurn || opened.missingTurn) presentOpenedTurn(opened, opened.openingAnswer);
+    else {
+      const final = opened.openingAnswer;
+      applyOpened(opened, final && opened.history ? { exactNavigation: {
+        streamId: opened.history.streamId, turnId: final.turnId, turnTarget: final } } : {});
+      if (!final) {
+        const saved = agentHub.savedChatPosition(opened.history?.streamId);
+        if (saved) agentHub.restoreChatPosition(saved);
+      }
+    }
+  });
+}
 
 async function openRoute() {
   let parts;
@@ -6216,11 +6686,7 @@ async function openRoute() {
         threadId: task.threadId,
         streamId: task.streamId,
       };
-      const opened = await runNavigation(
-        identity,
-        () => control("open-task", taskOpenParams(identity, { limit: 30 })),
-        applyOpened,
-      );
+      const opened = await openChatAtReadingPosition(identity, task);
       return Boolean(opened);
     }
     if (!emptyStreamModels(lastSnapshot ?? {}, streamId).some((draft) => draft.id === streamId)) {
@@ -6249,8 +6715,8 @@ async function openRoute() {
     };
     const opened = await runNavigation(
       { provider: params.provider, threadId: params.taskThreadId },
-      () => control("open-turn", params),
-      applyOpened,
+      () => loadAddressedTurn(params),
+      presentOpenedTurn,
     );
     if (!opened) return false;
   } else {
@@ -6258,11 +6724,7 @@ async function openRoute() {
       provider: parts[1],
       threadId: parts[2],
     };
-    const opened = await runNavigation(
-      identity,
-      () => control("open-task", taskOpenParams(identity, { limit: 30 })),
-      applyOpened,
-    );
+    const opened = await openChatAtReadingPosition(identity);
     if (!opened) return false;
     const route = window.AgentHubNavigationTabs.resolvedChatRoute(opened, {
       provider: parts[1],
@@ -6290,7 +6752,7 @@ function streamChatRoute() {
   return parts[0] === "chat" && parts[1] === "stream" && Boolean(parts[2]);
 }
 
-async function refreshVisibleTaskHistories(previousSnapshot, snapshot) {
+async function refreshVisibleTaskHistories(previousSnapshot, snapshot, snapshotTraceId) {
   const visibleIds = new Set(visibleStreamTaskIds);
   if (selectedTaskId) visibleIds.add(selectedTaskId);
   const chatVisible = document.documentElement.dataset.view === "chat";
@@ -6310,7 +6772,11 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot) {
       const completedTurnId = completionCatchUpTurnId(previousTask, currentTask);
       if (completedTurnId) historyCatchUpTurnIds.set(id, completedTurnId);
     }
-    const historyMissing = Boolean(previousTask) && !historyPageByTask.has(id);
+    // The selected cold read already owns the missing page for this binding.
+    // A real binding or answer transition still follows its independent wake.
+    const firstPagePending = coldSelectionRead?.id === id
+      && sameIdentity(coldSelectionRead.identity, currentTask);
+    const historyMissing = Boolean(previousTask) && !historyPageByTask.has(id) && !firstPagePending;
     const externalLive = currentTask.running && !["hub", "telegram"].includes(String(
       currentTask.run?.executionOwner ?? currentTask.executionOwner ?? "",
     ));
@@ -6333,6 +6799,8 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot) {
     await enqueueTaskHistoryLoad(id, identity, {
       refreshSource: historyRefreshSourceRequired({ answerTransition, catchUpPending }),
       preserveScroll: true,
+      snapshotTraceId,
+      terminalSnapshotTraceId: answerTransition ? snapshotTraceId : "",
     });
   }));
 }
@@ -6373,6 +6841,7 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
     const previousSnapshot = lastSnapshot;
     await prepareSnapshotTransport();
     signal?.throwIfAborted();
+    const readStartedAt = performance.now();
     let snapshotResult = await control(
       "snapshot",
       window.AgentHubSnapshotTransport.requestParams(lastSnapshot),
@@ -6406,15 +6875,25 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
       }
     }
     void refreshConnectionLatency();
+    const settledAdmissionTasks = new Set();
+    for (const [id, messages] of outgoingByTask) {
+      for (const message of messages.values()) {
+        if (message.queueAdmission?.observedAt < readStartedAt) {
+          delete message.queueAdmission;
+          settledAdmissionTasks.add(id);
+        }
+      }
+    }
     if (snapshotResult?.notModified === true) {
       resetConnectionFailures();
       applySnapshotConnection(snapshot);
       considerDisplayedFinal(selectedTaskId);
+      for (const id of settledAdmissionTasks) renderTaskQueue(id);
     } else {
       applySnapshot(snapshot, { materialized: true });
     }
     if (!snapshot) return;
-    void refreshVisibleTaskHistories(previousSnapshot, snapshot).catch((error) => {
+    void refreshVisibleTaskHistories(previousSnapshot, snapshot, commandTrace.objectId(snapshotResult)).catch((error) => {
       console.error("Agent Hub visible history refresh failed", error);
     });
   } catch (error) {
@@ -6463,11 +6942,7 @@ void runAction(async () => {
     }
     const identity = !routed ? taskIdentity(selectedTaskId) : null;
     if (identity) {
-      await runNavigation(
-        identity,
-        () => control("open-task", taskOpenParams(identity, { limit: 30 })),
-        applyOpened,
-      );
+      await openChatAtReadingPosition(identity, snapshotTask(lastSnapshot, selectedTaskId));
     }
   } finally {
     initialRouteOpening = false;

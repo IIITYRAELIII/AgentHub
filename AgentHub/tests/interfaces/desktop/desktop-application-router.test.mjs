@@ -89,6 +89,22 @@ test("Desktop application router forwards the exact startup generation for recov
   assert.equal(result.params.startedAtMs, 1234);
 });
 
+test("installer cutover and refusal wake can only reach their owner through Desktop IPC", async () => {
+  const calls = [];
+  const control = router([], { overrides: {
+    claimInstallerWaitCutover: async ({ operationId }) => calls.push(["claim", operationId]),
+    wakeRefusedInstallerWait: async ({ operationId }) => calls.push(["wake", operationId]),
+  } });
+  for (const action of ["installer-wait-cutover", "installer-wait-wake"]) {
+    const params = { operationId: "original-installer" };
+    for (const source of ["local-mini-app", "trusted-device", "telegram"]) {
+      await assert.rejects(control.handleDesktopControl({ action, params, context: { source } }), /Desktop IPC/u);
+    }
+    await control.handleDesktopControl({ action, params, context: { source: "desktop-control" } });
+  }
+  assert.deepEqual(calls, [["claim", "original-installer"], ["wake", "original-installer"]]);
+});
+
 test("Desktop model catalog refresh uses the local owner without changing Stream or Thread settings", async () => {
   const calls = [];
   const control = router(calls, { overrides: {

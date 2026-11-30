@@ -1,3 +1,5 @@
+import { readyAnswerTitle } from "../../application/turn-title.mjs";
+import { configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { performance } from "node:perf_hooks";
@@ -86,12 +88,18 @@ export function taskHasUnreadAnswer(task, cursor) {
  */
 export class TaskReadStateStore {
   #database;
+  #indexRevision;
+  #readyStatement;
+  #readyWithPending;
+  #answerRecord;
+  #terminalRevision;
   #dataDir;
   #now;
   #revision = 0;
   #mutations = new AsyncSqliteMutationQueue();
 
-  constructor({ dataDir, now = () => Date.now() } = {}) {
+  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin } = {}) {
+    this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("TaskReadStateStore dataDir is required");
     this.#dataDir = dataDir;
     this.#now = now;
@@ -105,6 +113,10 @@ export class TaskReadStateStore {
       try {
         database.exec("BEGIN IMMEDIATE");
         transaction = true;
+        configureReadyAnswers(database);
+        if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='provider_turn_terminal_outbox'").get()) {
+          configureTerminalReadIndexes(database);
+        }
         database.exec(`
           CREATE TABLE IF NOT EXISTS task_read_state (
             account_id TEXT NOT NULL,
@@ -147,7 +159,91 @@ export class TaskReadStateStore {
     `).get(identity.accountId, identity.provider, identity.threadId));
   }
 
+  #hasTerminalStore() {
+    return this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name='provider_turn_terminal_outbox'").get();
+  }
+
+  supersedes({ provider, threadId, turnId, revision }) {
+    if (!this.#terminalRevision && !this.#hasTerminalStore()) return false;
+    this.#terminalRevision ??= this.#database.prepare(`SELECT terminal_revision FROM provider_turn_terminals INDEXED BY terminal_current_revision
+      WHERE provider=? AND thread_id=? AND turn_id=?`);
+    return this.#terminalRevision.get(provider, threadId, turnId)?.terminal_revision > revision;
+  }
+
+  committedAnswer({ provider, threadId, turnId }) {
+    if (!this.#answerRecord && !this.#hasTerminalStore()) return null;
+    this.#answerRecord ??= this.#database.prepare(`SELECT terminal_revision AS revision,
+      payload_json, last_message_json FROM provider_turn_terminals
+      WHERE provider=? AND thread_id=? AND turn_id=?`);
+    const row = this.#answerRecord.get(provider, threadId, turnId);
+    if (!row) return null;
+    const payload = JSON.parse(row.payload_json);
+    const message = JSON.parse(row.last_message_json);
+    const fields = readyAnswerFields(this.#database, { provider, threadId, turnId, terminalRevision: row.revision }, message, payload, this.lookupInterstreamOrigin);
+    if (!fields) return null;
+    const completion = payload.completion ?? {};
+    const history = payload.history ?? {};
+    return { ...message, ...(fields.interstream ? { interstreamOnly: true } : {}), provider, threadId, turnId, terminalRevision: row.revision, updatedAt: new Date(fields.completed_ms).toISOString(),
+      taskThreadId: completion.taskThreadId || threadId, projectRoot: history.projectRoot || completion.projectRoot,
+      prompt: history.promptPreview || completion.prompt, clientUserMessageId: history.clientUserMessageId,
+      messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt };
+  }
+
+  readyAnswers(provider, threadId, cursor) {
+    const projection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
+        NULL AS last_message_json, NULL AS payload_json
+      FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+      WHERE i.provider=$provider AND i.thread_id=$threadId`;
+    const indexed = `${projection} AND i.completed_ms >= $at
+      UNION ALL ${projection} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
+    // Upgrades can leave an exact terminal in the old outbox without an index entry.
+    // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
+    let statement = this.#readyWithPending;
+    if (!statement && this.#hasTerminalStore()) {
+      statement = this.#readyWithPending = this.#database.prepare(`${indexed}
+        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
+        FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+          ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
+        JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
+        WHERE p.provider=$provider AND p.thread_id=$threadId AND p.completed_ms IS NOT NULL
+          AND o.state IN ('pending','projecting')
+          AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=p.provider
+            AND i.thread_id=p.thread_id AND i.turn_id=p.turn_id)
+        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json
+        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn JOIN provider_turn_terminals AS t
+          USING(provider, thread_id, turn_id, terminal_revision)
+        WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
+          AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
+            AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)
+          AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
+            AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)`);
+    }
+    statement ??= this.#readyStatement ??= this.#database.prepare(indexed);
+    const rows = statement.all({ provider, threadId, at: cursor?.answerAtMs ?? 0,
+      turnId: cursor?.answerTurnId ?? "", revision: cursor?.answerRevision ?? 0 });
+    const answers = [];
+    for (const row of rows) {
+      const key = { provider, threadId, turnId: row.turn_id, terminalRevision: row.revision };
+      const message = row.last_message_json ? JSON.parse(row.last_message_json) : null;
+      const fields = row.completed_ms == null ? readyAnswerFields(this.#database, key,
+        message, JSON.parse(row.payload_json), this.lookupInterstreamOrigin) : row;
+      if (!fields) continue;
+      const prefix = row.prefix instanceof Uint8Array ? Buffer.from(row.prefix).toString("utf16le") : row.prefix;
+      const title = fields.interstream ? "" : readyAnswerTitle(prefix ?? message?.text);
+      answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
+        completedAt: new Date(fields.completed_ms).toISOString(), ...(title ? { title } : {}),
+        ...(fields.interstream ? { interstreamOnly: true } : {}) });
+    }
+    return answers;
+  }
+
   get revision() { return this.#revision; }
+
+  get readyAnswerRevision() {
+    if (!this.#database) return 0;
+    this.#indexRevision ??= this.#database.prepare("SELECT revision FROM ready_answer_revision WHERE singleton=1");
+    return this.#indexRevision.get().revision;
+  }
 
   async markRead(value, { commandId = "", commandTrace = null } = {}) {
     const retained = { ...value };
@@ -197,58 +293,75 @@ export class TaskReadStateStore {
     const nowMs = Number(this.#now());
     const readAtMs = Number.isSafeInteger(nowMs) && nowMs > 0 ? nowMs : Date.now();
     const updatedAt = new Date(readAtMs).toISOString();
-    const result = this.#database.prepare(`
-      INSERT INTO task_read_state
-        (account_id, provider, thread_id, answer_at_ms, answer_turn_id, answer_revision, read_at_ms, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(account_id, provider, thread_id) DO UPDATE SET
-        answer_at_ms = excluded.answer_at_ms,
-        answer_turn_id = excluded.answer_turn_id,
-        answer_revision = excluded.answer_revision,
-        read_at_ms = excluded.read_at_ms,
-        updated_at = excluded.updated_at
-      WHERE NOT (
-        excluded.answer_turn_id = task_read_state.answer_turn_id
-        AND excluded.answer_revision = task_read_state.answer_revision
-      ) AND (
-        (
-          excluded.answer_turn_id <> ''
-          AND excluded.answer_turn_id = task_read_state.answer_turn_id
-          AND excluded.answer_revision > task_read_state.answer_revision
-        )
-        OR (
-          (excluded.answer_turn_id = '' OR excluded.answer_turn_id <> task_read_state.answer_turn_id)
-          AND (
-            excluded.answer_at_ms > task_read_state.answer_at_ms
-            OR (
-              excluded.answer_at_ms = task_read_state.answer_at_ms
-              AND excluded.answer_turn_id <> '' AND excluded.answer_revision > 0
-              AND (
-                task_read_state.answer_turn_id = ''
-                OR task_read_state.answer_revision <= 0
-                OR excluded.answer_turn_id > task_read_state.answer_turn_id
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      if (next.turnId && next.revision > 0 && this.supersedes({ ...identity, turnId: next.turnId, revision: next.revision })) {
+        this.#database.exec("ROLLBACK");
+        return null;
+      }
+      const result = this.#database.prepare(`
+        INSERT INTO task_read_state
+          (account_id, provider, thread_id, answer_at_ms, answer_turn_id, answer_revision, read_at_ms, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, provider, thread_id) DO UPDATE SET
+          answer_at_ms = excluded.answer_at_ms,
+          answer_turn_id = excluded.answer_turn_id,
+          answer_revision = excluded.answer_revision,
+          read_at_ms = excluded.read_at_ms,
+          updated_at = excluded.updated_at
+        WHERE NOT (
+          excluded.answer_turn_id = task_read_state.answer_turn_id
+          AND excluded.answer_revision = task_read_state.answer_revision
+        ) AND (
+          (
+            excluded.answer_turn_id <> ''
+            AND excluded.answer_turn_id = task_read_state.answer_turn_id
+            AND excluded.answer_revision > task_read_state.answer_revision
+          )
+          OR (
+            (excluded.answer_turn_id = '' OR excluded.answer_turn_id <> task_read_state.answer_turn_id)
+            AND (
+              excluded.answer_at_ms > task_read_state.answer_at_ms
+              OR (
+                excluded.answer_at_ms = task_read_state.answer_at_ms
+                AND excluded.answer_turn_id <> '' AND excluded.answer_revision > 0
+                AND (
+                  task_read_state.answer_turn_id = ''
+                  OR task_read_state.answer_revision <= 0
+                  OR excluded.answer_turn_id > task_read_state.answer_turn_id
+                )
               )
             )
           )
         )
-      )
-    `).run(
-      identity.accountId,
-      identity.provider,
-      identity.threadId,
-      next.atMs,
-      next.turnId,
-      next.revision,
-      readAtMs,
-      updatedAt,
-    );
-    if (result.changes > 0) this.#revision += 1;
-    return this.get(identity);
+      `).run(
+        identity.accountId,
+        identity.provider,
+        identity.threadId,
+        next.atMs,
+        next.turnId,
+        next.revision,
+        readAtMs,
+        updatedAt,
+      );
+      const cursor = this.get(identity);
+      this.#database.exec("COMMIT");
+      if (result.changes > 0) this.#revision += 1;
+      return cursor;
+    } catch (error) {
+      if (this.#database.isTransaction) this.#database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async close() {
     await this.#mutations.idle();
     this.#database?.close();
     this.#database = null;
+    this.#indexRevision = null;
+    this.#readyStatement = null;
+    this.#readyWithPending = null;
+    this.#answerRecord = null;
+    this.#terminalRevision = null;
   }
 }

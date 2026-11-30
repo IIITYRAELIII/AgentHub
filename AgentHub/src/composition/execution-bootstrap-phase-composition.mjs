@@ -42,7 +42,6 @@ export function createExecutionBootstrapPhase({
       botMenu: settings.botMenu,
       globalWorkLogProjectRoots: settings.globalWorkLogProjectRoots,
       journalDatabaseFile: settings.journalDatabaseFile,
-      testContourJournalDatabaseFile: settings.testContourJournalDatabaseFile,
     },
     state: {
       hostState: selection.hostState,

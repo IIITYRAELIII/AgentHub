@@ -22,9 +22,10 @@ export function readAbandonedReleaseServiceGeneration({ dataDir, workspaceId, in
     if (database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('release_operations','release_candidate_generations')").get().count !== 2) {
       throw new Error("Abandoned release history is absent");
     }
-    const row = database.prepare("SELECT operation_json FROM release_operations WHERE operation_id=? AND workspace_id=? AND state='failed'")
-      .get(input.operationId, workspaceId);
+    const row = database.prepare("SELECT operation_json FROM release_operations WHERE operation_id=?")
+      .get(input.operationId);
     const operation = row && JSON.parse(row.operation_json);
+    if (operation?.owner != null) throw new Error("Abandoned release original still has an active worker");
     if (!operation || operation.operationId !== input.operationId || operation.workspaceId !== workspaceId || !operation.streamId
         || operation.revision !== input.expectedRevision || operation.currentGeneration !== input.expectedGeneration
         || operation.state !== "failed" || operation.owner != null || !operation.completedAt) {
@@ -262,3 +263,71 @@ export function readNativePublishedSelectedComposition({ dataDir, preview, remot
   }
 }
 
+
+
+
+// Historical retention facts only. One read transaction; no worker or store mutation.
+export function readHistoricalRetentionGeneration({ dataDir, operationId, generation: number } = {}) {
+  if (!Number.isSafeInteger(number) || number < 1 || !existsSync(runtimeDatabasePath(dataDir))) return null;
+  const db = new DatabaseSync(runtimeDatabasePath(dataDir), { readOnly: true });
+  try {
+    db.exec("BEGIN");
+    if (db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('release_operations','release_candidate_generations','release_step_receipts')").get().count !== 3) return null;
+    const decode = row => row && JSON.parse(row.value);
+    const store = {
+      get: id => restoreReleaseOperation(decode(db.prepare("SELECT operation_json AS value FROM release_operations WHERE operation_id=?").get(id))),
+      generation: (id, n) => decode(db.prepare("SELECT generation_json AS value FROM release_candidate_generations WHERE operation_id=? AND generation=?").get(id, n)),
+      latestStep: (id, n, step) => decode(db.prepare("SELECT receipt_json AS value FROM release_step_receipts WHERE operation_id=? AND generation=? AND step_id=? ORDER BY attempt DESC LIMIT 1").get(id, n, step)),
+    };
+
+    const operation = store.get(operationId);
+    if (!operation) return null;
+    const generation = store.generation(operationId, number);
+    if (!generation || generation.operationId !== operationId || generation.generation !== number) return null;
+    const completedNumber = operation?.currentGeneration;
+    const completedGeneration = completedNumber === number ? generation : store.generation(operationId, completedNumber);
+    const completed = completedReleaseGenerationEvidence({ operation, generation: completedGeneration,
+      validation: store.latestStep(operationId, completedNumber, "validate"),
+      finalization: store.latestStep(operationId, completedNumber, "finalize") });
+    if (!completed || completedNumber === number) return completed;
+    if (!Number.isSafeInteger(number) || number < 1 || number >= completedNumber) return null;
+    // Retention only: an exact immutable predecessor is obsolete after this
+    // SAME original completed its verified successor. It was not itself
+    // published; preserve its own candidate/manifest identity, never latest's.
+    const chain = [];
+    let current = completedGeneration;
+    for (;;) {
+      if (current?.operationId !== operationId || !Number.isSafeInteger(current.generation)
+          || !current.candidates?.length || current.candidates.length > 32) return null;
+      const { identitySha256, ...contents } = current;
+      if (releaseIdentitySha256(contents) !== identitySha256) return null;
+      chain.push({ generation: current.generation, identitySha256 });
+      if (current.generation === number) break;
+      const predecessor = current.supersedesGeneration;
+      if (!Number.isSafeInteger(predecessor) || predecessor < number || predecessor >= current.generation) return null;
+      current = store.generation(operationId, predecessor);
+      if (current?.generation !== predecessor) return null;
+    }
+    if (current.identitySha256 !== generation.identitySha256) return null;
+    return { kind: "superseded-release-generation-retention-v1", operationId, generation: number,
+      operationRevision: operation.revision, completedAt: completed.completedAt,
+      identitySha256: generation.identitySha256, completedGeneration: completedNumber,
+      completedIdentitySha256: completed.identitySha256, supersedesChain: chain,
+      candidates: generation.candidates.map(({ repositoryRoot, releaseRoot, generationRoot, commit, tree, manifestHash }) =>
+        ({ repositoryRoot, releaseRoot, generationRoot, commit, tree, manifestHash })) };
+
+  } finally { try { db.exec("ROLLBACK"); } finally { db.close(); } }
+}
+
+// Existing abandoned-card gate after removal of all executable release workers.
+export function assertHistoricalReleaseInactive({ dataDir, operationId } = {}) {
+  const db = new DatabaseSync(runtimeDatabasePath(dataDir), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT operation_json FROM release_operations WHERE operation_id=?").get(operationId);
+    const operation = row && JSON.parse(row.operation_json);
+    if (operation?.owner != null) throw Error("Abandoned release original still has an active worker");
+    if (!operation || operation.operationId !== operationId || operation.state !== "failed" || !operation.completedAt) {
+      throw Error("Abandoned release original is not the exact idle FAILED boundary");
+    }
+  } finally { db.close(); }
+}

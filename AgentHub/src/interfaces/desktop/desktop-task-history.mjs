@@ -1,5 +1,5 @@
 import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   displayUserPrompt,
@@ -10,6 +10,7 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
+import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
 import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
@@ -142,8 +143,10 @@ export function visibleTaskHistoryMessageCount(history) {
         : (role === "user" && Array.isArray(item?.attachments) ? item.attachments : []);
       return Boolean(text || attachments.length);
     });
+    const phaseGroups = Array.isArray(item?.activityGroups) ? item.activityGroups : [];
     const parentAgents = messages.filter((message) => (
       message?.role === "agent" && message?.kind !== "subagent"
+      && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId)
     ));
     const agentResponseVisible = item?.completed === true || item?.active !== true;
     const visibleAgent = agentResponseVisible
@@ -156,7 +159,8 @@ export function visibleTaskHistoryMessageCount(history) {
       || message === visibleAgent
     )).length;
     if (!messages.some((message) => message?.role === "user") && displayUserPrompt(item?.prompt)) count += 1;
-    if (!visibleAgent && agentResponseVisible && String(item?.answer ?? "").trim()) count += 1;
+    if (!visibleAgent && agentResponseVisible && (String(item?.answer ?? "").trim()
+      || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) count += 1;
     return total + count;
   }, 0);
 }
@@ -293,7 +297,7 @@ export function mergeDurableTaskHistory(hydratedHistory, durableHistory) {
         ? structuredClone(durable.activities)
         : current.activities,
       activityGroups: Array.isArray(durable?.activityGroups) && durable.activityGroups.length
-        ? structuredClone(durable.activityGroups)
+        ? retainPartialAnswerGroups(current.activityGroups, structuredClone(durable.activityGroups))
         : current.activityGroups,
     };
     merged.messages = mergeDurableMessages(
@@ -387,7 +391,6 @@ export function createDesktopTaskHistoryFactory({
   warn = () => {},
 }) {
   const refreshes = new Map();
-  const refreshedAt = new Map();
   const providerHistories = new Map();
   const hydratedHistories = new Map();
   const verifiedLegacyProbeTurns = new Set();
@@ -472,38 +475,69 @@ export function createDesktopTaskHistoryFactory({
     }
   }
 
-  function scheduleRefresh(binding, { force = false, repairSubagentTurnIds = [] } = {}) {
+  function settledRefreshResult(refresh, requestedId) {
+    if (!refresh || typeof requestedId !== "string") return null;
+    const generation = Number(requestedId.slice(refresh.epoch.length + 1));
+    if (!Number.isSafeInteger(generation) || generation < 1 || generation > refresh.generation
+      || requestedId !== `${refresh.epoch}:${generation}`) return null;
+    // A successful later refresh also covers earlier reads of this Thread.
+    if (generation <= refresh.successfulGeneration) return true;
+    return generation === refresh.generation ? refresh.result : false;
+  }
+
+  function scheduleRefresh(binding, {
+    force = false, repairSubagentTurnIds = [], measureDeferredRefresh = null,
+  } = {}) {
     if (typeof historyReader.refresh !== "function") return null;
     const key = `${binding.provider}:${binding.threadId}`;
-    if (refreshes.has(key)) {
-      const pending = refreshes.get(key);
+    const previous = refreshes.get(key);
+    if (previous?.operation) {
+      const pending = previous.operation;
       return repairSubagentTurnIds.length
         ? pending.then(() => scheduleRefresh(binding, { force: true, repairSubagentTurnIds }))
         : pending;
     }
-    if (!force && Date.now() - (refreshedAt.get(key) ?? 0) < refreshIntervalMs) return null;
-    refreshedAt.set(key, Date.now());
-    const operation = Promise.resolve()
-      .then(async () => {
-        const refreshed = await historyReader.refresh(binding, { repairSubagentTurnIds });
-        if (Array.isArray(refreshed?.history)) {
-          cacheHistory(
-            providerHistories,
-            key,
-            (await visibleProviderHistory(binding.provider, refreshed.history,
-              (turn) => noteLegacyProbe(binding, turn)))
-              .slice(-MAX_CACHED_TURNS_PER_HISTORY),
-            { replace: true },
-          );
-        }
-        return true;
-      })
+    if (!force && Date.now() - (previous?.startedAt ?? 0) < refreshIntervalMs) return null;
+    const refresh = {
+      epoch: previous?.epoch ?? randomUUID(),
+      generation: (previous?.generation ?? 0) + 1,
+      successfulGeneration: previous?.successfulGeneration ?? 0,
+      startedAt: Date.now(),
+      result: null,
+      operation: null,
+    };
+    const read = async () => {
+      const refreshed = await historyReader.refresh(binding, { repairSubagentTurnIds });
+      if (Array.isArray(refreshed?.history)) {
+        cacheHistory(
+          providerHistories,
+          key,
+          (await visibleProviderHistory(binding.provider, refreshed.history,
+            (turn) => noteLegacyProbe(binding, turn)))
+            .slice(-MAX_CACHED_TURNS_PER_HISTORY),
+          { replace: true },
+        );
+      }
+      return true;
+    };
+    const operation = (measureDeferredRefresh
+      ? new Promise((resolve) => setImmediate(resolve)).then(() => measureDeferredRefresh(read))
+      : Promise.resolve().then(read))
       .catch((error) => {
         warn(`Cannot refresh ${binding.provider} history ${binding.threadId}: ${error?.message ?? error}`);
         return false;
       })
-      .finally(() => refreshes.delete(key));
-    refreshes.set(key, operation);
+      .then((result) => {
+        if (result) refresh.successfulGeneration = refresh.generation;
+        refresh.result = result;
+        return result;
+      })
+      .finally(() => {
+        refresh.result ??= false;
+        refresh.operation = null;
+      });
+    refresh.operation = operation;
+    refreshes.set(key, refresh);
     return operation;
   }
 
@@ -590,16 +624,41 @@ export function createDesktopTaskHistoryFactory({
       if (!source) throw new Error("Trace Thread does not belong to the Stream");
       const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
         ? params.clientTraceId : context?.commandId;
+      const traceSource = { provider, threadId: selectedThreadId, streamId: binding.streamId };
+      const traceTurnId = params.tracePage.turnId;
+      if (typeof traceTurnId === "string" && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,299}$/u.test(traceTurnId)) {
+        traceSource.turnId = traceTurnId;
+      }
       const traceTiming = exactTraceStarted !== null && commandId && commandTrace
-        ? (stage, outcome, monotonicDurationMs) => commandTrace.recordBestEffort({
+        ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
           commandId, transport: context?.source ?? "desktop-control",
-          stage, outcome, monotonicDurationMs, metadata: { action: "task-history" },
+          stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...traceSource, ...metadata },
         })
         : undefined;
       traceTiming?.("trace-history-binding", "succeeded", performance.now() - exactTraceStarted);
-      const tracePage = await historyReader.refresh(source, {
-        tracePage: params.tracePage, ...(traceTiming ? { traceTiming } : {}),
-      });
+      let tracePage;
+      try {
+        tracePage = await historyReader.refresh(source, {
+          tracePage: params.tracePage, ...(traceTiming ? { traceTiming } : {}),
+        });
+      } catch (error) {
+        if (traceTiming) {
+          const decisions = {
+            "Trace source unavailable": "source-unavailable",
+            "Trace source identity unavailable": "session-identity-unavailable",
+            "Invalid trace page identity": "invalid-page-identity",
+            "Trace block is missing or ambiguous": "group-missing-or-ambiguous",
+            "Trace source changed during read": "source-changed-during-read",
+            "Trace source changed": "source-changed",
+            "Trace source prefix changed": "prefix-changed",
+            "Trace source contains an invalid record": "invalid-record",
+            "Trace source contains an incomplete record": "incomplete-record",
+          };
+          const decision = Object.hasOwn(decisions, error?.message) ? decisions[error.message] : "read-failed";
+          traceTiming("trace-source-refusal", "failed", 0, { decision });
+        }
+        throw error;
+      }
       const presentationStarted = performance.now();
       const groups = tracePage.groups.map(assistantTraceAnnotationPresentation);
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
@@ -607,7 +666,8 @@ export function createDesktopTaskHistoryFactory({
     }
     const history = [];
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
-    let sourceRefreshFailed = false;
+    let sourceFresh = true;
+    let sourceRefreshId = "";
     const currentThreadBinding = threadBindings.find((threadBinding) => (
       threadBinding.provider === binding.provider && threadBinding.threadId === binding.threadId
     )) ?? binding;
@@ -616,18 +676,31 @@ export function createDesktopTaskHistoryFactory({
       || repairSubagentTurnIds.some((id) => typeof id !== "string" || !id.trim() || id.length > 200)) {
       throw new Error("Invalid subagent recovery turn IDs");
     }
-    if (params.refreshSource === true || repairSubagentTurnIds.length) {
-      sourceRefreshFailed = await measure("history-provider-refresh",
-        () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds })) === false;
-    }
-    const pagedHistory = typeof historyReader.readPage === "function"
-      ? await measure("history-local-read", () => historyReader.readPage(threadBindings, {
+    const refreshRequested = params.refreshSource === true || repairSubagentTurnIds.length > 0;
+    const preferLocal = params.refreshSource === true && params.preferLocalHistory === true
+      && params.before == null && !params.focusTurnId && !repairSubagentTurnIds.length
+      && typeof historyReader.refresh === "function";
+    const refreshKey = `${currentThreadBinding.provider}:${currentThreadBinding.threadId}`;
+    const refreshBeforePage = preferLocal ? refreshes.get(refreshKey) : null;
+    const refreshResultBeforePage = refreshBeforePage?.result;
+    const requestedRefreshResult = settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
+    const readLocalPage = () => typeof historyReader.readPage === "function"
+      ? measure("history-local-read", () => historyReader.readPage(threadBindings, {
         timing,
         before: params.before,
         limit,
         ...CHAT_HISTORY_VISIBILITY,
       }))
       : null;
+    let pagedHistory = preferLocal ? await readLocalPage() : null;
+    const replyFromLocalPage = Boolean(pagedHistory?.items.length);
+    if (!replyFromLocalPage) {
+      if (refreshRequested) {
+        sourceFresh = await measure("history-provider-refresh",
+          () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds })) !== false;
+      }
+      pagedHistory = await readLocalPage();
+    }
     if (pagedHistory) {
       await measure("history-merge-visible-turns", async () => {
         for (const source of pagedHistory.items) {
@@ -644,7 +717,7 @@ export function createDesktopTaskHistoryFactory({
           historySources.set(item, { key, provider: source.provider, threadId: source.threadId });
         }
       });
-      if (!deferProviderRefresh) scheduleRefresh(currentThreadBinding);
+      if (!deferProviderRefresh && !replyFromLocalPage) scheduleRefresh(currentThreadBinding);
     } else for (const threadBinding of threadBindings) {
       const key = `${threadBinding.provider}:${threadBinding.threadId}`;
       const currentThread = threadBinding.provider === binding.provider
@@ -709,7 +782,23 @@ export function createDesktopTaskHistoryFactory({
         attachments: running.messageAttachments ?? [],
       });
     }
-    const savedCompletion = latestMessage(binding);
+    let savedCompletion = latestMessage(binding);
+    if (savedCompletion?.turnId && historyReader.supersededAnswer?.({
+      provider: binding.provider, threadId: binding.threadId, turnId: savedCompletion.turnId,
+      revision: savedCompletion.terminalRevision || 1,
+    })) savedCompletion = null;
+    let committedOpening = false;
+    const expected = params.knownFinal;
+    if (expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
+      && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
+      const terminal = historyReader.committedAnswer?.(expected);
+      if (terminal && terminal.terminalRevision >= expected.revision
+        && (!savedCompletion || terminal.turnId === savedCompletion.turnId
+          || Date.parse(terminal.updatedAt) >= Date.parse(savedCompletion.updatedAt))) {
+        savedCompletion = terminal;
+        committedOpening = true;
+      }
+    }
     const completed = savedCompletion?.threadId
       && String(savedCompletion.threadId) !== String(binding.threadId)
       ? null
@@ -749,7 +838,7 @@ export function createDesktopTaskHistoryFactory({
       binding.provider === "codex" && isEmptyTurnCompletionPlaceholder({
         answer: completed.text,
       })
-    ) && (matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
+    ) && (committedOpening || matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
       historyMerger.mergeCompleted(history, {
         turnId: completed.turnId,
         answer: completed.text,
@@ -757,7 +846,7 @@ export function createDesktopTaskHistoryFactory({
         status: completed.status,
         terminalRevision: completed.terminalRevision,
       }, {
-        matchSingleActive: !unrelatedActiveTurnVisible,
+        matchSingleActive: !committedOpening && !unrelatedActiveTurnVisible,
       });
     }
 
@@ -831,6 +920,24 @@ export function createDesktopTaskHistoryFactory({
       const source = pageSources[index];
       if (source?.key) cacheHistory(hydratedHistories, source.key, [page[index]]);
     }
+    if (replyFromLocalPage) {
+      // Only acknowledge a result that finished before the local SQLite read.
+      // If it finished during the read, the next request will see its result.
+      if (requestedRefreshResult != null) {
+        sourceFresh = requestedRefreshResult;
+      } else {
+        let refresh = refreshes.get(refreshKey);
+        if (!refresh || (refresh === refreshBeforePage && refreshResultBeforePage != null)) {
+          scheduleRefresh(currentThreadBinding, {
+            force: true,
+            measureDeferredRefresh: (read) => measure("history-provider-refresh", read),
+          });
+          refresh = refreshes.get(refreshKey);
+        }
+        sourceFresh = false;
+        sourceRefreshId = `${refresh.epoch}:${refresh.generation}`;
+      }
+    }
     const payload = sync("history-project-page", () => ({
       ...(binding.streamId ? { streamId: binding.streamId } : {}),
       // A Stream reference is authoritative.  The caller may still carry the
@@ -841,7 +948,8 @@ export function createDesktopTaskHistoryFactory({
       title: taskDisplayTitle(entry),
       total,
       messageTotal,
-      ...(sourceRefreshFailed ? { sourceFresh: false } : {}),
+      ...(sourceFresh ? {} : { sourceFresh: false }),
+      ...(sourceRefreshId ? { sourceRefreshId } : {}),
       start,
       end,
       nextBefore: start > 0 ? start : null,
@@ -1130,11 +1238,15 @@ export function createDesktopTaskHistoryFactory({
     const focused = focusIndex >= 0 ? payload.items[focusIndex] : null;
     if (focusOutsidePage) payload.items.pop();
     const fitted = sync("history-fit-page", () => {
-      const fitOptions = deferProviderRefresh ? {
-        preferCompleteTail: true,
-        knownFinal: params.knownFinal ?? entry.latestFinal,
-        reservedBytes: Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH,
-      } : {};
+      const fitOptions = {
+        ownedProjection: true,
+        includeTruncationProof: true,
+        ...(deferProviderRefresh ? {
+          preferCompleteTail: true,
+          knownFinal: params.knownFinal ?? entry.latestFinal,
+          reservedBytes: Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH,
+        } : {}),
+      };
       const maxBytes = Math.min(
         Math.max(Number(params.maxResponseBytes) || 3_500_000, 64 * 1_024),
         3_500_000,

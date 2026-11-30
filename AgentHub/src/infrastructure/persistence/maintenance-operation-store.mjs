@@ -16,6 +16,8 @@ import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { packageBindingDigest } from "../../domain/runtime-package-identity.mjs";
 
 const LEGACY_RESTART_MIGRATION_KEY = "maintenance-operations:legacy-restart:v1";
+const ACTIVE_OPERATION_ORDER = `updated_at DESC, revision DESC, operation_id ASC`;
+const ACTIVE_OPERATION_STATUS = `status NOT IN ('succeeded', 'failed')`;
 
 function operationFromRow(row) {
   if (!row?.operation_json) return null;
@@ -42,11 +44,26 @@ function configure(database) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS maintenance_operations_scope_idx
       ON maintenance_operations(kind, stream_id, thread_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS maintenance_operations_active_scope_idx
+      ON maintenance_operations(kind, stream_id, thread_id, ${ACTIVE_OPERATION_ORDER})
+      WHERE ${ACTIVE_OPERATION_STATUS};
     CREATE INDEX IF NOT EXISTS maintenance_operations_status_idx
       ON maintenance_operations(status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS maintenance_operations_provider_turn_idx
       ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS maintenance_operations_settled_restart_idx
+      ON maintenance_operations(updated_at DESC, revision DESC, status ASC, operation_id ASC)
+      WHERE kind = 'restart' AND status IN ('succeeded', 'failed');
   `);
+}
+
+function readActiveOperation(database, { kind, streamId, threadId }) {
+  return operationFromRow(database.prepare(`
+    SELECT operation_json FROM maintenance_operations
+    WHERE kind = ? AND stream_id = ? AND thread_id = ?
+      AND ${ACTIVE_OPERATION_STATUS}
+    ORDER BY ${ACTIVE_OPERATION_ORDER} LIMIT 1
+  `).get(String(kind ?? ""), String(streamId ?? ""), String(threadId ?? "")));
 }
 
 function writeOperation(database, operation) {
@@ -190,13 +207,8 @@ export class MaintenanceOperationStore {
     } finally { database.close(); }
   }
 
-  activeFor({ kind, streamId, threadId } = {}) {
-    return this.#withDatabase((database) => operationFromRow(database.prepare(`
-      SELECT operation_json FROM maintenance_operations
-      WHERE kind = ? AND stream_id = ? AND thread_id = ?
-        AND status NOT IN ('succeeded', 'failed')
-      ORDER BY updated_at DESC, revision DESC LIMIT 1
-    `).get(String(kind ?? ""), String(streamId ?? ""), String(threadId ?? ""))));
+  activeFor(scope = {}) {
+    return this.#withDatabase((database) => readActiveOperation(database, scope));
   }
 
   activeForReadonly({ kind, streamId, threadId, allowMissingTable = false } = {}) {
@@ -207,12 +219,7 @@ export class MaintenanceOperationStore {
         if (!schema) return null;
         if (schema.type !== "table") throw new Error("Invalid maintenance operation schema type");
       }
-      return operationFromRow(database.prepare(`
-        SELECT operation_json FROM maintenance_operations
-        WHERE kind = ? AND stream_id = ? AND thread_id = ?
-          AND status NOT IN ('succeeded', 'failed')
-        ORDER BY updated_at DESC, revision DESC LIMIT 1
-      `).get(String(kind ?? ""), String(streamId ?? ""), String(threadId ?? "")));
+      return readActiveOperation(database, { kind, streamId, threadId });
     } finally { database.close(); }
   }
 
@@ -441,25 +448,19 @@ export class MaintenanceOperationStore {
     const exactStreamId = String(streamId ?? "").trim();
     const exactThreadId = String(threadId ?? "").trim();
     if (!exactStreamId || !exactThreadId) return null;
-    return this.#withDatabase((database) => operationFromRow(database.prepare(`
-      SELECT operation_json FROM maintenance_operations
-      WHERE kind = ? AND stream_id = ? AND thread_id = ?
-        AND status NOT IN ('succeeded', 'failed')
-      ORDER BY updated_at DESC, revision DESC LIMIT 1
-    `).get(MAINTENANCE_OPERATION_KINDS.RESTART, exactStreamId, exactThreadId)));
+    return this.activeFor({ kind: MAINTENANCE_OPERATION_KINDS.RESTART,
+      streamId: exactStreamId, threadId: exactThreadId });
   }
 
   latestSettledRestart({ since = "" } = {}) {
+    // SQLite otherwise can choose the global status index and sort unrelated operations.
+    // Preserve its failure-first and primary-key order when time and revision tie.
     return this.#withDatabase((database) => operationFromRow(database.prepare(`
       SELECT operation_json FROM maintenance_operations
-      WHERE kind = ? AND status IN (?, ?) AND updated_at >= ?
-      ORDER BY updated_at DESC, revision DESC LIMIT 1
-    `).get(
-      MAINTENANCE_OPERATION_KINDS.RESTART,
-      MAINTENANCE_OPERATION_STATUSES.SUCCEEDED,
-      MAINTENANCE_OPERATION_STATUSES.FAILED,
-      String(since ?? ""),
-    )));
+      INDEXED BY maintenance_operations_settled_restart_idx
+      WHERE kind = 'restart' AND status IN ('succeeded', 'failed') AND updated_at >= ?
+      ORDER BY updated_at DESC, revision DESC, status ASC, operation_id ASC LIMIT 1
+    `).get(String(since ?? ""))));
   }
 
   settle(operationId, { succeeded, phase, metadata = {} } = {}) {

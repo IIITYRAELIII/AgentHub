@@ -11,7 +11,7 @@ The ordinary Await transition durably accepts the exact Test-owned result, then
 prepares PreRelease from current accepted membership. Composition runs after
 releasing the Task lock and inside the existing Workspace Await lock. Its failure
 is a candidate block with a reason, not a reversal of acceptance. It does not run
-the release pipeline or refresh Test Contour.
+the release pipeline.
 
 The Git owner reuses a repeated Test result only after proving unchanged worktree
 state and the same result still integrated in dev. New edits follow the ordinary

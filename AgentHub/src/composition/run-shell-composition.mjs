@@ -1,4 +1,3 @@
-import { createContourAwareDiffCapture } from "../runtime/test-contour-runtime-effects.mjs";
 import { createRunAdmissionComposition } from "./run-admission-composition.mjs";
 import { createRunPresentationComposition } from "./run-presentation-composition.mjs";
 
@@ -8,7 +7,7 @@ export function createRunShellComposition({
   diff,
   ports,
 }) {
-  const captureDiff = createContourAwareDiffCapture(admission.config, diff.capture);
+  const captureDiff = diff.capture;
   async function refreshTaskDiff(run) {
     if (!run) return "";
     if (run.rolloutChangeTrackingKnown !== true) {

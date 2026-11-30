@@ -451,7 +451,7 @@ The receipt then becomes terminal `failed` with structural `NO_EFFECT` and
 refusal. Queued input without a Stream ID uses its exact existing Thread binding.
 No context capability or message/file payload is retained in this evidence.
 
-A fresh ordinary claim whose first repository-dev-lock acquisition expires
+An explicitly requested release-wait override whose repository-dev-lock acquisition expires
 before the preparation callback enters may seal `task-claim-lock-admission-v1`
 through that same catalog transaction. The live Git owner binds its actual
 acquisition failure, exact operation/Task/repository key and physical lock path
@@ -459,7 +459,9 @@ while the Task lease still holds. The original receipt binds the complete caller
 and argument identity and observed Task CAS, then becomes terminal `failed` with
 `NO_EFFECT` and `TASK_CLAIM_LOCK_ADMISSION_TIMEOUT`. Task-lock timeouts, dependency
 work, failures after callback entry, forged typed errors and legacy error text
-do not acquire this proof. No shorter timeout, retry or lock removal is added.
+do not acquire this proof. Historical ordinary claim refusals retain the same
+readback contract. Ordinary claims use Task-owned preparation without this
+repository-dev-lock acquisition. See ADR-HUB-584.
 
 A fresh claim refused during read-only source identity discovery may likewise
 seal `task-claim-source-admission-v1`, with `TASK_CLAIM_SOURCE_ADMISSION_FAILED`.
@@ -1046,6 +1048,16 @@ continuations above use their existing owners and exact receipt identities.
 For cancellation and reconciliation, a retry continues the control command
 and never repeats the original operation's effect.
 
+The original Claim caller may reconcile one retained shared dependency input
+by supplying `dependency_input_recovery` with the managed `project_root`,
+project-relative `lockfile`, `fingerprint` and `marker_sha256`. This control
+requires its own explicit `request_id`, the original `operation_request_id`,
+the `task_id` and exact `expected_arguments_hash`. It checks durable STOPPED
+retirement before using the existing Task and shared dependency owners. Its
+result identifies the fingerprint and installed proof hash. The original
+receipt and Task assignment keep their own histories. A same-ID (including
+post-publication) continuation reads the exact proof without re-running Claim.
+
 Long valid work has no transport-derived terminal deadline. A disconnected
 caller reads the original ID instead of submitting another mutation. A real
 UNKNOWN stays UNKNOWN; absence of a worker in the reader process is not proof of
@@ -1128,3 +1140,60 @@ Special UNKNOWN confirmations, admitted, changed, foreign or unproven originals 
 Downstream message/code lookalikes retain ordinary UNKNOWN semantics. Public
 submission waits for this addressed recovery's result rather than returning the
 old compacted success as if the recovery had finished. See ADR-HUB-434.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.
+
+## Abandoned release service archive
+
+RM-only `hub_task_complete completion_mode=abandoned_release_service` archives
+an explicitly abandoned service card without declaring publication or workflow
+Done. `abandoned_release` names the exact canonical `operationId`,
+`expectedRevision` and positive `expectedGeneration`. Under the existing Workspace
+Await and Task leases, the owner requires an idle terminal FAILED original,
+matching Workspace/Stream, immutable generation/authorization and complete
+historical checklist result references. Unfinished selected Tasks remain intact.
+The surviving composition has no executable local release worker. The existing
+Task gate reads the exact historical owner/state before and after the full
+proof under the Workspace Await lease; a non-null owner refuses. The preview
+token binds the whole original,
+Task revision and preserve-only custody; confirmation rechecks them before the
+existing lifecycle archive. No release continuation, publication, source cleanup,
+ledger rewrite or effect settlement occurs. FAILED and unknown effects remain.
+
+The same operation-reconcile owner can recover only this exact confirmed
+original's durable archive intent or outcome, with its complete original argument
+hash. Missing or contradictory evidence refuses; an earlier unsealed operational
+UNKNOWN is not adopted. See ADR-HUB-444-abandoned-release-service.
+
+An unassigned Workspace service card retains `streamId=null`. The authenticated
+current RM actor supplies the release Stream binding; that Stream must match the
+canonical original. An assigned service Stream must also match. Caller Workspace,
+current RM role and original/checklist/custody checks remain mandatory; a missing
+card assignment is never permission to adopt another Stream's release.
+
+For the exact abandoned-service preview argument family only, the existing
+operation-reconcile owner may recover an UNKNOWN preview from its retained
+interruption execution arguments. Original actor/Task/Workspace/hash and protocol
+must match, no confirm/token/foreign argument or cancellation is accepted, and
+no lifecycle intent/outcome may exist. The owner reads a fresh preserve-only
+preview through the same leases and canonical checks, then settles that original
+with its preview result and retained prior diagnostic. It neither archives nor
+replays a confirmed operation. The fresh token still needs separate confirmation.
+Original operation-get reads that result after a lost reconciliation reply.
+Other unsealed UNKNOWN families remain unchanged.

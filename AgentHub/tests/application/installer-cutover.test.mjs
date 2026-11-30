@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
-import { installerCutoverOperation, installerCutoverSnapshot } from "../../src/application/installer-cutover.mjs";
+import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
+  installerCutoverSnapshot, wakeRefusedInstallerWait } from "../../src/application/installer-cutover.mjs";
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 import { DatabaseSync } from "node:sqlite";
 
@@ -73,6 +74,101 @@ test("wait snapshot retains unknown execution and pending admission instead of d
   assert.deepEqual([snapshot().activeCount, snapshot().unknownCount, snapshot().pendingAdmission], [2, 1, true]);
   release(); await pending;
   assert.equal(snapshot().pendingAdmission, false);
+});
+
+test("wait opens admission until the owning runtime claims idle and a pre-stop refusal wakes the exact queued input", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-cutover-atomic-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  await mkdir(dataDir);
+  const store = new MaintenanceOperationStore({ dataDir });
+  const threadId = process.platform === "win32" ? root.toLowerCase() : root;
+  const operation = store.create({ operationId: "atomic-wait", kind: "restart",
+    streamId: "agent-hub-installer", threadId, status: "running", phase: "installer-waiting",
+    metadata: { autonomousInstaller: { runtimeRoot: root, mode: "wait", waitAdmissionProtocol: 2 } } });
+  const processIdentity = { pid: process.pid, instanceId: "original-instance", releaseId: "original-release" };
+  const target = { streamId: "stream", provider: "codex", threadId: "thread" };
+  const queued = [], launches = [];
+  let run, releaseAdmission, onAdmitting;
+  const coordinator = new RunCoordinator({
+    ...coordinatorPorts(),
+    taskRuns: { forTask: () => run },
+    providers: { call: async (_, method, current) => {
+      assert.equal(method, "completeManagedRun");
+      current.status = "completed";
+    } },
+    isRuntimeStopping: () => installerAdmissionClosed(installerCutoverOperation(store, dataDir)),
+    externalActivity: async () => {
+      if (onAdmitting) {
+        const started = onAdmitting;
+        onAdmitting = null;
+        await new Promise(resolve => { releaseAdmission = resolve; started(); });
+      }
+      return { state: "inactive" };
+    },
+    beginRun: async () => (run = { ...target, id: "run", status: "running", turnId: "turn" }),
+    launchTurn: async (_, input) => { launches.push(input); },
+    deferInput: async (input, attachments, options) => {
+      queued.push({ input, attachments, ...options });
+      return { id: "queued", item: { id: "queued" } };
+    },
+  });
+  const observe = () => ({ live: true, ready: true, process: processIdentity,
+    installerCutover: installerCutoverSnapshot({
+      operation: installerCutoverOperation(store, dataDir),
+      runs: run ? [run] : [],
+      pendingAdmission: coordinator.hasPendingAdmission(() => true),
+    }),
+  });
+  const claim = (expected = processIdentity) => claimInstallerWaitCutover({
+    store, dataDir, observe, isStopping: () => false,
+  }, { operationId: operation.operationId, process: expected,
+    oldProcesses: [{ pid: 1 }, { pid: processIdentity.pid }] });
+  assert.equal(observe().installerCutover.admissionClosed, false);
+  await assert.rejects(claim({ ...processIdentity, instanceId: "foreign" }), /identity/u);
+  const admitting = new Promise(resolve => { onAdmitting = resolve; });
+  const first = coordinator.submitClientInput({ input: "before cutover", target, clientUserMessageId: "first-id" });
+  await admitting;
+  const duringAdmission = (await claim()).installerCutover;
+  assert.equal(duringAdmission.admissionClosed, false);
+  assert.equal(duringAdmission.pendingAdmission, true);
+  releaseAdmission();
+  await first;
+  assert.deepEqual(launches, ["before cutover"]);
+  run.activityUnknown = true;
+  await assert.rejects(claim(), /unknown/u);
+  run.activityUnknown = false;
+  const whileRunning = (await claim()).installerCutover;
+  assert.equal(whileRunning.activeCount, 1);
+  assert.equal(whileRunning.admissionClosed, false);
+  await coordinator.completeManaged(run, {});
+
+  const closed = (await claim()).installerCutover;
+  assert.equal(closed.admissionClosed, true);
+  assert.equal(closed.revision, operation.revision + 1);
+  assert.equal((await claim()).installerCutover.revision, closed.revision);
+  assert.equal(store.getReadonly(operation.operationId).phase, "installer-stopping");
+  const second = await coordinator.submitClientInput({
+    input: "after cutover claim", target, clientUserMessageId: "second-id", attachments: ["kept-image"],
+  });
+  assert.equal(second.reason, "runtime-restart");
+  assert.deepEqual(queued.map(entry => [entry.clientUserMessageId, entry.attachments]), [
+    ["second-id", ["kept-image"]],
+  ]);
+  const release = store.transition(operation.operationId,
+    { status: "failed", phase: "installer-wait-refused", outcome: "wait-refused" },
+    { expectedRevision: closed.revision });
+  assert.equal(release.applied, true);
+  let wakeResult;
+  const wake = () => {
+    const saved = queued.shift();
+    wakeResult = coordinator.submitClientInput({ ...saved, target });
+  };
+  assert.equal(wakeRefusedInstallerWait({ store, dataDir, wake }, "foreign"), false);
+  assert.equal(wakeRefusedInstallerWait({ store, dataDir, wake }, operation.operationId), true);
+  await wakeResult;
+  assert.deepEqual(launches, ["before cutover", "after cutover claim"]);
+  assert.equal(queued.length, 0);
 });
 
 test("fresh runtime SQLite without maintenance schema is readonly absence, malformed schema still refuses", async () => {

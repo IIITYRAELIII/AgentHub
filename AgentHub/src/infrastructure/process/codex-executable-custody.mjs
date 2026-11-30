@@ -57,7 +57,8 @@ export function acquireCodexExecutableCustody(bundle, { platform = process.platf
     });
     let ready = false, closed = false, output = "", timer;
     let refused = false;
-    let mainChanged = false, memberChanged = false;
+    let mainChanged = false;
+    let memberChanged = false;
     let settleClose;
     const completion = new Promise(resolveClose => { settleClose = resolveClose; });
     // Only a confirmed mismatch from the held recorded main overrides availability.

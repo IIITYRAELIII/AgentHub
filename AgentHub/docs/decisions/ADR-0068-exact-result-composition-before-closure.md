@@ -43,7 +43,7 @@ bind its exact identities into the existing preview token and closure receipt.
 
 Composition validation uses a fresh temporary instance of the existing release
 Git owner and its unchanged prepareCandidate algorithm. The temporary instance
-inherits the contour-effects policy and never touches the live candidate or its
+never touches the live candidate or its
 checkpoint. Return only validation identities, never a publishable scratch path.
 Copy source Git objects through a temporary bundle, without copying or disabling
 repository hooks/configuration; Git clone protection remains enabled. The primary

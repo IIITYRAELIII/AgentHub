@@ -10,6 +10,7 @@ import { TerminalTurnCommitService } from "../../../src/application/terminal-tur
 import {
   createCodexTerminalAuditScheduler,
 } from "../../../src/composition/provider-runtime-wiring-composition.mjs";
+import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { MessageCommandLedgerStore } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { CodexTerminalAudit } from "../../../src/providers/codex/codex-terminal-audit.mjs";
@@ -18,6 +19,8 @@ import {
   readCodexTurnUsage,
   scanCodexHistoricalRollout,
 } from "../../../src/providers/codex/codex-turn-usage.mjs";
+
+import { createInterstreamMessage, interstreamAuditContentHash } from "../../../src/domain/interstream-message.mjs";
 
 function completion(overrides = {}) {
   return {
@@ -33,6 +36,58 @@ function completion(overrides = {}) {
     ...overrides,
   };
 }
+
+test("queued observed Codex answers restore the audited root for new and migrated exact revisions", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-ready-origin-"));
+  const origin = { workspaceId: "w", workspaceName: "Hub", streamId: "s", streamName: "Sender",
+    provider: "codex", sourceThreadId: "other", requestId: "review" };
+  const prompt = createInterstreamMessage({ ...origin, text: "Review this" });
+  const clientUserMessageId = "mcp:review";
+  const evidence = { origin, toolName: "hub_stream_message_send", argumentsHash: "1".repeat(64),
+    contentHash: interstreamAuditContentHash(prompt) };
+  const lookupInterstreamOrigin = id => id === clientUserMessageId ? evidence : null;
+  const store = new ProviderTurnTerminalStore({ dataDir, lookupInterstreamOrigin, mutationTimeoutMs: 100 });
+  const reader = new TaskReadStateStore({ dataDir, lookupInterstreamOrigin });
+  await reader.initialize();
+  t.after(async () => { await reader.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const root = { role: "user", itemId: clientUserMessageId, kind: "interstream", text: "Review this" };
+  const save = (turnId, messages, startTurnId = turnId) => store.commit({
+    ...completion({ turnId }), lastMessage: { text: "Heading", updatedAt: "2026-08-25T12:00:00Z" },
+    payload: { history: { promptPreview: prompt, userMessages: messages,
+      providerStart: { turnId: startTurnId, clientUserMessageId } } },
+  });
+  await save("observed", [root]);
+  await save("mixed", [root, { role: "user", text: "Another question" }]);
+  await save("foreign", [root], "wrong");
+  await save("changed", [{ ...root, text: "Different body" }]);
+  const ready = () => reader.readyAnswers("codex", "thread-1", null);
+  const labels = () => Object.fromEntries(ready().map(row => [row.turnId, row.interstreamOnly || row.title]));
+  const expected = { observed: true, mixed: "Heading", changed: "Heading", foreign: "Heading" };
+  assert.deepEqual(labels(), expected);
+  assert.equal(reader.committedAnswer({ provider: "codex", threadId: "thread-1", turnId: "observed" }).interstreamOnly, true);
+  const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    db.exec("UPDATE ready_answer_index SET interstream=0; UPDATE ready_answer_title SET prefix=NULL");
+    const terminal = new TerminalTurnCommitService({ store });
+    const service = new TurnEndDeliveryService({ terminalCommits: terminal, notifications: { values: () => [] },
+      taskRuns: { forEvent: () => null }, logger: { error() {} } });
+    db.exec("UPDATE provider_turn_terminal_outbox SET state='delivered'");
+    let attempts = 0;
+    terminal.backfillReadyAnswerTitles = async options => {
+      if (++attempts > 1) return store.backfillReadyAnswerTitles(options);
+      db.exec("BEGIN IMMEDIATE");
+      try { return await store.backfillReadyAnswerTitles(options); }
+      finally { db.exec("ROLLBACK"); }
+    };
+    await assert.rejects(service.retryPendingProjections({ recoverProjecting: true }), /busy|locked/iu);
+    await service.retryPendingProjections();
+    assert.deepEqual(labels(), expected);
+    const version = reader.readyAnswerRevision;
+    await service.retryPendingProjections();
+    assert.equal(reader.readyAnswerRevision, version);
+    assert.equal(attempts, 2);
+  } finally { db.close(); }
+});
 
 test("terminal store strips oversized client identity before serializing payload", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-terminal-bounded-id-"));
@@ -1282,6 +1337,7 @@ test("startup admits only the current command revision before and after legacy c
   try {
     database.exec(`
       DROP INDEX provider_turn_terminal_outbox_command_intent_idx;
+      DROP INDEX IF EXISTS provider_turn_terminal_outbox_legacy_command_idx;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_state;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_client_user_message_id;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_last_error;
@@ -1317,6 +1373,55 @@ test("startup admits only the current command revision before and after legacy c
   }
 });
 
+test("opening the terminal owner reads only legacy command identities and retains exact channel decisions", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-legacy-command-"));
+  let database;
+  t.after(async () => {
+    database?.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const seed = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const cases = [
+    ["preferred", "  history  ", "completion", "history"],
+    ["fallback", null, "  completion  ", "completion"],
+    ["empty", "", "unused", null],
+    ["nul", "bad\0id", "unused", null],
+    ["wide", "😀".repeat(101), "unused", null],
+    ["ordinary", null, null, null],
+    ["malformed", null, null, null],
+    ["acked", null, null, null],
+  ];
+  for (const [turnId] of cases) await seed.commit(completion({ turnId }));
+  database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  database.exec("DROP INDEX IF EXISTS provider_turn_terminal_outbox_legacy_command_idx");
+  const update = database.prepare(`UPDATE provider_turn_terminal_outbox SET command_state=?,
+    command_updated_at=NULL, command_client_user_message_id=NULL, payload_json=? WHERE turn_id=?`);
+  const sentinel = "unrelated-legacy-body-".repeat(2048);
+  for (const [turnId, history, completionId] of cases) {
+    const payload = JSON.stringify({ history: { clientUserMessageId: history },
+      completion: { clientUserMessageId: completionId }, finalAnswer: sentinel });
+    update.run(turnId === "acked" ? "acked" : "not-required",
+      turnId === "malformed" ? "{invalid" : payload, turnId);
+  }
+  const originalParse = JSON.parse;
+  const parses = [];
+  t.mock.method(JSON, "parse", (value, ...args) => {
+    if (typeof value === "string" && value.includes(sentinel)) parses.push(value.length);
+    return originalParse(value, ...args);
+  });
+  for (let pass = 0; pass < 2; pass++) {
+    const store = new ProviderTurnTerminalStore({ dataDir });
+    await store.committedProjectionKeys([completion({ turnId: "preferred" })]);
+    for (const [turnId, , , id] of cases) {
+      const row = database.prepare(`SELECT command_state, command_client_user_message_id
+        FROM provider_turn_terminal_outbox WHERE turn_id=?`).get(turnId);
+      assert.equal(row.command_state, id ? "intent" : turnId === "acked" ? "acked" : "not-required", turnId);
+      assert.equal(row.command_client_user_message_id, id, turnId);
+    }
+    assert.deepEqual(parses, []);
+  }
+});
+
 test("startup reconciles every page of command intents without touching pending history", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-startup-pages-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -1339,4 +1444,131 @@ test("startup reconciles every page of command intents without touching pending 
   available = true;
   assert.equal((await owner.prepareStartupCommandAdmission()).reconciled, 101);
   assert.equal((await store.pendingProjections({ limit: 101 })).length, 101);
+});
+
+test("pre-title ready entries retain their addresses until background recovery fills their titles", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-ready-title-upgrade-"));
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const reader = new TaskReadStateStore({ dataDir });
+  try {
+    for (let i = 0; i < 10; i++) await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: "Title " + i }));
+    const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+    try {
+      db.exec("DROP TRIGGER ready_answer_title_insert; DROP TRIGGER ready_answer_title_update; DROP TRIGGER ready_answer_title_delete; DROP TABLE ready_answer_title");
+    } finally { db.close(); }
+    await reader.initialize();
+    const queue = () => reader.readyAnswers("codex", "thread-1", null);
+    const old = queue();
+    assert.equal(old.length, 10);
+    assert.ok(old.every(entry => entry.title === undefined));
+    const initial = reader.readyAnswerRevision;
+    await terminal.backfillReadyAnswerTitles();
+    const filled = queue();
+    assert.deepEqual(filled.map(({title, ...address}) => address), old);
+    assert.deepEqual(filled.map(entry => entry.title), old.map(entry => "Title " + entry.turnId.slice(4)));
+    const version = reader.readyAnswerRevision;
+    assert.ok(version > initial);
+    await terminal.backfillReadyAnswerTitles();
+    assert.equal(reader.readyAnswerRevision, version);
+  } finally {
+    await reader.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("legacy sparse revision opens at its proven time before recovery and survives exact ACK", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-sparse-answer-"));
+  const reader = new TaskReadStateStore({ dataDir });
+  await reader.initialize();
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const prior = completion({ startedAt: "2026-08-25T11:59:00.000Z" });
+  const emptyVersion = reader.readyAnswerRevision;
+  await terminal.commit(prior);
+  assert.ok(reader.readyAnswerRevision > emptyVersion);
+  const corrected = await terminal.commit({ ...prior, finalAnswer: "Corrected", completedAt: null });
+  const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    // Older builds retained the undated correction while the prior outbox kept its exact time.
+    db.exec(`UPDATE provider_turn_terminals SET payload_json=json_set(payload_json,
+      '$.completion.completedAt',NULL,'$.lastMessage.updatedAt',NULL),
+      last_message_json=json_set(last_message_json,'$.updatedAt',NULL);
+      UPDATE provider_turn_terminal_outbox SET payload_json=json_set(payload_json,
+        '$.completion.completedAt',NULL,'$.lastMessage.updatedAt',NULL) WHERE terminal_revision=2;
+      DELETE FROM ready_answer_index`);
+    const payload = () => db.prepare("SELECT payload_json FROM provider_turn_terminals").get().payload_json;
+    const original = payload();
+    const ready = () => reader.readyAnswers(prior.provider, prior.threadId, null);
+    const expected = { provider: prior.provider, threadId: prior.threadId, turnId: prior.turnId,
+      revision: 2, completedAt: prior.completedAt, title: "Corrected" };
+    assert.deepEqual(ready(), [expected]);
+    assert.equal(reader.committedAnswer(prior).text, "Corrected");
+    const claimed = await terminal.claim(corrected.outbox);
+    assert.deepEqual(ready(), [expected]);
+    await terminal.acknowledge(claimed);
+    assert.deepEqual(ready(), [expected]);
+    assert.equal(payload(), original);
+    const visibleVersion = reader.readyAnswerRevision;
+    assert.equal((await terminal.commit({ ...prior, finalAnswer: "Corrected", completedAt: null })).created, false);
+    assert.equal(reader.readyAnswerRevision, visibleVersion);
+    const replacement = await terminal.commit({ ...prior, finalAnswer: "New revision" });
+    assert.equal(await terminal.acknowledge(claimed), null);
+    assert.equal(ready()[0].revision, replacement.terminal.terminalRevision);
+    assert.equal(ready()[0].title, "New revision");
+    const undated = { ...prior, turnId: "no-time", completedAt: null };
+    await terminal.commit(undated);
+    assert.equal(reader.committedAnswer(undated), null);
+    assert.equal(ready().length, 1);
+  } finally {
+    db.close();
+    await reader.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("pending legacy answers keep exact labels and cursors without decoding terminal bodies on each read", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-pending-summary-"));
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store });
+  const reader = new TaskReadStateStore({ dataDir });
+  await reader.initialize();
+  t.after(async () => { await reader.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const body = "pending-body-sentinel".repeat(4000);
+  for (let i = 0; i < 10; i++) {
+    const heading = i === 0 ? "a".repeat(511) + String.fromCodePoint(0x1f600) : "Title " + i;
+    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body }));
+  }
+  const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "", status: "failed" }));
+  const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    db.exec("DELETE FROM ready_answer_index; UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2'");
+    const id = { accountId: "owner", provider: "codex", threadId: "thread-1" };
+    const cursor = await reader.markRead({ ...id, answerAtMs: Date.parse(completion().completedAt),
+      answerTurnId: "old-4", answerRevision: 1 });
+    const visible = () => reader.readyAnswers(id.provider, id.threadId, cursor).sort((a,b) => a.turnId.localeCompare(b.turnId));
+    const before = visible();
+    assert.equal(before.length, 10);
+    const states = () => db.prepare("SELECT turn_id,state FROM provider_turn_terminal_outbox ORDER BY turn_id").all();
+    const pending = states();
+    await terminal.backfillReadyAnswerTitles();
+    assert.deepEqual(states(), pending);
+    await reader.close();
+    await reader.initialize();
+    const parse = JSON.parse;
+    const spy = t.mock.method(JSON, "parse", (value, ...args) => {
+      if (typeof value === "string") assert.equal(value.includes("pending-body-sentinel"), false);
+      return parse(value, ...args);
+    });
+    assert.deepEqual(visible(), before);
+    assert.deepEqual(visible(), before);
+    assert.deepEqual(reader.get(id), cursor);
+    spy.mock.restore();
+    const corrected = await terminal.commit(completion({ turnId: "old-3", status: "failed", finalAnswer: "" }));
+    assert.equal(corrected.terminal.terminalRevision, 2);
+    assert.equal(visible().some(a => a.turnId === "old-3"), false);
+    assert.equal(await reader.markRead({ ...id, answerAtMs: cursor.answerAtMs, answerTurnId: "old-3", answerRevision: 1 }), null);
+    assert.deepEqual(reader.get(id), cursor);
+    const delivered = await terminal.claim(empty.outbox);
+    await terminal.acknowledge(delivered);
+    assert.equal(visible().some(a => a.turnId === "empty"), false);
+  } finally { db.close(); }
 });

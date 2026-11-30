@@ -1,9 +1,14 @@
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { trustedWindowsPowerShellPath } from "../process/system-boot-identity.mjs";
 
 const source = fileURLToPath(new URL("./windows-delete-verified-entry.cs", import.meta.url));
+// Keep this caller's reviewed native body immutable through all admitted files.
+// The new explicit path compiles this captured text, never rereads a mutable
+// source pathname after admission. Existing receipt deletion remains unchanged.
+const legacyNativeBody = readFileSync(source, "utf8");
 export function queryInstallerWorkerRetired(worker) {
   if (process.platform !== "win32" || !Number.isSafeInteger(worker?.pid) || worker.pid <= 0 || !/^\d+$/u.test(worker.created ?? ""))
     return Promise.reject(Error("Installer worker native identity is required"));
@@ -67,4 +72,36 @@ export function deleteVerifiedWindowsEntry(target, identity, {
       else resolve();
     });
   });
+}
+
+// The explicit legacy backup owner supplies all retained anchor and ancestor
+// identities. The existing native backup helper verifies/hash-pins those open
+// handles through deletion; no transport/evidence owner is substituted.
+export function deleteVerifiedLegacySnapshot(target, identity, anchors) {
+  if (process.platform !== "win32") return Promise.reject(Error("Legacy snapshot deletion requires Windows"));
+  const records = [identity, ...anchors];
+  if (records.some(r => !/^\d+$/u.test(r.dev) || !/^\d+$/u.test(r.ino)
+    || !/^\d+$/u.test(r.size) || !/^[a-f0-9]{64}$/u.test(r.sha256))) {
+    return Promise.reject(Error("Legacy snapshot requires exact sealed identities/hashes"));
+  }
+  const parents = [...new Map(records.flatMap(r => r.parents).map(r => [path.resolve(r.path).toLowerCase(), r])).values()];
+  const code = ["$ErrorActionPreference='Stop'", "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)",
+    "Add-Type -TypeDefinition $env:AGENT_HUB_LEGACY_NATIVE_BODY", "$a=ConvertFrom-Json $env:AGENT_HUB_LEGACY_ANCHORS",
+    "$p=ConvertFrom-Json $env:AGENT_HUB_LEGACY_PARENTS",
+    "[AgentHubVerifiedEntryDeletion]::DeleteLegacySnapshot($env:AGENT_HUB_VERIFIED_DELETE_PATH,",
+    "$env:AGENT_HUB_VERIFIED_DELETE_VOLUME,$env:AGENT_HUB_VERIFIED_DELETE_INDEX,$env:AGENT_HUB_VERIFIED_DELETE_SIZE,",
+    "$env:AGENT_HUB_LEGACY_SHA,[string[]]@($a.path),[string[]]@($a.dev),[string[]]@($a.ino),[string[]]@($a.size),[string[]]@($a.sha256),",
+    "[string[]]@($p.path),[string[]]@($p.dev),[string[]]@($p.ino))", "'deleted'"].join("\n");
+  return new Promise((resolve, reject) => execFile(trustedWindowsPowerShellPath(process.env),
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(code, "utf16le").toString("base64")], {
+      windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024,
+      // No execution deadline abandons an admitted destructive child.
+      env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, PATH: process.env.PATH,
+        AGENT_HUB_VERIFIED_DELETE_SOURCE: source, AGENT_HUB_VERIFIED_DELETE_PATH: path.resolve(target),
+        AGENT_HUB_VERIFIED_DELETE_VOLUME: identity.dev, AGENT_HUB_VERIFIED_DELETE_INDEX: identity.ino,
+        AGENT_HUB_VERIFIED_DELETE_SIZE: identity.size, AGENT_HUB_LEGACY_SHA: identity.sha256,
+        AGENT_HUB_LEGACY_NATIVE_BODY: legacyNativeBody,
+        AGENT_HUB_LEGACY_ANCHORS: JSON.stringify(anchors.map(({ path, dev, ino, size, sha256 }) => ({ path, dev, ino, size, sha256 }))),
+        AGENT_HUB_LEGACY_PARENTS: JSON.stringify(parents) },
+    }, (error, stdout) => error ? reject(error) : String(stdout).trim() === "deleted" ? resolve() : reject(Error("Legacy deletion reply unknown"))));
 }

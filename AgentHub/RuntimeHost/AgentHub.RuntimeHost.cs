@@ -96,6 +96,8 @@ namespace AgentHub.RuntimeHost
         private static extern bool ProcessIdToSessionId(uint pid, out uint session);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder image, ref uint length);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(IntPtr file, StringBuilder path, uint length, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -299,12 +301,38 @@ namespace AgentHub.RuntimeHost
                 if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
                 if (value != IntPtr.Zero) Marshal.FreeHGlobal(value);
                 CloseHandle(parent);
-                if (cleanupUnknown) throw new InvalidOperationException("Suspended child cleanup remains unknown");
+                if (cleanupUnknown) throw new IndependentLaunchCleanupUnknownException();
             }
+        }
+
+        private sealed class IndependentLaunchCleanupUnknownException : InvalidOperationException
+        {
+            public IndependentLaunchCleanupUnknownException() : base("Suspended child cleanup remains unknown") { }
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DuplicateHandle(IntPtr sourceProcess, IntPtr source, IntPtr targetProcess,
+            out IntPtr target, uint access, bool inherit, uint options);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFilePointerEx(IntPtr file, long distance, out long position, uint origin);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint GetFileType(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(IntPtr handle, out NativeFileInformation information);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeFileInformation
+        {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
@@ -471,6 +499,26 @@ namespace AgentHub.RuntimeHost
                 Path.AltDirectorySeparatorChar);
             try
             {
+                if ((args.Length == 1 && args[0] == "--local-window")
+                    || (args.Length == 0 && String.Equals(Path.GetFileName(Assembly.GetExecutingAssembly().Location),
+                        "AgentHub.Control.exe", StringComparison.OrdinalIgnoreCase)))
+                    return OpenLocalWindow(runtimeRoot);
+                if (args.Length >= 4 && args[0] == "--local-window-worker")
+                {
+                    runtimeRoot = Path.GetFullPath(args[1]);
+                    string workerDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                    if (!String.Equals(Path.GetDirectoryName(workerDirectory), Path.Combine(runtimeRoot, "releases"), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("Local window worker is outside installed releases");
+                    EnsureDirectoryWithoutReparsePoint(workerDirectory, "Unsafe local window worker directory");
+                    var workerArguments = new string[args.Length - 2];
+                    Array.Copy(args, 2, workerArguments, 0, workerArguments.Length);
+                    return RunLocalWindowWorker(runtimeRoot, workerArguments);
+                }
+                if (args.Length == 3 && args[0] == "--local-window-entry")
+                {
+                    CheckLocalWindowIdentity(args[1], args[2]);
+                    return Run(runtimeRoot, false, null, args[1], args[2]);
+                }
                 if (args.Length == 4 && args[0] == "--package-backup-recovery")
                     return PackageBackupRecovery(args);
                 if (args.Length == 2 && args[0] == "--check-package-bootstrap")
@@ -548,7 +596,8 @@ namespace AgentHub.RuntimeHost
             }
         }
 
-        private static int Run(string runtimeRoot, bool checkOnly, string[] ownedEntry = null)
+        private static int Run(string runtimeRoot, bool checkOnly, string[] ownedEntry = null,
+            string localOperation = null, string localRelease = null)
         {
             bool inheritedAtEntry;
             if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inheritedAtEntry))
@@ -581,6 +630,8 @@ namespace AgentHub.RuntimeHost
             EnsureRegularFile(currentFile, "Agent Hub current.json is missing or unsafe");
             Dictionary<string, object> pointer = MeasureStartup(runtimeRoot, "current-pointer", "io", delegate { return ReadJsonObject(currentFile); });
             string current = RequiredString(pointer, "current");
+            if (localRelease != null && current != localRelease)
+                throw new InvalidOperationException("The selected local release changed before native launch");
             if (current == "." || current == ".." || !ReleaseIdPattern.IsMatch(current))
             {
                 throw new InvalidOperationException("Agent Hub has no valid current runtime release");
@@ -628,6 +679,8 @@ namespace AgentHub.RuntimeHost
             start.EnvironmentVariables["AGENT_HUB_RUNTIME_ROOT"] = runtimeRoot;
             start.EnvironmentVariables["AGENT_HUB_RELEASE_ID"] = current;
             start.EnvironmentVariables["AGENT_HUB_HOST_PID"] = Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+            start.EnvironmentVariables.Remove("AGENT_HUB_LOCAL_START_OPERATION_ID");
+            if (localOperation != null) start.EnvironmentVariables["AGENT_HUB_LOCAL_START_OPERATION_ID"] = localOperation;
             start.EnvironmentVariables["AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL"] = packageHandoffAvailable ? "1" : "";
             // The one-use native launch capability is not an application secret
             // and must not be inherited by provider children or public snapshots.
@@ -1197,6 +1250,381 @@ namespace AgentHub.RuntimeHost
             return 0;
         }
 
+        private static void CheckLocalWindowIdentity(string operation, string release)
+        {
+            Guid id;
+            if (!Guid.TryParseExact(operation, "D", out id)
+                || release.Length > 128 || release == "." || release == ".." || !ReleaseIdPattern.IsMatch(release))
+                throw new InvalidOperationException("Invalid local window operation or release");
+        }
+
+        private static int OpenLocalWindow(string root)
+        {
+            bool inherited;
+            if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inherited))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (inherited)
+            {
+                uint parent;
+                ProcessInformation child = CreateIndependentProcess(Assembly.GetExecutingAssembly().Location,
+                    " --local-window", root, out parent);
+                CloseHandle(child.Thread);
+                CloseHandle(child.Process);
+                return 0;
+            }
+            string gateName = AcceptanceObjectName(Path.GetDirectoryName(StableHostImage(root))) + ".local-window";
+            using (var gate = new Mutex(false, gateName))
+            {
+                bool held;
+                try { held = gate.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
+                if (!held) return 0;
+                try { return RunLocalWindow(root); }
+                finally { gate.ReleaseMutex(); }
+            }
+        }
+
+        private static int RunLocalWindow(string root)
+        {
+            Dictionary<string, object> pointer = ReadJsonObject(Path.Combine(root, "current.json"));
+            string release = RequiredString(pointer, pointer.ContainsKey("localWindowRelease") ? "localWindowRelease" : "current");
+            CheckLocalWindowIdentity(Guid.Empty.ToString("D"), release);
+            string directory = Path.Combine(root, "releases", release);
+            const string relative = "src/composition/local-window-control-stdio.mjs";
+            VerifyManifest(directory, release, root);
+            if (!ManifestDeclares(directory, relative))
+                throw new InvalidOperationException("The installed package has no local window");
+            var start = new ProcessStartInfo(FindNodeExecutable(), QuoteArgument(Path.Combine(directory, relative)) + " --window");
+            start.WorkingDirectory = directory;
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            start.EnvironmentVariables["AGENT_HUB_RUNTIME_ROOT"] = root;
+            start.EnvironmentVariables["AGENT_HUB_LOCAL_WINDOW_HELPER"] = Path.Combine(directory, "AgentHub.RuntimeHost.exe");
+            using (Process child = Process.Start(start))
+            {
+                child.WaitForExit();
+                return child.ExitCode;
+            }
+        }
+
+        private static int RetireFromLocalWindow(string root, string[] args)
+        {
+            string original = args[1], release = args[2], instanceToken = args[4];
+            CheckLocalWindowIdentity(original, release);
+            int nodePid;
+            Guid token;
+            if (!Int32.TryParse(args[3], NumberStyles.None, CultureInfo.InvariantCulture, out nodePid)
+                || nodePid <= 0 || !Guid.TryParseExact(instanceToken, "D", out token))
+                throw new InvalidOperationException("Invalid original Hub instance");
+            Mutex gate = EnterPackageGate(root);
+            IntPtr job = IntPtr.Zero;
+            try
+            {
+                string originalFile = Path.Combine(root, "data", "bot.lock");
+                Dictionary<string, object> instance = ReadSharedInstance(originalFile);
+                if (RequiredString(ReadJsonObject(Path.Combine(root, "current.json")), "current") != release
+                    || RequiredString(instance, "instanceToken") != instanceToken
+                    || RequiredString(instance, "releaseId") != release
+                    || Convert.ToInt32(instance["pid"], CultureInfo.InvariantCulture) != nodePid)
+                    throw new InvalidOperationException("The selected Hub instance changed");
+                int hostPid = ProcessParentId(nodePid);
+                using (Process node = Process.GetProcessById(nodePid))
+                using (Process host = Process.GetProcessById(hostPid))
+                {
+                    job = OpenJobObject(4 | 8, false, PackageCohortJobName(root, hostPid));
+                    if (job == IntPtr.Zero)
+                        throw new InvalidOperationException("The installed Host Job is unavailable");
+                    bool childMember, hostMember, ownMember;
+                    if (!IsProcessInJob(node.Handle, job, out childMember) || !childMember
+                        || !IsProcessInJob(host.Handle, job, out hostMember) || !hostMember
+                        || !IsProcessInJob(GetCurrentProcess(), job, out ownMember) || ownMember
+                        || ProcessSecurityContext(host.Handle) != ProcessSecurityContext(GetCurrentProcess())
+                        || !String.Equals(ProcessImage(host.Handle), StableHostImage(root), StringComparison.OrdinalIgnoreCase)
+                        || ProcessParentId(nodePid) != hostPid
+                        || RequiredString(ReadSharedInstance(originalFile), "instanceToken") != instanceToken)
+                        throw new InvalidOperationException("The old Host or its Job could not be verified");
+                    Directory.CreateDirectory(Path.Combine(root, "data", "local-window"));
+                    string intent = Path.Combine(root, "data", "local-window", original + ".retire");
+                    using (var receipt = new FileStream(intent, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                    {
+                        byte[] bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new {
+                            original, release, instanceToken, nodePid, hostPid,
+                            nodeStarted = node.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
+                            hostStarted = host.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture)
+                        }));
+                        receipt.Write(bytes, 0, bytes.Length);
+                        receipt.Flush(true);
+                    }
+                    Environment.SetEnvironmentVariable("AGENT_HUB_LOCAL_START_OPERATION_ID", original);
+                    WriteLifetime(root, "local-window-retire", nodePid, null, false);
+                    RetirePackageCohort(job, node, host, delegate { }, 0, 45000);
+                    WriteLifetime(root, "local-window-retired", nodePid, null, false);
+                    return 0;
+                }
+            }
+            finally
+            {
+                if (job != IntPtr.Zero) CloseHandle(job);
+                LeaveAcceptanceGate(ref gate);
+            }
+        }
+
+        private static string ProcessImage(IntPtr handle)
+        {
+            var image = new StringBuilder(32768);
+            uint length = (uint)image.Capacity;
+            if (!QueryFullProcessImageName(handle, 0, image, ref length))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Process image is unavailable");
+            return Path.GetFullPath(image.ToString());
+        }
+
+        private static string StableHostImage(string root)
+        {
+            using (var file = new FileStream(Path.Combine(root, "AgentHub.RuntimeHost.exe"), FileMode.Open,
+                FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                return FinalPathOfFileHandle(file.SafeFileHandle.DangerousGetHandle()).Substring(4);
+        }
+
+        private static string FinalPathOfFileHandle(IntPtr handle)
+        {
+            var name = new StringBuilder(32768);
+            uint length = GetFinalPathNameByHandle(handle, name, (uint)name.Capacity, 0);
+            if (length == 0 || length >= name.Capacity)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return name.ToString();
+        }
+
+        private static string LegacyPointerFileIdentity(IntPtr file)
+        {
+            NativeFileInformation info;
+            if (!GetFileInformationByHandle(file, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return String.Format(CultureInfo.InvariantCulture, "{0:x8}:{1:x8}{2:x8}", info.Volume, info.IndexHigh, info.IndexLow);
+        }
+
+        private static bool IsLegacyPointerGuard(IntPtr file, Dictionary<string, object> guard)
+        {
+            uint type = GetFileType(file);
+            if (type == 0)
+            {
+                int error = Marshal.GetLastWin32Error();
+                // The handle was just duplicated into this process. Win32 also
+                // reports INVALID_HANDLE for non-file objects such as Events.
+                if (error == 0 || error == 6) return false;
+                throw new Win32Exception(error);
+            }
+            if (type != 1 || LegacyPointerFileIdentity(file) != RequiredString(guard, "fileIdentity")) return false;
+            long position;
+            if (!SetFilePointerEx(file, 0, out position, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return position.ToString(CultureInfo.InvariantCulture) == RequiredString(guard, "position");
+        }
+
+        private static void ReleaseLegacyPointerGuard(string root, string original, string release, Process host)
+        {
+            string record = LocalWindowReceipt(root, original, ".legacy-pointer");
+            if (!File.Exists(record)) return;
+            var guard = ReadJsonObject(record);
+            if (RequiredString(guard, "original") != original || RequiredString(guard, "release") != release
+                || Convert.ToInt32(guard["hostPid"], CultureInfo.InvariantCulture) != host.Id
+                || RequiredString(guard, "hostStarted") != host.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture))
+                throw new InvalidOperationException("The legacy pointer owner changed");
+            IntPtr inherited = new IntPtr(Int64.Parse(RequiredString(guard, "handle"), CultureInfo.InvariantCulture));
+            IntPtr local = GetCurrentProcess();
+            string intent = LocalWindowReceipt(root, original, ".legacy-pointer-releasing");
+            string consumed = LocalWindowReceipt(root, original, ".legacy-pointer-consumed");
+            bool releasing = File.Exists(intent);
+            if (releasing && File.ReadAllText(intent) != release)
+                throw new InvalidOperationException("The legacy pointer release intent changed");
+            IntPtr pinned;
+            if (!DuplicateHandle(host.Handle, inherited, local, out pinned, 0, false, 2))
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (!releasing || error != 6) throw new Win32Exception(error);
+            }
+            else
+            {
+                try
+                {
+                    if (IsLegacyPointerGuard(pinned, guard))
+                    {
+                        using (var pointer = File.OpenRead(Path.Combine(root, "current.json")))
+                        {
+                            IntPtr current = pointer.SafeFileHandle.DangerousGetHandle();
+                            if (LegacyPointerFileIdentity(current) != RequiredString(guard, "fileIdentity")
+                                || !String.Equals(FinalPathOfFileHandle(pinned), FinalPathOfFileHandle(current), StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("The retained handle belongs to a different pointer");
+                        }
+                        if (!releasing) WriteLocalWindowReceipt(root, original, ".legacy-pointer-releasing", release);
+                        IntPtr closed;
+                        if (!DuplicateHandle(host.Handle, inherited, local, out closed, 0, false, 3))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        CloseHandle(closed);
+                    }
+                    else if (!releasing) throw new InvalidOperationException("The retained pointer handle changed before release");
+                }
+                finally { CloseHandle(pinned); }
+            }
+            File.Move(record, consumed);
+        }
+
+        private static int RunLocalWindowWorker(string root, string[] args)
+        {
+            if (args.Length == 5 && args[0] == "--local-window-retire") return RetireFromLocalWindow(root, args);
+            if (args.Length == 3 && args[0] == "--local-window-launch") return LaunchFromLocalWindow(root, args[1], args[2]);
+            if (args.Length == 3 && args[0] == "--local-window-cancel-unstarted")
+            {
+                CheckLocalWindowIdentity(args[1], args[2]);
+                TryRefuseUnstartedLocalLaunch(root, args[1], args[2], "The interrupted operation never acquired native launch admission");
+                return 0;
+            }
+            if (args.Length == 5 && args[0] == "--local-window-parent")
+            {
+                CheckLocalWindowIdentity(args[3], args[4]);
+                int nodePid, hostPid;
+                if (!Int32.TryParse(args[1], out nodePid) || nodePid <= 0 || !Int32.TryParse(args[2], out hostPid) || hostPid <= 0)
+                    throw new InvalidOperationException("Invalid local window Ready evidence");
+                using (Process host = Process.GetProcessById(hostPid))
+                {
+                    if (ProcessParentId(nodePid) != hostPid || !String.Equals(ProcessImage(host.Handle),
+                        StableHostImage(root), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("Ready process belongs to a different Host");
+                    Dictionary<string, object> instance = ReadSharedInstance(Path.Combine(root, "data", "bot.lock"));
+                    if (Convert.ToInt32(instance["pid"], CultureInfo.InvariantCulture) != nodePid
+                        || RequiredString(instance, "releaseId") != args[4]
+                        || !Object.Equals(instance["ready"], true))
+                        throw new InvalidOperationException("Ready process lost custody before pointer release");
+                    Mutex gate = EnterPackageGate(root);
+                    try { ReleaseLegacyPointerGuard(root, args[3], args[4], host); }
+                    finally { LeaveAcceptanceGate(ref gate); }
+                }
+                return 0;
+            }
+            throw new InvalidOperationException("Unsupported local window worker action");
+        }
+
+        private static string LocalWindowReceipt(string root, string original, string suffix)
+        {
+            return Path.Combine(root, "data", "local-window", original + suffix);
+        }
+
+        private static void ReserveLocalWindowLaunch(string root, string original, string release, string error = null)
+        {
+            WriteLocalWindowReceipt(root, original, ".launching", new JavaScriptSerializer().Serialize(new { original, release, error }));
+        }
+
+        private static void TryRefuseUnstartedLocalLaunch(string root, string original, string release, string error)
+        {
+            // Compete for the same reservation as the launcher. An absent receipt
+            // alone proves nothing: the original helper could still be alive.
+            try { ReserveLocalWindowLaunch(root, original, release, error); }
+            catch (IOException) { return; }
+        }
+
+        private static int LaunchFromLocalWindow(string root, string original, string release)
+        {
+            CheckLocalWindowIdentity(original, release);
+            Mutex gate = null;
+            try
+            {
+                gate = EnterPackageGate(root);
+                if (RequiredString(ReadJsonObject(Path.Combine(root, "current.json")), "current") != release)
+                    throw new InvalidOperationException("The selected release changed");
+                string stable = StableHostImage(root);
+                foreach (Process process in Process.GetProcessesByName("AgentHub.RuntimeHost"))
+                {
+                    using (process)
+                    {
+                        if (process.HasExited || !String.Equals(ProcessImage(process.Handle), stable, StringComparison.OrdinalIgnoreCase)) continue;
+                        IntPtr job = OpenJobObject(4, false, PackageCohortJobName(root, process.Id));
+                        if (job == IntPtr.Zero) continue;
+                        try { if (!PackageJobIsEmpty(job)) throw new InvalidOperationException("Another installed Hub cohort is still live"); }
+                        finally { CloseHandle(job); }
+                    }
+                }
+                bool supportsIdentity = ManifestDeclares(Path.Combine(root, "releases", release),
+                    "src/composition/local-window-control-stdio.mjs");
+                string pointerFile = Path.Combine(root, "current.json");
+                using (FileStream pointerGuard = supportsIdentity ? null :
+                    new FileStream(pointerFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (pointerGuard != null && RequiredString(ReadJsonObject(pointerFile), "current") != release)
+                        throw new InvalidOperationException("The selected release changed before pointer pinning");
+                    uint parent;
+                    ReserveLocalWindowLaunch(root, original, release);
+                    ProcessInformation child;
+                    try
+                    {
+                        child = CreateIndependentProcessCore(Path.Combine(root, "AgentHub.RuntimeHost.exe"),
+                            supportsIdentity ? " --local-window-entry " + QuoteArgument(original) + " " + QuoteArgument(release) : "",
+                            root, out parent, delegate(ProcessInformation prepared) {
+                                if (pointerGuard != null)
+                                    PinLegacyPointerInChild(root, original, release, prepared, pointerGuard.SafeFileHandle.DangerousGetHandle());
+                                WriteLocalWindowReceipt(root, original, ".launched", prepared.ProcessId.ToString(CultureInfo.InvariantCulture));
+                                LeaveAcceptanceGate(ref gate);
+                            });
+                    }
+                    catch (Exception error)
+                    {
+                        if (!(error is IndependentLaunchCleanupUnknownException))
+                            WriteLocalWindowReceipt(root, original, ".refused", new JavaScriptSerializer().Serialize(new {
+                                original, release, error = error.Message
+                            }));
+                        throw;
+                    }
+                    CloseHandle(child.Thread);
+                    CloseHandle(child.Process);
+                }
+                return 0;
+            }
+            catch (Exception error)
+            {
+                TryRefuseUnstartedLocalLaunch(root, original, release, error.Message);
+                throw;
+            }
+            finally { LeaveAcceptanceGate(ref gate); }
+        }
+
+        private static void PinLegacyPointerInChild(string root, string original, string release,
+            ProcessInformation prepared, IntPtr file)
+        {
+            // A legacy entry reads plain current.json itself. The suspended
+            // child owns a duplicate of the share-denying handle across Resume,
+            // even if the panel and its worker disappear.
+            // Duplicates share the kernel file object's offset. A newly opened
+            // handle for this same file has a different offset even if Windows
+            // recycles its numeric slot after an interrupted release.
+            long nonce = (BitConverter.ToInt64(Guid.NewGuid().ToByteArray(), 0) & 0x3FFFFFFFFFFFFFFFL) | 0x4000000000000000L;
+            long position;
+            if (!SetFilePointerEx(file, nonce, out position, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            IntPtr inherited;
+            if (!DuplicateHandle(GetCurrentProcess(), file, prepared.Process, out inherited, 0, false, 2))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            using (Process process = Process.GetProcessById((int)prepared.ProcessId))
+                WriteLocalWindowReceipt(root, original, ".legacy-pointer", new JavaScriptSerializer().Serialize(new {
+                    original, release, hostPid = prepared.ProcessId,
+                    hostStarted = process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
+                    handle = inherited.ToInt64().ToString(CultureInfo.InvariantCulture),
+                    fileIdentity = LegacyPointerFileIdentity(file),
+                    position = position.ToString(CultureInfo.InvariantCulture)
+                }));
+        }
+
+        private static void WriteLocalWindowReceipt(string root, string original, string suffix, string value)
+        {
+            string receipt = LocalWindowReceipt(root, original, suffix);
+            Directory.CreateDirectory(Path.GetDirectoryName(receipt));
+            string staging = receipt + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                {
+                    byte[] data = Encoding.UTF8.GetBytes(value);
+                    output.Write(data, 0, data.Length);
+                    output.Flush(true);
+                }
+                File.Move(staging, receipt);
+            }
+            finally { try { File.Delete(staging); } catch (IOException) { } }
+        }
+
         // The old owner retains this pipe-connected launcher until its existing
         // exact ready proof commits, or until native cleanup has proved zero.
         // Only the newly created suspended child is assigned to this fresh Job.
@@ -1415,6 +1843,7 @@ namespace AgentHub.RuntimeHost
                 if (counts != null) record["counts"] = counts;
                 Guid operation;
                 string original = Environment.GetEnvironmentVariable("AGENT_HUB_RESTART_OPERATION_ID");
+                if (String.IsNullOrEmpty(original)) original = Environment.GetEnvironmentVariable("AGENT_HUB_LOCAL_START_OPERATION_ID");
                 if (Guid.TryParse(original, out operation)) record["operationId"] = original;
                 File.AppendAllText(Path.Combine(directory, "runtime-host-lifetime.jsonl"),
                     new JavaScriptSerializer().Serialize(record) + Environment.NewLine, new UTF8Encoding(false));
@@ -1434,19 +1863,12 @@ namespace AgentHub.RuntimeHost
             object version;
             object ownerRoot;
             object id;
-            if (!marker.TryGetValue("schemaVersion", out version) || (Convert.ToInt32(version) != 1 && Convert.ToInt32(version) != 2)
+            if (!marker.TryGetValue("schemaVersion", out version) || Convert.ToInt32(version) != 1
                 || !marker.TryGetValue("root", out ownerRoot)
                 || !String.Equals(Path.GetFullPath(Convert.ToString(ownerRoot)), Path.GetFullPath(runtimeRoot), StringComparison.OrdinalIgnoreCase)
                 || !marker.TryGetValue("id", out id) || String.IsNullOrWhiteSpace(Convert.ToString(id)))
             {
                 throw new InvalidOperationException("Release acceptance root identity mismatch");
-            }
-            if (Convert.ToInt32(version) == 2)
-            {
-                EnsureAcceptanceFile(runtimeRoot, markerFile);
-                RequireAcceptanceRoot(marker, "root", runtimeRoot);
-                if (RequiredString(marker, "profile") != "recording") throw new InvalidOperationException("Unknown release acceptance profile");
-                RequireAcceptanceRoot(marker, "recordingRoot", Path.Combine(runtimeRoot, "recording"));
             }
             string productionRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentHub");
             if (String.Equals(Path.GetFullPath(runtimeRoot), Path.GetFullPath(productionRoot), StringComparison.OrdinalIgnoreCase))
@@ -1454,15 +1876,6 @@ namespace AgentHub.RuntimeHost
                 throw new InvalidOperationException("Release acceptance cannot use the production root");
             }
             return marker;
-        }
-
-        private static void RequireAcceptanceRoot(Dictionary<string, object> value, string key, string expected)
-        {
-            string actual = RequiredString(value, key);
-            if (!Path.IsPathRooted(actual)
-                || !String.Equals(Path.GetPathRoot(actual), Path.GetPathRoot(expected), StringComparison.OrdinalIgnoreCase)
-                || !String.Equals(Path.GetFullPath(actual), Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Recording acceptance root identity mismatch: " + key);
         }
 
         private static void EnsureAcceptanceDirectory(string directory)
@@ -1496,47 +1909,12 @@ namespace AgentHub.RuntimeHost
             return value;
         }
 
-        private static string VerifyRecordingAcceptance(string runtimeRoot, Dictionary<string, object> acceptance)
-        {
-            string recordingRoot = Path.Combine(runtimeRoot, "recording");
-            EnsureAcceptanceDirectory(recordingRoot);
-            string providerHash = RequiredString(acceptance, "recordingMarkerSha256");
-            string projectsHash = RequiredString(acceptance, "projectConfigurationSha256");
-            Dictionary<string, object> provider = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(recordingRoot, "recording-provider.json"), providerHash);
-            Dictionary<string, object> preparation = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(runtimeRoot, "contour-preparation.json"), RequiredString(acceptance, "preparationSha256"));
-            Dictionary<string, object> projects = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(recordingRoot, "recording-projects.json"), projectsHash);
-            Dictionary<string, object> config = ReadVerifiedAcceptanceJson(runtimeRoot, Path.Combine(runtimeRoot, "config.json"), RequiredString(acceptance, "configSha256"));
-            RequireAcceptanceRoot(provider, "root", recordingRoot);
-            RequireAcceptanceRoot(preparation, "root", runtimeRoot);
-            RequireAcceptanceRoot(projects, "root", recordingRoot);
-            RequireAcceptanceRoot(config, "dataDir", Path.Combine(runtimeRoot, "data"));
-            object raw;
-            Dictionary<string, object> profile = config.TryGetValue("testContourRecording", out raw) ? raw as Dictionary<string, object> : null;
-            if (profile == null) throw new InvalidOperationException("Recording acceptance config has no profile");
-            RequireAcceptanceRoot(profile, "root", recordingRoot);
-            if (!profile.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || !provider.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || RequiredString(provider, "kind") != "literal-recording-provider" || RequiredString(provider, "externalEffects") != "deny"
-                || !preparation.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || RequiredString(preparation, "kind") != "owned-contour-preparation" || RequiredString(preparation, "phase") != "prepared"
-                || !preparation.TryGetValue("bootable", out raw) || !(raw is bool) || (bool)raw
-                || RequiredString(preparation, "recordingMarkerSha256") != providerHash || RequiredString(preparation, "configSha256") != projectsHash
-                || !projects.TryGetValue("schemaVersion", out raw) || Convert.ToInt32(raw) != 1
-                || RequiredString(projects, "kind") != "recording-project-configuration" || RequiredString(projects, "markerSha256") != providerHash)
-                throw new InvalidOperationException("Recording acceptance profile identity mismatch");
-            foreach (string database in new[] { "journal.sqlite", "runtime.sqlite", "message-command-ledger.sqlite" })
-                EnsureAcceptanceFile(runtimeRoot, Path.Combine(runtimeRoot, "data", database));
-            return recordingRoot;
-        }
-
         private static void ApplyReleaseAcceptanceEnvironment(string runtimeRoot, ProcessStartInfo start)
         {
             Dictionary<string, object> acceptance = ReadAcceptanceMarker(runtimeRoot);
             if (acceptance == null) return;
             if (File.Exists(Path.Combine(runtimeRoot, ".agent-hub-release-acceptance.closed")))
                 throw new InvalidOperationException("Release acceptance is closed; no later runtime may start");
-            bool recording = Convert.ToInt32(acceptance["schemaVersion"]) == 2;
-            string recordingRoot = recording ? VerifyRecordingAcceptance(runtimeRoot, acceptance) : null;
             // The existing admission probe has already checked this lifecycle
             // identity. Isolation removes secrets/overrides, not the original
             // needed by replacement instance/Ready settlement.
@@ -1550,7 +1928,6 @@ namespace AgentHub.RuntimeHost
             {
                 // A controlled transport/interleaving belongs to the persistent
                 // private acceptance root, never to inherited NODE_OPTIONS.
-                if (recording) throw new InvalidOperationException("Recording acceptance does not allow nodeImport");
                 Dictionary<string, object> import = rawImport as Dictionary<string, object>;
                 if (import == null || import.Count != 2) throw new InvalidOperationException("Invalid acceptance nodeImport");
                 string file = RequiredString(import, "file");
@@ -1566,24 +1943,11 @@ namespace AgentHub.RuntimeHost
             Dictionary<string, string> system = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string key in new[] { "SystemRoot", "WINDIR", "SystemDrive", "PATH", "PATHEXT", "COMSPEC", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE" })
             {
-                if (recording && (key == "PATH" || key == "SystemDrive")) continue;
                 string value = start.EnvironmentVariables[key];
                 if (value != null) system[key] = value;
             }
             start.EnvironmentVariables.Clear();
             foreach (KeyValuePair<string, string> entry in system) start.EnvironmentVariables[entry.Key] = entry.Value;
-            if (recording)
-            {
-                // Node's Windows ACL/process owners invoke OS utilities by name.
-                // Resolve their search path from Windows, never ambient PATH or homes.
-                string systemDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
-                if (String.IsNullOrWhiteSpace(systemDirectory) || !Path.IsPathRooted(systemDirectory))
-                    throw new InvalidOperationException("Windows system directory is unavailable for recording acceptance");
-                string powershellDirectory = Path.Combine(systemDirectory, "WindowsPowerShell", "v1.0");
-                EnsureAcceptanceDirectory(systemDirectory);
-                EnsureAcceptanceDirectory(powershellDirectory);
-                start.EnvironmentVariables["PATH"] = systemDirectory + Path.PathSeparator + powershellDirectory;
-            }
             // ACL ownership is the actual process identity, independent of the
             // isolated profile paths and of caller-provided identity variables.
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
@@ -1594,31 +1958,19 @@ namespace AgentHub.RuntimeHost
                 start.EnvironmentVariables["USERDOMAIN"] = separator >= 0 ? owner.Substring(0, separator) : "";
                 start.EnvironmentVariables["USERNAME"] = separator >= 0 ? owner.Substring(separator + 1) : owner;
             }
-            string home = Path.Combine(recordingRoot ?? runtimeRoot, "home");
-            string temporary = Path.Combine(recordingRoot ?? runtimeRoot, recording ? "tmp" : "temp");
-            if (recording)
-            {
-                foreach (string name in new[] { "home", "appdata", "localappdata", "tmp", "codex-home", "claude-home" })
-                {
-                    string directory = Path.Combine(recordingRoot, name);
-                    if (Directory.Exists(directory)) EnsureAcceptanceDirectory(directory);
-                    Directory.CreateDirectory(directory);
-                    EnsureAcceptanceDirectory(directory);
-                }
-            }
+            string home = Path.Combine(runtimeRoot, "home");
+            string temporary = Path.Combine(runtimeRoot, "temp");
             Directory.CreateDirectory(home);
             Directory.CreateDirectory(temporary);
             start.EnvironmentVariables["USERPROFILE"] = home;
             start.EnvironmentVariables["HOME"] = home;
-            start.EnvironmentVariables["LOCALAPPDATA"] = recording ? Path.Combine(recordingRoot, "localappdata") : Path.Combine(home, "AppData", "Local");
-            start.EnvironmentVariables["APPDATA"] = recording ? Path.Combine(recordingRoot, "appdata") : Path.Combine(home, "AppData", "Roaming");
-            start.EnvironmentVariables["CODEX_HOME"] = recording ? Path.Combine(recordingRoot, "codex-home") : Path.Combine(home, ".codex");
-            start.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = recording ? Path.Combine(recordingRoot, "claude-home") : Path.Combine(home, ".claude");
+            start.EnvironmentVariables["LOCALAPPDATA"] = Path.Combine(home, "AppData", "Local");
+            start.EnvironmentVariables["APPDATA"] = Path.Combine(home, "AppData", "Roaming");
+            start.EnvironmentVariables["CODEX_HOME"] = Path.Combine(home, ".codex");
+            start.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = Path.Combine(home, ".claude");
             start.EnvironmentVariables["TEMP"] = temporary;
             start.EnvironmentVariables["TMP"] = temporary;
-            start.EnvironmentVariables["AGENT_HUB_TEST_CONTOUR"] = "1";
-            start.EnvironmentVariables["AGENT_HUB_TEST_CONTOUR_PROFILE"] = recording ? "recording" : "fake-codex";
-            if (recording) start.EnvironmentVariables["AGENT_HUB_RECORDING_PROVIDER_ROOT"] = recordingRoot;
+            start.EnvironmentVariables["AGENT_HUB_ISOLATED_ACCEPTANCE"] = "1";
             if (nodeImport != null) start.EnvironmentVariables["NODE_OPTIONS"] = "--import=" + nodeImport;
             if (!String.IsNullOrEmpty(restartOperationId)) start.EnvironmentVariables["AGENT_HUB_RESTART_OPERATION_ID"] = restartOperationId;
         }

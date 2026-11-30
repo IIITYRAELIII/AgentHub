@@ -16,6 +16,7 @@ function setBoundedMapValue(map, key, value, limit) {
 
 export function createRunCompletionComposition({
   config,
+  lookupInterstreamOrigin,
   taskRuns,
   currentTarget,
   findProject,
@@ -105,7 +106,7 @@ export function createRunCompletionComposition({
     afterLocalRetirement: () => wakeDeferredInputs(),
   });
 
-  const terminalStore = new ProviderTurnTerminalStore({ dataDir: config.dataDir });
+  const terminalStore = new ProviderTurnTerminalStore({ dataDir: config.dataDir, lookupInterstreamOrigin });
   const terminalCommits = new TerminalTurnCommitService({
     store: terminalStore,
     messageCommands: runtimeStateStore,

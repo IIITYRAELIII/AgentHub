@@ -20,6 +20,32 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+test("snapshot writes project active commands and compact terminal tombstone references", async (context) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub583-ledger-snapshot-"));
+  const store = new MessageCommandLedgerStore({ dataDir, terminalHotLimit: 0, terminalArchiveLimit: 0 });
+  context.after(async () => {
+    store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const terminal = accept(store, "terminal");
+  store.cancelQueuedInput(terminal.item);
+  const terminalRecord = store.get(terminal.item.clientUserMessageId);
+  assert.equal(terminalRecord.item, null);
+  const active = accept(store, "active");
+  const legacy = messageCommandFixture({ clientUserMessageId: "legacy-without-ledger" });
+  const raw = {
+    pendingInputs: [legacy.item],
+    queuedInputs: [terminal.item, active.item],
+    desktopMessageReceipts: [terminal.receipt, active.receipt, legacy.receipt],
+  };
+  assert.deepEqual(store.projectSnapshot(raw), { scanned: 1, changed: 1 });
+  assert.deepEqual(store.get(terminal.item.clientUserMessageId), terminalRecord);
+  const compacted = store.withoutOwnedProjections(raw);
+  assert.deepEqual(compacted.pendingInputs, [legacy.item]);
+  assert.deepEqual(compacted.queuedInputs, []);
+  assert.deepEqual(compacted.desktopMessageReceipts, [legacy.receipt]);
+});
+
 test("addressed cancellation preserves foreign, accepted and unknown guards through terminal retention", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub422-cancel-retention-"));
   const store = new MessageCommandLedgerStore({ dataDir, terminalHotLimit: 0, terminalArchiveLimit: 0 });
@@ -250,6 +276,39 @@ test("startup repairs active legacy rows without payload and preserves real queu
   assert.equal(store.get(live.item.clientUserMessageId).state, "queued");
   assert.equal(store.activeCount(), 1);
   assert.doesNotThrow(() => accept(store, "after-repair"));
+});
+
+test("terminal time repair on an existing database preserves oldest-first batches", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-message-ledger-terminal-time-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const options = { dataDir, now: () => 100, terminalArchiveBatch: 2 };
+  const initial = new MessageCommandLedgerStore(options);
+  const active = accept(initial, "unrelated-active").item.clientUserMessageId;
+  initial.close();
+  const database = new DatabaseSync(messageCommandLedgerPath(dataDir));
+  try {
+    database.exec("DROP INDEX IF EXISTS message_commands_missing_terminal_time_idx");
+    const insert = database.prepare(`
+      INSERT INTO message_commands (client_user_message_id, state, accepted_at_ms, updated_at_ms)
+      VALUES (?, ?, 1, ?)
+    `);
+    insert.run("older-z", "cancelled", 4);
+    insert.run("same-time-b", "failed", 5);
+    insert.run("same-time-a", "completed", 5);
+
+    new MessageCommandLedgerStore(options).close();
+    const read = database.prepare("SELECT terminal_at_ms FROM message_commands WHERE client_user_message_id = ?");
+    assert.equal(read.get("older-z").terminal_at_ms, 4);
+    assert.equal(read.get("same-time-a").terminal_at_ms, 5);
+    assert.equal(read.get("same-time-b").terminal_at_ms, null);
+    assert.equal(read.get(active).terminal_at_ms, null);
+
+    new MessageCommandLedgerStore(options).close();
+    assert.equal(read.get("same-time-b").terminal_at_ms, 5);
+    assert.equal(read.get(active).terminal_at_ms, null);
+  } finally {
+    database.close();
+  }
 });
 
 test("terminal payload retention is bounded while exact retry tombstones remain", async (context) => {

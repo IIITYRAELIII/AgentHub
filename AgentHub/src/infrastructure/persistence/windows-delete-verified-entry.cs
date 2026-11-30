@@ -1,5 +1,7 @@
 using System;
 using System.Globalization;
+using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -71,6 +73,9 @@ public static class AgentHubVerifiedEntryDeletion {
     SafeFileHandle handle, out FILE_INFORMATION info);
 
   [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int informationClass, IntPtr buffer, uint size);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
   private static extern bool SetFileInformationByHandle(
     SafeFileHandle handle, int informationClass,
     ref FILE_DISPOSITION_INFO information, uint size);
@@ -118,6 +123,69 @@ public static class AgentHubVerifiedEntryDeletion {
       FILE_DISPOSITION_INFO disposition = new FILE_DISPOSITION_INFO { DeleteFile = 1 };
       if (!SetFileInformationByHandle(handle, 4, ref disposition, 1))
         throw new IOException("Verified entry delete failed: " + Marshal.GetLastWin32Error());
+    }
+  }
+
+  private static void LegacyIdentity(SafeFileHandle handle, string volume, string index, string size, bool directory) {
+    FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, out info)) throw new IOException("Legacy identity unavailable");
+    if ((info.Attributes & 0x400) != 0 || ((info.Attributes & 0x10) != 0) != directory
+        || info.Volume != uint.Parse(volume, CultureInfo.InvariantCulture)
+        || (((ulong)info.IndexHigh << 32) | info.IndexLow) != ulong.Parse(index, CultureInfo.InvariantCulture)
+        || !directory && (info.Links != 1 || (((ulong)info.SizeHigh << 32) | info.SizeLow) != ulong.Parse(size, CultureInfo.InvariantCulture)))
+      throw new IOException("Legacy identity changed");
+    if (!directory) {
+      IntPtr buffer = Marshal.AllocHGlobal(65536);
+      try {
+        if (!GetFileInformationByHandleEx(handle, 7, buffer, 65536)
+            || Marshal.ReadInt32(buffer, 0) != 0 || Marshal.ReadInt32(buffer, 4) != 14
+            || Marshal.PtrToStringUni(IntPtr.Add(buffer, 24), 7) != "::$DATA") throw new IOException("Legacy named streams refused");
+      } finally { Marshal.FreeHGlobal(buffer); }
+    }
+  }
+
+  private static FileStream LegacyFile(string path, string volume, string index, string size, string hash, bool deletion,
+      List<SafeFileHandle> handles, List<FileStream> streams) {
+    SafeFileHandle handle = CreateFileW(path, 0x80000080U | (deletion ? 0x10000U : 0), deletion ? 0U : 1U,
+      IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+    handles.Add(handle);
+    if (handle.IsInvalid) throw new IOException("Legacy exclusive file open refused: " + Marshal.GetLastWin32Error());
+    LegacyIdentity(handle, volume, index, size, false);
+    FileStream stream = new FileStream(handle, FileAccess.Read, 65536, false); streams.Add(stream);
+    using (SHA256 digest = SHA256.Create()) {
+      string actual = BitConverter.ToString(digest.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+      if (actual != hash) throw new IOException("Legacy full hash changed");
+    }
+    LegacyIdentity(handle, volume, index, size, false);
+    return stream;
+  }
+
+  public static void DeleteLegacySnapshot(string path, string volume, string index, string size, string hash,
+      string[] anchorPaths, string[] anchorVolumes, string[] anchorIndices, string[] anchorSizes, string[] anchorHashes,
+      string[] parentPaths, string[] parentVolumes, string[] parentIndices) {
+    if (anchorPaths.Length != 3 || anchorVolumes.Length != 3 || anchorIndices.Length != 3
+        || anchorSizes.Length != 3 || anchorHashes.Length != 3 || parentPaths.Length == 0
+        || parentPaths.Length != parentVolumes.Length || parentPaths.Length != parentIndices.Length)
+      throw new IOException("Legacy exact retained anchors required");
+    List<SafeFileHandle> handles = new List<SafeFileHandle>();
+    List<FileStream> streams = new List<FileStream>();
+    try {
+      for (int n = 0; n < parentPaths.Length; n++) {
+        // Allow normal sibling I/O, deny delete/rename of verified ancestors.
+        SafeFileHandle parent = CreateFileW(parentPaths[n], 0x80, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        handles.Add(parent);
+        if (parent.IsInvalid) throw new IOException("Legacy parent open refused");
+        LegacyIdentity(parent, parentVolumes[n], parentIndices[n], "0", true);
+      }
+      for (int n = 0; n < 3; n++)
+        LegacyFile(anchorPaths[n], anchorVolumes[n], anchorIndices[n], anchorSizes[n], anchorHashes[n], false, handles, streams);
+      FileStream target = LegacyFile(path, volume, index, size, hash, true, handles, streams);
+      FILE_DISPOSITION_INFO disposition = new FILE_DISPOSITION_INFO { DeleteFile = 1 };
+      if (!SetFileInformationByHandle(target.SafeFileHandle, 4, ref disposition, 1))
+        throw new IOException("Legacy verified deletion failed: " + Marshal.GetLastWin32Error());
+    } finally {
+      for (int n = streams.Count - 1; n >= 0; n--) streams[n].Dispose();
+      for (int n = handles.Count - 1; n >= 0; n--) handles[n].Dispose();
     }
   }
 }

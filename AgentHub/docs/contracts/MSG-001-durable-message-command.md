@@ -84,21 +84,22 @@ The durable command ledger owns acceptance and dispatch state. UI cards,
 in-memory receipts and runtime snapshots are projections.
 
 A scheduled restart does not reserve admission or pause queued/steer delivery.
-An explicitly admitted autonomous installation is a separate stopping intent:
-its existing maintenance original closes provider admission in both selected
-installer modes. New inputs retain their original durable queue identity and
-attachments. Existing runs may finish; pending admission is joined before the
-wait mode reports idle. Completion does not launch new post-turn automation.
-An uncertain current run never becomes proof of idle. See ADR-HUB-467.
+An autonomous installation using wait admission protocol 2 leaves provider
+admission open while waiting. The selected runtime checks for idle and commits
+the stopping intent atomically with respect to in-flight admission. Forced
+installation and legacy protocol 1 retain their existing stopping behavior.
+Inputs retained during actual stopping keep their original durable queue identity
+and attachments. Completion does not launch new post-turn automation. An
+uncertain current run never becomes proof of idle. See ADR-HUB-464-wait-admission.
 Only the runtime's actual stopping fence retains new commands for the replacement,
 durably and under their original IDs; storage acceptance is not provider start.
 The restart owner checks in-flight admission and active work synchronously before
 closing that fence, so it cannot shut down a newly admitted run (ADR-0127).
 
-Snapshot writes project only the command IDs referenced by that snapshot; they
-do not enumerate unrelated active lanes or hot terminal history. Compaction
-point-reads those exact IDs, including terminal tombstones, and leaves unowned
-legacy payloads intact. Recovery reads still enumerate the canonical ledger so
+Snapshot writes project only active command IDs referenced by that snapshot.
+The ledger filters by state before decoding a command payload. Compaction reads
+ownership by exact ID, including terminal tombstones, without decoding the
+payload, and leaves unowned legacy payloads intact. Recovery reads still enumerate the canonical ledger so
 an intake committed after an older snapshot is not lost. Existing state/revision
 CAS, exact occupancy binding and terminal absorption remain unchanged.
 

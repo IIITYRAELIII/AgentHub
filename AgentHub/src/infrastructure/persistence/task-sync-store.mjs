@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
+import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
@@ -122,6 +124,7 @@ function cleanActivityGroups(groups) {
       ...(normalizedResponseAnnotationItemId(group?.sourceItemId) ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
       reasoning,
       activities,
+      ...(group?.phase === "commentary" || group?.phase === "partial_answer" ? { phase: group.phase } : {}),
       ...(Number(group?.omittedGroupsBefore) > 0
         ? { omittedGroupsBefore: Math.min(1_000_000, Math.floor(Number(group.omittedGroupsBefore))) } : {}),
       ...(Number(group?.omittedActivities) > 0
@@ -395,7 +398,8 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       if (itemId) byItemId.set(itemId, message);
     }
     const next = { ...turn };
-    if (Array.isArray(turn.activityGroups)) next.activityGroups = turn.activityGroups.map((group) => {
+    const groups = retainPartialAnswerGroups(existingTurn.activityGroups, turn.activityGroups ?? []);
+    if (groups.length) next.activityGroups = groups.map((group) => {
       const nativeId = normalizedResponseAnnotationItemId(group?.sourceItemId);
       const matches = nativeId ? (existingTurn.activityGroups ?? []).filter(previous => (
         previous.id === group.id && previous.sourceItemId === nativeId
@@ -1650,15 +1654,34 @@ export class LocalTaskSyncStore {
     const turns = Array.isArray(history) ? history : [];
     const turnIds = [...new Set(turns.map((turn) => cleanText(turn?.id, 100)).filter(Boolean))];
     if (!provider || !threadId || !turnIds.length) return turns;
-    const placeholders = turnIds.map(() => "?").join(", ");
     let rows;
     try {
       rows = this.#database.prepare(`
-        SELECT turn_id, record_json FROM journal_records
-        WHERE provider = ?
-          AND (task_thread_id = ? OR thread_id = ?)
-          AND turn_id IN (${placeholders})
-      `).all(provider, threadId, threadId, ...turnIds);
+        -- Resolve identities through the two indexes before reading full JSON records.
+        WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?)),
+        matched AS MATERIALIZED (
+          SELECT provider, thread_id, turn_id FROM journal_records
+          WHERE provider = ? AND thread_id = ? AND turn_id IN (SELECT value FROM wanted)
+          UNION ALL
+          SELECT provider, thread_id, turn_id FROM journal_records
+          WHERE provider = ? AND task_thread_id = ?
+            AND thread_id IS NOT ? AND turn_id IN (SELECT value FROM wanted)
+        )
+        SELECT matched.turn_id, journal.record_json
+        FROM matched
+        CROSS JOIN journal_records AS journal ON journal.provider = matched.provider
+          AND journal.thread_id IS matched.thread_id AND journal.turn_id = matched.turn_id
+      `).all(JSON.stringify(turnIds), provider, threadId, provider, threadId, threadId);
+      // Only a second physical row for a turn makes the legacy query order observable.
+      if (new Set(rows.map((row) => row.turn_id)).size !== rows.length) {
+        const placeholders = turnIds.map(() => "?").join(", ");
+        rows = this.#database.prepare(`
+          SELECT turn_id, record_json FROM journal_records
+          WHERE provider = ?
+            AND (task_thread_id = ? OR thread_id = ?)
+            AND turn_id IN (${placeholders})
+        `).all(provider, threadId, threadId, ...turnIds);
+      }
     } catch (error) {
       if (missingJournalOkay && /no such table:\s*journal_records/iu.test(String(error?.message ?? ""))) {
         return turns;
@@ -2570,17 +2593,24 @@ export class LocalTaskSyncStore {
     return true;
   }
 
-  recordHistory(task, history, snapshot = null, nowMs = Date.now()) {
+  recordHistory(task, history, snapshot = null, nowMs = Date.now(), { onTiming = null } = {}) {
+    const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
     const capturedHistory = structuredClone(history);
-    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs), {
+    const timing = onTiming ? {
+      captureMs: performance.now() - captureStartedAt,
+      transactionMs: 0,
+      committedAt: null,
+    } : null;
+    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
+      ...(timing ? { onTiming: (queueTiming) => onTiming({ ...queueTiming, ...timing }) } : {}),
     });
   }
 
-  #recordHistory(task, history, snapshot, nowMs) {
+  #recordHistory(task, history, snapshot, nowMs, timing) {
     const existing = this.#readTask(task, true) ?? {};
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
@@ -2613,12 +2643,18 @@ export class LocalTaskSyncStore {
     const searchChanged = this.#searchHistoryFingerprint(next) !== searchFingerprint;
     if (!next) return false;
     if (!metadataChanged && !historyChanged && !searchChanged) return false;
-    this.#transaction(() => {
-      if (metadataChanged || historyChanged) this.#writeTask(next);
-      if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
-      if (historyChanged) this.#writeHistory(next, cleanedHistory);
-      this.#prune();
-    });
+    const transactionStartedAt = timing ? performance.now() : null;
+    try {
+      this.#transaction(() => {
+        if (metadataChanged || historyChanged) this.#writeTask(next);
+        if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
+        if (historyChanged) this.#writeHistory(next, cleanedHistory);
+        this.#prune();
+      });
+      if (timing) timing.committedAt = performance.now();
+    } finally {
+      if (timing) timing.transactionMs += (timing.committedAt ?? performance.now()) - transactionStartedAt;
+    }
     return Boolean(metadataChanged || historyChanged);
   }
 
@@ -2830,6 +2866,11 @@ export class LocalTaskSyncStore {
 
   async readHistoryPage(references, options = {}) {
     const { timing } = options;
+    const database = this.#database;
+    const readChanges = database?.prepare(
+      "SELECT total_changes() AS local_changes, data_version AS external_version FROM pragma_data_version",
+    );
+    const before = readChanges?.get();
     const read = () => this.historyPage(references, options);
     const page = timing ? timing.sync("history-sqlite-page", read) : read();
     const candidates = page.items.filter(({ turn }) => (
@@ -2840,12 +2881,15 @@ export class LocalTaskSyncStore {
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
       this.#recoverTerminalCommandIdentities(candidates)
     )), { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:page-terminal-recovery" });
-    if (!timing) {
-      await repair();
-      return read();
+    if (timing) await timing.measure("history-terminal-identity-repair", repair);
+    else await repair();
+    // SQLite counts writes on this connection even outside #transaction.
+    // data_version covers commits by other connections while recovery waits.
+    if (this.#database === database) {
+      const after = readChanges.get();
+      if (after.local_changes === before.local_changes && after.external_version === before.external_version) return page;
     }
-    await timing.measure("history-terminal-identity-repair", repair);
-    return timing.sync("history-sqlite-reread", read);
+    return timing ? timing.sync("history-sqlite-reread", read) : read();
   }
 
   historyPage(references, {

@@ -201,15 +201,6 @@ export class WorkLogUsageSyncWorkerStore {
     }, { mutationLock });
   }
 
-  readTestContourJournalPage(payload) {
-    return this.#request("read-test-contour-journal", payload, { traceCommandId: payload.operationId });
-  }
-
-  acknowledgeTestContourJournalPage(payload, { mutationLock } = {}) {
-    if (typeof mutationLock !== "function") return Promise.reject(new Error("Test Contour checkpoint requires the journal mutation owner"));
-    return this.#request("ack-test-contour-journal", payload, { mutationLock, traceCommandId: payload.operationId });
-  }
-
   usageSyncSnapshot(payload) {
     return this.#request("usage-sync-snapshot", payload).then((result) => {
       this.#lastSnapshot = {

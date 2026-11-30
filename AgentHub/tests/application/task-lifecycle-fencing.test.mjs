@@ -493,12 +493,7 @@ test("Await composes PreRelease before it commits acceptance and keeps the prior
     },
     taskGitWorkspaces: {
       withTaskLock: (_taskId, operation) => operation(lease),
-      withTaskRepositoryRecoveryLock: (_taskId, projectRoot, taskLease, operation) => {
-        calls.push("repo");
-        assert.equal(projectRoot, "D:/project");
-        assert.equal(taskLease, lease);
-        return operation(lease);
-      },
+      withTaskRepositoryRecoveryLock: () => assert.fail("Ordinary Await must not lock dev"),
       prepareOwned: async () => ({ projectRoot: "D:/managed/task", branch: "HUB-174" }),
       snapshotAndMergeOwned: async () => { throw new Error("Await must not ingest bytes after Test"); },
       cleanupOwned: async () => ({ removed: 0 }),
@@ -521,6 +516,7 @@ test("Await composes PreRelease before it commits acceptance and keeps the prior
         assert.deepEqual(options.acceptingTask, { id: task.id, revision: task.revision });
         assert.equal(options.operationId === "await-transition" || options.operationId === "retry-await-transition", true);
         assert.equal(options.lease, lease);
+        assert.equal(options.committedDev, true);
         const prepared = {
           workspaceId: "workspace-1",
           planRevision: "prospective-plan",
@@ -556,9 +552,9 @@ test("Await composes PreRelease before it commits acceptance and keeps the prior
   });
 
   assert.deepEqual(calls, [
-    "lock:workspace-1", "begin", "repo", "validate", "prepare", "commit",
-    "lock:workspace-1", "begin", "repo", "validate", "fail",
-    "lock:workspace-1", "begin", "repo", "validate", "prepare", "commit",
+    "lock:workspace-1", "begin", "validate", "prepare", "commit",
+    "lock:workspace-1", "begin", "validate", "fail",
+    "lock:workspace-1", "begin", "validate", "prepare", "commit",
   ]);
   assert.equal(task.workflowStatus, "awaiting_implementation");
   assert.equal(result.releaseCandidate.status, "prepared");
@@ -898,6 +894,8 @@ test("unknown workflow recovery retains the repository lease through Git continu
       },
       prepareAwaitAcceptance: async (options) => {
         calls.push("rebuild");
+        assert.equal(options.lease, repositoryLease);
+        assert.equal(options.committedDev, false);
         const prepared = { planRevision: "recovered-plan", task: {
           taskId: task.id, resultCommit: task.gitReferences[0].resultCommit,
         } };

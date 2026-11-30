@@ -30,7 +30,7 @@ const script = [
   "    $reply=@{kind='result';nonce=$init.nonce;sequence=$sequence}",
   "    if ($init.kind -eq 'capture') {",
   "      $b=ConvertFrom-Json ([string]$r.capture);$enteredCapture=$true",
-  "      $reply.native=[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)",
+  "      if ($b.explicitDisposal -eq $true) {$reply.native=[AgentHubSealedNativeCapture]::DisposeConsumable([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)} else {$reply.native=[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)}",
   "      $reply.timings=[AgentHubSealedNativeCapture]::LastRetirementTimings()",
   "    } else {",
   "      $b=ConvertFrom-Json ([string]$r.binding)",
@@ -169,9 +169,16 @@ class RuntimeExecutor {
 }
 
 /** Resource lifetime only: callers retain every original, lease and fresh effect guard. */
-export async function withSealedRuntimeExecutor(operation) {
-  if (scopes.getStore()) return operation();
-  const scope = { worker: null, key: null, producers: new Map(), failedKeys: new Map(), busy: false, execution: null, closing: false };
+export async function withSealedRuntimeExecutor(operation, { privateScope = false } = {}) {
+  if (typeof privateScope !== "boolean") throw TypeError("Explicit sealed producer scope required");
+  const parent = scopes.getStore();
+  if (parent && !privateScope) return operation();
+  if (parent && (parent.worker || parent.busy || parent.closing)) {
+    throw Error("sealed-runtime-parent-producer-not-joined");
+  }
+  // A private resource scope joins before its inner archive lease is released.
+  // It shares the enclosing failure fence and cannot restart a failed binding.
+  const scope = { worker: null, key: null, producers: parent?.producers ?? new Map(), failedKeys: parent?.failedKeys ?? new Map(), busy: false, execution: null, closing: false };
   return scopes.run(scope, async () => {
     let failed = false;
     try { return await operation(); }
@@ -198,7 +205,7 @@ function executeScopedRetirement(kind, source, executable, environment, validate
   if (scope.closing) return Promise.reject(Error("sealed-runtime-producer-closed"));
   if (scope.busy) return Promise.reject(Error("sealed-runtime-concurrent-batch-refused"));
   const capture = kind === "capture" ? JSON.parse(environment.AGENT_HUB_CAPTURE_INPUT) : null;
-  const key = kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256])
+  const key = kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256, capture.explicitDisposal === true])
     : JSON.stringify([kind, environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, environment.AGENT_HUB_RUNTIME_RETIRE_BINDING]);
   if (scope.failedKeys.has(key)) return Promise.reject(scope.failedKeys.get(key));
   let producer = scope.producers.get(kind);

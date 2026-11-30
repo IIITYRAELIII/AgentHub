@@ -20,19 +20,40 @@ const AGGREGATE_STAGES = new Set([...AGGREGATE_AWAITS, "git-child", "owned-comma
   "test-dev-inputs", "test-detached-stage", "test-dev-owned",
   "repository-guards", "release:git-command", "release:git-input", "release:base-evidence",
   "release:integration-evidence", "native:history-authority", "native:task-histories",
-  "native:cutover", "native:promotion-authority", "lock-native-bootstrap", "lock-native-publish",
+  "native:cutover", "native:promotion-authority", "release:local-source-validate", "lock-native-bootstrap", "lock-native-publish",
   "release:planner", "release:publication", "release:main-validation", "release:primary-validation", "release:validate-prepared", "release:prepared-source", "release:promotion-validate", "release:promotion-checkout", "release:freeze-admission", "release:freeze-owned", "release:freeze-candidate", "release:freeze-base", "release:freeze-installed-baseline", "release:freeze-callback", "release:freeze-callback-baseline"]);
 const AGGREGATE_COMMANDS = new Set(["rev-parse", "status", "log", "show", "diff", "merge-base", "merge",
   "worktree", "sparse-checkout", "config", "symbolic-ref", "update-ref", "for-each-ref", "cat-file",
   "rev-list", "add", "commit", "reset", "read-tree", "checkout", "ls-files", "merge-abort", "external",
-  "ls-tree", "merge-tree", "diff-files", "init", "fetch", "clone", "bundle", "ls-remote",
-  "fsck", "pack-objects", "index-pack", "show-index", "verify-pack", "hash-object"]);
+  "ls-remote", "fetch", "clone", "bundle", "ls-tree", "write-tree", "merge-tree", "diff-files",
+  "init", "fsck", "pack-objects", "index-pack", "show-index", "verify-pack", "hash-object"]);
+
+// Classify only the command position after known Git global options. Never scan
+// operands for command-looking words or retain arguments, paths, refs or URLs.
+export function taskOperationGitCommandClass(args) {
+  if (!Array.isArray(args)) return "other";
+  for (let index = 0; index < args.length; index += 1) {
+    const value = args[index];
+    if (typeof value !== "string") return "other";
+    if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(value)) {
+      if (typeof args[++index] !== "string") return "other";
+      continue;
+    }
+    if ((value.startsWith("-c") && value.length > 2)
+        || /^--(?:git-dir|work-tree|namespace|config-env)=/u.test(value)) continue;
+    if (["--no-optional-locks", "--no-replace-objects", "--no-lazy-fetch", "--literal-pathspecs",
+      "--no-pager", "--bare"].includes(value)) continue;
+    if (!AGGREGATE_COMMANDS.has(value) || value === "external") return "other";
+    return value === "merge" && args[index + 1] === "--abort" ? "merge-abort" : value;
+  }
+  return "other";
+}
 
 function aggregate(state, stage, metadata, durationMs, outcome, suppressed) {
   try {
     if (state.closed) return;
     const group = AGGREGATE_STAGES.has(stage) ? stage : "other";
-    const command = ["git-child", "owned-command"].includes(group)
+    const command = ["git-child", "owned-command", "release:git-command"].includes(group)
       ? (AGGREGATE_COMMANDS.has(metadata.command) ? metadata.command : "other") : null;
     const key = `${group}:${command ?? ""}`;
     const prior = state.aggregates.get(key) ?? { stage: group, ...(command ? { command } : {}),

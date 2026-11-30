@@ -1,6 +1,5 @@
 import { open, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { codexTraceEntry, rolloutObservationGeneration } from "./codex-rollout-activity.mjs";
 import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
 
@@ -8,7 +7,8 @@ const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const PAGE_BYTES = 512 * 1024;
 const PAGE_ITEMS = 50;
 const PAGE_CHUNK_BYTES = 64 * 1024;
-const HASH_CHUNK_BYTES = 512 * 1024;
+const SOURCE_READ_BYTES = 1024 * 1024;
+const HASH_CHUNK_BYTES = 4 * 1024 * 1024;
 const EXACT_PREFIX_LIMIT = 4;
 const EXACT_PREFIX_GROUPS = 256;
 const EXACT_PREFIX_GROUP_BYTES = 1024 * 1024;
@@ -18,10 +18,11 @@ function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino && left.birthtimeMs === right.birthtimeMs;
 }
 
-async function verifyExactPrefix(file, before, source, size) {
+async function verifyExactPrefix(file, before, source, groupId, size) {
   let candidate;
   for (const prefix of exactPrefixes.values()) {
-    if (prefix.source === source && prefix.size <= size && sameFile(prefix.file, before)
+    if (prefix.source === source && (!prefix.groupId || prefix.groupId === groupId)
+      && prefix.size <= size && sameFile(prefix.file, before)
       && (!candidate || prefix.size > candidate.size)) candidate = prefix;
   }
   if (!candidate) return null;
@@ -41,15 +42,22 @@ async function verifyExactPrefix(file, before, source, size) {
 }
 
 function retainExactPrefix(prefix) {
-  const key = JSON.stringify([prefix.source, prefix.size]);
+  const key = JSON.stringify([prefix.source, prefix.size, prefix.groupId ?? ""]);
   exactPrefixes.delete(key);
   exactPrefixes.set(key, prefix);
   if (exactPrefixes.size > EXACT_PREFIX_LIMIT) exactPrefixes.delete(exactPrefixes.keys().next().value);
 }
 
+async function* parserChunks(chunks) {
+  for await (const block of chunks) {
+    for (let offset = 0; offset < block.length; offset += PAGE_CHUNK_BYTES) {
+      yield block.subarray(offset, offset + PAGE_CHUNK_BYTES);
+    }
+  }
+}
+
 // Explicit detail reads run in the rollout worker, never during polling.
 export async function readCodexTracePage(rolloutPath, request = {}) {
-  assertCodexRolloutReadAllowed("readCodexTracePage");
   const turnId = String(request.turnId ?? "").trim();
   const offset = request.offset ?? 0;
   const groupId = String(request.groupId ?? "");
@@ -65,29 +73,31 @@ export async function readCodexTracePage(rolloutPath, request = {}) {
 
 async function readTracePrefix(file, rolloutPath, request, { turnId, offset, groupId }) {
   const before = await file.stat();
-  const generation = await rolloutObservationGeneration(rolloutPath, before);
+  const provenance = { handle: file, maxFirstRecordBytes: MAX_LINE_BYTES };
+  const generation = await rolloutObservationGeneration(rolloutPath, before, undefined, provenance);
   if (!generation) throw new Error("Trace source identity unavailable");
   const size = request.sourceSize ?? before.size;
   if (!Number.isSafeInteger(size) || size < 0 || size > before.size
     || (request.generation && request.generation !== generation)) throw new Error("Trace source changed");
   const source = groupId ? JSON.stringify([rolloutPath, generation, turnId]) : null;
-  const verified = source && await verifyExactPrefix(file, before, source, size);
+  const verified = source && await verifyExactPrefix(file, before, source, groupId, size);
   const prefix = verified?.candidate;
   const hash = verified?.hash ?? createHash("sha256");
   const start = prefix?.size ?? 0;
   let endedAtNewline = Boolean(prefix);
-  let prefixGroups = source ? prefix?.groups.slice() ?? [] : null;
+  let prefixGroups = source && !prefix?.groupId ? prefix?.groups.slice() ?? [] : null;
   let prefixGroupBytes = prefix?.groupBytes ?? 0;
   let pending = [];
   let pendingBytes = 0;
   let ignoredRecord = null;
   let currentTurnId = prefix?.currentTurnId ?? "";
   let sequence = prefix?.sequence ?? 0;
-  let position = prefix?.groups.length ?? 0;
+  let position = prefix?.position ?? 0;
   let bytes = 0;
   let nextOffset = null;
   let pageFull = false;
   const groups = [];
+  let exactGroup = null;
 
   function collectGroup(group, index, measuredBytes = null) {
     if (pageFull || (groupId ? group.id !== groupId : index < offset)) return;
@@ -99,15 +109,16 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
       return;
     }
     groups.push(group);
+    if (groupId) exactGroup = { group, bytes: groupBytes, index };
     bytes += groupBytes;
   }
 
-  prefix?.groups.forEach(({ group, bytes }, index) => collectGroup(group, index, bytes));
+  prefix?.groups.forEach(({ group, bytes, index }) => collectGroup(group, index, bytes));
   const chunks = start < size ? file.createReadStream({
-    start, end: size - 1, highWaterMark: PAGE_CHUNK_BYTES, autoClose: false,
+    start, end: size - 1, highWaterMark: SOURCE_READ_BYTES, autoClose: false,
   }) : [];
   let scanned = start;
-  for await (const chunk of chunks) {
+  for await (const chunk of parserChunks(chunks)) {
     hash.update(chunk);
     scanned += chunk.length;
     endedAtNewline = chunk.at(-1) === 10;
@@ -159,7 +170,7 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
         if (prefixGroups.length === EXACT_PREFIX_GROUPS || prefixGroupBytes > EXACT_PREFIX_GROUP_BYTES) {
           prefixGroups = null;
         } else {
-          prefixGroups.push({ group, bytes: groupBytes });
+          prefixGroups.push({ group, bytes: groupBytes, index: position });
         }
       }
       collectGroup(group, position++, groupBytes);
@@ -172,13 +183,18 @@ async function readTracePrefix(file, rolloutPath, request, { turnId, offset, gro
   const after = await stat(rolloutPath);
   if (after.size < before.size || !sameFile(after, before)
     || (after.size === before.size && after.mtimeMs !== before.mtimeMs)
-    || generation !== await rolloutObservationGeneration(rolloutPath, after)) throw new Error("Trace source changed during read");
+    || generation !== await rolloutObservationGeneration(rolloutPath, after, undefined, provenance)) {
+    throw new Error("Trace source changed during read");
+  }
   // Exact-ID lookups reject repeated provider IDs rather than guessing which
   // occurrence a citation meant. Ordinary browsing preserves both records.
   if (groupId && (groups.length !== 1 || nextOffset !== null)) throw new Error("Trace block is missing or ambiguous");
-  if (prefixGroups && endedAtNewline) {
-    retainExactPrefix({ source, size, sourceHash, file: before, groups: prefixGroups,
-      groupBytes: prefixGroupBytes, currentTurnId, sequence });
+  if (source && endedAtNewline) {
+    // A long turn can exceed the shared projection budget. The validated
+    // prefix still proves this one group, provided its bytes rehash on reuse.
+    retainExactPrefix({ source, size, sourceHash, file: before, currentTurnId, sequence, position,
+      ...(prefixGroups ? { groups: prefixGroups, groupBytes: prefixGroupBytes }
+        : { groupId, groups: [exactGroup] }) });
   }
   return { turnId, generation, sourceSize: size, sourceHash, offset, nextOffset,
     groups: groupId ? structuredClone(groups) : groups };

@@ -237,6 +237,22 @@ test("detached Test permits same-repo Claim, rejects stale dev and preserves ter
     assert.equal(await git(one, "rev-parse", "refs/heads/dev"), firstDev);
     assert.equal(board.lifecycleOutcome(first.operationId), null);
     assert.equal(board.lifecycleOutcome(same.operationId), null);
+
+    const claimWhileDevOwned = raw.create({ text: "Claim during Test cutover", bucket: "workspace", workspaceId: workspace.id });
+    const managed = await workspaces.prepare({ taskId: claimWhileDevOwned.id, projectRoot: one });
+    const committedMain = await git(one, "rev-parse", "refs/heads/main");
+    assert.equal(managed.baseCommit, committedMain);
+    await workspaces.withTaskLock(claimWhileDevOwned.id, async lease => {
+      const base = await workspaces.releaseBaseEvidence({
+        projectRoot: one, publishedBaseCommit: committedMain, lease, committedDev: true,
+      });
+      const evidence = await workspaces.releaseIntegrationEvidence({
+        projectRoot: one, lease, committedDev: true,
+      });
+      assert.equal(base.baseCommit, committedMain);
+      assert.equal(evidence.headCommit, firstDev);
+    });
+    assert.equal(board.lifecycleOutcome(first.operationId), null, "Claim and Await Git reads completed during Test cutover");
     firstCanCommit.resolve();
     assert.equal((await firstTest).gitIntegration.devHeadCommit, firstDev);
     const then = await sameTest;

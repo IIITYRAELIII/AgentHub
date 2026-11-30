@@ -1,7 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { isRetiredCodexModel } from "../domain/agent-runtime-settings.mjs";
-import { createContourExternalEffects } from "../infrastructure/filesystem/test-contour-external-effects.mjs";
-import { reconcileContourAwareStartupGit, refreshContourAwareExchangeRate } from "../application/contour-effect-operations.mjs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -83,25 +82,6 @@ function runtimeAssetBundleProvider(runtimeRoot) {
     };
   };
 }
-
-function testContourRuntimeIdentity(environment = process.env) {
-  if (environment.AGENT_HUB_TEST_CONTOUR !== "1") return null;
-  const expectedPort = Number(environment.AGENT_HUB_TEST_CONTOUR_PORT);
-  const identity = {
-    contourId: String(environment.AGENT_HUB_TEST_CONTOUR_ID ?? "").trim(),
-    operationId: String(environment.AGENT_HUB_TEST_CONTOUR_OPERATION_ID ?? "").trim() || null,
-    releaseId: String(environment.AGENT_HUB_RELEASE_ID ?? "").trim(),
-    model: String(environment.CODEX_MODEL ?? "").trim(),
-    expectedPort,
-    runtimeNonce: String(environment.AGENT_HUB_TEST_CONTOUR_RUNTIME_NONCE ?? "").trim(),
-  };
-  if (!identity.contourId || !identity.releaseId || !identity.model || !identity.runtimeNonce
-      || !Number.isInteger(expectedPort) || expectedPort <= 0) {
-    throw new Error("Test Contour runtime identity environment is incomplete");
-  }
-  return identity;
-}
-
 
 export async function recoverTaskBoardStartup(taskBoard) {
   try {
@@ -275,8 +255,13 @@ export async function createHubInfrastructure({
         telegramRuntime: config.components.telegram === true,
         localAccessSecret: localWebSecret,
         localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
+        openLocalWindow: process.platform === "win32" ? async () => {
+          const child = spawn(runtimeLayout(runtimeCommandRoot).launcherFile, ["--local-window"],
+            { cwd: runtimeCommandRoot, windowsHide: true, stdio: "ignore" });
+          await once(child, "spawn");
+          child.unref();
+        } : null,
         assetBundleProvider: runtimeAssetBundleProvider(runtimeCommandRoot),
-        testContourRuntimeIdentity: testContourRuntimeIdentity(),
       });
       if (config.miniApp.quickTunnel.enabled) {
         publicMiniAppServer = new MiniAppServer({ host: config.miniApp.host,
@@ -442,9 +427,6 @@ export async function createHubInfrastructure({
     await startupStep("file-transfer-initialize", () => fileTransferService.initialize());
     fileTransferService.startOperationalGc();
   }
-  const contourExternalEffects = config.testContourRecording
-    ? createContourExternalEffects({ root: config.testContourRecording.root })
-    : null;
   const recordTaskTiming = createTaskOperationTimingLogRecorder({
     logFile: path.join(logDirectory, "agent-hub.log"), maxBytes: config.logMaxBytes,
     maxFiles: config.logMaxFiles, mirror: process.stdout.isTTY || process.stderr.isTTY,
@@ -452,9 +434,9 @@ export async function createHubInfrastructure({
   await recordTaskTiming.restore();
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir: config.dataDir,
     runtimeRoot: runtimeCommandRoot,
-    contourExternalEffects, recordTiming: recordTaskTiming,
+    recordTiming: recordTaskTiming,
     readClaimCustodyNamespace: taskId => workspaceCatalogStore.claimCustodyNamespaceForTask(taskId) });
-  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: config.dataDir, contourExternalEffects,
+  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: config.dataDir,
     readPreparationAuthority: root => workspaceCatalogStore.preparationIsolationAuthority(root),
     readPreparationOriginal: id => workspaceCatalogStore.mcpOperation(id) });
   const registeredReleaseProjectRoots = workspaceCatalogStore.hierarchy()
@@ -467,12 +449,12 @@ export async function createHubInfrastructure({
         : "runtime_default",
     }))
     .filter((workspace) => workspace.projectRoot);
-  const { releaseReconciliation, taskGitReconciliation } = await reconcileContourAwareStartupGit({
-    policy: contourExternalEffects, releaseGitWorkspaces, taskGitWorkspaces,
-    projectRoots: registeredReleaseProjectRoots, startupStep,
-  });
+  const releaseReconciliation = await startupStep("release-git-reconciliation", () =>
+    releaseGitWorkspaces.reconcile({ projectRoots: registeredReleaseProjectRoots }));
+  const taskGitReconciliation = await startupStep("task-git-reconciliation", () =>
+    taskGitWorkspaces.reconcile({ projectRoots: registeredReleaseProjectRoots }));
   agentHubRuntimeHealth.setDiagnosticSource("taskGit", () => taskGitReconciliation);
-  agentHubRuntimeHealth.setDiagnosticSource("releaseGit", () => contourExternalEffects ? releaseReconciliation : releaseGitWorkspaces.diagnostics());
+  agentHubRuntimeHealth.setDiagnosticSource("releaseGit", () => releaseGitWorkspaces.diagnostics());
   for (const repository of releaseReconciliation.repositories.filter((item) => item.status !== "ready")) {
     console.warn(`Release repository requires manual reconciliation: ${repository.reason}`);
   }
@@ -550,7 +532,6 @@ export async function createHubInfrastructure({
       localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
       copyWorkspaceFile: copyWindowsFileObject,
       revealWorkspaceFile: revealWindowsFile,
-      testContourRuntimeIdentity: testContourRuntimeIdentity(),
     });
   if (publicMiniAppServer) publicMiniAppServer.configureRuntime({
       ...serverOptions,
@@ -570,7 +551,7 @@ export async function createHubInfrastructure({
   await usdRubRateStore.load().catch((error) => {
     console.warn(`Cannot load cached exchange rate: ${error.message}`);
   });
-  void refreshContourAwareExchangeRate({ policy: contourExternalEffects, store: usdRubRateStore }).then((rate) => {
+  void usdRubRateStore.refresh().then((rate) => {
     if (rate.skipped) return;
     console.log(`USD/RUB rate refreshed from CBR: ${rate.usdRub}`);
   }).catch((error) => {
@@ -583,7 +564,8 @@ export async function createHubInfrastructure({
     legacyBackupFile: stateBackupFile,
     commandTrace: commandTrace.service,
   });
-  const taskReadStateStore = new TaskReadStateStore({ dataDir: config.dataDir });
+  const taskReadStateStore = new TaskReadStateStore({ dataDir: config.dataDir,
+    lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id) });
   await taskReadStateStore.initialize();
   const bindingsMigration = await migrateMessageBindings(config.dataDir);
   if (bindingsMigration.imported || bindingsMigration.archived.length) {
@@ -636,7 +618,6 @@ export async function createHubInfrastructure({
   return {
     trustedDeviceStore,
     githubAccount,
-    contourExternalEffects,
     codexRolloutContextSanitizer,
     workLogUsageStore,
     workLogUsageIdentityStore,

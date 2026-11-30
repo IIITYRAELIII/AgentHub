@@ -482,6 +482,13 @@ export class RunCoordinator {
       duplicate: deferred.duplicate === true,
       duplicateOfClientUserMessageId: deferred.duplicateOfClientUserMessageId ?? null,
       id: deferred.id,
+      ...(!deferred.duplicate && deferred.item?.id === deferred.id ? {
+        queueAdmission: {
+          id: deferred.id,
+          createdAt: deferred.item.createdAt,
+          ...(Number.isFinite(deferred.item.queueOrder) ? { queueOrder: deferred.item.queueOrder } : {}),
+        },
+      } : {}),
       runId: null,
       threadId: target.threadId,
       turnId: null,

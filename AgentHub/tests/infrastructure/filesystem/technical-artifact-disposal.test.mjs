@@ -1,0 +1,350 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { TechnicalArtifactDisposal, TECHNICAL_DISPOSAL_KIND } from "../../../src/infrastructure/filesystem/technical-artifact-disposal.mjs";
+import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
+import { inventoryNativeCapture } from "../../../src/infrastructure/filesystem/native-capture-inventory.mjs";
+import { retireSealedNativeCapture } from "../../../src/infrastructure/filesystem/sealed-native-capture.mjs";
+import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
+import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
+import { assertDisposalUnreachable } from "../../../src/infrastructure/filesystem/technical-disposal-live-set.mjs";
+import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
+import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+
+const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+const absent = async root => lstat(root).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+const git = (cwd, args) => new Promise((resolve, reject) => {
+  const child = spawn("git", args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = ""; child.stdout.on("data", bytes => { out += bytes; }); child.stderr.on("data", bytes => { err += bytes; });
+  child.on("error", reject); child.on("close", code => code ? reject(Error(err)) : resolve(out.trim()));
+});
+
+async function fixture(t, { retire, quiescent = async () => {} } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-disposal-")), runtimeRoot = path.join(root, "runtime"), dataDir = path.join(runtimeRoot, "data");
+  const store = new MaintenanceOperationStore({ dataDir });
+  t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  const primary = path.join(root, "primary"), group = path.join(dataDir, "task-native-merges", "a".repeat(24), "repository");
+  await mkdir(primary, { recursive: true }); await mkdir(group, { recursive: true });
+  await git(primary, ["init", "--template=", "-b", "main"]);
+  await mkdir(path.join(runtimeRoot, "releases", "current"), { recursive: true });
+  await writeFile(path.join(runtimeRoot, "current.json"), JSON.stringify({ current: "current", previous: null }));
+  await writeFile(path.join(runtimeRoot, "releases", "current", "runtime-manifest.json"), JSON.stringify({ sourceRoot: primary }));
+  await writeFile(path.join(runtimeRoot, "config.json"), "live config\n");
+  const userData = path.join(runtimeRoot, "attachments"); await mkdir(userData); await writeFile(path.join(userData, "image.png"), "user attachment\n");
+  for (let i = 0; i < 66; i++) await writeFile(path.join(group, `value-${String(i).padStart(3, "0")}.txt`), `obsolete audit ${i}\n`);
+  const shared = path.join(root, "shared-dependency"); await writeFile(shared, "shared bytes\n");
+  await link(shared, path.join(group, "linked-a")); await link(shared, path.join(group, "linked-b"));
+  const liveFile = path.join(root, "LIVE.json"), liveInput = { kind: "explicit-technical-disposal-live-set-v1", roots: [
+    { path: primary, kind: "git-source", reason: "canonical-primary" },
+    { path: userData, kind: "user-data", reason: "user-attachments" },
+  ] };
+  const raw = Buffer.from(JSON.stringify(liveInput)); await writeFile(liveFile, raw);
+  const candidate = { kind: TECHNICAL_DISPOSAL_KIND, category: "native-merge-copy", root: group, repositoryRoot: primary,
+    disposition: "user-authorized-consumable-no-archive-v1", cursor: group,
+    liveSet: { path: liveFile, bytes: raw.length, sha256: sha(raw) } };
+  candidate.id = sha(JSON.stringify([candidate.category, candidate.root]));
+  const closedTask = { id: "22222222-2222-4222-8222-222222222222", status: "done", workflowStatus: "done", completedAt: "2026-01-01T00:00:00Z",
+    gitReferences: [{ projectRoot: primary, branch: "HUB-12", resultCommit: "c".repeat(40) }] };
+  const tasks = [closedTask], taskBoard = { list: () => tasks };
+  await writeFile(path.join(path.dirname(group), "merge.json"), JSON.stringify({ version: 1, identity: { taskId: closedTask.id },
+    next: 1, head: "c".repeat(40), merging: false, conflict: null }));
+  let active = false, calls = 0;
+  const owner = new TechnicalArtifactDisposal({ dataDir, taskBoard, store, recordTiming: () => {}, localUserRoot: null,
+    readClaimCustodyNamespace: () => null, assertSourceUnpinned: async () => {},
+    withOwnedGroup: async (_candidate, _target, action) => {
+      assert.equal(active, false); active = true;
+      try { return await action({ lease: { assertOwned: async () => assert.equal(active, true) }, assertQuiescent: quiescent }); }
+      finally { active = false; }
+    }, retire: async (...args) => {
+      if (calls) assert.equal(store.getReadonly("disposal-original").metadata.technicalDisposalBatchSequence, calls);
+      calls++; return retire ? retire(...args) : retireSealedNativeCapture(...args);
+    },
+  });
+  return { root, runtimeRoot, dataDir, group, primary, liveFile, liveInput, candidate, owner, store, tasks, shared,
+    stats: () => ({ active, calls }),
+    async admit() {
+      const preview = await owner.preview({ candidate }); assert.equal(preview.status, "eligible", preview.reason);
+      store.create({ operationId: "disposal-original", kind: "storage-retention", streamId: "agent-hub-runtime", threadId: "fixture",
+        status: "running", metadata: { owner: owner.id, candidate, admitted: true, binding: preview.binding } });
+      return { operationId: "disposal-original", candidate, binding: preview.binding };
+    } };
+}
+
+test("explicit disposal removes whole consumable group without archive, preserving shared dependency and user data", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), input = await f.admit();
+  const result = await f.owner.prune(input);
+  assert.equal(result.status, "removed", result.reason); assert.equal(await absent(f.group), null);
+  assert.equal(await readFile(f.shared, "utf8"), "shared bytes\n");
+  assert.equal(await readFile(path.join(f.runtimeRoot, "attachments", "image.png"), "utf8"), "user attachment\n");
+  assert.ok(f.stats().calls > 1); assert.equal(f.stats().active, false);
+  const row = f.store.getReadonly(input.operationId);
+  assert.ok(row.metadata.technicalDisposalIntent); assert.equal(row.metadata.technicalDisposalBatchSequence, f.stats().calls);
+  assert.equal(row.metadata.taskArtifactArchive, undefined);
+  assert.equal(await absent(path.join(f.dataDir, "native-git-objects", "sha1")), null);
+  assert.ok(result.allocatedBytesUnlinked > 0);
+});
+
+test("open Task and live recursive alternate refuse without archival or deletion", async t => {
+  const f = await fixture(t);
+  const taskRoot = path.join(f.dataDir, "task-worktrees", "1".repeat(36), "b".repeat(12), "AgentHub", "WIP", "old-probe");
+  await mkdir(taskRoot, { recursive: true });
+  const candidate = { ...f.candidate, category: "task-ignored-wip", root: taskRoot };
+  candidate.id = sha(JSON.stringify([candidate.category, candidate.root]));
+  f.tasks.push({ id: "1".repeat(36), status: "started", workflowStatus: "in_progress", completedAt: null });
+  assert.match((await f.owner.preview({ candidate })).reason, /completed canonical Task/u);
+  f.tasks.pop();
+  const objects = path.join(f.primary, ".git", "objects"); await mkdir(path.join(objects, "info"), { recursive: true });
+  await mkdir(path.join(f.group, "objects"));
+  await writeFile(path.join(objects, "info", "alternates"), path.join(f.group, "objects") + "\n");
+  assert.match((await f.owner.preview({ candidate: f.candidate })).reason, /live dependency/u);
+  assert.equal(f.stats().calls, 0);
+});
+
+test("changed live input, redirected target and untyped user directory are refused", async t => {
+  const f = await fixture(t), input = await f.admit();
+  await writeFile(f.liveFile, JSON.stringify({ ...f.liveInput, roots: [] }));
+  assert.match((await f.owner.prune(input)).reason, /live-set/u); assert.equal(f.stats().calls, 0);
+  const candidate = { ...f.candidate, root: path.join(f.runtimeRoot, "attachments") };
+  candidate.id = sha(JSON.stringify([candidate.category, candidate.root]));
+  assert.match((await f.owner.preview({ candidate })).reason, /namespace/u);
+});
+
+test("late live borrower stops SAME disposal after durable positive native progress", { skip: process.platform !== "win32" }, async t => {
+  let f;
+  f = await fixture(t, { retire: async (...args) => {
+    const result = await retireSealedNativeCapture(...args);
+    const objects = path.join(f.primary, ".git", "objects", "info"); await mkdir(objects, { recursive: true });
+    await mkdir(path.join(f.group, "remaining-objects"));
+    await writeFile(path.join(objects, "alternates"), path.join(f.group, "remaining-objects") + "\n");
+    return result;
+  } });
+  const input = await f.admit(), result = await f.owner.prune(input);
+  assert.equal(result.status, "unknown"); assert.match(result.reason, /live dependency/u);
+  assert.equal(f.stats().calls, 1); assert.equal(f.stats().active, false);
+  assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalBatchSequence, 1);
+});
+
+test("lost progress persistence stops before another native call", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), input = await f.admit(), transition = f.store.transition.bind(f.store);
+  f.store.transition = (id, patch, options) => patch.metadata?.technicalDisposalBatchSequence ? { applied: false } : transition(id, patch, options);
+  const result = await f.owner.prune(input);
+  assert.equal(result.status, "unknown"); assert.equal(f.stats().calls, 1); assert.equal(f.stats().active, false);
+  assert.ok(f.store.getReadonly(input.operationId).metadata.technicalDisposalIntent);
+});
+
+test("archive-retirement native entry cannot consume an explicit-disposal plan", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), plan = await inventoryNativeCapture(f.group, { explicitDisposal: true });
+  const raw = Buffer.from(JSON.stringify(plan)), file = path.join(f.root, "plan.json"); await writeFile(file, raw);
+  await assert.rejects(retireSealedNativeCapture(f.group, file, sha(raw)), /disposal-authority-mismatch/u);
+  assert.ok(await lstat(f.group));
+});
+
+test("canonical public Task artifact factory reaches disposal through existing runApproved registry", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), taskGit = new TaskGitWorkspaceService({ dataDir: f.dataDir, readClaimCustodyNamespace: () => null, recordTiming: () => {} });
+  const taskBoard = { retentionTasks: () => f.tasks, task: () => null };
+  const owner = taskGit.artifactRetentionOwner({ taskBoard, store: f.store, readGeneration: () => null });
+  const preview = await owner.preview({ candidate: f.candidate }); assert.equal(preview.status, "eligible", preview.reason);
+  const ids = ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository"];
+  const service = new StorageRetentionService({ store: f.store,
+    owners: [...ids.map(id => ({ id, list: async () => ({ items: [], done: true }), preview: async () => { throw Error("unselected"); }, prune: async () => {}, reconcile: async () => {} })), owner],
+    readContext: () => ({ ready: true, releaseId: "current" }), withLease: action => withStorageRetentionLease(f.dataDir, action) });
+  t.after(() => service.close());
+  await service.runApproved([{ ownerId: owner.id, candidate: f.candidate, binding: preview.binding }]);
+  const row = f.store.latestStorageArtifactReadonly(owner.id, f.candidate.id);
+  assert.equal(row.status, "succeeded", row.metadata.lastObservation?.reason);
+  assert.equal(row.metadata.result.status, "removed"); assert.equal(await absent(f.group), null);
+  assert.equal(await absent(path.join(f.dataDir, "native-git-objects", "sha1")), null);
+});
+
+test("canonical dev and independent-custody alternate chains cannot be omitted by explicit input", async t => {
+  const f = await fixture(t);
+  for (const [namespace, leaf] of [["dev-worktrees", ""], ["task-custody", "repository"]]) {
+    const root = path.join(f.dataDir, namespace, "active", leaf), objects = path.join(root, ".git", "objects", "info");
+    await mkdir(objects, { recursive: true });
+    const target = path.join(f.group, "objects"); await mkdir(target, { recursive: true });
+    await writeFile(path.join(objects, "alternates"), target + "\n");
+    assert.match((await f.owner.preview({ candidate: f.candidate })).reason, /live dependency/u);
+    await rm(path.join(f.dataDir, namespace), { recursive: true });
+  }
+  assert.equal(f.stats().calls, 0);
+});
+
+test("open native Task unfinished or uncommitted work remains protected", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), task = f.tasks[0];
+  task.status = "started"; task.workflowStatus = "in_progress"; task.completedAt = null;
+  const file = path.join(path.dirname(f.group), "merge.json"), journal = JSON.parse(await readFile(file));
+  journal.merging = true; await writeFile(file, JSON.stringify(journal));
+  assert.match((await f.owner.preview({ candidate: f.candidate })).reason, /unfinished native work/u);
+  journal.merging = false; await writeFile(file, JSON.stringify(journal));
+  await git(f.group, ["init", "--template=", "-b", "main"]);
+  const taskGit = new TaskGitWorkspaceService({ dataDir: f.dataDir, readClaimCustodyNamespace: () => null, recordTiming: () => {} });
+  const owner = taskGit.artifactRetentionOwner({ taskBoard: { retentionTasks: () => f.tasks, task: () => task }, store: f.store, readGeneration: () => null });
+  assert.match((await owner.preview({ candidate: f.candidate })).reason, /uncommitted work/u);
+  assert.equal(f.stats().calls, 0);
+});
+
+test("resolved user-runtime alias protects user state without retaining the whole technical namespace", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), alias = path.join(f.root, "user-runtime-alias");
+  await symlink(f.runtimeRoot, alias, "junction");
+  const result = await assertDisposalUnreachable({ target: f.group, dataDir: f.dataDir, runtimeRoot: f.runtimeRoot,
+    taskBoard: { list: () => f.tasks }, liveSet: f.candidate.liveSet, readClaimCustodyNamespace: () => null, localUserRoot: alias });
+  assert.ok(result.liveRoots > 0);
+  await assert.rejects(assertDisposalUnreachable({ target: path.join(f.runtimeRoot, "attachments"), dataDir: f.dataDir,
+    runtimeRoot: f.runtimeRoot, taskBoard: { list: () => f.tasks }, liveSet: f.candidate.liveSet,
+    readClaimCustodyNamespace: () => null, localUserRoot: alias }), /live dependency/u);
+});
+
+test("explicit completed synthetic fixture disposal does not archive its synthetic DB and WAL", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), group = path.join(f.root, "AH429-installer-finished-fixture");
+  await rename(f.group, group);
+  await writeFile(path.join(group, "runtime.sqlite"), "synthetic completed fixture DB\n");
+  await writeFile(path.join(group, "runtime.sqlite-wal"), "synthetic completed fixture WAL\n");
+  f.liveInput.disposableSyntheticFixtures = [{ root: group, disposition: "completed-synthetic-fixture-user-disposal-v1" }];
+  const raw = Buffer.from(JSON.stringify(f.liveInput)); await writeFile(f.liveFile, raw);
+  Object.assign(f.candidate, { category: "synthetic-private-fixture", root: group, liveSet: { path: f.liveFile, bytes: raw.length, sha256: sha(raw) } });
+  f.candidate.id = sha(JSON.stringify([f.candidate.category, f.candidate.root]));
+  const input = await f.admit(), result = await f.owner.prune(input);
+  assert.equal(result.status, "removed", result.reason); assert.equal(await absent(group), null);
+  assert.equal(await absent(path.join(f.dataDir, "native-git-objects", "sha1")), null);
+  assert.equal(await readFile(f.shared, "utf8"), "shared bytes\n");
+});
+
+test("canonical compact Task census works through service and readonly store without hydrating history", async t => {
+  const f = await fixture(t), databaseFile = path.join(f.dataDir, "journal.sqlite");
+  const store = new TaskBoardStore({ databaseFile });
+  const task = store.create({ text: "Open Task", bucket: "backlog" });
+  store.recordTaskGitReference({ taskId: task.id, projectRoot: f.primary, branch: "HUB-12",
+    resultSnapshot: { repoRoot: f.primary, tree: "c".repeat(40) } });
+  store.close();
+  const readonly = new TaskBoardStore({ databaseFile, readOnly: true });
+  try {
+    const rows = TaskBoardService.prototype.retentionTasks.call({ store: readonly });
+    assert.equal(rows.length, 1); assert.equal(rows[0].id, task.id); assert.equal(rows[0].completedAt, null);
+    assert.deepEqual(rows[0].gitReferences, [{ projectRoot: f.primary, branch: "HUB-12", resultCommit: "c".repeat(40) }]);
+    assert.equal(rows[0].description, undefined); assert.equal(rows[0].workLog, undefined);
+  } finally { readonly.close(); }
+});
+
+test("explicit whole ignored-WIP and nested obsolete-audit groups have only the typed disposal authority", async t => {
+  const f = await fixture(t);
+  for (const [category, root] of [["task-ignored-wip", path.join(f.dataDir, "task-worktrees", f.tasks[0].id, taskRepositoryKey(f.primary), "AgentHub", "WIP")],
+    ["obsolete-audit", path.join(f.runtimeRoot, "audits", "old-review", "private-validation")]]) {
+    await mkdir(root, { recursive: true }); await writeFile(path.join(root, "old-result.txt"), "regenerable obsolete result\n");
+    const candidate = { ...f.candidate, category, root };
+    candidate.id = sha(JSON.stringify([category, root]));
+    const result = await f.owner.preview({ candidate }); assert.equal(result.status, "eligible", result.reason);
+  }
+  assert.equal(f.stats().calls, 0);
+});
+
+test("disposable WIP requires exact completed Task/source namespace and fences later reopening", async t => {
+  const f = await fixture(t), root = path.join(f.dataDir, "task-worktrees", f.tasks[0].id, taskRepositoryKey(f.primary), "WIP");
+  await mkdir(root, { recursive: true }); await writeFile(path.join(root, "old-result.txt"), "old audit\n");
+  const candidate = { ...f.candidate, category: "task-ignored-wip", root };
+  candidate.id = sha(JSON.stringify([candidate.category, root]));
+  const before = await f.owner.preview({ candidate }); assert.equal(before.status, "eligible", before.reason);
+  assert.deepEqual(before.binding.authority.taskDisposition.sourceReference, f.tasks[0].gitReferences[0]);
+  const bad = { ...candidate, repositoryRoot: path.join(f.root, "foreign-source") };
+  assert.match((await f.owner.preview({ candidate: bad })).reason, /source namespace differs/u);
+  const task = f.tasks.pop();
+  assert.match((await f.owner.preview({ candidate })).reason, /completed canonical Task/u);
+  f.tasks.push(task);task.workflowStatus = "in_progress";
+  f.store.create({ operationId: "wip-original", kind: "storage-retention", streamId: "agent-hub-runtime", threadId: "wip",
+    status: "running", metadata: { owner: f.owner.id, admitted: true, candidate, binding: before.binding } });
+  const result = await f.owner.prune({ operationId: "wip-original", candidate, binding: before.binding });
+  assert.equal(result.status, "unknown"); assert.match(result.reason, /completed canonical Task/u);
+  assert.equal(f.stats().calls, 0);
+});
+
+test("actual public factory disposes completed Task whole WIP under Task and native leases", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), target = path.join(f.dataDir, "task-worktrees", f.tasks[0].id, taskRepositoryKey(f.primary), "AgentHub", "WIP");
+  await mkdir(path.dirname(target), { recursive: true }); await rename(f.group, target);
+  Object.assign(f.candidate, { category: "task-ignored-wip", root: target });
+  f.candidate.id = sha(JSON.stringify([f.candidate.category, target]));
+  const before = structuredClone(f.tasks);
+  const taskGit = new TaskGitWorkspaceService({ dataDir: f.dataDir, readClaimCustodyNamespace: () => null, recordTiming: () => {} });
+  const owner = taskGit.artifactRetentionOwner({ taskBoard: { retentionTasks: () => f.tasks, task: () => f.tasks[0] }, store: f.store, readGeneration: () => null });
+  const preview = await owner.preview({ candidate: f.candidate }); assert.equal(preview.status, "eligible", preview.reason);
+  const ids = ["runtime-update-backup", "native-merge-transport", "runtime-release", "release-generation-transport", "release-selected-repository"];
+  const service = new StorageRetentionService({ store: f.store,
+    owners: [...ids.map(id => ({ id, list: async () => ({ items: [], done: true }), preview: async () => { throw Error("unselected"); }, prune: async () => {}, reconcile: async () => {} })), owner],
+    readContext: () => ({ ready: true, releaseId: "current" }), withLease: action => withStorageRetentionLease(f.dataDir, action) });
+  t.after(() => service.close());
+  await service.runApproved([{ ownerId: owner.id, candidate: f.candidate, binding: preview.binding }]);
+  const row = f.store.latestStorageArtifactReadonly(owner.id, f.candidate.id);
+  assert.equal(row.status, "succeeded", row.metadata.lastObservation?.reason);
+  assert.equal(row.metadata.result.status, "removed"); assert.equal(await absent(target), null);
+  assert.deepEqual(f.tasks, before); assert.ok(await lstat(f.primary));
+  assert.equal(await readFile(f.shared, "utf8"), "shared bytes\n");
+});
+
+test("redirected derivative-plan directory refuses before metadata write or native effect", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), input = await f.admit(), outside = path.join(f.root, "outside-proof-owner");
+  await mkdir(outside);
+  await symlink(outside, path.join(f.dataDir, "native-git-objects"), "junction");
+  const result = await f.owner.prune(input);
+  assert.equal(result.status, "unknown"); assert.match(result.reason, /proof directory redirected/u);
+  assert.deepEqual(await readdir(outside), []); assert.equal(f.stats().calls, 0);
+  assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalIntent, undefined);
+});
+
+
+async function preparedReleaseFixture(f) {
+  const metadata = path.join(f.dataDir, "release-repositories", taskRepositoryKey(f.primary));
+  const repository = path.join(metadata, "repository"), evidence = path.join(metadata, "evidence");
+  await mkdir(repository, { recursive: true }); await mkdir(evidence, { recursive: true });
+  await git(repository, ["init", "--template=", "-b", "main"]);
+  await git(repository, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "--allow-empty", "-m", "Prepared fixture"]);
+  const head = await git(repository, ["rev-parse", "HEAD"]);
+  const manifestBytes = Buffer.from(JSON.stringify({ schemaVersion: 2, compositionPolicy: "main-selected-git-merge-v1", releaseRoot: repository, head }));
+  const manifestHash = sha(manifestBytes), manifest = path.join(evidence, manifestHash + ".json");
+  await writeFile(manifest, manifestBytes);
+  const checkpoint = path.join(metadata, "checkpoint.json"), preparation = path.join(metadata, "native-preparation.json");
+  const value = { schemaVersion: 2, phase: "prepared", compositionPolicy: "main-selected-git-merge-v1",
+    planRevision: "a".repeat(64), manifestHash, manifestFile: manifest, baseCommit: head, preReleaseHead: head };
+  await writeFile(checkpoint, JSON.stringify(value));
+  await writeFile(preparation, JSON.stringify({ version: 1, phase: "completed", target: head, manifestHash }));
+  const old = path.join(metadata, "native-merges", "e".repeat(24), "repository"); await mkdir(old, { recursive: true });
+  await writeFile(path.join(old, "stale.txt"), "obsolete selected technical copy\n");
+  await writeFile(path.join(path.dirname(old), "merge.json"), JSON.stringify({ version: 1,
+    identity: { taskId: f.tasks[0].id }, next: 1, head: "c".repeat(40), merging: false, conflict: null }));
+  const candidate = { ...f.candidate, category: "selected-merge-copy", root: old, cursor: old };
+  candidate.id = sha(JSON.stringify([candidate.category, candidate.root]));
+  const collect = target => assertDisposalUnreachable({ target, dataDir: f.dataDir, runtimeRoot: f.runtimeRoot,
+    taskBoard: { list: () => f.tasks }, liveSet: f.candidate.liveSet, readClaimCustodyNamespace: () => null,
+    localUserRoot: null, includeDependencies: true });
+  return { metadata, repository, evidence, checkpoint, preparation, manifest, value, candidate, collect };
+}
+
+test("active prepared release unit protects sibling metadata while unbound selected copies remain eligible", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), active = await preparedReleaseFixture(f);
+  for (const target of [active.repository, active.checkpoint, active.preparation, active.evidence, active.manifest]) {
+    await assert.rejects(active.collect(target), /live dependency/u);
+  }
+  const old = await f.owner.preview({ candidate: active.candidate });
+  assert.equal(old.status, "eligible", old.reason); assert.equal(f.stats().calls, 0);
+  // A missing current derivative stays a protected reference until its owner
+  // restores it; this does not make unrelated obsolete copies live.
+  await rm(active.evidence, { recursive: true });
+  await assert.rejects(active.collect(active.evidence), /live dependency/u);
+  const snapshot = await active.collect(active.candidate.root);
+  assert.ok(snapshot.dependencies.some(item => item.path === active.manifest && item.absent === true));
+  assert.equal((await f.owner.preview({ candidate: active.candidate })).status, "eligible");
+  assert.equal(f.stats().calls, 0);
+});
+
+test("changed prepared checkpoint fences an admitted disposal before any native call", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), active = await preparedReleaseFixture(f), input = await f.admit();
+  const row = f.store.getReadonly(input.operationId);
+  await writeFile(active.checkpoint, JSON.stringify({ ...active.value, planRevision: "b".repeat(64) }));
+  const result = await f.owner.prune(input);
+  assert.equal(result.status, "unknown"); assert.match(result.reason, /live proof changed/u);
+  assert.equal(f.stats().calls, 0); assert.ok(await absent(f.group));
+  assert.deepEqual(f.store.getReadonly(input.operationId), row);
+});

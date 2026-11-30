@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
   launchBrowser, openFixture, snapshot, applyFixtureSnapshot,
@@ -19,6 +20,85 @@ async function holdSelectionSnapshot(page) {
     };
   });
 }
+
+test("Stop acknowledges the provider result without waiting for the snapshot", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const released = Promise.withResolvers();
+  const snapshotStarted = Promise.withResolvers();
+  const stopAcknowledgement = "Отправлена команда остановки";
+  let stopped = false;
+  try {
+    const data = snapshot();
+    data.tasks[0].running = true;
+    data.tasks[0].run = { turnId: "stopping-turn", operationKind: "user-turn", projectionState: "active" };
+    const assetOverrides = process.env.AGENT_HUB_TEST_CLIENT_ASSET
+      ? { "hub-client.js": await readFile(process.env.AGENT_HUB_TEST_CLIENT_ASSET, "utf8") } : {};
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: data, assetOverrides });
+    await page.route(url => url.pathname === "/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "cancel-run") return route.fallback();
+      assert.equal(params.streamId, "stream-a");
+      assert.equal(params.threadId, "thread-a");
+      assert.ok(params.clientTraceId);
+      stopped = true;
+      await route.fulfill({ json: { ok: true, result: {
+        accepted: true, stopRequested: true, message: stopAcknowledgement,
+      } } });
+    });
+    await page.route(url => url.pathname === "/api/snapshot", async route => {
+      if (stopped) {
+        snapshotStarted.resolve();
+        await released.promise;
+      }
+      await route.fallback();
+    });
+    await page.locator("[data-chat-stop]:visible").click();
+    await snapshotStarted.promise;
+    await page.waitForFunction(message => window.__toastHistory.includes(message), stopAcknowledgement, { timeout: 2000 });
+    assert.deepEqual(errors, []);
+  } finally {
+    released.resolve();
+    await browser.close();
+  }
+});
+
+test("Web selection keeps loaded history and defers the global snapshot", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const releaseSelection = Promise.withResolvers();
+  try {
+    const answer = 'Retained fixture answer';
+    await openFixture(page, { surface: 'web', fixtureHistory: {
+      provider: 'codex', threadId: 'thread-b', streamId: 'stream-b', version: 'retained-b',
+      start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null,
+      items: [{ id: 'turn-b', status: 'completed', prompt: 'Question', answer }],
+    } });
+    await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+    await page.getByText(answer, { exact: true }).waitFor();
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    await page.getByText(answer, { exact: true }).waitFor({ state: 'hidden' });
+    const retainedSelection = page.waitForRequest(request => {
+      if (new URL(request.url()).pathname !== '/api/control') return false;
+      const body = request.postDataJSON();
+      return body?.action === 'select-task' && body.params.streamId === 'stream-b';
+    });
+    await page.route(url => url.pathname === '/api/control', async route => {
+      const body = route.request().postDataJSON();
+      if (body?.action === 'select-task' && body.params.streamId === 'stream-b') {
+        await releaseSelection.promise;
+      }
+      await route.fallback();
+    });
+    await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+    const request = await retainedSelection;
+    assert.equal(request.postDataJSON().params.deferSnapshot, true);
+    await page.getByText(answer, { exact: true }).waitFor({ timeout: 2000 });
+  } finally {
+    releaseSelection.resolve();
+    await browser.close();
+  }
+});
 
 async function warmSelectionPage(page) {
   await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();

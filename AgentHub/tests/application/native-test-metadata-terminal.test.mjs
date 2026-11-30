@@ -12,6 +12,7 @@ import { TaskBoardService } from "../../src/application/task-board-service.mjs";
 import { TaskGitWorkspaceService, runTaskGitCommand } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
 import { TaskOperationReconciliationService } from "../../src/application/task-operation-reconciliation-service.mjs";
+import { nativeIntegrationRecordFile, prepareNativeGitObjects } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
 
 const exec = promisify(execFile);
@@ -32,7 +33,12 @@ test("original native Test metadata recovery is terminal-only, fenced and idempo
     settings: { workingDirectory: primary, releaseWorkflowEnabled: true } }));
   const stream = await catalog.runMutation(() => catalog.createStream({ workspaceId: workspace.id, name: "RM" }));
   const board = new TaskBoardService({ store, workspaceCatalog: catalog });
-  const taskGit = new TaskGitWorkspaceService({ dataDir, readPublication: async () => null, recordTiming: () => {} });
+  let beforeCheckout = null;
+  const taskGit = new TaskGitWorkspaceService({ dataDir, readPublication: async () => null, recordTiming: () => {},
+    runCommand: async (args, options) => {
+      if (args[0] === "checkout" && args.includes("--detach") && beforeCheckout) await beforeCheckout(args.at(-1));
+      return runTaskGitCommand(args, options);
+    } });
   const lifecycle = new TaskLifecycleService({ taskBoard: board, workspaceCatalog: catalog, taskGitWorkspaces: taskGit,
     releasePreflight: { withAwaitTransition: (_id, op) => op() } });
   const task = store.create({ text: "Fix", bucket: "workspace", workspaceId: workspace.id });
@@ -42,6 +48,23 @@ test("original native Test metadata recovery is terminal-only, fenced and idempo
   await writeFile(path.join(source.projectRoot, "fix.txt"), "fixed\n"); await git(source.projectRoot, "add", ".");
   await git(source.projectRoot, "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "-m", "fix");
   const operationId = "original-native-test";
+  let prunedBeforeCheckout = false;
+  beforeCheckout = async head => {
+    const file = nativeIntegrationRecordFile(dataDir, task.id, primary, operationId);
+    const bytes = await readFile(file, "utf8").catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    const capture = bytes && JSON.parse(bytes);
+    if (capture?.target !== head || !capture.ordinaryGitObjects) return;
+    beforeCheckout = null;
+    assert.notEqual(await git(primary, "rev-parse", "dev"), head);
+    await git(primary, "gc", "--prune=now");
+    assert.equal(await git(primary, "rev-parse", head + "^{commit}"), head);
+    assert.match(capture.preparedTargetRef, /^refs\/agent-hub\/test-prepared\//u);
+    assert.equal(await git(primary, "rev-parse", capture.preparedTargetRef), head);
+    prunedBeforeCheckout = true;
+  };
   const args = { request_id: operationId, status: "testing", task_id: task.id };
   await catalog.runMutation(() => catalog.beginMcpOperation({ requestId: operationId, workspaceId: workspace.id,
     streamId: stream.id, provider: "codex", threadId: "fixture", toolName: "hub_task_status_update",
@@ -57,6 +80,8 @@ test("original native Test metadata recovery is terminal-only, fenced and idempo
   await catalog.runMutation(() => catalog.markMcpOperationUnknown(operationId, new Error("lost terminal")));
   const before = await git(primary, "rev-parse", "dev");
   const sourceHead = await git(source.projectRoot, "rev-parse", "HEAD");
+  assert.equal(prunedBeforeCheckout, true);
+  assert.equal(await git(primary, "for-each-ref", "refs/agent-hub/test-prepared"), "");
   assert.equal(board.lifecycleTransition(operationId).phase, "pending_git");
   assert.equal(board.task(task.id).workflowStatus, "in_progress");
   // A recovery must never enter any preparation, snapshot or merge path.
@@ -80,6 +105,12 @@ test("original native Test metadata recovery is terminal-only, fenced and idempo
     createHash("sha256").update(operationId).digest("hex") + ".json");
   const nativeBytes = await readFile(nativeFile);
   const native = JSON.parse(nativeBytes);
+  assert.equal(native.stageRoot, primary);
+  assert.equal(native.ordinaryGitObjects.length, 1);
+  assert.equal(native.ordinaryGitObjects[0].commit, before);
+  assert.equal(await git(primary, "show", "-s", "--format=%P", before),
+    native.before + " " + sourceHead);
+  await assert.rejects(readdir(path.join(dataDir, "task-native-merges")), { code: "ENOENT" });
   for (const [name, dir] of [["source", source.projectRoot], ["dev", native.devRoot]]) {
     await t.test("reject changed " + name, async () => {
       const file = path.join(dir, "unexpected.txt"); await writeFile(file, "drift");
@@ -116,6 +147,11 @@ test("original native Test metadata recovery is terminal-only, fenced and idempo
   assert.equal(JSON.stringify(board.lifecycleOutcome(operationId)), outcome);
   assert.equal(await git(primary, "rev-parse", "dev"), before);
   assert.deepEqual(await readFile(nativeFile), nativeBytes);
+  await writeFile(path.join(primary, ".git", "info", "attributes"), "*.txt merge=union\n");
+  const repositoryGit = (args, options) => runTaskGitCommand(args, { ...options, cwd: primary });
+  assert.equal(await prepareNativeGitObjects({ git: repositoryGit, baseCommit: native.before,
+    tasks: [{ taskId: task.id, resultCommit: sourceHead, baseCommit: native.snapshot.baseCommit }],
+    identity: { policy: "native-dev-merge-v1" } }), null);
 });
 
 test("CAS-bound ordinary native Test recovers its original terminal without review after presentation edits", async (t) => {

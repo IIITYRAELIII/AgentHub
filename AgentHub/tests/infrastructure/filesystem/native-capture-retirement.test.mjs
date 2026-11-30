@@ -4,11 +4,11 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { Transform } from "node:stream";
 import { randomBytes, createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { OwnedNativeObjectStore } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
 import { nativeCaptureCandidate } from "../../../src/infrastructure/filesystem/native-capture-retirement.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
@@ -28,6 +28,8 @@ import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
 
 import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { createTaskOperationTimingLogRecorder } from "../../../src/infrastructure/persistence/task-operation-timing-log.mjs";
+import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
+import { readdirSync } from "node:fs";
 
 const hash = b => createHash("sha256").update(b).digest("hex");
 function git(cwd, args, { input = null, stdoutFd = null, rawOutput = false, binaryOutput = false } = {}) {
@@ -38,7 +40,8 @@ function git(cwd, args, { input = null, stdoutFd = null, rawOutput = false, bina
     c.stdin.end(input);
   });
 }
-async function fixture(t, { legacyOriginal = false, selectedFiles = 75, ...options } = {}) {
+async function fixture(t, { legacyOriginal = false, selectedFiles = 75,
+  historicalJsonConflict = false, taskGitOptions = {}, ...options } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-retire-native-")), dataDir = path.join(root, "data"), source = path.join(root, "primary");
   await mkdir(dataDir); await mkdir(source); await mkdir(path.join(root, "releases"));
   await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "fixture-current", previous: null, runtimeRetention: { retired: [] } }));
@@ -60,18 +63,41 @@ async function fixture(t, { legacyOriginal = false, selectedFiles = 75, ...optio
   await git(source, ["init", "-b", "main"]);
   await writeFile(path.join(source, "history.bin"), randomBytes(1024 * 1024));
   await writeFile(path.join(source, "line-endings.txt"), "line one\nline two\n");
+  if (historicalJsonConflict) await writeFile(path.join(source, "selection.json"), '{\n  "a": 1\n}\n');
   await git(source, ["add", "."]); await git(source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]);
   const origin = path.join(root, "origin.git"); await git(root, ["init", "--bare", origin]); await git(source, ["remote", "add", "origin", origin]);
   await git(source, ["push", "origin", "main"]); await git(source, ["fetch", "origin"]);
   let publication = null;
-  const taskGit = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication });
+  const taskGit = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication, ...taskGitOptions });
   const prepared = await taskGit.prepare({ taskId: task.id, taskNumber: task.taskNumber, projectRoot: source });
   for (let i = 0; i < selectedFiles; i++) await writeFile(path.join(prepared.projectRoot, "value-" + i + ".txt"), "selected " + i);
+  if (historicalJsonConflict) await writeFile(path.join(prepared.projectRoot, "selection.json"), '{\n  "a": 1\n  ,"right": true\n}\n');
   const snapshot = await taskGit.snapshot({ taskId: task.id, taskNumber: task.taskNumber, projectRoot: prepared.projectRoot });
-  const integrated = await taskGit.withTaskLock(task.id, lease => taskGit.mergeIntoDevOwned(snapshot, { lease, operationId: originalId }));
-  board.beginLifecycleTransition(task.id, { operationId: originalId, kind: "workflow", targetWorkflowStatus: "testing", expectedRevision: task.revision });
-  board.commitWorkflowTransition({ operationId: originalId, gitReferences: [{ projectRoot: source, branch: prepared.branch, resultCommit: snapshot.headCommit }] });
-  catalog.completeMcpOperation(originalId, { taskId: task.id, integrated: true });
+  if (historicalJsonConflict) {
+    await writeFile(path.join(source, "selection.json"), '{\n  "a": 1\n  ,"left": true\n}\n');
+    await git(source, ["add", "."]);
+    await git(source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "independent JSON context"]);
+  }
+  const lifecycle = { originalId };
+  let integrated = await taskGit.withTaskLock(task.id, lease => taskGit.mergeIntoDevOwned(snapshot, { lease, operationId: originalId }));
+  if (historicalJsonConflict) {
+    assert.equal(integrated.integrated, false);
+    assert.deepEqual(integrated.conflicts, ["selection.json"]);
+    await writeFile(path.join(integrated.nativeConflictRoot, "selection.json"), '{\n  "a": 1\n  ,"left": true\n  ,"right": true\n}\n');
+    await git(integrated.nativeConflictRoot, ["add", "selection.json"]);
+    await git(integrated.nativeConflictRoot, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "resolve JSON conflict"]);
+    catalog.failMcpOperation(originalId, Error("fixture JSON native conflict"));
+    lifecycle.originalId += "-resolved";
+    catalog.beginMcpOperation({ requestId: lifecycle.originalId, workspaceId: workspace.id,
+      actorKind: "authenticated-user", toolName: "hub_task_status_update", argumentsHash: "b".repeat(64),
+      taskExecution: { protocol: "task-operation-interruption-v1", taskId: task.id, taskWorkspaceId: workspace.id,
+        arguments: { task_id: task.id, status: "testing" } } });
+    integrated = await taskGit.withTaskLock(task.id, lease => taskGit.mergeIntoDevOwned(snapshot, { lease, operationId: lifecycle.originalId }));
+    assert.equal(integrated.integrated, true);
+  }
+  board.beginLifecycleTransition(task.id, { operationId: lifecycle.originalId, kind: "workflow", targetWorkflowStatus: "testing", expectedRevision: task.revision });
+  board.commitWorkflowTransition({ operationId: lifecycle.originalId, gitReferences: [{ projectRoot: source, branch: prepared.branch, resultCommit: snapshot.headCommit }] });
+  catalog.completeMcpOperation(lifecycle.originalId, { taskId: task.id, integrated: true });
   await git(source, ["push", "origin", integrated.dev.headCommit + ":refs/heads/main"]);
   await git(source, ["fetch", "origin"]);
   publication = { generation: "verified-local-origin-publication", repositories: [{ root: source, revision: integrated.dev.headCommit }] };
@@ -88,8 +114,120 @@ async function fixture(t, { legacyOriginal = false, selectedFiles = 75, ...optio
   nativeOwner.prune = async x => { try { return await prune(x); } catch (e) { t.diagnostic("Owning prune failure: " + e.stack); throw e; } };
   service = new StorageRetentionService({ store, owners: [nativeOwner], readContext: async () => ({ ready: true, releaseId: "fixture", isolated: false, busy: false }),
     withLease: fn => withInterprocessLocks([path.join(dataDir, "storage-retention")], fn) });
-  return { root, dataDir, source, board, catalog, workspace, taskGit, store, owner, nativeOwner, service, candidate, capture, state, task, originalId };
+  return { root, dataDir, source, board, catalog, workspace, taskGit, store, owner, nativeOwner, service, candidate, capture, state, task, originalId: lifecycle.originalId,
+    advancePublication: () => { publication = { ...publication, generation: publication.generation + "-next" }; } };
 }
+
+async function orphanedBundle(f, refs = ["refs/heads/main", `refs/heads/${f.task.gitReferences[0].branch}`]) {
+  const repository = path.join(f.capture, "repository");
+  const detached = path.join(f.root, "detached-capture");
+  const bundle = path.join(f.capture, "source.bundle");
+  await git(f.source, ["bundle", "create", bundle, ...refs]);
+  await rename(repository, detached);
+  return { repository, detached, bundle, candidate: { id: f.candidate.captureId, cursor: f.candidate.captureId } };
+}
+
+test("an orphan bundle retires from published history and managed dev using its original owner", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t, { selectedFiles: 1 });
+  const published = f.state.identity.resultCommit;
+  await git(f.source, ["push", "--force", "origin", published + ":refs/heads/main"]);
+  await git(f.source, ["fetch", "origin"]);
+  f.taskGit.readPublication = async () => ({ generation: "retained-manual-publication",
+    repositories: [{ root: f.source, revision: published }] });
+  const managedRoot = path.join(f.dataDir, "release-repositories");
+  const releaseRoot = path.join(managedRoot, taskRepositoryKey(f.source), "repository");
+  await mkdir(path.dirname(releaseRoot), { recursive: true });
+  await git(f.root, ["clone", "--no-local", "--no-hardlinks", "--branch", "main",
+    await git(f.source, ["remote", "get-url", "origin"]), releaseRoot]);
+  await writeFile(path.join(releaseRoot, ".git", "agent-hub-release-clone.json"), JSON.stringify({
+    schemaVersion: 1, kind: "agent-hub-owned-release-clone", managedRoot,
+    primaryRoot: f.source, primaryGitCommonDir: path.join(f.source, ".git"),
+    releaseRoot, releaseGitCommonDir: path.join(releaseRoot, ".git"),
+  }));
+  await git(f.source, ["update-ref", "refs/remotes/origin/main", f.state.identity.before]);
+
+  const found = await orphanedBundle(f);
+  const state = await readFile(path.join(f.capture, "merge.json"));
+  const refs = await git(f.source, ["show-ref"]);
+  assert.equal(await git(f.source, ["rev-parse", "refs/heads/dev"]), f.state.head);
+  assert.notEqual(f.state.head, published);
+  const preview = await f.nativeOwner.preview({ candidate: found.candidate });
+  assert.equal(preview.status, "eligible", JSON.stringify(preview));
+  assert.equal(preview.binding.orphan.record.operationId, f.originalId);
+  assert.equal(preview.binding.orphan.publishedRevision, published);
+  assert.equal(preview.binding.orphan.dev, f.state.head);
+  assert.equal(preview.binding.orphan.publishedRepository.revision, published);
+
+  // A late checkout reappearance cannot spend a reviewed orphan binding.
+  await rename(found.detached, found.repository);
+  const stale = await f.nativeOwner.prune({ candidate: found.candidate, binding: preview.binding });
+  assert.notEqual(stale.status, "removed");
+  assert.ok((await lstat(found.bundle)).isFile());
+  await rename(found.repository, found.detached);
+  const originalDelete = f.nativeOwner.deleteTransport;
+  let deleteCalls = 0;
+  f.nativeOwner.deleteTransport = async (...args) => {
+    deleteCalls++;
+    await originalDelete(...args);
+    throw Error("fixture lost the native reply after deletion");
+  };
+  const approved = [{ ownerId: f.nativeOwner.id, candidate: found.candidate, binding: preview.binding }];
+  await f.service.runApproved(approved);
+  const original = f.store.latestStorageArtifactReadonly(f.nativeOwner.id, found.candidate.id);
+  assert.equal(original.status, "reconciling");
+  await assert.rejects(lstat(found.bundle), { code: "ENOENT" });
+  await f.service.runApproved(approved);
+  assert.equal(f.store.get(original.operationId).metadata.result.status, "already-removed");
+  assert.equal(deleteCalls, 1);
+  await assert.rejects(lstat(found.repository), { code: "ENOENT" });
+  assert.deepEqual(await readFile(path.join(f.capture, "merge.json")), state);
+  assert.equal(await git(f.source, ["show-ref"]), refs);
+  assert.equal(await git(found.detached, ["rev-parse", "HEAD"]), f.state.head);
+});
+
+test("an orphan bundle preserves private refs and unresolved native originals", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t, { selectedFiles: 1 });
+  const tree = await git(f.source, ["rev-parse", "refs/heads/main^{tree}"]);
+  const privateCommit = await git(f.source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", tree, "-m", "unique private history"]);
+  await git(f.source, ["update-ref", "refs/agent-hub/private", privateCommit]);
+  const found = await orphanedBundle(f, ["refs/heads/main", "refs/agent-hub/private"]);
+  assert.equal((await f.nativeOwner.preview({ candidate: found.candidate })).reason, "bundle-roots-unanchored");
+  assert.ok((await lstat(found.bundle)).isFile());
+
+  await rm(found.bundle);
+  await git(f.source, ["bundle", "create", found.bundle, "refs/heads/main", `refs/heads/${f.task.gitReferences[0].branch}`]);
+  assert.equal((await f.nativeOwner.preview({ candidate: found.candidate })).status, "eligible");
+  f.catalog.beginMcpOperation({ requestId: "unknown-fixture-native-original", workspaceId: f.workspace.id,
+    actorKind: "authenticated-user", toolName: "hub_task_status_update", argumentsHash: "b".repeat(64),
+    taskExecution: { protocol: "task-operation-interruption-v1", taskId: f.task.id, taskWorkspaceId: f.workspace.id,
+      arguments: { task_id: f.task.id, status: "testing" } } });
+  assert.equal((await f.nativeOwner.preview({ candidate: found.candidate })).status, "retained");
+  f.catalog.requestTaskOperationInterruption("unknown-fixture-native-original", { expectedArgumentsHash: "b".repeat(64),
+    taskId: f.task.id, targetWorkspaceId: f.workspace.id, expectedTaskRevision: f.board.task(f.task.id).revision });
+  f.catalog.finishTaskOperationInterruption("unknown-fixture-native-original", { stopped: true });
+  assert.equal((await f.nativeOwner.preview({ candidate: found.candidate })).status, "retained");
+  assert.ok((await lstat(found.bundle)).isFile());
+});
+
+test("an orphan bundle refuses packs redirected after a valid preview", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t, { selectedFiles: 1 });
+  const found = await orphanedBundle(f);
+  await git(f.source, ["repack", "-ad"]);
+  const preview = await f.nativeOwner.preview({ candidate: found.candidate });
+  assert.equal(preview.status, "eligible", JSON.stringify(preview));
+  const pack = path.join(f.source, ".git", "objects", "pack");
+  const exterior = path.join(f.root, "foreign-packs");
+  await rename(pack, exterior);
+  await assert.rejects(git(f.source, ["cat-file", "-e", f.state.identity.resultCommit + "^{commit}"]));
+  await symlink(exterior, pack, "junction");
+  await git(f.source, ["cat-file", "-e", f.state.identity.resultCommit + "^{commit}"]);
+
+  assert.equal((await f.nativeOwner.preview({ candidate: found.candidate })).status, "retained");
+  await assert.rejects(f.nativeOwner.prune({ candidate: found.candidate, binding: preview.binding }),
+    /orphan-transport-object-storage-redirected/u);
+  assert.ok((await lstat(found.bundle)).isFile());
+});
 
 async function admitBeforeArchiveFailure(f) {
   const preview = await f.owner.preview({ candidate: f.candidate });
@@ -114,6 +252,95 @@ async function admitBeforeArchiveFailure(f) {
   assert.equal(original.metadata.captureArchive, undefined);
   return { approved, original };
 }
+
+async function archiveBeforeConfirmationFailure(f) {
+  const preview = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(preview.status, "eligible", JSON.stringify(preview));
+  const approved = [{ ownerId: "native-merge-transport", candidate: f.candidate, binding: preview.binding }];
+  const transition = f.owner.store.transition.bind(f.owner.store);
+  let refused = false;
+  f.owner.store.transition = (...args) => {
+    if (!refused && args[1].phase === "archive-confirmed") {
+      refused = true;
+      throw Error("controlled failure before archive confirmation");
+    }
+    return transition(...args);
+  };
+  try { await f.service.runApproved(approved); }
+  finally { f.owner.store.transition = transition; }
+  assert.equal(refused, true);
+  const original = f.store.latestStorageArtifactReadonly("native-merge-transport", f.candidate.id);
+  assert.equal(original.outcome, "unknown");
+  assert.ok(original.metadata.captureArchiveIntent);
+  assert.equal(original.metadata.captureArchive, undefined);
+  assert.equal(f.store.getReadonly(original.metadata.captureArchiveIntent.operationId).status, "succeeded");
+  return { approved, original };
+}
+
+test("completed SAME archive intent accepts only publication advance with every captured field unchanged", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t, { selectedFiles: 65 });
+  const { approved, original } = await archiveBeforeConfirmationFailure(f);
+  f.advancePublication();
+  const fresh = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(fresh.status, "eligible");
+  assert.notEqual(fresh.binding.publicationSha256, original.metadata.binding.publicationSha256);
+  assert.deepEqual({ ...fresh.binding, publicationSha256: original.metadata.binding.publicationSha256 }, original.metadata.binding);
+  await f.service.close();
+  await withStorageRetentionLease(f.dataDir, async lease => {
+    const service = new StorageRetentionService({ store: f.store, owners: [f.nativeOwner],
+      readContext: () => ({ ready: true, releaseId: "fixture", isolated: false, busy: false }), withLease: callback => callback(lease) });
+    try {
+      for (let batch = 0; batch < 8; batch++) {
+        await service.runApproved(approved);
+        const row = f.store.getReadonly(original.operationId);
+        assert.deepEqual(row.metadata.binding, original.metadata.binding);
+        assert.deepEqual(row.metadata.captureArchiveIntent, original.metadata.captureArchiveIntent);
+        assert.equal(row.metadata.captureArchive?.operationId, original.metadata.captureArchiveIntent.operationId);
+        if (row.status === "succeeded") break;
+        assert.equal(row.metadata.lastObservation.status, "partial", JSON.stringify(row));
+      }
+    } finally { await service.close(); }
+  });
+  assert.equal(f.store.getReadonly(original.operationId).status, "succeeded");
+  assert.equal(f.store.latestStorageArtifactReadonly("native-merge-transport", f.candidate.id).operationId, original.operationId);
+  await assert.rejects(lstat(path.join(f.capture, "repository")), { code: "ENOENT" });
+  const archive = await new OwnedNativeObjectStore({ dataDir: f.dataDir, gitAt: git }).readArchive(
+    f.store.getReadonly(original.operationId).metadata.captureArchive);
+  assert.deepEqual(archive.manifest.binding.retirement, original.metadata.binding);
+});
+
+test("completed SAME archive intent refuses publication advance with any other captured field changed", { skip: process.platform !== "win32" }, async t => {
+  let nativeCalls = 0;
+  const f = await fixture(t, { selectedFiles: 2, retire: async () => { nativeCalls++; assert.fail("Changed capture cannot retire"); } });
+  const { approved, original } = await archiveBeforeConfirmationFailure(f);
+  f.advancePublication();
+  await writeFile(path.join(f.capture, "merge.json"), JSON.stringify({ ...f.state, foreignCaptureField: true }));
+  const fresh = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(fresh.status, "eligible");
+  assert.notEqual(fresh.binding.stateHash, original.metadata.binding.stateHash);
+  await f.service.runApproved(approved);
+  const row = f.store.getReadonly(original.operationId);
+  assert.equal(row.outcome, "unknown");
+  assert.equal(row.metadata.lastObservation.reason, "native-capture-preview-changed");
+  assert.equal(row.metadata.captureArchive, undefined);
+  assert.deepEqual(row.metadata.binding, original.metadata.binding);
+  assert.equal(nativeCalls, 0);
+});
+
+test("missing SAME archive never accepts publication advance for new deterministic intake", { skip: process.platform !== "win32" }, async t => {
+  let nativeCalls = 0;
+  const f = await fixture(t, { selectedFiles: 2, retire: async () => { nativeCalls++; assert.fail("No completed archive"); } });
+  const { approved, original } = await admitBeforeArchiveFailure(f);
+  f.advancePublication();
+  await f.service.runApproved(approved);
+  const row = f.store.getReadonly(original.operationId);
+  assert.equal(row.outcome, "unknown");
+  assert.equal(row.metadata.lastObservation.reason, "native-capture-preview-changed");
+  assert.equal(row.metadata.captureArchiveIntent, undefined);
+  assert.equal(row.metadata.captureArchive, undefined);
+  assert.deepEqual(row.metadata.binding, original.metadata.binding);
+  assert.equal(nativeCalls, 0);
+});
 
 test("native foreground lease series uses one producer and one leased archive proof per continuation", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t, { selectedFiles: 140 }), producers = [], archiveReads = [], passes = [];
@@ -612,6 +839,7 @@ test("terminal prepared-only originals preserve their records while one exact co
 
 
 
+
 test("retirement still refuses a historical target with unreviewed native graph changes", { skip: process.platform !== "win32" }, async t => {
   let nativeCalls = 0;
   const f = await fixture(t, { retire: async (...args) => { nativeCalls++; return retireSealedNativeCapture(...args); } });
@@ -634,4 +862,76 @@ test("retirement still refuses a historical target with unreviewed native graph 
   assert.equal(after.metadata.captureArchive, undefined, "Graph refusal cannot become confirmed retirement archive");
   assert.equal((await lstat(repository)).isDirectory(), true);
   assert.deepEqual(await readFile(stateFile), stateBytes); assert.deepEqual(await readFile(recordFile), recordBytes);
+});
+
+for (const failMetadata of [false, true]) test(
+  `archive verification joins guarded JSON reads before math cleanup ${failMetadata ? "after first-read failure" : "and retirement"}`,
+  { skip: process.platform !== "win32" }, async t => {
+  let activeGit = 0, selectedNativeCalls = 0, nativeStarts = 0, metadataCalls = 0, f;
+  const nativeOverlap = [];
+  const childFailure = Error("controlled JSON metadata Git failure");
+  const record = event => {
+    if (!f || event.stage !== "native-retire:native-call" || event.phase !== "start") return;
+    nativeStarts += 1;
+    const guards = readdirSync(path.join(f.dataDir, "task-process-tree-guards", f.task.id));
+    if (activeGit || guards.length) nativeOverlap.push({ activeGit, guards });
+  };
+  f = await fixture(t, { historicalJsonConflict: true, selectedFiles: 1,
+    taskGitOptions: { recordTiming: record, runCommand: async (args, options) => {
+      activeGit += 1;
+      try {
+        if (failMetadata && f && args[0] === "--literal-pathspecs" && args[1] === "ls-tree" && args.at(-1) === "selection.json") {
+          metadataCalls += 1;
+          throw childFailure;
+        }
+        return await runTaskGitCommand(args, options);
+      }
+      finally { activeGit -= 1; }
+    } },
+    retire: async () => {
+      assert.equal(activeGit, 0);
+      selectedNativeCalls += 1;
+      throw Error("controlled stop after archive verification");
+    } });
+  const repository = path.join(f.capture, "repository"), stateFile = path.join(f.capture, "merge.json");
+  const recordFile = path.join(f.dataDir, "task-native-integrations", f.task.id, taskRepositoryKey(f.source), hash(f.originalId) + ".json");
+  const legacy = JSON.parse(await readFile(recordFile, "utf8"));
+  await writeFile(path.join(repository, "selection.json"), '{"a":1,"left":true,"right":true}');
+  await git(repository, ["add", "selection.json"]);
+  const tree = await git(repository, ["write-tree"]);
+  const target = await git(repository, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", tree,
+    "-p", f.state.identity.before, "-p", f.state.identity.resultCommit], { input: "Seed legacy minified JSON resolution\n" });
+  await git(repository, ["reset", "--hard", target]); // Only this disposable fixture capture.
+  f.state.head = target;
+  f.state.merges[0].commit = target;
+  delete f.state.merges[0].resolution;
+  delete f.state.merges[0].reviewedResolution;
+  legacy.target = target;
+  legacy.targetTree = tree;
+  await writeFile(stateFile, JSON.stringify(f.state));
+  await writeFile(recordFile, JSON.stringify(legacy));
+  const stateBytes = await readFile(stateFile), recordBytes = await readFile(recordFile);
+  const preview = await f.owner.preview({ candidate: f.candidate });
+  assert.equal(preview.status, "eligible", JSON.stringify(preview));
+  const approved = [{ ownerId: "native-merge-transport", candidate: f.candidate, binding: preview.binding }];
+  await withTaskOperationTiming({ operationId: "guarded-json-archive", taskId: f.task.id, record },
+    () => f.service.runApproved(approved));
+  const original = f.store.latestStorageArtifactReadonly("native-merge-transport", f.candidate.id);
+  if (failMetadata) {
+    assert.equal(original.metadata.captureArchive, undefined);
+    assert.ok(original.metadata.lastObservation.reason.includes(childFailure.message), JSON.stringify(original.metadata.lastObservation));
+    assert.equal(metadataCalls, 1, "A failed first read cannot admit the second guarded read");
+    assert.equal(selectedNativeCalls, 0, "Failed archive verification cannot enter selected native retirement");
+  } else {
+    assert.ok(original.metadata.captureArchive, JSON.stringify(original.metadata.lastObservation));
+    assert.equal(selectedNativeCalls, 1);
+    assert.ok(original.metadata.lastObservation.reason.includes("controlled stop after archive verification"));
+  }
+  assert.equal(original.outcome, "unknown");
+  assert.ok(nativeStarts > 0, "Real archive math cleanup must emit the observed native boundary");
+  assert.deepEqual(nativeOverlap, []);
+  assert.equal(activeGit, 0);
+  assert.deepEqual(await readdir(path.join(f.dataDir, "task-process-tree-guards", f.task.id)), []);
+  assert.deepEqual(await readFile(stateFile), stateBytes);
+  assert.deepEqual(await readFile(recordFile), recordBytes);
 });
