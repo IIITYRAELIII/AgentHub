@@ -681,6 +681,7 @@ namespace AgentHub.RuntimeHost
             start.EnvironmentVariables["AGENT_HUB_RUNTIME_ROOT"] = runtimeRoot;
             start.EnvironmentVariables["AGENT_HUB_RELEASE_ID"] = current;
             start.EnvironmentVariables["AGENT_HUB_HOST_PID"] = Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+            start.EnvironmentVariables["AGENT_HUB_STARTUP_PRESENTATION_ID"] = Environment.GetEnvironmentVariable("AGENT_HUB_STARTUP_PRESENTATION_ID");
             start.EnvironmentVariables.Remove("AGENT_HUB_LOCAL_START_OPERATION_ID");
             if (localOperation != null) start.EnvironmentVariables["AGENT_HUB_LOCAL_START_OPERATION_ID"] = localOperation;
             start.EnvironmentVariables["AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL"] = packageHandoffAvailable ? "1" : "";
@@ -1848,7 +1849,7 @@ namespace AgentHub.RuntimeHost
                 if (String.IsNullOrEmpty(original)) original = Environment.GetEnvironmentVariable("AGENT_HUB_LOCAL_START_OPERATION_ID");
                 if (String.IsNullOrEmpty(original)) original = Environment.GetEnvironmentVariable("AGENT_HUB_STARTUP_PRESENTATION_ID");
                 if (Guid.TryParse(original, out operation) || (!String.IsNullOrEmpty(original)
-                    && Regex.IsMatch(original, "^install-[a-f0-9]{32}$", RegexOptions.CultureInvariant)))
+                    && Regex.IsMatch(original, "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", RegexOptions.CultureInvariant)))
                     record["operationId"] = original;
                 File.AppendAllText(Path.Combine(directory, "runtime-host-lifetime.jsonl"),
                     new JavaScriptSerializer().Serialize(record) + Environment.NewLine, new UTF8Encoding(false));

@@ -245,4 +245,13 @@ test("the stopped backup owner serves verified copy progress on the existing hea
   assert.deepEqual(timings.map(({ stage }) => stage), ["backup-copy-start", "backup-copy-end"]);
   assert.ok(timings[1].atMs >= timings[0].atMs);
   await assert.rejects(fetch(url + "/health"));
+
+  const failure = new Error("owned backup refusal");
+  await assert.rejects(withBackupProgressProbe({ runtimeRoot: f.root, operationId, createdAt }, async () => {
+    const response = await fetch(url + "/health");
+    assert.equal(response.status, 200);
+    await response.json();
+    throw failure;
+  }), error => error === failure);
+  await assert.rejects(fetch(url + "/health"));
 });
