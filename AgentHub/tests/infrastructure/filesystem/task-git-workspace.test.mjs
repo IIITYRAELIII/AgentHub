@@ -336,9 +336,21 @@ async function withdrawalFixture(context, { dependent = false } = {}) {
 
 test("ordinary Test integrates the final Task commit after two Git merges", async (t) => {
   const root = await repository(t);
-  const dataDir = path.join(root, "..", `\${path.basename(root)}-merged-tasks`);
+  const dataDir = path.join(root, "..", path.basename(root) + "-merged-tasks");
   t.after(() => rm(dataDir, { recursive: true, force: true }));
-  const owner = new TaskGitWorkspaceService({ dataDir });
+  const published = await git(root, "rev-parse", "main");
+  await writeFile(path.join(root, "agreed-main.txt"), "agreed main after publication\n");
+  await git(root, "add", "agreed-main.txt");
+  await git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "agreed main");
+  let publicationReads = 0;
+  let historyDiffs = 0;
+  const owner = new TaskGitWorkspaceService({ dataDir, readPublication: async () => {
+    publicationReads++;
+    return { generation: "prior-release", repositories: [{ root, revision: published }] };
+  }, runCommand: (args, options) => {
+    if (args[0] === "diff" && args.includes(":(glob)**/package-lock.json")) historyDiffs++;
+    return runTaskGitCommand(args, options);
+  } });
   const target = await owner.prepare({ taskId: "18181818-1818-4818-8818-181818181818", taskNumber: "HUB-18", projectRoot: root });
   for (const [taskId, taskNumber, file] of [
     ["19191919-1919-4919-8919-191919191919", "HUB-19", "first.txt"],
@@ -352,8 +364,18 @@ test("ordinary Test integrates the final Task commit after two Git merges", asyn
       "merge", "--no-ff", source.branch, "-m", file);
   }
   const head = await git(target.projectRoot, "rev-parse", "HEAD");
-  const result = await owner.snapshotAndMerge({ taskId: target.taskId, taskNumber: "HUB-18",
-    projectRoot: target.projectRoot, operationId: "test-final-merged-task" });
+  const before = publicationReads;
+  const operationId = "test-final-merged-task";
+  const result = await owner.withTaskLock(target.taskId, lease => owner.withOrdinaryTestRepository({
+    taskId: target.taskId, taskNumber: "HUB-18", projectRoot: target.projectRoot,
+    operationId, lease,
+  }, async (owned, merge) => {
+    const result = await merge();
+    await owner.withNativeIntegrationTerminalOwned(result.snapshot, { operationId, lease: owned }, () => {});
+    return result;
+  }));
+  assert.equal(publicationReads, before + 1);
+  assert.equal(historyDiffs, 1);
   assert.equal(result.integration.integrated, true);
   assert.equal(result.snapshot.headCommit, head);
   const dev = await owner.prepareDev(root);
@@ -458,7 +480,7 @@ test("withdrawing a Task based on another result preserves that ancestor Task", 
   await git(root, "merge-base", "--is-ancestor", firstA.snapshot.headCommit, "dev");
 });
 
-test("dependent Task withdraws first and waits for proven publication before claim or Test", async (context) => {
+test("dependent Task waits for publication at Claim or integration into dev at ordinary Test", async (context) => {
   const { root, service, a, b, firstA, tasks, withdraw, publish } = await withdrawalFixture(context, { dependent: "first-parent" });
   const before = await git(root, "rev-parse", "dev");
   await assert.rejects(withdraw(a), (error) => error.code === "TASK_WITHDRAWAL_DEPENDENCY" && error.blockedTaskIds[0] === b.taskId);
@@ -467,6 +489,13 @@ test("dependent Task withdraws first and waits for proven publication before cla
   await withdraw(a, { tasks: tasks.filter((item) => item.taskId !== b.taskId) });
   await assert.rejects(service.prepare({ taskId: b.taskId, taskNumber: "HUB-802", projectRoot: root }), (error) => error.code === "TASK_AWAITING_DEPENDENCY_RELEASE");
   await assert.rejects(service.snapshotAndMerge({ taskId: b.taskId, taskNumber: "HUB-802", projectRoot: b.projectRoot }), (error) => error.code === "TASK_AWAITING_DEPENDENCY_RELEASE");
+  await service.snapshotAndMerge({ taskId: a.taskId, taskNumber: "HUB-801", projectRoot: a.projectRoot,
+    operationId: "restore-dependency-to-dev" });
+  const restored = await service.withTaskLock(b.taskId, lease => service.withOrdinaryTestRepository({
+    taskId: b.taskId, taskNumber: "HUB-802", projectRoot: b.projectRoot,
+    operationId: "test-with-dev-dependency", lease,
+  }, (_owner, merge) => merge()));
+  assert.equal(restored.integration.integrated, true);
   await git(root, "update-ref", "refs/remotes/origin/main", firstA.snapshot.headCommit);
   await assert.rejects(service.prepare({ taskId: b.taskId, taskNumber: "HUB-802", projectRoot: root }), (error) => error.code === "TASK_AWAITING_DEPENDENCY_RELEASE");
   publish({ generation: "publication-A", revision: firstA.snapshot.headCommit });
