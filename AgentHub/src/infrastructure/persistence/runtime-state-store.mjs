@@ -491,6 +491,10 @@ export class RuntimeStateStore {
     return this.#messageCommands.get(clientUserMessageId);
   }
 
+  withMessageCommand(clientUserMessageId, operation) {
+    return this.#messageCommands.withCurrentCommand(clientUserMessageId, operation);
+  }
+
   async close() {
     try {
       await this.#writer?.close();

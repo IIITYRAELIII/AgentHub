@@ -1322,6 +1322,19 @@ export class MessageCommandLedgerStore {
     `).get(String(id ?? "").trim()));
   }
 
+  withCurrentCommand(clientUserMessageId, operation) {
+    // Recovery may settle a separate database synchronously. Reserve the ledger
+    // writer until that transaction completes so refusal cannot change underneath it.
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation(this.get(clientUserMessageId));
+      if (result?.then) throw new TypeError("Message command proof callback must be synchronous");
+      return result;
+    } finally {
+      this.#database.exec("ROLLBACK");
+    }
+  }
+
   projectReceipt(receipt) {
     const record = this.get(receipt?.clientUserMessageId);
     return record ? projectedReceipt(record) ?? receipt : receipt;

@@ -2338,6 +2338,68 @@ export class TaskBoardStore {
     });
   }
 
+  recoverRejectedStart(id, { original, cancellationRequestId, expectedRevision, expectedAttemptId, withRejection } = {}) {
+    return withRejection(proof => this.#withDatabase(database => {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const current = this.#taskRow(database, id);
+        if (current.status !== "starting" || current.workspace_id !== original.taskExecution.taskWorkspaceId
+            || current.row_revision !== expectedRevision || current.start_request_id !== original.requestId
+            || current.start_effect_state !== "admitted" || !expectedAttemptId
+            || current.start_effect_owner_id !== expectedAttemptId
+            || current.start_destination_stream_id !== proof.destinationStreamId
+            || current.stream_id !== proof.destinationStreamId) {
+          throw new Error("Task Start recovery owner or revision changed");
+        }
+        const destination = database.prepare(`
+          SELECT s.workspace_id, s.created_at_ms FROM hub_threads AS t
+          JOIN hub_streams AS s ON s.id = t.stream_id
+          WHERE t.provider = ? AND t.provider_thread_id = ? AND s.id = ?
+        `).get(proof.provider, proof.threadId, proof.destinationStreamId);
+        if (destination?.workspace_id !== current.workspace_id || destination.created_at_ms > original.createdAtMs) {
+          throw new Error("Rejected command does not belong to the existing destination Stream");
+        }
+        const timestamp = this.now();
+        const recovery = {
+          requestId: original.requestId, receiptStatus: "failed", argumentsHash: original.argumentsHash,
+          destinationStreamId: proof.destinationStreamId, deliveryRejected: true,
+          clientUserMessageId: proof.clientUserMessageId, commandRevision: proof.commandRevision,
+          taskRevision: expectedRevision + 1,
+        };
+        // Both rows live in the Task journal. Keep the receipt and permission to
+        // assign again atomic, including when SQLite refuses the second write.
+        const terminal = database.prepare(`
+          UPDATE hub_mcp_operations
+          SET status = 'failed', receipt_state = 'failed', result_json = ?, error_text = ?, completed_at_ms = ?
+          WHERE request_id = ? AND tool_name = 'hub_task_start' AND receipt_state = 'unknown'
+            AND workspace_id = ? AND stream_id = ? AND provider = ? AND provider_thread_id = ?
+            AND arguments_hash = ? AND interstream_content_hash = ? AND created_at_ms = ?
+            AND completed_at_ms = ? AND task_execution_json = ? AND result_json IS NULL
+        `).run(JSON.stringify({ cancelled: true, taskId: id, cancellationRequestId, recovery }),
+          "Task Start intake rejected before dispatch", timestamp,
+          original.requestId, original.workspaceId, original.streamId, original.provider, original.threadId,
+          original.argumentsHash, original.interstreamContentHash, original.createdAtMs,
+          original.completedAtMs, JSON.stringify(original.taskExecution));
+        if (terminal.changes !== 1) throw new Error("Original Start receipt changed before recovery");
+        const reopened = database.prepare(`
+          UPDATE hub_board_tasks
+          SET status = 'open', stream_id = NULL, start_request_id = NULL, start_stream_name = NULL,
+            start_destination_stream_id = NULL, start_effect_state = NULL, start_effect_owner_id = NULL,
+            updated_at_ms = ?
+          WHERE id = ? AND row_revision = ? AND status = 'starting'
+            AND start_request_id = ? AND start_effect_state = 'admitted' AND start_effect_owner_id = ?
+        `).run(timestamp, id, expectedRevision, original.requestId, expectedAttemptId);
+        if (reopened.changes !== 1) throw new Error("Task Start recovery CAS failed");
+        const task = taskFromRow(this.#taskRow(database, id));
+        database.exec("COMMIT");
+        return { task, recovery };
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    }));
+  }
+
   runMutation(operation, options = {}) {
     const authorities = captureClaimCustodySqlAuthorities(this.#database, options.method, options.args ?? []);
     const timedMethod = ["beginLifecycleTransition", "failLifecycleTransition", "commitWorkflowTransition"].includes(options.method)

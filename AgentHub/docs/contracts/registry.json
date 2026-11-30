@@ -817,6 +817,9 @@
       "document": "MCP-001-bounded-hub-tool-bridge.md",
       "paths": [
         "docs/decisions/ADR-HUB-571-multiple-native-absorptions.md",
+        "docs/decisions/ADR-HUB-597-rejected-task-start-recovery.md",
+        "src/domain/rejected-task-start.mjs",
+        "tests/application/rejected-task-start-recovery.test.mjs",
         "desktop-control.mjs",
         "src/infrastructure/process/desktop-control.mjs",
         "src/interfaces/mcp/hub-mcp-server.mjs",

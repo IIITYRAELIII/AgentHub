@@ -9,6 +9,7 @@ import { MAX_ATTACHMENT_BYTES, attachmentContentType, attachmentMetadataFromId, 
 import { createInterstreamOrigin, createInterstreamMessage, interstreamAuditContentHash, interstreamDisplayText } from "../domain/interstream-message.mjs";
 import { canonicalMcpValue, mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../domain/claim-forward-custody.mjs";
+import { rejectedTaskStartCommand, rejectedTaskStartDestination, rejectedTaskStartReplay, rejectedTaskStartResult } from "../domain/rejected-task-start.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 import { normalizedInitialNativeTest } from "../domain/task-git-reference.mjs";
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
@@ -499,7 +500,7 @@ export class HubMcpService {
   constructor({
     workspaceCatalog, taskBoard, workLog, attachmentDirectory, secret, releasePreflight,
     taskGitWorkspaces = null, taskLifecycle = null,
-    taskOperationReconciliation = null, claimCustodyRuntime = null,
+    taskOperationReconciliation = null, claimCustodyRuntime = null, withLaunchMessageCommand = null,
     measureOperation = async (_stage, operation) => operation(),
     reconcilePendingOnStartup = true,
     recordCommandTrace = () => {},
@@ -532,6 +533,7 @@ export class HubMcpService {
     this.recordCommandTrace = recordCommandTrace;
     this.taskGitWorkspaces = taskGitWorkspaces;
     this.claimCustodyRuntime = claimCustodyRuntime;
+    this.withLaunchMessageCommand = withLaunchMessageCommand;
     this.taskLifecycle = taskLifecycle ?? new TaskLifecycleService({
       taskBoard, workspaceCatalog: this.workspaceCatalog, taskGitWorkspaces, releasePreflight,
     });
@@ -770,9 +772,9 @@ export class HubMcpService {
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
         confirm_launch: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id"]),
-      tool("hub_task_launch_cancel", "Cancel an exact unlaunched new-Stream Task start before another assignment.", {
+      tool("hub_task_launch_cancel", "Recover an exact prepared Task start or an existing-Stream Start rejected before provider dispatch.", {
         task_id: { type: "string" },
-        launch_request_id: { type: "string", description: "Original hub_task_start request_id retained by the prepared Task." },
+        launch_request_id: { type: "string", description: "Original hub_task_start request_id retained by the starting Task." },
         expected_task_revision: { type: "integer", minimum: 1 },
         confirm_cancel: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id", "launch_request_id", "expected_task_revision"]),
@@ -1087,8 +1089,11 @@ export class HubMcpService {
   }
 
   #reconciliationContinuation(toolName, args, receipt) {
-    return toolName === "hub_task_operation_reconcile" && receipt?.status === "unknown"
-      && args.request_id !== args.operation_request_id;
+    if (receipt?.status !== "unknown") return false;
+    if (toolName === "hub_task_launch_cancel") {
+      return Boolean(rejectedTaskStartReplay(this.workspaceCatalog.mcpOperation(args.launch_request_id), args));
+    }
+    return toolName === "hub_task_operation_reconcile" && args.request_id !== args.operation_request_id;
   }
 
   async #submitTaskOperation(context, toolName, args, invoke) {
@@ -2605,6 +2610,11 @@ export class HubMcpService {
     const normalizedLaunchRequestId = requiredText(launchRequestId, "launch request id", 200);
     const normalizedCancellationRequestId = requiredText(cancellationRequestId, "request id", 200);
     const revision = Number(expectedTaskRevision);
+    const original = this.workspaceCatalog.mcpOperation?.(normalizedLaunchRequestId);
+    const replay = rejectedTaskStartReplay(original, {
+      task_id: task.id, request_id: normalizedCancellationRequestId, expected_task_revision: revision,
+    });
+    if (replay) return rejectedTaskStartResult(task.id, replay);
     if (!Number.isSafeInteger(revision) || revision < 1 || revision !== Number(task.revision)) {
       throw new Error("Task revision changed before launch cancellation");
     }
@@ -2613,10 +2623,26 @@ export class HubMcpService {
       || task.startRequestId !== normalizedLaunchRequestId
     ) throw new Error("Task does not retain the exact prepared launch owner");
     const destinationStreamId = requiredText(task.startDestinationStreamId, "planned destination Stream id", 300);
+    if (task.startEffectState === "admitted") {
+      if (this.#pendingMutations.has(normalizedLaunchRequestId) || typeof this.withLaunchMessageCommand !== "function"
+          || rejectedTaskStartDestination(original, task) !== destinationStreamId) {
+        throw new Error("Task Start effects already admitted; exact rejected intake evidence is required");
+      }
+      const commandId = "mcp:" + normalizedLaunchRequestId;
+      const settled = await this.taskBoard.recoverRejectedStart({
+        id: task.id, original, cancellationRequestId: normalizedCancellationRequestId,
+        expectedRevision: revision, expectedAttemptId: task.startEffectOwnerId,
+        withRejection: operation => this.withLaunchMessageCommand(commandId, record => {
+          const proof = rejectedTaskStartCommand(original, task, record);
+          if (!proof) throw new Error("Admitted Start intake rejection is absent or has changed");
+          return operation(proof);
+        }),
+      });
+      return rejectedTaskStartResult(task.id, settled.recovery);
+    }
     if (this.workspaceCatalog.stream(destinationStreamId)) {
       throw new Error("launch cancellation cannot prove that no destination Stream effect exists");
     }
-    const original = this.workspaceCatalog.mcpOperation?.(normalizedLaunchRequestId);
     if (!original || original.toolName !== "hub_task_start") {
       throw new Error("original Task launch receipt was not found");
     }
@@ -3119,8 +3145,8 @@ export class HubMcpService {
           const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
             workspaceId: context.workspaceId, toolName, result,
             reconciliation: { kind: "task-operation-reconciliation-control-v1",
-              originalRequestId: args.operation_request_id,
-              originalArgumentsHash: this.workspaceCatalog.mcpOperation(args.operation_request_id)?.argumentsHash ?? null,
+              originalRequestId: args.operation_request_id ?? args.launch_request_id,
+              originalArgumentsHash: this.workspaceCatalog.mcpOperation(args.operation_request_id ?? args.launch_request_id)?.argumentsHash ?? null,
               previousReceipt: started },
           });
           return completed.result;
