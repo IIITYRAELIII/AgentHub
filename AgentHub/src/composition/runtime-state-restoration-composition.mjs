@@ -135,6 +135,18 @@ export async function createRuntimeStateRestorationComposition({
             { code: "ERR_LOCAL_EXECUTION_RETIREMENT" });
         }
       },
+    }).then((restored) => {
+      // Only startup after acquiring the data-root lock can make an
+      // interrupted manual steer eligible for an explicit retry.
+      for (const savedItem of Array.isArray(saved.pendingInputs) ? saved.pendingInputs : []) {
+        if (savedItem?.manualAction !== "steer" || !savedItem.clientUserMessageId) continue;
+        const item = restoreContext.pendingInputs.get(savedItem.id)
+          ?? restoreContext.queuedInputs.get(savedItem.id);
+        if (item?.clientUserMessageId === savedItem.clientUserMessageId) {
+          runtimeStateStore.restoreDeferredSteerRetry(item);
+        }
+      }
+      return restored;
     }),
     createSnapshot: () => createHubRuntimeSnapshot({
       ...snapshotContext,

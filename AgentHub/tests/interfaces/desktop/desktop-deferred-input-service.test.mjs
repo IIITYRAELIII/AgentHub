@@ -3,6 +3,8 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { messageCommandLedgerPath } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { RuntimeStateStore } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import { DeferredInputPresentationService } from "../../../src/interfaces/desktop/deferred-input-presentation-service.mjs";
@@ -309,6 +311,124 @@ test("an existing queued release event steers under its original IDs and an acce
   await assert.rejects(service.handle({ id: original.id, action: "steer" }), /уже отправляется/u);
   assert.equal(calls.length, 1);
   assert.equal(queuedInputs.get(original.id), item);
+});
+
+test("manual steer checkpoints the exact ledger row before the provider and saves the outcome once", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub-steer-reservation-"));
+  const store = new RuntimeStateStore({ dataDir: directory });
+  t.after(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
+  const item = { id: "deferred-steer", clientUserMessageId: "original-steer", provider: "codex",
+    threadId: "thread", projectRoot: directory, input: "synthetic", createdAt: new Date().toISOString() };
+  const receipt = { provider: item.provider, threadId: item.threadId, clientUserMessageId: item.clientUserMessageId,
+    fingerprint: "fixed", result: { id: item.id, accepted: true, queued: true, deferred: true } };
+  await store.saveDeferredIntake({ item, destination: "queued", receipt });
+  await store.save({ activeThreadTitle: "original", queuedInputs: [item] });
+  const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+  const staleItem = { ...item };
+  const calls = [];
+  const service = createService(item, {
+    pendingInputs, queuedInputs,
+    reserveSteer: (value) => store.reserveDeferredSteer(value),
+    saveState: () => {
+      calls.push("state-save");
+      return store.save({ pendingInputs: [...pendingInputs.values()], queuedInputs: [...queuedInputs.values()],
+        desktopMessageReceipts: [receipt] });
+    },
+    steerActiveInput: async (original) => {
+      calls.push("provider");
+      assert.equal(original.clientUserMessageId, item.clientUserMessageId);
+      const record = store.messageCommand(original.clientUserMessageId);
+      assert.equal(record.state, "attention-required");
+      assert.equal(record.destination, "pending");
+      assert.equal(record.item.manualAction, "steer");
+      const reopened = new RuntimeStateStore({ dataDir: directory });
+      try {
+        const recovered = await reopened.load();
+        assert.equal(recovered.value.pendingInputs[0].clientUserMessageId, original.clientUserMessageId);
+        assert.equal(recovered.value.queuedInputs.length, 0);
+        const staleService = createService(staleItem, {
+          reserveSteer: (value) => reopened.reserveDeferredSteer(value),
+          saveState: () => assert.fail("An owned reservation cannot fall back to the snapshot"),
+          steerActiveInput: () => assert.fail("An in-flight reservation cannot reach the provider again"),
+        });
+        await assert.rejects(staleService.handle({ id: staleItem.id, action: "steer" }),
+          { code: "ERR_DEFERRED_STEER_CONFLICT" });
+        assert.deepEqual(reopened.messageCommand(original.clientUserMessageId), record);
+      } finally { await reopened.close(); }
+      return { steered: true, turnId: "current-turn", clientUserMessageId: original.clientUserMessageId };
+    },
+    updateReceipt: (_item, _state, result) => { receipt.result = result; },
+  });
+  assert.equal((await service.handle({ id: item.id, action: "steer" })).steered, true);
+  assert.deepEqual(calls, ["provider", "state-save"]);
+  assert.equal(store.messageCommand(item.clientUserMessageId).state, "completed");
+  assert.equal(pendingInputs.size + queuedInputs.size, 0);
+});
+
+test("a refused steer checkpoint restores the queue before an explicit retry", async () => {
+  const item = { id: "queued", clientUserMessageId: "original", provider: "codex", threadId: "thread", input: "synthetic" };
+  const queuedInputs = new Map([[item.id, item]]), pendingInputs = new Map();
+  const failure = new Error("reservation failed");
+  const calls = [];
+  const service = createService(item, {
+    queuedInputs, pendingInputs,
+    reserveSteer: () => { throw failure; },
+    cancelSchedule: () => true,
+    scheduleQueued: (value) => calls.push(value.id),
+    saveState: () => assert.fail("A refusal must not use the legacy snapshot"),
+    steerActiveInput: () => assert.fail("A refusal must stop provider dispatch"),
+  });
+  await assert.rejects(service.handle({ id: item.id, action: "steer" }), (error) => error === failure);
+  assert.equal(queuedInputs.get(item.id), item);
+  assert.equal(pendingInputs.size, 0);
+  assert.equal(item.manualAction, undefined);
+  assert.deepEqual(calls, [item.id]);
+});
+
+test("a busy steer reservation restores a pending input and its existing wake", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub-steer-wake-"));
+  const store = new RuntimeStateStore({ dataDir: directory });
+  const writer = new DatabaseSync(messageCommandLedgerPath(directory));
+  t.after(async () => {
+    writer.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const item = { id: "pending", clientUserMessageId: "original", provider: "codex",
+    streamId: "stream", threadId: "thread", projectRoot: directory,
+    conflictKind: "task-running", input: "synthetic" };
+  const receipt = { clientUserMessageId: item.clientUserMessageId, fingerprint: "fixed" };
+  await store.saveDeferredIntake({ item, destination: "pending", receipt });
+  const before = store.messageCommand(item.clientUserMessageId);
+  const pendingInputs = new Map([[item.id, item]]), queuedInputs = new Map();
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, isBlocked: async () => true,
+    persist: () => assert.fail("An unsuccessful reservation cannot persist the runtime snapshot"),
+    setTimeoutImpl: (callback, delay) => ({ callback, delay }),
+    clearTimeoutImpl: () => {},
+  });
+  const service = createService(item, {
+    pendingInputs, queuedInputs,
+    reserveSteer: (value) => store.reserveDeferredSteer(value),
+    cancelSchedule: (id) => controller.cancelSchedule(id),
+    scheduleQueued: (value, delay) => controller.schedule(value, delay),
+    saveState: () => assert.fail("No fallback for a busy ledger"),
+    steerActiveInput: () => assert.fail("No provider call for a busy ledger"),
+  });
+  controller.schedule(item, 150);
+  const originalTimer = controller.timers.get(item.id);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    await assert.rejects(service.handle({ id: item.id, action: "steer" }), /locked|busy/iu);
+    assert.equal(pendingInputs.get(item.id), item);
+    assert.equal(queuedInputs.size, 0);
+    assert.equal(item.manualAction, undefined);
+    assert.equal(controller.timers.get(item.id)?.delay, 0);
+    assert.notEqual(controller.timers.get(item.id), originalTimer);
+    assert.deepEqual(store.messageCommand(item.clientUserMessageId), before);
+  } finally {
+    writer.exec("ROLLBACK");
+  }
 });
 
 test("Desktop deferred composer transfer preserves the whole structured draft before removal", async () => {
