@@ -1316,6 +1316,8 @@ namespace AgentHub.RuntimeHost
             start.WorkingDirectory = directory;
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
+            start.EnvironmentVariables.Remove("AGENT_HUB_RESTART_OPERATION_ID");
+            start.EnvironmentVariables.Remove("AGENT_HUB_PACKAGE_LAUNCH_TOKEN");
             start.EnvironmentVariables["AGENT_HUB_RUNTIME_ROOT"] = root;
             start.EnvironmentVariables["AGENT_HUB_LOCAL_WINDOW_HELPER"] = Path.Combine(directory, "AgentHub.RuntimeHost.exe");
             using (Process child = Process.Start(start))
@@ -1747,6 +1749,10 @@ namespace AgentHub.RuntimeHost
         private static int LaunchFromLocalWindow(string root, string original, string release)
         {
             CheckLocalWindowIdentity(original, release);
+            // This worker creates its own local launch. A Hub that opened the
+            // panel can still carry the identity of an earlier replacement.
+            Environment.SetEnvironmentVariable("AGENT_HUB_RESTART_OPERATION_ID", null);
+            Environment.SetEnvironmentVariable("AGENT_HUB_PACKAGE_LAUNCH_TOKEN", null);
             Mutex gate = null;
             try
             {
