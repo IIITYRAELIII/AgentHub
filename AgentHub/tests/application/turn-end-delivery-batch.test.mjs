@@ -166,6 +166,18 @@ test("terminal usage read and worker timings retain the original command ID", as
     assert.ok(spans.some(span => span.stage === "terminal-usage-fact" && span.outcome === "succeeded"));
     assert.ok(spans.some(span => span.stage === "terminal-outbox-ack" && span.outcome === "succeeded"));
     assert.doesNotMatch(JSON.stringify([read.metadata, measured.metadata]), /PRIVATE FINAL RESULT/u);
+    const [fact] = await worker.events();
+    const refined = { ...fact, usage: { ...fact.usage, inputTokens: fact.usage.inputTokens + 100 } };
+    for (const [originalId, expectedUpdates] of [["terminal-usage-update", 1], ["terminal-usage-replay", 0]]) {
+      const result = await worker.ensureTurnFact(refined, { traceCommandId: originalId });
+      assert.equal(result.updated, expectedUpdates);
+      assert.equal(Object.hasOwn(result, "queueWaitMs"), false);
+      const persisted = (await trace.service.readCommandTimeline(originalId))
+        .find(span => span.stage === "usage-worker-request" && span.outcome === "succeeded");
+      assert.equal(persisted?.metadata.updated, expectedUpdates);
+      assert.ok(persisted?.metadata.queueWaitMs >= 0);
+      assert.ok(persisted?.metadata.durationMs >= 0);
+    }
     const rejectedId = "terminal-usage-rejected";
     await assert.rejects(worker.ensureTurnFact({}, { traceCommandId: rejectedId }), /local usage turn fact identity/u);
     const rejected = (await trace.service.readCommandTimeline(rejectedId))

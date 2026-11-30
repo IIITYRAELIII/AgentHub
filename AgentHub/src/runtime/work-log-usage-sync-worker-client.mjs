@@ -342,7 +342,7 @@ export class WorkLogUsageSyncWorkerStore {
     const failed = message.error || message.value?.conflict === true
       || message.value?.projectionDeferred === true;
     this.#finishTrace(request, failed ? "failed" : "succeeded",
-      message.error ?? (message.measurements ? { measurements: message.measurements } : message.value));
+      message.error ?? (message.measurements ? { ...message.value, ...message.measurements } : message.value));
     if (message.error) request.reject(workerError(message.error));
     else request.resolve(message.value);
     if (!this.#pending.size) this.#worker?.unref?.();
