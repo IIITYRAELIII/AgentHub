@@ -607,7 +607,7 @@ export function createDesktopTaskHistoryFactory({
     }
     const history = [];
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
-    let sourceRefreshFailed = false;
+    let sourceFresh = null;
     const currentThreadBinding = threadBindings.find((threadBinding) => (
       threadBinding.provider === binding.provider && threadBinding.threadId === binding.threadId
     )) ?? binding;
@@ -617,8 +617,8 @@ export function createDesktopTaskHistoryFactory({
       throw new Error("Invalid subagent recovery turn IDs");
     }
     if (params.refreshSource === true || repairSubagentTurnIds.length) {
-      sourceRefreshFailed = await measure("history-provider-refresh",
-        () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds })) === false;
+      sourceFresh = await measure("history-provider-refresh",
+        () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds }));
     }
     const pagedHistory = typeof historyReader.readPage === "function"
       ? await measure("history-local-read", () => historyReader.readPage(threadBindings, {
@@ -857,7 +857,7 @@ export function createDesktopTaskHistoryFactory({
       title: taskDisplayTitle(entry),
       total,
       messageTotal,
-      ...(sourceRefreshFailed ? { sourceFresh: false } : {}),
+      ...(sourceFresh === false ? { sourceFresh: false } : {}),
       start,
       end,
       nextBefore: start > 0 ? start : null,
@@ -1171,6 +1171,8 @@ export function createDesktopTaskHistoryFactory({
       .update(JSON.stringify(fitted))
       .digest("base64url")
       .slice(0, HISTORY_VERSION_LENGTH));
+    // This request's refresh outcome also matters when its page bytes match.
+    const refreshOutcome = typeof sourceFresh === "boolean" ? { sourceFresh } : {};
     if (params.knownVersion && String(params.knownVersion) === version) {
       return {
         ...(binding.streamId ? { streamId: binding.streamId } : {}),
@@ -1178,8 +1180,9 @@ export function createDesktopTaskHistoryFactory({
         threadId: binding.threadId,
         notModified: true,
         version,
+        ...refreshOutcome,
       };
     }
-    return { ...fitted, version };
+    return { ...fitted, version, ...refreshOutcome };
   };
 }

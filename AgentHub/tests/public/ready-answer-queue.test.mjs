@@ -66,6 +66,17 @@ for (const mode of ["auto", "manual"]) for (const order of ["history-first", "sn
   const last = log.locator('[data-turn-id="turn-4"][data-role=agent]');
   if (order === "cached-first") {
     await page.waitForFunction(() => window.__cachedHistoryReturned);
+    // A second read asks the provider to refresh, but still returns old data.
+    await page.evaluate(h => { window.__agentHubFixture.history = h; },
+      { ...history, items: items.slice(0, 2), sourceFresh: false, version: "source-unavailable" });
+    const cached = await page.evaluate(() => window.__agentHubFixture.snapshot);
+    Object.assign(cached.tasks.find(x => x.streamId === task.streamId),
+      { lastAnswerTurnId: "turn-1", lastAnswerRevision: 1 });
+    await applyFixtureSnapshot(page, { ...cached, version: "previous-final-confirmed" });
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("fixture:bridge-log") ?? "[]").some(call =>
+      call.action === "task-history" && call.params.streamId === "stream-a"
+      && call.params.knownVersion === "before" && call.params.refreshSource));
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await publishHistory();
   } else await last.waitFor();
   if (order !== "snapshot-first") {

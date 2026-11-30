@@ -1585,6 +1585,7 @@ test("desktop Stream history uses the SQLite page without reading every Thread",
 
 test("desktop Stream history refreshes only its current Thread and exposes a failed refresh", async () => {
   const refreshes = [];
+  let unavailable = true;
   const factory = createDesktopTaskHistoryFactory({
     selection: {
       activeProvider: () => "codex",
@@ -1615,7 +1616,7 @@ test("desktop Stream history refreshes only its current Thread and exposes a fai
       }),
       refresh: async ({ threadId }) => {
         refreshes.push(threadId);
-        throw new Error("provider is starting");
+        if (unavailable) throw new Error("provider is starting");
       },
     },
     runs: { forTask: () => null },
@@ -1627,16 +1628,26 @@ test("desktop Stream history refreshes only its current Thread and exposes a fai
     responseBudget: { fit: (payload) => payload },
   });
 
-  const result = await factory({
+  const request = {
     streamId: "stream-1",
     provider: "codex",
     threadId: "thread-current",
     refreshSource: true,
-  });
+  };
+  const result = await factory(request);
 
   assert.deepEqual(refreshes, ["thread-current"]);
   assert.equal(result.sourceFresh, false);
   assert.deepEqual(result.items.map((item) => item.id), ["turn-thread-old", "turn-thread-current"]);
+  const stillUnavailable = await factory({ ...request, knownVersion: result.version });
+  assert.equal(stillUnavailable.notModified, true);
+  assert.equal(stillUnavailable.sourceFresh, false);
+  unavailable = false;
+  const recovered = await factory(request);
+  assert.equal(recovered.sourceFresh, true);
+  const unchanged = await factory({ ...request, knownVersion: recovered.version });
+  assert.equal(unchanged.notModified, true);
+  assert.equal(unchanged.sourceFresh, true);
 });
 
 test("desktop Stream history resolves a stale request and preserves mixed-provider turn provenance", async () => {

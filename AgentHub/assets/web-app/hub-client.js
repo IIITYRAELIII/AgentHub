@@ -4084,7 +4084,7 @@ function enqueueTaskHistoryLoad(id, identity, {
         if (history?.notModified === true) {
           const page = historyPageByTask.get(id);
           if (page) page.version = history.version;
-          agentHub.settleChatReadingPosition(id, pending);
+          agentHub.settleChatReadingPosition(id, history);
           continue;
         }
         applyOpened({ history }, {
@@ -4092,7 +4092,7 @@ function enqueueTaskHistoryLoad(id, identity, {
           skipSnapshot: true,
           selectTask: false,
         });
-        agentHub.settleChatReadingPosition(id, pending);
+        agentHub.settleChatReadingPosition(id, history);
         const paintedPage = historyPageByTask.get(id);
         commandTrace.afterPaint("ui-render", "history-page-paint", pending.queuedAt, pending.traceId,
           { ...pending.identity, clientAssetRevision: "hub333.history.1", count: history.items?.length ?? 0 },
