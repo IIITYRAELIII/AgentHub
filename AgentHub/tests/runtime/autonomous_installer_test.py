@@ -49,7 +49,8 @@ class AutonomousInstallerTests(unittest.TestCase):
             with patch.object(sys, "argv", options), patch.object(installer, "stop_selected") as stopped, \
                     patch.object(installer, "extract_verified", return_value={"releaseId": "candidate"}) as extract, \
                     patch.object(installer.shutil, "which", return_value="node"), \
-                    patch.object(installer.subprocess, "run", side_effect=[None, subprocess.CompletedProcess([], 0)]) as run, \
+                    patch.object(installer.subprocess, "run", side_effect=[None, subprocess.CompletedProcess([], 0, '{"releaseId":"candidate"}'),
+                                                                          subprocess.CompletedProcess([], 0, '{"installed":"candidate"}')]) as run, \
                     patch.object(installer, "independent_worker", side_effect=AssertionError("offline dispatched a worker")):
                 stopped.side_effect = RuntimeError("Hub still running")
                 with self.assertRaisesRegex(RuntimeError, "Hub still running"):
@@ -60,7 +61,8 @@ class AutonomousInstallerTests(unittest.TestCase):
                 installer.autonomous_main()
                 stopped.assert_called_with(root, inspect_only=True)
                 extract.assert_called_once()
-                self.assertEqual(run.call_args.args[0][2:], ["install", str(root)])
+                self.assertEqual([call.args[0][5] for call in run.call_args_list[1:]], ["package-preflight", "package-install"])
+                self.assertEqual(run.call_args.args[0][3:5], [str(root), "offline-install"])
             for conflict in [["--mode", "force"], ["--update-status"], ["--operation-id", "old-attempt"]]:
                 with patch.object(sys, "argv", options + conflict), redirect_stderr(io.StringIO()), \
                         self.assertRaises(SystemExit):
@@ -105,8 +107,8 @@ class AutonomousInstallerTests(unittest.TestCase):
             def run(command, **_):
                 if command[1] != "-e":
                     verify_other_owner_excluded()
-                    self.assertEqual(command[2:], ["install", str(root)])
-                return subprocess.CompletedProcess(command, 0)
+                    self.assertEqual(command[3:5], [str(root), "offline-install"])
+                return subprocess.CompletedProcess(command, 0, '{"releaseId":"candidate"}')
 
             with patch.object(sys, "argv", args), patch.object(installer, "stop_selected") as stopped, \
                     patch.object(installer, "fetch_release", side_effect=fetch) as fetch_spy, \
@@ -128,7 +130,8 @@ class AutonomousInstallerTests(unittest.TestCase):
                 busy.result(timeout=5)
                 installer.autonomous_main()
                 fetch_spy.assert_called_once()
-                self.assertEqual(node.call_count, 2)
+                self.assertEqual(node.call_count, 3)
+                self.assertEqual([call.args[0][5] for call in node.call_args_list[1:]], ["package-preflight", "package-install"])
                 pool.submit(hold_autonomous_mutex).result(timeout=5)
 
     @unittest.skipUnless(shutil.which("node"), "Windows junction fixture")
@@ -1282,10 +1285,10 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
             def run(args, **kwargs):
                 if args[1] == "-e":
                     return subprocess.CompletedProcess(args, 0, "", "")
-                if Path(args[1]).name == "install-prepared.mjs":
-                    raise subprocess.CalledProcessError(1, args)
                 action = args[5]
                 actions.append(action)
+                if action == "package-install":
+                    raise subprocess.CalledProcessError(1, args)
                 replies = {
                     "previous": dict(releaseId="old", manifestSha256="a"*64),
                     "package-preflight": {}, "codex-preflight": dict(status="eligible"), "backup": {}, "unknown": {},
@@ -1309,9 +1312,67 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 with self.assertRaises(subprocess.CalledProcessError):
                     installer.autonomous_worker(request)
                 launch.assert_not_called()
-            self.assertEqual(actions, ["previous", "package-preflight", "create", "codex-preflight", "backup", "unknown"])
+            self.assertEqual(actions, ["previous", "package-preflight", "create", "codex-preflight", "backup", "package-install", "unknown"])
             self.assertIn("Previous runtime lexical launch root could not be verified",
                           (cache/"worker.log").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.environ.get("AGENT_HUB_LEGACY_PACKAGE_FIXTURE") and
+                         os.environ.get("AGENT_HUB_LEGACY_PACKAGE_SHA256"), "exact legacy ZIP and SHA-256 required")
+    def test_current_recipient_installs_unchanged_legacy_zip_in_both_version_directions(self):
+        archive = Path(os.environ["AGENT_HUB_LEGACY_PACKAGE_FIXTURE"])
+        checksum = os.environ["AGENT_HUB_LEGACY_PACKAGE_SHA256"]
+        with tempfile.TemporaryDirectory(prefix="hub-legacy-recipient-") as temp:
+            base = Path(temp)
+            root, package = base/"recipient", base/"verified"
+            root.mkdir()
+            descriptor = installer.extract_verified(archive, checksum, package)
+            self.assertEqual(descriptor["publicVersion"], "2.2.0")
+            original_manifest = (package/"runtime/runtime-manifest.json").read_bytes()
+            script = base/"installer-owner.mjs"
+            script.write_text(installer.OWNER_MODULE, encoding="utf-8")
+            (root/"data").mkdir()
+            marker = root/"data"/"keep-data"
+            marker.write_bytes(b"fixture data")
+            node = shutil.which("node")
+
+            def invoke(action, value=None, *, check=True):
+                args = [node, str(script), str(package), str(root), "legacy-fixture", action]
+                if value is not None:
+                    input_file = base/("input-"+action+".json")
+                    input_file.write_text(json.dumps(value), encoding="utf-8")
+                    args.append(str(input_file))
+                completed = subprocess.run(args, capture_output=True, encoding="utf-8",
+                                           env=installer.clean_installer_environment(), timeout=120)
+                if not check:
+                    return completed
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                return json.loads(completed.stdout)
+
+            for version, number in [("2.1.7", 29900000), ("2.3.0", 29999999)]:
+                with self.subTest(previous=version):
+                    release = "current-"+version
+                    current = root/"releases"/release
+                    current.mkdir(parents=True)
+                    installer._write_record(current/"package.json", dict(name="agent-hub", version=version))
+                    installer._write_record(current/"runtime-manifest.json", dict(releaseId=release, version=version,
+                        releaseVersion=f"{version}+build.{number}", publicVersion=version, buildNumber=number,
+                        versionScheme="semver-build-v1", files=[]))
+                    pointer = root/"current.json"
+                    pointer.write_text(json.dumps(dict(current=release)), encoding="utf-8")
+                    previous = invoke("previous")
+                    proof = invoke("package-preflight", previous)
+                    self.assertEqual(proof["releaseId"], descriptor["releaseId"])
+                    self.assertEqual(installer._read_record(pointer)["current"], release)
+                    drift = invoke("package-install", dict(previous=previous, package={**proof, "manifestSha256": "0"*64}),
+                                   check=False)
+                    self.assertIn("Selected package changed after preflight", drift.stderr)
+                    self.assertEqual(installer._read_record(pointer)["current"], release)
+                    result = invoke("package-install", dict(previous=previous, package=proof, projectRoot=str(root)))
+                    self.assertFalse(result["restarted"])
+                    self.assertEqual(installer._read_record(pointer)["current"], descriptor["releaseId"])
+                    installed_manifest = root/"releases"/descriptor["releaseId"]/"runtime-manifest.json"
+                    self.assertEqual(installed_manifest.read_bytes(), original_manifest)
+                    self.assertEqual(marker.read_bytes(), b"fixture data")
 
     @unittest.skipUnless(shutil.which("node"), "Node process fixture")
     def test_package_preflight_checks_identity_but_accepts_any_version_or_build_order(self):
@@ -1333,10 +1394,14 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         buildNumber=number + int(release == "target" and not eligible),
                         versionScheme="semver-build-v1", files=[]))
                 for name in ("src/infrastructure/filesystem/runtime-manifest-verifier.mjs",
-                             "src/domain/agent-hub-version.mjs", "src/domain/runtime-package-identity.mjs"):
+                             "src/domain/agent-hub-version.mjs", "src/domain/runtime-package-identity.mjs",
+                             "src/runtime/runtime-manager.mjs", "src/infrastructure/filesystem/runtime-security.mjs",
+                             "src/infrastructure/process/publication-lock.mjs", "src/infrastructure/filesystem/config.mjs"):
                     module = runtime/name
                     module.parent.mkdir(parents=True, exist_ok=True)
                     module.write_text("export * from " + json.dumps((SOURCE.parents[1]/name).as_uri()), encoding="utf-8")
+                installer._write_record(runtime.parent/"package-manifest.json", dict(schema=1, releaseId="target",
+                    version=f"{public}+build.{build}"))
                 installer._write_record(root/"current.json", dict(current="temporary"))
                 request = cache/"request.json"
                 installer._write_record(request, dict(runtimeRoot=str(root), runtimeIdentity=installer._directory_identity(root),
