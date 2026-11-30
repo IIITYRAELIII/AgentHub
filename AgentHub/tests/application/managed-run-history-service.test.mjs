@@ -268,16 +268,57 @@ test("the committed final returns while a later history write is still waiting",
     assert.equal(span.outcome, "succeeded");
     assert.equal(span.queueDepth, 0);
     assert.equal(span.metadata.terminalRevision, 1);
-    for (const key of ["prepareMs", "captureMs", "queueWaitMs", "transactionMs", "postCommitMs"]) {
+    const preparation = ["revisionLookupMs", "responsePreparationMs", "historyReadMs",
+      "historyMergeMs", "receiptProjectionMs", "historyFinalizeMs"];
+    for (const key of [...preparation, "prepareMs", "captureMs", "queueWaitMs", "transactionMs", "postCommitMs"]) {
       const time = span.metadata[key];
       assert.ok(Number.isFinite(time) && time >= 0, key);
     }
+    const prepareTotal = preparation.reduce((sum, key) => sum + span.metadata[key], 0);
+    assert.ok(Math.abs(prepareTotal - span.metadata.prepareMs) < 0.0001);
+    assert.equal("prepareFailedPhase" in span.metadata, false);
     assert.ok(!JSON.stringify(span).includes(completion.answer));
   } finally {
     if (writer.isTransaction) writer.exec("ROLLBACK");
     await Promise.allSettled([persist, foreignWrite]);
   }
   assert.equal(store.historyTurn(later)?.answer, "Later answer");
+});
+
+test("prepare trace retains the revision wait and the failing history read under the original ID", async (t) => {
+  const { store, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
+  const revision = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  service.terminalCommits = {
+    getRevision: async () => {
+      entered.resolve(performance.now());
+      return revision.promise;
+    },
+  };
+  let reads = 0;
+  store.history = () => {
+    reads += 1;
+    throw new Error("fixture private history read failure");
+  };
+  const persist = service.persist(run, completion);
+  const waitingSince = await entered.promise;
+  await nextTurn();
+  assert.equal(reads, 0);
+  const waitedMs = performance.now() - waitingSince;
+  revision.resolve(1);
+  assert.equal((await persist).failed, true);
+  assert.equal(reads, 1);
+  assert.equal(store.historyTurn(run), null);
+  const [span] = await traceStore.readCommandTimeline(run.clientUserMessageId);
+  assert.equal(span.commandId, run.clientUserMessageId);
+  assert.equal(span.stage, "terminal-history-phases");
+  assert.equal(span.outcome, "failed");
+  assert.ok(span.metadata.revisionLookupMs >= waitedMs);
+  assert.equal(span.metadata.prepareFailedPhase, "historyReadMs");
+  assert.ok(Number.isFinite(span.metadata.historyReadMs));
+  assert.equal("historyMergeMs" in span.metadata, false);
+  assert.equal("queueWaitMs" in span.metadata, false);
+  assert.ok(!JSON.stringify(span).includes("fixture private"));
 });
 
 test("terminal trace persists the number of preceding writes at enqueue", async (t) => {

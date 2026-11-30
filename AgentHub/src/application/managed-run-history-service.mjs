@@ -48,11 +48,21 @@ export class ManagedRunHistoryService {
     let resolvedTerminalRevision = terminalRevision;
     let prepareMs = null;
     let writeTiming = null;
+    const prepareTimings = traceStartedAt === null ? null : {};
+    let preparePhase = "revisionLookupMs";
+    let phaseStartedAt = traceStartedAt;
+    let prepareFailedPhase = null;
+    const advancePreparePhase = prepareTimings && ((nextPhase, at = performance.now()) => {
+      prepareTimings[preparePhase] = at - phaseStartedAt;
+      preparePhase = nextPhase;
+      phaseStartedAt = at;
+    });
     try {
       const identity = { provider: run.provider, threadId: run.threadId, turnId };
       const committedRevision = typeof this.terminalCommits?.getRevision === "function"
         ? await this.terminalCommits.getRevision(identity)
         : (await this.terminalCommits?.get(identity))?.terminalRevision;
+      advancePreparePhase?.("responsePreparationMs");
       if (active && committedRevision != null) {
         return {
           absorbed: true,
@@ -77,7 +87,9 @@ export class ManagedRunHistoryService {
         completedAtMs: active ? null : exactCompletion ? exactCompletionMs : activityAtMs,
       });
       const projection = codexAssistantResponseProjection(answer || run.responseText, run.responseAnnotationReferences);
+      advancePreparePhase?.("historyReadMs");
       const history = this.taskSyncStore.history(run);
+      advancePreparePhase?.("historyMergeMs");
       this.mergeActiveHistory(history, {
         active: true,
         turnId,
@@ -93,16 +105,18 @@ export class ManagedRunHistoryService {
         attachments: run.messageAttachments ?? [],
       });
       const current = history.findLast((item) => String(item?.id ?? "") === String(turnId));
+      advancePreparePhase?.("receiptProjectionMs");
+      for (const message of current?.messages ?? []) {
+        if (message.role !== "user" || !message.clientUserMessageId) continue;
+        const identity = {
+          provider: run.provider, threadId: run.threadId,
+          clientUserMessageId: message.clientUserMessageId,
+        };
+        const display = receiptUserDisplay(this.receiptForMessage(identity), identity);
+        if (display) message.userDisplay = display;
+      }
+      advancePreparePhase?.("historyFinalizeMs");
       if (current) {
-        for (const message of current.messages ?? []) {
-          if (message.role !== "user" || !message.clientUserMessageId) continue;
-          const identity = {
-            provider: run.provider, threadId: run.threadId,
-            clientUserMessageId: message.clientUserMessageId,
-          };
-          const display = receiptUserDisplay(this.receiptForMessage(identity), identity);
-          if (display) message.userDisplay = display;
-        }
         const responseAttachments = Array.isArray(run.responseAttachments)
           ? run.responseAttachments.map((attachment) => ({ ...attachment }))
           : [];
@@ -158,7 +172,9 @@ export class ManagedRunHistoryService {
         ...(resolvedTerminalRevision ? { terminalRevision: resolvedTerminalRevision } : {}),
       };
       if (traceStartedAt !== null) {
-        prepareMs = performance.now() - traceStartedAt;
+        const preparedAt = performance.now();
+        advancePreparePhase(null, preparedAt);
+        prepareMs = preparedAt - traceStartedAt;
         await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, {
           onTiming: (timing) => { writeTiming = timing; },
         });
@@ -205,6 +221,12 @@ export class ManagedRunHistoryService {
         terminalRevision: resolvedTerminalRevision,
       };
     } catch (error) {
+      if (advancePreparePhase && preparePhase) {
+        const failedAt = performance.now();
+        prepareFailedPhase = preparePhase;
+        advancePreparePhase(null, failedAt);
+        prepareMs = failedAt - traceStartedAt;
+      }
       this.logger.error(`Cannot persist managed task history ${run.threadId}:`, error.message);
       return { absorbed: false, failed: true, error: error.message };
     } finally {
@@ -223,6 +245,8 @@ export class ManagedRunHistoryService {
               provider: run.provider, threadId: run.threadId, turnId,
               terminalRevision: resolvedTerminalRevision,
               prepareMs: prepareMs ?? finishedAt - traceStartedAt,
+              ...prepareTimings,
+              ...(prepareFailedPhase ? { prepareFailedPhase } : {}),
               ...(writeTiming ? {
                 captureMs: writeTiming.captureMs,
                 queueWaitMs: writeTiming.queueWaitMs,
