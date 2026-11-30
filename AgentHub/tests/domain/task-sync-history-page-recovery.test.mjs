@@ -208,6 +208,33 @@ for (const invalid of ["missing", "conflict", "oversized"]) {
   });
 }
 
+test("page recovery skips an ambiguous turn without masking the same ID in another Thread", async (t) => {
+  const first = legacyTurn("shared");
+  const second = legacyTurn("different-position", "01");
+  const other = { ...task, threadId: "other-thread" };
+  const f = await fixture(t, [[task, [first, second]], [other, [first]]], [
+    { turnId: first.id, users: [{ role: "user", clientUserMessageId: "ambiguous", text: "Не заменять" }] },
+    { reference: other, turnId: first.id,
+      users: [{ role: "user", clientUserMessageId: "exact", text: "Заменить" }] },
+  ]);
+  const writer = new DatabaseSync(f.options.databaseFile);
+  try {
+    writer.prepare("UPDATE task_read_model_turns SET id = ? WHERE provider = ? AND thread_id = ? AND id = ?")
+      .run(first.id, task.provider, task.threadId, second.id);
+  } finally {
+    writer.close();
+  }
+  const ambiguous = f.store.historyPage([task], { limit: 2 });
+  assert.equal(ambiguous.items.length, 2);
+  assert.ok(ambiguous.items.every(({ turn }) => turn.id === first.id && !turn.userMessageAuthority));
+  const page = await f.store.readHistoryPage([task, other], { limit: 3 });
+  assert.deepEqual(page.items.filter(item => item.threadId === task.threadId), ambiguous.items);
+  const recovered = page.items.find(item => item.threadId === other.threadId)?.turn;
+  assert.equal(recovered?.userMessageAuthority, "terminal-ledger");
+  assert.deepEqual(recovered.messages.filter(message => message.role === "user")
+    .map(message => message.clientUserMessageId), ["exact"]);
+});
+
 test("repairing multiple positions in a page rebuilds the Thread summary once", async (t) => {
   const turns = [legacyTurn("unopened", "00"), legacyTurn("repair-a", "01"),
     legacyTurn("repair-b", "02"), legacyTurn("repair-no-proof", "03")];

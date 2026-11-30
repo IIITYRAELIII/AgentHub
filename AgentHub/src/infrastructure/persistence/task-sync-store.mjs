@@ -1814,6 +1814,12 @@ export class LocalTaskSyncStore {
         SELECT client_user_message_id, state, item_json, receipt_json, result_json
         FROM message_commands WHERE client_user_message_id = ?
       `);
+      // The position primary key otherwise lets SQLite scan the Thread's large
+      // turn rows even though the lookup supplies the complete turn identity.
+      const pageTurnByIdentity = references ? this.#database.prepare(`
+        SELECT * FROM task_read_model_turns INDEXED BY task_read_model_turns_id
+        WHERE provider = ? AND thread_id = ? AND id = ?
+      `) : null;
       const histories = new Map();
       const pageOrderUpdates = new Map();
       let recovered = 0;
@@ -1850,11 +1856,8 @@ export class LocalTaskSyncStore {
         const turnId = String(candidate.turn_id);
         // Page recovery re-reads the exact durable turn inside the writer lane.
         // It must neither scan the Thread nor overwrite another page/position.
-        if (references) {
-          const rows = this.#database.prepare(`
-            SELECT * FROM task_read_model_turns
-            WHERE provider = ? AND thread_id = ? AND id = ?
-          `).all(provider, threadId, turnId);
+        if (pageTurnByIdentity) {
+          const rows = pageTurnByIdentity.all(provider, threadId, turnId);
           if (rows.length !== 1 || Number(rows[0].completed) !== 1
             || Number(rows[0].active) === 1
             || Number(rows[0].user_message_recovery_version) === TERMINAL_USER_RECOVERY_VERSION) continue;
