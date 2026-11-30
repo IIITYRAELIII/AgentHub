@@ -19,6 +19,7 @@ import { selectedCompositionFields, selectedCompositionIdentity, selectedComposi
 import { readSelectedCheckoutAuthority, verifySelectedCompositionFiles, verifySelectedCompositionRecord }
   from "./selected-composition-materializer.mjs";
 import { canonicalPath } from "./config.mjs";
+import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { mergeSelectedResults, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
@@ -3332,6 +3333,20 @@ export class TaskGitWorkspaceService {
     await requiredGuardLease(lease).assertOwned();
     await this.#assertNoProcessTreeGuard(id);
     const selectedRoot = canonicalPath(projectRoot);
+    const refuseSource = async (cause, activeLease, reason) => {
+      const hasOperation = typeof claimOperationId === "string" && Boolean(claimOperationId);
+      if (!hasOperation && !reason) throw cause;
+      await activeLease.assertOwned();
+      const refusal = new TaskClaimSourceAdmissionError(cause, reason);
+      if (hasOperation) {
+        this.#claimSourceAdmissionErrors.set(refusal, Object.freeze({
+          version: 1, kind: "task-git-source-admission-v1", phase: "before-prepare",
+          taskId: id, operationId: claimOperationId, projectRoot: selectedRoot,
+          ...(reason ? { reason } : {}),
+        }));
+      }
+      throw refusal;
+    };
     let selection, repoRoot;
     try {
       // These commands only discover source identity; no refs, worktrees,
@@ -3340,27 +3355,19 @@ export class TaskGitWorkspaceService {
       selection = taskSparseCheckoutSelection(selectedWorktreeRoot, selectedRoot);
       repoRoot = await repositoryRoot(projectRoot);
     } catch (error) {
-      if (typeof claimOperationId !== "string" || !claimOperationId) throw error;
-      await requiredGuardLease(lease).assertOwned();
-      const refusal = new TaskClaimSourceAdmissionError(error);
-      this.#claimSourceAdmissionErrors.set(refusal, Object.freeze({
-        version: 1, kind: "task-git-source-admission-v1", phase: "before-prepare",
-        taskId: id, operationId: claimOperationId, projectRoot: selectedRoot,
-      }));
-      throw refusal;
+      return refuseSource(error, lease);
     }
     let prepareEntered = false;
     const workspace = await this.#withClearDevLock(repoRoot, lease, async (ownedLease) => {
       prepareEntered = true;
+      let overrideWaitRef = null;
       if (dependencyOverrideReason != null) {
         const reason = String(dependencyOverrideReason).trim();
         if (!reason || reason.length > 2000) throw new Error("Dependency override requires a concise explicit user instruction");
         if (await access(this.#withdrawalFile(repoRoot)).then(() => true, () => false)) {
           throw new Error("Resolve the pending Task withdrawal before overriding a release wait");
         }
-        const ref = this.#releaseWaitRef(id, repoRoot);
-        const object = await gitMaybe(["rev-parse", "--verify", ref], { cwd: repoRoot });
-        if (object) await this.#runOwned(["update-ref", "-d", ref, object], { cwd: repoRoot, lease: ownedLease });
+        overrideWaitRef = this.#releaseWaitRef(id, repoRoot);
       } else {
         await this.#assertTaskReleaseWait(id, repoRoot);
       }
@@ -3368,12 +3375,30 @@ export class TaskGitWorkspaceService {
       const branch = taskBranchName(id, repoRoot, taskNumber);
       const baseRef = this.#custodyBaseRef(id, repoKey);
       let baseCommit = await gitMaybe(["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: repoRoot });
+      const overriddenWait = overrideWaitRef
+        ? await gitMaybe(["rev-parse", "--verify", overrideWaitRef], { cwd: repoRoot })
+        : null;
       if (!baseCommit) {
-        baseCommit = await localMainCommit(repoRoot);
-        await this.#runOwned(["update-ref", "--stdin"], {
-          cwd: repoRoot,
-          input: `start\nverify refs/heads/main ${baseCommit}\ncreate ${baseRef} ${baseCommit}\nprepare\ncommit\n`,
-          lease: ownedLease,
+        baseCommit = await withPublicationLock(async () => {
+          await ownedLease.assertOwned();
+          const main = await localMainCommit(repoRoot);
+          const publication = await this.readPublication();
+          const published = publicationStateRepositories(publication ?? {}).find(entry => samePath(entry.root, repoRoot));
+          if (published && published.revision !== main && await gitMaybe([
+            "merge-base", "--is-ancestor", exactCommitId(published.revision, "published main"), main,
+          ], { cwd: repoRoot }) === null) {
+            return refuseSource(undefined, ownedLease, "main-behind-publication");
+          }
+          await this.#runOwned(["update-ref", "--stdin"], {
+            cwd: repoRoot,
+            input: [
+              "start", `verify refs/heads/main ${main}`, `create ${baseRef} ${main}`,
+              ...(overriddenWait ? [`delete ${overrideWaitRef} ${overriddenWait}`] : []),
+              "prepare", "commit", "",
+            ].join("\n"),
+            lease: ownedLease,
+          });
+          return main;
         });
         const pinned = await this.#runOwned(["rev-parse", "--verify", `${baseRef}^{commit}`], {
           cwd: repoRoot, lease: ownedLease,
@@ -3381,6 +3406,8 @@ export class TaskGitWorkspaceService {
         if (pinned !== baseCommit) {
           throw new Error("Task base ref did not preserve the accepted local main identity");
         }
+      } else if (overriddenWait) {
+        await this.#runOwned(["update-ref", "-d", overrideWaitRef, overriddenWait], { cwd: repoRoot, lease: ownedLease });
       }
       const taskRootPath = path.join(this.taskWorktreesRoot, id, repoKey);
       await this.#alignExistingTaskBranch({
