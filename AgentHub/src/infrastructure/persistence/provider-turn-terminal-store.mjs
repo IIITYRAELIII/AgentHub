@@ -364,6 +364,7 @@ export class ProviderTurnTerminalStore {
   }
 
   async backfillReadyAnswerTitles({ signal } = {}) {
+    await this.#repairStaleReadyAnswers(signal);
     let changed;
     do {
       signal?.throwIfAborted();
@@ -402,6 +403,40 @@ export class ProviderTurnTerminalStore {
       if (changed === 8) await new Promise(resolve => setImmediate(resolve));
     } while (changed === 8);
     await this.#backfillPendingAnswers(signal);
+  }
+
+  async #repairStaleReadyAnswers(signal) {
+    let after = ["", "", ""];
+    while (true) {
+      const rows = await this.#enqueue(() => {
+        signal?.throwIfAborted();
+        const db = this.#database();
+        try {
+          // Walk compact keys without reserving the writer. Recheck under the write lock.
+          const candidates = db.prepare(`SELECT i.provider,i.thread_id,i.turn_id
+            FROM ready_answer_index i CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+            WHERE (i.provider,i.thread_id,i.turn_id) > (?,?,?) AND t.provider=i.provider
+              AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id AND i.revision<t.terminal_revision
+            ORDER BY i.provider,i.thread_id,i.turn_id LIMIT 8`).all(...after);
+          if (!candidates.length) return candidates;
+          db.exec("BEGIN IMMEDIATE");
+          const stale = db.prepare(`SELECT t.terminal_revision,t.last_message_json,t.payload_json
+            FROM provider_turn_terminals t JOIN ready_answer_index i USING(provider,thread_id,turn_id)
+            WHERE t.provider=? AND t.thread_id=? AND t.turn_id=? AND i.revision<t.terminal_revision`);
+          for (const { provider, thread_id: threadId, turn_id: turnId } of candidates) {
+            const row = stale.get(provider, threadId, turnId);
+            if (row) indexReadyAnswer(db, { provider, threadId, turnId, terminalRevision: row.terminal_revision },
+              JSON.parse(row.last_message_json), JSON.parse(row.payload_json), { lookupOrigin: this.lookupInterstreamOrigin });
+          }
+          db.exec("COMMIT");
+          return candidates;
+        } finally { db.close(); }
+      });
+      if (rows.length < 8) return;
+      const last = rows.at(-1);
+      after = [last.provider, last.thread_id, last.turn_id];
+      await new Promise(resolve => setImmediate(resolve));
+    }
   }
 
   async #backfillPendingAnswers(signal) {
