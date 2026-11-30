@@ -47,8 +47,8 @@ test("a lost reply reads the original, without retiring or launching again", asy
   });
   const request = { action: "restart-now", id: original };
   assert.equal((await controller.request(request)).operation.phase, "unknown");
-  assert.equal((await controller.request({ action: "reconcile", id: original })).operation.phase, "ready");
   assert.equal((await controller.request(request)).operation.phase, "ready");
+  assert.equal((await controller.request({ action: "reconcile", id: original })).operation.phase, "ready");
   assert.deepEqual(effects, ["--local-window-retire", "--local-window-launch", "--local-window-parent"]);
 });
 
@@ -137,7 +137,7 @@ test("branch selection is grounded in a connected Git checkout and shows exact l
   const gitAt = (repository, ...args) => execFileSync("git", ["-C", repository, ...args], { encoding: "utf8" }).trim();
   gitAt(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "remote");
   const remoteHead = gitAt(upstream, "rev-parse", "HEAD");
-  git("remote", "add", "origin", upstream);
+  git("remote", "add", "origin", "../upstream");
   const key = taskRepositoryKey(repo);
   const slot = path.join(runtimeRoot, "data", "release-repositories", key);
   const releaseRoot = path.join(slot, "repository");
@@ -176,16 +176,25 @@ test("Stop retries the original retirement receipt without launching or installi
       commands.push(args);
       if (args[0] === "--local-window-retire") {
         await writeFile(path.join(runtimeRoot, "data", "local-window", id + ".retire"), "{}");
+        throw new Error("Interrupted after recording the intent");
+      }
+      if (args[0] === "--local-window-retirement-status") {
+        if (args[3] !== "resume") throw new Error("Verified original is still live");
         state = { state: "stopped", release: "current", commit };
-        throw new Error("Lost retirement reply");
       }
     },
     install: () => assert.fail("Stop must not install"),
   });
   assert.equal((await control.request({ action: "stop-now", id })).operation.phase, "unknown");
-  assert.equal((await control.request({ action: "reconcile", id })).operation.phase, "stopped");
+  assert.equal((await control.request({ action: "reconcile", id })).operation.phase, "unknown");
+  assert.equal(state.state, "running");
   assert.equal((await control.request({ action: "stop-now", id })).operation.phase, "stopped");
-  assert.deepEqual(commands.map(args => args[0]), ["--local-window-retire", "--local-window-retirement-status"]);
+  assert.equal((await control.request({ action: "stop-now", id })).state, "stopped");
+  assert.deepEqual(commands, [
+    ["--local-window-retire", id, "current", "87", token],
+    ["--local-window-retirement-status", id, "current"],
+    ["--local-window-retirement-status", id, "current", "resume"],
+  ]);
 });
 
 test("a fresh command can reconcile a superseded original only through native custody", async (t) => {

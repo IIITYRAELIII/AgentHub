@@ -97,16 +97,18 @@ export class LocalWindowControl {
       .then(() => true, () => false);
   }
 
-  async reconcileOriginal(original, current, { replace = false } = {}) {
+  async reconcileOriginal(original, current, { replace = false, retry = false } = {}) {
     if (settled.has(original.phase)) return original;
     const { id, release } = original;
+    const resume = replace || retry ? ["resume"] : [];
     const interrupted = () => ({ ...original, phase: "interrupted", error: "Previous launch was stopped before the next command." });
     if (await readJson(path.join(this.directory, id + ".launch-retire"))) {
-      return this.runHost("--local-window-launch-retirement-status", id, release).then(interrupted, () => original);
+      return this.runHost("--local-window-launch-retirement-status", id, release, ...resume)
+        .then(interrupted, () => original);
     }
     if (original.action === "stop-now" || original.phase === "stopping" || original.retirementPending) {
       const retirementRelease = original.retirementRelease ?? release;
-      const result = await this.runHost("--local-window-retirement-status", id, retirementRelease)
+      const result = await this.runHost("--local-window-retirement-status", id, retirementRelease, ...resume)
         .then(() => "retired", error => error.code === 2 ? "canceled" : "unknown");
       if (result === "retired") return { ...original, phase: original.action === "stop-now" ? "stopped" : "failed",
         error: original.action === "stop-now" ? null : "Hub stopped before a replacement was launched." };
@@ -160,8 +162,8 @@ export class LocalWindowControl {
       if (original) {
         if (!reconcile && original.key !== key) throw new Error("Изменились параметры исходной команды");
         const current = await this.observe();
-        if (reconcile) original = await reconcileAndSave(original, current);
-        return { ...current, operation: original };
+        const outcome = await reconcileAndSave(original, current, { retry: !reconcile });
+        return { ...(outcome === original ? current : await this.observe()), operation: outcome };
       }
       if (reconcile) throw new Error("Исходная команда не найдена");
       let before = await this.observe();

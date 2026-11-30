@@ -150,7 +150,9 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   // Remote main can be ahead of all local refs. Fetch it into the build
   // checkout. Local branches use the objects in their existing repository.
   if (subject.ref === upstreamMain) {
-    const remote = await git(subject.repository, "remote", "get-url", "origin");
+    const configured = await git(subject.repository, "remote", "get-url", "origin");
+    const remote = path.isAbsolute(configured) || /^[^:/\\]+:/u.test(configured)
+      ? configured : path.resolve(subject.repository, configured);
     await mkdir(scratch);
     await git(scratch, "init", "--quiet", "--object-format=" + (subject.commit.length === 64 ? "sha256" : "sha1"));
     await git(scratch, "-c", "protocol.file.allow=always", "fetch", "--depth=1", "--no-tags",

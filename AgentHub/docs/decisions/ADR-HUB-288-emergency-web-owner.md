@@ -2,9 +2,8 @@
 
 The Server tab directs the same browser to the local emergency panel. The
 Windows RuntimeHost starts the loopback web listener independently of Hub's
-Job, alongside the native control shortcut. Both surfaces use the same local
-controller and original-ID journal. The web listener never delegates retirement
-to the Hub HTTP process.
+Job. The listener reuses the local controller and original-ID journal. It
+invokes the native process owner directly for retirement.
 
 Stop and restart retire the proven per-installation Windows Job. Stop writes
 the original retirement result and leaves the runtime stopped. A new command
