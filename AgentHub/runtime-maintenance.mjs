@@ -12,6 +12,7 @@ import { StorageRetentionService } from "./src/application/storage-retention-ser
 import { callDesktopControl } from "./src/infrastructure/process/desktop-control.mjs";
 import { TaskIntegrationGitService } from "./src/infrastructure/filesystem/task-integration-git.mjs";
 import { WorkspaceCatalogStore } from "./src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { TaskBoardStore } from "./src/infrastructure/persistence/task-board-store.mjs";
 
 // Application maintenance protocol, separate from release orchestration. The
 // application remains the sole owner of its pointer, installation and database.
@@ -32,7 +33,8 @@ export async function runtimeMaintenance(action, input) {
     const projectRoot = projects.find(project => samePath(project.path, input.projectRoot))?.path;
     if (!projectRoot) throw new Error("PreRelease maintenance requires a registered project root");
     const dataDir = path.join(input.runtimeRoot, "data");
-    const catalog = new WorkspaceCatalogStore({ databaseFile: path.join(dataDir, "journal.sqlite"), readOnly: true });
+    const databaseFile = path.join(dataDir, "journal.sqlite");
+    const catalog = new WorkspaceCatalogStore({ databaseFile, readOnly: true });
     try {
       await catalog.load();
       const workspace = catalog.workspace(input.workspaceId);
@@ -42,9 +44,12 @@ export async function runtimeMaintenance(action, input) {
       }
       const owner = new TaskIntegrationGitService({ dataDir,
         readPreparationAuthority: root => catalog.preparationIsolationAuthority(root) });
-      return await (action === "prerelease-worktree-migrate"
-        ? owner.migratePreReleaseWorktree({ ...input, projectRoot })
-        : owner.pinPreReleaseBuild({ ...input, projectRoot }));
+      if (action === "prerelease-build-pin") return await owner.pinPreReleaseBuild({ ...input, projectRoot });
+      const tasks = new TaskBoardStore({ databaseFile, readOnly: true });
+      try {
+        return await owner.migratePreReleaseWorktree({ ...input, projectRoot,
+          readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root) });
+      } finally { tasks.close(); }
     } finally { catalog.close(); }
   }
   if (action === "config-validate") {

@@ -23,7 +23,7 @@ import process from "node:process";
 import { taskRepositoryKey, taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
 import { assertReleaseBaseProvenance, localSourceSelectionHash, NATIVE_MAIN_PROVENANCE, LOCAL_SOURCE_BASELINE_PROVENANCE, normalizedReleaseBaseProvenance } from "../../domain/release-base-provenance.mjs";
 import { normalizedTaskSquashTransfer } from "../../domain/task-squash-transfer.mjs";
-import { selectedCompositionFields } from "../../domain/task-selected-composition.mjs";
+import { selectedCompositionFields, selectedCompositionIdentity } from "../../domain/task-selected-composition.mjs";
 import { canonicalPath } from "./config.mjs";
 import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../process/interprocess-lock.mjs";
 import { measureTaskOperation, recordTaskOperationTiming, taskOperationGitCommandClass } from "../process/task-operation-timing.mjs";
@@ -488,6 +488,16 @@ function normalizedFrozenTasks(tasks = []) {
   ));
 }
 
+function migrationSelection(tasks) {
+  if (!Array.isArray(tasks)) throw new Error("PreRelease migration requires the exact current Await set");
+  return normalizedFrozenTasks(tasks).map(task => ({
+    taskId: task.taskId, taskRevision: task.taskRevision, resultCommit: task.resultCommit,
+    resultReleaseRevision: task.resultReleaseRevision ?? null,
+    selectedComposition: selectedCompositionIdentity(task),
+    squashTransfer: task.squashTransfer?.transferHash ?? null,
+  })).sort((a, b) => a.taskId.localeCompare(b.taskId));
+}
+
 function primaryInvariantFailure(snapshot, phase) {
   if (snapshot.branchRef !== "refs/heads/main" || snapshot.headCommit !== snapshot.mainCommit) {
     return `registered primary Workspace invariant failed during ${phase}: `
@@ -806,11 +816,12 @@ export class TaskIntegrationGitService {
     return { ...marker, releaseGitDir: marker.releaseGitDir ?? marker.releaseGitCommonDir };
   }
 
-  async migratePreReleaseWorktree({ projectRoot, workspaceId, requestId, expectedDigest = null } = {}) {
+  async migratePreReleaseWorktree({ projectRoot, workspaceId, requestId, expectedDigest = null, readAwaitResults } = {}) {
     if (!workspaceId || typeof requestId !== "string" || !requestId.trim()
         || expectedDigest !== null && !/^[a-f0-9]{64}$/u.test(expectedDigest)) {
       throw new Error("PreRelease migration requires its Workspace, original request and exact preview digest");
     }
+    if (typeof readAwaitResults !== "function") throw new Error("PreRelease migration requires the current Await owner");
     const primaryRoot = await repositoryRoot(projectRoot);
     if (!samePath(projectRoot, primaryRoot) || this.#readPreparationAuthority(primaryRoot) || this.#isolationContext) {
       throw new Error("PreRelease migration requires the registered primary and no isolated preparation owner");
@@ -832,7 +843,8 @@ export class TaskIntegrationGitService {
             throw new Error("PreRelease worktree migration already has a different original");
           }
           if (previous?.receipt.phase === "succeeded") return previous.receipt;
-          const original = await this.#readWorktreeMigrationSource(legacy, primaryRoot, workspaceId, requestId);
+          const readSource = () => this.#readWorktreeMigrationSource(legacy, primaryRoot, workspaceId, requestId, readAwaitResults);
+          const original = await readSource();
           const { plan, checkpoint, manifest } = original;
           const digest = migrationDigest(plan);
           if (previous && previous.receipt.digest !== digest) throw new Error("PreRelease migration source changed after intake");
@@ -855,7 +867,7 @@ export class TaskIntegrationGitService {
             await awaitLease.assertOwned();
             await releaseLease.assertOwned();
             await lease.assertOwned();
-            const current = await this.#readWorktreeMigrationSource(legacy, primaryRoot, workspaceId, requestId);
+            const current = await readSource();
             if (migrationDigest(current.plan) !== digest) throw new Error("PreRelease migration source changed during transfer");
           };
           const branch = () => gitMaybe(["rev-parse", "--verify", `${PRERELEASE_REF}^{commit}`], { cwd: primaryRoot });
@@ -864,6 +876,7 @@ export class TaskIntegrationGitService {
             throw error;
           });
           if (!previous && (worktreePresent || await branch() !== null)) throw new Error("Common Git already has a PreRelease holder");
+          await assertCurrent();
           if (!previous) await writeJsonAtomic(shared.migrationFile, { phase: "requested", plan, digest });
           const closure = ["rev-list", "--objects", "--quiet", "--missing=print", plan.head];
           if (plan.sourceRoot && await sourceGit(closure)) throw new Error("Original PreRelease Git history is incomplete");
@@ -924,19 +937,21 @@ export class TaskIntegrationGitService {
         }), lease, objects)));
   }
 
-  async #readWorktreeMigrationSource(legacy, primaryRoot, workspaceId, requestId) {
+  async #readWorktreeMigrationSource(legacy, primaryRoot, workspaceId, requestId, readAwaitResults) {
     if (this.#readPreparationAuthority(primaryRoot)) throw new Error("An isolated preparation owns this PreRelease");
     const primary = await primarySnapshot(primaryRoot);
     assertPrimarySnapshot(primary, "PreRelease worktree migration");
     const shared = sharedReleaseLayout(legacy.root);
+    const awaitResults = migrationSelection(await readAwaitResults(workspaceId, primaryRoot));
     const primaryPlan = { kind: RELEASE_WORKTREE_KIND, requestId, workspaceId, primaryRoot,
       primaryGitCommonDir: primary.commonDir, main: primary.mainCommit,
       primaryIndex: primary.dirty.indexFingerprint, primaryFiles: primary.dirty.fingerprint,
-      releaseRoot: shared.releaseRoot };
+      releaseRoot: shared.releaseRoot, awaitResults };
     if (!await lstat(legacy.releaseRoot).catch(error => {
       if (error.code === "ENOENT") return null;
       throw error;
     })) {
+      if (awaitResults.length) throw new Error("Legacy PreRelease is required for the current Await set");
       if (await lstat(legacy.checkpointFile).catch(error => {
         if (error.code === "ENOENT") return null;
         throw error;
@@ -970,6 +985,9 @@ export class TaskIntegrationGitService {
         || manifest.planRevision !== checkpoint.planRevision || manifest.baseCommit !== checkpoint.baseCommit
         || !samePath(manifest.primaryRoot, primaryRoot) || !samePath(manifest.releaseRoot, legacy.releaseRoot)) {
       throw new Error("Legacy PreRelease checkpoint and manifest disagree");
+    }
+    if (stableManifest(migrationSelection(manifest.tasks)) !== stableManifest(awaitResults)) {
+      throw new Error("Legacy PreRelease manifest differs from the current Await set");
     }
     const git = (args, options) => runGit(args, { ...options, cwd: legacy.releaseRoot });
     const head = await git(["rev-parse", `${PRERELEASE_REF}^{commit}`]);

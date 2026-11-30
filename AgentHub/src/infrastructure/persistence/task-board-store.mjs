@@ -4069,6 +4069,36 @@ export class TaskBoardStore {
     return this.list({ includeDone: true }).filter((task) => task.workspaceId === String(workspaceId));
   }
 
+  acceptedReleaseResults(workspaceId, projectRoot) {
+    return this.#withDatabase(database => {
+      database.exec("BEGIN");
+      try {
+        const rows = database.prepare(`
+          SELECT id, release_revision FROM hub_board_tasks
+          WHERE workspace_id = ? AND status <> 'done' AND workflow_status = 'awaiting_implementation'
+          ORDER BY id
+        `).all(String(workspaceId));
+        const results = [];
+        for (const row of rows) {
+          const task = this.#releaseIdentityDetails(database, row.id);
+          if (!task.gitReferences.length) throw new Error(`Await Task ${row.id} has no accepted Git result`);
+          const reference = task.gitReferences.find(value => sameResolvedPath(value.projectRoot, projectRoot));
+          if (!reference) continue;
+          const identity = { taskId: row.id, projectRoot: reference.projectRoot, resultCommit: reference.resultCommit };
+          results.push({ ...identity, taskRevision: Number(row.release_revision) || 1,
+            ...this.#selectedCompositionForRelease(database, identity),
+            ...(task.resultReleaseRevision ? { resultReleaseRevision: task.resultReleaseRevision } : {}),
+            ...(task.squashTransfer ? { squashTransfer: task.squashTransfer } : {}) });
+        }
+        database.exec("COMMIT");
+        return results;
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
   releaseTasksSnapshot(workspaceId) {
     return this.#withDatabase((database) => {
       database.exec("BEGIN");

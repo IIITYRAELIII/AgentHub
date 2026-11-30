@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -195,12 +195,14 @@ test("PreRelease migration preserves its actual history and ordinary Accept, wit
 });
 
 test("PreRelease can start without a clone and issues conflicts in the shared Git repository", async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { maintenance: true });
   const main = await git(f.primary, "rev-parse", "HEAD");
-  const input = { projectRoot: f.primary, workspaceId: f.workspace.id, requestId: "start-shared-pre-release" };
-  const preview = await f.releaseGitWorkspaces.migratePreReleaseWorktree(input);
+  const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId: "start-shared-pre-release" };
+  const migrate = args => runtimeMaintenance("prerelease-worktree-migrate", { ...input, ...args });
+  const preview = await migrate();
   assert.equal(preview.plan.head, main);
   assert.equal(preview.plan.sourceRoot, null);
+  assert.deepEqual(preview.plan.awaitResults, []);
   const migrationFile = path.join(path.dirname(preview.plan.releaseRoot), "migration.json");
   await mkdir(path.dirname(migrationFile), { recursive: true });
   // Persist the original boundary as if activation had stopped after allocating
@@ -210,7 +212,7 @@ test("PreRelease can start without a clone and issues conflicts in the shared Gi
     preview.plan.releaseRoot, main);
   await assert.rejects(f.releaseGitWorkspaces.frozenCandidate(f.primary), /original PreRelease worktree migration/u);
   const checkoutIdentity = await git(preview.plan.releaseRoot, "rev-parse", "--absolute-git-dir");
-  const migrated = await f.releaseGitWorkspaces.migratePreReleaseWorktree({ ...input, expectedDigest: preview.digest });
+  const migrated = await migrate({ expectedDigest: preview.digest });
   assert.equal(migrated.phase, "succeeded");
   const shared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
   assert.equal(await git(shared.releaseRoot, "rev-parse", "--absolute-git-dir"), checkoutIdentity);
@@ -235,6 +237,49 @@ test("PreRelease can start without a clone and issues conflicts in the shared Gi
   assert.equal(await git(conflictRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"),
     await git(f.primary, "rev-parse", "--path-format=absolute", "--git-common-dir"));
   assert.match(await git(conflictRoot, "ls-files", "-u", "--", "app.txt"), /app\.txt/u);
+});
+
+test("PreRelease migration refuses an absent or incomplete legacy candidate for the current Await set", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const main = await git(f.primary, "rev-parse", "HEAD");
+  await f.releaseGitWorkspaces.prepareCandidate({
+    projectRoot: f.primary, workspaceId: f.workspace.id, planRevision: "empty", approvedBaseCommit: main,
+  });
+  const empty = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const emptyCheckpoint = await readFile(empty.checkpointFile);
+  const task = await f.testedTask("First", "first.txt", "accepted\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation", operationId: "accept-first" });
+  const legacy = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.equal(await git(legacy.releaseRoot, "show", "HEAD:first.txt"), "accepted");
+  const checkpoint = await readFile(legacy.checkpointFile);
+  const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId: "migrate-current-await" };
+  const migrate = args => runtimeMaintenance("prerelease-worktree-migrate", { ...input, ...args });
+  const preview = await migrate();
+  const legacyRoot = path.dirname(legacy.releaseRoot);
+  const saved = path.join(f.root, "retained-fixture");
+  const refs = await git(f.primary, "for-each-ref");
+  const migrationFile = path.join(path.dirname(preview.plan.releaseRoot), "migration.json");
+  const assertNoCutover = async () => {
+    assert.equal(await git(f.primary, "for-each-ref"), refs);
+    await assert.rejects(readFile(migrationFile), { code: "ENOENT" });
+    assert.equal(f.taskBoard.task(task.id).workflowStatus, "awaiting_implementation");
+  };
+  await t.test("missing legacy does not authorize an empty bootstrap", async () => {
+    await rename(legacyRoot, saved);
+    try {
+      await assert.rejects(migrate(), /Legacy PreRelease is required for the current Await set/u);
+      await assert.rejects(migrate({ expectedDigest: preview.digest }), /Legacy PreRelease is required for the current Await set/u);
+      await assertNoCutover();
+    } finally { await rename(saved, legacyRoot); }
+  });
+  await t.test("complete historical digest cannot authorize an incomplete manifest", async () => {
+    await writeFile(legacy.checkpointFile, emptyCheckpoint);
+    try {
+      await assert.rejects(migrate(), /Legacy PreRelease manifest differs from the current Await set/u);
+      await assert.rejects(migrate({ expectedDigest: preview.digest }), /Legacy PreRelease manifest differs from the current Await set/u);
+      await assertNoCutover();
+    } finally { await writeFile(legacy.checkpointFile, checkpoint); }
+  });
 });
 
 test("Await refuses a missing native runtime import before promotion and accepts its reviewed private amendment", async t => {

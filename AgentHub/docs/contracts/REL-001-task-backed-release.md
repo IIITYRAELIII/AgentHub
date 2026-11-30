@@ -5,7 +5,10 @@
 The Release Manager can preview and confirm a one-time migration of the actual
 standalone PreRelease. The preview binds the request, registered repository,
 main, current PreRelease commit and tree, previous prepared manifest and
-journal. The existing Await and repository owners serialize the transition.
+journal, and the complete current Await results for that Workspace and
+repository. The existing Await and repository owners serialize the transition.
+An empty bootstrap from main requires a canonically empty Await set for the
+repository. Missing or incomplete legacy evidence cannot discard an Await result.
 The same confirmed request may resume its retained intent or return its
 original receipt. A change to the proof requires a fresh preview.
 The preview reports any accepted Task whose content is missing in the actual
