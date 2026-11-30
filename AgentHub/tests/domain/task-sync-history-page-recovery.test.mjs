@@ -240,7 +240,7 @@ test("repairing multiple positions in a page rebuilds the Thread summary once", 
     legacyTurn("repair-b", "02"), legacyTurn("repair-no-proof", "03")];
   const f = await fixture(t, [[task, turns]], turns.slice(0, 3).map(turn => ({
     turnId: turn.id,
-    users: [{ role: "user", clientUserMessageId: `${turn.id}-command`, text: turn.prompt }],
+    users: [{ role: "user", clientUserMessageId: `${turn.id}-command`, text: `Уникальный токен ${turn.id}` }],
   })));
   const unopened = f.store.history(task).find(turn => turn.id === "unopened");
   const observer = new DatabaseSync(f.options.databaseFile);
@@ -249,9 +249,16 @@ test("repairing multiple positions in a page rebuilds the Thread summary once", 
       CREATE TABLE repair_summary_writes (thread_id TEXT NOT NULL);
       CREATE TRIGGER observe_repair_totals AFTER INSERT ON chat_thread_totals
       BEGIN INSERT INTO repair_summary_writes (thread_id) VALUES (NEW.thread_id); END;
+      CREATE TABLE repair_search_writes (thread_id TEXT NOT NULL);
+      CREATE TRIGGER observe_repair_search AFTER UPDATE ON task_message_search_inputs
+      BEGIN INSERT INTO repair_search_writes (thread_id) VALUES (NEW.thread_id); END;
     `);
+    const phases = [];
     const options = { ...CHAT_HISTORY_VISIBILITY, limit: 3 };
-    const page = await f.store.readHistoryPage([task], options);
+    const page = await f.store.readHistoryPage([task], { ...options, timing: {
+      sync(stage, operation) { phases.push(stage); return operation(); },
+      measure(_stage, operation) { return operation(); },
+    } });
     assert.deepEqual(page.items.map(({ turn }) => [turn.id, turn.userMessageAuthority ?? null]), [
       ["repair-a", "terminal-ledger"], ["repair-b", "terminal-ledger"], ["repair-no-proof", null],
     ]);
@@ -260,6 +267,13 @@ test("repairing multiple positions in a page rebuilds the Thread summary once", 
     assert.deepEqual(f.store.historyPage([task], options), page);
     assert.deepEqual(observer.prepare("SELECT thread_id AS threadId FROM repair_summary_writes").all()
       .map(row => row.threadId), [task.threadId]);
+    assert.deepEqual(observer.prepare("SELECT thread_id AS threadId FROM repair_search_writes").all()
+      .map(row => row.threadId), [task.threadId]);
+    assert.deepEqual(f.store.searchMessages({ references: [task], query: "токен" }).results
+      .map(result => result.turnId).sort(), ["repair-a", "repair-b"]);
+    assert.deepEqual(phases.filter(stage => stage.startsWith("history-terminal-repair-")), [
+      "history-terminal-repair-rows", "history-terminal-repair-search", "history-terminal-repair-order",
+    ]);
     await f.reopen();
     assert.deepEqual(f.store.historyPage([task], options), page);
   } finally {

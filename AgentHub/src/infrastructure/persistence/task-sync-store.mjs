@@ -1756,7 +1756,7 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #recoverTerminalCommandIdentities(references = null) {
+  #recoverTerminalCommandIdentities(references = null, timing = null) {
     if (!existsSync(this.#terminalDatabaseFile) || !existsSync(this.#messageCommandDatabaseFile)) {
       return 0;
     }
@@ -1821,7 +1821,7 @@ export class LocalTaskSyncStore {
         WHERE provider = ? AND thread_id = ? AND id = ?
       `) : null;
       const histories = new Map();
-      const pageOrderUpdates = new Map();
+      const pageRepairs = new Map();
       let recovered = 0;
       let inspectedBytes = 0;
       let acceptedBytes = 0;
@@ -1866,20 +1866,21 @@ export class LocalTaskSyncStore {
             turn, terminalPayload, ledger, { provider, threadId, turnId },
           );
           if (nextTurn === turn) continue;
-          const cleaned = cleanHistory([nextTurn], 1, { provider });
           const task = { provider, threadId };
           const key = `${provider}\0${threadId}`;
-          let update = pageOrderUpdates.get(key);
+          let update = pageRepairs.get(key);
           if (!update) {
-            update = { task, positions: hasHistoryTotals(this.#database, task) ? [] : null };
-            pageOrderUpdates.set(key, update);
+            update = { task, positions: [], turnPositions: [], turns: [],
+              hadTotals: hasHistoryTotals(this.#database, task) };
+            pageRepairs.set(key, update);
           }
           const position = Number(rows[0].position);
-          this.#writeHistory(task, cleaned, [position], { rebuildOrder: false });
-          update.positions?.push(position);
-          // Invalidate the whole-Thread search fingerprint; update only this
-          // turn's history documents, leaving journal and other turns intact.
-          this.#writeSearchHistory(task, cleaned, "");
+          update.positions.push(position);
+          const [cleaned] = cleanHistory([nextTurn], 1, { provider });
+          if (cleaned) {
+            update.turnPositions.push(position);
+            update.turns.push(cleaned);
+          }
           recovered += 1;
           continue;
         }
@@ -1898,10 +1899,16 @@ export class LocalTaskSyncStore {
         history[position] = nextTurn;
         recovered += 1;
       }
-      // Turn/message writes invalidate the Thread summary. Restore it once
-      // for all repaired positions before this transaction commits.
-      for (const { task, positions } of pageOrderUpdates.values()) {
-        rebuildHistoryOrder(this.#database, task, positions);
+      const writePageRepairs = (stage, write) => timing ? timing.sync(stage, write) : write();
+      for (const { task, positions, turnPositions, turns, hadTotals } of pageRepairs.values()) {
+        writePageRepairs("history-terminal-repair-rows", () =>
+          this.#writeHistory(task, turns, turnPositions, { rebuildOrder: false, removePositions: positions }));
+        // Invalidate the whole-Thread fingerprint once, leaving documents for
+        // the Journal and other turns intact.
+        writePageRepairs("history-terminal-repair-search", () =>
+          this.#writeSearchHistory(task, turns, ""));
+        writePageRepairs("history-terminal-repair-order", () =>
+          rebuildHistoryOrder(this.#database, task, hadTotals ? positions : null));
       }
       for (const [key, history] of histories) {
         const [provider, threadId] = key.split("\0");
@@ -1979,15 +1986,15 @@ export class LocalTaskSyncStore {
     );
   }
 
-  #writeHistory(task, history, positions = null, { rebuildOrder = true } = {}) {
+  #writeHistory(task, history, positions = null, { rebuildOrder = true, removePositions = positions } = {}) {
     const provider = task.provider;
     const threadId = task.threadId;
     const indexedPositions = rebuildOrder && positions && hasHistoryTotals(this.#database, task) ? positions : null;
-    if (positions) {
+    if (removePositions) {
       const remove = this.#database.prepare(`
         DELETE FROM task_read_model_turns WHERE provider = ? AND thread_id = ? AND position = ?
       `);
-      for (const position of positions) remove.run(provider, threadId, position);
+      for (const position of removePositions) remove.run(provider, threadId, position);
     } else {
       this.#database.prepare(`
         DELETE FROM task_read_model_turns WHERE provider = ? AND thread_id = ?
@@ -2070,36 +2077,11 @@ export class LocalTaskSyncStore {
     if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions);
   }
 
-  #writeSearchDocument(document, { replace = true } = {}) {
-    const durableMetadata = indexedDurableMessageMetadata(document);
-    const occurredAt = String(document.occurredAt ?? "").trim() || null;
-    const occurredAtMs = occurredAt ? Date.parse(occurredAt) : 0;
-    const source = document.source ?? "history";
-    this.#database.prepare(`
+  #searchDocumentWriter({ replace = true } = {}) {
+    const removeLegacy = this.#database.prepare(`
       DELETE FROM task_message_search_documents
       WHERE document_key = ? AND source = ?
-    `).run(legacySearchDocumentKey(document), source);
-    const values = [
-      searchDocumentKey(document),
-      document.provider,
-      document.threadId,
-      document.turnThreadId ?? document.threadId,
-      document.turnId,
-      document.itemId,
-      document.role,
-      String(document.clientUserMessageId ?? "").trim(),
-      durableMetadata.messageKey,
-      durableMetadata.sourceAlias,
-      durableMetadata.semanticSlot,
-      durableMetadata.pinEligible === true ? 1 : 0,
-      String(document.text ?? "").trim(),
-      String(document.author ?? "").trim(),
-      String(document.annotationText ?? "").trim(),
-      String(document.attachmentNames ?? "").trim(),
-      occurredAt,
-      Number.isFinite(occurredAtMs) ? occurredAtMs : 0,
-      source,
-    ];
+    `);
     const conflict = replace ? `DO UPDATE SET
       turn_thread_id = excluded.turn_thread_id,
       client_user_message_id = excluded.client_user_message_id,
@@ -2114,14 +2096,42 @@ export class LocalTaskSyncStore {
       occurred_at = excluded.occurred_at,
       occurred_at_ms = excluded.occurred_at_ms,
       source = excluded.source` : "DO NOTHING";
-    this.#database.prepare(`
+    const write = this.#database.prepare(`
       INSERT INTO task_message_search_documents (
         document_key, provider, thread_id, turn_thread_id, turn_id, item_id,
         role, client_user_message_id, message_key, source_alias, semantic_slot, pin_eligible,
         message_text, author, annotation_text, attachment_names, occurred_at, occurred_at_ms, source
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(document_key) ${conflict}
-    `).run(...values);
+    `);
+    return (document) => {
+      const durableMetadata = indexedDurableMessageMetadata(document);
+      const occurredAt = String(document.occurredAt ?? "").trim() || null;
+      const occurredAtMs = occurredAt ? Date.parse(occurredAt) : 0;
+      const source = document.source ?? "history";
+      removeLegacy.run(legacySearchDocumentKey(document), source);
+      write.run(
+        searchDocumentKey(document),
+        document.provider,
+        document.threadId,
+        document.turnThreadId ?? document.threadId,
+        document.turnId,
+        document.itemId,
+        document.role,
+        String(document.clientUserMessageId ?? "").trim(),
+        durableMetadata.messageKey,
+        durableMetadata.sourceAlias,
+        durableMetadata.semanticSlot,
+        durableMetadata.pinEligible === true ? 1 : 0,
+        String(document.text ?? "").trim(),
+        String(document.author ?? "").trim(),
+        String(document.annotationText ?? "").trim(),
+        String(document.attachmentNames ?? "").trim(),
+        occurredAt,
+        Number.isFinite(occurredAtMs) ? occurredAtMs : 0,
+        source,
+      );
+    };
   }
 
   #searchHistoryFingerprint(task) {
@@ -2165,6 +2175,7 @@ export class LocalTaskSyncStore {
       DELETE FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND source = 'history'
     `);
+    const writeDocument = this.#searchDocumentWriter();
     for (const turn of turns) {
       if (!turn.id) continue;
       removeTurn.run(provider, threadId, turn.id);
@@ -2209,7 +2220,7 @@ export class LocalTaskSyncStore {
         const attachmentNames = (Array.isArray(message?.attachments) ? message.attachments : [])
           .map((attachment) => String(attachment?.name ?? "").trim()).filter(Boolean).join(" \n");
         if (!text && !annotationText && !attachmentNames) continue;
-        this.#writeSearchDocument({
+        writeDocument({
           provider,
           threadId,
           turnThreadId: threadId,
@@ -2278,6 +2289,7 @@ export class LocalTaskSyncStore {
       ORDER BY completed_at_ms${incremental ? ", provider, thread_id, turn_id" : ""}
     `).all(...(range ?? [])), { incremental });
     measureStartupWork(startStartupSpan, "pre-web-journal-search-apply", () => {
+      const writeDocument = this.#searchDocumentWriter({ replace: false });
       for (const row of rows) {
         let record;
         try { record = JSON.parse(String(row.record_json ?? "{}")); } catch { continue; }
@@ -2292,14 +2304,14 @@ export class LocalTaskSyncStore {
           { role: "agent", itemId: `${turnId}:answer`, text: record?.body ?? record?.text, occurredAt: record?.completedAt },
         ]) {
           if (!String(candidate.text ?? "").trim()) continue;
-          this.#writeSearchDocument({
+          writeDocument({
             provider,
             threadId,
             turnThreadId,
             turnId,
             ...candidate,
             source: "journal",
-          }, { replace: false });
+          });
         }
       }
     }, { incremental, rows: rows.length });
@@ -2883,7 +2895,7 @@ export class LocalTaskSyncStore {
     )).map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
     if (!candidates.length) return page;
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
-      this.#recoverTerminalCommandIdentities(candidates)
+      this.#recoverTerminalCommandIdentities(candidates, timing)
     )), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: "task-sync:page-terminal-recovery",
