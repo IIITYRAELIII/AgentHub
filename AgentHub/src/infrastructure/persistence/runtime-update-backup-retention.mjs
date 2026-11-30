@@ -194,8 +194,17 @@ export class RuntimeUpdateBackupRetention {
       if (!entry.artifact && evidence?.backupUnverified) unverified++;
       entries.push(entry);
     }
-    const duplicate = new Set(entries.filter((entry, i) => entries.some((other, j) => j !== i
-      && normalize(entry.snapshot.directory) === normalize(other.snapshot.directory))).map(e => e.id));
+    const firstIdByDirectory = new Map();
+    const duplicate = new Set();
+    for (const entry of entries) {
+      const directory = normalize(entry.snapshot.directory);
+      if (firstIdByDirectory.has(directory)) {
+        duplicate.add(firstIdByDirectory.get(directory));
+        duplicate.add(entry.id);
+      } else {
+        firstIdByDirectory.set(directory, entry.id);
+      }
+    }
     for (const entry of entries) if (duplicate.has(entry.id)) { entry.protected = true; entry.duplicated = true; }
     const backups = entries.filter(entry => !entry.artifact);
     const protectedCount = backups.filter(entry => entry.protected).length;
