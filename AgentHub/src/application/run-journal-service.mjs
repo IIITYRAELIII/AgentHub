@@ -299,8 +299,8 @@ export class RunJournalService {
     return { ...recovery, projectionPending: false };
   }
 
-  ensureTurnUsageFact(completion) {
-    return this.usageStore.ensureTurnUsageFact?.(completion) ?? Promise.resolve({ supported: false });
+  ensureTurnUsageFact(completion, options) {
+    return this.usageStore.ensureTurnUsageFact?.(completion, options) ?? Promise.resolve({ supported: false });
   }
 
   turnProjectionStatus(completion) {

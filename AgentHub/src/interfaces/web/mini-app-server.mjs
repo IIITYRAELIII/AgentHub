@@ -7,7 +7,7 @@ import { observeAuthorizedUpload, UPLOAD_TRACE_HEADERS } from "./upload-transpor
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { gzip } from "node:zlib";
+import { constants as zlibConstants, gzip } from "node:zlib";
 import { agentHubRuntimeHealth } from "../../application/runtime-health.mjs";
 import { clientCommandAckTraceSpan } from "../../application/client-command-trace.mjs";
 import { clientPerformanceTraceSpans } from "../../application/client-performance-trace.mjs";
@@ -28,7 +28,7 @@ import {
 import { JournalDatabase } from "../../infrastructure/persistence/journal-database.mjs";
 import { validLocalWebviewSession } from "./local-webview-session.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
-import { attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
+import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
 
@@ -106,7 +106,18 @@ const MAX_CONTROL_REQUEST_BYTES = 512 * 1024;
 const MAX_MOBILE_UPDATE_BYTES = 100 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
-const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message", "open-turn", "open-task", "select-task", "cancel-run"]);
+const TRACED_CONTROL_ACTIONS = new Set([
+  "snapshot",
+  "runtime-health",
+  "send-message",
+  "open-turn",
+  "open-task",
+  "select-task",
+  "cancel-run",
+  "deferred-input",
+  "move-stream",
+]);
+const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -224,6 +235,7 @@ const VSCODE_WEBVIEW_ORIGIN = /^(?:vscode-webview:\/\/[a-z0-9-]+|https:\/\/[a-z0
 const JSON_GZIP_MIN_BYTES = 16 * 1_024;
 const COLD_HISTORY_IDENTITY_MAX_BYTES = 128 * 1_024;
 const INTERACTIVE_JSON_GZIP_WAIT_MS = 250;
+const INTERACTIVE_JSON_GZIP_OPTIONS = { level: zlibConstants.Z_BEST_SPEED };
 
 function safeEqualText(left, right) {
   const leftBytes = Buffer.from(String(left ?? ""), "utf8");
@@ -511,7 +523,7 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
       else deliverAsync(error ? body : compressedBody, !error);
     };
     try {
-      compress(body, finish);
+      compress(body, interactive ? INTERACTIVE_JSON_GZIP_OPTIONS : undefined, finish);
     } catch (error) {
       finish(error);
     }
@@ -645,6 +657,7 @@ export class MiniAppServer {
   #workspaceFileTransferTickets;
 
   constructor(options = {}) {
+    this.#openLocalWindow = typeof options.openLocalWindow === "function" ? options.openLocalWindow : null;
     this.#configure(options);
     this.#startupOnly = options.startupOnly === true;
     this.#runtimeConfigured = !this.#startupOnly;
@@ -659,7 +672,6 @@ export class MiniAppServer {
     telegramRuntime = true,
     localAccessSecret = "",
     localAccessSecretFile = null,
-    openLocalWindow = null,
     controlHandler = null,
     copyWorkspaceFile = null,
     revealWorkspaceFile = null,
@@ -697,7 +709,6 @@ export class MiniAppServer {
     this.#telegramRuntime = telegramRuntime !== false;
     this.#localAccessSecret = String(localAccessSecret);
     this.#localAccessSecretFile = localAccessSecretFile ? path.resolve(localAccessSecretFile) : null;
-    this.#openLocalWindow = openLocalWindow;
     this.#controlHandler = typeof controlHandler === "function" ? controlHandler : null;
     this.#copyWorkspaceFile = typeof copyWorkspaceFile === "function" ? copyWorkspaceFile : null;
     this.#revealWorkspaceFile = typeof revealWorkspaceFile === "function" ? revealWorkspaceFile : null;
@@ -1363,7 +1374,9 @@ export class MiniAppServer {
           record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
           receivedAtMonotonicMs: transportReceivedAtMonotonicMs, requestMetrics: { ...requestMetrics, ...wireMetrics },
         }) : null;
-        if (TRACED_CONTROL_ACTIONS.has(action)) {
+        const traceSelection = SELECTION_CONTROL_ACTIONS.has(action);
+        const traceControl = traceSelection || TRACED_CONTROL_ACTIONS.has(action);
+        if (traceControl) {
           const traceId = [
             action === "send-message" ? params.clientUserMessageId : undefined,
             params.clientTraceId, commandId,
@@ -1384,7 +1397,8 @@ export class MiniAppServer {
           context: {
             ...authorization,
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
-            ...(timing && TRACED_CONTROL_ACTIONS.has(action) && wireRequestId ? { traceWireId: wireRequestId } : {}),
+            ...(timing && traceControl && wireRequestId ? { traceWireId: wireRequestId } : {}),
+            ...(timing && traceSelection ? { selectionTiming: timing } : {}),
             ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
           },
         });
@@ -1630,10 +1644,11 @@ export class MiniAppServer {
       try {
         const owner = String(authorization.userId ?? "local");
         const id = url.searchParams.get("id");
+        const singleRequestMaxBytes = Math.min(ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, this.#attachmentUploadLimits.maxBytes);
         let result;
         if (method === "GET") {
           result = id ? await measured("owner", () => this.#attachmentUploads.status(owner, id, timings))
-            : { ...this.#attachmentUploads.capabilities(), supportsSingleRequest: true };
+            : { ...this.#attachmentUploads.capabilities(), supportsSingleRequest: true, singleRequestMaxBytes };
         } else if (method === "POST" && id && url.searchParams.get("complete") === "1") {
           result = await measured("owner", () => this.#attachmentUploads.complete(owner, id, timings));
         } else if (method === "POST" && id && url.searchParams.get("single") === "1") {
@@ -1644,7 +1659,7 @@ export class MiniAppServer {
             name: decodeURIComponent(String(request.headers["x-agent-hub-file-name"] ?? "")),
             type: String(request.headers["content-type"] ?? ""),
           };
-          const body = await measured("body", () => readBinaryBody(request, this.#attachmentUploadLimits.chunkBytes));
+          const body = await measured("body", () => readBinaryBody(request, singleRequestMaxBytes));
           result = await measured("owner", () => this.#attachmentUploads.uploadSingle(owner, metadata, body,
             String(request.headers["x-agent-hub-chunk-sha256"] ?? ""), timings));
         } else if (method === "POST" && !id) {

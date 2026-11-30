@@ -1815,6 +1815,27 @@ test("incremental retries scan only bytes appended after the first large pass", 
   assert.equal(result.usage.inputTokens, 50);
 });
 
+test("incremental rollout decoding keeps UTF-8 split across chunks and skips malformed CRLF lines", async () => {
+  const final = line(response("turn-1", "message", {
+    role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Готово 🦊" }],
+  }));
+  const source = Buffer.from([
+    "", line({ type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } }),
+    "{malformed", final, line(token(50, 40, 5, 1)),
+    line({ timestamp: "2026-07-27T01:00:00.000Z", type: "event_msg",
+      payload: { type: "task_complete", turn_id: "turn-1" } }),
+  ].join("\r\n"));
+  const split = source.indexOf(Buffer.from("🦊")) + 2;
+  const result = await scanCodexTurnJsonlIncrementally("chunked-rollout.jsonl", "turn-1", {
+    attempts: 1,
+    findTurnStartImpl: async () => 0,
+    createReadStreamImpl: () => Readable.from([source.subarray(0, split), source.subarray(split)]),
+  });
+  assert.equal(result.finalAnswer, "Готово 🦊");
+  assert.equal(result.usage.inputTokens, 50);
+  assert.equal(result.status, "completed");
+});
+
 test("cold exact-turn lookup searches backward and scans forward from task start", async () => {
   const oldPrefix = Array.from({ length: 64 }, (_, index) => `${line({
     type: "event_msg",
@@ -1883,6 +1904,28 @@ test("backward lookup crosses a long record and respects escaped starts and byte
     assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "turn-1", {
       openImpl, chunkBytes,
     }), prefix.length);
+  }
+});
+
+test("backward lookup keeps split lifecycle markers and skips blocks of unrelated lines", async () => {
+  const prefix = Buffer.from('{"padding":"🦊"}\r\n');
+  const tail = Buffer.from('\r\n' + '{"type":"unrelated"}\n'.repeat(100));
+  for (const marker of ["task_started", String.raw`task_\u0073tarted`]) {
+    const start = Buffer.from(`{"type":"event_msg","payload":{"turn_id":"exact","type":"${marker}"}}`);
+    const source = Buffer.concat([prefix, start, tail]);
+    const openImpl = async () => ({
+      stat: async () => ({ size: source.length }),
+      read: async (buffer, offset, length, position) => ({
+        bytesRead: source.copy(buffer, offset, position, position + length),
+      }),
+      close: async () => {},
+    });
+    for (let split = 1; split < marker.length; split += 1) {
+      const boundary = prefix.length + start.indexOf(marker) + split;
+      const options = { openImpl, chunkBytes: source.length - boundary };
+      assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "exact", options), prefix.length);
+      assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "missing", options), 0);
+    }
   }
 });
 

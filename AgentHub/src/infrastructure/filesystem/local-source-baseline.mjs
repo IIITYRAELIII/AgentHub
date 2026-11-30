@@ -92,17 +92,20 @@ async function ensureRetainedSourceHistory({ git, readSource, sourceRoot, source
 // Existing OWN publication is authority for its exact immutable historical
 // notes/version, independently of local installed-source carry. Callers seal
 // and recheck this invocation-local identity; it never advances a base or ref.
-export async function publishedMetadataContext({ publication, repositoryRoot, git }) {
+export async function publishedMetadataContext({ publication, repositoryRoot, git, verified = null }) {
+  const root = canonicalPath(repositoryRoot);
   const entry = publicationStateRepositories(publication ?? {})
-    .find(item => canonicalPath(item.root) === canonicalPath(repositoryRoot));
+    .find(item => canonicalPath(item.root) === root);
   if (!publication?.generation || !entry) return null;
   const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
   if (!oid.test(entry.revision)) reject("published metadata identity changed");
+  const recordHash = taskGitIdentityHash(entry);
+  if (verified?.repositoryRoot === root && verified.generation === publication.generation
+      && verified.recordHash === recordHash && verified.commit === entry.revision) return verified;
   const [commit, tree, ...extra] = String(await git(["rev-parse", "--revs-only",
     `${entry.revision}^{commit}`, `${entry.revision}^{tree}`])).split(/\r?\n/u);
   if (commit !== entry.revision || !oid.test(tree) || extra.length) reject("published metadata identity changed");
-  return { generation: publication.generation, repositoryRoot: canonicalPath(repositoryRoot),
-    recordHash: taskGitIdentityHash(entry), commit, tree };
+  return { generation: publication.generation, repositoryRoot: root, recordHash, commit, tree };
 }
 
 async function regular(file) {

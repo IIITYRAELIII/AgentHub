@@ -150,11 +150,10 @@ export function createDesktopControlRouter({
     if (action === "send-message" && context?.commandId && !resolvedParams.clientUserMessageId) {
       resolvedParams.clientUserMessageId = String(context.commandId);
     }
-    const traceCommandId = String(
-      resolvedParams.clientUserMessageId
-        ?? (/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(resolvedParams.clientTraceId ?? "")
-          ? resolvedParams.clientTraceId : context?.commandId) ?? "",
-    ).trim();
+    const clientTraceId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(resolvedParams.clientTraceId ?? "")
+      ? resolvedParams.clientTraceId : context?.commandId;
+    const traceCommandId = String((["deferred-input", "move-stream"].includes(action) ? clientTraceId
+      : resolvedParams.clientUserMessageId ?? clientTraceId) ?? "").trim();
     const traceTransport = String(context?.source ?? "desktop-control").trim().toLowerCase()
       || "desktop-control";
     const handlerEnteredAtMs = Date.now();
@@ -191,10 +190,17 @@ export function createDesktopControlRouter({
       metadata: { action, receivedAtMs, handlerEnteredAtMs },
       recordStarted: true,
     });
-    const measuredHandler = () => commandTrace?.measureBestEffort
-      ? commandTrace.measureBestEffort({ commandId: traceCommandId, stage: "control-handler", transport: traceTransport, metadata: { action } },
-        () => handler(resolvedParams, context))
+    const invokeHandler = () => action === "deferred-input"
+      ? handler(resolvedParams, context, {
+        commandId: traceCommandId, transport: traceTransport, wireRequestId: context?.traceWireId,
+      })
       : handler(resolvedParams, context);
+    const measuredHandler = () => commandTrace?.measureBestEffort
+      ? commandTrace.measureBestEffort({
+        commandId: traceCommandId, stage: "control-handler", transport: traceTransport,
+        metadata: { action, ...(context?.traceWireId ? { wireRequestId: context.traceWireId } : {}) },
+      }, invokeHandler)
+      : invokeHandler();
     try {
       let result;
       if (mutations.has(action)) {

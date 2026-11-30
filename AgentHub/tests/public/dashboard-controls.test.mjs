@@ -146,12 +146,42 @@ test('overflow Stream can be dragged into visible manual tab order', { timeout: 
     const streamId = await source.getAttribute('data-stream-tab-id');
     const beforeStreamId = await destination.getAttribute('data-stream-tab-id');
     assert.equal(await source.getAttribute('draggable'), 'true');
-    await source.dragTo(destination, { targetPosition: { x: 4, y: 12 } });
+    const from = await source.boundingBox();
+    const to = await destination.boundingBox();
+    await page.evaluate(() => {
+      document.addEventListener('dragstart', (event) => {
+        window.__nativeStreamDragSource = event.target;
+      }, { once: true, capture: true });
+    });
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(from.x + from.width / 2 - 20, from.y + from.height / 2, { steps: 4 });
+    await page.waitForFunction(() => Boolean(window.__nativeStreamDragSource));
+    await page.evaluate(({ streamId }) => {
+      const fixture = window.__agentHubFixture.snapshot;
+      const tasks = fixture.tasks.map((task) => ({
+        ...task,
+        id: task.streamId,
+        ...(task.streamId === streamId ? {
+          streamName: 'Updated during drag',
+          streamDisplayName: 'Updated during drag',
+        } : {}),
+      }));
+      window.__agentHubFixture.snapshot = { ...fixture, version: 'drag-update', tasks };
+      window.AgentHub.setTasks(tasks);
+    }, { streamId });
+    assert.equal(await page.evaluate(() => window.__nativeStreamDragSource.isConnected), true,
+      'a live catalog update keeps the native drag source attached');
+    await page.mouse.move(to.x + 4, to.y + 12, { steps: 8 });
+    await page.mouse.move(to.x + 5, to.y + 12);
+    await page.mouse.up();
     const moves = await page.evaluate(() => window.__streamMoves);
     assert.equal(moves.length, 1);
     assert.equal(moves[0].streamId, streamId);
     assert.equal(moves[0].beforeStreamId, beforeStreamId);
     assert.equal(moves[0].workspaceId, 'workspace-1');
+    await page.waitForFunction((id) => [...document.querySelectorAll('[data-stream-tab-id]')]
+      .some((tab) => tab.dataset.streamTabId === id && tab.dataset.streamName === 'Updated during drag'), streamId);
     assert.deepEqual(await page.evaluate(() => window.__dragSelections), [], 'drag does not select its source');
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }

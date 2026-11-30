@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
-  installerCutoverSnapshot, wakeRefusedInstallerWait } from "../../src/application/installer-cutover.mjs";
+  installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../../src/application/installer-cutover.mjs";
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 import { DatabaseSync } from "node:sqlite";
 
@@ -32,7 +34,7 @@ test("installer original fences new inputs through the existing run owner while 
       providers: { call: async (provider, method, run) => {
         assert.equal(method, "completeManagedRun"); run.status = "completed";
       } },
-      isRuntimeStopping: () => Boolean(installerCutoverOperation(store, dataDir)),
+      isRuntimeStopping: () => installerAdmissionClosed(installerCutoverOperation(store, dataDir)),
       deferInput: async (input, attachments, options) => {
         queued.push({ input, attachments, ...options });
         return { id: "queued-original", item: { id: "queued-original" } };
@@ -42,7 +44,7 @@ test("installer original fences new inputs through the existing run owner while 
     for (const mode of ["wait", "force"]) {
       current.status = "running";
       const original = store.create({ operationId: "installer-" + mode, kind: "restart",
-        streamId: "agent-hub-installer", threadId, status: "running", phase: "installer-waiting",
+        streamId: "agent-hub-installer", threadId, status: "running", phase: "installer-stopping",
         metadata: { autonomousInstaller: { runtimeRoot: root, mode } } });
       const result = await coordinator.submitClientInput({ input: "next", attachments: ["retained-image"],
         target: current, clientUserMessageId: "same-input-" + mode });
@@ -169,6 +171,135 @@ test("wait opens admission until the owning runtime claims idle and a pre-stop r
   await wakeResult;
   assert.deepEqual(launches, ["before cutover", "after cutover claim"]);
   assert.equal(queued.length, 0);
+});
+
+test("a finished installer cannot reserve admission on the recovered Hub", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-installer-recovery-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  await mkdir(dataDir);
+  const store = new MaintenanceOperationStore({ dataDir });
+  const threadId = process.platform === "win32" ? root.toLowerCase() : root;
+  const operation = store.create({
+    operationId: "pre-apply-failure", kind: "restart", streamId: "agent-hub-installer",
+    threadId, status: "running", phase: "installer-preparing",
+    metadata: { autonomousInstaller: {
+      runtimeRoot: root, mode: "force", nativeStopFence: 1, workerPid: process.pid,
+      releaseId: "candidate", previous: { releaseId: "old" },
+    } },
+  });
+  const read = () => installerCutoverOperation(store, dataDir);
+  assert.equal(installerAdmissionClosed(read()), false);
+  const transition = (patch) => {
+    const current = store.getReadonly(operation.operationId);
+    const change = store.transition(operation.operationId, patch, { expectedRevision: current.revision });
+    assert.equal(change.applied, true);
+    return change.operation;
+  };
+  transition({ phase: "installer-stopping" });
+  assert.equal(installerAdmissionClosed(read()), false);
+  transition({ phase: "installer-retiring" });
+  assert.equal(installerAdmissionClosed(read()), true);
+  const target = { streamId: "stream", threadId: "thread", provider: "codex" };
+  const saved = new Map();
+  const sent = [];
+  const coordinator = new RunCoordinator({
+    ...coordinatorPorts(),
+    isRuntimeStopping: () => installerAdmissionClosed(read()),
+    deferInput: async (input, attachments, options) => {
+      saved.set(options.clientUserMessageId, { input, attachments, target, clientUserMessageId: options.clientUserMessageId });
+      return { id: "saved", item: { id: "saved" } };
+    },
+    beginRun: async (input, options) => ({ ...target, ...options, id: "run", status: "running" }),
+    describeAttachments: attachments => attachments,
+    launchTurn: async (run, input) => sent.push({
+      input, attachments: run.messageAttachments, clientUserMessageId: run.clientUserMessageId,
+    }),
+  });
+  const clientUserMessageId = "original-image-message";
+  const message = { input: "original", attachments: ["original-image"], target, clientUserMessageId };
+  assert.equal((await coordinator.submitClientInput(message)).reason, "runtime-restart");
+  const failure = transition({
+    status: "reconciling", phase: "installer-recovery-required", outcome: "unknown",
+    metadata: { autonomousError: { diagnostic: "backup refused" } },
+  });
+  assert.equal(installerAdmissionClosed(read()), false);
+  await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "emergency-dev" }));
+  const health = {
+    live: true, ready: true, degraded: false,
+    process: { pid: 202, instanceId: "emergency-boot", releaseId: "emergency-dev" },
+  };
+  const settle = (override = {}) => settlePreApplyInstallerRecovery({ store, dataDir, health, ...override });
+  assert.equal(await settle(), false);
+  assert.equal(store.getReadonly(operation.operationId).revision, failure.revision);
+  transition({
+    metadata: { autonomousPreApplyFailure: { schema: 1, previousReleaseId: "old", previousNodePid: 101 } },
+  });
+  assert.equal(await settle({ health: { ...health, ready: false } }), false);
+  assert.equal(await settle({ health: { ...health, process: { ...health.process, pid: 101 } } }), false);
+  assert.equal(await settle({ health: { ...health, process: { ...health.process, releaseId: "foreign" } } }), false);
+  assert.equal(await settle({ operationId: "different-original" }), false);
+  const enqueue = store.runMaintenanceMutation.bind(store);
+  store.runMaintenanceMutation = (mutation, options) => enqueue(async () => {
+    await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "candidate" }));
+    return mutation();
+  }, options);
+  assert.equal(await settle(), false);
+  assert.equal(store.getReadonly(operation.operationId).status, "reconciling");
+  store.runMaintenanceMutation = enqueue;
+  await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "emergency-dev" }));
+  assert.equal(await settle(), true);
+  assert.equal(await settle(), false);
+  assert.equal(read(), null);
+  const recovered = store.getReadonly(operation.operationId);
+  assert.equal(recovered.status, "failed");
+  assert.equal(recovered.outcome, "recovered-before-apply");
+  assert.equal(recovered.metadata.autonomousError.diagnostic, "backup refused");
+  const deliveries = [];
+  const wake = () => {
+    const original = saved.get(clientUserMessageId);
+    if (!original) return;
+    saved.delete(clientUserMessageId);
+    deliveries.push(coordinator.submitClientInput(original));
+  };
+  assert.equal(wakeRefusedInstallerWait({ store, dataDir, wake }, operation.operationId), true);
+  assert.equal(wakeRefusedInstallerWait({ store, dataDir, wake }, operation.operationId), true);
+  await Promise.all(deliveries);
+  assert.equal(deliveries.length, 1);
+  assert.deepEqual(sent, [{ input: "original", attachments: ["original-image"], clientUserMessageId }]);
+});
+
+test("a surviving Ready runtime admits messages after the installer dies at native retirement", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-abandoned-retirement-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  await mkdir(dataDir);
+  const store = new MaintenanceOperationStore({ dataDir });
+  const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { windowsHide: true });
+  const exited = once(worker, "exit");
+  t.after(async () => { worker.kill(); await exited; });
+  const operation = store.create({
+    operationId: "worker-exit", kind: "restart", streamId: "agent-hub-installer",
+    threadId: process.platform === "win32" ? root.toLowerCase() : root,
+    status: "running", phase: "installer-retiring",
+    metadata: { autonomousInstaller: {
+      runtimeRoot: root, mode: "force", nativeStopFence: 1, workerPid: worker.pid, releaseId: "candidate",
+      storageScope: { worker: { pid: worker.pid, created: "fixture-birth", image: process.execPath } },
+    } },
+  });
+  assert.equal(installerAdmissionClosed(operation, true), true);
+  worker.kill();
+  await exited;
+  assert.equal(installerAdmissionClosed(operation, false), true);
+  assert.equal(installerAdmissionClosed(operation, true), false);
+  assert.equal(installerAdmissionClosed({ ...operation, phase: "installer-applying" }, true), true);
+  await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "previous" }));
+  const health = { live: true, ready: true, process: { pid: process.pid, instanceId: "survivor", releaseId: "previous" } };
+  assert.equal(await settlePreApplyInstallerRecovery({ store, dataDir, health }), true);
+  const retained = store.getReadonly(operation.operationId);
+  assert.equal(retained.status, "reconciling");
+  assert.equal(retained.outcome, "unknown");
+  assert.equal(retained.metadata.autonomousExternalRecovery.pid, process.pid);
 });
 
 test("fresh runtime SQLite without maintenance schema is readonly absence, malformed schema still refuses", async () => {

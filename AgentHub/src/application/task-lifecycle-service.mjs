@@ -5,7 +5,7 @@ import { selectedCompositionFields, selectedAbsorptionHandoff, normalizedSelecte
 import { realpathSync } from "node:fs";
 import path from "node:path";
 
-import { TaskLifecycleNoEffectError, TaskLifecycleBeginRejectedError, TaskOperationReconciliationRefusedError } from "../domain/task-board-task.mjs";
+import { TaskLifecycleNoEffectError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskOperationReconciliationRefusedError } from "../domain/task-board-task.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 import { TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { normalizedTaskSquashCutover } from "../domain/task-squash-cutover.mjs";
@@ -1001,7 +1001,8 @@ export class TaskLifecycleService {
         }
       } : null;
       validateAbsorption?.();
-      if (releaseWorkflow && task.workflowStatus === "blocked" && workflowStatus !== "blocked") {
+      const preparesBlockedTask = releaseWorkflow && task.workflowStatus === "blocked" && workflowStatus !== "blocked";
+      if (preparesBlockedTask) {
         await this.taskGitWorkspaces.prepareOwned({
           taskId: task.id, taskNumber: task.taskNumber, projectRoot: selectedProjectRoot, lease,
         });
@@ -1050,8 +1051,11 @@ export class TaskLifecycleService {
         } : {}),
         }), operationId);
       } catch (error) {
-        if (error instanceof TaskLifecycleBeginRejectedError && admissionReceipt?.replayed === false
-            && !(releaseWorkflow && task.workflowStatus === "blocked" && workflowStatus !== "blocked")) {
+        if (error instanceof TaskLifecycleBeginContentionError && admissionReceipt?.replayed === false
+            && !preparesBlockedTask) {
+          throw new TaskLifecycleBeginRejectedError("SQLite was busy before the Task workflow started", { cause: error });
+        }
+        if (error instanceof TaskLifecycleBeginRejectedError && admissionReceipt?.replayed === false && !preparesBlockedTask) {
           // Only a rolled-back admission can use this fresh CAS observation.
           // A failed observation cannot replace the original persistence error.
           let current;

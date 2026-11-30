@@ -1615,6 +1615,65 @@ test("startup searches only changed journal records and commits the cursor with 
     .results.map((item) => item.turnId), ["following"]);
 });
 
+test("incremental journal search preserves SQLite order for wide dates, nulls and BINARY ties", async (t) => {
+  const filePath = await storeFile();
+  const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  let store = new LocalTaskSyncStore({ filePath, databaseFile });
+  let database;
+  t.after(async () => {
+    store.close();
+    journal.close();
+    database?.close();
+    await rm(path.dirname(filePath), { recursive: true, force: true });
+  });
+  await journal.upsertRecords([{
+    provider: task.provider, threadId: task.threadId, taskThreadId: task.threadId,
+    projectRoot: task.projectRoot, turnId: "seed", status: "completed",
+    completedAt: "2026-09-06T10:01:00.000Z", body: "Seed document",
+  }]);
+  await store.load();
+  store.close();
+
+  database = new DatabaseSync(databaseFile);
+  database.exec(`
+    DROP TRIGGER journal_projection_insert;
+    CREATE TABLE journal_search_insert_order (sequence INTEGER PRIMARY KEY, turn_id TEXT);
+    CREATE TRIGGER audit_journal_search_insert AFTER INSERT ON task_message_search_documents
+    WHEN NEW.source = 'journal'
+    BEGIN INSERT INTO journal_search_insert_order (turn_id) VALUES (NEW.turn_id); END;
+  `);
+  const write = database.prepare(`
+    INSERT INTO journal_records (provider, thread_id, task_thread_id, project_root,
+      turn_id, completed_at_ms, changed_revision, record_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const increment = async (cases) => {
+    const previous = Number(database.prepare("SELECT value FROM journal_store_meta WHERE key='revision'").get().value);
+    for (const [id, completed] of cases) {
+      write.run(task.provider, task.threadId, task.threadId, task.projectRoot, id, completed,
+        previous + 1, JSON.stringify({ body: "Journal search document" }));
+    }
+    database.prepare("UPDATE journal_store_meta SET value=? WHERE key='revision'").run(String(previous + 1));
+    const expected = database.prepare(`
+      SELECT turn_id FROM journal_records WHERE changed_revision=?
+      ORDER BY completed_at_ms, provider, thread_id, turn_id
+    `).all(previous + 1);
+    store = new LocalTaskSyncStore({ filePath, databaseFile });
+    await store.load();
+    assert.deepEqual(database.prepare(
+      "SELECT turn_id FROM journal_search_insert_order ORDER BY sequence",
+    ).all(), expected);
+    store.close();
+    database.exec("DELETE FROM journal_search_insert_order");
+  };
+
+  await increment([
+    ["astral-\u{10000}", 0n], ["astral-\uE000", 0n], ["integer-a", 9007199254740993n],
+    ["integer-z", 9007199254740992n], ["negative", -1n], ["undated", null], ["fraction", 0.5],
+  ]);
+  await increment([["legacy-string", "unknown"], ["legacy-number", 0n]]);
+});
+
 test("message search indexes more than one hundred intermediate messages in one turn", async () => {
   const filePath = await storeFile();
   const store = new LocalTaskSyncStore({ filePath });

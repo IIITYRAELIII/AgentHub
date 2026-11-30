@@ -5,6 +5,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 
 const scopes = new AsyncLocalStorage();
+const backupDeletionKey = operationId => JSON.stringify(["backup", operationId]);
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const identity = info => [info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs, info.ctimeNs, info.nlink].map(String).join(":");
 const script = [
@@ -12,7 +13,7 @@ const script = [
   "[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false)",
   "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)",
   "$init=ConvertFrom-Json ([Console]::In.ReadLine())",
-  "if ($init.kind -notin @('runtime','capture')) {throw 'native-producer-kind-changed'}",
+  "if ($init.kind -notin @('runtime','capture','backup')) {throw 'native-producer-kind-changed'}",
   "$code=[Convert]::FromBase64String([string]$init.source)",
   "$sha=[System.Security.Cryptography.SHA256]::Create()",
   "try {$digest=[BitConverter]::ToString($sha.ComputeHash($code)).Replace('-','').ToLowerInvariant()} finally {$sha.Dispose()}",
@@ -32,6 +33,10 @@ const script = [
   "      $b=ConvertFrom-Json ([string]$r.capture);$enteredCapture=$true",
   "      if ($b.explicitDisposal -eq $true) {$reply.native=[AgentHubSealedNativeCapture]::DisposeConsumable([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)} else {$reply.native=[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)}",
   "      $reply.timings=[AgentHubSealedNativeCapture]::LastRetirementTimings()",
+  "    } elseif ($init.kind -eq 'backup') {",
+  "      $b=$r.backup",
+  "      [AgentHubVerifiedEntryDeletion]::Delete([string]$b.path,[string]$b.dev,[string]$b.ino,[string]$b.size,[bool]$b.directory,'')",
+  "      $reply.native='deleted'",
   "    } else {",
   "      $b=ConvertFrom-Json ([string]$r.binding)",
   "      $reply.native=[AgentHubSealedRuntimeRelease]::Retire([string]$r.root,[string]$b.root.dev,[string]$b.root.ino,[string]$b.root.birthFileTime,[string]$b.manifestSha256,[string]$b.releaseId,[bool]::Parse([string]$r.partial),[string]$r.cache)",
@@ -137,7 +142,7 @@ class RuntimeExecutor {
       compileMs: this.sequence === 1 ? this.compileMs : 0, roundTripMs: Math.max(0, performance.now() - this.requestAt), native };
   }
 
-  async execute(source, executable, environment, validate, onClose) {
+  async execute(source, executable, environment, validate, onClose, backup) {
     this.onClose = onClose;
     if (this.closing || this.fault) { await this.closed; throw this.fault ?? Error("sealed-runtime-producer-closed"); }
     await this.ready;
@@ -155,7 +160,8 @@ class RuntimeExecutor {
     this.child.stdin.write(JSON.stringify({ nonce: this.nonce, sequence,
       root: environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, binding: environment.AGENT_HUB_RUNTIME_RETIRE_BINDING,
       partial: environment.AGENT_HUB_RUNTIME_RETIRE_PARTIAL, cache: environment.AGENT_HUB_RUNTIME_RETIRE_CACHE,
-      ...(this.kind === "capture" ? { capture: environment.AGENT_HUB_CAPTURE_INPUT } : {}) }) + "\n");
+      ...(this.kind === "capture" ? { capture: environment.AGENT_HUB_CAPTURE_INPUT } : {}),
+      ...(this.kind === "backup" ? { backup } : {}) }) + "\n");
     return result;
   }
 
@@ -178,7 +184,9 @@ export async function withSealedRuntimeExecutor(operation, { privateScope = fals
   }
   // A private resource scope joins before its inner archive lease is released.
   // It shares the enclosing failure fence and cannot restart a failed binding.
-  const scope = { worker: null, key: null, producers: parent?.producers ?? new Map(), failedKeys: parent?.failedKeys ?? new Map(), busy: false, execution: null, closing: false };
+  const scope = { worker: null, key: null, producers: parent?.producers ?? new Map(),
+    failedKeys: parent?.failedKeys ?? new Map(),
+    handledBackupFault: null, busy: false, execution: null, closing: false };
   return scopes.run(scope, async () => {
     let failed = false;
     try { return await operation(); }
@@ -186,7 +194,12 @@ export async function withSealedRuntimeExecutor(operation, { privateScope = fals
     finally {
       scope.closing = true;
       await scope.execution;
-      if (scope.worker) await (await scope.worker).close({ throwFault: !failed });
+      try {
+        if (scope.worker) await (await scope.worker).close({ throwFault: !failed });
+      } catch (error) {
+        const handled = scope.handledBackupFault;
+        if (!handled || handled.key !== scope.key || handled.error !== error) throw error;
+      }
     }
   });
 }
@@ -199,13 +212,28 @@ export function executeScopedCaptureRetirement(source, executable, environment, 
   return executeScopedRetirement("capture", source, executable, environment, validate, onClose);
 }
 
-function executeScopedRetirement(kind, source, executable, environment, validate, onClose) {
+export function executeScopedBackupDeletion(source, executable, environment, operationId, entry, validate) {
+  return executeScopedRetirement("backup", source, executable, environment, validate, null, { operationId, entry });
+}
+
+export function acknowledgeScopedBackupDeletionFault(operationId, error) {
+  const scope = scopes.getStore();
+  const key = backupDeletionKey(operationId);
+  if (scope?.key === key && scope.failedKeys.has(key) && scope.failedKeys.get(key) === error) {
+    // The owner converted this exact error to UNKNOWN. Join still drains the
+    // process and surfaces any fault the owner hasn't handled.
+    scope.handledBackupFault = { key, error };
+  }
+}
+
+function executeScopedRetirement(kind, source, executable, environment, validate, onClose, backup) {
   const scope = scopes.getStore();
   if (!scope) return null;
   if (scope.closing) return Promise.reject(Error("sealed-runtime-producer-closed"));
   if (scope.busy) return Promise.reject(Error("sealed-runtime-concurrent-batch-refused"));
   const capture = kind === "capture" ? JSON.parse(environment.AGENT_HUB_CAPTURE_INPUT) : null;
-  const key = kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256, capture.explicitDisposal === true])
+  const key = kind === "backup" ? backupDeletionKey(backup.operationId)
+    : kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256, capture.explicitDisposal === true])
     : JSON.stringify([kind, environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, environment.AGENT_HUB_RUNTIME_RETIRE_BINDING]);
   if (scope.failedKeys.has(key)) return Promise.reject(scope.failedKeys.get(key));
   let producer = scope.producers.get(kind);
@@ -218,7 +246,7 @@ function executeScopedRetirement(kind, source, executable, environment, validate
     if (scope.worker && scope.key !== key) { await (await scope.worker).close(); scope.worker = null; }
     scope.key = key;
     scope.worker ??= producer.proof.then(proof => new RuntimeExecutor(source, executable, proof, environment, kind));
-    return (await scope.worker).execute(source, executable, environment, validate, onClose);
+    return (await scope.worker).execute(source, executable, environment, validate, onClose, backup?.entry);
   })().catch(error => { scope.failedKeys.set(key, error); throw error; }).finally(() => { scope.busy = false; });
   scope.execution = execution.then(() => {}, () => {});
   return execution;

@@ -277,8 +277,15 @@ A dependency that prevents withdrawal is detected before the Git owner writes
 a withdrawal intent or changes dev. The lifecycle owner records and reads back
 its own failed attempt, then returns TASK_WITHDRAWAL_DEPENDENCY naming the Task
 to handle first. It never starts a recursive return or changes another Task.
-A rejected lifecycle begin is terminal only after its transaction rolls back;
-an existing foreign transition remains untouched.
+A rejected lifecycle begin is terminal only after its transaction rolls back.
+A fresh workflow with no earlier effects can also fail when its SQLite BEGIN
+was positively refused before any write. If the first receipt write is also
+busy, the existing original-owner completion diagnostic can record the same
+failed disposition. Both writes require the exact receipt and execution owner,
+no cancellation, and absence of a transition or outcome for the original
+inside the transaction that sets the receipt to failed. A contended UNKNOWN write can be completed by
+that same diagnostic transaction without interpreting Git effects. An existing
+foreign transition, cancellation or terminal receipt remains untouched.
 
 TASK_WITHDRAWAL_BUSY is terminal only after the lifecycle reads back its own
 failed transition; the foreign withdrawal is untouched. Release generations do

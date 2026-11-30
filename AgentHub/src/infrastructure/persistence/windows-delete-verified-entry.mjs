@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { trustedWindowsPowerShellPath } from "../process/system-boot-identity.mjs";
+import { executeScopedBackupDeletion } from "../filesystem/sealed-runtime-executor.mjs";
 
 const source = fileURLToPath(new URL("./windows-delete-verified-entry.cs", import.meta.url));
 // Keep this caller's reviewed native body immutable through all admitted files.
@@ -36,6 +37,7 @@ const script = [
 export function deleteVerifiedWindowsEntry(target, identity, {
   execFileImpl = execFile,
   testBarrier = "",
+  operationId = null,
 } = {}) {
   if (process.platform !== "win32") {
     return Promise.reject(new Error("Handle-bound backup pruning requires Windows"));
@@ -46,20 +48,27 @@ export function deleteVerifiedWindowsEntry(target, identity, {
     return Promise.reject(new Error("Verified deletion requires exact numeric receipt identity"));
   }
   const powershell = trustedWindowsPowerShellPath(process.env);
+  const environment = { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, PATH: process.env.PATH };
+  const entry = { path: path.resolve(target), dev: String(identity.dev), ino: String(identity.ino),
+    size: String(identity.size), directory: Boolean(identity.directory) };
+  const validate = reply => {
+    if (reply !== "deleted") throw new Error("Verified deletion returned no receipt");
+  };
+  if (operationId && !testBarrier && execFileImpl === execFile) {
+    const scoped = executeScopedBackupDeletion(source, powershell, environment, operationId, entry, validate);
+    if (scoped) return scoped;
+  }
   const encoded = Buffer.from(script, "utf16le").toString("base64");
   return new Promise((resolve, reject) => {
     execFileImpl(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
       env: {
-        SystemRoot: process.env.SystemRoot,
-        TEMP: process.env.TEMP,
-        TMP: process.env.TMP,
-        PATH: process.env.PATH,
+        ...environment,
         AGENT_HUB_VERIFIED_DELETE_SOURCE: source,
-        AGENT_HUB_VERIFIED_DELETE_PATH: path.resolve(target),
-        AGENT_HUB_VERIFIED_DELETE_VOLUME: String(identity.dev),
-        AGENT_HUB_VERIFIED_DELETE_INDEX: String(identity.ino),
-        AGENT_HUB_VERIFIED_DELETE_SIZE: String(identity.size),
-        AGENT_HUB_VERIFIED_DELETE_DIRECTORY: String(Boolean(identity.directory)),
+        AGENT_HUB_VERIFIED_DELETE_PATH: entry.path,
+        AGENT_HUB_VERIFIED_DELETE_VOLUME: entry.dev,
+        AGENT_HUB_VERIFIED_DELETE_INDEX: entry.ino,
+        AGENT_HUB_VERIFIED_DELETE_SIZE: entry.size,
+        AGENT_HUB_VERIFIED_DELETE_DIRECTORY: String(entry.directory),
         AGENT_HUB_VERIFIED_DELETE_TEST_BARRIER: String(testBarrier),
       },
       timeout: 20_000,

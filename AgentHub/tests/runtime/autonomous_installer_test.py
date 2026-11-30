@@ -248,7 +248,7 @@ class AutonomousInstallerTests(unittest.TestCase):
                 installer.autonomous_main()
 
     @unittest.skipUnless(shutil.which('node'), 'Real authenticated IPC/SQLite/native old-layout fixture')
-    def test_wait_original_authenticated_drain_then_native_stop_old_layout(self):
+    def test_legacy_wait_original_leaves_admission_open(self):
         self._wait_original_authenticated_drain_then_native_stop(atomic_wait=False)
 
     @unittest.skipUnless(shutil.which('node'), 'Windows junction fixture')
@@ -320,7 +320,7 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                 self.assertEqual(admission_root,alias)
                 binding=dict(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root),mode='wait')
                 if atomic_wait:
-                    binding['waitAdmissionProtocol']=2
+                    binding.update(waitAdmissionProtocol=2,nativeStopFence=1,workerPid=os.getpid())
                 original=call('create',binding)
                 self.assertEqual(original['phase'],'installer-waiting')
                 def control(action):
@@ -335,7 +335,9 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                     self.assertEqual(busy['activeCount'],1)
                     self.assertFalse(busy['admissionClosed'])
                 else:
-                    queued=control('fixture-input'); self.assertTrue(queued['queued'])
+                    self.assertFalse(call('wait-probe')['installerCutover']['admissionClosed'])
+                    self.assertIsNone(child.poll())
+                    return
                 settled=installer.wait_for_current_turns(lambda:call('wait-probe'),'same-install',initial['process'],
                     record=states.append,delay=lambda _:control('fixture-complete'),claim=close if atomic_wait else None)
                 self.assertEqual([s['activeCount'] for s in states],[1,0,0] if atomic_wait else [1,0])
@@ -344,9 +346,10 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                 if atomic_wait:
                     self.assertEqual(close()['installerCutover']['revision'],settled['revision'])
                     self.assertTrue(control('fixture-input')['queued'])
-                else:
-                    call('wait-complete',dict(state=settled,process=initial['process']))
-                stopped=installer.stop_selected(root); child.wait(timeout=10)
+                def observe_retirement():
+                    self.assertEqual(call("native-stop-begin")["phase"], "installer-retiring")
+                    self.assertTrue(call("wait-probe")["installerCutover"]["admissionClosed"])
+                stopped=installer.stop_selected(root,before_effect=observe_retirement); child.wait(timeout=10)
                 self.assertIn(child.pid,[p['pid'] for p in stopped])
                 self.assertEqual((root/'data/history-marker').read_text(encoding='utf-8'),'retained history and input')
             finally:
@@ -354,6 +357,21 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                 child.stdout.close(); child.stderr.close()
 
     @unittest.skipUnless(shutil.which('node'), 'Windows junction fixture')
+    def test_wait_rechecks_after_timeout_without_forcing_a_stop(self):
+        process = dict(pid=101, instanceId="old", releaseId="previous")
+        def health(closed):
+            return dict(live=True, ready=True, process=process, installerCutover=dict(
+                protocol=1, waitAdmissionProtocol=2, operationId="same", mode="wait",
+                admissionClosed=closed, activeCount=0, unknownCount=0, pendingAdmission=False))
+        probe = Mock(side_effect=[None, health(False), health(True)])
+        claim = Mock(return_value=None)
+        delay = Mock()
+        settled = installer.wait_for_current_turns(probe, "same", process, claim=claim, delay=delay)
+        self.assertTrue(settled["admissionClosed"])
+        self.assertEqual(probe.call_count, 3)
+        claim.assert_called_once_with()
+        self.assertEqual(delay.call_count, 2)
+
     def test_previous_runtime_launch_and_admission_use_their_own_lexical_roots(self):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp); root=base/'hub'; foreign=base/'foreign'
@@ -1027,6 +1045,39 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
             self.assertEqual(json.loads(output.read_text())["hub"], [])
             self.assertTrue(proof["outsideAllJobs"])
 
+    def test_worker_without_logon_environment_protects_backup_with_its_native_account(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            backup = root / "backup"
+            backup.mkdir()
+            module = (SOURCE.parents[1] / "src/infrastructure/filesystem/runtime-security.mjs").as_uri()
+            node_script = (
+                f"import {{protectRuntimeDirectory,hasRuntimeDirectoryProtection}} from {json.dumps(module)};"
+                "await protectRuntimeDirectory(process.argv[1]);"
+                "if(!await hasRuntimeDirectoryProtection(process.argv[1]))throw Error('Backup ACL did not bind the account');"
+            )
+            script = root / "verify_worker.py"
+            script.write_text(
+                "import runpy, os, subprocess, sys\n"
+                "assert not any(os.environ.get(key) for key in ('USERNAME', 'USERDOMAIN', 'USER'))\n"
+                f"installer = runpy.run_path({str(SOURCE)!r})\n"
+                "env = installer['clean_installer_environment']()\n"
+                f"subprocess.run([{shutil.which('node')!r}, '--input-type=module', '-e', {node_script!r}, {str(backup)!r}], env=env, check=True)\n"
+                f"open({str(root/'verified')!r}, 'w').close()\n",
+                encoding="utf-8",
+            )
+            environment = {key: value for key, value in installer.clean_installer_environment().items()
+                           if key.upper() not in ("USERNAME", "USERDOMAIN", "USER")}
+            proof = installer.independent_worker([sys.executable, str(script)], root, environment)
+            c, _, k = installer.native_api()
+            handle = k.OpenProcess(0x1000 | 0x100000, False, proof["pid"])
+            if handle:
+                try:
+                    self.assertEqual(k.WaitForSingleObject(handle, 20000), 0)
+                finally:
+                    k.CloseHandle(handle)
+            self.assertTrue((root / "verified").is_file())
+
     def test_real_kill_job_caller_exit_does_not_kill_verified_worker(self):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp); output=base/'proof.json'; finish=base/'finish'
@@ -1203,7 +1254,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                                 protocol=1, waitAdmissionProtocol=2, operationId="same-original", mode="wait",
                                 admissionClosed=True, activeCount=0, unknownCount=0, pendingAdmission=False),
                                 process=process),
-                            "wait-complete": {},
+                            "force-begin": {},
+                            "native-stop-begin": {},
                             "wait-failed": {},
                             "wait-wake": {},
                             "unknown": {},
@@ -1249,18 +1301,28 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         mocks.enter_context(patch.object(installer, "process_birth", return_value=host["created"]))
                         mocks.enter_context(patch.object(installer, "process_identity",
                             return_value=dict(created=host["created"], image=image)))
+                    if mode == "wait" and not atomic_wait:
+                        with self.assertRaisesRegex(RuntimeError, "cannot confirm wait-current mode"):
+                            installer.autonomous_worker(request)
+                        stop.assert_not_called()
+                        launch.assert_not_called()
+                        self.assertEqual(calls, ["previous", "package-preflight", "wait-probe"])
+                        self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
+                        continue
                     with self.assertRaisesRegex(installer.RetirementScopeChanged, "Host changed"):
                         installer.autonomous_worker(request)
                     stop.assert_called_once()
                     self.assertEqual(stop.call_args.kwargs["expected_host"], host)
                     launch.assert_not_called()
                     self.assertEqual(terminate.call_count, int(change_after_attempt))
-                prefix = ["previous","package-preflight","create","codex-preflight"] if mode == "force" else [
-                    "previous","package-preflight","wait-probe","create","codex-preflight","wait-probe",
-                    "wait-close" if atomic_wait else "wait-complete",
-                ]
+                prefix = ["previous", "package-preflight"]
+                if mode == "force":
+                    prefix += ["create", "codex-preflight", "force-begin"]
+                else:
+                    prefix += ["wait-probe", "create", "codex-preflight", "wait-probe", "wait-close"]
                 pre_stop_refusal = atomic_wait and not change_after_attempt
-                self.assertEqual(calls, prefix + (["wait-failed", "wait-wake"] if pre_stop_refusal else ["unknown"]))
+                if change_after_attempt: prefix.append("native-stop-begin")
+                self.assertEqual(calls, prefix + (["wait-failed", "wait-wake"] if pre_stop_refusal else ["unknown", "wait-wake"]))
                 self.assertEqual(installer._read_record(cache/"failure.json")["effectsAdmitted"], not pre_stop_refusal)
                 samples = [json.loads(line) for line in (cache/"stop-timing.jsonl").read_text(encoding="utf-8").splitlines()]
                 retirement = [sample for sample in samples if sample["stage"] == "stop-selected"]
@@ -1291,7 +1353,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     raise subprocess.CalledProcessError(1, args)
                 replies = {
                     "previous": dict(releaseId="old", manifestSha256="a"*64),
-                    "package-preflight": {}, "codex-preflight": dict(status="eligible"), "backup": {}, "unknown": {},
+                    "package-preflight": {}, "codex-preflight": dict(status="eligible"), "force-begin": {},
+                    "backup": {}, "apply-begin": {}, "unknown": {}, "wait-wake": {},
                 }
                 response = (dict(metadata=dict(autonomousInstaller=installer._read_record(Path(args[6]))))
                             if action == "create" else replies[action])
@@ -1312,7 +1375,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 with self.assertRaises(subprocess.CalledProcessError):
                     installer.autonomous_worker(request)
                 launch.assert_not_called()
-            self.assertEqual(actions, ["previous", "package-preflight", "create", "codex-preflight", "backup", "package-install", "unknown"])
+            self.assertEqual(actions, ["previous", "package-preflight", "create", "codex-preflight", "force-begin",
+                                       "backup", "apply-begin", "package-install", "unknown", "wait-wake"])
             self.assertIn("Previous runtime lexical launch root could not be verified",
                           (cache/"worker.log").read_text(encoding="utf-8"))
 
@@ -1419,8 +1483,10 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     return run(args, **options)
 
                 with ExitStack() as mocks:
+                    previous_processes = [dict(pid=101), dict(pid=102)]
                     for name, result in (("extract_verified", dict(releaseId="target")),
                                          ("verified_worker_scope", dict(pid=os.getpid())),
+                                         ("ready_process_proof", (previous_processes, (root, root))),
                                          ("read_update_original", None)):
                         mocks.enter_context(patch.object(installer, name, return_value=result))
                     mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=real_owner))
@@ -1440,6 +1506,74 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                                   (cache/"owner-package-preflight.stderr").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("node"), "Node process fixture")
+    def test_lost_force_begin_ack_does_not_hold_message_admission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            runtime = base / "hub"
+            (runtime / "data").mkdir(parents=True)
+            cache = base / "cache"
+            package = cache / "verified"
+            package.mkdir(parents=True)
+            (package / "package-manifest.json").touch()
+            real_run = subprocess.run
+            real_run(["node", "-e", "require('fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
+                      str(SOURCE.parents[1]), str(package / "runtime")], check=True, capture_output=True)
+            archive = base / "archive.zip"
+            archive.touch()
+            request = cache / "request.json"
+            installer._write_record(request, dict(
+                runtimeRoot=str(runtime), runtimeIdentity=installer._directory_identity(runtime),
+                archive=str(archive), operationId="force-lost-begin-ack", mode="force",
+                installerSha256="a" * 64, sha256="b" * 64))
+            host = dict(pid=101, created="100", image=str(runtime / "AgentHub.RuntimeHost.exe"))
+            node = dict(pid=102, created="120", image="node.exe")
+            actions = []
+
+            def observe(args, **kwargs):
+                if args[1] == "-e":
+                    return real_run(args, **kwargs)
+                action = args[5]
+                actions.append(action)
+                if action in ("previous", "package-preflight"):
+                    return subprocess.CompletedProcess(args, 0, json.dumps(dict(releaseId="old", manifestSha256="a" * 64)), "")
+                if action == "codex-preflight":
+                    return subprocess.CompletedProcess(args, 0, '{"status":"eligible"}', "")
+                result = real_run(args, **kwargs)
+                if action == "force-begin":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["phase"], "installer-stopping")
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return result
+
+            with ExitStack() as mocks:
+                mocks.enter_context(patch.object(installer, "verified_worker_scope",
+                                               return_value=dict(pid=os.getpid(), outsideAllJobs=True)))
+                mocks.enter_context(patch.object(installer, "ready_process_proof",
+                                               return_value=([host, node], (runtime, runtime))))
+                mocks.enter_context(patch.object(installer, "extract_verified", return_value=dict(releaseId="new")))
+                stop = mocks.enter_context(patch.object(installer, "stop_selected"))
+                mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=observe))
+                with self.assertRaises((ValueError, RuntimeError)):
+                    installer.autonomous_worker(request)
+                stop.assert_not_called()
+
+            owner = cache / "installer-owner.mjs"
+            read = real_run(["node", str(owner), str(package), str(runtime), "force-lost-begin-ack", "read"],
+                            check=True, capture_output=True, encoding="utf-8")
+            receipt = json.loads(read.stdout)
+            gate_module = (SOURCE.parents[1] / "src/application/installer-cutover.mjs").as_uri()
+            gate = real_run(["node", "--input-type=module", "-e",
+                             f"import{{installerAdmissionClosed}}from {json.dumps(gate_module)};"
+                             "console.log(installerAdmissionClosed(JSON.parse(process.argv[1])));", read.stdout],
+                            check=True, capture_output=True, encoding="utf-8")
+            closed = json.loads(gate.stdout)
+            self.assertEqual(receipt["phase"], "installer-force-refused-before-stop")
+            self.assertEqual(receipt["status"], "failed")
+            self.assertEqual(actions[-2:], ["force-begin-refused", "wait-wake"])
+            self.assertFalse(installer._read_record(cache / "failure.json")["effectsAdmitted"])
+            self.assertFalse(closed, "A worker that exited before calling native stop cannot hold message admission")
+
+
     def test_rejected_codex_signature_preflight_records_terminal_refusal_without_stop(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

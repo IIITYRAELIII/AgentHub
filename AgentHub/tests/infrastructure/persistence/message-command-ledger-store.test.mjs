@@ -20,6 +20,35 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+test("steer reservation can refine a provisional lane only within the known binding", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-steer-provisional-"));
+  const store = new MessageCommandLedgerStore({ dataDir });
+  t.after(async () => { store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const { item, receipt } = messageCommandFixture({});
+  item.streamId = "original-stream";
+  item.projectRoot = dataDir;
+  item.threadId = null;
+  const original = store.accept({ item, receipt, destination: "queued" }).record;
+  assert.equal(original.occupancyBinding, "provisional");
+  const bound = { ...item, threadId: "bound-thread", manualAction: "steer" };
+  for (const binding of [
+    { streamId: "foreign-stream" },
+    { streamId: null },
+    { provider: "claude" },
+    { projectRoot: path.join(dataDir, "foreign") },
+  ]) {
+    assert.throws(() => store.reserveSteer({ ...bound, ...binding }), { code: "ERR_DEFERRED_STEER_CONFLICT" });
+    assert.deepEqual(store.get(item.clientUserMessageId), original);
+  }
+  assert.equal(store.reserveSteer(bound), true);
+  const record = store.get(item.clientUserMessageId);
+  assert.equal(record.occupancyBinding, "exact");
+  assert.equal(record.item.streamId, "original-stream");
+  assert.equal(record.item.threadId, "bound-thread");
+  assert.equal(record.item.manualAction, "steer");
+  assert.equal(record.revision, original.revision + 1);
+});
+
 test("snapshot writes project active commands and compact terminal tombstone references", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub583-ledger-snapshot-"));
   const store = new MessageCommandLedgerStore({ dataDir, terminalHotLimit: 0, terminalArchiveLimit: 0 });

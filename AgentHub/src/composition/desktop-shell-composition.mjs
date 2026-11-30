@@ -11,7 +11,7 @@ import { retryAgentHubStartup } from "../application/agent-hub-startup-coordinat
 import { StreamMessagePinService } from "../application/stream-message-pin-service.mjs";
 import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-directory-picker-service.mjs";
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
-  installerCutoverSnapshot, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
+  installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 import { readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 
@@ -518,22 +518,26 @@ export function createDesktopShellComposition({
 
   const desktopActions = desktopCommands.desktopSnapshotActions;
   const readInstallerOperation = () => installerCutoverOperation(maintenanceOperations, config.dataDir);
-  const runtimeHealth = () => ({
-    ...agentHubRuntimeHealth.snapshot(),
-    installerCutover: installerCutoverSnapshot({
-      operation: readInstallerOperation(),
-      runs: taskRuns.values().filter(taskRunIsActive),
-      pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
-      maintenanceCount: streamMaintenance.activeCount(),
-    }),
-    ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
-      ? { packageHandoff: { protocol: 1 } } : {}),
-    process: {
-      pid: process.pid,
-      instanceId: String(server.instanceId ?? ""),
-      releaseId: String(server.releaseId ?? ""),
-    },
-  });
+  const runtimeHealth = () => {
+    const health = agentHubRuntimeHealth.snapshot();
+    return {
+      ...health,
+      installerCutover: installerCutoverSnapshot({
+        operation: readInstallerOperation(),
+        runtimeReady: health.ready && !hostState.stopping,
+        runs: taskRuns.values().filter(taskRunIsActive),
+        pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
+        maintenanceCount: streamMaintenance.activeCount(),
+      }),
+      ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
+        ? { packageHandoff: { protocol: 1 } } : {}),
+      process: {
+        pid: process.pid,
+        instanceId: String(server.instanceId ?? ""),
+        releaseId: String(server.releaseId ?? ""),
+      },
+    };
+  };
   const desktopRunRouter = createDesktopRunRouterWiring({
     config,
     constants: { maxDeferredInputs, taskExecutionOwners },
@@ -586,14 +590,18 @@ export function createDesktopShellComposition({
       hasDeferredBacklog: (target) => deferredInputs.hasBacklog(target),
       isMaintenanceActive: (target) => streamContextMaintenance.isActive(target),
       isManagedMaintenanceActive: (target) => streamContextMaintenance.isManagedActive(target),
-      isRuntimeStopping: () => hostState.stopping
-        || installerAdmissionClosed(readInstallerOperation()),
+      isRuntimeStopping: () => {
+        if (hostState.stopping) return true;
+        const operation = readInstallerOperation();
+        return Boolean(operation && installerAdmissionClosed(operation, agentHubRuntimeHealth.snapshot().ready));
+      },
       scheduleDeferred: scheduleQueuedInput,
       setProgressStage: (...args) => taskProgress.setStage(...args),
       noteRunActivity: (...args) => taskProgress.noteActivity(...args),
       scheduleProgressUpdate: (...args) => taskProgress.schedule(...args),
       rekeyDeferredOccupancy: (binding) => runtimeStateStore.rekeyMessageCommandOccupancy(binding),
       persistDeferredCancellation: (item) => runtimeStateStore.cancelDeferredInput(item),
+      reserveDeferredSteer: (item) => runtimeStateStore.reserveDeferredSteer(item),
       findDurableDeferredInput: (identity) => runtimeStateStore.deferredInputForCancellation(identity),
       telegram,
       attachmentPaths: desktopAttachmentPaths,
@@ -644,9 +652,13 @@ export function createDesktopShellComposition({
         store: maintenanceOperations, dataDir: config.dataDir, observe: runtimeHealth,
         isStopping: () => hostState.stopping || !desktopRunCoordinator,
       }, params),
-      wakeRefusedInstallerWait: ({ operationId }) => wakeRefusedInstallerWait({
-        store: maintenanceOperations, dataDir: config.dataDir, wake: wakeDeferredInputs,
-      }, operationId),
+      wakeRefusedInstallerWait: async ({ operationId }) => {
+        const owner = { store: maintenanceOperations, dataDir: config.dataDir };
+        await settlePreApplyInstallerRecovery({
+          ...owner, health: runtimeHealth(), observe: runtimeHealth, operationId,
+        });
+        return wakeRefusedInstallerWait({ ...owner, wake: wakeDeferredInputs }, operationId);
+      },
       retryStartup: retryAgentHubStartup,
       taskHistory: desktopReadSystem.desktopTaskHistory,
       rateLimitHistory: desktopReadSystem.desktopRateLimitHistory,

@@ -136,6 +136,38 @@ export function readPublishedReleaseServiceGeneration({ dataDir, workspaceId, re
   }
 }
 
+const publicationRepositoryKey = value => path.resolve(String(value)).replaceAll("\\", "/").toLowerCase();
+
+// Filter against the archived candidate before consulting live origin.
+export function hasOwnGitPublicationReceipt({ dataDir, repositoryRoot, localMainCommit, publishedRevision, taskIds }) {
+  const file = runtimeDatabasePath(dataDir);
+  if (![localMainCommit, publishedRevision].every(value => /^[a-f0-9]{40}$/u.test(value ?? ""))
+      || !taskIds.length || !existsSync(file)) return false;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    if (db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('release_operations','release_operation_tasks','release_candidate_generations','release_step_receipts')").get().count !== 4) return false;
+    const receipts = db.prepare(`SELECT DISTINCT json_extract(c.value, '$.repositoryRoot') AS candidate_root,
+        json_extract(p.receipt_json, '$.input.target.repositoryRoot') AS target_root
+      FROM release_candidate_generations g
+      JOIN release_step_receipts p ON p.operation_id=g.operation_id AND p.generation=g.generation
+      JOIN json_each(g.generation_json, '$.candidates') c
+      WHERE EXISTS (SELECT 1 FROM release_operation_tasks t WHERE t.operation_id=g.operation_id
+        AND t.task_id IN (${taskIds.map(() => "?").join(",")}))
+      AND p.step_id='publish:' || json_extract(p.receipt_json, '$.input.target.targetId')
+      AND json_extract(p.receipt_json, '$.input.target.kind')='agent-hub-publication'
+      AND json_extract(p.receipt_json, '$.input.candidate')=g.identity_sha256
+      AND json_extract(c.value, '$.manifest.baseProvenance.agreedMainCommit')=?
+      AND json_extract(c.value, '$.manifest.baseProvenance.publishedBaseCommit')=?`)
+      .iterate(...taskIds, localMainCommit, publishedRevision);
+    const root = publicationRepositoryKey(repositoryRoot);
+    for (const { candidate_root: candidate, target_root: target } of receipts) {
+      if (candidate && target && publicationRepositoryKey(candidate) === root
+          && publicationRepositoryKey(target) === root) return true;
+    }
+    return false;
+  } finally { db.close(); }
+}
+
 // Git publication is a narrower fact than successful runtime delivery. Reuse
 // existing immutable generation/receipt authority; never advance publication
 // state, main, an operation, or an installed runtime from this read.
@@ -143,7 +175,7 @@ export function readOwnGitPublicationOrigin({ dataDir, repositoryRoot, localMain
   publishedRevision, originCommit, taskIds = [] } = {}) {
   if (![localMainCommit, publishedRevision, originCommit].every(value => /^[a-f0-9]{40}$/u.test(value ?? ""))
       || !taskIds.length || !existsSync(runtimeDatabasePath(dataDir))) return null;
-  const rootKey = value => path.resolve(String(value)).replaceAll("\\", "/").toLowerCase();
+  const rootKey = publicationRepositoryKey;
   const db = new DatabaseSync(runtimeDatabasePath(dataDir), { readOnly: true });
   try {
     db.exec("BEGIN");

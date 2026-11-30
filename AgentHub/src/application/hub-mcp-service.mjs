@@ -12,7 +12,7 @@ import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskCl
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 import { normalizedInitialNativeTest } from "../domain/task-git-reference.mjs";
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
-import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
+import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
 import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationConflictError, TaskAwaitIntegrationError, TaskWithdrawalDependencyError, TaskWithdrawalBusyError, TaskSquashTransferRejectedError } from "./task-lifecycle-service.mjs";
@@ -49,6 +49,12 @@ function completionError(error) {
   return { name: String(error?.name ?? "Error").slice(0, 100),
     code: /^[A-Z0-9_]{1,64}$/u.test(error?.code ?? "") ? error.code : null,
     message: String(error?.message ?? error ?? "Unknown failure").slice(0, 4000) };
+}
+
+function completionReceiptOwner(receipt, ownerId) {
+  const keys = ["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"];
+  return { identity: { ...Object.fromEntries(keys.map(key => [key, receipt[key]])),
+    actorKind: receipt.actorKind ?? "provider" }, ownerId };
 }
 
 function definiteMcpMutationFailure(error) {
@@ -1182,8 +1188,8 @@ export class HubMcpService {
       if (typeof this.workspaceCatalog.recordMcpOperationCompletionFailure === "function") {
         diagnosticOutcome = "failed";
         const receipt = await this.workspaceCatalog.recordMcpOperationCompletionFailure(started.requestId, {
-          identity: { ...Object.fromEntries(["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
-            .map(key => [key, started[key]])), actorKind: started.actorKind ?? "provider" }, ownerId, diagnostic,
+          ...completionReceiptOwner(started, ownerId), diagnostic,
+          settlement: failure.receiptSettlement ?? null,
         });
         if (["succeeded", "failed"].includes(receipt?.status)) { diagnosticOutcome = "terminal-winner"; return; }
         saved = Boolean(receipt?.taskExecution?.completionFailure);
@@ -3145,11 +3151,19 @@ export class HubMcpService {
           try { return action(); }
           catch (persistenceError) { throw completionPersistenceFailure(persistenceError); }
         };
-        const persist = async action => {
+        const persist = async (action, receiptSettlement = null) => {
           const settlementStartedAt = performance.now();
           let settlementError = null;
           try { return await action(); }
-          catch (persistenceError) { settlementError = persistenceError; throw completionPersistenceFailure(persistenceError); }
+          catch (persistenceError) {
+            settlementError = persistenceError;
+            const wrapped = completionPersistenceFailure(persistenceError);
+            if (toolName === "hub_task_status_update" && receiptSettlement
+                && [5, 6].includes(Number(persistenceError.errcode) & 0xff)) {
+              completionFailure.receiptSettlement = receiptSettlement;
+            }
+            throw wrapped;
+          }
           finally {
             this.#recordFailureTiming(requestId, "task-operation-failure-settlement", settlementStartedAt,
               settlementError ? "failed" : "succeeded", settlementError);
@@ -3196,7 +3210,7 @@ export class HubMcpService {
           await persist(() => this.workspaceCatalog.markMcpOperationUnknown?.(
             requestId,
             new Error(`effect completed but durable receipt failed: ${error.message}`),
-          ));
+          ), "unknown");
           throw new Error(`MCP effect completed but receipt reconciliation is required for request_id ${requestId}`, { cause: error });
         }
         const claimRefusal = toolName === "hub_task_claim"
@@ -3229,7 +3243,14 @@ export class HubMcpService {
           throw error;
         }
         if (definiteMcpMutationFailure(error)) {
-          await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error));
+          const beforeWorkflow = error instanceof TaskLifecycleBeginRejectedError
+            && error.cause instanceof TaskLifecycleBeginContentionError;
+          if (beforeWorkflow) {
+            const owner = completionReceiptOwner(started, admittedExecution?.ownerId);
+            await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error, null, owner), "failed");
+          } else {
+            await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error));
+          }
           throw error;
         }
         const durableLifecycle = ["hub_task_start", "hub_task_reassign"].includes(toolName)
@@ -3247,7 +3268,7 @@ export class HubMcpService {
           await persist(() => this.workspaceCatalog.markMcpOperationUnknown?.(
             requestId,
             new Error(`mutation effect is not authoritatively disproved: ${error.message}`),
-          ));
+          ), "unknown");
         }
         throw error;
       } finally {

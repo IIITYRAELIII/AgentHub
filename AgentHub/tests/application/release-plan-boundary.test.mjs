@@ -77,6 +77,24 @@ test("paired plans preserve every field of the existing separate public plans", 
   }
 });
 
+test("ordinary single-repository Await reads the application Git base only at preparation", async () => {
+  const f = fixture();
+  const original = f.taskGit.releaseBaseEvidence;
+  let baseReads = 0;
+  f.taskGit.releaseBaseEvidence = async input => { baseReads++; return original(input); };
+  f.service.releaseGitWorkspaces.prepareCandidate = async input => {
+    await input.validateBeforeCommit({ deferGitBaseValidation: true });
+    await input.validateBeforeCommit({ final: true, deferGitBaseValidation: true });
+    const prepared = { repositoryRoot: projectRoot, frozenTasks: input.frozenTasks, preReleaseHead: base, tree: base };
+    await input.commitPrepared(prepared, { finalInputsChecked: true });
+    return prepared;
+  };
+  assert.equal((await f.run()).taskIds.length, 20);
+  assert.equal(baseReads, 1);
+  assert.ok(f.counts.reads >= 6);
+  assert.equal(f.counts.commits, 1);
+});
+
 function selectedProof(task, proofTree = base) {
   const value = { kind: "selected-task-composition-v1", taskId: task.id,
     repositoryRoot: projectRoot, taskBaseCommit: base, taskCommit: task.gitReferences[0].resultCommit,

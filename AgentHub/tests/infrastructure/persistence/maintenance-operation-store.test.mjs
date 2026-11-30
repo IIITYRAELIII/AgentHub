@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +23,39 @@ test("cold legacy archive lookup observes absent optional maintenance schema wit
   finally { verify.close(); }
 });
 
+test("receipt metadata filtering only examines the newest exact child", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub471-receipt-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new MaintenanceOperationStore({ dataDir: directory });
+  const owner = "runtime-update-backup", candidateId = "backup";
+  const scope = { kind: "storage-retention", streamId: "agent-hub-runtime",
+    threadId: `${owner}:${createHash("sha256").update(candidateId).digest("hex")}`,
+    createdAt: "2026-11-30T10:00:00.000Z" };
+  const completed = { updateBackupPrune: { complete: true } };
+  store.create({ ...scope, operationId: "older", metadata: completed });
+  store.create({ ...scope, operationId: "receipt-a", metadata: completed });
+  const latest = store.create({ ...scope, operationId: "receipt-b",
+    metadata: { updateBackupPrune: { complete: false } } });
+  store.create({ ...scope, operationId: "receipt-z", streamId: "foreign", metadata: completed });
+  const options = { matchesMetadata: metadata => metadata?.updateBackupPrune?.complete === true };
+  assert.deepEqual(store.latestStorageArtifactReadonly(owner, candidateId), latest);
+  assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+  const writer = new DatabaseSync(path.join(directory, "runtime.sqlite"));
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const write = writer.prepare("UPDATE maintenance_operations SET operation_json=? WHERE operation_id=?");
+    const finished = { ...latest, metadata: completed };
+    write.run(JSON.stringify(finished), latest.operationId);
+    assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+    writer.exec("COMMIT");
+    assert.deepEqual(store.latestStorageArtifactReadonly(owner, candidateId, options), finished);
+    write.run(JSON.stringify({ ...finished, revision: 0 }), latest.operationId);
+    assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+    write.run("{", latest.operationId);
+    assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+  } finally { writer.close(); }
+});
+
 test("backup original discovery pages are read-only under a live SQLite writer reservation", async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub383-originals-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -37,10 +71,70 @@ test("backup original discovery pages are read-only under a live SQLite writer r
     const first = store.listPackageBackupOriginsReadonly({ limit: 1000 });
     assert.equal(first.items.length, 32); assert.equal(first.done, false);
     assert.equal(first.items[0].operationId, "backup-00");
+    const cooperative = store.listPackageBackupOriginsReadonly({ cooperative: true });
+    assert.deepEqual(cooperative.items, first.items.slice(0, 4));
+    assert.equal(cooperative.cursor, "backup-03");
+    assert.equal(cooperative.done, false);
     const last = store.listPackageBackupOriginsReadonly({ after: first.cursor });
     assert.equal(last.items.length, 3); assert.equal(last.done, true);
     assert.equal(store.latestStorageArtifactReadonly("runtime-update-backup", "backup-00"), null);
   } finally { writer.exec("ROLLBACK"); writer.close(); }
+  const legacy = new DatabaseSync(path.join(directory, "runtime.sqlite"));
+  try { legacy.exec("DROP INDEX maintenance_operations_backup_origin_idx"); }
+  finally { legacy.close(); }
+  assert.deepEqual(store.listPackageBackupOriginsReadonly({ cooperative: true }),
+    store.listPackageBackupOriginsReadonly());
+});
+
+test("indexed backup discovery preserves legacy cursor, invalid rows and installer evidence", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub471-indexed-discovery-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "runtime.sqlite");
+  const store = new MaintenanceOperationStore({ dataDir: directory });
+  const runtime = { streamId: "agent-hub-runtime", threadId: "agent-hub-runtime" };
+  for (const [operationId, kind, metadata] of [
+    ["backup-a", "restart", { packageBackup: {} }],
+    ["backup-b", "restart", { autonomousInstaller: {} }],
+    ["backup-invalid", "restart", {}],
+    ["backup-excluded", "restart", {}],
+    ["evidence-a", "storage-retention", { installerStorageEvidence: { result: "sample" } }],
+    ["evidence-invalid", "storage-retention", {}],
+  ]) {
+    store.create({ ...runtime, operationId, kind, metadata });
+  }
+  store.create({ operationId: "evidence-foreign", kind: "storage-retention",
+    streamId: "other", threadId: "other", metadata: { installerStorageEvidence: {} } });
+  const indexes = ["maintenance_operations_backup_origin_idx", "maintenance_operations_installer_evidence_idx"];
+  const schemaIndexes = () => {
+    const reader = new DatabaseSync(file, { readOnly: true });
+    try {
+      const names = reader.prepare("SELECT name FROM sqlite_schema WHERE type='index'").all();
+      return names.map(({ name }) => name).filter((name) => indexes.includes(name)).sort();
+    } finally { reader.close(); }
+  };
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`DROP INDEX ${indexes[0]}; DROP INDEX ${indexes[1]};`);
+    writer.prepare("UPDATE maintenance_operations SET operation_json = ? WHERE operation_id LIKE '%-invalid'").run("{");
+  } finally { writer.close(); }
+  const reopened = new MaintenanceOperationStore({ dataDir: directory });
+  const read = () => ({
+    first: reopened.listPackageBackupOriginsReadonly({ limit: 2 }),
+    last: reopened.listPackageBackupOriginsReadonly({ after: "backup-b", limit: 2 }),
+    evidence: reopened.listInstallerStorageEvidenceReadonly(),
+  });
+  const legacy = read();
+  assert.deepEqual(schemaIndexes(), [], "read-only discovery never migrates the legacy database");
+  assert.deepEqual(legacy.first.items.map(({ operationId }) => operationId), ["backup-a", "backup-b"]);
+  assert.equal(legacy.first.cursor, "backup-b");
+  assert.equal(legacy.first.done, false);
+  assert.deepEqual(legacy.last.items, [{ operationId: "backup-invalid", invalid: true }]);
+  assert.equal(legacy.last.cursor, "backup-invalid");
+  assert.equal(legacy.last.done, true);
+  assert.deepEqual(legacy.evidence.items.map(({ operationId }) => operationId), ["evidence-a"]);
+  reopened.create({ ...runtime, operationId: "backup-excluded", kind: "restart" });
+  assert.deepEqual(schemaIndexes(), indexes);
+  assert.deepEqual(read(), legacy);
 });
 
 test("exact provider-turn reads retain dedicated identity across restart and concurrent WAL writes", async (t) => {

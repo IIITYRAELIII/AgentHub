@@ -14,6 +14,9 @@ const TASK_CHECKLIST_REQUEST_ID_MAX_LENGTH = 200;
 const LEGACY_TASK_CHECKLIST_EVENT_ID_PREFIX = "task-checklist:";
 const TASK_CHECKLIST_EVENT_ID_PREFIX = "task-checklist-v2:";
 const TASK_CHECKLIST_PROJECTION_BATCH_SIZE = 250;
+// SQLite trim needs the same characters as String.trim() for legacy titles.
+export const TASK_TITLE_WHITESPACE = "\t\n\v\f\r \u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+  + "\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
 const TASK_CHECKLIST_LINKED_ACTIONS = Object.freeze([
   "none", "awaiting_implementation", "done", "done_and_close",
 ]);
@@ -281,8 +284,9 @@ export function taskChecklistProjectionMap(database, taskIds) {
     const placeholders = batch.map(() => "?").join(", ");
     rows.push(...database.prepare(`
       SELECT item.*, linked.id AS linked_id, linked.task_number AS linked_task_number,
-        linked.raw_text AS linked_raw_text, linked.title AS linked_title,
-        linked.corrected_text AS linked_corrected_text, linked.status AS linked_status,
+        CASE WHEN COALESCE(trim(linked.title, ?), '') = ''
+          THEN COALESCE(linked.corrected_text, linked.raw_text) END AS linked_raw_text,
+        linked.title AS linked_title, linked.status AS linked_status,
         linked.workflow_status AS linked_workflow_status,
         linked.workspace_id AS linked_workspace_id, linked.stream_id AS linked_stream_id,
         CAST(linked.row_revision AS TEXT) AS linked_exact_row_revision
@@ -290,17 +294,18 @@ export function taskChecklistProjectionMap(database, taskIds) {
       LEFT JOIN hub_board_tasks AS linked ON linked.id = COALESCE(item.linked_task_id, item.release_task_id)
       WHERE item.task_id IN (${placeholders})
       ORDER BY item.task_id, item.position, item.created_at_ms, item.id
-    `).all(...batch));
+    `).all(TASK_TITLE_WHITESPACE, ...batch));
     parents.push(...database.prepare(`
       SELECT item.linked_task_id AS child_id, item.id AS item_id, item.text AS item_text,
-        parent.id, parent.task_number, parent.raw_text, parent.title,
-        parent.corrected_text, parent.status, parent.workflow_status,
+        parent.id, parent.task_number, parent.title, parent.status, parent.workflow_status,
+        CASE WHEN COALESCE(trim(parent.title, ?), '') = ''
+          THEN COALESCE(parent.corrected_text, parent.raw_text) END AS raw_text,
         parent.workspace_id, parent.stream_id
       FROM hub_task_checklist_items AS item
       JOIN hub_board_tasks AS parent ON parent.id = item.task_id
       WHERE item.linked_task_id IN (${placeholders})
       ORDER BY item.linked_task_id, item.created_at_ms, item.id
-    `).all(...batch));
+    `).all(TASK_TITLE_WHITESPACE, ...batch));
   }
   for (const row of rows) {
     const linkedTask = row.linked_id ? taskSummary({
@@ -308,7 +313,6 @@ export function taskChecklistProjectionMap(database, taskIds) {
       task_number: row.linked_task_number,
       raw_text: row.linked_raw_text,
       title: row.linked_title,
-      corrected_text: row.linked_corrected_text,
       status: row.linked_status,
       workflow_status: row.linked_workflow_status,
       workspace_id: row.linked_workspace_id,

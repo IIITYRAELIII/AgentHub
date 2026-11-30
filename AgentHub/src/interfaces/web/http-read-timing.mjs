@@ -59,7 +59,14 @@ export function createHttpReadTiming({ commandId, route, response, record,
       write = { metadata, started: now(), at: clock() };
       emit("http-response-write", "started", write.at, metadata);
     },
-    start(stage) {
+    sqliteMutation(stage) {
+      const at = clock();
+      return ({ queueWaitMs, executionMs, persistenceMs, contentionWaitMs, attempts, outcome }) => {
+        emit(stage, outcome === "ok" ? "succeeded" : "failed", at,
+          { queueWaitMs, executionMs, persistenceMs, contentionWaitMs, attempts }, queueWaitMs + executionMs);
+      };
+    },
+    start(stage, { synchronous = false } = {}) {
       const before = readCounters(), at = clock();
       emit(stage, "started", at, {});
       let finished = false;
@@ -67,7 +74,7 @@ export function createHttpReadTiming({ commandId, route, response, record,
         if (finished) return;
         finished = true;
         const metrics = cost(before);
-        emit(stage, outcome, at, { ...metrics, synchronous: false }, metrics.elapsedMs);
+        emit(stage, outcome, at, { ...metrics, synchronous }, metrics.elapsedMs);
       };
     },
     sync(stage, operation) {
