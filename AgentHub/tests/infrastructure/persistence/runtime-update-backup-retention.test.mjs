@@ -78,6 +78,25 @@ test("backup inventory lets a foreground callback run between indexed pages", as
   assert.equal(await f.count(), 6);
 });
 
+test("backup inventory protects each original that names the same directory", async (t) => {
+  const f = await fixture(t);
+  const original = f.store.getReadonly("update-0");
+  const operationId = "update-0-alias";
+  const binding = { ...original.metadata.packageHandoff.binding, operationId };
+  const alias = f.store.create({ operationId, kind: "restart", streamId: original.streamId, threadId: original.threadId,
+    status: "running", createdAt: original.createdAt, metadata: {
+      packageHandoff: { ...original.metadata.packageHandoff, binding, sha256: digest(binding) },
+      packageBackup: original.metadata.packageBackup
+    } });
+  f.store.settle(alias.operationId, { succeeded: true });
+  const { owner } = await f.make();
+  const page = await owner.list({ limit: 8 });
+  assert.equal(owner.status().knownBackups, 7);
+  assert.equal(owner.status().protected, 2);
+  assert.deepEqual(page.items.map(item => item.id), ["update-1", "update-2"]);
+  assert.equal(await f.count(), 6);
+});
+
 test("ordinary after-ready storage owner automatically retires six confirmed update backups to five across scratch roots", async t => {
   const f = await fixture(t), originals = Array.from({ length: 6 }, (_, i) => f.store.getReadonly(`update-${i}`));
   const service = f.composition();
