@@ -3,6 +3,7 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import path from "node:path";
 import { packageFile } from "../filesystem/runtime-package-target.mjs";
+import { acknowledgeScopedBackupDeletionFault } from "../filesystem/sealed-runtime-executor.mjs";
 import { deleteVerifiedWindowsEntry } from "./windows-delete-verified-entry.mjs";
 import { installerStorageDigest, installerStorageDisposed, installerWorkerRetired, sealAutonomousInstallerStorage,
   installerCustodyCurrent, installerPhysicalRuntimeRoot } from "./autonomous-installer-storage.mjs";
@@ -392,7 +393,7 @@ export class RuntimeUpdateBackupRetention {
       progress.intent = { next: progress.next }; this.#save(operationId, progress);
       await this.beforeDelete?.(target);
       await checkParents(target);
-      await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) });
+      await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId });
       bytes += target.directory ? 0 : Number(target.size); used++;
       progress.logicalBytes = (progress.logicalBytes ?? 0) + (target.directory ? 0 : Number(target.size));
       progress.next++; progress.intent = null; this.#save(operationId, progress);
@@ -411,9 +412,11 @@ export class RuntimeUpdateBackupRetention {
     const started = performance.now();
     let result;
     try { result = await this.#effect(input, reconcile); return result; }
-    catch {
+    catch (error) {
       this.#last = { ...this.#last, state: "failed", reason: "backup-delete-unconfirmed", limitMet: false };
-      result = { status: "unknown", reason: "backup-delete-unconfirmed" }; return result;
+      result = { status: "unknown", reason: "backup-delete-unconfirmed" };
+      acknowledgeScopedBackupDeletionFault(input.operationId, error);
+      return result;
     } finally {
       this.#last.elapsedMs = performance.now() - started;
       try {
