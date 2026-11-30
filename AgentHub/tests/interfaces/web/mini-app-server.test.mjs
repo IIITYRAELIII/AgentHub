@@ -319,7 +319,7 @@ test("JSON compression is bounded, abort-safe, and preserves the raw fallback", 
   const callbacks = [];
   const json = createJsonResponder({
     maxConcurrentCompressions: 2,
-    compress: (_body, callback) => callbacks.push(callback),
+    compress: (_body, _options, callback) => callbacks.push(callback),
   });
   const response = () => ({
     headers: null,

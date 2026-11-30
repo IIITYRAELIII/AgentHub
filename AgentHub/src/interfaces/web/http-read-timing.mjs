@@ -66,7 +66,7 @@ export function createHttpReadTiming({ commandId, route, response, record,
           { queueWaitMs, executionMs, persistenceMs, contentionWaitMs, attempts }, queueWaitMs + executionMs);
       };
     },
-    start(stage) {
+    start(stage, { synchronous = false } = {}) {
       const before = readCounters(), at = clock();
       emit(stage, "started", at, {});
       let finished = false;
@@ -74,7 +74,7 @@ export function createHttpReadTiming({ commandId, route, response, record,
         if (finished) return;
         finished = true;
         const metrics = cost(before);
-        emit(stage, outcome, at, { ...metrics, synchronous: false }, metrics.elapsedMs);
+        emit(stage, outcome, at, { ...metrics, synchronous }, metrics.elapsedMs);
       };
     },
     sync(stage, operation) {

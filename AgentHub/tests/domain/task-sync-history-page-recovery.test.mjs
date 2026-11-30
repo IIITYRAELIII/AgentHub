@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
 
@@ -258,6 +260,7 @@ test("repairing multiple positions in a page rebuilds the Thread summary once", 
     const page = await f.store.readHistoryPage([task], { ...options, timing: {
       sync(stage, operation) { phases.push(stage); return operation(); },
       measure(_stage, operation) { return operation(); },
+      start(stage) { phases.push(stage); return () => { throw new Error("unavailable trace sink"); }; },
     } });
     assert.deepEqual(page.items.map(({ turn }) => [turn.id, turn.userMessageAuthority ?? null]), [
       ["repair-a", "terminal-ledger"], ["repair-b", "terminal-ledger"], ["repair-no-proof", null],
@@ -273,9 +276,68 @@ test("repairing multiple positions in a page rebuilds the Thread summary once", 
       .map(result => result.turnId).sort(), ["repair-a", "repair-b"]);
     assert.deepEqual(phases.filter(stage => stage.startsWith("history-terminal-repair-")), [
       "history-terminal-repair-rows", "history-terminal-repair-search", "history-terminal-repair-order",
+      "history-terminal-repair-commit",
     ]);
     await f.reopen();
     assert.deepEqual(f.store.historyPage([task], options), page);
+  } finally {
+    observer.close();
+  }
+});
+
+test("history repair reports synchronous COMMIT on both failure and success", async (t) => {
+  const turn = legacyTurn("commit-timing");
+  const f = await fixture(t, [[task, [turn]]], [{
+    turnId: turn.id,
+    users: [{ role: "user", clientUserMessageId: "commit-command", text: "commitproof" }],
+  }]);
+  const observer = new DatabaseSync(f.options.databaseFile);
+  const options = { ...CHAT_HISTORY_VISIBILITY, limit: 1 };
+  const before = f.store.historyPage([task], options);
+  const spans = [];
+  const commitStage = "history-terminal-repair-commit";
+  const timingFor = (commandId, failTrace = false) => createHttpReadTiming({
+    commandId, route: "task-history",
+    response: Object.assign(new EventEmitter(), { setHeader() {} }),
+    record(span) {
+      spans.push(span);
+      if (failTrace && span.stage === commitStage) throw new Error("unavailable trace sink");
+    },
+  });
+
+  try {
+    observer.exec(`
+      CREATE TABLE repair_commit_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE repair_commit_child (
+        id INTEGER REFERENCES repair_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+      );
+      CREATE TRIGGER reject_repair_commit AFTER INSERT ON task_message_search_documents
+      WHEN NEW.message_text = 'commitproof'
+      BEGIN INSERT INTO repair_commit_child VALUES (1); END;
+    `);
+    await assert.rejects(
+      f.store.readHistoryPage([task], { ...options, timing: timingFor("commit-failure") }),
+      /FOREIGN KEY constraint failed/,
+    );
+    assert.deepEqual(f.store.historyPage([task], options), before);
+    assert.equal(f.store.searchMessages({ references: [task], query: "commitproof" }).total, 0);
+    assert.equal(observer.prepare("SELECT COUNT(*) AS count FROM repair_commit_child").get().count, 0);
+
+    observer.exec("DROP TRIGGER reject_repair_commit");
+    const after = await f.store.readHistoryPage([task], { ...options, timing: timingFor("commit-retry", true) });
+    assert.equal(after.items[0].turn.userMessageAuthority, "terminal-ledger");
+    await f.reopen();
+    assert.deepEqual(f.store.historyPage([task], options), after);
+
+    const commits = spans.filter(span => span.stage === commitStage && span.outcome !== "started");
+    assert.deepEqual(commits.map(span => [span.commandId, span.outcome, span.metadata.synchronous]), [
+      ["commit-failure", "failed", true],
+      ["commit-retry", "succeeded", true],
+    ]);
+    for (const commit of commits) {
+      const boundary = spans.find(span => span.stage === "http-read" && span.commandId === commit.commandId);
+      assert.equal(commit.metadata.operationSpanId, boundary.metadata.operationSpanId);
+    }
   } finally {
     observer.close();
   }
