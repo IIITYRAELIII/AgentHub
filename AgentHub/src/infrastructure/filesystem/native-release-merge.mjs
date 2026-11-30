@@ -159,7 +159,7 @@ function matchesMetadata(file, names) {
 
 export function nativeIntegrationRecordFile(dataDir, taskId, repoRoot, operationId) {
   const operation = String(operationId ?? "").trim();
-  if (!operation) throw new Error("Native Test requires its original lifecycle operation id");
+  if (!operation) throw new Error("Native Integrate requires its original lifecycle operation id");
   return path.join(dataDir, "task-native-integrations", normalizedTaskId(taskId),
     taskRepositoryKey(repoRoot), `${createHash("sha256").update(operation).digest("hex")}.json`);
 }
@@ -189,13 +189,13 @@ async function returnedTestPublishedParent({ git, dataDir, prior, side, publishe
   if (!matchesReceipt()) return false;
   evidence?.push(async () => {
     if (await readFile(file, "utf8") !== bytes || !matchesReceipt()) {
-      throw failure("Original absorbed Test evidence changed");
+      throw failure("Original absorbed Integrate evidence changed");
     }
   });
   return true;
 }
 
-// Historical Test receipts can authorize inherited release metadata. Ordinary
+// Historical Integrate receipts can authorize inherited release metadata. Ordinary
 // merge parents have no such receipt and stay on the exact-commit path.
 async function legacyPublishedMetadataBases({ git, task, taskBase, baseCommit, authority, contains, evidence }) {
   const published = authority?.publishedHistoryBase;
@@ -241,7 +241,7 @@ async function testedPublication({ git, task, taskBase, projectRoot, authority, 
     try { return store.committedNativeTestsForResult({ ...task, projectRoot, operationId }); }
     finally { store.close(); }
   };
-  // A repeated Test may reuse dev without writing a journal. A recovered
+  // A repeated Integrate may reuse dev without writing a journal. A recovered
   // original keeps its own journal even when it also reports already integrated.
   for (const test of readTests(null)) {
     const file = nativeIntegrationRecordFile(authority.dataDir, task.taskId, projectRoot, test.operationId);
@@ -264,7 +264,7 @@ async function testedPublication({ git, task, taskBase, projectRoot, authority, 
         || await git(["rev-parse", `${metadata.commit}^{tree}`]) !== metadata.tree) continue;
     evidence?.push(async () => {
       if (await readFile(file, "utf8") !== bytes || readTests(test.operationId)[0]?.devCommit !== test.devCommit) {
-        throw failure("Original Test publication evidence changed");
+        throw failure("Original Integrate publication evidence changed");
       }
     });
     return metadata.commit;
@@ -291,7 +291,7 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
         || !await contains(taskBase, task.resultCommit)) {
       throw failure(`Task ${task.taskId} requires a main-based result or explicit historical migration`);
     }
-    // Test and PreRelease integrate the entire selected commit. Task-to-Task
+    // Integrate and PreRelease integrate the entire selected commit. Task-to-Task
     // merges use regular Git parents and carry no separate workflow receipt.
     const adopted = (historyAuthority?.adoptions ?? []).filter(a => a.taskId === task.taskId
       && a.resultCommit === task.resultCommit);
@@ -660,7 +660,7 @@ async function retainsConflictCleanContext(git, automaticTree, target, file, bef
 }
 
 async function publishedTaskReplayBase({ git, baseCommit, tasks, identity }) {
-  // TaskGit seals this repository publication in the original Test intent and
+  // TaskGit seals this repository publication in the original Integrate intent and
   // revalidates it through its existing source/origin/CAS fences. It is not a
   // new Task base or authority inferred from dev, a remote ref or merge output.
   const publication = identity.policy === "native-dev-merge-v1"
@@ -675,9 +675,9 @@ async function publishedTaskReplayBase({ git, baseCommit, tasks, identity }) {
       || identity.nativeHistoryAuthority.sourcePublication
         && identity.nativeHistoryAuthority.sourcePublication.revision !== publication.commit
       || String(await git(["rev-parse", `${publication.commit}^{tree}`])) !== publication.tree) {
-    throw failure("Native Test published content authority changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+    throw failure("Native Integrate published content authority changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
   }
-  // A repeated Test may share an earlier own result with dev. Replay the
+  // A repeated Integrate may share an earlier own result with dev. Replay the
   // full delta from the sealed publication when the common base is unique
   // and contains it. Multiple or foreign bases confer no authority here.
   const mergeBase = String(await git(["merge-base", "--all", baseCommit, task.resultCommit]));
@@ -687,7 +687,7 @@ async function publishedTaskReplayBase({ git, baseCommit, tasks, identity }) {
     return { publishedBase: null, publication, commonBases };
   }
   if (await maybe(git, ["merge-base", "--is-ancestor", task.baseCommit || baseCommit, publication.commit]) === null) {
-    throw failure("Native Test published content base is outside its agreed history", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+    throw failure("Native Integrate published content base is outside its agreed history", "RELEASE_NATIVE_CHECKOUT_CHANGED");
   }
   return { publishedBase: publication.commit, publication, commonBases };
 }
@@ -1005,7 +1005,7 @@ async function mergeNativeGitObjects(git, before, task) {
       "commit-tree", tree, "-p", before, "-p", result, "-m", "Merge commit '" + result + "' into HEAD"]));
   }
   if (!/^[a-f0-9]{40}$/u.test(head) || !/^[a-f0-9]{40}$/u.test(tree)) {
-    throw failure("Native ordinary Test result is unavailable");
+    throw failure("Native ordinary Integrate result is unavailable");
   }
   const step = { taskId: task.taskId, resultCommit: result, commit: head,
     ...(contained ? { contained: true } : { keptChangelog: true }) };

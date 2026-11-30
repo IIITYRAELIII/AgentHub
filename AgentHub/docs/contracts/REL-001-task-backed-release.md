@@ -126,7 +126,7 @@ files' identities and change metadata. A change invalidates the invocation's pro
 Immediately before each effect and terminal settlement it checks current dev state
 and physical ownership. Partial effects keep the original recovery identity.
 See ADR-HUB-569 for the one-proof boundary.
-For Test against the exact publication, an independent update of the installed
+For Integrate against the exact publication, an independent update of the installed
 pointer's retired-runtime list can coexist with the baseline proof when both
 retirement records are valid. The active and rollback selections and bindings,
 other pointer fields, and exact active manifest bytes still bind the proof.
@@ -187,9 +187,9 @@ path allowlist or fake publication evidence is introduced (ADR-HUB-466).
 The native sync math binds every best merge base for both retained publication
 and verified manual policies, including criss-cross histories. It rejects a
 changed set rather than selecting one convenient base.
-Delivered managed source may prove manual workflow Done without a Test ref;
+Delivered managed source may prove manual workflow Done without an Integrate ref;
 the existing status owner requires exact Task/status CAS and records the
-confirmed release/managed-head evidence without manufacturing a Test result.
+confirmed release/managed-head evidence without manufacturing an Integrate result.
 An unrepresented historical repository may only be explicitly retained with
 its exact managed path/head pin. Its contents are preserved, not certified
 published. Canonical referenced repositories and managed source still require
@@ -206,13 +206,13 @@ behavior; they are not executable continuation instructions. No replacement
 release orchestrator is introduced.
 
 Tasks retain their existing CRUD, comments/history, requirements, checklists,
-ownership, managed Git branches, Test, Await, conflict continuation, return,
+ownership, managed Git branches, Integrate, Accept, conflict continuation, return,
 cleanup and absorption. User-authored rules, persisted receipts and historical
 SQLite data are not rewritten or deleted by this change.
 
 ## Authority and original identity
 
-Ordinary Test and Await may recover the source locator for an installed
+Ordinary Integrate and Accept may recover the source locator for an installed
 portable variant from an operator-configured, hash-bound retained prepared
 manifest. The installer, public baseline, both manifests, exact checkout and
 physical source/runtime bytes are validated by the installed-source owner.
@@ -254,34 +254,34 @@ Workspace-required delivery stages, and Task Done/Complete. Cleanup and
 backup retention are separate. Post-publication corrections belong to a later
 release; published source, assets and original outcomes are preserved.
 
-## Git effects of interrupted Test (HUB-524)
+## Git effects of interrupted Integrate (HUB-524)
 
 The Windows Job proves retirement of the physical Git tree. For the exact
-original Test intent, the cancellation owner separately reads dev and the Task
+original Integrate intent, the cancellation owner separately reads dev and the Task
 result ref under the repository lease. The original lifecycle receipt retains
 its interruption and actual Git evidence without another ref mutation. The
-next Test requires ordinary ownership and admission. See ADR-HUB-524.
+next Integrate requires ordinary ownership and admission. See ADR-HUB-524.
 
-## Managed claim, Test and Await
+## Managed claim, Integrate and Accept
 
 Claim returns the canonical managed checkout with its claim/custody binding.
 An ordinary Claim owns its Task worktree and refs. Its first base ref is created
-in a Git transaction that compares the accepted main commit. Ordinary Await
+in a Git transaction that compares the accepted main commit. Ordinary Accept
 reads committed dev history and builds in the standalone release repository
-under the Workspace Await and accepting Task owners.
-An ordinary Test for a Task outside Await admits under its Task owner. Its
+under the Workspace Accept and accepting Task owners.
+An ordinary Integrate for a Task outside Await admits under its Task owner. Its
 repository dev owner protects the Git effect through exact terminal readback and
-the durable Task result. A Test whose Task joined Await while it was queued
-releases the Task owner before entering the Workspace Await lock order. Await
+the durable Task result. An Integrate whose Task joined Await while it was queued
+releases the Task owner before entering the Workspace Accept lock order. Accept
 membership changes, absorption and the specialized recovery paths retain their
 existing admission and authority fences.
 
-A fresh ordinary native Test records the original Task snapshot and committed dev
+A fresh ordinary native Integrate records the original Task snapshot and committed dev
 input. It prepares an automatic merge in the existing Git object database under
-its Task owner without a separate repository, fetch, index or checkout. Await
+its Task owner without a separate repository, fetch, index or checkout. Accept
 uses the same automatic merge in its existing release repository when its
 inputs and the accepted prefix are available. A conflict or protected changelog
-difference uses the existing owned materialization. At Test cutover the dev
+difference uses the existing owned materialization. At Integrate cutover the dev
 owner compares current main and dev with the prepared inputs. It binds the
 prepared commit, tree and content proof to the original operation through its
 terminal result. A changed input restarts preparation. Recovery reads the
@@ -299,7 +299,7 @@ Task keeps its recorded base when it is claimed again.
 The publication lock covers the freshness read and first base ref transaction.
 Git verifies local main in that transaction, which also consumes an explicitly
 overridden dependency wait when present.
-Fresh ordinary Test uses Git authority from the registered base and exact
+Fresh ordinary Integrate uses Git authority from the registered base and exact
 publication. It does not inspect the installed runtime or import its retained
 source history. An explicitly adopted result and a resumed original with an
 installed-source binding keep the corresponding verification. See
@@ -338,13 +338,13 @@ without starting npm or attaching to the Task. The usual subsequent ensure
 can use that proof. A different input, incompatible install or unresolved
 process guard refuses and preserves the retained slot.
 
-Test integrates the addressed Task result into dev through the existing native
+Integrate integrates the addressed Task result into dev through the existing native
 Git owner. A conflict issues a bound native checkout; a normal resolution commit
 must match the captured parents/stages, preserve automatic clean context and
-retain all earlier and new owned content. Test failure/unknown does not imply
+retain all earlier and new owned content. Integrate failure/unknown does not imply
 acceptance.
 
-Await uses `TaskIntegrationService`, `TaskCompositionPlanService` and
+Accept uses `TaskIntegrationService`, `TaskCompositionPlanService` and
 `TaskIntegrationGitService`. It reads the current selected Task set, canonical
 accepted results, full native history and live Git authority. It prepares and
 validates an isolated candidate, rereads authority at the existing promotion
@@ -360,11 +360,11 @@ target must already be checked out and match the entire index and worktree.
 The old PreRelease ref and checkpoint must match the journal's saved state.
 The owner verifies the retained native graph and selected content and
 reconstructs the original manifest digest before promoting the ref by CAS.
-No second checkout, merge or original Await is issued. A journal addressed
+No second checkout, merge or original Accept is issued. A journal addressed
 to the original also permits readback of the promotion's own later ref and
 checkpoint writes. Foreign or missing evidence leaves the original unknown.
 Unaddressed v1 journals are compatible only at the detached, pre-ref boundary
-with exact manifest reproduction. New ordinary Await preparations record their
+with exact manifest reproduction. New ordinary Accept preparations record their
 original operation ID. This compatibility read is needed only while a v1
 preparation admitted by an earlier version remains unresolved. See
 [ADR-HUB-530](../decisions/ADR-HUB-530-interrupted-await.md).
@@ -373,13 +373,13 @@ The planner computes the baseline and prospective plans from one fresh live Git
 pass per acceptance boundary. After Git evidence it rereads canonical Task rows
 and durable selected composition authority on that invocation. Each boundary
 still checks its original revisions, current Git evidence and existing native
-base, history and content proofs before promotion or final CAS. Ordinary Await
+base, history and content proofs before promotion or final CAS. Ordinary Accept
 may reuse the immutable changed-file projection within the same invocation
 after reading the same live Git authorities again. The broader multiple-base and
 publication policy from canceled work remains outside this mechanism. See
 [ADR-HUB-461](../decisions/ADR-HUB-461-fresh-acceptance-plan-pair.md).
 
-For a fresh ordinary Await in one repository, a local main behind the
+For a fresh ordinary Accept in one repository, a local main behind the
 publication does not require inspecting the installed runtime. An exact selected
 adoption or a retained partial Git publication for the selected Tasks can still
 require the installed-source proof. The native Git candidate owns the current
@@ -393,8 +393,8 @@ live inputs again.
 
 Task composition includes the exact selected result commits. A source branch
 may contain ordinary merges from one or more Task branches. The final commit
-is the input to both Test and Await. Neither operation requires a separate
-handoff, per-parent approval, return receipt or intermediate Test.
+is the input to both Integrate and Accept. Neither operation requires a separate
+handoff, per-parent approval, return receipt or intermediate Integrate.
 An ordinary Task merge into dev or PreRelease keeps the destination tree's
 root `CHANGELOG.md`. The selected source commit and its parents stay intact;
 the root changelog contributes no Task content or conflict. Release preparation
@@ -417,7 +417,7 @@ loss and changed authority still fail their owning proof. No live branch,
 journal, reference, receipt or source result is repaired by a proof read.
 
 Absorption keeps genuine original actor/source/survivor, revision/result/claim,
-Test/return/full-content bindings, real prospective composition and CAS. A
+Integrate/return/full-content bindings, real prospective composition and CAS. A
 successful fresh preview yields the exact cleanup token; confirmation is a
 separate supported action. Old UNKNOWN history is retained. No source deletion,
 implicit closure or second return is inferred from ancestry or a summary.
@@ -454,12 +454,12 @@ identity/primitive; it does not start a release workflow.
 Manual delivery finishes the code in PreRelease, builds an installer from that
 source, installs and verifies it, corrects failures if needed, then manually
 merges the verified result into main and pushes. This is a human-directed Git
-and packaging sequence, not a new application service. Task Await does not mean
+and packaging sequence, not a new application service. Task Accept does not mean
 installed/Done, and installation does not automatically finalize selected Tasks.
 
 ## Observable checks
 
-The removal is checked by real Task CRUD/checklist/claim/Test/Await against
+The removal is checked by real Task CRUD/checklist/claim/Integrate/Accept against
 disposable Git/SQLite, original receipt and history checks, DOM-level Task-role
 behavior, application import/startup wiring and independent package/maintenance
 checks. No old release full suite or old live release original is run to deliver
