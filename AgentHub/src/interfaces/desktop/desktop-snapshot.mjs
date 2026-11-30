@@ -660,6 +660,8 @@ export function createDesktopSnapshotFactory({
     const runActive = taskRunIsActive(run);
     const runTurnId = String(run?.turnId ?? "").trim();
     const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
+    const catalogTurnFinished = Boolean(savedAnswerTurnId
+      && savedAnswerTurnId === String(entry.turnId ?? "").trim());
     const savedCompletionMatchesRun = Boolean(
       runActive
       && runTurnId
@@ -715,7 +717,7 @@ export function createDesktopSnapshotFactory({
       model: visibleRun?.model ?? entry.model ?? null,
       selected,
       running: Boolean(visibleRun) && visibleRun.activityUnknown !== true,
-      activityUnknown: visibleRun ? visibleRun.activityUnknown === true : entry.activityUnknown === true,
+      activityUnknown: visibleRun ? visibleRun.activityUnknown === true : entry.activityUnknown === true && !catalogTurnFinished,
       executionOwner: visibleRun?.executionOwner ?? entry.executionOwner ?? null,
       runtime: visibleRun?.appServer ?? (entry.executionOwner
         ? tasks.executionRuntimeLabel(entry.executionOwner)

@@ -4156,7 +4156,7 @@ function streamAttentionKind(task, now = Date.now()) {
   if (task?.activityUnknown) return "unknown";
   if (task?.unread && !task?.running) return "completed";
   if (task?.running) return "running";
-  if (task?.openQuestion || streamMaintenanceKind(task)) return "running";
+  if (task?.openQuestion || window.AgentHubStreamTabs.maintenanceStatusLabel(task)) return "running";
   const activityTime = streamActivityTime(task);
   const recentWindow = activityRecentPeriodMinutes * 60_000;
   if (recentWindow > 0 && activityTime > 0 && Math.max(0, now - activityTime) <= recentWindow) {

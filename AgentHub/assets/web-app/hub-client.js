@@ -2466,7 +2466,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     preparing: activity.preparing === true,
     activityUnknown: unknown,
     status: running ? "running" : unknown ? "unknown" : unread ? "ready" : "idle",
-    statusLabel: running ? "Выполняется" : unknown ? "Состояние уточняется · поток занят"
+    statusLabel: running ? "Выполняется" : unknown ? "Состояние уточняется"
       : activity.preparing ? "Подготовка хода" : unread ? "Ответ готов" : "",
     lastActivity: task.orderingActivityAtMs
       ? new Date(task.orderingActivityAtMs).toISOString()

@@ -67,6 +67,9 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if (key === "section" && ["active", "recent"].includes(value)) metadata[key] = value;
         if (key === "previousSection" && ["active", "recent", "absent"].includes(value)) metadata[key] = value;
         if (key === "rotation" && ["", "manual-rotation", "automatic-rotation"].includes(value)) metadata[key] = value;
+        if (key === "maintenanceReason" && ["automatic-post-turn", "automatic-post-turn-rotation",
+          "manual-compaction", "automatic-rotation", "manual-rotation"].includes(value)) metadata[key] = value;
+        if (key === "maintenancePhase" && ["preparing", "starting", "running", "measuring"].includes(value)) metadata[key] = value;
       }
       if (action === "read-marker-http") {
         if (READ_HTTP_DURATIONS.has(key) && Number.isFinite(value) && value >= 0 && value <= duration) {

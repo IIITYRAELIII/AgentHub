@@ -1360,6 +1360,20 @@ test("activity rail separates attention from recent Streams and keeps active Oth
   assert.equal(includeTaskInActivityRail({ workspaceName: "Other" }, "recent"), false);
 });
 
+test("post-turn maintenance phases have distinct labels without a running user turn", async () => {
+  const { activityStreamSections, streamStatusPresentation } = await streamTabsApi();
+  for (const [phase, label] of [
+    ["preparing", "Ожидание свёртки контекста"], ["starting", "Запуск свёртки контекста"],
+    ["running", "Свёртка контекста"], ["measuring", "Проверка объёма контекста после свёртки"],
+  ]) {
+    const task = { maintenance: { reason: "automatic-post-turn", phase }, unread: true };
+    assert.equal(activityStreamSections([{ ...task, unread: false }]).active.length, 1);
+    const presentation = streamStatusPresentation(task);
+    assert.equal(presentation.running, false);
+    assert.equal(presentation.statusLabel, label + " · Ответ готов");
+  }
+});
+
 async function checkActivityRailTrace(t, protocol) {
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);
@@ -1419,10 +1433,12 @@ async function checkActivityRailTrace(t, protocol) {
   await initial;
   const card = section => page.locator(`[data-activity-${section}-list] [data-activity-task-id]`);
   assert.equal(await card("stream").count(), 1);
+  assert.doesNotMatch(await card("stream").getAttribute("title"), /поток занят/u);
   const next = waitForRecord(++version);
   source.context = { compaction: { status: "running", turnId: "compact-1" } };
   await next;
   assert.equal(await card("stream").count(), 1);
+  assert.match(await card("stream").getAttribute("title"), /Свёртка контекста/u);
   const recent = waitForRecord(++version);
   source.context = null;
   source.activityUnknown = false;
@@ -1441,6 +1457,16 @@ async function checkActivityRailTrace(t, protocol) {
   source.activityUnknown = true;
   await activeAgain;
   assert.equal(await card("stream").count(), 1);
+  const preparing = waitForRecord(++version);
+  Object.assign(source, { running: false, activityUnknown: false,
+    maintenance: { reason: "automatic-post-turn-rotation", phase: "preparing" } });
+  await preparing;
+  assert.match(await card("stream").getAttribute("title"), /Ожидание ротации/u);
+  assert.equal(await card("stream").getAttribute("data-running"), null);
+  const settled = waitForRecord(++version);
+  source.maintenance = null;
+  await settled;
+  assert.equal(await card("recent").count(), 1);
   const spans = (await Promise.all([...commandIds].map(id => store.readCommandTimeline(id))))
     .flat().sort((a, b) => a.sequence - b.sequence);
   const records = spans.map(span => span.metadata);
@@ -1451,7 +1477,11 @@ async function checkActivityRailTrace(t, protocol) {
     ["rail-3", "active", "recent", false, false, false, false, false],
     ["rail-5", "recent", "recent", false, false, false, true, false],
     ["rail-6", "recent", "active", true, false, true, true, false],
+    ["rail-7", "active", "active", false, false, false, false, false],
+    ["rail-8", "active", "recent", false, false, false, false, false],
   ]);
+  assert.equal(records.at(-2).maintenanceReason, "automatic-post-turn-rotation");
+  assert.equal(records.at(-2).maintenancePhase, "preparing");
   assert.equal(records[1].compactionTurnId, "compact-1");
   for (const record of records) {
     assert.equal(record.streamId, source.streamId);

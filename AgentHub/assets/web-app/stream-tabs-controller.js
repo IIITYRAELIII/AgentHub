@@ -341,7 +341,25 @@
     ), 0);
   }
 
+  const maintenanceTitles = new Map([
+    ["automatic-post-turn", { preparing: "Ожидание свёртки контекста", starting: "Запуск свёртки контекста",
+      running: "Свёртка контекста", measuring: "Проверка объёма контекста после свёртки" }],
+    ["automatic-post-turn-rotation", { preparing: "Ожидание ротации потока" }],
+    ["manual-compaction", "Ручная свёртка контекста"],
+    ["automatic-rotation", "Ротация потока"],
+    ["manual-rotation", "Ротация потока"],
+  ]);
+
+  function maintenanceStatusLabel(task) {
+    const { reason, phase } = task?.maintenance ?? {};
+    const title = maintenanceTitles.get(reason);
+    if (typeof title === "string") return title;
+    if (task?.context?.compaction?.status === "running") return "Свёртка контекста";
+    return title && Object.hasOwn(title, phase) ? title[phase] : "";
+  }
+
   function activityRailReasons(task) {
+    const { reason, phase } = task?.maintenance ?? {};
     return {
       running: Boolean(task?.running),
       preparing: Boolean(task?.preparing),
@@ -349,6 +367,8 @@
       unread: Boolean(task?.unread),
       openQuestion: Boolean(task?.openQuestion),
       compacting: task?.context?.compaction?.status === "running",
+      maintenanceReason: maintenanceTitles.has(reason) ? reason : "",
+      maintenancePhase: maintenanceTitles.has(reason) ? phase ?? "" : "",
       rotation: ["manual-rotation", "automatic-rotation"].includes(task?.maintenance?.reason)
         ? task.maintenance.reason : "",
     };
@@ -558,7 +578,8 @@
     const running = Boolean(task?.running) && task?.activityUnknown !== true;
     const answerReady = Boolean(task?.unread);
     const statusLabel = [
-      task?.activityUnknown ? "Состояние уточняется · поток занят" : "",
+      maintenanceStatusLabel(task),
+      task?.activityUnknown ? "Состояние уточняется" : "",
       task?.preparing ? "Подготовка хода" : "",
       running ? "Ход выполняется" : "",
       answerReady ? "Ответ готов" : "",
@@ -1666,7 +1687,7 @@
     dialogListPresentation,
     answerArrivalTaskIds,
     archiveStreamIntent,
-    activityStreamSections, activityRailReasons,
+    activityStreamSections, activityRailReasons, maintenanceStatusLabel,
     attentionStreamCount,
     createPhosphorIcon,
     workspaceFolderSummaryIcons,
