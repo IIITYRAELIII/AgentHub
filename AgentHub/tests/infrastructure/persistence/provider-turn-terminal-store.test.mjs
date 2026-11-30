@@ -95,6 +95,14 @@ test("queued observed Codex answers restore the audited root for new and migrate
     await sparse("mixed", prompt);
     assert.equal(labels().observed, true);
     assert.equal(labels().mixed, "Revised");
+    // A previous writer superseded the compact revision without retaining its body.
+    db.exec(`UPDATE provider_turn_terminal_outbox SET payload_json=''
+      WHERE turn_id='observed' AND terminal_revision=1;
+      UPDATE ready_answer_index SET revision=1 WHERE turn_id='observed'`);
+    assert.equal(labels().observed, "Revised");
+    assert.equal(reader.committedAnswer({ provider: "codex", threadId: "thread-1", turnId: "observed" }).terminalRevision, 2);
+    await terminal.backfillReadyAnswerTitles();
+    assert.equal(labels().observed, "Revised");
     await store.commit({ ...completion({ turnId: "observed", finalAnswer: "Other" }),
       lastMessage: { text: "Other", updatedAt: completion().completedAt }, payload: { history: { promptPreview: "Other input" } } });
     assert.equal(labels().observed, "Other");
