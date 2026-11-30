@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +21,39 @@ test("cold legacy archive lookup observes absent optional maintenance schema wit
   const verify = new DatabaseSync(file, { readOnly: true });
   try { assert.equal(verify.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='maintenance_operations'").get().n, 0); }
   finally { verify.close(); }
+});
+
+test("receipt metadata filtering only examines the newest exact child", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub471-receipt-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new MaintenanceOperationStore({ dataDir: directory });
+  const owner = "runtime-update-backup", candidateId = "backup";
+  const scope = { kind: "storage-retention", streamId: "agent-hub-runtime",
+    threadId: `${owner}:${createHash("sha256").update(candidateId).digest("hex")}`,
+    createdAt: "2026-11-30T10:00:00.000Z" };
+  const completed = { updateBackupPrune: { complete: true } };
+  store.create({ ...scope, operationId: "older", metadata: completed });
+  store.create({ ...scope, operationId: "receipt-a", metadata: completed });
+  const latest = store.create({ ...scope, operationId: "receipt-b",
+    metadata: { updateBackupPrune: { complete: false } } });
+  store.create({ ...scope, operationId: "receipt-z", streamId: "foreign", metadata: completed });
+  const options = { matchesMetadata: metadata => metadata?.updateBackupPrune?.complete === true };
+  assert.deepEqual(store.latestStorageArtifactReadonly(owner, candidateId), latest);
+  assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+  const writer = new DatabaseSync(path.join(directory, "runtime.sqlite"));
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    const write = writer.prepare("UPDATE maintenance_operations SET operation_json=? WHERE operation_id=?");
+    const finished = { ...latest, metadata: completed };
+    write.run(JSON.stringify(finished), latest.operationId);
+    assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+    writer.exec("COMMIT");
+    assert.deepEqual(store.latestStorageArtifactReadonly(owner, candidateId, options), finished);
+    write.run(JSON.stringify({ ...finished, revision: 0 }), latest.operationId);
+    assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+    write.run("{", latest.operationId);
+    assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+  } finally { writer.close(); }
 });
 
 test("backup original discovery pages are read-only under a live SQLite writer reservation", async t => {
