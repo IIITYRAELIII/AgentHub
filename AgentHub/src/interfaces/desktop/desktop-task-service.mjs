@@ -290,6 +290,20 @@ export class DesktopTaskService {
       deferSnapshot();
       history = await read();
     }
+    const focused = envelope.focusedTurn?.messages?.[0];
+    if (focused && envelope.focusedMessage?.attachmentNames?.length) {
+      const turn = history?.items?.find((item) => item.id === envelope.focusedTurn.turnId
+        && item.provider === envelope.focusedTurn.provider
+        && item.threadId === envelope.focusedTurn.taskThreadId);
+      const message = turn?.messages?.find((item) => item.itemId === focused.itemId && item.role === focused.role);
+      if (message?.attachments?.some((item) => item.id)) {
+        // The index lists file names only. Reuse the already projected exact
+        // message and carry just the metadata needed to open the same file.
+        focused.attachments = message.attachments.map(({ id, name, type, isImage, missing }) => ({
+          id, name, type, isImage, missing,
+        }));
+      }
+    }
     const result = { ...envelope, history };
     if (Buffer.byteLength(JSON.stringify(result), "utf8") > responseBudget(params)) {
       throw new Error("Ответ открытия истории превышает общий лимит транспорта");
