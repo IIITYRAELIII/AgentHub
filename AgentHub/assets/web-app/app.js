@@ -288,14 +288,23 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
   localWindowAction.hidden = false;
   const button = localWindowAction.querySelector("button");
   const status = localWindowAction.querySelector("[role=status]");
-  let panelTab;
-  button.addEventListener("click", () => {
+  button.addEventListener("click", async () => {
+    button.disabled = true;
     status.textContent = "";
-    if (!panelTab || panelTab.closed) {
-      panelTab = window.open("http://127.0.0.1:47831/", "agent-hub-emergency-panel");
+    try {
+      await protectedLocalSessionReady;
+      const response = await fetch("/api/local-window", {
+        method: "POST",
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error("Emergency panel launch refused");
+      status.textContent = "Emergency panel launch requested.";
+    } catch {
+      status.textContent = "Could not open the panel from this session. Open AgentHub.Control.exe from the installation folder.";
+    } finally {
+      button.disabled = false;
     }
-    if (panelTab) panelTab.focus();
-    else status.textContent = "Allow pop-ups to open the emergency panel.";
   });
 }
 const serverComponents = document.querySelector("[data-server-components]");
@@ -11861,9 +11870,6 @@ let serverAutostartState = {};
 
 function renderAutostartEntry(autostart = {}) {
   const supported = autostart.supported !== false;
-  const label = localWindowAction && !localWindowAction.hidden
-    ? "Start Agent Hub and Emergency Panel at sign-in"
-    : "Автозапуск Agent Hub";
   const hint = supported
     ? ""
     : "Управление автозапуском доступно только в Windows.";
@@ -11877,11 +11883,11 @@ function renderAutostartEntry(autostart = {}) {
   const switchControl = el("label", { class: "server-config-switch-control" }, [
     input,
     el("span", { class: "switch-track", "aria-hidden": true }),
-    el("span", { class: "switch-text", text: label }),
+    el("span", { class: "switch-text", text: "Автозапуск Agent Hub" }),
   ]);
   return el("div", {
     class: `server-config-row server-config-toggle${supported ? "" : " is-disabled"}`,
-    title: hint || label,
+    title: hint || "Автозапуск Agent Hub",
     "aria-disabled": supported ? null : "true",
   }, [
     switchControl,

@@ -6,13 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-test("only a protected local browser may open the Windows emergency panel", async () => {
+test("only a protected local browser may open the Windows emergency panel after startup promotion", async () => {
   const secret = "s".repeat(43);
   let opened = 0;
   const server = new MiniAppServer({ port: 0, localAccessSecret: secret,
-    journalDatabase: memoryJournal(), openLocalWindow: async () => { opened += 1; } });
+    startupOnly: true, openLocalWindow: async () => { opened += 1; } });
   try {
     const { url } = await server.start();
+    server.configureRuntime({ localAccessSecret: secret, journalDatabase: memoryJournal() });
+    await server.start();
     const endpoint = new URL("api/local-window", url);
     assert.equal((await fetch(endpoint, { method: "POST", headers: { "Sec-Fetch-Site": "same-origin" } })).status, 401);
     const session = await fetch(new URL("api/local-session", url), { method: "POST",

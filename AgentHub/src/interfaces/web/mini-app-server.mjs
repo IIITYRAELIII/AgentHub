@@ -657,6 +657,7 @@ export class MiniAppServer {
   #workspaceFileTransferTickets;
 
   constructor(options = {}) {
+    this.#openLocalWindow = typeof options.openLocalWindow === "function" ? options.openLocalWindow : null;
     this.#configure(options);
     this.#startupOnly = options.startupOnly === true;
     this.#runtimeConfigured = !this.#startupOnly;
@@ -671,7 +672,6 @@ export class MiniAppServer {
     telegramRuntime = true,
     localAccessSecret = "",
     localAccessSecretFile = null,
-    openLocalWindow = null,
     controlHandler = null,
     copyWorkspaceFile = null,
     revealWorkspaceFile = null,
@@ -709,7 +709,6 @@ export class MiniAppServer {
     this.#telegramRuntime = telegramRuntime !== false;
     this.#localAccessSecret = String(localAccessSecret);
     this.#localAccessSecretFile = localAccessSecretFile ? path.resolve(localAccessSecretFile) : null;
-    this.#openLocalWindow = openLocalWindow;
     this.#controlHandler = typeof controlHandler === "function" ? controlHandler : null;
     this.#copyWorkspaceFile = typeof copyWorkspaceFile === "function" ? copyWorkspaceFile : null;
     this.#revealWorkspaceFile = typeof revealWorkspaceFile === "function" ? revealWorkspaceFile : null;
