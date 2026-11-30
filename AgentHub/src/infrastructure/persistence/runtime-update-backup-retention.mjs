@@ -176,11 +176,12 @@ export class RuntimeUpdateBackupRetention {
       let entry;
       try { entry = this.#original(operation, evidence, artifact); }
       catch { unverified++; continue; }
-      const child = this.store.latestStorageArtifactReadonly(this.id, entry.id);
+      const matchesMetadata = metadata => metadata?.binding?.snapshotDigest === entry.snapshotDigest
+        && (metadata?.updateBackupPrune?.complete === true
+          || ["removed", "already-removed"].includes(metadata?.result?.status));
+      const child = this.store.latestStorageArtifactReadonly(this.id, entry.id, { matchesMetadata });
       const exists = await lstat(entry.snapshot.directory, { bigint: true }).catch(error => { if (missing(error)) return null; throw error; });
-      const retired = child?.metadata?.binding?.snapshotDigest === entry.snapshotDigest
-        && (child.metadata?.updateBackupPrune?.complete === true
-          || ["removed", "already-removed"].includes(child.metadata?.result?.status));
+      const retired = matchesMetadata(child?.metadata);
       if (retired && (!exists || entry.snapshot.keepRoot && (await Promise.all(entry.snapshot.files.map(file =>
         lstat(path.join(entry.snapshot.directory, file.path)).then(() => false, error => { if (missing(error)) return true; throw error; })))).every(Boolean))) continue;
       entry.missing = !exists;

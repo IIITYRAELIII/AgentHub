@@ -25,10 +25,12 @@ const INSTALLER_EVIDENCE_SCOPE = `kind='storage-retention' AND stream_id='agent-
     THEN json_type(operation_json, '$.metadata.installerStorageEvidence') IS NOT NULL ELSE 0 END`;
 const LEGACY_RESTART_MIGRATION_KEY = "maintenance-operations:legacy-restart:v1";
 
-function operationFromRow(row) {
+function operationFromRow(row, matchesMetadata) {
   if (!row?.operation_json) return null;
   try {
-    return restoreMaintenanceOperation(JSON.parse(row.operation_json));
+    const operation = JSON.parse(row.operation_json);
+    if (matchesMetadata && !matchesMetadata(operation?.metadata)) return null;
+    return restoreMaintenanceOperation(operation);
   } catch {
     return null;
   }
@@ -191,20 +193,23 @@ export class MaintenanceOperationStore {
       const { page, cursor, done } = readStorageDiscoveryPage(database, {
         index: INSTALLER_EVIDENCE_INDEX, scope: INSTALLER_EVIDENCE_SCOPE, after, limit, cooperative,
       });
-      return { items: page.map(operationFromRow).filter(Boolean), cursor, done };
+      return { items: page.map(row => operationFromRow(row)).filter(Boolean), cursor, done };
     } finally { database.close(); }
   }
 
-  latestStorageArtifactReadonly(owner, candidateId) {
+  latestStorageArtifactReadonly(owner, candidateId, { matchesMetadata } = {}) {
     const thread = `${owner}:${createHash("sha256").update(candidateId).digest("hex")}`;
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
       // A cold legacy Task has no archive owner before maintenance first
       // initializes. Observation must not migrate/create that optional state.
       if (!database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_operations'").get()) return null;
+      // Sort only identities. A metadata filter may reject the newest receipt
+      // before restoration clones it, but must never select an older receipt.
       return operationFromRow(database.prepare(`SELECT operation_json FROM maintenance_operations
-        WHERE kind='storage-retention' AND stream_id='agent-hub-runtime' AND thread_id=?
-        ORDER BY created_at DESC, operation_id DESC LIMIT 1`).get(thread));
+        WHERE operation_id = (SELECT operation_id FROM maintenance_operations
+          WHERE kind='storage-retention' AND stream_id='agent-hub-runtime' AND thread_id=?
+          ORDER BY created_at DESC, operation_id DESC LIMIT 1)`).get(thread), matchesMetadata);
     } finally { database.close(); }
   }
 
