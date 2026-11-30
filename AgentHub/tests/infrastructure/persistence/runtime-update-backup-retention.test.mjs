@@ -41,8 +41,14 @@ async function fixture(t, { states = [], copies = 6 } = {}) {
   const emptyOwner = id => ({ id, list: async () => ({ items: [], done: true }), preview: async () => ({}),
     prune: () => assert.fail("unrelated retention"), reconcile: () => assert.fail("unrelated reconciliation") });
   const composition = () => createStorageRetentionComposition({ config: { dataDir: data }, store,
-    taskGitWorkspaces: { storageRetentionOwner: () => emptyOwner("native-merge-transport") },
-    releaseGitWorkspaces: { storageRetentionOwner: () => emptyOwner("release-generation-transport") },
+    taskGitWorkspaces: {
+      storageRetentionOwner: () => emptyOwner("native-merge-transport"),
+      artifactRetentionOwner: () => emptyOwner("task-git-artifact"),
+    },
+    releaseGitWorkspaces: {
+      storageRetentionOwner: () => emptyOwner("release-generation-transport"),
+      selectedRepositoryRetentionOwner: () => emptyOwner("release-selected-repository"),
+    },
     releaseOperations: {}, taskBoard: {}, timers: { schedule() {}, clear() {} },
     readReady: () => true, readBusy: () => false, isStopping: () => false,
     health: { setDiagnosticSource() {} },

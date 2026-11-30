@@ -50,10 +50,11 @@ async function fixture(t) {
   await git(publishedRoot, "push", "origin", "HEAD:main");
   const environment = { ...process.env, LOCALAPPDATA: path.join(root, "state"), XDG_STATE_HOME: path.join(root, "state") };
   const runtimeRoot = defaultRuntimeRoot({ environment }), dataDir = path.join(runtimeRoot, "data");
-  let publication = { generation: "published-original", repositories: [{ root: primary, revision: published, manifestHash: "original-manifest" }] };
+  let publication = null;
   const service = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication });
   const taskId = "11111111-1111-4111-8111-111111111111";
   const source = await service.prepare({ taskId, taskNumber: "HUB-1", projectRoot: primary });
+  publication = { generation: "published-original", repositories: [{ root: primary, revision: published, manifestHash: "original-manifest" }] };
   await git(source.projectRoot, "sparse-checkout", "disable");
   await git(source.projectRoot, "merge", "--ff-only", published);
   await save(source.projectRoot, "AgentHub/selected.mjs", "export const selected = true;\n");
