@@ -125,17 +125,25 @@
         const attemptId = file.uploadAttemptId ?? file.uploadId;
         const attemptIdentity = { ...identity, traceAttemptId: attemptId };
         const path = `/api/attachment-upload?id=${encodeURIComponent(attemptId)}`;
-        const sendSingle = policy.supportsSingleRequest === true && file.size <= CHUNK_BYTES
-          && file.chunkHashes.length === 1 && Number.isSafeInteger(file.uploadAttemptedAt)
+        const singleRequestMaxBytes = Number.isSafeInteger(policy.singleRequestMaxBytes)
+          ? Math.min(policy.singleRequestMaxBytes, 4 * CHUNK_BYTES) : CHUNK_BYTES;
+        const sendSingle = policy.supportsSingleRequest === true && file.size <= singleRequestMaxBytes
+          && Number.isSafeInteger(file.uploadAttemptedAt)
           ? async () => {
+            const sha256 = file.chunkHashes.length === 1 ? file.chunkHashes[0] : await trace("single-hash", async () => {
+              const bytes = await file.blob.arrayBuffer();
+              const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+              return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+            }, attemptIdentity);
+            signal?.throwIfAborted();
             const value = await json(`${path}&single=1&attemptedAt=${file.uploadAttemptedAt}`, {
               method: "POST", signal, body: file.blob,
               headers: { "Content-Type": file.type, "X-Agent-Hub-File-Name": encodeURIComponent(file.name),
-                "X-Agent-Hub-Chunk-Sha256": file.chunkHashes[0] },
+                "X-Agent-Hub-Chunk-Sha256": sha256 },
             }, "single", attemptIdentity);
             signal?.throwIfAborted();
             if (value.uploadId !== attemptId || value.protocol !== PROTOCOL || value.status !== "ready"
-              || value.sha256 !== file.chunkHashes[0] || !value.path) throw new Error("Загрузка файла не подтверждена");
+              || value.sha256 !== sha256 || !value.path) throw new Error("Загрузка файла не подтверждена");
             progress(file.size, file.size);
             return value.path;
           }
@@ -173,7 +181,7 @@
           error.attachmentUploadTerminal = true;
           throw error;
         }
-        if (sendSingle && status.status === "uploading") return sendSingle();
+        if (sendSingle && status.status === "uploading" && !status.received?.length) return sendSingle();
         const received = new Map((status.received ?? []).map((chunk) => [chunk.index, chunk]));
         let acknowledged = 0;
         for (let index = 0; index < file.chunkHashes.length; index += 1) {

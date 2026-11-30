@@ -28,7 +28,12 @@ test("fresh upload uses its authenticated begin receipt without another HTTP sta
     const uploader = context.AgentHubAttachmentUpload.create({ request: async (pathname, init) => {
       const { traceUploadId, traceRequestId, traceChunkIndex, ...wire } = init;
       calls.push({ method: init.method, id: new URL(pathname, address.url).searchParams.get("id"), traceUploadId, traceRequestId });
-      return fetch(new URL(pathname, address.url), { ...wire, headers: { ...wire.headers, Authorization: `webview ${token}` } });
+      const response = await fetch(new URL(pathname, address.url), { ...wire,
+        headers: { ...wire.headers, Authorization: `webview ${token}` } });
+      if (init.method === "GET" && pathname === "/api/attachment-upload") {
+        return Response.json({ ...await response.json(), supportsSingleRequest: false });
+      }
+      return response;
     } });
     const bytes = Buffer.alloc(4096, 7);
     const file = await context.AgentHubComposerFiles.prepare(new Blob([bytes]), { name: "screen.bin", type: "application/octet-stream", size: bytes.length });
@@ -63,9 +68,10 @@ test("real HTTP expired receipt stays expired while retained bytes use a new tra
     const address = await server.start(); const token = createLocalWebviewSession(secret).token;
     const calls = []; const request = (pathname, init) => {
       const { traceUploadId, traceAttemptId, traceRequestId, traceChunkIndex, ...wire } = init;
-      calls.push({ method: init.method, id: new URL(pathname, address.url).searchParams.get("id"),
-        beginId: init.method === "POST" && init.body ? JSON.parse(init.body).uploadId : null });
-      return fetch(new URL(pathname, address.url), { ...wire, headers: { ...wire.headers, Authorization: `webview ${token}` } });
+      const url = new URL(pathname, address.url);
+      calls.push({ method: init.method, id: url.searchParams.get("id"),
+        single: url.searchParams.get("single") === "1" });
+      return fetch(url, { ...wire, headers: { ...wire.headers, Authorization: `webview ${token}` } });
     };
     const uploader = context.AgentHubAttachmentUpload.create({ request });
     const bytes = Buffer.alloc(4096, 7); const file = await context.AgentHubComposerFiles.prepare(new Blob([bytes]),
@@ -76,7 +82,7 @@ test("real HTTP expired receipt stays expired while retained bytes use a new tra
     assert.notEqual(freshPath, oldPath); assert.equal(file.uploadId, originalId);
     assert.notEqual(file.uploadAttemptId, originalId); assert.equal(JSON.stringify(context.AgentHubComposerFiles.serialized(file)), manifest);
     assert.deepEqual(await readFile(freshPath), bytes); assert.deepEqual(await readFile(oldPath), bytes);
-    assert.deepEqual(calls.filter(call => call.beginId).map(call => call.beginId), [originalId, file.uploadAttemptId]);
+    assert.deepEqual(calls.filter(call => call.single).map(call => call.id), [originalId, file.uploadAttemptId]);
     const expired = await request(`/api/attachment-upload?id=${originalId}`, { method: "GET" });
     assert.equal(expired.status, 410); assert.equal((await expired.json()).state, "expired");
     assert.equal(renewed.length, 1); assert.equal(renewed[0].reason, "expired");

@@ -28,7 +28,7 @@ import {
 import { JournalDatabase } from "../../infrastructure/persistence/journal-database.mjs";
 import { validLocalWebviewSession } from "./local-webview-session.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
-import { attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
+import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
 
@@ -1618,10 +1618,11 @@ export class MiniAppServer {
       try {
         const owner = String(authorization.userId ?? "local");
         const id = url.searchParams.get("id");
+        const singleRequestMaxBytes = Math.min(ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, this.#attachmentUploadLimits.maxBytes);
         let result;
         if (method === "GET") {
           result = id ? await measured("owner", () => this.#attachmentUploads.status(owner, id, timings))
-            : { ...this.#attachmentUploads.capabilities(), supportsSingleRequest: true };
+            : { ...this.#attachmentUploads.capabilities(), supportsSingleRequest: true, singleRequestMaxBytes };
         } else if (method === "POST" && id && url.searchParams.get("complete") === "1") {
           result = await measured("owner", () => this.#attachmentUploads.complete(owner, id, timings));
         } else if (method === "POST" && id && url.searchParams.get("single") === "1") {
@@ -1632,7 +1633,7 @@ export class MiniAppServer {
             name: decodeURIComponent(String(request.headers["x-agent-hub-file-name"] ?? "")),
             type: String(request.headers["content-type"] ?? ""),
           };
-          const body = await measured("body", () => readBinaryBody(request, this.#attachmentUploadLimits.chunkBytes));
+          const body = await measured("body", () => readBinaryBody(request, singleRequestMaxBytes));
           result = await measured("owner", () => this.#attachmentUploads.uploadSingle(owner, metadata, body,
             String(request.headers["x-agent-hub-chunk-sha256"] ?? ""), timings));
         } else if (method === "POST" && !id) {
