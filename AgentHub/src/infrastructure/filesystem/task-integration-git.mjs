@@ -25,7 +25,8 @@ import { canonicalPath } from "./config.mjs";
 import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../process/interprocess-lock.mjs";
 import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 import { publicationStateFile, publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
-import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, mergeSelectedResults, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
+import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
+  assertNativeMergedResults, mergeSelectedResults, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
 
 const RELEASE_MARKER = "agent-hub-release-clone.json";
 const RELEASE_BRANCH = "PreRelease";
@@ -1610,6 +1611,8 @@ export class TaskIntegrationGitService {
         if (manifest.awaitAppend && sha256(bytes) === checkpoint.manifestHash
             && manifest.workspaceId === workspaceId && stableManifest(normalizedFrozenTasks(manifest.tasks)) === stableManifest(tasks)) {
           const retained = await this.frozenCandidate(initial.root);
+          await assertAwaitRetainedContent({ git: historyGit, tasks, awaitAppend: manifest.awaitAppend,
+            head: retained.preReleaseHead, tree: retained.tree });
           await validateBeforeCommit?.();
           const result = { ...retained, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId), reused: true };
           if (commitPrepared) await commitPrepared(result);
@@ -1628,6 +1631,10 @@ export class TaskIntegrationGitService {
       const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision,
         baseCommit: mergeBase, tasks: mergeTasks, ...(awaitAppend ? { awaitAppend } : {}) };
       const mergeRoot = path.join(layout.root, "native-merges", sha256(stableManifest(identity)).slice(0, 24));
+      const verifyRetained = (git, head, tree) => awaitAppend
+        ? measureTaskOperation("native:await-retained-content", () => assertAwaitRetainedContent({
+          git, tasks, awaitAppend, head, tree,
+        })) : null;
       const canWitness = typeof readAcceptedAwaitOutcome === "function" && awaitOperationId && commitPrepared
         && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard && !localSource;
       const proofAuthority = canWitness ? taskGitIdentityHash({ repositoryRoot: initial.root,
@@ -1723,10 +1730,11 @@ export class TaskIntegrationGitService {
             || state.head !== head) throw interruptedAwaitRefusal("completed native selection differs");
         await preparationObjectStore().withInputMath({
           sourceRoot: clone.releaseRoot, inputs: [head, mergeBase, ...mergeTasks.map(task => task.resultCommit)],
-        }, ({ repository }) => assertNativeMergedResults({
-          git: (args, options = {}) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repository }),
-          baseCommit: mergeBase, tasks: mergeTasks, merges: state.merges, head, tree, identity,
-        }));
+        }, async ({ repository }) => {
+          const git = (args, options = {}) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repository });
+          await assertNativeMergedResults({ git, baseCommit: mergeBase, tasks: mergeTasks, merges: state.merges, head, tree, identity });
+          await verifyRetained(git, head, tree);
+        });
         return { head, tree, merges: state.merges };
       };
       const composition = preparedPromotion ? await readPreparedComposition() : await mergeSelectedResults({
@@ -1744,6 +1752,10 @@ export class TaskIntegrationGitService {
           identityHash: taskGitIdentityHash({ repository: input.repository, identityHash: input.identityHash }) }),
         verifyNativeObjects: input => preparationObjectStore().assertConsumer({ ...input,
           identityHash: taskGitIdentityHash({ repository: input.repository, identityHash: input.identityHash }) }),
+      }).then(async composition => {
+        await verifyRetained((args, options) => runGit(["--no-replace-objects", ...args],
+          { ...options, cwd: composition.root }), composition.head, composition.tree);
+        return composition;
       }).catch(error => {
         // Only private native staging has changed at this boundary. Keep its
         // issued checkout for resolution without making a definite conflict
@@ -2203,6 +2215,7 @@ export class TaskIntegrationGitService {
         ...(manifestBaseProvenance ? { baseProvenance: manifestBaseProvenance } : {}),
         ...(manifest.compositionPolicy ? { compositionPolicy: manifest.compositionPolicy } : {}),
         ...(manifest.merges ? { merges: manifest.merges } : {}),
+        ...(manifest.awaitAppend ? { awaitAppend: { ...manifest.awaitAppend } } : {}),
         ...(manifest.cutover ? { cutover: manifest.cutover } : {}),
         ...(manifest.preparedCandidate ? { preparedCandidate: manifest.preparedCandidate } : {}),
         ...(manifest.publication ? { publication: structuredClone(manifest.publication) } : {}),

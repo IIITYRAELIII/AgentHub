@@ -241,8 +241,39 @@ test("ordinary Await appends only the exact Test to current PreRelease and retai
   assert.equal(timings.filter(event => event.operationId === "second-accepted"
     && event.stage === "native:merge" && event.phase === "end").length, 1);
 
+  const contained = await f.testedTask("Contained", "contained.txt", "contained\n");
+  const containedResult = f.taskBoard.task(contained.id).gitReferences[0].resultCommit;
+  const checkpointFile = readback.releaseCandidates[0].checkpointFile;
+  const beforeLost = await readFile(checkpointFile);
+  await rm(path.join(releaseRoot, "first.txt"));
+  await commit(releaseRoot, "lose an already accepted file");
+  const lost = await git(releaseRoot, "rev-parse", "PreRelease");
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: contained.id,
+    status: "awaiting_implementation", operationId: "lost-retained-content" }),
+  { code: "TASK_AWAIT_INTEGRATION_FAILED", message: /changes are missing from the candidate/u });
+  assert.equal(f.taskBoard.task(contained.id).workflowStatus, "testing");
+  assert.equal(f.taskBoard.lifecycleTransition("lost-retained-content").phase, "failed");
+  assert.equal(await git(releaseRoot, "rev-parse", "PreRelease"), lost);
+  assert.deepEqual(await readFile(checkpointFile), beforeLost);
+
+  await writeFile(path.join(releaseRoot, "first.txt"), "first\n");
+  await commit(releaseRoot, "restore the accepted file");
+  await git(releaseRoot, "fetch", f.primary, containedResult);
+  await git(releaseRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge",
+    "--no-ff", "--no-edit", containedResult);
+  const containedHead = await git(releaseRoot, "rev-parse", "PreRelease");
+  const containedStarted = performance.now();
+  const noOp = await f.lifecycle.updateWorkflowStatus({ taskId: contained.id,
+    status: "awaiting_implementation", operationId: "accept-contained-result" });
+  const containedMs = performance.now() - containedStarted;
+  assert.equal(noOp.task.workflowStatus, "awaiting_implementation");
+  const containedManifest = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.equal(containedManifest.preReleaseHead, containedHead);
+  assert.equal(containedManifest.manifest.merges[0].contained, true);
+  assert.equal(timings.some(event => event.operationId === "accept-contained-result" && event.stage === "native:merge"), false);
+
   const conflicting = await f.testedTask("Conflict", "app.txt", "task candidate\n");
-  const checkpointBeforeConflict = await readFile(readback.releaseCandidates[0].checkpointFile);
+  const checkpointBeforeConflict = await readFile(checkpointFile);
   const conflictStarted = performance.now();
   await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: conflicting.id,
     status: "awaiting_implementation", operationId: "conflicting-append" }), asyncError => {
@@ -255,9 +286,9 @@ test("ordinary Await appends only the exact Test to current PreRelease and retai
   const conflictMs = performance.now() - conflictStarted;
   assert.equal(f.taskBoard.task(conflicting.id).workflowStatus, "testing");
   assert.equal(f.taskBoard.lifecycleTransition("conflicting-append").phase, "failed");
-  assert.equal(await git(releaseRoot, "rev-parse", "HEAD"), head);
-  assert.deepEqual(await readFile(readback.releaseCandidates[0].checkpointFile), checkpointBeforeConflict);
-  t.diagnostic(JSON.stringify({ appendMs, conflictMs }));
+  assert.equal(await git(releaseRoot, "rev-parse", "HEAD"), containedHead);
+  assert.deepEqual(await readFile(checkpointFile), checkpointBeforeConflict);
+  t.diagnostic(JSON.stringify({ appendMs, containedMs, conflictMs }));
 });
 
 for (const changedAuthority of ["publication", "primary", "PreRelease"]) test(`ordinary Await handles a change to ${changedAuthority} during its final plan`, async t => {
