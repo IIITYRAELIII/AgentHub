@@ -341,13 +341,24 @@
     ), 0);
   }
 
+  function activityRailReasons(task) {
+    return {
+      running: Boolean(task?.running),
+      preparing: Boolean(task?.preparing),
+      activityUnknown: Boolean(task?.activityUnknown),
+      unread: Boolean(task?.unread),
+      openQuestion: Boolean(task?.openQuestion),
+      compacting: task?.context?.compaction?.status === "running",
+      rotation: ["manual-rotation", "automatic-rotation"].includes(task?.maintenance?.reason)
+        ? task.maintenance.reason : "",
+    };
+  }
+
   function activityStreamSections(tasks) {
     const active = [];
     const recent = [];
     for (const task of tasks ?? []) {
-      if (task?.running || task?.preparing || task?.activityUnknown || task?.unread || task?.openQuestion
-        || task?.context?.compaction?.status === "running"
-        || ["manual-rotation", "automatic-rotation"].includes(task?.maintenance?.reason)) active.push(task);
+      if (Object.values(activityRailReasons(task)).some(Boolean)) active.push(task);
       else recent.push(task);
     }
     return { active, recent };
@@ -1655,7 +1666,7 @@
     dialogListPresentation,
     answerArrivalTaskIds,
     archiveStreamIntent,
-    activityStreamSections,
+    activityStreamSections, activityRailReasons,
     attentionStreamCount,
     createPhosphorIcon,
     workspaceFolderSummaryIcons,

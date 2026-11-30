@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { stressMatrix } from "../helpers/test-profile.mjs";
+import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
+import { CommandTraceSpanStore } from "../../src/infrastructure/persistence/command-trace-span-store.mjs";
 
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
 
@@ -100,6 +102,7 @@ async function openStreamTabsDomFixture(page, {
   control = null,
   initialSettings = {},
   snapshot = null,
+  clientTrace = null,
 } = {}) {
   const initialSnapshot = {
     apiVersion: 3,
@@ -145,6 +148,11 @@ async function openStreamTabsDomFixture(page, {
     if (requestUrl.pathname === "/api/snapshot") {
       await route.fulfill({ status: 200, contentType: "application/json",
         body: JSON.stringify(typeof snapshot === "function" ? snapshot() : snapshot ?? initialSnapshot) });
+      return;
+    }
+    if (clientTrace && requestUrl.pathname === "/api/command-trace/client-events") {
+      await clientTrace(route.request().postDataJSON());
+      await route.fulfill({ status: 200, body: "{}" });
       return;
     }
     if (requestUrl.pathname === "/health") {
@@ -1350,6 +1358,87 @@ test("activity rail separates attention from recent Streams and keeps active Oth
   assert.equal(includeTaskInActivityRail({ workspaceName: "Other" }, "running"), true);
   assert.equal(includeTaskInActivityRail({ workspaceName: "Other" }, "completed"), true);
   assert.equal(includeTaskInActivityRail({ workspaceName: "Other" }, "recent"), false);
+});
+
+test("activity rail records snapshot causes and mounted sections through the client trace store", async (t) => {
+  const { chromium } = await import("playwright");
+  const browser = await launchDomBrowser(chromium);
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-rail-"));
+  const store = new CommandTraceSpanStore({ databaseFile: path.join(directory, "trace.sqlite") });
+  t.after(async () => {
+    await browser.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const page = await browser.newPage();
+  const source = { provider: "codex", threadId: "thread-1", streamId: "stream-1",
+    workspaceId: "workspace-1", workspaceName: "Workspace", lastAnswerTurnId: "turn-final",
+    lastAnswerAt: new Date().toISOString(), unread: false, activityUnknown: true, running: false };
+  let version = 1;
+  const snapshot = () => ({
+    apiVersion: 3, version: `rail-${version}`, server: { status: "online",
+      process: { instanceId: "instance-1", releaseId: "test-release" } },
+    tasks: [source], workspaces: [{ id: "workspace-1", name: "Workspace" }],
+    boardTasks: [], boardLayout: { columnOrder: [] }, pendingApprovals: [], messageReceipts: [],
+    deferredInputs: [], settings: { provider: "codex", models: [] },
+  });
+  const commandIds = new Set();
+  const waitForRecord = (number) => page.waitForResponse(response => {
+    if (!response.url().endsWith("/api/command-trace/client-events")) return false;
+    return response.request().postDataJSON().events.some(event =>
+      event.metadata?.action === "activity-rail-card" && event.metadata.snapshotVersion === `rail-${number}`);
+  });
+  const initial = waitForRecord(1);
+  await openStreamTabsDomFixture(page, { includeHubClient: true, snapshot,
+    clientTrace: async body => {
+      const spans = clientPerformanceTraceSpans(body).filter(span => span.metadata.action === "activity-rail-card");
+      if (spans.length) await store.appendMany(spans);
+      for (const span of spans) commandIds.add(span.commandId);
+    },
+  });
+  await initial;
+  const card = section => page.locator(`[data-activity-${section}-list] [data-activity-task-id]`);
+  assert.equal(await card("stream").count(), 1);
+  const next = waitForRecord(++version);
+  source.context = { compaction: { status: "running", turnId: "compact-1" } };
+  await next;
+  assert.equal(await card("stream").count(), 1);
+  const recent = waitForRecord(++version);
+  source.context = null;
+  source.activityUnknown = false;
+  await recent;
+  assert.equal(await card("recent").count(), 1);
+
+  // Re-observe an unchanged card, then update only the raw server running flag.
+  // An unbound run is still idle in the UI and does not require a rail rebuild.
+  ++version;
+  await page.waitForResponse(response => response.url().includes("/api/snapshot")
+    && response.status() === 200);
+  const rawChange = waitForRecord(++version);
+  source.running = true;
+  await rawChange;
+  const activeAgain = waitForRecord(++version);
+  source.activityUnknown = true;
+  await activeAgain;
+  assert.equal(await card("stream").count(), 1);
+  const records = (await Promise.all([...commandIds].map(id => store.readCommandTimeline(id))))
+    .flat().sort((a, b) => a.sequence - b.sequence).map(span => span.metadata);
+  assert.deepEqual(records.map(m => [m.snapshotVersion, m.previousSection, m.section,
+    m.activityUnknown, m.compacting, m.snapshotUnknown, m.snapshotRunning, m.running]), [
+    ["rail-1", "absent", "active", true, false, true, false, false],
+    ["rail-2", "active", "active", true, true, true, false, false],
+    ["rail-3", "active", "recent", false, false, false, false, false],
+    ["rail-5", "recent", "recent", false, false, false, true, false],
+    ["rail-6", "recent", "active", true, false, true, true, false],
+  ]);
+  assert.equal(records[1].compactionTurnId, "compact-1");
+  for (const record of records) {
+    assert.equal(record.streamId, source.streamId);
+    assert.equal(record.threadId, source.threadId);
+    assert.equal(record.finalTurnId, "turn-final");
+    assert.equal(record.serverReleaseId, "test-release");
+    assert.ok(record.documentInstanceId);
+  }
 });
 
 test("task list keeps unassigned Tasks beside Workspace groups", async () => {

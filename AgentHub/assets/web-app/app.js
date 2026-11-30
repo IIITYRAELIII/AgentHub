@@ -4302,6 +4302,40 @@ function savedActivityRailCollapsed() {
 }
 
 let activityRailCollapsed = savedActivityRailCollapsed();
+let activityRailTraceContext = null;
+let observedRailCards = new Map();
+
+function traceActivityRail() {
+  if (!activityRailTraceContext || !activityStreamList || !activityRecentList) return;
+  const { models, sources, documentInstanceId, serverReleaseId, snapshotVersion, requestTraceId } = activityRailTraceContext;
+  const next = new Map();
+  for (const [section, list] of [["active", activityStreamList], ["recent", activityRecentList]]) {
+    for (const card of list.children) {
+      const model = models.get(card.dataset.activityTaskId);
+      if (!model) continue;
+      const source = sources.get(model.id);
+      const facts = {
+        section, provider: model.provider, streamId: model.streamId, threadId: model.threadId,
+        compactionTurnId: model.context?.compaction?.turnId,
+        turnId: source?.run?.turnId, finalTurnId: source?.latestFinal?.turnId ?? source?.lastAnswerTurnId,
+        terminalRevision: source?.latestFinal?.revision ?? source?.lastAnswerRevision,
+        snapshotRunning: source?.running, snapshotUnknown: source?.activityUnknown,
+        snapshotUnread: source?.unread,
+        ...window.AgentHubStreamTabs.activityRailReasons(model),
+      };
+      const signature = JSON.stringify(facts);
+      const previous = observedRailCards.get(model.streamId);
+      next.set(model.streamId, { section, signature });
+      if (previous?.signature === signature) continue;
+      window.AgentHubCommandTrace.record("ui-render", "activity-rail-card", 0,
+        requestTraceId || documentInstanceId, {
+          ...facts, previousSection: previous?.section ?? "absent",
+          documentInstanceId, serverReleaseId, snapshotVersion, requestTraceId,
+        });
+    }
+  }
+  observedRailCards = next;
+}
 
 function applyActivityRailState({ persist = false } = {}) {
   activityRail?.toggleAttribute("data-collapsed", activityRailCollapsed);
@@ -4385,6 +4419,7 @@ function renderActivityRail() {
   };
   activityStreamList.replaceChildren(...sections.active.map(renderEntry));
   activityRecentList.replaceChildren(...sections.recent.map(renderEntry));
+  traceActivityRail();
   resumeAdoptedCardAnimations();
   applyActivityRailState();
 }
@@ -12412,7 +12447,8 @@ const AgentHub = {
   /** Полный список задач. Каждая задача: { id, title, provider, agentLabel,
    *  modelLabel, reasoningLabel, modeLabel, runtimeLabel, project, status, statusLabel,
    *  lastActivity, unread, running, selected }. */
-  setTasks(tasks) {
+  setTasks(tasks, railTraceContext = null) {
+    activityRailTraceContext = railTraceContext;
     const nextTasks = Array.isArray(tasks) ? tasks.slice() : [];
     const previousTasks = state.tasks;
     const selected = nextTasks.find((task) => task.selected);
@@ -12455,7 +12491,10 @@ const AgentHub = {
       });
       if (workspaceMessageSearchInput) workspaceMessageSearchInput.value = "";
     }
-    if (!taskDataChanged && !selectionChanged) return;
+    if (!taskDataChanged && !selectionChanged) {
+      traceActivityRail();
+      return;
+    }
     transientAnswerArrivalTaskIds = window.AgentHubStreamTabs.answerArrivalTaskIds(
       nextTasks,
       observedAnswerFinalIdentityByTaskId,
@@ -12472,6 +12511,7 @@ const AgentHub = {
     }
     try {
       if (navigationChanged || selectionChanged) renderTasks();
+      else traceActivityRail();
       const chatNeedsRender = selectionChanged || selectedTaskChanged || nextTasks.some((task) => (
         task.id !== nextSelectedId
         && state.visibleStreamTaskIds.includes(task.id)

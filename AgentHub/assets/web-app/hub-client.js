@@ -3203,7 +3203,14 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       conversations: snapshot.tasks ?? [],
       deferredInputs: snapshot.deferredInputs ?? [],
     });
-    agentHub.setTasks(tasks);
+    agentHub.setTasks(tasks, {
+      sources: currentReadTasks,
+      models: new Map(tasks.map(model => [model.id, model])),
+      documentInstanceId,
+      serverReleaseId: boundedTraceIdentifier(serverIdentity(snapshot)?.releaseId),
+      snapshotVersion: boundedTraceIdentifier(snapshot.version),
+      requestTraceId: boundedTraceIdentifier(commandTrace.objectId(snapshot)),
+    });
     canonicalAcceptedEvidence(snapshot);
     for (const task of tasks.filter((candidate) => candidate.draftStream)) agentHub.setMessages(task.id, []);
     if (maintenanceChanged.has(effectiveSelectedId)) {
