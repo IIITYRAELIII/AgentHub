@@ -178,12 +178,22 @@ export class DesktopDeferredInputService {
         throw new Error("Сообщение уже отправляется; изменить текущий ход нельзя");
       }
       const destination = d.queuedInputs.has(id) ? "queued" : "pending";
-      d.cancelSchedule(id);
+      const previous = this.#itemState(item);
+      const wasScheduled = d.cancelSchedule(id);
       d.pendingInputs.delete(id);
       d.queuedInputs.delete(id);
       item.manualAction = "steer";
       d.pendingInputs.set(id, item);
-      await save();
+      try {
+        const owned = await measure("steer-reservation", () => d.reserveSteer?.(item));
+        if (owned !== true) await save();
+      } catch (error) {
+        d.pendingInputs.delete(id);
+        this.#restoreItemState(item, previous);
+        (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
+        if (wasScheduled && destination === "queued") d.scheduleQueued(item, 0);
+        throw error;
+      }
       try {
         const result = await measure("provider-steer", () => d.steerActiveInput({
           input: item.input,

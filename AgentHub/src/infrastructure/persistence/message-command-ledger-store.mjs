@@ -759,6 +759,26 @@ export class MessageCommandLedgerStore {
     return this.#projectSnapshot(value);
   }
 
+  reserveSteer(item) {
+    const record = this.get(item?.clientUserMessageId);
+    if (!record) return false;
+    const occupancy = taskOccupancyIdentity(item);
+    if (item.manualAction !== "steer" || item.id !== record.item?.id
+      || !["accepted", "queued", "attention-required"].includes(record.state)
+      || record.dispatchRun || record.result?.providerAccepted === true
+      || record.receipt?.result?.providerAccepted === true
+      || (record.occupancyBinding === "exact" && occupancy?.key !== record.occupancyKey)) {
+      throw Object.assign(new Error("Deferred command changed before steer reservation"), {
+        code: "ERR_DEFERRED_STEER_CONFLICT",
+      });
+    }
+    const { changed } = this.#projectSnapshot({ pendingInputs: [item] }, record);
+    if (changed !== 1) throw Object.assign(new Error("Deferred steer reservation was not committed"), {
+      code: "ERR_DEFERRED_STEER_CONFLICT",
+    });
+    return true;
+  }
+
   reserveDispatch(item, receipt, timing = {}) {
     const started = performance.now();
     const record = this.get(item?.clientUserMessageId);
