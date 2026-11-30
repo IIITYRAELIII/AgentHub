@@ -4235,6 +4235,7 @@ function enqueueTaskHistoryLoad(id, identity, {
         if (history?.notModified === true) {
           const page = historyPageByTask.get(id);
           if (page) page.version = history.version;
+          agentHub.settleChatReadingPosition(id);
           continue;
         }
         let preparedHistory = null;
@@ -4264,6 +4265,7 @@ function enqueueTaskHistoryLoad(id, identity, {
           selectTask: false,
           preparedHistory,
         });
+        agentHub.settleChatReadingPosition(id);
         const paintedPage = historyPageByTask.get(id);
         if (paintedPage && sameIdentity(paintedPage.identity, history)) {
           paintedPage.sourceRefreshId = history.sourceRefreshId;

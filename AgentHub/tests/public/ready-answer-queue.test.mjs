@@ -8,7 +8,8 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
 
-for (const mode of ["auto", "manual"]) test(`return from the old tail above three unread answers in ${mode}`, async t => {
+for (const mode of ["auto", "manual"]) for (const historyFirst of [true, false]) test(
+  `return from the old tail above three unread answers in ${mode}, history first: ${historyFirst}`, async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -42,9 +43,16 @@ for (const mode of ["auto", "manual"]) test(`return from the old tail above thre
     latestFinal: latest, lastAnswerTurnId: latest.turnId, lastAnswerAt: latest.completedAt });
   await page.evaluate(h => { window.__agentHubFixture.history = h; },
     { ...history, end: 5, total: 5, messageTotal: 5, version: "after" });
-  await applyFixtureSnapshot(page, { ...updated, version: "return-with-three" });
+  if (!historyFirst) await applyFixtureSnapshot(page, { ...updated, version: "return-with-three" });
   await page.locator('.stream-tabs-track [data-stream-tab-id="stream-a"]').click();
   await log.locator('[data-turn-id="turn-4"][data-role=agent]').waitFor();
+  if (historyFirst) {
+    assert.ok(Math.abs((await offset()) - before) <= 2, "stay at old anchor before queue metadata arrives");
+    const selected = await page.evaluate(() => window.__agentHubFixture.snapshot);
+    Object.assign(selected.tasks.find(x => x.streamId === task.streamId), { unread: true, readyAnswers: answers,
+      latestFinal: latest, lastAnswerTurnId: latest.turnId, lastAnswerAt: latest.completedAt });
+    await applyFixtureSnapshot(page, { ...selected, version: "late-ready" });
+  }
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const after = await offset();
   assert.ok(Math.abs(after - before) <= 2, JSON.stringify({ before, after,
