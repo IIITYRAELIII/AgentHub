@@ -5,7 +5,7 @@ import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { attachmentContentType, createAttachmentStorageName, imageMatchesContentType } from "../../domain/attachment-files.mjs";
-import { attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
+import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
 const HASH = /^[a-f0-9]{64}$/u;
@@ -169,7 +169,8 @@ export class AttachmentUploadService {
     }
   }
   #view(record) {
-    return { ...this.capabilities(), ...record, received: record.received.map((part) => ({ ...part })) };
+    const { wholeUpload, ...receipt } = record;
+    return { ...this.capabilities(), ...receipt, received: receipt.received.map((part) => ({ ...part })) };
   }
   #target(user, record) {
     return path.join(this.#root, createAttachmentStorageName(record.name, `${this.#id(record.uploadId)}-${user.slice(0, 16)}`));
@@ -210,7 +211,7 @@ export class AttachmentUploadService {
     }, timings);
   }
 
-  async #admit(user, metadata, singleSha256 = null) {
+  async #admit(user, metadata, single = null) {
     const uploadId = this.#id(metadata?.uploadId);
     const name = String(metadata?.name ?? "");
     const type = attachmentContentType(name, metadata?.type);
@@ -223,18 +224,22 @@ export class AttachmentUploadService {
       || attemptedAtMs > now + 5 * 60_000)) throw failure("Invalid upload attempt time");
     const records = await this.#expire(user, await this.#load(user));
     const previous = records.find((record) => record.uploadId === uploadId);
+    const binding = !single ? {} : single.parts.length === 1
+      ? { singleSha256: single.sha256 } : { wholeUpload: single };
     if (previous) {
       if (["expired", "cancelled"].includes(previous.status)) throw failure("Upload no longer available", 410, previous.status);
       if (previous.name !== name || previous.type !== type || previous.size !== size) throw failure("Upload metadata conflict", 409);
       if (previous.attemptedAtMs !== attemptedAtMs) throw failure("Upload attempt conflict", 409);
-      if (singleSha256 && (previous.singleSha256 && previous.singleSha256 !== singleSha256
-        || previous.sha256 && previous.sha256 !== singleSha256
-        || previous.received.some(part => part.index !== 0 || part.sha256 !== singleSha256 || part.size !== size))) {
-        throw failure("Upload chunk conflict", 409);
-      }
-      if (singleSha256 && previous.status === "uploading" && !previous.singleSha256 && !previous.received.length) {
-        previous.singleSha256 = singleSha256;
-        await this.#save(user, records);
+      if (single) {
+        const boundHash = previous.sha256 ?? previous.singleSha256 ?? previous.wholeUpload?.sha256;
+        if ((boundHash && boundHash !== single.sha256) || previous.received.some(part => {
+          const expected = single.parts[part.index];
+          return !expected || expected.sha256 !== part.sha256 || expected.size !== part.size;
+        })) throw failure("Upload chunk conflict", 409);
+        if (previous.status === "uploading" && !boundHash) {
+          Object.assign(previous, binding);
+          await this.#save(user, records);
+        }
       }
       return { records, record: previous };
     }
@@ -244,7 +249,7 @@ export class AttachmentUploadService {
       throw failure("Upload quota exceeded", 429);
     }
     const record = { uploadId, name, type, size, status: "uploading", received: [], attemptedAtMs,
-      ...(singleSha256 ? { singleSha256 } : {}),
+      ...binding,
       expiresAt: Math.min(now + this.#limits.ttlMs,
         attemptedAtMs === undefined ? Infinity : attemptedAtMs + this.#limits.ttlMs) };
     records.push(record);
@@ -255,17 +260,23 @@ export class AttachmentUploadService {
   uploadSingle(userId, metadata, body, sha256, timings = null) {
     const user = this.#user(userId);
     return this.#run(user, async () => {
-      if (body.length < 1 || body.length > this.#limits.chunkBytes || !HASH.test(sha256) || digest(body) !== sha256) {
+      if (body.length < 1 || body.length > ATTACHMENT_SINGLE_REQUEST_MAX_BYTES || !HASH.test(sha256) || digest(body) !== sha256) {
         throw failure("Invalid upload chunk or hash");
       }
-      const { records, record } = await this.#admit(user, { ...metadata, size: body.length }, sha256);
+      const parts = [];
+      const chunkBytes = this.#limits.chunkBytes;
+      for (let offset = 0; offset < body.length; offset += chunkBytes) {
+        const part = body.subarray(offset, offset + chunkBytes);
+        parts.push({ index: parts.length, size: part.length, sha256: body.length <= chunkBytes ? sha256 : digest(part) });
+      }
+      const { records, record } = await this.#admit(user, { ...metadata, size: body.length }, { sha256, parts });
       if (record.status === "ready") return this.#verifiedView(user, record);
       this.#assertImage(record, body.subarray(0, 12));
       const directory = path.join(this.#directory(user), record.uploadId);
       await mkdir(directory, { recursive: true });
       const temporary = path.join(directory, `single-${randomUUID()}.tmp`);
       await durableWrite(temporary, body);
-      record.received = [{ index: 0, size: body.length, sha256 }];
+      record.received = parts;
       return this.#publishReady(user, records, record, directory, temporary, sha256);
     }, timings);
   }
@@ -310,7 +321,8 @@ export class AttachmentUploadService {
       if (record.status !== "uploading") throw failure("Upload is not writable", 409);
       const expected = Math.min(this.#limits.chunkBytes, record.size - index * this.#limits.chunkBytes);
       if (!Number.isSafeInteger(index) || index < 0 || expected < 1 || body.length !== expected || !HASH.test(sha256) || digest(body) !== sha256) throw failure("Invalid upload chunk or hash");
-      if (record.singleSha256 && record.singleSha256 !== sha256) throw failure("Upload chunk conflict", 409);
+      const boundHash = record.singleSha256 ?? record.wholeUpload?.parts[index]?.sha256;
+      if (boundHash && boundHash !== sha256) throw failure("Upload chunk conflict", 409);
       const previous = record.received.find((part) => part.index === index);
       if (previous) {
         if (previous.sha256 !== sha256 || previous.size !== body.length) throw failure("Upload chunk conflict", 409);
@@ -338,6 +350,7 @@ export class AttachmentUploadService {
       const hash = createHash("sha256");
       let size = 0;
       let prefix = Buffer.alloc(0);
+      let sha256;
       try {
         for (const part of record.received) {
           const partHash = createHash("sha256");
@@ -352,10 +365,12 @@ export class AttachmentUploadService {
           if (partSize !== part.size || partHash.digest("hex") !== part.sha256) throw failure("Upload part is corrupt", 409);
         }
         if (size !== record.size) throw failure("Upload size mismatch", 409);
+        sha256 = hash.digest("hex");
+        if (record.wholeUpload && record.wholeUpload.sha256 !== sha256) throw failure("Upload chunk conflict", 409);
         this.#assertImage(record, prefix);
         await measured("storageSync", () => output.sync());
       } finally { await measured("storageClose", () => output.close()); }
-      return this.#publishReady(user, records, record, directory, temporary, hash.digest("hex"));
+      return this.#publishReady(user, records, record, directory, temporary, sha256);
     }, timings);
   }
 
@@ -373,6 +388,7 @@ export class AttachmentUploadService {
       await this.#verifiedView(user, { ...record, status: "ready", path: target, sha256 });
     }
     record.status = "ready"; record.path = target; record.sha256 = sha256;
+    delete record.wholeUpload;
     await this.#save(user, records);
     await measured("storageCleanup", () => rm(directory, { recursive: true, force: true }));
     return this.#view(record);
