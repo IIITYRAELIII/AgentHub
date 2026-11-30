@@ -1,7 +1,8 @@
 import { readFile, mkdir, copyFile, rename, lstat, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
-import { installPreparedRuntime, activateRuntime, runtimeStatus } from "./runtime-manager.mjs";
+import { pathToFileURL } from "node:url";
+import * as runtimeManager from "./runtime-manager.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { protectRuntimeDirectory, protectRuntimeConfig } from "../infrastructure/filesystem/runtime-security.mjs";
 import { withPublicationLock } from "../infrastructure/process/publication-lock.mjs";
@@ -31,6 +32,7 @@ if (!["install", "rollback"].includes(command) || !path.isAbsolute(root ?? "")
   throw new Error("Invalid ready-package maintenance input");
 }
 const runtimeRoot = path.resolve(root);
+let manager = runtimeManager;
 if (runtimeRoot === path.parse(runtimeRoot).root
     || runtimeRoot === packageRoot || runtimeRoot.startsWith(packageRoot+path.sep)
     || packageRoot.startsWith(runtimeRoot+path.sep)) throw new Error("Runtime and package scratch roots must be separate");
@@ -44,7 +46,7 @@ if (expectedPackage && (packageDigest(descriptorBytes) !== expectedPackage.packa
   throw new Error("Extracted descriptor differs from the admitted package");
 }
 async function requireStopped() {
-  const status = await runtimeStatus({ runtimeRoot, requireProcessEvidence: true });
+  const status = await manager.runtimeStatus({ runtimeRoot, requireProcessEvidence: true });
   if (status.running) throw new Error("Runtime is running; use the existing owner's stopped-writer window");
 }
 async function requireRegularAncestors(target) {
@@ -133,6 +135,11 @@ return withPublicationLock(async () => {
     }
     await verifyRuntimeManifest(releaseRoot, releaseId);
     await requireExactTarget();
+    if (!exists && path.relative(path.resolve(import.meta.dirname, "../.."), source) === "") {
+      // The public CLI initially executes from the verified tree. Rebind the
+      // stopped owner and its manifested native helper to the same moved tree.
+      manager = await import(pathToFileURL(path.join(releaseRoot, "src/runtime/runtime-manager.mjs")).href);
+    }
   }
   await requireStopped();
   const config = path.join(runtimeRoot, "config.json");
@@ -148,10 +155,10 @@ return withPublicationLock(async () => {
     await protectRuntimeConfig(config);
   }
   const beforeCommit = async () => { await requireStopped(); await verifyCurrentBinding(); await requireExactTarget(); };
-  const installed = await installPreparedRuntime({ runtimeRoot, releaseRoot, releaseId,
+  const installed = await manager.installPreparedRuntime({ runtimeRoot, releaseRoot, releaseId,
     beforeStableLauncherCommit: beforeCommit, beforePointerCommit: beforeCommit });
   await requireExactTarget();
-  await activateRuntime({ sourceRoot: releaseRoot, runtimeRoot, retireLegacyConfig: false, retireWorkspaceRuntime: false });
+  await manager.activateRuntime({ sourceRoot: releaseRoot, runtimeRoot, retireLegacyConfig: false, retireWorkspaceRuntime: false });
   return { installed: installed.releaseId, restarted: false,
     next: "Configure your project/provider, then start the installed RuntimeHost explicitly." };
 }, { lockTarget: path.join(runtimeRoot, "publication"), timeoutMs: 10_000 });

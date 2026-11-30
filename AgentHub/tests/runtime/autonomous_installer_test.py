@@ -24,6 +24,11 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 
+def fixture_extract(_archive, _checksum, package, *, release_id="candidate", **_options):
+    (package/"runtime").mkdir(parents=True)
+    return {"releaseId": release_id}
+
+
 def foreign_layout(root, entries):
     root.mkdir(parents=True,exist_ok=True); (root/'data').mkdir(exist_ok=True)
     release=root/'releases/fixture'; release.mkdir(parents=True,exist_ok=True)
@@ -47,9 +52,9 @@ class AutonomousInstallerTests(unittest.TestCase):
             options = [str(SOURCE), "--offline", "--runtime-root", str(root), "--scratch-root", str(base / "scratch"),
                        "--archive", str(archive), "--sha256", installer.file_hash(archive)]
             with patch.object(sys, "argv", options), patch.object(installer, "stop_selected") as stopped, \
-                    patch.object(installer, "extract_verified", return_value={"releaseId": "candidate"}) as extract, \
+                    patch.object(installer, "extract_verified", side_effect=fixture_extract) as extract, \
                     patch.object(installer.shutil, "which", return_value="node"), \
-                    patch.object(installer.subprocess, "run", side_effect=[None, subprocess.CompletedProcess([], 0)]) as run, \
+                    patch.object(installer.subprocess, "run", side_effect=[None, None, subprocess.CompletedProcess([], 0)]) as run, \
                     patch.object(installer, "independent_worker", side_effect=AssertionError("offline dispatched a worker")):
                 stopped.side_effect = RuntimeError("Hub still running")
                 with self.assertRaisesRegex(RuntimeError, "Hub still running"):
@@ -105,12 +110,13 @@ class AutonomousInstallerTests(unittest.TestCase):
             def run(command, **_):
                 if command[1] != "-e":
                     verify_other_owner_excluded()
-                    self.assertEqual(command[2:], ["install", str(root)])
+                    if command[1] != "--input-type=module":
+                        self.assertEqual(command[2:], ["install", str(root)])
                 return subprocess.CompletedProcess(command, 0)
 
             with patch.object(sys, "argv", args), patch.object(installer, "stop_selected") as stopped, \
                     patch.object(installer, "fetch_release", side_effect=fetch) as fetch_spy, \
-                    patch.object(installer, "extract_verified", return_value={"releaseId": "candidate"}), \
+                    patch.object(installer, "extract_verified", side_effect=fixture_extract), \
                     patch.object(installer, "verify_release_descriptor"), patch.object(installer.shutil, "which", return_value="node"), \
                     patch.object(installer.subprocess, "run", side_effect=run) as node, \
                     patch.object(installer, "independent_worker", side_effect=AssertionError("offline dispatched a worker")):
@@ -128,7 +134,7 @@ class AutonomousInstallerTests(unittest.TestCase):
                 busy.result(timeout=5)
                 installer.autonomous_main()
                 fetch_spy.assert_called_once()
-                self.assertEqual(node.call_count, 2)
+                self.assertEqual(node.call_count, 3)
                 pool.submit(hold_autonomous_mutex).result(timeout=5)
 
     @unittest.skipUnless(shutil.which("node"), "Windows junction fixture")
@@ -144,7 +150,7 @@ class AutonomousInstallerTests(unittest.TestCase):
                 subprocess.run([node_path, *command, str(root), str(link)], check=True, capture_output=True)
                 native_run = subprocess.run
 
-                def retarget(*_):
+                def retarget(*_, **_options):
                     if change == "junction":
                         link.rmdir()
                         native_run([node_path, *command, str(other), str(link)], check=True, capture_output=True)
@@ -457,76 +463,43 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                         process.stdout.close(); process.stderr.close()
 
     @unittest.skipUnless(shutil.which('node'), 'Node SQLite process fixture')
-    def test_owner_backup_persists_creator_intent_before_real_sqlite_copy_and_seals_storage(self):
+    def test_owner_applies_stopped_runtime_without_a_backup_and_keeps_sqlite(self):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp); root=base/'Hub'; (root/'data').mkdir(parents=True)
-            cache=base/'owned'; cache.mkdir(); (cache/'verified').mkdir()
-            (root/'config.json').write_text('{"marker":"durable-user-data"}',encoding='utf-8')
-            with closing(sqlite3.connect(root/'data/sample.sqlite')) as db:
+            cache=base/'owned'; cache.mkdir()
+            config=root/'config.json'
+            config.write_text('{"marker":"durable-user-data"}',encoding='utf-8')
+            database=root/'data/sample.sqlite'
+            with closing(sqlite3.connect(database)) as db:
                 db.execute('CREATE TABLE sample(value)'); db.execute('INSERT INTO sample VALUES(71)'); db.commit()
+            original=database.stat()
             pkg=base/'library'; pkg.mkdir()
-            # Reuse actual maintained modules by a junction, not copied implementations.
             subprocess.run([shutil.which('node'),'-e',"require('fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
                 str(SOURCE.parents[1]),str(pkg/'runtime')],check=True,capture_output=True,creationflags=0x08000000)
             owner=cache/'installer-owner.mjs'; owner.write_text(installer.OWNER_MODULE,encoding='utf-8')
-            worker=cache/'install_release.py'; shutil.copyfile(SOURCE,worker)
-            identity=dict(pid=os.getpid(),outsideAllJobs=True,**installer.process_identity(installer.native_api()[2].GetCurrentProcess()))
-            request=dict(runtimeRoot=str(root),runtimeIdentity=installer._directory_identity(root),operationId='creator-original',
-                archive=str(base/'borrowed.zip'),release=None,installerSha256=installer.file_hash(worker))
-            installer._write_record(cache/'request.json',request); installer._write_record(cache/'worker-started.json',identity)
-            payload=cache/'verified/body'; payload.write_bytes(b'verified payload fixture')
-            installer._write_record(cache/'verified/package-manifest.json',dict(schema=1,repository='IIITYRAELIII/AgentHub',releaseId='new',
-                files=[dict(path='body',bytes=payload.stat().st_size,sha256=installer.file_hash(payload))]))
-            binding=dict(runtimeRoot=str(root),releaseId='new',workerPid=os.getpid(),installerSha256=request['installerSha256'],
-                archiveSha256='a'*64,packageManifestSha256=installer.file_hash(cache/'verified/package-manifest.json'),
-                storageScope=dict(cache=installer._directory_identity(cache),worker=identity,requestSha256=installer.file_hash(cache/'request.json')))
-            def run(action,value):
-                input_file=cache/('input-'+action+'.json'); installer._write_record(input_file,value)
-                result=subprocess.run([shutil.which('node'),str(owner),str(pkg),str(root),'creator-original',action,str(input_file)],
-                    capture_output=True,encoding='utf-8',timeout=30,creationflags=0x08000000)
-                self.assertEqual(result.returncode,0,result.stderr)
-                return json.loads(result.stdout)
-            run('create',binding)
-            copied=run('backup',dict(destination=str(cache/'backup'),python=sys.executable,installer=str(worker)))
-            attempt=copied['metadata']['autonomousBackupAttempt']; snapshot=copied['metadata']['autonomousBackup']
-            self.assertEqual(attempt['root']['ino'],str((cache/'backup').stat().st_ino))
-            self.assertIn('data'+os.sep+'sample.sqlite',[f['path'] for f in attempt['files']])
-            self.assertIn('ok',[f.get('integrity') for f in snapshot['files']])
-            # Public maintained library seals the actual producer output; no dispatch
-            # acknowledgement is needed after caller death when scope is bound.
-            script="""import {pathToFileURL} from 'node:url';
-const [source,root,cache]=process.argv.slice(1);
-const {MaintenanceOperationStore}=await import(pathToFileURL(source+'/src/infrastructure/persistence/maintenance-operation-store.mjs'));
-const {sealAutonomousInstallerStorage}=await import(pathToFileURL(source+'/src/infrastructure/persistence/autonomous-installer-storage.mjs'));
-const op=new MaintenanceOperationStore({dataDir:root+'/data'}).getReadonly('creator-original');
-console.log(JSON.stringify(await sealAutonomousInstallerStorage({runtimeRoot:root,operation:op,cache})));"""
-            result=subprocess.run([shutil.which('node'),'--input-type=module','-e',script,str(SOURCE.parents[1]),str(root),str(cache)],
-                capture_output=True,encoding='utf-8',timeout=30,creationflags=0x08000000)
-            self.assertEqual(result.returncode,0,result.stderr)
-            evidence=json.loads(result.stdout); self.assertEqual(len(evidence['artifacts']),1)
-            self.assertGreaterEqual(len(evidence['backup']['retentionFiles']),3)
+            def run(action, value=None):
+                args=[shutil.which('node'),str(owner),str(pkg),str(root),'original',action]
+                if value is not None:
+                    input_file=cache/('input-'+action+'.json')
+                    installer._write_record(input_file,value)
+                    args.append(str(input_file))
+                return subprocess.run(args,capture_output=True,encoding='utf-8',timeout=30,creationflags=0x08000000)
 
-            scoped_script = script.replace(
-                "console.log(JSON.stringify",
-                """const worker = JSON.parse(await (await import('node:fs/promises')).readFile(cache+'/worker-started.json','utf8'));
-op.metadata.autonomousInstaller.storageScope.worker = worker;
-op.metadata.autonomousInstaller.previous = {releaseId:'old', manifestSha256:'b'.repeat(64)};
-console.log(JSON.stringify""")
-            scope = dict(kind="selected-runtime-job-v1", releaseId="old", manifestSha256="b"*64,
-                         host=dict(pid=1,created="10",image="old-host"),node=dict(pid=2,created="11",image="old-node"))
-            scoped_worker = dict(identity, outsideAllJobs=False, retirementScope=scope)
-            (cache/'worker-started.json').write_text(json.dumps(scoped_worker),encoding='utf-8')
-            for dispatch_scope in (scope, dict(scope, releaseId="other")):
-                (cache/'worker-verified-suspended.json').write_text(
-                    json.dumps(dict(scoped_worker, retirementScope=dispatch_scope)),encoding='utf-8')
-                checked=subprocess.run([shutil.which('node'),'--input-type=module','-e',scoped_script,
-                                        str(SOURCE.parents[1]),str(root),str(cache)],
-                    capture_output=True,encoding='utf-8',timeout=30,creationflags=0x08000000)
-                if dispatch_scope == scope:
-                    self.assertEqual(checked.returncode,0,checked.stderr)
-                else:
-                    self.assertNotEqual(checked.returncode,0)
-                    self.assertIn('installer-storage-origin-unproven',checked.stderr)
+            binding=dict(runtimeRoot=str(root),releaseId='new',workerPid=os.getpid(),installerSha256='b'*64,
+                         archiveSha256='a'*64,packageManifestSha256='c'*64)
+            for action,value in [('create',binding),('force-begin',None),('apply-begin',None)]:
+                result=run(action,value)
+                self.assertEqual(result.returncode,0,result.stderr)
+            receipt=installer.read_update_original(root,'original')
+            self.assertEqual(receipt['phase'],'installer-applying')
+            self.assertNotIn('autonomousBackup',receipt['metadata'])
+            self.assertFalse((cache/'backup').exists())
+            self.assertNotEqual(run('backup').returncode,0)
+            self.assertEqual(installer.read_update_original(root,'original'),receipt)
+            self.assertEqual((database.stat().st_dev,database.stat().st_ino),(original.st_dev,original.st_ino))
+            with closing(sqlite3.connect(database)) as db:
+                self.assertEqual(db.execute('SELECT value FROM sample').fetchall(),[(71,)])
+            self.assertEqual(json.loads(config.read_text(encoding='utf-8')),{"marker":"durable-user-data"})
 
     def test_flat_continuation_avoids_real_sqlite_backup_path_failure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1271,6 +1244,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         "ready_process_proof": dict(return_value=([host, node], (root, root))),
                         "process_snapshot": dict(side_effect=snapshots),
                         "extract_verified": dict(return_value=dict(releaseId="new")),
+                        "ready_package_preflight": {},
                     }.items():
                         mocks.enter_context(patch.object(installer, name, **kwargs))
                     if trace_failure:
@@ -1361,16 +1335,19 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     "read_update_original": dict(return_value=None),
                     "ready_process_proof": dict(side_effect=RuntimeError("No Ready owner")),
                     "extract_verified": dict(return_value=dict(releaseId="new")),
+                    "ready_package_preflight": {},
                     "stop_selected": dict(side_effect=[[], [late_host], [], [], []]),
                 }.items():
                     mocks.enter_context(patch.object(installer, name, **kwargs))
                 mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=run))
+                mocks.enter_context(patch.object(installer, "ready_package_command",
+                    return_value=["node", str(cache/"install-prepared.mjs")]))
                 launch = mocks.enter_context(patch.object(installer.subprocess, "Popen"))
                 with self.assertRaises(subprocess.CalledProcessError):
                     installer.autonomous_worker(request)
                 launch.assert_not_called()
             self.assertEqual(actions, ["previous", "create", "codex-preflight", "force-begin",
-                                       "backup", "apply-begin", "unknown", "wait-wake"])
+                                       "apply-begin", "unknown", "wait-wake"])
             self.assertIn("Previous runtime lexical launch root could not be verified",
                           (cache/"worker.log").read_text(encoding="utf-8"))
 
@@ -1420,6 +1397,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 mocks.enter_context(patch.object(installer, "ready_process_proof",
                                                return_value=([host, node], (runtime, runtime))))
                 mocks.enter_context(patch.object(installer, "extract_verified", return_value=dict(releaseId="new")))
+                mocks.enter_context(patch.object(installer, "ready_package_preflight"))
                 stop = mocks.enter_context(patch.object(installer, "stop_selected"))
                 mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=observe))
                 with self.assertRaises((ValueError, RuntimeError)):
@@ -1501,6 +1479,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 mocks.enter_context(patch.dict(os.environ, {"LOCALAPPDATA": str(local),
                                                             "USERPROFILE": str(base / "profile")}))
                 mocks.enter_context(patch.object(installer, "extract_verified", return_value=dict(releaseId="new")))
+                mocks.enter_context(patch.object(installer, "ready_package_preflight"))
                 mocks.enter_context(patch.object(installer, "verified_worker_scope",
                                                   return_value=dict(pid=os.getpid())))
                 mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=run))

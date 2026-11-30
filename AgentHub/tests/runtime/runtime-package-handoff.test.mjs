@@ -222,7 +222,8 @@ async function recoveryHelper(t) {
   const base = path.join(source, "WIP"); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, "package-backup-recovery-test-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const pending = ["src/runtime/runtime-package-handoff.mjs"], included = new Set();
+  const pending = ["src/runtime/runtime-package-handoff.mjs",
+    "src/infrastructure/process/release-lock-publisher.cs"], included = new Set();
   while (pending.length) {
     const file = pending.shift();
     if (included.has(file)) continue;

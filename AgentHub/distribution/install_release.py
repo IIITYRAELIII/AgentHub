@@ -2053,9 +2053,9 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     'apply-begin':['installer-retiring','installer-applying'],
   }[action];
   const binding=op?.metadata?.autonomousInstaller;
-  const historicalStopped=action==='apply-begin' && op?.phase==='installer-stopping'
-    && (op.metadata?.autonomousResume || op.metadata?.autonomousPartialResume);
-  if(op?.status!=='running' || (op.phase!==before && !historicalStopped) || !binding
+  const provedStopped=action==='apply-begin' && op?.phase==='installer-stopping'
+    && (binding?.workerPid===process.ppid || op.metadata?.autonomousResume || op.metadata?.autonomousPartialResume);
+  if(op?.status!=='running' || (op.phase!==before && !provedStopped) || !binding
     || (action==='native-stop-begin' && (binding.nativeStopFence!==1 || binding.workerPid!==process.ppid)))
     throw Error('Installer effect checkpoint does not own this phase');
   const changed=await mutate(()=>store.transition(id,{phase:after},{expectedRevision:op.revision}));
