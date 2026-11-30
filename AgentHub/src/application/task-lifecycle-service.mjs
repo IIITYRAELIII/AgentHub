@@ -41,7 +41,7 @@ export class TaskIntegrationConflictError extends Error {
 
 export class TaskAwaitIntegrationError extends Error {
   constructor(cause) {
-    super(`Await integration evidence failed; Task status was not changed: ${cause.message}`, { cause });
+    super(`Accept integration evidence failed; Task status was not changed: ${cause.message}`, { cause });
     this.code = "TASK_AWAIT_INTEGRATION_FAILED";
     if (cause.binding) this.details = { nativeResolutionBinding: cause.binding,
       diffPath: cause.diffPath, extraPaths: cause.extraPaths ?? [] };

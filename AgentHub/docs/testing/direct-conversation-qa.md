@@ -100,7 +100,7 @@ serialization stay unchanged. A real locked SQLite fixture covers exact failure
 propagation and the following queued write.
 
 Earlier dated results in `design-qa.md` describe their original source snapshots.
-They do not establish current combined-result acceptance, actual Test admission,
+They do not establish current combined-result acceptance, actual Integrate admission,
 production delivery or a physical-device accessibility audit. The combined
 source, affected checks and incoming decision are recorded separately.
 
