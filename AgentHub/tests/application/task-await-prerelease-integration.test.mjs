@@ -528,7 +528,7 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
   assert.equal(await git(retained.releaseRoot, "show", "HEAD:third.txt"), "third");
 });
 
-for (const changedAuthority of ["publication", "primary", "PreRelease", "dev"]) test(`ordinary Await handles a change to ${changedAuthority} during its final plan`, async t => {
+for (const changedAuthority of ["publication", "primary", "PreRelease", "dev", "receipt"]) test(`ordinary Await handles a change to ${changedAuthority} during its final plan`, async t => {
   const timings = [];
   const f = await fixture(t, { recordTiming: event => timings.push(event) });
   const first = await f.testedTask("First", "first.txt", "first\n");
@@ -552,6 +552,13 @@ for (const changedAuthority of ["publication", "primary", "PreRelease", "dev"]) 
       if (changedAuthority === "publication") f.publication.repositories[0].revision = newPublication;
       else if (changedAuthority === "dev") {
         await git(f.primary, "update-ref", "refs/heads/dev", candidate.baseCommit);
+      } else if (changedAuthority === "receipt") {
+        const db = new DatabaseSync(f.databaseFile);
+        try {
+          db.prepare(`UPDATE hub_task_lifecycle_outcomes
+            SET result_json = json_set(result_json, '$.evidence.resultCommit', ?)
+            WHERE operation_id = ?`).run(candidate.baseCommit, "test-" + next.id);
+        } finally { db.close(); }
       } else {
         await writeFile(app, changedContent);
         if (changedAuthority === "primary") await git(f.primary, "add", "--", "app.txt");
@@ -565,8 +572,8 @@ for (const changedAuthority of ["publication", "primary", "PreRelease", "dev"]) 
       return result;
     }
     return { ...result, validateCurrent: async () => {
-      await result.validateCurrent();
       await changeAfterRefPromotion();
+      await result.validateCurrent();
     } };
   };
   const acceptance = f.lifecycle.updateWorkflowStatus({
@@ -590,8 +597,10 @@ for (const changedAuthority of ["publication", "primary", "PreRelease", "dev"]) 
     assert.equal(timings.some(event => event.operationId === operationId && event.stage === "release:primary-dirty"), false);
     return;
   }
-  if (changedAuthority === "dev") {
-    await assert.rejects(acceptance, { code: "TASK_AWAIT_INTEGRATION_FAILED" });
+  if (changedAuthority === "dev" || changedAuthority === "receipt") {
+    await assert.rejects(acceptance, changedAuthority === "receipt"
+      ? { code: "TASK_AWAIT_INTEGRATION_FAILED", message: /Committed Integrate receipt/u }
+      : { code: "TASK_AWAIT_INTEGRATION_FAILED" });
     assert.equal(await git(candidate.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
     assert.deepEqual(await readFile(checkpointFile), checkpoint);
   } else {
@@ -745,6 +754,46 @@ test("Await leaves PreRelease unchanged after SQLite rejection and rebuilds it a
     error.code === "ENOENT" ? [] : Promise.reject(error)
   )), []);
 });
+
+test("ordinary Accept reconciles an already-promoted append under its original ID", async t => {
+  const f = await fixture(t);
+  const first = await f.testedTask("First", "first.txt", "first\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "warm-prefix" });
+  const held = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const next = await f.testedTask("Pending", "second.txt", "second\n");
+  const read = f.taskBoard.lifecycleOutcome.bind(f.taskBoard);
+  const commitStatus = f.taskBoard.commitWorkflowTransition.bind(f.taskBoard);
+  f.taskBoard.commitWorkflowTransition = async ({operationId, ...binding}) => {
+    if (operationId === "warm-original") throw new Error("transport lost before commit");
+    return commitStatus({operationId, ...binding});
+  };
+  f.taskBoard.lifecycleOutcome = id => {
+    if (id === "warm-original") throw new Error("injected unresolved readback");
+    return read(id);
+  };
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: next.id, status: "awaiting_implementation",
+    operationId: "warm-original" }), { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
+  const pending = await git(held.releaseRoot, "rev-parse", "PreRelease");
+  const checkpoint = await readFile(held.checkpointFile);
+  assert.notEqual(pending, held.preReleaseHead);
+  assert.equal(f.taskBoard.lifecycleTransition("warm-original").phase, "pending_git");
+  assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: next.id, status: "awaiting_implementation",
+    operationId: "different-id" }));
+  f.taskBoard.commitWorkflowTransition = commitStatus;
+  f.taskBoard.lifecycleOutcome = read;
+  f.taskGitWorkspaces.recoverProcessTreeGuard = async () => ({ recovered: true });
+  const recovered = await f.lifecycle.reconcileUnknownWorkflowStatus({ taskId: next.id, operationId: "warm-original",
+    projectRoot: f.primary, guardId: "warm-exact-guard", proof: { confirmed: true } });
+  assert.equal(recovered.result.task.workflowStatus, "awaiting_implementation");
+  assert.equal(await git(held.releaseRoot, "rev-parse", "PreRelease"), pending);
+  assert.deepEqual(await readFile(held.checkpointFile), checkpoint);
+  assert.equal(await git(held.releaseRoot, "show", "PreRelease:first.txt"), "first");
+  const outcome = read("warm-original");
+  assert.equal(outcome.result.evidence.nativeAwaitProof.head, pending);
+  assert.equal(outcome.result.task.id, next.id);
+});
+
 
 test("ambiguous Await preserves its pending operation and rebuilds the candidate during recovery", async (t) => {
   const f = await fixture(t);

@@ -156,11 +156,21 @@ export class TaskCompositionPlanService {
   async planAcceptance(workspaceId, { acceptingTask, selectedTaskIds = null, checkBaseline = null,
     previousDiffs = null, integrateReceipts = null } = {}) {
     const receiptRead = integrateReceipts && typeof this.taskBoard.integrateReceiptForRelease === "function"
-      && typeof this.taskBoard.releaseTasksSnapshot === "function" ? (task, reference) => {
+      && typeof this.taskBoard.releaseTasksSnapshot === "function" ? (task, reference, { validate = false } = {}) => {
         if (task.squashTransfer) return null;
         const key = JSON.stringify([task.id, reference.projectRoot, reference.branch, reference.resultCommit]);
-        if (!integrateReceipts.has(key)) integrateReceipts.set(key,
-          this.taskBoard.integrateReceiptForRelease({ taskId: task.id, workspaceId, ...reference }));
+        const request = { taskId: task.id, workspaceId, ...reference };
+        if (validate) {
+          const expected = integrateReceipts.get(key) ?? null;
+          const current = this.taskBoard.integrateReceiptForRelease({
+            ...request, ...(expected ? { operationId: expected.operationId } : {}),
+          });
+          if (JSON.stringify(current) !== JSON.stringify(expected)) {
+            throw new Error("Committed Integrate receipt changed during PreRelease preparation");
+          }
+          return current;
+        }
+        if (!integrateReceipts.has(key)) integrateReceipts.set(key, this.taskBoard.integrateReceiptForRelease(request));
         return integrateReceipts.get(key);
       } : null;
     const readRows = () => this.#readTasks(workspaceId, receiptRead ? acceptingTask.id : null);
@@ -184,7 +194,8 @@ export class TaskCompositionPlanService {
       // an identity-only snapshot cannot stand in for those proofs.
       const fresh = await readRows();
       const currentTasks = this.#projectTasks(fresh, acceptingTask, selectedTaskIds);
-      const currentAuthorities = await this.#currentAuthorities(currentTasks, receiptRead);
+      const currentAuthorities = await this.#currentAuthorities(currentTasks, receiptRead
+        && ((task, reference) => receiptRead(task, reference, { validate: true })));
       if (releaseAuthority(rows, acceptingTask, authorities)
           !== releaseAuthority(fresh, acceptingTask, currentAuthorities)) {
         throw new Error("release plan authority changed during PreRelease rebuild");

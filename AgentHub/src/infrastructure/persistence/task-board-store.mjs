@@ -3231,9 +3231,12 @@ export class TaskBoardStore {
     });
   }
 
-  integrateReceiptForRelease({ taskId, workspaceId, projectRoot, branch, resultCommit } = {}) {
+  integrateReceiptForRelease({ taskId, workspaceId, projectRoot, branch, resultCommit, operationId = null } = {}) {
     return this.#withDatabase(database => {
-      const outcomes = database.prepare(`
+      const outcomes = operationId ? database.prepare(`
+        SELECT operation_id, result_json, completed_at_ms FROM hub_task_lifecycle_outcomes
+        WHERE operation_id = ? AND task_id = ? AND kind = 'workflow'
+      `).iterate(operationId, taskId) : database.prepare(`
         SELECT operation_id, result_json, completed_at_ms FROM hub_task_lifecycle_outcomes
         WHERE task_id = ? AND kind = 'workflow'
           AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
@@ -3254,8 +3257,8 @@ export class TaskBoardStore {
         const integration = evidence?.response?.gitIntegration;
         const selected = this.#selectedCompositionForRelease(database, { taskId, projectRoot, resultCommit });
         const baseCommit = source?.baseCommit ?? selected?.selectedComposition?.taskBaseCommit;
-        if (task.id !== taskId || task.workspaceId !== workspaceId || evidence?.outcome !== "integrated"
-            || evidence.resultCommit !== resultCommit || reference?.resultCommit !== resultCommit
+        if (task.id !== taskId || task.workspaceId !== workspaceId || task.workflowStatus !== "testing"
+            || evidence?.outcome !== "integrated" || evidence.resultCommit !== resultCommit || reference?.resultCommit !== resultCommit
             || reference.branch !== branch || source?.branch !== branch || source.headCommit !== resultCommit
             || integration?.integrated !== true || integration.devHeadCommit !== evidence.devHeadCommit
             || ![baseCommit, evidence.devHeadCommit].every(value => /^[a-f0-9]{40}$/u.test(value ?? ""))) {
@@ -3263,7 +3266,8 @@ export class TaskBoardStore {
         }
         return { operationId: row.operation_id, projectRoot: reference.projectRoot, resultCommit, baseCommit,
           devCommit: evidence.devHeadCommit, alreadyIntegrated: integration.alreadyIntegrated === true,
-          order: Number(row.completed_at_ms), ...selected };
+          order: Number(row.completed_at_ms), recordHash: createHash("sha256").update(row.result_json).digest("hex"),
+          ...selected };
       }
       return null;
     });

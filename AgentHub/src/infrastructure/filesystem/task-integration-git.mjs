@@ -1600,7 +1600,7 @@ export class TaskIntegrationGitService {
     const oid = value => /^[a-f0-9]{40}$/u.test(value ?? "");
     const branchRef = `refs/heads/${RELEASE_BRANCH}`;
     const before = journal.before;
-    const sameOwnedHead = journal.confirmedAwaitPrefix === true && journal.requestId === original.operationId
+    const sameOwnedHead = /^[a-f0-9]{64}$/u.test(journal.authorityHash ?? "") && journal.requestId === original.operationId
       && before?.branch === journal.target && before.head === journal.target;
     if (sha256(bytes) !== journalHash || journal.version !== 1 || journal.policy !== NATIVE_RELEASE_POLICY
         || journal.phase !== "prepared" || journal.publishedNotesArchive || journal.awaitSuccessor
@@ -1875,27 +1875,39 @@ export class TaskIntegrationGitService {
             || await durablePublishedRevision(this.#environment, initial.root) !== published
             || remote.split(/\s/u)[0] !== nativeAwaitRecovery.originMainCommit) throw new Error("Original Await archive authority changed");
       };
-      const interrupted = nativeAwaitRecovery?.preparedPromotion;
-      if (interrupted && (workspaceId !== nativeAwaitRecovery.workspaceId || !commitPrepared
-          || awaitOperationId !== nativeAwaitRecovery.operationId || forwardPreparation || preparationGuard
-          || !requestedTasks.some(task => task.taskId === nativeAwaitRecovery.taskId
-            && task.resultCommit === nativeAwaitRecovery.resultCommit))) {
+      const journalFile = path.join(layout.root, "native-preparation.json");
+      const originalJournal = awaitOperationId && !nativeAwaitRecovery ? await readJson(journalFile) : null;
+      if (originalJournal?.phase === "prepared" && originalJournal.requestId !== awaitOperationId) {
+        throw interruptedAwaitRefusal("unresolved preparation needs its original reconciliation");
+      }
+      // The guard-based continuation can finish its own already-promoted
+      // checkpoint. Only explicit promotion admission can move an old ref.
+      const samePromotedOriginal = originalJournal?.phase === "prepared"
+        && /^[a-f0-9]{64}$/u.test(originalJournal.authorityHash ?? "") && !prefix && !forwardPreparation && !preparationGuard;
+      const original = nativeAwaitRecovery ?? (samePromotedOriginal ? {
+        operationId: awaitOperationId, workspaceId, taskId: appendTaskId,
+        resultCommit: requestedTasks.find(task => task.taskId === appendTaskId)?.resultCommit,
+        preparedPromotion: { journalHash: sha256(await awaitEvidenceBytes(journalFile)) },
+      } : null);
+      const interrupted = original?.preparedPromotion;
+      if (interrupted && (workspaceId !== original.workspaceId || !commitPrepared
+          || awaitOperationId !== original.operationId || forwardPreparation || preparationGuard
+          || !requestedTasks.some(task => task.taskId === original.taskId
+            && task.resultCommit === original.resultCommit))) {
         throw interruptedAwaitRefusal("original Await owner or selected result changed");
       }
       const preparedPromotion = interrupted
-        ? await this.#readInterruptedAwait(layout, initial, nativeAwaitRecovery, interrupted.journalHash)
+        ? await this.#readInterruptedAwait(layout, initial, original, interrupted.journalHash)
         : null;
-      const savedAppend = preparedPromotion?.journal.confirmedAwaitPrefix
-        ? await readSharedReleaseEvidence(layout.evidenceRoot, preparedPromotion.journal.manifestHash) : null;
-      const tasks = savedAppend ? normalizedFrozenTasks(savedAppend.tasks) : requestedTasks;
-      if (savedAppend && !sameFrozenSelection(tasks, requestedTasks)) {
-        throw interruptedAwaitRefusal("original confirmed append selection changed");
+      if (samePromotedOriginal && (preparedPromotion.oldCheckpoint || preparedPromotion.branch !== originalJournal.target
+          || preparedPromotion.checkout !== PRERELEASE_REF)) {
+        throw interruptedAwaitRefusal("original still requires promotion admission");
       }
-      if (awaitOperationId && !nativeAwaitRecovery) {
-        const journal = await readJson(path.join(layout.root, "native-preparation.json"));
-        if (journal?.phase === "prepared" && journal.requestId !== awaitOperationId) {
-          throw interruptedAwaitRefusal("unresolved preparation needs its original reconciliation");
-        }
+      const sealedManifest = preparedPromotion?.journal.authorityHash
+        ? await readSharedReleaseEvidence(layout.evidenceRoot, preparedPromotion.journal.manifestHash) : null;
+      const tasks = sealedManifest ? normalizedFrozenTasks(sealedManifest.tasks) : requestedTasks;
+      if (sealedManifest && !sameFrozenSelection(tasks, requestedTasks)) {
+        throw interruptedAwaitRefusal("original selected results changed");
       }
       const archive = nativeAwaitRecovery && !interrupted && !layout.shared ? await archivePublishedNotesCheckout({
         layout: { ...layout, primaryRoot: initial.root }, original: nativeAwaitRecovery.predecessor ?? nativeAwaitRecovery,
@@ -2167,7 +2179,7 @@ export class TaskIntegrationGitService {
       const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision,
         baseCommit: mergeBase, tasks: mergeTasks, ...(commonGitAppend ? { commonGitAppend } : {}) };
       const retainedTasks = commonGitAppend ? tasks.filter(task => task.taskId !== commonGitAppend.taskId) : [];
-      let releasePaths = savedAppend?.retainedReleasePaths;
+      let releasePaths = sealedManifest?.retainedReleasePaths;
       const verifyRetained = (head, tree) => commonGitAppend ? measureTaskOperation("native:await-retained", async () => {
         if (prefix) {
           const retained = new Set(prefix.manifest.retainedReleasePaths);
@@ -2192,8 +2204,9 @@ export class TaskIntegrationGitService {
       const preparedTargetRef = `refs/agent-hub/await-prepared/${mergeKey}`;
       const canWitness = typeof readAcceptedAwaitOutcome === "function" && awaitOperationId && commitPrepared
         && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard && !localSource;
-      const proofAuthority = canWitness ? taskGitIdentityHash({ repositoryRoot: initial.root,
-        primaryGitCommonDir: initial.commonDir, baseProvenance: provenance, historyAuthority }) : null;
+      const proofAuthority = sealedManifest ? preparedPromotion.journal.authorityHash : canWitness
+        ? taskGitIdentityHash({ repositoryRoot: initial.root, primaryGitCommonDir: initial.commonDir,
+          baseProvenance: provenance, historyAuthority }) : null;
       const readAcceptedPrefix = !commonGitAppend && canWitness && checkpoint?.phase === "prepared" ? () =>
         measureTaskOperation("native:accepted-prefix", async () => {
           const bytes = await awaitEvidenceBytes(path.join(layout.root, "native-preparation.json"), { optional: true });
@@ -2430,7 +2443,6 @@ export class TaskIntegrationGitService {
       const manifestHash = sha256(manifestText);
       const manifestFile = path.join(clone.evidenceRoot, `${manifestHash}.json`);
       const branchRef = `refs/heads/${RELEASE_BRANCH}`;
-      const journalFile = path.join(layout.root, "native-preparation.json");
       let journal = preparedPromotion?.journal ?? await readJson(journalFile);
       if (preparedPromotion && journal.manifestHash !== manifestHash) {
         throw interruptedAwaitRefusal("original prepared manifest, publication or selected set differs");
@@ -2445,7 +2457,7 @@ export class TaskIntegrationGitService {
       };
       let interruptedJournalHash = interrupted?.journalHash;
       const readPromotion = async () => {
-        const current = await this.#readInterruptedAwait(layout, initial, nativeAwaitRecovery, interruptedJournalHash);
+        const current = await this.#readInterruptedAwait(layout, initial, original, interruptedJournalHash);
         await assertPlainIsolationPath(clone.evidenceRoot);
         const existingManifest = await awaitEvidenceBytes(manifestFile, { optional: true });
         if ((existingManifest && !existingManifest.equals(Buffer.from(manifestText)))
@@ -2567,7 +2579,7 @@ export class TaskIntegrationGitService {
           }
           await requireCheckout(before.head);
           if (newOrdinaryPromotion) await validate();
-          if (prefix) {
+          if (canWitness) {
             // The original can read its sealed manifest even if interrupted
             // before the ref and checkpoint write.
             await mkdir(clone.evidenceRoot, { recursive: true });
@@ -2577,7 +2589,6 @@ export class TaskIntegrationGitService {
           journal = { version: 1, policy: NATIVE_RELEASE_POLICY, phase: "prepared",
             manifestHash, target: composition.head, targetTree: composition.tree, before,
             ...(commonGitAppend ? { commonGitAppend } : {}),
-            ...(prefix ? { confirmedAwaitPrefix: true } : {}),
             ...(canWitness ? { authorityHash: proofAuthority } : {}),
             ...(preflightRequestId || awaitOperationId
               ? { requestId: String(preflightRequestId ?? awaitOperationId) } : {}),
@@ -2608,7 +2619,7 @@ export class TaskIntegrationGitService {
         await validate();
         const current = preparedPromotion ? await readPromotion() : null;
         promotionPhase = "ref promotion";
-        if (current) {
+        if (current && !samePromotedOriginal) {
           if (typeof admitAwaitPromotion !== "function") throw interruptedAwaitRefusal("promotion admission is unavailable");
           const permit = await admitAwaitPromotion();
           if (permit.manifestHash !== manifestHash || permit.head !== composition.head || permit.tree !== composition.tree) {
@@ -2660,11 +2671,11 @@ export class TaskIntegrationGitService {
         ...(canWitness || preparedPromotion?.journal.authorityHash ? { nativeAwaitProof: {
           version: 1, operationId: awaitOperationId, workspaceId, repositoryRoot: initial.root, planRevision: revision,
           manifestHash, head: composition.head, tree: composition.tree,
-          authorityHash: proofAuthority ?? preparedPromotion?.journal.authorityHash,
+          authorityHash: proofAuthority,
         } } : {}),
         releaseGitCommonDir: clone.releaseGitCommonDir, primaryGitCommonDir: initial.commonDir,
         primaryPreserved: true, legacyLinkedHolders: initial.legacyLinkedHolders,
-        ...((nativeAwaitRecovery || localSource) ? { verifyNativeAwaitAuthority: async () => {
+        ...((preparedPromotion || nativeAwaitRecovery || localSource) ? { verifyNativeAwaitAuthority: async () => {
           await validate();
           if (preparedPromotion) await verifyPromotedCheckout();
         } } : {}),
