@@ -420,7 +420,7 @@ before closing the existing trace worker. Only twenty bounded code-location
 stacks and counters are retained through that worker; raw profiles, source text,
 values, absolute paths and unknown external function names are discarded.
 Sample spans share the runtime instance and use a distinct operation span ID
-per sample. Correlate its window with existing HTTP trace IDs and Test receipts
+per sample. Correlate its window with existing HTTP trace IDs and Integrate receipts
 for that runtime. Failure is diagnostic-only. A later qualifying tick may take
 a new sample after cooldown. See ADR-HUB-583-repeat-runtime-cpu-sample.
 This temporary owning-operator diagnostic is removable once the common runtime
@@ -579,10 +579,10 @@ rescanned. Historical full scans are bounded to 16 MiB; larger transcripts use
 managed terminal accounting and an explicit skipped-audit warning instead of
 unbounded worker memory and event-loop GC pressure.
 
-Provider turn start and completion do not snapshot Git repositories. Test owns
+Provider turn start and completion do not snapshot Git repositories. Integrate owns
 the Task Git snapshot and `dev` integration outside provider admission and
-terminal-delivery latency. Await prepares PreRelease before committing acceptance
-under the existing Workspace Await and Task ownership boundaries. A failed
+terminal-delivery latency. Accept prepares PreRelease before committing acceptance
+under the existing Workspace Accept and Task ownership boundaries. A failed
 preparation leaves the Task in Test (ADR-0055). It does not run release tests,
 builds or deployment. There is no release worker/generation workload (ADR-HUB-463).
 
@@ -1091,7 +1091,7 @@ arbitrary Workspace history or add background work to ordinary Task reads.
 Published-duplicate absorption is likewise explicit and outside snapshot,
 message and provider critical paths. It inspects only the source Task's bounded
 managed repository set and the survivor's exact stored result references while
-holding existing Await, Task and repository leases. It introduces no startup
+holding existing Accept, Task and repository leases. It introduces no startup
 scan, background reconciliation, provider request or second lifecycle owner.
 
 ## Explicit selection before test admission
@@ -1110,8 +1110,8 @@ arguments, content, tokens or paths. Client admission and final-result projectio
 join that original. Existing TaskGit traces retain queue/lease, composition,
 Git/I/O and persistence timings; do not count nested spans as additional wall
 time. Fast receipt delivery does not claim that composition became faster.
-Release planning seeks durable selected Test outcomes by Task in the existing
-journal. The partial index limits reads to outcomes that claim selected Test
+Release planning seeks durable selected Integrate outcomes by Task in the existing
+journal. The partial index limits reads to outcomes that claim selected Integrate
 evidence. Exact result and repository validation, ordering and the existing
 proof limit still apply. The writable Task store creates the index for existing
 journals. A read-only Task store can read the same outcomes before migration.
@@ -1146,7 +1146,7 @@ the protected body is not reported as queue wait. The same batch/log owner flush
 the summary on normal success or thrown failure. Process death before summary is
 still incomplete evidence, not a reconstructed aggregate or completed operation.
 Diagnostic sink failure cannot change outcomes. These measurements do not remove
-proofs, cache authority, optimize Await or establish production speedup. The next
+proofs, cache authority, optimize Accept or establish production speedup. The next
 otherwise-required lifecycle check must execute the reviewed instrumented owner;
 merely storing this code in a Task result does not instrument an older runtime.
 
@@ -1334,7 +1334,7 @@ bytes are reported separately from production disk reclamation or latency.
 No arbitrary product cap, new scan, dependency copy or skipped authority follows.
 See ADR-HUB-411-input-scoped-native-production.
 
-HUB-411 extends input-scoped production to the actual fresh Await caller, new
+HUB-411 extends input-scoped production to the actual fresh Accept caller, new
 generation clones, invocation validation and compatible Task dependencies. Record
 created logical bytes separately from physical allocations deduplicated by file
 identity; hardlinked byte counts are not new disk allocations. A disposable fixture
@@ -1342,7 +1342,7 @@ measures these producer effects, not reclaimed production GB or provider latency
 Existing repository/pool and exact dependency-key locks serialize only their own
 resources; an unknown process tree retains its original lifetime fence.
 
-Fresh durable Test and Await consumers link the immutable pool files that
+Fresh durable Integrate and Accept consumers link the immutable pool files that
 cover exactly the selected object set. Preparation reads pack indexes and file
 identities without packing or copying the full closure to each consumer. A
 legacy or repacked mixed pool materializes only the still-uncovered selection

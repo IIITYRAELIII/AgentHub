@@ -253,7 +253,7 @@ async function assertInheritedRepositoryFiles({ git, sourceCommit, agreedMainCom
   const changelog = Buffer.from("CHANGELOG.md").toString("hex");
   // Publication owns its already-published notes. Selected registered results
   // own exact root documentation, not arbitrary repository code/configuration.
-  // Only TaskGit's protected Test preview may supply its existing dev metadata;
+  // Only TaskGit's protected Integrate preview may supply its existing dev metadata;
   // release callers never inherit rolling dev or a caller-provided public flag.
   const selected = tasks.filter(task => task.baseCommit === agreedMainCommit).map(task => task.resultCommit);
   const candidates = [...new Set([...selected, ...inheritedMainMetadata])];
@@ -549,13 +549,13 @@ function samePublishedInstallation(pointer, expectedBytes, observedBytes) {
   }
   if (runtimeRetirementCandidates({ pointer }).reason !== null
       || runtimeRetirementCandidates({ pointer: observed }).reason !== null) return false;
-  // Published Test relies on the active and rollback bindings. Retirement of
+  // Published Integrate relies on the active and rollback bindings. Retirement of
   // already inactive releases changes only the separately owned retired list.
   const withoutRetired = value => ({ ...value, runtimeRetention: { ...value.runtimeRetention, retired: [] } });
   return isDeepStrictEqual(withoutRetired(pointer), withoutRetired(observed));
 }
 
-// Test uses the same installed-byte proof as preparation. Only the manifest's
+// Integrate uses the same installed-byte proof as preparation. Only the manifest's
 // retained source checkout supplies a candidate commit; it is not trusted until
 // the complete ordinary baseline verifier above accepts it.
 export async function installedNativeHistoryBaseline({ git, sourceGit, repositoryRoot,

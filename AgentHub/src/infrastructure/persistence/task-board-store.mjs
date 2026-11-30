@@ -2767,11 +2767,11 @@ export class TaskBoardStore {
           AND json_extract(result_json, '$.task.revision') <= ? AND completed_at_ms <= ?
         ORDER BY completed_at_ms DESC, operation_id DESC LIMIT 65`).all(task.id, ref.resultCommit,
           returned.priorTask.revision, returnedRow.completed_at_ms);
-      if (testedRows.length > 64) throw selectedCompositionRequiredError("absorbed prior Test history exceeds bounded lookup");
+      if (testedRows.length > 64) throw selectedCompositionRequiredError("absorbed prior Integrate history exceeds bounded lookup");
       const testedRow = testedRows.find(row => matches(JSON.parse(row.result_json).task));
       const tested = testedRow ? JSON.parse(testedRow.result_json) : null;
       if (!tested || !/^[0-9a-f]{40}$/u.test(tested.evidence.devHeadCommit ?? "")) {
-        throw selectedCompositionRequiredError("absorbed prior result has no exact successful Test receipt");
+        throw selectedCompositionRequiredError("absorbed prior result has no exact successful Integrate receipt");
       }
       if (tested.evidence.selectedCompositionRequired || tested.evidence.selectedComposition) {
         selectedCompositionFields({ taskId: task.id, resultCommit: ref.resultCommit,
@@ -2790,7 +2790,7 @@ export class TaskBoardStore {
     return this.#withDatabase(database => {
       const task = this.#taskWithRelease(database, this.#taskRow(database, taskId));
       const [prior] = this.#selectedAbsorptionPriorResults(database, [task], this.now());
-      if (!prior) throw new Error("Returned native Test has no exact normal return result");
+      if (!prior) throw new Error("Returned native Integrate has no exact normal return result");
       return prior;
     });
   }
@@ -2818,7 +2818,7 @@ export class TaskBoardStore {
           || !/^[a-f0-9]{40}$/u.test(tested.evidence?.devHeadCommit ?? "")
           || returned.evidence?.outcome !== "returned_for_correction"
           || returned.evidence?.acceptedResult?.resultCommit !== prior.resultCommit) {
-        throw selectedCompositionRequiredError("absorbed prior Test or return result changed");
+        throw selectedCompositionRequiredError("absorbed prior Integrate or return result changed");
       }
       return tested.evidence.devHeadCommit;
     });
@@ -2898,9 +2898,9 @@ export class TaskBoardStore {
       if (Number(refs.count) !== 1 || prior?.resultCommit !== returned
           || !sameResolvedPath(prior.projectRoot, projectRoot)
           || JSON.stringify(prior) !== JSON.stringify(evidence.priorResult)) {
-        throw new Error("Returned native Test original prior result or outcome changed");
+        throw new Error("Returned native Integrate original prior result or outcome changed");
       }
-    } else if (evidence.priorResult) throw new Error("Initial native Test cannot bind a prior result");
+    } else if (evidence.priorResult) throw new Error("Initial native Integrate cannot bind a prior result");
     const root = workspace && stream ? taskProjectRoot({
       workspace: { settings: parsedSettings(workspace.settings_json) },
       stream: { settings: parsedSettings(stream.settings_json) },
@@ -2911,7 +2911,7 @@ export class TaskBoardStore {
         || stream?.workspace_id !== workspace?.id || !root || !sameResolvedPath(root, projectRoot)
         || parsedSettings(workspace.settings_json).releaseWorkflowEnabled !== true
         || thread?.provider !== authority.provider || thread?.provider_thread_id !== authority.threadId) {
-      throw new Error("Initial native Test current SQL caller, assignment, Task or repository changed");
+      throw new Error("Initial native Integrate current SQL caller, assignment, Task or repository changed");
     }
   }
 
@@ -2975,7 +2975,7 @@ export class TaskBoardStore {
             throw new Error("Task lifecycle operation id was already used for another squash cutover");
           }
           if (JSON.stringify(JSON.parse(existing.evidence_json ?? "{}")?.initialNativeTest ?? null)
-              !== JSON.stringify(evidence?.initialNativeTest ?? null)) throw new Error("Initial native Test lifecycle binding changed");
+              !== JSON.stringify(evidence?.initialNativeTest ?? null)) throw new Error("Initial native Integrate lifecycle binding changed");
           if (JSON.stringify(existingAbsorbed ?? null) !== JSON.stringify(evidence?.absorbedInto ?? null)) {
             throw new Error("Task lifecycle operation id was already used for another absorption");
           }
@@ -3047,13 +3047,13 @@ export class TaskBoardStore {
         const absorptionInput = evidence?.nativeAbsorptionInput ?? evidence?.selectedComposition?.absorptionInput;
         if (evidence?.nativeAbsorptionHistory) {
           if (evidence?.selectedComposition || normalizedKind !== "workflow" || target !== "testing") {
-            throw selectedCompositionRequiredError("native accepted history requires ordinary Test");
+            throw selectedCompositionRequiredError("native accepted history requires ordinary Integrate");
           }
           this.#assertNativeAbsorptionHistory(database, evidence.nativeAbsorptionHistory, taskId);
         }
         if (absorptionInput) {
           if (normalizedKind !== "workflow" || target !== "testing") {
-            throw selectedCompositionRequiredError("absorbed proof requires an exact Test transition");
+            throw selectedCompositionRequiredError("absorbed proof requires an exact Integrate transition");
           }
           this.#assertSelectedAbsorptionState(database, { binding: absorptionInput, survivorTaskId: taskId });
         }
@@ -3091,7 +3091,7 @@ export class TaskBoardStore {
               || sourceReferences[0].branch !== squashTransfer.source.branch
               || survivorReferences[0].result_commit !== squashTransfer.previousResultCommit
               || survivorReferences[0].branch !== squashTransfer.survivor.branch) {
-            throw new Error("Task squash transfer source, survivor or Test results changed");
+            throw new Error("Task squash transfer source, survivor or Integrate results changed");
           }
         }
         const active = database.prepare(`
@@ -3240,7 +3240,7 @@ export class TaskBoardStore {
           AND json_extract(result_json, '$.evidence.outcome') = 'integrated'
           AND json_extract(result_json, '$.evidence.devHeadCommit') = ?
         ORDER BY completed_at_ms DESC, operation_id LIMIT 2`).all(workspaceId, devCommit);
-      if (rows.length !== 1) throw new Error("Native dev successor requires one exact committed Test outcome");
+      if (rows.length !== 1) throw new Error("Native dev successor requires one exact committed Integrate outcome");
       return this.lifecycleOutcome(rows[0].operation_id);
     });
   }
@@ -3248,7 +3248,7 @@ export class TaskBoardStore {
   admitInterruptedAwaitPromotion({ operationId, taskId, taskRevision, workspaceId, argumentsHash,
     manifestHash, head, tree } = {}) {
     if (!/^[0-9a-f]{64}$/u.test(manifestHash ?? "") || ![head, tree].every(oid => /^[0-9a-f]{40}$/u.test(oid ?? ""))) {
-      throw new Error("Interrupted Await promotion requires its exact manifest and target");
+      throw new Error("Interrupted Accept promotion requires its exact manifest and target");
     }
     const permit = { manifestHash, head, tree };
     return this.#withDatabase(database => {
@@ -3264,7 +3264,7 @@ export class TaskBoardStore {
         if (receipt?.tool_name !== "hub_task_status_update" || receipt.workspace_id !== workspaceId
             || receipt.arguments_hash !== argumentsHash || receipt.status !== "pending"
             || receipt.receipt_state !== "unknown" || receipt.cancellation) {
-          throw new Error("Original Await receipt or cancellation changed");
+          throw new Error("Original Accept receipt or cancellation changed");
         }
         const transition = database.prepare(`
           SELECT evidence_json FROM hub_task_lifecycle_transitions
@@ -3273,11 +3273,11 @@ export class TaskBoardStore {
         `).get(operationId, taskId, taskRevision);
         const task = this.#taskRow(database, taskId);
         if (!transition || task.workspace_id !== workspaceId || task.workflow_status !== "testing"
-            || Number(task.row_revision) !== taskRevision) throw new Error("Interrupted Await promotion Task CAS changed");
+            || Number(task.row_revision) !== taskRevision) throw new Error("Interrupted Accept promotion Task CAS changed");
         assertNoPendingTaskInterruption(database, taskId);
         const evidence = JSON.parse(transition.evidence_json ?? "{}");
         if (evidence.awaitPromotion && !Object.keys(permit).every(key => evidence.awaitPromotion[key] === permit[key])) {
-          throw new Error("Interrupted Await promotion permit changed");
+          throw new Error("Interrupted Accept promotion permit changed");
         }
         if (!evidence.awaitPromotion) {
           database.prepare("UPDATE hub_task_lifecycle_transitions SET evidence_json=? WHERE operation_id=?")
@@ -3353,7 +3353,7 @@ export class TaskBoardStore {
             || database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE operation_id = ?").get(receipt.requestId)
             || database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(receipt.requestId)
             || database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE task_id = ? AND phase IN ('pending_git','cleanup')").get(taskId)) {
-          throw new Error("Unadmitted Await original, lifecycle or Task CAS changed");
+          throw new Error("Unadmitted Accept original, lifecycle or Task CAS changed");
         }
         assertNoPendingTaskInterruption(database, taskId);
         const workspace = database.prepare("SELECT settings_json FROM hub_workspaces WHERE id = ?").get(current.workspace_id);
@@ -3362,7 +3362,7 @@ export class TaskBoardStore {
         const configuredRoot = workspace && taskProjectRoot({ workspace: { settings: parsedSettings(workspace.settings_json) },
           stream: stream ? { settings: parsedSettings(stream.settings_json) } : null });
         if (!configuredRoot || !projectRoot || !sameResolvedPath(configuredRoot, projectRoot)) {
-          throw new Error("Unadmitted Await repository or Workspace changed");
+          throw new Error("Unadmitted Accept repository or Workspace changed");
         }
         const noEffect = { version: 1, code: "WORKFLOW_AWAIT_NOT_ADMITTED", taskId, projectRoot,
           targetWorkflowStatus: args.status, expectedRevision: args.expected_task_revision, expectedWorkflowStatus: "testing",
@@ -3375,7 +3375,7 @@ export class TaskBoardStore {
           previousReceipt: structuredClone(receipt),
         };
         const outcome = { operationId: receipt.requestId, taskId, kind: "workflow", result: { noEffect } };
-        if (!workflowAdmissionNoEffectEvidence(outcome, receipt)) throw new Error("Unadmitted Await proof identity differs");
+        if (!workflowAdmissionNoEffectEvidence(outcome, receipt)) throw new Error("Unadmitted Accept proof identity differs");
         // The existing BEGIN owner checks this outcome in the same SQLite
         // transaction before any Git effect. A late original either committed
         // its transition first (and we refused above), or can no longer begin.
@@ -3388,7 +3388,7 @@ export class TaskBoardStore {
     });
   }
 
-  // The committed Test outcome is authoritative even if a filesystem receipt
+  // The committed Integrate outcome is authoritative even if a filesystem receipt
   // disappears. Read the existing outcome owner; never infer ordinary protocol
   // from the absence of an optional field in downstream release objects.
   selectedCompositionForRelease({ taskId, projectRoot, resultCommit } = {}) {
@@ -3397,7 +3397,7 @@ export class TaskBoardStore {
 
   #selectedCompositionForRelease(database, { taskId, projectRoot, resultCommit }) {
       const rows = database.prepare(SELECTED_TEST_OUTCOME_SQL).all(taskId, resultCommit);
-      if (rows.length > 64) throw selectedCompositionRequiredError("Test outcome history exceeds bounded proof lookup");
+      if (rows.length > 64) throw selectedCompositionRequiredError("Integrate outcome history exceeds bounded proof lookup");
       let selected = null;
       for (const row of rows) {
         const outcome = JSON.parse(row.result_json);
@@ -3417,11 +3417,11 @@ export class TaskBoardStore {
         if (evidence.resultCommit !== resultCommit
             || !sameResolvedPath(fields.selectedComposition.repositoryRoot, projectRoot)
             || evidence.devHeadCommit !== fields.selectedComposition.proofCommit) {
-          throw selectedCompositionRequiredError("durable Test repository/integration changed");
+          throw selectedCompositionRequiredError("durable Integrate repository/integration changed");
         }
         if (selected && selectedCompositionIdentity({ taskId, resultCommit, ...selected })
             !== selectedCompositionIdentity({ taskId, resultCommit, ...fields })) {
-          throw selectedCompositionRequiredError("ambiguous durable selected Test outcomes");
+          throw selectedCompositionRequiredError("ambiguous durable selected Integrate outcomes");
         }
         selected = fields;
       }
@@ -3473,7 +3473,7 @@ export class TaskBoardStore {
               || evidence.devHeadCommit !== metadataRecovery.devCommit
               || gitReferences.length !== 1 || gitReferences[0].resultCommit !== metadataRecovery.sourceCommit
               || evidence.response?.gitIntegration?.alreadyIntegrated !== true) {
-            throw new Error("Native Test metadata terminal proof changed");
+            throw new Error("Native Integrate metadata terminal proof changed");
           }
         }
         if (Number(current.row_revision) !== Number(expectedRevision)) {
@@ -3483,7 +3483,7 @@ export class TaskBoardStore {
         const promotion = evidence?.nativeAwaitRecovery?.preparedPromotion;
         if (promotion && (!originalEvidence.awaitPromotion
             || !["manifestHash", "head", "tree"].every(key => originalEvidence.awaitPromotion[key] === promotion[key]))) {
-          throw new Error("Interrupted Await terminal promotion permit changed");
+          throw new Error("Interrupted Accept terminal promotion permit changed");
         }
         const initialNativeTest = originalEvidence?.initialNativeTest;
         if (initialNativeTest) {
@@ -3492,7 +3492,7 @@ export class TaskBoardStore {
               || evidence.resultCommit !== initialNativeTest.identity.sourceCommit
               || evidence.response?.gitWorkspace?.headCommit !== initialNativeTest.identity.sourceCommit
               || evidence.response?.gitWorkspace?.branch !== initialNativeTest.identity.sourceBranch
-              || evidence.response?.gitIntegration?.integrated !== true) throw new Error("Initial native Test terminal binding changed");
+              || evidence.response?.gitIntegration?.integrated !== true) throw new Error("Initial native Integrate terminal binding changed");
         }
         const pendingSelected = originalEvidence.selectedComposition;
         const pendingNativeInput = originalEvidence.nativeAbsorptionInput;
@@ -3518,7 +3518,7 @@ export class TaskBoardStore {
             if (reused?.kind !== "native-task-integration-v1"
                 || JSON.stringify(originalNativeAbsorption(reused)) !== JSON.stringify(pendingNativeHistory)
                 || evidence?.response?.gitIntegration?.alreadyIntegrated !== true) {
-              throw selectedCompositionRequiredError("native reuse has no exact original Test result");
+              throw selectedCompositionRequiredError("native reuse has no exact original Integrate result");
             }
           }
         }
@@ -3762,7 +3762,7 @@ export class TaskBoardStore {
         const task = this.#taskWithRelease(database, this.#taskRow(database, outcome.task_id));
         const rollback = {
           completed: true,
-          reason: String(error?.message ?? error ?? "Await rebuild failed").slice(0, 4000),
+          reason: String(error?.message ?? error ?? "Accept rebuild failed").slice(0, 4000),
           completedAtMs: this.now(),
         };
         database.prepare(`
@@ -4116,7 +4116,7 @@ export class TaskBoardStore {
             : [],
         };
       } catch {
-        throw new Error(`invalid pending Await rebuild evidence for Workspace ${workspaceId}`);
+        throw new Error(`invalid pending Accept rebuild evidence for Workspace ${workspaceId}`);
       }
     });
   }

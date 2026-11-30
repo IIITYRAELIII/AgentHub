@@ -1,15 +1,15 @@
 # Agent Hub Server
 
-Native source delivery after a normal Test/Await return uses existing
+Native source delivery after a normal return from Test or Await uses existing
 `task:await-cutover` with `--returned-native-test` instead of
 `--initial-native-test`, plus `--expected-returned-result-commit` naming the
 preserved unique accepted result. All exact source/tree/branch, Task CAS/caller,
 main/dev/publication/candidate/plan/runtime arguments and `--confirm-cutover`
-remain required. SQL verifies successful Test and normal-return originals itself;
+remain required. SQL verifies successful Integrate and normal-return originals itself;
 Git requires descendant source. This does not clear refs, rewrite receipts, publish
 or install. Retry UNKNOWN with its original request and arguments. Verified installed
 native capability closes new bootstrap admissions and retains historical recovery;
-ordinary Test subsequently uses that installed owner.
+ordinary Integrate subsequently uses that installed owner.
 
 Ранние этапы запуска сохраняют строки `[startup]` в существующем `agent-hub.log`
 до открытия SQLite и запуска фоновых обработчиков. Строки связываются через PID,
@@ -273,7 +273,7 @@ Hub фиксирует весь Task-worktree локальным commit, пол�
 Конфликт merge показывается явно, но не запрещает выбранный пользователем статус.
 
 Если принятый локальный `main` уже ушёл вперёд опубликованного коммита, а
-управляемый `dev` сохранил результаты других Test, оператор сначала отдельно
+управляемый `dev` сохранил результаты других операций Integrate, оператор сначала отдельно
 сверяет и принимает точные новые коммиты `main`. Затем доступна одна явная
 операция `npm run release:policy -- task-dev-bootstrap enable --project-root
 <repository> --accepted-main <sha> --expected-dev <sha> --published-revision
@@ -290,7 +290,7 @@ Hub фиксирует весь Task-worktree локальным commit, пол�
 
 Механизм выпуска удалён. Настройки "Ветки задач" и "Приёмка задач"
 сохраняют управляемые Task-ветки и полномочия приёмки; release API/worker они не
-включают. Test интегрирует результат в dev, Await — в PreRelease с прежними
+включают. Integrate интегрирует результат в dev и устанавливает Test. Accept интегрирует результат в PreRelease и устанавливает Await с прежними
 проверками содержимого, истории, полномочий и CAS. Сохранённые пользовательские
 правила и исторические данные автоматически не переписываются.
 
@@ -363,7 +363,7 @@ Workspace; заголовки статусов общие и закреплен�
 в `dev`, а затем одним CAS обновляет workflow-статус и Git references. Empty diff
 возвращается как `no_result`; конфликт или ошибка Git сохраняют прежние статус и
 references. `Awaiting implementation` не создаёт новый result: он проверяет уже
-принадлежащий Test результат и его интеграцию, включает его в композицию
+результат операции Integrate и его интеграцию, включает его в композицию
 `PreRelease` и только после успеха фиксирует статус одним CAS. `Done` опирается
 на проверенную публикацию и не создаёт результат. `Done` становится
 release-completion evidence только после проверенного production-релиза.

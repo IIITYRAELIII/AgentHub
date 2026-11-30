@@ -58,6 +58,7 @@ for(const outerWriteFails of [false,true])test(`Await lifecycle persistence fail
   assert.equal(value.taskOperation.execution.state,outerWriteFails?'unresolved':'unknown');
   assert.equal(value.taskOperation.completionFailure.persistenceError.message,persistence.message);
   assert.equal(value.taskOperation.completionFailure.originalError.code,'TASK_AWAIT_INTEGRATION_FAILED');
+  assert.match(value.taskOperation.completionFailure.originalError.message,/^Accept integration evidence failed/u);
   assert.equal(value.taskOperation.completionFailure.effects,'retained_unknown');
   const opened=await f.open(),peer=f.service(opened,false);
   const token=peer.contextToken({provider:'codex',threadId:`${f.successor.id}-thread`});
