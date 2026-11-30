@@ -2299,7 +2299,14 @@ export class LocalTaskSyncStore {
     const rows = measureStartupWork(startStartupSpan, "pre-web-journal-search-read", () => {
       const columns = "provider, thread_id, task_thread_id, turn_id, record_json";
       const filter = incremental ? "WHERE changed_revision > ? AND changed_revision <= ?" : "";
-      if (incremental) {
+      // Pick the legacy sorter without reading any record_json into JavaScript.
+      const legacyOrder = incremental && this.#database.prepare(`
+        SELECT 1 FROM journal_records ${filter}
+          AND (typeof(completed_at_ms) NOT IN ('null', 'integer', 'real')
+            OR typeof(provider) <> 'text' OR typeof(thread_id) <> 'text' OR typeof(turn_id) <> 'text')
+        LIMIT 1
+      `).get(...range);
+      if (incremental && !legacyOrder) {
         // Sort references to the records instead of copying record_json through
         // SQLite's temporary sorter. Keep BINARY ties and exact SQLite integers.
         const read = this.#database.prepare(`
@@ -2309,12 +2316,7 @@ export class LocalTaskSyncStore {
           FROM journal_records ${filter}
         `);
         read.setReadBigInts(true);
-        const changed = read.all(...range);
-        if (changed.every(({ provider, thread_id, turn_id, completed_at_ms }) =>
-          typeof provider === "string" && typeof thread_id === "string" && typeof turn_id === "string"
-          && (completed_at_ms === null || typeof completed_at_ms === "bigint" || typeof completed_at_ms === "number"))) {
-          return changed.sort(compareJournalSearchOrder);
-        }
+        return read.all(...range).sort(compareJournalSearchOrder);
       }
       return this.#database.prepare(`
         SELECT ${columns} FROM journal_records ${filter}
