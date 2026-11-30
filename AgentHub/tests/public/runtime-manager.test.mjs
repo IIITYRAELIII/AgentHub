@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
@@ -25,6 +26,25 @@ import { captureRuntimeReleaseBinding } from "../../src/infrastructure/filesyste
 import { relativeModuleSpecifiers } from "../../src/infrastructure/filesystem/module-import-specifiers.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
+
+test("rollback leaves the pointer unchanged while an older runtime cannot read terminal references", async t => {
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-outbox-rollback-"));
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  await mkdir(path.join(runtimeRoot, "data"));
+  await mkdir(path.join(runtimeRoot, "releases", "old"), { recursive: true });
+  const pointerFile = path.join(runtimeRoot, "current.json");
+  await writeFile(pointerFile, JSON.stringify({ current: "new", previous: "old" }));
+  const db = new DatabaseSync(path.join(runtimeRoot, "data", "runtime.sqlite"));
+  try {
+    db.exec("CREATE TABLE provider_turn_terminal_outbox (payload_json TEXT NOT NULL); INSERT INTO provider_turn_terminal_outbox VALUES ('')");
+    await assert.rejects(rollbackRuntime({ runtimeRoot }), /Restore the terminal outbox payloads/u);
+    assert.equal(JSON.parse(await readFile(pointerFile, "utf8")).current, "new");
+    db.exec("UPDATE provider_turn_terminal_outbox SET payload_json = '{}'");
+    assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "old", previous: "new" });
+  } finally {
+    db.close();
+  }
+});
 
 async function copyFixtureModuleClosure(sourceRoot, selected) {
   const copied = new Set();

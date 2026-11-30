@@ -15,6 +15,21 @@ const COMPLETION_WRITER_REQUIRES_LOCK = Symbol("completion-writer-requires-lock"
 const TERMINAL_PAYLOAD_METADATA_MIGRATION_LIMIT = 200;
 const TERMINAL_PAYLOAD_METADATA_SAMPLE_CHARS = (2 * 1024 * 1024) + 1;
 
+// An empty outbox payload references the current terminal with the exact same
+// revision. Older revisions retain their own bytes in the outbox.
+const OUTBOX_COLUMNS = `
+  outbox.provider, outbox.thread_id, outbox.turn_id, outbox.terminal_revision,
+  outbox.state, outbox.attempt_count, outbox.last_error,
+  COALESCE(NULLIF(outbox.payload_json, ''), terminal.payload_json) AS payload_json,
+  outbox.command_state, outbox.command_client_user_message_id, outbox.command_last_error,
+  outbox.command_updated_at, outbox.telegram_state, outbox.telegram_intent_json,
+  outbox.telegram_delivery_id, outbox.telegram_last_error, outbox.telegram_updated_at,
+  outbox.created_at, outbox.updated_at
+`;
+const CURRENT_TERMINAL_PAYLOAD = `
+  LEFT JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
+`;
+
 function text(value) {
   return String(value ?? "").trim();
 }
@@ -106,6 +121,7 @@ function terminalRow(row) {
 
 function outboxRow(row) {
   if (!row) return null;
+  if (row.payload_json == null) throw new Error("Terminal outbox payload reference has no exact revision");
   const state = String(row.state);
   if (!OUTBOX_STATES.has(state)) throw new Error(`invalid terminal outbox state ${state}`);
   const telegramState = String(row.telegram_state ?? "not-requested");
@@ -273,12 +289,10 @@ function selectTerminal(database, key) {
 
 function selectOutbox(database, key) {
   return outboxRow(database.prepare(`
-    SELECT provider, thread_id, turn_id, terminal_revision, state, attempt_count,
-      last_error, payload_json, command_state, command_client_user_message_id,
-      command_last_error, command_updated_at, telegram_state, telegram_intent_json,
-      telegram_delivery_id, telegram_last_error, telegram_updated_at, created_at, updated_at
-    FROM provider_turn_terminal_outbox
-    WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+    SELECT ${OUTBOX_COLUMNS}
+    FROM provider_turn_terminal_outbox AS outbox
+    ${CURRENT_TERMINAL_PAYLOAD}
+    WHERE outbox.provider = ? AND outbox.thread_id = ? AND outbox.turn_id = ? AND outbox.terminal_revision = ?
   `).get(key.provider, key.threadId, key.turnId, Number(key.terminalRevision)));
 }
 
@@ -516,6 +530,20 @@ export class ProviderTurnTerminalStore {
           basePayload?.history?.clientUserMessageId ?? basePayload?.completion?.clientUserMessageId,
         );
         const payloadJson = JSON.stringify(payload);
+        if (current) {
+          // Preserve the prior revision's raw bytes before replacing its owner.
+          // A full legacy outbox payload is already an independent revision.
+          database.prepare(`
+            UPDATE provider_turn_terminal_outbox AS outbox
+            SET payload_json = (
+              SELECT terminal.payload_json FROM provider_turn_terminals AS terminal
+              WHERE terminal.provider = outbox.provider AND terminal.thread_id = outbox.thread_id
+                AND terminal.turn_id = outbox.turn_id AND terminal.terminal_revision = outbox.terminal_revision
+            )
+            WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+              AND payload_json = ''
+          `).run(key.provider, key.threadId, key.turnId, current.terminalRevision);
+        }
         database.prepare(`
           INSERT INTO provider_turn_terminals (
             provider, thread_id, turn_id, terminal_revision, status, final_answer,
@@ -567,10 +595,9 @@ export class ProviderTurnTerminalStore {
             last_error, payload_json, command_state, command_client_user_message_id,
             command_updated_at, telegram_state, telegram_intent_json,
             telegram_updated_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, 'pending', 0, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           key.provider, key.threadId, key.turnId, terminalRevision,
-          payloadJson,
           commandClientUserMessageId ? "intent" : "not-required",
           commandClientUserMessageId || null,
           committedAt,
@@ -688,8 +715,8 @@ export class ProviderTurnTerminalStore {
       const database = this.#database();
       try {
         return database.prepare(`
-          SELECT outbox.* FROM provider_turn_terminal_outbox AS outbox
-          JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
+          SELECT ${OUTBOX_COLUMNS} FROM provider_turn_terminal_outbox AS outbox
+          JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
           WHERE command_state = 'intent'
           ORDER BY provider, thread_id, turn_id, terminal_revision
           LIMIT 100
@@ -707,11 +734,9 @@ export class ProviderTurnTerminalStore {
       const database = this.#database();
       try {
         return database.prepare(`
-          SELECT provider, thread_id, turn_id, terminal_revision, state, attempt_count,
-            last_error, payload_json, command_state, command_client_user_message_id,
-            command_last_error, command_updated_at, telegram_state, telegram_intent_json,
-            telegram_delivery_id, telegram_last_error, telegram_updated_at, created_at, updated_at
-          FROM provider_turn_terminal_outbox
+          SELECT ${OUTBOX_COLUMNS}
+          FROM provider_turn_terminal_outbox AS outbox
+          ${CURRENT_TERMINAL_PAYLOAD}
           WHERE ${filter}
           ORDER BY created_at, provider, thread_id, turn_id, terminal_revision
           LIMIT ?
@@ -727,11 +752,9 @@ export class ProviderTurnTerminalStore {
       const database = this.#database();
       try {
         return database.prepare(`
-          SELECT provider, thread_id, turn_id, terminal_revision, state, attempt_count,
-            last_error, payload_json, command_state, command_client_user_message_id,
-            command_last_error, command_updated_at, telegram_state, telegram_intent_json,
-            telegram_delivery_id, telegram_last_error, telegram_updated_at, created_at, updated_at
-          FROM provider_turn_terminal_outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
+          SELECT ${OUTBOX_COLUMNS}
+          FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
+          ${CURRENT_TERMINAL_PAYLOAD}
           WHERE state = 'pending'
           ORDER BY updated_at, created_at, provider, thread_id, turn_id, terminal_revision
           LIMIT ?

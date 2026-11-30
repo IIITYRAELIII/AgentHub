@@ -122,12 +122,14 @@ async function completionRecoveryFixture(t) {
   const dropLegacyTime = ({ provider, threadId, turnId, terminalRevision }) => {
     const db = new DatabaseSync(runtimeFile);
     try {
-      for (const table of ["provider_turn_terminals", "provider_turn_terminal_outbox"]) {
-        assert.equal(db.prepare(`UPDATE ${table}
-          SET payload_json = json_remove(payload_json, '$.completion.completedAt')
-          WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?`)
-          .run(provider, threadId, turnId, terminalRevision).changes, 1);
-      }
+      const key = [provider, threadId, turnId, terminalRevision];
+      const payload = db.prepare(`UPDATE provider_turn_terminals
+        SET payload_json = json_remove(payload_json, '$.completion.completedAt')
+        WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+        RETURNING payload_json`).get(...key);
+      assert.equal(db.prepare(`UPDATE provider_turn_terminal_outbox SET payload_json = ?
+        WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?`)
+        .run(payload.payload_json, ...key).changes, 1);
     } finally { db.close(); }
   };
   return { ...state, journal, telemetry, openOwner, readIndex, dropLegacyTime };

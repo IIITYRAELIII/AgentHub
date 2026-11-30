@@ -22,6 +22,7 @@ import { readReleaseToolPackage } from "../infrastructure/process/release-tool-p
 import { protectRuntimeConfig, protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
+import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
 import { captureRuntimeReleaseBinding, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { runtimePointerTransition, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
@@ -408,10 +409,26 @@ async function rollbackRuntimeOwned(runtimeRoot, lease) {
   const layout = runtimeLayout(runtimeRoot);
   const pointer = JSON.parse(await readFile(layout.currentFile, "utf8"));
   if (!pointer.previous) throw new Error("No previous runtime release is available");
-  await access(runtimeReleaseDirectory(runtimeRoot, pointer.previous));
+  const releaseRoot = runtimeReleaseDirectory(runtimeRoot, pointer.previous);
+  await access(releaseRoot);
+  await assertRuntimeRollbackDataCompatible(runtimeRoot, releaseRoot);
   await lease.assertOwned();
   await atomicJson(layout.currentFile, runtimeRollbackPointer({ pointer }));
   return { current: pointer.previous, previous: pointer.current };
+}
+
+export async function assertRuntimeRollbackDataCompatible(runtimeRoot, releaseRoot) {
+  const supportsReferences = root => exists(path.join(root, "src", "infrastructure", "persistence",
+    "terminal-outbox-payload-maintenance.mjs"));
+  if (await supportsReferences(releaseRoot)) return;
+  const databaseFile = path.join(runtimeLayout(runtimeRoot).dataDir, "runtime.sqlite");
+  if (!await exists(databaseFile)) return;
+  const running = await runtimeStatus({ runtimeRoot, requireProcessEvidence: true });
+  if (running.running && (!running.runningRelease
+    || await supportsReferences(runtimeReleaseDirectory(runtimeRoot, running.runningRelease)))) {
+    throw new Error("Stop the runtime before checking rollback storage compatibility");
+  }
+  await assertLegacyTerminalOutboxPayloads(databaseFile);
 }
 
 export async function runtimeStatus({ runtimeRoot = defaultRuntimeRoot(), requireProcessEvidence = false } = {}) {

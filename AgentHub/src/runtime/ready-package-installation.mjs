@@ -1,7 +1,7 @@
 import { readFile, mkdir, cp, rename, rm, lstat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { installPreparedRuntime, activateRuntime, runtimeStatus } from "./runtime-manager.mjs";
+import { installPreparedRuntime, activateRuntime, runtimeStatus, assertRuntimeRollbackDataCompatible } from "./runtime-manager.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { protectRuntimeDirectory, protectRuntimeConfig } from "../infrastructure/filesystem/runtime-security.mjs";
 import { withPublicationLock } from "../infrastructure/process/publication-lock.mjs";
@@ -109,7 +109,11 @@ return withPublicationLock(async () => {
   }
   const installed = await installPreparedRuntime({ runtimeRoot, releaseRoot, releaseId,
     beforeStableLauncherCommit: async () => { await requireStopped(); await requireUpgrade(); },
-    beforePointerCommit: async () => { await requireStopped(); await requireUpgrade(); } });
+    beforePointerCommit: async () => {
+      await requireStopped();
+      await requireUpgrade();
+      if (command === "rollback") await assertRuntimeRollbackDataCompatible(runtimeRoot, releaseRoot);
+    } });
   await activateRuntime({ sourceRoot: releaseRoot, runtimeRoot, retireLegacyConfig: false, retireWorkspaceRuntime: false });
   return { installed: installed.releaseId, restarted: false,
     next: "Configure your project/provider, then start the installed RuntimeHost explicitly." };
