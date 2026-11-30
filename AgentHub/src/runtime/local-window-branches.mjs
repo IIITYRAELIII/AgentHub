@@ -79,15 +79,20 @@ export async function listLocalBranches(runtimeRoot) {
   if (typeof primary === "string" && path.isAbsolute(primary)) {
     const root = await git(primary, "rev-parse", "--show-toplevel").then(realpath, () => null);
     if (root) {
-      const managed = path.join(runtimeLayout(runtimeRoot).dataDir, "release-repositories", taskRepositoryKey(root), "repository");
+      const releaseSlot = path.join(runtimeLayout(runtimeRoot).dataDir, "release-repositories", taskRepositoryKey(root));
+      const managed = path.join(releaseSlot, "repository");
       const marker = await assertReleaseCloneForPublication({ repositoryRoot: managed }).catch(() => null);
       if (marker && samePath(marker.primaryRoot, root) && samePath(marker.releaseRoot, managed)) {
         const commit = await git(managed, "--no-replace-objects", "rev-parse", "--verify", preReleaseRef + "^{commit}").catch(() => "");
         if (exactCommit.test(commit)) {
-          // Read the committed branch. This does not read or update the release
-          // checkpoint, which may still describe a previous release operation.
+          // Checkpoint status is explanatory. The selected Git ref still owns
+          // the local build and does not inherit prepared release authority.
+          const checkpoint = await readFile(path.join(releaseSlot, "checkpoint.json"), "utf8")
+            .then(JSON.parse).catch(() => null);
+          const preparedCommit = ["prepared", "frozen"].includes(checkpoint?.phase)
+            && exactCommit.test(checkpoint?.preReleaseHead) ? checkpoint.preReleaseHead : null;
           return sortBranches([...branches.filter(branch => branch.ref !== preReleaseRef),
-            { repository: managed, ref: preReleaseRef, commit, kind: "manual-pre-release" }]);
+            { repository: managed, ref: preReleaseRef, commit, kind: "manual-pre-release", preparedCommit }]);
         }
       }
     }

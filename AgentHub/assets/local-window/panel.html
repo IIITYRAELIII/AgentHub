@@ -26,8 +26,9 @@
     <section aria-labelledby="branch-heading">
       <h2 id="branch-heading">Launch a Branch</h2>
       <label class="field" for="branch">Branch</label>
-      <select id="branch" disabled><option value="">Loading branches…</option></select>
+      <select id="branch" aria-describedby="selection prerelease-notice" disabled><option value="">Loading branches…</option></select>
       <p class="hint" id="selection"></p>
+      <p class="hint" id="prerelease-notice" aria-live="polite" hidden></p>
       <div class="controls">
         <button id="launch" class="primary" disabled>Launch Branch</button>
         <button id="branches">Refresh Branches</button>

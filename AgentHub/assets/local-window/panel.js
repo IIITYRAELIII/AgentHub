@@ -81,6 +81,15 @@ function render() {
   byId("stop").disabled = !canLaunch || status.state === "stopped";
   byId("launch").disabled = !canLaunch || !chosen;
   byId("selection").textContent = chosen ? chosen.commit : "";
+  const notice = byId("prerelease-notice");
+  let preparedMessage = "";
+  if (chosen?.kind === "manual-pre-release" && chosen.preparedCommit !== chosen.commit) {
+    preparedMessage = chosen.preparedCommit
+      ? "The prepared channel still points to " + chosen.preparedCommit.slice(0, 12) + ". It does not cover this commit. Launch Branch uses the commit shown above."
+      : "This commit has no prepared checkpoint. Launch Branch uses the commit shown above.";
+  }
+  if (notice.textContent !== preparedMessage) notice.textContent = preparedMessage;
+  notice.hidden = !preparedMessage;
   byId("reconcile").hidden = !unsettled || !!status.active;
   byId("reconcile").disabled = pending;
   byId("branches").disabled = loadingBranches;

@@ -12,7 +12,9 @@ evidence. The previous receipt distinguishes Ready, failure, supersession
 and an interrupted launch.
 
 Branch launch uses the selected Git commit. The manual PreRelease entry reads
-the managed release clone's branch without using or modifying release
-receipts. The local builder seals the selected branch label together with the
-commit in the runtime package. The Server view presents that evidence
+the managed release clone's branch. A separate checkpoint read explains a
+missing or different prepared commit without changing the branch's availability
+for local launch. Neither the observation nor local installation changes the
+release checkpoint or verifies publication. The local builder seals the selected
+branch label together with the commit in the runtime package. The Server view presents that evidence
 alongside the running package version and build number.

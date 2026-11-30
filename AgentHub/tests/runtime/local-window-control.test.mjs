@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -158,7 +158,18 @@ test("branch selection is grounded in a connected Git checkout and shows exact l
     [["refs/remotes/origin/main", remoteHead], ["refs/heads/main", head], ["refs/heads/PreRelease", remoteHead],
       ["refs/heads/dev", head], ["refs/heads/HUB-12", head], ["refs/heads/feature", head], ["refs/remotes/origin/other", head]]);
   assert.equal(branches[2].kind, "manual-pre-release");
+  assert.equal(branches[2].repository, await realpath(releaseRoot));
+  assert.equal(branches[2].preparedCommit, head);
   assert.equal(await readFile(checkpoint, "utf8"), previous);
+  const prepared = JSON.stringify({ phase: "prepared", preReleaseHead: remoteHead });
+  await writeFile(checkpoint, prepared);
+  assert.equal((await listLocalBranches(runtimeRoot))[2].preparedCommit, remoteHead);
+  assert.equal(await readFile(checkpoint, "utf8"), prepared);
+  await writeFile(checkpoint, "{");
+  const unprepared = (await listLocalBranches(runtimeRoot))[2];
+  assert.equal(unprepared.commit, remoteHead);
+  assert.equal(unprepared.preparedCommit, null);
+  assert.equal(await readFile(checkpoint, "utf8"), "{");
   assert.equal(git("rev-parse", "refs/remotes/origin/main"), head);
   assert.equal(git("symbolic-ref", "HEAD"), "refs/heads/main");
   assert.equal((await readFile(path.join(repo, ".git", "HEAD"), "utf8")).trim(), "ref: refs/heads/main");
