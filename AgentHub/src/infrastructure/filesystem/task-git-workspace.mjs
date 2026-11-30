@@ -968,6 +968,8 @@ export class TaskGitWorkspaceService {
       && (record.reviewedResolvedTree == null
         || (/^[0-9a-f]{40}$/u.test(record.reviewedResolvedTree)
           && record.reviewedResolvedTree === record.resultTree))
+      && (record.expectedResultTree == null
+        || (typeof record.expectedResultTree === "string" && record.expectedResultTree === record.resultTree))
       && [record.oldDevCommit, record.mainCommit, record.publishedRevision,
         record.mergeBaseCommit, record.integrationCommit, record.resultTree]
         .every((value) => /^[0-9a-f]{40}$/u.test(String(value ?? "")));
@@ -3221,7 +3223,7 @@ export class TaskGitWorkspaceService {
   async bootstrapAcceptedMainIntoDev({
     projectRoot, acceptedMainCommit, expectedDevCommit, publishedRevision,
     expectedPublicationGeneration, expectedMergeBaseCommit, requestId,
-    reviewedChangelogFile = null, expectedResolvedTree = null,
+    reviewedChangelogFile = null, expectedResolvedTree = null, expectedResultTree = null,
   } = {}) {
     const main = exactCommitId(acceptedMainCommit, "accepted local main");
     const oldDev = exactCommitId(expectedDevCommit, "expected managed dev");
@@ -3237,6 +3239,10 @@ export class TaskGitWorkspaceService {
       throw new Error("Accepted-main bootstrap needs both reviewed CHANGELOG bytes and exact resolved tree");
     }
     const resolvedTree = hasResolvedTree ? exactCommitId(expectedResolvedTree, "reviewed resolved tree") : null;
+    if (expectedResultTree != null && typeof expectedResultTree !== "string") {
+      throw new Error("Accepted-main bootstrap expected result tree must be a Git tree id");
+    }
+    const expectedTree = expectedResultTree == null ? null : exactCommitId(expectedResultTree, "expected result tree");
     const id = String(requestId ?? "").trim();
     if (!id || id.length > 200 || id.includes("\0")) {
       throw new Error("Accepted-main bootstrap requires one bounded request id");
@@ -3254,7 +3260,9 @@ export class TaskGitWorkspaceService {
           || receipt.requestId !== id || !samePath(receipt.repositoryRoot, repoRoot)
           || receipt.mainCommit !== main || receipt.oldDevCommit !== oldDev
           || receipt.publishedRevision !== published || receipt.publicationGeneration !== generation
-          || receipt.mergeBaseCommit !== base || (receipt.reviewedResolvedTree ?? null) !== resolvedTree) {
+          || receipt.mergeBaseCommit !== base || (receipt.reviewedResolvedTree ?? null) !== resolvedTree
+          || (receipt.expectedResultTree ?? null) !== expectedTree
+          || (expectedTree && receipt.resultTree !== expectedTree)) {
           throw new Error("Accepted-main bootstrap request identity changed");
         }
         const current = await this.#runOwned(["rev-parse", `refs/heads/${this.devBranch}^{commit}`], {
@@ -3285,6 +3293,10 @@ export class TaskGitWorkspaceService {
         throw new Error("Accepted-main bootstrap published ancestry proof changed");
       }
       if (await gitMaybe(["merge-base", "--is-ancestor", main, oldDev], { cwd: repoRoot }) !== null) {
+        if (expectedTree) {
+          const currentTree = await this.#runOwned(["rev-parse", oldDev + "^{tree}"], { cwd: repoRoot, lease });
+          if (currentTree !== expectedTree) throw new Error("Accepted-main bootstrap result tree changed");
+        }
         return { status: "already_current", integrated: true, mainCommit: main, headCommit: oldDev };
       }
       await this.#assertAcceptedMainBootstrapModificationsOnly(devRoot, base, main, lease, oldDev);
@@ -3335,6 +3347,9 @@ export class TaskGitWorkspaceService {
           }
         }
         const resultTree = await this.#runOwned(["write-tree"], { cwd: devRoot, lease });
+        if (expectedTree && resultTree !== expectedTree) {
+          throw new Error("Accepted-main bootstrap result tree changed");
+        }
         await this.#assertAcceptedMainBootstrapModificationsOnly(devRoot, oldDev, resultTree, lease);
         if (resolvedTree && (!reviewedConflictApplied || resultTree !== resolvedTree)) {
           throw new Error("Accepted-main bootstrap reviewed conflict proof was not applied");
@@ -3361,6 +3376,7 @@ export class TaskGitWorkspaceService {
           devRoot, devBranch: this.devBranch, requestId: id, oldDevCommit: oldDev,
           mainCommit: main, publishedRevision: published, publicationGeneration: generation,
           mergeBaseCommit: base, reviewedResolvedTree: resolvedTree,
+          ...(expectedTree ? { expectedResultTree: expectedTree } : {}),
           integrationCommit, resultTree, createdAt: new Date().toISOString(),
         };
         const file = this.#devBootstrapRecoveryFile(repoRoot);
