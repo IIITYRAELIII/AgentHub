@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdtemp, mkdir, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdtemp, mkdir, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
@@ -48,7 +48,7 @@ test("rollback leaves the pointer unchanged while an older runtime cannot read t
   }
 });
 
-test("failed Ready cannot select an old reader after the installed runtime commits a terminal reference", async t => {
+test("terminal rollback stays guarded through failed Ready, restore, and writer reactivation", async t => {
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-failed-ready-"));
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
   const dataDir = path.join(runtimeRoot, "configured-data");
@@ -112,6 +112,25 @@ test("failed Ready cannot select an old reader after the installed runtime commi
   } finally {
     restored.close();
   }
+  await copyFile(stagedFile, databaseFile);
+  assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "old", previous: "new" });
+  const rolledBack = JSON.parse(await readFile(pointerFile, "utf8"));
+  assert.equal(rolledBack.previous, null);
+  assert.equal(rolledBack.guardedPrevious, "new");
+  assert.equal(rolledBack.runtimeRetention.previous.releaseId, "new");
+  assert.equal((await installPreparedRuntime({ runtimeRoot, releaseId: "old" })).reused, true);
+
+  assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "new", previous: "old" });
+  const reactivated = await readFile(pointerFile, "utf8");
+  assert.equal(JSON.parse(reactivated).previous, null);
+  assert.equal(JSON.parse(reactivated).guardedPrevious, "old");
+  await store.commit({ ...identity, status: "completed", finalAnswer: "correction",
+    payload: { ...payload, history: { ...payload.history, sample: "second revision" } } });
+  const pending = await store.pendingProjections();
+  assert.equal(pending[0].terminalRevision, 2);
+  assert.equal(pending[0].payload.history.sample, "second revision");
+  await assert.rejects(rollbackRuntime({ runtimeRoot }), /Restore the terminal outbox payloads/u);
+  assert.equal(await readFile(pointerFile, "utf8"), reactivated);
 });
 
 async function copyFixtureModuleClosure(sourceRoot, selected) {

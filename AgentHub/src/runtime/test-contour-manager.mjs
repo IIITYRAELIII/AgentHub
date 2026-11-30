@@ -19,8 +19,8 @@ import { pathToFileURL } from "node:url";
 import process from "node:process";
 import { DatabaseSync } from "node:sqlite";
 
-import { deployRuntime, releaseSupportsTerminalPayloadReferences } from "./runtime-manager.mjs";
-import { guardRuntimePreviousRelease, runtimePreviousRelease } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { deployRuntime, guardTerminalPayloadRollbackPair } from "./runtime-manager.mjs";
+import { runtimePreviousRelease } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 import { normalizeUsageSyncIdentity } from "../domain/usage-sync-identity.mjs";
 import { resolveCodexExecutable } from "../infrastructure/process/codex-executable.mjs";
 import {
@@ -920,7 +920,7 @@ export async function republishTestContourPointer({
   if (!expectedRelease || String(pointer?.current ?? "").trim() !== expectedRelease) {
     throw new Error("Test Contour runtime does not match current.json");
   }
-  const published = { ...pointer, updatedAt: now.toISOString() };
+  const published = await guardTerminalPayloadRollbackPair(isolatedRoot, { ...pointer, updatedAt: now.toISOString() });
   await writeTextAtomic(layout.currentFile, `${JSON.stringify(published, null, 2)}\n`);
   return published;
 }
@@ -950,8 +950,7 @@ async function publishPreparedTestContourCandidate({
       : current,
     updatedAt: now.toISOString(),
   };
-  const next = await releaseSupportsTerminalPayloadReferences(candidate.releaseRoot)
-    ? guardRuntimePreviousRelease(published) : published;
+  const next = await guardTerminalPayloadRollbackPair(root, published);
   await writeTextAtomic(layout.currentFile, `${JSON.stringify(next, null, 2)}\n`);
   const source = {
     kind: candidate.kind,

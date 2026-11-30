@@ -214,8 +214,9 @@ async function installPreparedRuntimeOwned({
   });
   const previousPointer = JSON.parse(priorPointerText ?? "{}");
   const supportsReferences = await releaseSupportsTerminalPayloadReferences(releaseRoot);
-  const mustGuardPrevious = supportsReferences && previousPointer.current === releaseId && Boolean(previousPointer.previous);
-  if (!mustGuardPrevious && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
+  if (previousPointer.current === releaseId
+      && await guardTerminalPayloadRollbackPair(runtimeRoot, previousPointer, supportsReferences) === previousPointer
+      && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
     return { layout, releaseId, releaseRoot, reused: true, stableUpdateDeferred: false, blockedStableTarget: null };
   }
   await pruneReplacedStableFiles(layout);
@@ -224,12 +225,12 @@ async function installPreparedRuntimeOwned({
     // staged and installed before publishing a pointer to this release.
     const installed = await captureRuntimeReleaseBinding(releaseRoot, releaseId);
     const transition = runtimePointerTransition({ pointer: previousPointer, installed });
+    const pointer = await guardTerminalPayloadRollbackPair(runtimeRoot, transition.pointer, supportsReferences);
     await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
       beforeCommit: beforeStableLauncherCommit,
       commitFile: commitStableFile,
     });
-    const pointer = supportsReferences ? guardRuntimePreviousRelease(transition.pointer) : transition.pointer;
     try {
       await beforePointerCommit?.({ layout, releaseId, releaseRoot, pointer });
       if (previousPointer.current !== releaseId && !supportsReferences) {
@@ -419,13 +420,25 @@ async function rollbackRuntimeOwned(runtimeRoot, lease) {
   await access(releaseRoot);
   const supportsReferences = await releaseSupportsTerminalPayloadReferences(releaseRoot);
   if (!supportsReferences) await assertRuntimeRollbackDataCompatible(runtimeRoot);
-  const next = runtimeRollbackPointer({ pointer });
+  const next = await guardTerminalPayloadRollbackPair(runtimeRoot, runtimeRollbackPointer({ pointer }), supportsReferences);
   await lease.assertOwned();
-  await atomicJson(layout.currentFile, supportsReferences ? guardRuntimePreviousRelease(next) : next);
+  await atomicJson(layout.currentFile, next);
   return { current: previous, previous: pointer.current };
 }
 
-export async function releaseSupportsTerminalPayloadReferences(releaseRoot) {
+export async function guardTerminalPayloadRollbackPair(runtimeRoot, pointer, currentSupportsReferences) {
+  if (!pointer.previous) return pointer;
+  const current = currentSupportsReferences
+    ?? await releaseSupportsTerminalPayloadReferences(runtimeReleaseDirectory(runtimeRoot, pointer.current));
+  // An old installer must not reactivate a reference writer and publish an
+  // unguarded path back to the old reader.
+  if (current || await releaseSupportsTerminalPayloadReferences(runtimeReleaseDirectory(runtimeRoot, pointer.previous))) {
+    return guardRuntimePreviousRelease(pointer);
+  }
+  return pointer;
+}
+
+async function releaseSupportsTerminalPayloadReferences(releaseRoot) {
   const manifest = await readRuntimeManifest(releaseRoot).then(result => result.manifest, error => {
     if (error.code === "ENOENT") return null;
     throw error;
