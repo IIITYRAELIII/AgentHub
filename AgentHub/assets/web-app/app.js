@@ -296,21 +296,29 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
       return;
     }
     panel.focus();
-    try {
-      if (panel.location.href !== "about:blank") return;
-    } catch { return; } // The named tab is already on the independent origin.
+    const awaitingPanel = () => {
+      try { return !panel.closed && panel.location.href === "about:blank"; }
+      catch { return false; }
+    };
+    if (!awaitingPanel()) return;
     button.disabled = true;
     try {
       await protectedLocalSessionReady;
-      await fetch("/api/local-window", {
+      const response = await fetch("/api/local-window", {
         method: "POST",
         credentials: "same-origin",
         signal: AbortSignal.timeout(10000),
       });
+      if (!response.ok) throw new Error("The emergency panel could not start.");
+      if (awaitingPanel()) {
+        panel.location.replace("http://127.0.0.1:47831/");
+      }
     } catch {
-      // The independent panel may still be listening while Hub is unavailable.
+      // Keep the named tab at the same origin so the next click can retry.
+      if (awaitingPanel() && panel.document.body) {
+        panel.document.body.textContent = "The emergency panel could not start. Click Emergency Panel again to retry.";
+      }
     } finally {
-      if (!panel.closed) panel.location.replace("http://127.0.0.1:47831/");
       button.disabled = false;
     }
   });
