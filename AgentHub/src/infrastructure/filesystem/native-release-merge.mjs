@@ -781,7 +781,7 @@ async function retainsOrderedResolution({ git, baseCommit, merges, resolutions, 
 // retain the actual automatic context and verified conflict resolutions instead
 // of requiring a message to authorize that same Git evidence.
 async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
-  manualCompatibilityReview = null, verifyManualReview = null, root = null }) {
+  manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null }) {
   const compatibility = await verifyManualCompatibility({ git, root, identity, head,
     proof: manualCompatibilityReview, verifyReview: verifyManualReview });
   const virtualReplay = await publishedVirtualReplay({ git, identity, baseCommit, tasks });
@@ -858,7 +858,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     const conflicts = new Set();
     for (const file of replay) { if (!file) break; conflicts.add(file); }
     const expected = await inventory(replayTree);
-    const missing = [];
+    let missing = [];
     for (const file of new Set([...expected.keys(), ...target.keys()])) {
       if (file === ROOT_CHANGELOG && ownsTaskMerge(identity)) continue;
       if (expected.get(file) === target.get(file) || resolvedPaths.has(file)
@@ -880,6 +880,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       if ((!conflicts.has(file) || await changesCleanConflictContext(git, replayTree, head, file, replayBefore, task.resultCommit))
           && !await repeatsRetainedContent(git, head, replayTree, file)) missing.push(file);
     }
+    if (missing.length && retainedContent) missing = await retainedContent(task, missing);
     if (missing.length) throw failure(`Selected Task ${task.taskId} changes are missing from the candidate`,
       "RELEASE_SELECTED_CONTENT_MISSING", { taskId: task.taskId, resultCommit: task.resultCommit,
         candidateCommit: head, missingPaths: missing.sort() });
@@ -977,10 +978,10 @@ export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, h
 }
 
 export async function assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree,
-  identity, manualCompatibilityReview = null, verifyManualReview = null, root = null }) {
+  identity, manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null }) {
   const resolutions = await assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree, identity });
   await assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
-    manualCompatibilityReview, verifyManualReview, root });
+    manualCompatibilityReview, verifyManualReview, root, retainedContent });
 }
 
 const nativeCommitConfig = ["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",

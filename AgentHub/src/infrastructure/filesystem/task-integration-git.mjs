@@ -256,28 +256,67 @@ function stableManifest(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-async function assertRetainedReleaseResults(git, tasks, head, tree) {
+async function assertRetainedReleaseResults(git, tasks, head, tree, prior = null) {
+  let changed;
+  const retainedContent = prior && (async (task, missing) => {
+    if (!prior.tasks.some(entry => entry.taskId === task.taskId && entry.resultCommit === task.resultCommit)) return missing;
+    changed ??= (async () => {
+      await git(["merge-base", "--is-ancestor", prior.head, head]);
+      await prior.verify();
+      const output = await git(["diff", "--name-only", "--no-renames", "-z", prior.head, head], { rawOutput: true });
+      return new Set(String(output).split("\0").filter(Boolean));
+    })();
+    const changedPaths = await changed;
+    return missing.filter(file => changedPaths.has(file));
+  });
   await assertNativeMergedResults({ git, baseCommit: head, tasks, head, tree,
     merges: tasks.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true })),
-    identity: { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks } });
+    identity: { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks }, retainedContent });
 }
 
-async function assertSharedPreparedResults({ git, manifest, tasks, head, tree }) {
+function releaseContentWitness(git, head, manifest, readEvidence) {
+  if (!/^[a-f0-9]{40}$/u.test(head ?? "")) throw new Error("Prepared PreRelease proof has no exact head");
+  const tasks = normalizedFrozenTasks(manifest.tasks);
+  let verified;
+  return { head, tasks, verify: () => verified ??= (async () => {
+    const tree = await git(["rev-parse", `${head}^{tree}`]);
+    await assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence });
+  })() };
+}
+
+async function readSharedReleaseEvidence(root, hash) {
+  if (!/^[a-f0-9]{64}$/u.test(hash ?? "")) throw new Error("Shared PreRelease evidence digest is invalid");
+  const bytes = await awaitEvidenceBytes(path.join(root, `${hash}.json`));
+  if (sha256(bytes) !== hash) throw new Error("Shared PreRelease proof changed");
+  return JSON.parse(bytes);
+}
+
+async function assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence }) {
   if (manifest.worktreeMigration) {
     const pin = manifest.worktreeMigration;
     if (pin.head !== head || pin.tree !== tree || await git(["rev-parse", pin.retainedRef]) !== head) {
       throw new Error("Migrated PreRelease pin changed");
     }
-    return assertRetainedReleaseResults(git, tasks, head, tree);
+    const { worktreeMigration, ...prepared } = manifest;
+    const prior = releaseContentWitness(git, pin.preparedHead, prepared, readEvidence);
+    return assertRetainedReleaseResults(git, tasks, head, tree, prior);
   }
-  const append = manifest.commonGitAppend;
+  const append = manifest.commonGitAppend ?? manifest.awaitAppend;
+  if (!append) {
+    return assertNativeMergedResults({ git, baseCommit: manifest.baseCommit, tasks,
+      merges: manifest.merges, head, tree, identity: { policy: NATIVE_RELEASE_POLICY,
+        baseCommit: manifest.baseCommit, tasks } });
+  }
   const selected = tasks.filter(task => task.taskId === append.taskId);
   if (selected.length !== 1 || !/^[a-f0-9]{40}$/u.test(append.before ?? "")) {
     throw new Error("Shared PreRelease append proof changed");
   }
   await assertNativeMergedResults({ git, baseCommit: append.before, tasks: selected,
     merges: manifest.merges, head, tree, identity: { policy: NATIVE_RELEASE_POLICY } });
-  return assertRetainedReleaseResults(git, tasks.filter(task => task.taskId !== append.taskId), head, tree);
+  const prior = append.previousManifestHash
+    ? releaseContentWitness(git, append.previousHead, await readEvidence(append.previousManifestHash), readEvidence)
+    : null;
+  return assertRetainedReleaseResults(git, tasks.filter(task => task.taskId !== append.taskId), head, tree, prior);
 }
 
 function stableValue(value) {
@@ -801,8 +840,10 @@ export class TaskIntegrationGitService {
             throw new Error("PreRelease migration source changed after preview");
           }
           try {
-            await assertRetainedReleaseResults(plan.sourceRoot ? sourceGit : primaryGit,
-              normalizedFrozenTasks(manifest.tasks), plan.head, plan.tree);
+            const git = plan.sourceRoot ? sourceGit : primaryGit;
+            const prior = releaseContentWitness(git, plan.preparedHead, manifest, null);
+            await prior.verify();
+            await assertRetainedReleaseResults(git, prior.tasks, plan.head, plan.tree, prior);
           } catch (error) {
             if (expectedDigest !== null || error.code !== "RELEASE_SELECTED_CONTENT_MISSING") throw error;
             return { phase: "preview", plan, digest, selectedContent: {
@@ -976,7 +1017,6 @@ export class TaskIntegrationGitService {
             const manifestFile = path.join(layout.evidenceRoot, `${checkpoint.manifestHash}.json`);
             const bytes = await awaitEvidenceBytes(manifestFile);
             const manifest = JSON.parse(bytes);
-            const preceding = await git(["rev-parse", `${checkpoint.preReleaseHead}^{tree}`]);
             if (sha256(bytes) !== checkpoint.manifestHash || !samePath(checkpoint.manifestFile, manifestFile)
                 || await git(["rev-parse", "HEAD^{commit}"]) !== commit
                 || await git(["symbolic-ref", "HEAD"]) !== PRERELEASE_REF
@@ -985,13 +1025,10 @@ export class TaskIntegrationGitService {
               throw new Error("Build input is not the exact clean PreRelease checkout");
             }
             await git(["merge-base", "--is-ancestor", checkpoint.preReleaseHead, commit]);
-            const tasks = normalizedFrozenTasks(manifest.tasks);
-            if (manifest.worktreeMigration || manifest.commonGitAppend) {
-              await assertSharedPreparedResults({ git, manifest, tasks, head: checkpoint.preReleaseHead, tree: preceding });
-            }
-            if (commit !== checkpoint.preReleaseHead || !manifest.worktreeMigration && !manifest.commonGitAppend) {
-              await assertRetainedReleaseResults(git, tasks, commit, tree);
-            }
+            const readEvidence = hash => readSharedReleaseEvidence(layout.evidenceRoot, hash);
+            const prior = releaseContentWitness(git, checkpoint.preReleaseHead, manifest, readEvidence);
+            await prior.verify();
+            if (commit !== checkpoint.preReleaseHead) await assertRetainedReleaseResults(git, prior.tasks, commit, tree, prior);
             await awaitLease.assertOwned();
             await releaseLease.assertOwned();
             await lease.assertOwned();
@@ -1200,7 +1237,8 @@ export class TaskIntegrationGitService {
       if (manifest.worktreeMigration || manifest.commonGitAppend) {
         await assertNativeTaskHistories({ git, baseCommit: source.baseCommit, tasks,
           historyAuthority, testRepositoryRoot: projectRoot });
-        await assertSharedPreparedResults({ git, manifest, tasks, head: source.preReleaseHead, tree: source.tree });
+        await assertSharedPreparedResults({ git, manifest, tasks, head: source.preReleaseHead, tree: source.tree,
+          readEvidence: hash => readSharedReleaseEvidence(path.dirname(source.manifestFile), hash) });
       } else await assertNativePreparedComposition({ git, baseCommit: source.baseCommit, tasks,
         historyAuthority, testRepositoryRoot: projectRoot,
         merges: manifest.merges, head: source.preReleaseHead, tree: source.tree,
@@ -1974,7 +2012,11 @@ export class TaskIntegrationGitService {
       const commonGitAppend = preparedPromotion?.journal.commonGitAppend ?? (clone.shared && commitPrepared
           && awaitOperationId && appendTaskId && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard ? {
         before: await git(["rev-parse", `${PRERELEASE_REF}^{commit}`]), taskId: appendTaskId,
+        previousManifestHash: checkpoint.manifestHash, previousHead: checkpoint.preReleaseHead,
       } : null);
+      const readEvidence = hash => readSharedReleaseEvidence(clone.evidenceRoot, hash);
+      const prior = commonGitAppend ? releaseContentWitness(historyGit, commonGitAppend.previousHead,
+        await readEvidence(commonGitAppend.previousManifestHash), readEvidence) : null;
       if (commonGitAppend && !preparedPromotion) {
         const head = await git(["rev-parse", "HEAD^{commit}"]);
         if (head !== commonGitAppend.before || await git(["symbolic-ref", "HEAD"]) !== PRERELEASE_REF) {
@@ -1982,11 +2024,8 @@ export class TaskIntegrationGitService {
         }
         await git(["merge-base", "--is-ancestor", checkpoint.preReleaseHead, head]);
         await git(["merge-base", "--is-ancestor", baseCommit, head]);
-        const previous = await awaitEvidenceBytes(path.join(clone.evidenceRoot, `${checkpoint.manifestHash}.json`));
-        if (sha256(previous) !== checkpoint.manifestHash) throw new Error("Shared PreRelease proof changed");
-        const previousTasks = normalizedFrozenTasks(JSON.parse(previous).tasks);
         const selected = new Map(tasks.map(task => [task.taskId, task.resultCommit]));
-        if (previousTasks.some(task => selected.get(task.taskId) !== task.resultCommit)) {
+        if (prior.tasks.some(task => selected.get(task.taskId) !== task.resultCommit)) {
           throw new Error("Shared PreRelease prior selection changed before append");
         }
       }
@@ -1996,7 +2035,7 @@ export class TaskIntegrationGitService {
       const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision,
         baseCommit: mergeBase, tasks: mergeTasks, ...(commonGitAppend ? { commonGitAppend } : {}) };
       const verifyRetained = (head, tree) => commonGitAppend
-        ? assertRetainedReleaseResults(historyGit, tasks.filter(task => task.taskId !== commonGitAppend.taskId), head, tree)
+        ? assertRetainedReleaseResults(historyGit, tasks.filter(task => task.taskId !== commonGitAppend.taskId), head, tree, prior)
         : undefined;
       const mergeKey = sha256(stableManifest(identity));
       const mergeRoot = path.join(layout.root, "native-merges", mergeKey.slice(0, 24));
@@ -2620,7 +2659,8 @@ export class TaskIntegrationGitService {
     const manifestTasks = normalizedFrozenTasks(manifest.tasks ?? []);
     if (layout.shared && (manifest.worktreeMigration || manifest.commonGitAppend)) {
       await assertSharedPreparedResults({ git: (args, options) => runGit(args, { ...options, cwd: layout.releaseRoot }),
-        manifest, tasks: manifestTasks, head: releaseHead, tree: releaseTree });
+        manifest, tasks: manifestTasks, head: releaseHead, tree: releaseTree,
+        readEvidence: hash => readSharedReleaseEvidence(layout.evidenceRoot, hash) });
     }
     if (manifestBaseProvenance?.historicalChangelog) {
       await assertHistoricalChangelog({ provenance: manifestBaseProvenance, tasks: manifestTasks,
