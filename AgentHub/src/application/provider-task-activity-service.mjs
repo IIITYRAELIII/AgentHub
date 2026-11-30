@@ -128,8 +128,26 @@ export class ProviderTaskActivityService {
         if (!admission && activity.sourceUnavailable) return unknown;
       }
     }
+    const resolveRetiredRollout = async (path, plain) => {
+      if (!path || !threadStatus) return unknown;
+      const owner = await step("deferred-runtime-owner", () => this.resolveActivity({ threadStatus }, {
+        rolloutPath: path, agentHubPid: this.codexPid(), forceFresh: true,
+      }), result => ({
+        activityState: result.state, executionOwner: result.executionOwner,
+        reason: "retired-local-turn", turnId: plain.activeTurnIds?.at(-1),
+      }));
+      if (owner.state !== "inactive") return owner;
+      // A new turn can start on the same path while thread/read and the
+      // native owner probe are in flight. Inspect the file after both.
+      const current = this.readAdmissionRolloutActivity
+        ? await readAdmission(path)
+        : await this.readRolloutActivity(path, { activityOnly: true });
+      if (current.sourceUnavailable || current.sourceKind === "compressed" || typeof current.running !== "boolean") return unknown;
+      return current.running && !retiredRollout(current) ? active : owner;
+    };
     const resolveMaterializedRollout = (plain) => {
-      if (threadStatus?.type === "active" || (plain.running && !retiredRollout(plain))) return active;
+      if (retiredRollout(plain)) return resolveRetiredRollout(plain.rolloutPath ?? rolloutPath, plain);
+      if (threadStatus?.type === "active" || plain.running) return active;
       if (!["idle", "notLoaded"].includes(threadStatus?.type)) return unknown;
       return step("deferred-runtime-owner", () => this.resolveActivity({ threadStatus, activity: plain }, {
         rolloutPath: plain.rolloutPath ?? rolloutPath, agentHubPid: this.codexPid(), forceFresh: true,
@@ -172,15 +190,7 @@ export class ProviderTaskActivityService {
       return !plain.sourceUnavailable && plain.sourceKind === "plain" ? resolveMaterializedRollout(plain) : unknown;
     }
     if (retiredRollout(activity) || (initiallyRetired && !activity.running)) {
-      // The old Hub released this exact run. Check whether a writer holds the
-      // Thread now instead of extending its occupancy from the rollout mtime.
-      if (!rolloutPath || !threadStatus) return unknown;
-      return step("deferred-runtime-owner", () => this.resolveActivity({ threadStatus }, {
-        rolloutPath, agentHubPid: this.codexPid(), forceFresh: true,
-      }), result => ({
-        activityState: result.state, executionOwner: result.executionOwner,
-        reason: "retired-local-turn", turnId: activity.activeTurnIds?.at(-1),
-      }));
+      return resolveRetiredRollout(rolloutPath, activity);
     }
     const activeTurnId = this.selectActiveTurnId(activity);
     return step("deferred-runtime-owner", () => this.resolveActivity({ threadStatus, activity }, {
