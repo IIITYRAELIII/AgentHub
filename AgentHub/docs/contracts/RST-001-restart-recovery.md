@@ -210,6 +210,15 @@ modified; corruption, quarantine, intent rollback and replacement keep the same
 owner. No saved healthy flag, size/mtime/TTL shortcut or new recovery ledger is
 introduced. See ADR-HUB-297-startup-inspection-phases.
 
+The early listener and ordinary startup project the same ordered stage list and
+process generation from the first HTML or health response through Ready. An
+observed retirement or backup under the original maintenance ID opens that same
+view in an existing browser. A transport failure preserves the latest known
+stage as stale and grants no restart evidence. During stopped backup, its owner
+can temporarily answer only the loopback health read with numeric copy counters.
+It joins that listener before apply or replacement and does not open business
+intake or assert Ready. See ADR-HUB-590-unified-startup-progress.
+
 Installed sync-endpoint migration (ADR-0329) belongs to the existing runtime
 installation owner before stable-file/pointer publication. It does not launch
 or restart Hub, enroll a device or write journal/credential/cursor files. A

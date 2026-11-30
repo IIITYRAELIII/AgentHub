@@ -1,4 +1,5 @@
 import {
+  createMaintenanceStartupModel,
   createVisibilityBoundAnimation,
   createStartupDisconnectedModel,
   createStartupScreenModel,
@@ -146,6 +147,7 @@ let connectionTimer = 0;
 let stopped = false;
 let lastStartupStartedAtMs = 0;
 let restartExpected = false;
+let maintenanceModel = null;
 let waitingSinceMs = 0;
 let healthEpoch = 0;
 let activeHealth = null;
@@ -282,7 +284,7 @@ function applyModel(model) {
     return detail;
   }));
   retryButton.disabled = recoveryPending || !model.finished || !model.failed || model.connectionLost;
-  restartButton.disabled = recoveryPending || model.connectionLost;
+  restartButton.disabled = recoveryPending || model.connectionLost || model.maintenanceActive;
   retryButton.title = !model.finished ? "Повтор доступен после завершения остальных этапов" : "";
   renderCompleted(model);
   renderQueue(model);
@@ -296,12 +298,13 @@ function applyModel(model) {
 
 function recordProjectedPaint(model) {
   const observation = model.healthObservation;
-  if (!observation || model.connectionLost) return;
+  if (!observation || !(model.operationId || observation.id) || model.connectionLost) return;
   try {
     const paintedGeneration = modelGeneration;
     const hidden = screen.hidden;
-    window.AgentHubCommandTrace?.afterPaint("ui-render", "startup-health-paint", observation.started, observation.id,
-      { httpRequestId: observation.id, clientAssetRevision: "startup-stale.v2" },
+    window.AgentHubCommandTrace?.afterPaint("ui-render", "startup-health-paint", observation.started,
+      model.operationId || observation.id,
+      { httpRequestId: observation.id, clientAssetRevision: "startup-unified.v1" },
       () => ({ outcome: paintedGeneration === modelGeneration && !stopped && screen.hidden === hidden ? "succeeded" : "cancelled",
         metadata: { render: paintedGeneration === modelGeneration ? "current" : "superseded" } }));
   } catch { /* Diagnostics are not startup authority. */ }
@@ -314,7 +317,7 @@ function recordFirstWorkingPaint() {
     || root.dataset.connection !== "online" || document.hidden) return;
   const epoch = healthEpoch;
   observation.pending = trace.afterPaint("ui-render", "startup-first-working-paint", observation.navigationStarted,
-    observation.id, { httpRequestId: observation.id, clientAssetRevision: "startup-stale.v2" },
+    observation.operationId || observation.id, { httpRequestId: observation.id, clientAssetRevision: "startup-unified.v1" },
     null, () => !stopped && epoch === healthEpoch && workingObservation === observation
       && screen.hidden && root.dataset.connection === "online",
     outcome => {
@@ -393,6 +396,10 @@ function showDisconnectedState({ force = false, responding = false } = {}) {
   // A delayed/failed health read does not revoke a previously proven ready
   // runtime. The ordinary connection banner owns connection diagnostics.
   if (confirmedModel?.ready && !restartExpected) return;
+  if (restartExpected && maintenanceModel) {
+    showModel(createStartupDisconnectedModel(maintenanceModel));
+    return;
+  }
   waitingSinceMs ||= Date.now();
   const disconnectedModel = createStartupDisconnectedModel(confirmedModel, {
     restarting: restartExpected,
@@ -451,6 +458,22 @@ async function refresh() {
     clearConnectionTimer();
     if (typeof health?.ready !== "boolean") throw new Error("Missing readiness");
     const observedGeneration = Number(health?.startup?.startedAtMs) || 0;
+    const handoff = createMaintenanceStartupModel(health.diagnostics?.restart);
+    const bootingForHandoff = handoff && health.startup?.operationId === handoff.operationId
+      && observedGeneration > handoff.startedAtMs;
+    if (handoff && !bootingForHandoff && handoff.startedAtMs >= lastStartupStartedAtMs
+      && (!maintenanceModel || handoff.startedAtMs >= maintenanceModel.startedAtMs)) {
+      if (!restartExpected) workingPaintStarted = performance.now();
+      restartExpected = true;
+      hadStartup = true;
+      waitingSinceMs = handoff.startedAtMs;
+      maintenanceModel = handoff;
+      request.trace = true;
+      handoff.healthObservation = { id: request.id, started };
+      showModel(handoff);
+      outcome = "succeeded";
+      return;
+    }
     const hasStages = Boolean(health?.startup?.operations?.length);
     const olderGeneration = observedGeneration > 0 && observedGeneration < lastStartupStartedAtMs;
     const incompleteProgress = !health.ready && !hasStages && confirmedModel?.operations?.length && !confirmedModel.ready
@@ -461,13 +484,18 @@ async function refresh() {
       return;
     }
     outcome = "succeeded";
-    if (restartExpected && restartWaitSettled(health, waitingSinceMs)) {
+    const matchingTerminal = !maintenanceModel || health.diagnostics?.restart?.operationId === maintenanceModel.operationId;
+    if (restartExpected && matchingTerminal && restartWaitSettled(health, waitingSinceMs)) {
       restartExpected = false;
       waitingSinceMs = 0;
-      hideScreen();
-      hadStartup = false;
     }
     const model = createStartupScreenModel(health);
+    const matchesMaintenance = maintenanceModel && (!model.operationId || model.operationId === maintenanceModel.operationId);
+    if (matchesMaintenance) {
+      model.operationId ||= maintenanceModel.operationId;
+      model.displayStartedAtMs = maintenanceModel.startedAtMs;
+      model.elapsed = formatStartupElapsed(model.displayStartedAtMs, health.startup?.completedAtMs || Date.now());
+    }
     request.trace ||= !model.ready;
     model.healthObservation = request.trace ? { id: request.id, started } : null;
     const failures = model.ready ? (model.operations ?? []).filter((operation) => operation.state === "failed") : [];
@@ -481,8 +509,8 @@ async function refresh() {
     }));
     diagnosticRetry.disabled = recoveryPending;
     const replacementStartup = restartExpected
-      && lastStartupStartedAtMs > 0
-      && observedGeneration > lastStartupStartedAtMs;
+      && (!maintenanceModel || matchesMaintenance)
+      && observedGeneration > (lastStartupStartedAtMs || waitingSinceMs);
     if (replacementStartup) restartExpected = false;
     if (!restartExpected) waitingSinceMs = 0;
     if (restartExpected) {
@@ -491,8 +519,9 @@ async function refresh() {
       const newGeneration = lastStartupStartedAtMs > 0 && observedGeneration > lastStartupStartedAtMs;
       if (newGeneration) workingObservation = null;
       if (request.id && (!confirmedModel?.ready || request.trace || newGeneration) && !workingObservation) {
-        workingObservation = { id: request.id, navigationStarted: workingPaintStarted };
+        workingObservation = { id: request.id, operationId: model.operationId, navigationStarted: workingPaintStarted };
       }
+      maintenanceModel = null;
       confirmedModel = model;
       currentModel = model;
       lastStartupStartedAtMs = observedGeneration || lastStartupStartedAtMs;
@@ -569,7 +598,7 @@ function updateTimer() {
     if (!currentModel.stale && currentModel.waitingSinceMs) timer.textContent = formatStartupElapsed(currentModel.waitingSinceMs);
     return;
   }
-  if (!currentModel.finished && currentModel.startedAtMs > 0) timer.textContent = formatStartupElapsed(currentModel.startedAtMs);
+  if (!currentModel.finished && currentModel.startedAtMs > 0) timer.textContent = formatStartupElapsed(currentModel.displayStartedAtMs || currentModel.startedAtMs);
 }
 
 function resizeCanvas() {
@@ -613,6 +642,17 @@ const horizonAnimation = createVisibilityBoundAnimation({
 const timerInterval = window.setInterval(updateTimer, 1_000);
 new ResizeObserver(resizeCanvas).observe(canvas);
 new ResizeObserver(updateQueueOverflow).observe(queueSection);
+const initialHealth = document.querySelector('meta[name="agent-hub-startup"]')?.content;
+if (initialHealth) {
+  try {
+    const initial = JSON.parse(decodeURIComponent(initialHealth));
+    hadStartup = true;
+    lastStartupStartedAtMs = Number(initial.startup.startedAtMs) || 0;
+    confirmedModel = createStartupScreenModel(initial);
+    confirmedModel.healthObservation = { id: null, started: 0 };
+    showModel(confirmedModel);
+  } catch { /* An old or malformed HTML response falls back to fresh health. */ }
+}
 void refresh();
 
 window.addEventListener("pagehide", () => {

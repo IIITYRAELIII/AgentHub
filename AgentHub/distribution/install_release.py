@@ -1986,16 +1986,21 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   if(!changed.applied) throw Error('Pre-stop continuation CAS refused'); op=changed.operation;
 } else if(action==='backup') {
   const {backupStoppedRuntime}=await load('src/infrastructure/persistence/runtime-maintenance-backup.mjs');
-  const proof=await backupStoppedRuntime({runtimeRoot:root,destination:value.destination,
-    onCreated:async scope=>{
-      const {installerBackupIntent}=await load('src/infrastructure/persistence/autonomous-installer-storage.mjs');
-      const attempt=await installerBackupIntent(scope);
-      const saved=await mutate(()=>store.transition(id,{metadata:{autonomousBackupAttempt:attempt}},{expectedRevision:op.revision}));
-      if(!saved.applied) throw Error('Backup creation checkpoint refused'); op=saved.operation;
-    },
-    assertStopped:async()=>execFileSync(value.python,[value.installer,'--assert-stopped',root],{windowsHide:true,stdio:'pipe'})});
-  const {sealRuntimeUpdateBackup}=await load('src/infrastructure/persistence/runtime-update-backup-retention.mjs');
-  const sealed=await sealRuntimeUpdateBackup(proof);
+  const {withBackupProgressProbe}=await load('src/interfaces/web/maintenance-startup-probe.mjs');
+  const sealed=await withBackupProgressProbe({runtimeRoot:root,operationId:id,createdAt:op.createdAt,
+    onTiming:timing=>appendFileSync(path.join(path.dirname(process.argv[1]),'stop-timing.jsonl'),
+      JSON.stringify({operationId:id,...timing})+'\n')},async onProgress=>{
+    const proof=await backupStoppedRuntime({runtimeRoot:root,destination:value.destination,onProgress,
+      onCreated:async scope=>{
+        const {installerBackupIntent}=await load('src/infrastructure/persistence/autonomous-installer-storage.mjs');
+        const attempt=await installerBackupIntent(scope);
+        const saved=await mutate(()=>store.transition(id,{metadata:{autonomousBackupAttempt:attempt}},{expectedRevision:op.revision}));
+        if(!saved.applied) throw Error('Backup creation checkpoint refused'); op=saved.operation;
+      },
+      assertStopped:async()=>execFileSync(value.python,[value.installer,'--assert-stopped',root],{windowsHide:true,stdio:'pipe'})});
+    const {sealRuntimeUpdateBackup}=await load('src/infrastructure/persistence/runtime-update-backup-retention.mjs');
+    return sealRuntimeUpdateBackup(proof);
+  });
   const changed=await mutate(()=>store.transition(id,{phase:'installer-backed-up',metadata:{autonomousBackup:sealed}},{expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Original backup checkpoint refused'); op=changed.operation;
 } else if(action==='restore') {
@@ -2336,6 +2341,7 @@ def autonomous_worker(request_file):
                     stage("force-refusal-checkpoint-error "+str(checkpoint_error))
                 raise
         admitted = True; stage("stopping-selected-runtime")
+        launch_environment = dict(environment, AGENT_HUB_STARTUP_PRESENTATION_ID=request["operationId"])
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)
         try:
@@ -2363,7 +2369,7 @@ def autonomous_worker(request_file):
         stage("starting-new-host")
         _write_record(cache/"launch-intent.json",dict(releaseId=descriptor["releaseId"],installerPid=os.getpid()))
         with (cache/"host.stdout").open("w",encoding="utf-8") as out, (cache/"host.stderr").open("w",encoding="utf-8") as err:
-            host=subprocess.Popen([str(root/"AgentHub.RuntimeHost.exe")],cwd=str(root),env=environment,
+            host=subprocess.Popen([str(root/"AgentHub.RuntimeHost.exe")],cwd=str(root),env=launch_environment,
                                   stdin=subprocess.DEVNULL,stdout=out,stderr=err,creationflags=0x08000000)
         replacement_host = root_process_identity(host.pid, int(host._handle))
         ready=owner("ready",dict(releaseId=descriptor["releaseId"],hostPid=host.pid,hostCreated=replacement_host["created"],
@@ -2420,7 +2426,7 @@ def autonomous_worker(request_file):
                 stop_selected(root,inspect_only=True)
                 _write_record(cache/"recovery-launch-intent.json",previous)
                 with (cache/"recovery.stdout").open("w",encoding="utf-8") as out, (cache/"recovery.stderr").open("w",encoding="utf-8") as err:
-                    recovered_host=subprocess.Popen([str(previous_launch_root/"AgentHub.RuntimeHost.exe")],cwd=str(previous_launch_root),env=environment,
+                    recovered_host=subprocess.Popen([str(previous_launch_root/"AgentHub.RuntimeHost.exe")],cwd=str(previous_launch_root),env=launch_environment,
                         stdin=subprocess.DEVNULL,stdout=out,stderr=err,creationflags=0x08000000)
                 restored=owner("recovered",dict(releaseId=previous["releaseId"],hostPid=recovered_host.pid,
                     hostCreated=process_identity(int(recovered_host._handle))["created"],python=sys.executable,

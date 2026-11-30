@@ -645,8 +645,8 @@ export async function loadLegacyTeamUsageAccountPolicy({ configPath, environment
   return createLegacyTeamUsageAccountPolicy((await readPrivateConfig(file)).legacyTeamUsageAccountPolicy);
 }
 
-export async function loadConfig() {
-  const configPath = await resolveConfigPath();
+export async function loadConfig({ configFile } = {}) {
+  const configPath = configFile ?? await resolveConfigPath();
   const configDirectory = path.dirname(configPath);
   const raw = await readPrivateConfig(configPath);
 

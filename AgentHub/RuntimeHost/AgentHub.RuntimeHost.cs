@@ -603,6 +603,8 @@ namespace AgentHub.RuntimeHost
             if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inheritedAtEntry))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             bool outsideInheritedJobs = !inheritedAtEntry;
+            if (!checkOnly && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("AGENT_HUB_STARTUP_PRESENTATION_ID")))
+                Environment.SetEnvironmentVariable("AGENT_HUB_STARTUP_PRESENTATION_ID", Guid.NewGuid().ToString());
             if (ownedEntry != null)
             {
                 VerifyOwnedReplacementEntry(ownedEntry);
@@ -1844,7 +1846,10 @@ namespace AgentHub.RuntimeHost
                 Guid operation;
                 string original = Environment.GetEnvironmentVariable("AGENT_HUB_RESTART_OPERATION_ID");
                 if (String.IsNullOrEmpty(original)) original = Environment.GetEnvironmentVariable("AGENT_HUB_LOCAL_START_OPERATION_ID");
-                if (Guid.TryParse(original, out operation)) record["operationId"] = original;
+                if (String.IsNullOrEmpty(original)) original = Environment.GetEnvironmentVariable("AGENT_HUB_STARTUP_PRESENTATION_ID");
+                if (Guid.TryParse(original, out operation) || (!String.IsNullOrEmpty(original)
+                    && Regex.IsMatch(original, "^install-[a-f0-9]{32}$", RegexOptions.CultureInvariant)))
+                    record["operationId"] = original;
                 File.AppendAllText(Path.Combine(directory, "runtime-host-lifetime.jsonl"),
                     new JavaScriptSerializer().Serialize(record) + Environment.NewLine, new UTF8Encoding(false));
             }

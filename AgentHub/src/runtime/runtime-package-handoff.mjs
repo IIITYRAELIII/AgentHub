@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { access } from "node:fs/promises";
 import { RUNTIME_RESTART_SCOPE } from "../domain/maintenance-operation.mjs";
+import { withBackupProgressProbe } from "../interfaces/web/maintenance-startup-probe.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
 import { assertRuntimeExternalDirectory, backupStoppedRuntime, preflightRuntimeBackupDestination, preflightRuntimeBackupScope } from "../infrastructure/persistence/runtime-maintenance-backup.mjs";
 import { sealRuntimeUpdateBackup } from "../infrastructure/persistence/runtime-update-backup-retention.mjs";
@@ -640,9 +641,15 @@ export async function continuePackageRestart({ store, operationId, assertRetired
   await validateFiles(binding.target);
   await assertPackageScratch(binding);
   await packageCheckpoint(store, operationId, "package-backup");
-  const snapshot = await backup({ runtimeRoot: binding.runtimeRoot,
-    destination: path.join(binding.scratchRoot, "backup"), assertStopped: assertRetired });
-  await packageCheckpoint(store, operationId, "package-installing", { packageBackup: await sealRuntimeUpdateBackup(snapshot) });
+  const backupTiming = [];
+  const packageBackup = await withBackupProgressProbe({
+    runtimeRoot: binding.runtimeRoot, operationId, createdAt: current.createdAt, onTiming: timing => backupTiming.push(timing),
+  }, async onProgress => {
+    const snapshot = await backup({ runtimeRoot: binding.runtimeRoot, onProgress,
+      destination: path.join(binding.scratchRoot, "backup"), assertStopped: assertRetired });
+    return sealRuntimeUpdateBackup(snapshot);
+  });
+  await packageCheckpoint(store, operationId, "package-installing", { packageBackup, backupTiming });
   await assertRetired();
   await validateOld(binding);
   await validateFiles(binding.target);

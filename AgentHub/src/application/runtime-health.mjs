@@ -86,10 +86,10 @@ export class RuntimeHealth {
     }
   }
 
-  begin({ operations = [] } = {}) {
+  begin({ operations = [], operationId: originalId, startedAtMs = this.#now() } = {}) {
     this.#capabilities.clear();
     this.#phase = "starting";
-    const startedAtMs = Number(this.#now());
+    startedAtMs = Number(startedAtMs);
     const normalized = operations.map((entry) => {
       const id = operationId(entry?.id);
       const label = String(entry?.label ?? "").trim();
@@ -111,10 +111,15 @@ export class RuntimeHealth {
     }
     this.#startup = normalized.length ? {
       startedAtMs,
+      operationId: originalId,
       completedAtMs: 0,
       operations: new Map(normalized.map((entry) => [entry.id, entry])),
     } : null;
     return this;
+  }
+
+  isOperationRunning(id) {
+    return this.#phase === "starting" && this.#startup?.operations.get(id)?.state === "running";
   }
 
   #operation(id) {
@@ -250,6 +255,7 @@ export class RuntimeHealth {
       ...(this.#startup ? {
         startup: {
           startedAtMs: this.#startup.startedAtMs,
+          ...(this.#startup.operationId ? { operationId: this.#startup.operationId } : {}),
           ...(this.#startup.completedAtMs ? { completedAtMs: this.#startup.completedAtMs } : {}),
           operations: [...this.#startup.operations.values()].map(operationSnapshot),
         },

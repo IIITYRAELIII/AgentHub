@@ -218,7 +218,7 @@ test("first online working paint shares the confirmed Ready health request ID", 
     assert.equal(working.length, 1);
     assert.equal(working[0].commandId, readyId);
     assert.equal(working[0].metadata.httpRequestId, readyId);
-    assert.equal(working[0].metadata.clientAssetRevision, "startup-stale.v2");
+    assert.equal(working[0].metadata.clientAssetRevision, "startup-unified.v1");
     assert.deepEqual(f.errors, []);
   } finally {
     await f.browser.close();
@@ -285,4 +285,49 @@ test("a hidden tab retries the first working paint with the original Ready ID", 
   } finally {
     await f.browser.close();
   }
+});
+
+test("an open browser shows the original copy progress and returns to Ready without navigation", { timeout: 35000 }, async () => {
+  const f = await fixture(); const { page } = f;
+  const operationId = "owned-installer-original";
+  const startedAtMs = Date.now();
+  const projection = (phase, backup) => ({ ready: phase === "retiring",
+    diagnostics: { restart: { status: "running", operationId, startedAtMs, phase, backup } } });
+  try {
+    await f.call(1); await f.answer(1, health(INITIAL_GENERATION, true));
+    await f.call(2);
+    await page.evaluate(() => healthRequests[1].reject(new Error("network interruption")));
+    await f.call(3);
+    const screen = page.locator(".hub-startup-screen");
+    assert.equal(await screen.isHidden(), true);
+    await page.evaluate(() => { window.originalDocument = document; window.originalScreen = document.querySelector(".hub-startup-screen"); });
+    await f.answer(3, projection("retiring"));
+    await screen.waitFor({ state: "visible" });
+    await f.call(4); await f.answer(4, projection("backup",
+      { state: "copying", filesCompleted: 2, filesTotal: 7, totalPages: 100, remainingPages: 40 }));
+    await page.waitForFunction(() => document.querySelector(".hub-startup-stage-count").textContent.includes("60 из 100"));
+    assert.match(await screen.textContent(), /Файлов: 2 из 7/);
+    await f.call(5);
+    await page.evaluate(() => healthRequests[4].reject(new Error("installer transitioning")));
+    await f.call(6);
+    assert.match(await screen.textContent(), /60 из 100/);
+    assert.match(await screen.textContent(), /последние подтверждённые/);
+    await f.answer(6, { ...health(INITIAL_GENERATION, true),
+      diagnostics: { restart: { operationId: "foreign", status: "failed", completedAt: new Date().toISOString() } } });
+    await f.call(7);
+    assert.equal(await screen.isVisible(), true);
+    const replacement = ready => {
+      const sample = health(Date.now(), ready);
+      sample.startup.operationId = operationId;
+      return sample;
+    };
+    await f.answer(7, replacement(false));
+    await page.waitForFunction(() => document.querySelectorAll(".hub-startup-dial-segment").length === 17);
+    assert.equal(await screen.isVisible(), true);
+    await f.call(8); await f.answer(8, replacement(true));
+    await screen.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document === originalDocument
+      && document.querySelector(".hub-startup-screen") === originalScreen), true);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.browser.close(); }
 });

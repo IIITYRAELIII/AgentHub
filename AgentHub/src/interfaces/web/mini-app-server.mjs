@@ -898,7 +898,18 @@ export class MiniAppServer {
     const body = asset.binary
       ? await readFile(target)
       : await readFile(target, "utf8");
-    return pathname === "/" ? renderThemeHtml(body, bundle.themeRegistry, { nonce }) : body;
+    if (pathname !== "/") return body;
+    const html = renderThemeHtml(body, bundle.themeRegistry, { nonce });
+    if (!this.#startupOnly) return html;
+    const { startup } = this.#health.snapshot();
+    if (!startup) return html;
+    const { operations, ...identity } = startup;
+    const initial = encodeURIComponent(JSON.stringify({
+      ready: false, status: "starting", startup: {
+        ...identity, operations: operations.map(({ error: _error, ...operation }) => operation),
+      },
+    }));
+    return html.replace("</head>", `<meta name="agent-hub-startup" content="${initial}">\n</head>`);
   }
 
   #staticDescriptor(pathname, bundle) {
