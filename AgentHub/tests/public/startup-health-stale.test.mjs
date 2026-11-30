@@ -60,7 +60,9 @@ async function fixture({ preferPublic = false } = {}) {
     await page.screenshot({ path: path.join(process.env.STARTUP_HEALTH_QA_DIR, name + ".png") });
   };
   const refresh = () => page.evaluate(() => document.dispatchEvent(new CustomEvent("agenthub:startup-recovery-result", { detail: {} })));
-  return { browser, page, errors, call, answer, capture, refresh };
+  const answerPrivate = (index, snapshot) => page.evaluate(({ index, snapshot }) =>
+    privateHealthRequests[index].resolve(snapshot), { index, snapshot });
+  return { browser, page, errors, call, answer, answerPrivate, capture, refresh };
 }
 
 test("delayed JSON and failed health preserve stale stages/time, coalesce refreshes and recover", { timeout: 45000 }, async () => {
@@ -358,8 +360,6 @@ test("held protected error details do not delay public failure, backup progress 
     response.startup.operations[7].error = message;
     return response;
   };
-  const answerPrivate = (index, snapshot) => page.evaluate(({ index, snapshot }) =>
-    privateHealthRequests[index].resolve(snapshot), { index, snapshot });
   try {
     await f.call(1); await f.answer(1, health(INITIAL_GENERATION, true));
     await screen.waitFor({ state: "hidden" });
@@ -368,7 +368,7 @@ test("held protected error details do not delay public failure, backup progress 
     await screen.getByText(/Этап не завершён/).waitFor();
     await page.waitForFunction(() => privateHealthRequests.length === 1);
     const currentDetail = "Protected detail for the current startup";
-    await answerPrivate(0, details(failed, currentDetail));
+    await f.answerPrivate(0, details(failed, currentDetail));
     await screen.getByText(new RegExp(currentDetail)).waitFor();
 
     const nextFailure = structuredClone(failed);
@@ -386,7 +386,7 @@ test("held protected error details do not delay public failure, backup progress 
     } } });
     await screen.getByText(/Файлов: 2 из 7/).waitFor();
     assert.equal(await page.evaluate(() => privateHealthRequests[1].signal.aborted), true);
-    await answerPrivate(1, details(nextFailure, "Stale protected detail"));
+    await f.answerPrivate(1, details(nextFailure, "Stale protected detail"));
     await f.refresh();
     await f.call(5);
     assert.doesNotMatch(await screen.textContent(), /Stale protected detail/);
@@ -396,6 +396,55 @@ test("held protected error details do not delay public failure, backup progress 
     await f.answer(5, ready);
     await screen.waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => authHealthCalls), 2);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.browser.close(); }
+});
+
+test("Retry refreshes protected reasons for the same stage without sampling the running attempt", { timeout: 20000 }, async () => {
+  const f = await fixture({ preferPublic: true }); const { page } = f;
+  const screen = page.locator(".hub-startup-screen");
+  const attempt = (number, error) => {
+    const snapshot = health(INITIAL_GENERATION, true);
+    snapshot.ready = false;
+    snapshot.status = "unready";
+    snapshot.startup.operationId = "retry-within-one-startup";
+    Object.assign(snapshot.startup.operations[7], { state: "failed",
+      startedAtMs: INITIAL_GENERATION + number * 1000,
+      completedAtMs: INITIAL_GENERATION + number * 1000 + 500,
+      ...(error ? { error } : {}),
+    });
+    return snapshot;
+  };
+  const showAttempt = async number => {
+    await f.call(number); await f.answer(number, attempt(number));
+    await screen.getByText(/Этап не завершён/).waitFor();
+    await page.waitForFunction(number => privateHealthRequests.length === number, number);
+  };
+  const retry = async number => {
+    await screen.locator("[data-startup-retry]").click();
+    assert.deepEqual(await page.evaluate(() => recoveryRequests.at(-1)), {
+      action: "retry-startup", startedAtMs: INITIAL_GENERATION,
+    });
+    await f.refresh();
+    await showAttempt(number);
+  };
+  try {
+    await showAttempt(1);
+    await f.answerPrivate(0, attempt(1, "First protected reason"));
+    await screen.getByText(/First protected reason/).waitFor();
+    await retry(2);
+    assert.doesNotMatch(await screen.textContent(), /First protected reason/);
+    await retry(3);
+    assert.equal(await page.evaluate(() => privateHealthRequests[1].signal.aborted), true);
+    await f.answerPrivate(2, attempt(3, "Latest protected reason"));
+    await screen.getByText(/Latest protected reason/).waitFor();
+    await f.answerPrivate(1, attempt(2, "Late protected reason"));
+    await f.refresh();
+    await f.call(4); await f.answer(4, attempt(3));
+    await f.call(5);
+    assert.match(await screen.textContent(), /Latest protected reason/);
+    assert.doesNotMatch(await screen.textContent(), /Late protected reason/);
+    assert.equal(await page.evaluate(() => authHealthCalls), 3);
     assert.deepEqual(f.errors, []);
   } finally { await f.browser.close(); }
 });

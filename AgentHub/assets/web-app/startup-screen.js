@@ -429,10 +429,18 @@ function renderStartupDiagnostics(model) {
   diagnosticRetry.disabled = recoveryPending;
 }
 
+function protectedStartupIdentity(health) {
+  const { startup, capabilities } = health;
+  if (!(startup?.startedAtMs > 0)) return null;
+  const failedStages = startup.operations?.filter(stage => stage.state === "failed")
+    .map(stage => [stage.id, stage.startedAtMs, stage.completedAtMs]) ?? [];
+  const failedCapabilities = capabilities?.filter(capability => capability.critical && capability.state === "failed")
+    .map(capability => capability.name) ?? [];
+  return failedStages.length || failedCapabilities.length
+    ? JSON.stringify([startup.startedAtMs, startup.operationId, failedStages, failedCapabilities]) : null;
+}
+
 function mergeProtectedStartupErrors(health, model, details) {
-  const sameStartup = details.startup?.startedAtMs === health.startup?.startedAtMs
-    && details.startup?.operationId === health.startup?.operationId;
-  if (!sameStartup) return;
   const merge = (entries, result, key) => (entries ?? []).map(entry => {
     if (entry.state !== "failed") return entry;
     const match = result?.find(item => item[key] === entry[key] && item.state === "failed");
@@ -448,16 +456,11 @@ function mergeProtectedStartupErrors(health, model, details) {
 }
 
 function updateProtectedStartup(health, model, readAuthenticated, request) {
-  const failedStages = health.startup?.operations?.filter(stage => stage.state === "failed").map(stage => stage.id) ?? [];
-  const failedCapabilities = health.capabilities?.filter(capability => capability.critical && capability.state === "failed")
-    .map(capability => capability.name) ?? [];
-  if (!readAuthenticated?.preferPublic || !model.available
-    || !(health.startup?.startedAtMs > 0)
-    || (!failedStages.length && !failedCapabilities.length)) {
+  const key = readAuthenticated?.preferPublic && model.available && protectedStartupIdentity(health);
+  if (!key) {
     clearProtectedStartup();
     return;
   }
-  const key = JSON.stringify([health.startup?.startedAtMs, health.startup?.operationId, failedStages, failedCapabilities]);
   if (protectedStartup?.key === key) {
     Object.assign(protectedStartup, { health, model });
     if (protectedStartup.details) mergeProtectedStartupErrors(health, model, protectedStartup.details);
@@ -473,7 +476,7 @@ function updateProtectedStartup(health, model, readAuthenticated, request) {
   void Promise.resolve().then(() => readAuthenticated(request.id, controller.signal)).then(details => {
     if (protectedStartup !== observation || observation.epoch !== healthEpoch
       || controller.signal.aborted || confirmedModel !== observation.model || currentModel !== observation.model
-      || typeof details?.ready !== "boolean") return;
+      || typeof details?.ready !== "boolean" || protectedStartupIdentity(details) !== observation.key) return;
     observation.details = details;
     recordHealth("startup-health-authenticated", started, request);
     mergeProtectedStartupErrors(observation.health, observation.model, details);
