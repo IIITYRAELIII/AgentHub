@@ -518,22 +518,26 @@ export function createDesktopShellComposition({
 
   const desktopActions = desktopCommands.desktopSnapshotActions;
   const readInstallerOperation = () => installerCutoverOperation(maintenanceOperations, config.dataDir);
-  const runtimeHealth = () => ({
-    ...agentHubRuntimeHealth.snapshot(),
-    installerCutover: installerCutoverSnapshot({
-      operation: readInstallerOperation(),
-      runs: taskRuns.values().filter(taskRunIsActive),
-      pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
-      maintenanceCount: streamMaintenance.activeCount(),
-    }),
-    ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
-      ? { packageHandoff: { protocol: 1 } } : {}),
-    process: {
-      pid: process.pid,
-      instanceId: String(server.instanceId ?? ""),
-      releaseId: String(server.releaseId ?? ""),
-    },
-  });
+  const runtimeHealth = () => {
+    const health = agentHubRuntimeHealth.snapshot();
+    return {
+      ...health,
+      installerCutover: installerCutoverSnapshot({
+        operation: readInstallerOperation(),
+        runtimeReady: health.ready && !hostState.stopping,
+        runs: taskRuns.values().filter(taskRunIsActive),
+        pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
+        maintenanceCount: streamMaintenance.activeCount(),
+      }),
+      ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
+        ? { packageHandoff: { protocol: 1 } } : {}),
+      process: {
+        pid: process.pid,
+        instanceId: String(server.instanceId ?? ""),
+        releaseId: String(server.releaseId ?? ""),
+      },
+    };
+  };
   const desktopRunRouter = createDesktopRunRouterWiring({
     config,
     constants: { maxDeferredInputs, taskExecutionOwners },
@@ -586,8 +590,11 @@ export function createDesktopShellComposition({
       hasDeferredBacklog: (target) => deferredInputs.hasBacklog(target),
       isMaintenanceActive: (target) => streamContextMaintenance.isActive(target),
       isManagedMaintenanceActive: (target) => streamContextMaintenance.isManagedActive(target),
-      isRuntimeStopping: () => hostState.stopping
-        || installerAdmissionClosed(readInstallerOperation()),
+      isRuntimeStopping: () => {
+        if (hostState.stopping) return true;
+        const operation = readInstallerOperation();
+        return Boolean(operation && installerAdmissionClosed(operation, agentHubRuntimeHealth.snapshot().ready));
+      },
       scheduleDeferred: scheduleQueuedInput,
       setProgressStage: (...args) => taskProgress.setStage(...args),
       noteRunActivity: (...args) => taskProgress.noteActivity(...args),

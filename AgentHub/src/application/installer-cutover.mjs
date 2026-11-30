@@ -1,7 +1,7 @@
 import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { runtimePointerSelects, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
-import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
+import { installerWorkerRetired } from "../infrastructure/persistence/autonomous-installer-storage.mjs";
 
 function installerScope(dataDir) {
   const root = path.resolve(dataDir, "..");
@@ -32,14 +32,30 @@ function observesOpenWait(operation) {
 
 const STOPPING_PHASES = new Set(["installer-stopping", "installer-retiring", "installer-backed-up", "installer-applying"]);
 
-export function installerAdmissionClosed(operation) {
+function preApplyWorker(operation) {
+  const binding = operation?.metadata?.autonomousInstaller;
+  if (operation?.status !== "running" || binding?.nativeStopFence !== 1
+    || operation.phase === "installer-applying" || !STOPPING_PHASES.has(operation.phase)
+    || !Number.isSafeInteger(binding.workerPid) || binding.workerPid <= 0) return null;
+  return binding.storageScope?.worker?.pid === binding.workerPid
+    ? binding.storageScope.worker : { pid: binding.workerPid };
+}
+
+function processDefinitelyGone(pid) {
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === "ESRCH"; }
+  return false;
+}
+
+export function installerAdmissionClosed(operation, runtimeReady = false) {
   if (operation?.status !== "running" || !STOPPING_PHASES.has(operation.phase)) return false;
   const binding = operation.metadata?.autonomousInstaller;
-  if (operation.phase !== "installer-stopping" || binding?.nativeStopFence !== 1) return true;
-  // Force has no drain claim. It enters the native retirement fence only
-  // once the installer has validated and retained the actual stop targets.
-  // For wait, the idle claim protects the old runtime until that boundary.
-  return binding.mode === "wait" && processIsAlive(binding.workerPid);
+  if (operation.phase === "installer-stopping" && binding?.nativeStopFence === 1 && binding.mode === "force") return false;
+  // A Ready runtime can admit messages when no installer is left to retire
+  // it. This is not evidence that the old installer made no native effects.
+  // Once applying begins, a joined package child or its owner must settle.
+  const worker = preApplyWorker(operation);
+  return !(runtimeReady && worker && processDefinitelyGone(worker.pid));
 }
 
 export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeRoot, health, observe = () => health, operationId }) {
@@ -47,13 +63,17 @@ export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeR
   const process = health?.process;
   const proof = original?.metadata?.autonomousPreApplyFailure;
   const binding = original?.metadata?.autonomousInstaller;
-  if (original?.status !== "reconciling" || original.phase !== "installer-recovery-required" || original.outcome !== "unknown"
-    || (operationId && operationId !== original.operationId)
-    || proof?.schema !== 1 || proof.previousReleaseId !== binding.previous?.releaseId
-    || !Number.isSafeInteger(proof.previousNodePid) || proof.previousNodePid <= 0
+  if (!original || (operationId && operationId !== original.operationId)
     || !health?.live || !health.ready || health.degraded
-    || !Number.isSafeInteger(process?.pid) || process.pid <= 0 || process.pid === proof.previousNodePid
+    || !Number.isSafeInteger(process?.pid) || process.pid <= 0
     || !process.instanceId || !process.releaseId || process.releaseId === binding.releaseId) return false;
+  const knownPreApplyFailure = original.status === "reconciling" && original.phase === "installer-recovery-required"
+    && original.outcome === "unknown" && proof?.schema === 1 && proof.previousReleaseId === binding.previous?.releaseId
+    && Number.isSafeInteger(proof.previousNodePid) && proof.previousNodePid > 0 && process.pid !== proof.previousNodePid;
+  const worker = preApplyWorker(original);
+  const abandonedWorker = !knownPreApplyFailure && worker?.created && worker.image
+    && await installerWorkerRetired({ worker, workerBirthBound: true });
+  if (!knownPreApplyFailure && !abandonedWorker) return false;
 
   const root = runtimeRoot ?? path.resolve(dataDir, "..");
   return withRuntimeInstallationLease(root, lease => store.runMaintenanceMutation(async () => {
@@ -62,14 +82,15 @@ export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeR
     if (!current?.live || !current.ready || current.degraded || current.process?.pid !== process.pid
       || current.process.instanceId !== process.instanceId || current.process.releaseId !== process.releaseId
       || !runtimePointerSelects(root, process.releaseId)) return false;
-    return store.transition(original.operationId, {
-      status: "failed", outcome: "recovered-before-apply", phase: "installer-recovered-before-apply",
-      metadata: { autonomousExternalRecovery: { ...process, originalRevision: original.revision } },
-    }, { expectedRevision: original.revision }).applied;
+    const metadata = { autonomousExternalRecovery: { ...process, originalRevision: original.revision } };
+    const patch = knownPreApplyFailure
+      ? { status: "failed", outcome: "recovered-before-apply", phase: "installer-recovered-before-apply", metadata }
+      : { status: "reconciling", outcome: "unknown", phase: "installer-recovery-required", metadata };
+    return store.transition(original.operationId, patch, { expectedRevision: original.revision }).applied;
   }, { requestId: original.operationId }));
 }
 
-export function installerCutoverSnapshot({ operation, runs, pendingAdmission, maintenanceCount = 0 }) {
+export function installerCutoverSnapshot({ operation, runs, pendingAdmission, maintenanceCount = 0, runtimeReady = false }) {
   const active = runs.filter(taskRunIsActive);
   return {
     protocol: 1,
@@ -77,7 +98,7 @@ export function installerCutoverSnapshot({ operation, runs, pendingAdmission, ma
     operationId: operation?.operationId ?? null,
     revision: operation?.revision ?? null,
     mode: operation?.metadata?.autonomousInstaller?.mode ?? null,
-    admissionClosed: installerAdmissionClosed(operation),
+    admissionClosed: installerAdmissionClosed(operation, runtimeReady),
     activeCount: active.length + maintenanceCount,
     unknownCount: active.filter(run => run.activityUnknown === true).length,
     pendingAdmission: pendingAdmission === true,

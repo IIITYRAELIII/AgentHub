@@ -9,7 +9,11 @@ A running installer owns message admission only after entering actual stopping.
 Force preflight and waiting leave admission open. Force fences at the native
 retirement boundary after validating and retaining target process handles. A
 wait claim protects the idle runtime while its installer is alive. An abandoned
-intent before native retirement does not hold admission or settle an original.
+intent before native retirement does not hold admission. After native
+retirement begins, a surviving Ready runtime can reopen admission when the
+installer worker is gone before the apply checkpoint. Exact worker retirement
+and selected Ready can mark the original unknown for reconciliation. The
+disposition does not certify that no processes were stopped.
 A recipient without the atomic
 wait handshake refuses wait mode before recording a cutover. A transient IPC
 timeout while waiting rechecks the same native process and observes the same

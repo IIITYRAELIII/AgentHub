@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -265,6 +267,39 @@ test("a finished installer cannot reserve admission on the recovered Hub", async
   await Promise.all(deliveries);
   assert.equal(deliveries.length, 1);
   assert.deepEqual(sent, [{ input: "original", attachments: ["original-image"], clientUserMessageId }]);
+});
+
+test("a surviving Ready runtime admits messages after the installer dies at native retirement", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-abandoned-retirement-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  await mkdir(dataDir);
+  const store = new MaintenanceOperationStore({ dataDir });
+  const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { windowsHide: true });
+  const exited = once(worker, "exit");
+  t.after(async () => { worker.kill(); await exited; });
+  const operation = store.create({
+    operationId: "worker-exit", kind: "restart", streamId: "agent-hub-installer",
+    threadId: process.platform === "win32" ? root.toLowerCase() : root,
+    status: "running", phase: "installer-retiring",
+    metadata: { autonomousInstaller: {
+      runtimeRoot: root, mode: "force", nativeStopFence: 1, workerPid: worker.pid, releaseId: "candidate",
+      storageScope: { worker: { pid: worker.pid, created: "fixture-birth", image: process.execPath } },
+    } },
+  });
+  assert.equal(installerAdmissionClosed(operation, true), true);
+  worker.kill();
+  await exited;
+  assert.equal(installerAdmissionClosed(operation, false), true);
+  assert.equal(installerAdmissionClosed(operation, true), false);
+  assert.equal(installerAdmissionClosed({ ...operation, phase: "installer-applying" }, true), true);
+  await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "previous" }));
+  const health = { live: true, ready: true, process: { pid: process.pid, instanceId: "survivor", releaseId: "previous" } };
+  assert.equal(await settlePreApplyInstallerRecovery({ store, dataDir, health }), true);
+  const retained = store.getReadonly(operation.operationId);
+  assert.equal(retained.status, "reconciling");
+  assert.equal(retained.outcome, "unknown");
+  assert.equal(retained.metadata.autonomousExternalRecovery.pid, process.pid);
 });
 
 test("fresh runtime SQLite without maintenance schema is readonly absence, malformed schema still refuses", async () => {
