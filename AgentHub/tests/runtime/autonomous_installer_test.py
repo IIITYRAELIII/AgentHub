@@ -317,7 +317,7 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                 self.assertEqual(admission_root,alias)
                 binding=dict(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root),mode='wait')
                 if atomic_wait:
-                    binding['waitAdmissionProtocol']=2
+                    binding.update(waitAdmissionProtocol=2,nativeStopFence=1,workerPid=os.getpid())
                 original=call('create',binding)
                 self.assertEqual(original['phase'],'installer-waiting')
                 def control(action):
@@ -343,7 +343,10 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                 if atomic_wait:
                     self.assertEqual(close()['installerCutover']['revision'],settled['revision'])
                     self.assertTrue(control('fixture-input')['queued'])
-                stopped=installer.stop_selected(root); child.wait(timeout=10)
+                def observe_retirement():
+                    self.assertEqual(call("native-stop-begin")["phase"], "installer-retiring")
+                    self.assertTrue(call("wait-probe")["installerCutover"]["admissionClosed"])
+                stopped=installer.stop_selected(root,before_effect=observe_retirement); child.wait(timeout=10)
                 self.assertIn(child.pid,[p['pid'] for p in stopped])
                 self.assertEqual((root/'data/history-marker').read_text(encoding='utf-8'),'retained history and input')
             finally:
@@ -1248,6 +1251,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                                 admissionClosed=True, activeCount=0, unknownCount=0, pendingAdmission=False),
                                 process=process),
                             "force-begin": {},
+                            "native-stop-begin": {},
                             "wait-failed": {},
                             "wait-wake": {},
                             "unknown": {},
@@ -1311,6 +1315,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     "previous","wait-probe","create","codex-preflight","wait-probe","wait-close",
                 ]
                 pre_stop_refusal = atomic_wait and not change_after_attempt
+                if change_after_attempt: prefix.append("native-stop-begin")
                 self.assertEqual(calls, prefix + (["wait-failed", "wait-wake"] if pre_stop_refusal else ["unknown", "wait-wake"]))
                 self.assertEqual(installer._read_record(cache/"failure.json")["effectsAdmitted"], not pre_stop_refusal)
                 samples = [json.loads(line) for line in (cache/"stop-timing.jsonl").read_text(encoding="utf-8").splitlines()]

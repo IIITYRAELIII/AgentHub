@@ -1,6 +1,7 @@
 import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { runtimePointerSelects, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
+import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 
 function installerScope(dataDir) {
   const root = path.resolve(dataDir, "..");
@@ -29,10 +30,16 @@ function observesOpenWait(operation) {
   return operation?.phase === "installer-waiting" && binding?.mode === "wait" && binding.waitAdmissionProtocol === 2;
 }
 
-const STOPPING_PHASES = new Set(["installer-stopping", "installer-backed-up", "installer-applying"]);
+const STOPPING_PHASES = new Set(["installer-stopping", "installer-retiring", "installer-backed-up", "installer-applying"]);
 
 export function installerAdmissionClosed(operation) {
-  return operation?.status === "running" && STOPPING_PHASES.has(operation.phase);
+  if (operation?.status !== "running" || !STOPPING_PHASES.has(operation.phase)) return false;
+  const binding = operation.metadata?.autonomousInstaller;
+  if (operation.phase !== "installer-stopping" || binding?.nativeStopFence !== 1) return true;
+  // Force has no drain claim. It enters the native retirement fence only
+  // once the installer has validated and retained the actual stop targets.
+  // For wait, the idle claim protects the old runtime until that boundary.
+  return binding.mode === "wait" && processIsAlive(binding.workerPid);
 }
 
 export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeRoot, health, observe = () => health, operationId }) {

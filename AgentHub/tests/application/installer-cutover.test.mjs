@@ -182,7 +182,8 @@ test("a finished installer cannot reserve admission on the recovered Hub", async
     operationId: "pre-apply-failure", kind: "restart", streamId: "agent-hub-installer",
     threadId, status: "running", phase: "installer-preparing",
     metadata: { autonomousInstaller: {
-      runtimeRoot: root, mode: "force", releaseId: "candidate", previous: { releaseId: "old" },
+      runtimeRoot: root, mode: "force", nativeStopFence: 1, workerPid: process.pid,
+      releaseId: "candidate", previous: { releaseId: "old" },
     } },
   });
   const read = () => installerCutoverOperation(store, dataDir);
@@ -194,6 +195,9 @@ test("a finished installer cannot reserve admission on the recovered Hub", async
     return change.operation;
   };
   transition({ phase: "installer-stopping" });
+  assert.equal(installerAdmissionClosed(read()), false);
+  transition({ phase: "installer-retiring" });
+  assert.equal(installerAdmissionClosed(read()), true);
   const target = { streamId: "stream", threadId: "thread", provider: "codex" };
   const saved = new Map();
   const sent = [];

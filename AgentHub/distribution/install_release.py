@@ -1266,7 +1266,7 @@ class RetirementScopeChanged(RuntimeError):
     """The updater has no authority to retire or replace the current Host."""
 
 
-def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=None, expected_host=None):
+def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=None, expected_host=None, before_effect=None):
     c, w, k = native_api(); records = []
     retained = scope.setdefault("handles",{}) if scope is not None else {}
     known_rows = scope.setdefault("rows",{}) if scope is not None else {}
@@ -1420,6 +1420,9 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             if capture:
                 capture([dict(pid=pid,**identity,parentPid=int(known_rows[pid]["ParentProcessId"]),
                               parentCreated=edges.get(pid,(None,None))[1]) for pid,_,identity in live])
+            if before_effect:
+                before_effect()
+                before_effect = None
             authorized.update(pid for pid,_,_ in live)
             before = time.monotonic()
             pending={}
@@ -1917,7 +1920,9 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
       if(current?.status==='failed' && current.phase==='installer-wait-refused') return current;
       if(current?.status!=='running' || binding?.mode!=='wait'
         || (current.phase!=='installer-waiting'
-          && !(current.phase==='installer-stopping' && binding.waitAdmissionProtocol===2)))
+          && !(current.phase==='installer-stopping' && binding.waitAdmissionProtocol===2)
+          && !(current.phase==='installer-retiring' && binding.waitAdmissionProtocol===2
+            && binding.nativeStopFence===1 && binding.workerPid===process.ppid)))
         throw Error('Not a pre-stop waiting original');
       const changed=store.transition(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
         metadata:{autonomousWaitError:value}},{expectedRevision:current.revision});
@@ -1955,10 +1960,15 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     {expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Force refusal checkpoint changed');
   op=changed.operation;
-} else if(action==='force-begin' || action==='apply-begin') {
-  const before=action==='force-begin'?'installer-preparing':'installer-backed-up';
-  const after=action==='force-begin'?'installer-stopping':'installer-applying';
-  if(op?.status!=='running' || op.phase!==before || !op.metadata?.autonomousInstaller)
+} else if(['force-begin','native-stop-begin','apply-begin'].includes(action)) {
+  const [before,after]={
+    'force-begin':['installer-preparing','installer-stopping'],
+    'native-stop-begin':['installer-stopping','installer-retiring'],
+    'apply-begin':['installer-backed-up','installer-applying'],
+  }[action];
+  const binding=op?.metadata?.autonomousInstaller;
+  if(op?.status!=='running' || op.phase!==before || !binding
+    || (action==='native-stop-begin' && (binding.nativeStopFence!==1 || binding.workerPid!==process.ppid)))
     throw Error('Installer effect checkpoint does not own this phase');
   const changed=await mutate(()=>store.transition(id,{phase:after},{expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Installer effect checkpoint changed');
@@ -2079,7 +2089,7 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     const {previousNodePid, ...diagnostic}=value;
     const previousReleaseId=op.metadata?.autonomousInstaller?.previous?.releaseId;
     const preApply=Number.isSafeInteger(previousNodePid) && previousNodePid>0 && previousReleaseId
-      && ['installer-stopping','installer-backed-up'].includes(op.phase);
+      && ['installer-stopping','installer-retiring','installer-backed-up'].includes(op.phase);
     const changed=await mutate(()=>store.transition(id,{status:'reconciling',outcome:'unknown',
       phase:'installer-recovery-required',metadata:{autonomousError:diagnostic,
         ...(preApply?{autonomousPreApplyFailure:{schema:1,previousNodePid,previousReleaseId}}:{})}},
@@ -2242,7 +2252,7 @@ def autonomous_worker(request_file):
                 except (OSError,RuntimeError,ValueError,KeyError): pass
                 else: previous_observed_stopped = True
         binding = dict(runtimeRoot=str(root),archiveSha256=file_hash(archive),releaseId=descriptor["releaseId"],previous=previous,
-                       mode=mode,
+                       mode=mode,nativeStopFence=1,
                        installerSha256=request["installerSha256"],workerPid=os.getpid(),
                        packageManifestSha256=file_hash(package/"package-manifest.json"),
                        storageScope=dict(cache=_directory_identity(cache),worker=worker_proof,
@@ -2329,8 +2339,10 @@ def autonomous_worker(request_file):
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)
         try:
+            historical = request.get("resume") or request.get("resumePartial")
             stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
-                                    expected_host=expected_previous_host)
+                                    expected_host=expected_previous_host,
+                                    before_effect=None if historical else lambda: owner("native-stop-begin"))
         except BaseException:
             if atomic_wait_admission and retirement_scope.get("refusedBeforeNativeStop") is True:
                 waiting = True

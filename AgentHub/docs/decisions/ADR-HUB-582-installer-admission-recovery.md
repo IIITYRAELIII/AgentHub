@@ -6,7 +6,11 @@ launch address and verifies the launched Host, Ready Node and configured
 web listener under the same runtime directory.
 
 A running installer owns message admission only after entering actual stopping.
-Force preflight and waiting leave admission open. A recipient without the atomic
+Force preflight and waiting leave admission open. Force fences at the native
+retirement boundary after validating and retaining target process handles. A
+wait claim protects the idle runtime while its installer is alive. An abandoned
+intent before native retirement does not hold admission or settle an original.
+A recipient without the atomic
 wait handshake refuses wait mode before recording a cutover. A transient IPC
 timeout while waiting rechecks the same native process and observes the same
 original before proceeding.
