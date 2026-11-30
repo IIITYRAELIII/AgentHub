@@ -260,7 +260,8 @@ export class StorageRetentionService {
     if (selectedAppend && !historicalUpgrade) {
       Object.assign(state, { ownerIndex: parent.metadata.ownerIndex, cursor: parent.metadata.cursor });
     }
-    if (historicalRegistry && !approved && state.retainedHistoricalPending === undefined) {
+    // Both entry points must classify the old IDs before admitting any fresh intent.
+    if (historicalRegistry && state.retainedHistoricalPending === undefined) {
       state.retainedHistoricalPending = state.pending.map(record => record.operationId);
     }
     const retained = new Set(state.retainedHistoricalPending ?? []);

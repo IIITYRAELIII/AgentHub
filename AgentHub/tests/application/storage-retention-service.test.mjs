@@ -319,6 +319,66 @@ test("approved lost reply reconciles SAME exact original and refuses a replaceme
   assert.deepEqual(f.store.get("storage-retention:v1").metadata.pending, []);
 });
 
+test("first approved pass on an unclassified v4 registry leaves its fresh child recoverable", async t => {
+  const f = await setup(t);
+  const kind = "storage-retention", streamId = "agent-hub-runtime";
+  const ownerId = "runtime-update-backup";
+  const installed = [ownerId, "native-merge-transport", "runtime-release"];
+  const ownerIds = [...installed, "release-generation-transport"];
+  const historical = Array.from({ length: 8 }, (_, index) => {
+    const id = `historical-${index}`, candidate = { id, cursor: id };
+    const operationId = `original-${index}`;
+    const threadId = ownerId + ":" + createHash("sha256").update(id).digest("hex");
+    const child = f.store.create({ kind, streamId, threadId, operationId,
+      status: "reconciling", phase: "reconciling", outcome: "unknown",
+      metadata: { version: 1, owner: ownerId, candidate, admitted: true, binding: { id } } });
+    return { child, pending: { operationId, owner: ownerId, candidate } };
+  });
+  const oldIds = historical.map(({ child }) => child.operationId);
+  const oldPending = historical.map(({ pending }) => pending);
+  const parent = f.store.create({ kind, streamId, operationId: "storage-retention:v1", threadId: "storage-retention",
+    metadata: { version: 1, policyVersion: STORAGE_RETENTION_POLICY_VERSION, ownerIds, ownerIndex: 1,
+      cursor: "previous-candidate", pending: oldPending,
+      summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} } } });
+  const candidate = { id: "fresh", cursor: "fresh" }, binding = { id: candidate.id };
+  const effects = [], reconciled = [];
+  let retainedBeforeEffect;
+  const owner = { ...f.owner, id: ownerId, list: async () => ({ items: [], done: true }),
+    prune: async ({ operationId }) => {
+      effects.push(operationId);
+      retainedBeforeEffect = f.store.get(parent.operationId).metadata.retainedHistoricalPending;
+      throw new Error("owner reply lost");
+    },
+    reconcile: async ({ operationId, candidate, binding }) => {
+      reconciled.push({ operationId, candidate, binding });
+      return { status: "already-removed" };
+    } };
+  const approved = f.make({ owners: [owner] });
+  await approved.runApproved([{ ownerId, candidate, binding }]);
+  await approved.close();
+  const afterApproved = f.store.get(parent.operationId).metadata;
+  const [original] = effects;
+  assert.ok(original);
+  assert.equal(afterApproved.cursor, "previous-candidate");
+  assert.equal(afterApproved.ownerIndex, 1);
+  assert.equal(f.store.get(original).status, "reconciling");
+
+  const reopened = new MaintenanceOperationStore({ dataDir: f.root });
+  const background = f.make({ store: reopened,
+    owners: [owner, ...installed.slice(1).map(id => ({ ...owner, id }))] });
+  await background.runOnce();
+  await background.runOnce();
+  await background.close();
+  assert.deepEqual(reconciled, [{ operationId: original, candidate, binding }]);
+  assert.deepEqual(effects, [original]);
+  assert.equal(reopened.get(original).status, "succeeded");
+  assert.deepEqual(retainedBeforeEffect, oldIds);
+  const after = reopened.get(parent.operationId).metadata;
+  assert.deepEqual(after.retainedHistoricalPending, oldIds);
+  assert.deepEqual(after.pending, oldPending);
+  assert.deepEqual(historical.map(({ child }) => reopened.get(child.operationId)), historical.map(({ child }) => child));
+});
+
 test("known partial batches continue SAME admitted child and keep observations distinct from completion", async t => {
   const f = await setup(t, { maxUnits: 1 });
   let original, effects = 0;

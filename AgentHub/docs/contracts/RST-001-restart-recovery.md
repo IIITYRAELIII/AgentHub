@@ -280,10 +280,11 @@ effects remain under their original owners.
 The released runtime can use its three retained owners with an exact known v4
 registry that contains additional historical owners (ADR-HUB-425).
 The retained registry and historical child receipts stay in their existing
-store. The first background pass reserves already pending historical receipts
-for addressed reconciliation, and the retained receipts do not consume the
-background admission budget. Fresh eligible artifacts use the normal preview,
-intent, lease, and reconciliation. Unrecognized registry shapes still defer.
+store. The first background or approved pass reserves already pending historical
+receipts for addressed reconciliation before it can admit a fresh intent. The
+retained receipts do not consume the background admission budget. Fresh eligible
+artifacts use the normal preview, intent, lease, and reconciliation. Unrecognized
+registry shapes still defer.
 
 A Task-native transport with an absent adjacent capture checkout may use the
 same bundle owner if the Task is closed and its original native integration and
@@ -322,9 +323,8 @@ parent metadata byte budget and reserves room for progress. If no space remains,
 the discovery cursor stays on the same candidate until reconciliation frees space.
 
 A manual restart checks the current storage-retention pass before entering
-cutover.
-still active, the original restart settles as a pre-cutover failure, input stays
-open, and the pass keeps its lease and original intent. The restart trace
+cutover. If a pass is still active, the original restart settles as a pre-cutover
+failure, input stays open, and the pass keeps its lease and original intent. The restart trace
 identifies the phase that was in progress without recording its binding or paths.
 Once cutover starts, storage retention cannot start another pass. Shutdown stops
 new admission and drains the actual effect before closing stores or releasing the
