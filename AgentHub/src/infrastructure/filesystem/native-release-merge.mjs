@@ -946,9 +946,29 @@ async function verifyMergeStep(git, before, result, target, {
 }
 
 // Verify an already accepted native candidate without composing another one.
+export async function assertAwaitRetainedContent({ git, tasks, awaitAppend, head, tree }) {
+  const retained = tasks.filter(task => task.taskId !== awaitAppend.taskId);
+  if (!retained.length) return;
+  // Every earlier result must still be represented in the final tree. Replay
+  // its content read-only as a contained result, without recreating a merge.
+  await assertNativeMergedResults({ git, baseCommit: head, tasks: retained, head, tree,
+    merges: retained.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true })),
+    identity: { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks: retained } });
+}
+
 export async function assertNativePreparedComposition({ git, baseCommit, tasks, merges, head, tree,
-  identity = { policy: NATIVE_RELEASE_POLICY, baseCommit, tasks }, historyAuthority = null, testRepositoryRoot = null }) {
+  identity = { policy: NATIVE_RELEASE_POLICY, baseCommit, tasks }, historyAuthority = null, testRepositoryRoot = null,
+  awaitAppend = null }) {
   await assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority, testRepositoryRoot });
+  if (awaitAppend) {
+    const selected = tasks.filter(task => task.taskId === awaitAppend.taskId);
+    if (selected.length !== 1 || !/^[a-f0-9]{40}$/u.test(awaitAppend.before ?? "")) {
+      throw failure("Prepared Await append evidence changed");
+    }
+    await assertNativeMergedResults({ git, baseCommit: awaitAppend.before, tasks: selected, merges, head, tree,
+      identity: { ...identity, baseCommit: awaitAppend.before, tasks: selected } });
+    return assertAwaitRetainedContent({ git, tasks, awaitAppend, head, tree });
+  }
   return assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree, identity });
 }
 

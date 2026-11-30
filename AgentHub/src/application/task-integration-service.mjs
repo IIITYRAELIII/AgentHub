@@ -526,6 +526,8 @@ export class TaskIntegrationService {
         ...(baseProvenance ? { baseProvenance } : {}),
         preserveFrozen,
         ...(awaitOperationId ? { awaitOperationId } : {}),
+        ...(awaitOperationId && evidence.tasks.some(task => task.taskId === String(acceptingTask?.id ?? ""))
+          ? { awaitTaskId: String(acceptingTask.id) } : {}),
         ...(nativeAwaitRecovery ? { nativeAwaitRecovery } : {}),
         ...(admitAwaitPromotion ? { admitAwaitPromotion } : {}),
         ...(!nativeAwaitRecovery && !localSource && !reviewed && selectedRepositories.length === 1
