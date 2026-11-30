@@ -413,11 +413,8 @@ export class ProviderTurnTerminalStore {
         const db = this.#database();
         try {
           // Walk compact keys without reserving the writer. Recheck under the write lock.
-          const candidates = db.prepare(`SELECT i.provider,i.thread_id,i.turn_id
-            FROM ready_answer_index i CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
-            WHERE (i.provider,i.thread_id,i.turn_id) > (?,?,?) AND t.provider=i.provider
-              AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id AND i.revision<t.terminal_revision
-            ORDER BY i.provider,i.thread_id,i.turn_id LIMIT 8`).all(...after);
+          const candidates = db.prepare(`SELECT provider,thread_id,turn_id FROM stale_ready_answer
+            WHERE (provider,thread_id,turn_id) > (?,?,?) ORDER BY provider,thread_id,turn_id LIMIT 8`).all(...after);
           if (!candidates.length) return candidates;
           db.exec("BEGIN IMMEDIATE");
           const stale = db.prepare(`SELECT t.terminal_revision,t.last_message_json,t.payload_json

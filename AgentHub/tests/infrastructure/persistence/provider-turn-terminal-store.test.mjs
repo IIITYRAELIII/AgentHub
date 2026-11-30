@@ -1508,10 +1508,19 @@ test("a delivered replacement opens and acknowledges the same revision even when
   db.prepare("INSERT INTO ready_answer_index VALUES (?, ?, ?, 1, ?, 0)")
     .run(original.provider, original.threadId, withdrawn.turnId, Date.parse(original.completedAt));
   db.exec("UPDATE ready_answer_index SET revision=1");
+  // Reopen a database produced before the discrepancy index existed. The obsolete
+  // time is before this cursor even though the replacement belongs after it.
+  await reader.close();
+  db.exec(`DROP TRIGGER stale_ready_terminal_update; DROP TRIGGER stale_ready_index_delete;
+    DROP TRIGGER stale_ready_index_insert; DROP TRIGGER stale_ready_index_update; DROP TABLE stale_ready_answer;
+    UPDATE ready_answer_index SET completed_ms=1`);
+  await reader.initialize();
   const queue = () => reader.readyAnswers(account.provider, account.threadId, previous);
   const current = reader.committedAnswer(original);
   assert.equal(current.terminalRevision, 2);
   assert.deepEqual(queue().map(item => [item.revision, item.title]), [[2, current.text]]);
+  const otherCursor = { ...previous, answerTurnId: "earlier", answerAtMs: previous.answerAtMs - 1 };
+  assert.deepEqual(reader.readyAnswers(account.provider, account.threadId, otherCursor).map(item => item.turnId), [original.turnId]);
   assert.equal(await reader.markRead({ ...marker, answerRevision: 1 }), null);
   await terminal.backfillReadyAnswerTitles();
   assert.deepEqual(db.prepare("SELECT turn_id,revision FROM ready_answer_index").all().map(row => [row.turn_id, row.revision]),
