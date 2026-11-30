@@ -6739,7 +6739,7 @@ function savedChatPosition(task) {
   if (!saved || saved.binding !== chatBinding(task)) return null;
   // Follow the tail while reading. On return, keep the old reading position
   // when new answers have accumulated below it.
-  return saved.pinned && task.readyAnswers?.length ? { ...saved, pinned: false, holdReadingPosition: true } : saved;
+  return saved.pinned && Array.isArray(task.readyAnswers) ? { ...saved, pinned: false, holdReadingPosition: true } : saved;
 }
 
 function rememberChatPosition() {
@@ -12420,6 +12420,16 @@ const AgentHub = {
   },
   savedChatPosition(id) {
     return savedChatPosition(state.tasks.find(task => task.id === id));
+  },
+  settleChatReadingPosition(id) {
+    const controller = chatScrollControllers.get(chatScroll);
+    if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
+    const queued = currentTask()?.readyAnswers?.at(-1);
+    if (queued && !state.messages.get(id)?.some(message => message.role === "agent"
+      && message.threadId === queued.threadId && message.turnId === queued.turnId
+      && message.terminalRevision === queued.revision)) return;
+    controller.holdReadingPosition = false;
+    controller.sync();
   },
   focusLoadedAnswer(exact, itemId) {
     return focusRenderedMessage({ ...exact, itemId }, { behavior: "instant" });
