@@ -321,13 +321,37 @@ test("an open browser shows the original copy progress and returns to Ready with
       sample.startup.operationId = operationId;
       return sample;
     };
-    await f.answer(7, replacement(false));
+    await f.answer(7, health(INITIAL_GENERATION + 5000, true));
+    await f.call(8);
+    assert.equal(await screen.isVisible(), true, "an unbound Ready before the backup original cannot close it");
+    assert.match(await screen.textContent(), /60 из 100/);
+    await f.answer(8, replacement(false));
     await page.waitForFunction(() => document.querySelectorAll(".hub-startup-dial-segment").length === 17);
     assert.equal(await screen.isVisible(), true);
-    await f.call(8); await f.answer(8, replacement(true));
+    await f.call(9); await f.answer(9, replacement(true));
     await screen.waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => document === originalDocument
       && document.querySelector(".hub-startup-screen") === originalScreen), true);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.browser.close(); }
+});
+
+
+test("the matching failed original can return to the still-ready previous runtime", { timeout: 20000 }, async () => {
+  const f = await fixture(); const { page } = f;
+  const screen = page.locator(".hub-startup-screen");
+  const prev = health(INITIAL_GENERATION, true);
+  try {
+    await f.call(1); await f.answer(1, prev);
+    await f.call(2);
+    const original = { operationId: "rollback-original", startedAtMs: Date.now() - 50, status: "running", phase: "retiring" };
+    await f.answer(2, { ...prev, diagnostics: { restart: original } });
+    await screen.waitFor({ state: "visible" });
+    await f.call(3);
+    await f.answer(3, { ...prev, diagnostics: { restart: {
+      operationId: original.operationId, status: "failed", completedAt: new Date().toISOString(),
+    } } });
+    await screen.waitFor({ state: "hidden" });
     assert.deepEqual(f.errors, []);
   } finally { await f.browser.close(); }
 });

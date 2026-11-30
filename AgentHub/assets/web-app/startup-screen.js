@@ -485,7 +485,10 @@ async function refresh() {
     }
     outcome = "succeeded";
     const matchingTerminal = !maintenanceModel || health.diagnostics?.restart?.operationId === maintenanceModel.operationId;
-    if (restartExpected && matchingTerminal && restartWaitSettled(health, waitingSinceMs)) {
+    const oldGeneration = observedGeneration <= Math.max(lastStartupStartedAtMs, waitingSinceMs);
+    const rollback = health.diagnostics?.restart?.status === "failed";
+    if (restartExpected && matchingTerminal && (!maintenanceModel || rollback || !oldGeneration)
+      && restartWaitSettled(health, waitingSinceMs)) {
       restartExpected = false;
       waitingSinceMs = 0;
     }
@@ -510,7 +513,8 @@ async function refresh() {
     diagnosticRetry.disabled = recoveryPending;
     const replacementStartup = restartExpected
       && (!maintenanceModel || matchesMaintenance)
-      && observedGeneration > (lastStartupStartedAtMs || waitingSinceMs);
+      && observedGeneration > (maintenanceModel
+        ? Math.max(lastStartupStartedAtMs, waitingSinceMs) : lastStartupStartedAtMs || waitingSinceMs);
     if (replacementStartup) restartExpected = false;
     if (!restartExpected) waitingSinceMs = 0;
     if (restartExpected) {

@@ -1986,7 +1986,11 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   if(!changed.applied) throw Error('Pre-stop continuation CAS refused'); op=changed.operation;
 } else if(action==='backup') {
   const {backupStoppedRuntime}=await load('src/infrastructure/persistence/runtime-maintenance-backup.mjs');
-  const {withBackupProgressProbe}=await load('src/interfaces/web/maintenance-startup-probe.mjs');
+  const projection='src/interfaces/web/maintenance-startup-probe.mjs';
+  const descriptor=JSON.parse(await fs.readFile(path.join(pkg,'package-manifest.json'),'utf8'));
+  // Older verified packages still own the same stopped backup without a viewer.
+  const withBackupProgressProbe=descriptor.files.some(file=>file.path==='runtime/'+projection)
+    ? (await load(projection)).withBackupProgressProbe : (_options,copy)=>copy();
   const sealed=await withBackupProgressProbe({runtimeRoot:root,operationId:id,createdAt:op.createdAt,
     onTiming:timing=>appendFileSync(path.join(path.dirname(process.argv[1]),'stop-timing.jsonl'),
       JSON.stringify({operationId:id,...timing})+'\n')},async onProgress=>{
