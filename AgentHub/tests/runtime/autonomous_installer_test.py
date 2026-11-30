@@ -1370,6 +1370,74 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                           (cache/"worker.log").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("node"), "Node process fixture")
+    def test_lost_force_begin_ack_does_not_hold_message_admission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            runtime = base / "hub"
+            (runtime / "data").mkdir(parents=True)
+            cache = base / "cache"
+            package = cache / "verified"
+            package.mkdir(parents=True)
+            (package / "package-manifest.json").touch()
+            real_run = subprocess.run
+            real_run(["node", "-e", "require('fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
+                      str(SOURCE.parents[1]), str(package / "runtime")], check=True, capture_output=True)
+            archive = base / "archive.zip"
+            archive.touch()
+            request = cache / "request.json"
+            installer._write_record(request, dict(
+                runtimeRoot=str(runtime), runtimeIdentity=installer._directory_identity(runtime),
+                archive=str(archive), operationId="force-lost-begin-ack", mode="force",
+                installerSha256="a" * 64, sha256="b" * 64))
+            host = dict(pid=101, created="100", image=str(runtime / "AgentHub.RuntimeHost.exe"))
+            node = dict(pid=102, created="120", image="node.exe")
+            actions = []
+
+            def observe(args, **kwargs):
+                if args[1] == "-e":
+                    return real_run(args, **kwargs)
+                action = args[5]
+                actions.append(action)
+                if action == "previous":
+                    return subprocess.CompletedProcess(args, 0, json.dumps(dict(releaseId="old", manifestSha256="a" * 64)), "")
+                if action == "codex-preflight":
+                    return subprocess.CompletedProcess(args, 0, '{"status":"eligible"}', "")
+                result = real_run(args, **kwargs)
+                if action == "force-begin":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["phase"], "installer-stopping")
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return result
+
+            with ExitStack() as mocks:
+                mocks.enter_context(patch.object(installer, "verified_worker_scope",
+                                               return_value=dict(pid=os.getpid(), outsideAllJobs=True)))
+                mocks.enter_context(patch.object(installer, "ready_process_proof",
+                                               return_value=([host, node], (runtime, runtime))))
+                mocks.enter_context(patch.object(installer, "extract_verified", return_value=dict(releaseId="new")))
+                stop = mocks.enter_context(patch.object(installer, "stop_selected"))
+                mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=observe))
+                with self.assertRaises((ValueError, RuntimeError)):
+                    installer.autonomous_worker(request)
+                stop.assert_not_called()
+
+            owner = cache / "installer-owner.mjs"
+            read = real_run(["node", str(owner), str(package), str(runtime), "force-lost-begin-ack", "read"],
+                            check=True, capture_output=True, encoding="utf-8")
+            receipt = json.loads(read.stdout)
+            gate_module = (SOURCE.parents[1] / "src/application/installer-cutover.mjs").as_uri()
+            gate = real_run(["node", "--input-type=module", "-e",
+                             f"import{{installerAdmissionClosed}}from {json.dumps(gate_module)};"
+                             "console.log(installerAdmissionClosed(JSON.parse(process.argv[1])));", read.stdout],
+                            check=True, capture_output=True, encoding="utf-8")
+            closed = json.loads(gate.stdout)
+            self.assertEqual(receipt["phase"], "installer-force-refused-before-stop")
+            self.assertEqual(receipt["status"], "failed")
+            self.assertEqual(actions[-2:], ["force-begin-refused", "wait-wake"])
+            self.assertFalse(installer._read_record(cache / "failure.json")["effectsAdmitted"])
+            self.assertFalse(closed, "A worker that exited before calling native stop cannot hold message admission")
+
+
     def test_rejected_codex_signature_preflight_records_terminal_refusal_without_stop(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

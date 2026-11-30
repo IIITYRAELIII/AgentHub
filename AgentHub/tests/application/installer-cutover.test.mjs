@@ -233,6 +233,15 @@ test("a finished installer cannot reserve admission on the recovered Hub", async
   assert.equal(await settle({ health: { ...health, process: { ...health.process, pid: 101 } } }), false);
   assert.equal(await settle({ health: { ...health, process: { ...health.process, releaseId: "foreign" } } }), false);
   assert.equal(await settle({ operationId: "different-original" }), false);
+  const enqueue = store.runMaintenanceMutation.bind(store);
+  store.runMaintenanceMutation = (mutation, options) => enqueue(async () => {
+    await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "candidate" }));
+    return mutation();
+  }, options);
+  assert.equal(await settle(), false);
+  assert.equal(store.getReadonly(operation.operationId).status, "reconciling");
+  store.runMaintenanceMutation = enqueue;
+  await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "emergency-dev" }));
   assert.equal(await settle(), true);
   assert.equal(await settle(), false);
   assert.equal(read(), null);

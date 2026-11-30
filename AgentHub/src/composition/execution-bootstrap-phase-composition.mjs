@@ -1,5 +1,6 @@
 import path from "node:path";
 import { settlePreApplyInstallerRecovery } from "../application/installer-cutover.mjs";
+import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 
 import { DurableApplicationCommandDispatcher } from "../application/durable-application-command-dispatcher.mjs";
 import { findMessageBinding } from "../infrastructure/persistence/message-bindings.mjs";
@@ -391,6 +392,8 @@ export function createExecutionBootstrapPhase({
         const health = await api.handleDesktopControl({ action: "runtime-health", params: {} });
         await settlePreApplyInstallerRecovery({
           store: provider.maintenanceOperations, dataDir: config.dataDir, runtimeRoot: runtimeCommandRoot, health,
+          observe: () => ({ ...agentHubRuntimeHealth.snapshot(), process: health.process,
+            live: health.live && !selection.hostState.stopping }),
         });
       } catch (error) {
         console.error("Cannot settle installer recovery:", error.message);

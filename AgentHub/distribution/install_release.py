@@ -1943,6 +1943,18 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   if(!op) op=await mutate(()=>store.create({operationId:id,kind:'restart',streamId:'agent-hub-installer',
     threadId:value.mode && process.platform==='win32'?(value.physicalRuntimeRoot ? value.runtimeRoot : root).toLowerCase():root,
     status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}}));
+} else if(action==='force-begin-refused') {
+  const {isDeepStrictEqual}=await import('node:util');
+  if(!isDeepStrictEqual(op,value.expectedOriginal) || op?.status!=='running'
+    || !['installer-preparing','installer-stopping'].includes(op.phase)
+    || op.metadata?.autonomousInstaller?.mode!=='force'
+    || op.metadata.autonomousInstaller.workerPid!==process.ppid)
+    throw Error('Force refusal does not own the original before native stop');
+  const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'force-refused',
+    phase:'installer-force-refused-before-stop',metadata:{autonomousError:value.error}},
+    {expectedRevision:op.revision}));
+  if(!changed.applied) throw Error('Force refusal checkpoint changed');
+  op=changed.operation;
 } else if(action==='force-begin' || action==='apply-begin') {
   const before=action==='force-begin'?'installer-preparing':'installer-backed-up';
   const after=action==='force-begin'?'installer-stopping':'installer-applying';
@@ -2146,7 +2158,12 @@ def autonomous_worker(request_file):
     node = shutil.which("node"); package = cache/"verified"
     def owner(action, value=None):
         data = cache/("input-"+action+".json")
-        if value is not None: _write_record(data,value)
+        if value is not None:
+            if action in ("wait-probe", "wait-close", "wait-wake") and data.exists():
+                if _read_record(data) != value:
+                    raise RuntimeError("Retained installer IPC input changed")
+            else:
+                _write_record(data,value)
         before = time.monotonic()
         result = subprocess.run([node,str(cache/"installer-owner.mjs"),str(package),str(root),request["operationId"],action,
                                  *([str(data)] if value is not None else [])],
@@ -2292,7 +2309,22 @@ def autonomous_worker(request_file):
             verify_waiting_process()
             waiting = False
         if mode == "force" and not request.get("resume") and not request.get("resumePartial"):
-            owner("force-begin")
+            try:
+                owner("force-begin")
+            except (OSError, RuntimeError, ValueError) as error:
+                # There has been no native stop call. The same journal row may
+                # already say stopping if the owner exited after committing CAS.
+                try:
+                    original = read_update_original(root,request["operationId"])
+                    if (original and original.get("status") == "running"
+                            and original.get("phase") in ("installer-preparing","installer-stopping")
+                            and original.get("metadata",{}).get("autonomousInstaller") == binding):
+                        owner("force-begin-refused",dict(expectedOriginal=original,
+                            error=dict(code=type(error).__name__,diagnostic=str(error)[:1000])))
+                        wake_admission(previous_launch_root or root)
+                except (OSError, RuntimeError, ValueError) as checkpoint_error:
+                    stage("force-refusal-checkpoint-error "+str(checkpoint_error))
+                raise
         admitted = True; stage("stopping-selected-runtime")
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)

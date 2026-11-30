@@ -1,6 +1,6 @@
 import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
-import { readRuntimePointer } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
+import { runtimePointerSelects, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 
 function installerScope(dataDir) {
   const root = path.resolve(dataDir, "..");
@@ -35,7 +35,7 @@ export function installerAdmissionClosed(operation) {
   return operation?.status === "running" && STOPPING_PHASES.has(operation.phase);
 }
 
-export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeRoot, health, operationId }) {
+export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeRoot, health, observe = () => health, operationId }) {
   const original = installerCutoverOperation(store, dataDir);
   const process = health?.process;
   const proof = original?.metadata?.autonomousPreApplyFailure;
@@ -48,12 +48,18 @@ export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeR
     || !Number.isSafeInteger(process?.pid) || process.pid <= 0 || process.pid === proof.previousNodePid
     || !process.instanceId || !process.releaseId || process.releaseId === binding.releaseId) return false;
 
-  const pointer = await readRuntimePointer(runtimeRoot ?? path.resolve(dataDir, ".."));
-  if (pointer.current !== process.releaseId) return false;
-  return store.runMaintenanceMutation(() => store.transition(original.operationId, {
-    status: "failed", outcome: "recovered-before-apply", phase: "installer-recovered-before-apply",
-    metadata: { autonomousExternalRecovery: { ...process, originalRevision: original.revision } },
-  }, { expectedRevision: original.revision }).applied, { requestId: original.operationId });
+  const root = runtimeRoot ?? path.resolve(dataDir, "..");
+  return withRuntimeInstallationLease(root, lease => store.runMaintenanceMutation(async () => {
+    await lease.assertOwned();
+    const current = observe();
+    if (!current?.live || !current.ready || current.degraded || current.process?.pid !== process.pid
+      || current.process.instanceId !== process.instanceId || current.process.releaseId !== process.releaseId
+      || !runtimePointerSelects(root, process.releaseId)) return false;
+    return store.transition(original.operationId, {
+      status: "failed", outcome: "recovered-before-apply", phase: "installer-recovered-before-apply",
+      metadata: { autonomousExternalRecovery: { ...process, originalRevision: original.revision } },
+    }, { expectedRevision: original.revision }).applied;
+  }, { requestId: original.operationId }));
 }
 
 export function installerCutoverSnapshot({ operation, runs, pendingAdmission, maintenanceCount = 0 }) {
@@ -108,7 +114,8 @@ export function wakeRefusedInstallerWait({ store, dataDir, wake }, operationId) 
   const operation = store.getReadonly(operationId);
   if (!matchesInstaller(operation, installerScope(dataDir))) return false;
   const released = (operation.status === "failed" && (
-    operation.phase === "previous-ready" || operation.phase === "installer-recovered-before-apply"
+    operation.phase === "previous-ready" || operation.phase === "installer-force-refused-before-stop"
+    || operation.phase === "installer-recovered-before-apply"
     || (operation.phase === "installer-wait-refused"
       && operation.metadata.autonomousInstaller.waitAdmissionProtocol === 2)
   )) || (operation.status === "succeeded" && operation.phase === "ready")

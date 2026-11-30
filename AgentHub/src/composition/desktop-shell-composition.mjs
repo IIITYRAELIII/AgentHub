@@ -648,7 +648,7 @@ export function createDesktopShellComposition({
       wakeRefusedInstallerWait: async ({ operationId }) => {
         const owner = { store: maintenanceOperations, dataDir: config.dataDir };
         await settlePreApplyInstallerRecovery({
-          ...owner, health: runtimeHealth(), operationId,
+          ...owner, health: runtimeHealth(), observe: runtimeHealth, operationId,
         });
         return wakeRefusedInstallerWait({ ...owner, wake: wakeDeferredInputs }, operationId);
       },
