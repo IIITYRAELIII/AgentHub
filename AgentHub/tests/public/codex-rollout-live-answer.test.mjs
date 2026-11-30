@@ -327,6 +327,7 @@ test("linked commentary can be quoted again and its exact source reopened after 
 
 test("phased Codex output stays ordered through tools, final delivery and interrupted history", { timeout: 45_000 }, async () => {
   const shared = "Equal text in separate provider items.";
+  const browserControl = '::browser-complete{title="Checked browser access"}';
   const user = (id, text) => row("response_item", {
     type: "message", role: "user", id,
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
@@ -337,7 +338,9 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
   });
   const commentary = start() + user("phase-user", "Show your progress.")
-    + message("phase-comment", "commentary", shared) + tool("phase-tool-a", "first_check");
+    + message("phase-comment", "commentary", shared)
+    + message("phase-browser-control", "commentary", browserControl)
+    + tool("phase-tool-a", "first_check");
   const partial = commentary + user("steer-one", "First follow-up.")
     + message("phase-part-one", "partial_answer", shared)
     + tool("phase-tool-b", "second_check") + user("steer-two", "Second follow-up.")
@@ -400,6 +403,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     const card = page.locator("[data-chat-live]");
     const exchange = page.locator("[data-live-turn-layout] [data-turn-exchange]");
     await exchange.getByText(shared, { exact: true }).waitFor();
+    assert.equal(await page.getByText(browserControl, { exact: true }).count(), 0);
     assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 0);
     assert.ok((await exchange.boundingBox()).x > (await card.boundingBox()).x);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
@@ -499,6 +503,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
           assert.ok(actions.y + actions.height <= following.y, "input actions cannot cover the following answer");
         }
         assert.equal(await panel.getByText("По ходу работы", { exact: true }).count(), 0);
+        assert.equal(await saved.getByText(browserControl, { exact: true }).count(), 0);
         assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
         assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
         assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);

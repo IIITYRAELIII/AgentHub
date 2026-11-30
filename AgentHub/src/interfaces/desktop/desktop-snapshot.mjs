@@ -1,4 +1,5 @@
-import { assistantTraceAnnotationPresentation, codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { presentAssistantTraceGroup } from "../../domain/codex-browser-control.mjs";
 import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
 import {
@@ -410,10 +411,10 @@ export function createDesktopSnapshotFactory({
         detail: `${cloned.detail.slice(0, MAX_COMPACT_ACTIVITY_DETAIL_CHARS)}…`,
       };
     };
-    const activityGroups = (Array.isArray(run.activityGroups) ? run.activityGroups : []).map((group) => assistantTraceAnnotationPresentation({
+    const activityGroups = (Array.isArray(run.activityGroups) ? run.activityGroups : []).map((group) => presentAssistantTraceGroup({
       ...structuredClone(group),
       activities: (Array.isArray(group?.activities) ? group.activities : []).map(compactActivity),
-    }));
+    }, run.provider));
     const activities = compactSnapshot && activityGroups.length
       ? []
       : (Array.isArray(run.activities) ? run.activities : []).map(compactActivity);

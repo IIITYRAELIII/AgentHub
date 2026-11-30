@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { boundedTraceId } from "../domain/codex-trace-budget.mjs";
+import { codexCommentaryTraceText, isCodexBrowserCompletion } from "../domain/codex-browser-control.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { codexSubagentActivity } from "../domain/run-activity.mjs";
 import {
@@ -353,6 +354,9 @@ function codexVisibleReasoning(item) {
   if (item?.type !== "agentMessage") return "";
   const phase = String(item.phase ?? "").trim();
   if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return "";
+  if (phase === "commentary") {
+    return isCodexBrowserCompletion(item.text, phase) ? "" : codexCommentaryTraceText(item.text);
+  }
   return String(item.text ?? "").trim();
 }
 
@@ -491,13 +495,15 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
           : {}),
       }] : [];
     }
-    if (isCodexAnswerItem(item) && codexAnswerPhase(item) !== "partial_answer" && String(item.text ?? "").trim()) {
+    if (isCodexAnswerItem(item) && codexAnswerPhase(item) !== "partial_answer"
+      && String(item.text ?? "").trim() && !isCodexBrowserCompletion(item.text, codexAnswerPhase(item))) {
       const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(item.text),
         responseAnnotationTargetForMessages(annotationMessages));
       return [{
         itemId: messageItemId(turnId, "agent", item, index),
         role: "agent",
-        text: projection.text.trim(),
+        text: codexAnswerPhase(item) === "commentary"
+          ? codexCommentaryTraceText(projection.text) : projection.text.trim(),
         ...(projection.responseAnnotationReferences.length
           ? { responseAnnotationReferences: projection.responseAnnotationReferences }
           : {}),

@@ -5,6 +5,8 @@ import { CodexEventService } from "../../../src/providers/codex/codex-event-serv
 import { ContextCompactionTracker, isContextCompactionItem } from "../../../src/providers/codex/context-compaction-tracker.mjs";
 import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
 import { responseAnnotationTargetAtIndex } from "../../../src/domain/codex-response-annotation.mjs";
+import { presentAssistantTraceGroup } from "../../../src/domain/codex-browser-control.mjs";
+import { codexAgentMessageSourceText } from "../../../src/providers/codex/codex-agent-message-reducer.mjs";
 import { codexTraceEntry, parseCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexThreadHistory, codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -40,6 +42,87 @@ test("late old turn callbacks cannot capture the next input before its provider 
   assert.equal(next.turnId, "next-turn");
   assert.equal(next.providerStart.state, "accepted-awaiting-first-event");
   assert.equal(registry.forTask(next), next);
+});
+
+test("browser completion is omitted from live and retained Codex commentary", async () => {
+  const marker = '::browser-complete{title="Checked browser access"}';
+  const fenced = "\x60\x60\x60text\n" + marker + "\n\x60\x60\x60";
+  const inline = "\x60" + marker + "\x60";
+  const quotedTitle = '::browser-complete{title="Checked \\"Browser\\" access"}';
+  const items = [
+    { type: "agentMessage", id: "ordinary", phase: "commentary", text: "Checking browser access." },
+    { type: "agentMessage", id: "control", phase: "commentary", text: marker },
+    { type: "agentMessage", id: "control-escaped", phase: "commentary", text: quotedTitle },
+    { type: "agentMessage", id: "fenced", phase: "commentary", text: fenced },
+    { type: "agentMessage", id: "inline", phase: "commentary", text: inline },
+    { type: "agentMessage", id: "indented", phase: "commentary", text: "    " + marker },
+    { type: "agentMessage", id: "prose", phase: "commentary", text: marker + "\n\nOrdinary text." },
+    { type: "agentMessage", id: "partial", phase: "partial_answer", text: "Partial answer." },
+    { type: "agentMessage", id: "final", phase: "final_answer", text: "Final answer." },
+  ];
+  const [ordinary, control, , , , , prose] = items;
+  const run = { id: "run", provider: "codex", threadId: "thread", turnId: "turn", status: "running" };
+  const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+  const send = (method, params) => service.handle({ method, params: { threadId: "thread", turnId: "turn", ...params } });
+  await send("item/completed", { item: ordinary });
+  await send("item/started", { item: { type: control.type, id: control.id } });
+  for (const delta of [":", ":browser-", 'complete{title="Checked ', 'browser access"}']) {
+    await send("item/agentMessage/delta", { itemId: control.id, delta });
+    assert.equal(run.responseItemId, ordinary.id);
+    assert.equal(run.responseText, ordinary.text);
+  }
+  await send("item/completed", { item: control });
+  assert.equal(codexAgentMessageSourceText(run.responseItems.find(item => item.id === control.id)), marker);
+  for (const item of items.slice(2)) await send("item/completed", { item });
+  assert.equal(run.responseItemId, "final");
+  assert.equal(run.responseText, "Final answer.");
+  assert.deepEqual(run.activityGroups.map(group => group.sourceItemId),
+    ["ordinary", "fenced", "inline", "indented", "prose", "partial"]);
+  assert.equal(run.activityGroups.find(group => group.sourceItemId === "prose").reasoning, prose.text);
+
+  const turn = { id: "turn", status: "completed", items: [
+    { type: "userMessage", id: "user", content: [{ type: "text", text: "Check browser access." }] },
+    ...items,
+  ] };
+  assert.deepEqual(codexTurnActivityGroups(turn).map(group => group.sourceItemId),
+    ["ordinary", "fenced", "inline", "indented", "prose", "partial"]);
+  const [history] = codexThreadHistory([turn]);
+  assert.ok(history.messages.every(message => !["control", "control-escaped"].includes(message.itemId)));
+  const recordFor = item => ({ type: "response_item", payload: { type: "message", role: "assistant",
+    phase: item.phase, id: item.id, content: [{ type: "output_text", text: item.text }] } });
+  const rollout = recordFor(control);
+  const before = JSON.stringify(rollout);
+  assert.equal(codexTraceEntry(rollout), null);
+  assert.equal(JSON.stringify(rollout), before);
+  assert.deepEqual(items.map(item => codexTraceEntry(recordFor(item))?.sourceItemId).filter(Boolean),
+    ["ordinary", "fenced", "inline", "indented", "prose", "partial"]);
+
+  const retained = { id: "commentary:control", sourceItemId: control.id, phase: "commentary",
+    reasoning: marker, activities: [{ id: "tool" }] };
+  const presented = presentAssistantTraceGroup(retained, "codex");
+  assert.equal(presented.reasoning, "");
+  assert.deepEqual(presented.activities, retained.activities);
+  assert.equal(retained.reasoning, marker);
+
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub535-browser-control-"));
+  const task = { provider: "codex", threadId: "thread", projectRoot: directory };
+  const filePath = path.join(directory, "tasks.json");
+  let store;
+  try {
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    await store.recordHistory(task, [{ ...history, activityGroups: [...history.activityGroups, retained] }]);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    const [reopened] = store.history(task);
+    const groups = reopened.activityGroups.map(group => presentAssistantTraceGroup(group, "codex"));
+    assert.equal(groups.find(group => group.sourceItemId === "indented").reasoning, "    " + marker);
+    assert.equal(groups.find(group => group.sourceItemId === control.id).reasoning, "");
+  } finally {
+    store?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("late commentary phase keeps the native item's pre-steer annotation target through SQLite", async () => {

@@ -1,4 +1,5 @@
 import { bindResponseAnnotationTarget, codexAssistantResponseProjection, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../../domain/codex-response-annotation.mjs";
+import { isCodexBrowserCompletion } from "../../domain/codex-browser-control.mjs";
 
 const MAX_AGENT_MESSAGES = 64;
 const PROVIDER_TEXT = Symbol("codex-provider-text");
@@ -53,6 +54,11 @@ export function codexAgentMessageSourceText(item) {
   return providerText(item);
 }
 
+export function isCodexBrowserControlItem(item) {
+  return item?.type === "agentMessage"
+    && isCodexBrowserCompletion(providerText(item), item.phase, item.status === "inProgress");
+}
+
 function setProviderText(item, value, knownProjection = null) {
   const text = String(value ?? "");
   Object.defineProperty(item, PROVIDER_TEXT, {
@@ -62,7 +68,8 @@ function setProviderText(item, value, knownProjection = null) {
     value: text,
   });
   delete item.rawProviderText;
-  const projection = knownProjection ?? codexAssistantResponseProjection(text);
+  const projection = isCodexBrowserControlItem(item)
+    ? { text: "" } : knownProjection ?? codexAssistantResponseProjection(text);
   item.text = projection.text;
   if (projection.responseAnnotationReferences?.length) {
     item.responseAnnotationReferences = structuredClone(
@@ -112,7 +119,8 @@ function upsertAgentMessage(run, reference, defaults = {}, captureContext = true
 }
 
 function selectedAgentMessage(items) {
-  const answers = items.filter((item) => !(Array.isArray(item.questions) && item.questions.length));
+  const answers = items.filter((item) => !(Array.isArray(item.questions) && item.questions.length)
+    && !isCodexBrowserControlItem(item));
   const populated = answers.filter((item) => String(item.text ?? "").length > 0);
   return populated.at(-1) ?? answers.at(-1) ?? null;
 }
@@ -182,8 +190,8 @@ export function appendCodexAgentMessageDelta(run, {
   const current = providerText(message);
   markNativeMessage(message);
   const value = String(delta ?? "");
-  setProviderText(message, current + (hydrationReplay ? replaySuffix(current, value) : value));
   message.status = "inProgress";
+  setProviderText(message, current + (hydrationReplay ? replaySuffix(current, value) : value));
   synchronizeResponse(run);
   return message;
 }
@@ -195,10 +203,8 @@ export function completeCodexAgentMessage(run, { turnId = null, item = null } = 
     type: item.type, ...(phase ? { phase } : {}), status: "completed",
     ...(Array.isArray(item.questions) ? { questions: structuredClone(item.questions) } : {}),
   });
-  if (typeof item.text === "string") {
-    setProviderText(message, item.text);
-    delete message.textComplete;
-  }
+  setProviderText(message, typeof item.text === "string" ? item.text : providerText(message));
+  if (typeof item.text === "string") delete message.textComplete;
   markNativeMessage(message);
   synchronizeResponse(run);
   return message;

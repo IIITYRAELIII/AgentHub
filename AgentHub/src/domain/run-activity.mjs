@@ -1,4 +1,5 @@
 import { normalizedResponseAnnotationItemId } from "./response-annotation-source.mjs";
+import { codexCommentaryTraceText } from "./codex-browser-control.mjs";
 import { boundedTraceId } from "./codex-trace-budget.mjs";
 import { normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
 
@@ -72,7 +73,8 @@ export function upsertRunReasoningBlock(run, {
     const predecessor = normalizedResponseAnnotationTarget(exchangeAfterUser);
     if (predecessor && !Object.hasOwn(group, "exchangeAfterUser")) group.exchangeAfterUser = predecessor;
   }
-  if (text) group.reasoning = String(text).trim();
+  if (text) group.reasoning = phase === "commentary" && run.provider === "codex"
+    ? codexCommentaryTraceText(text) : String(text).trim();
   else if (delta) group.reasoning = `${group.reasoning}${String(delta)}`.slice(-40_000);
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);
   if (nativeItemId) group.sourceItemId = nativeItemId;
