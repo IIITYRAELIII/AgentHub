@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { ManagedRunHistoryService } from "../../src/application/managed-run-history-service.mjs";
+import { mergeActiveTaskHistory } from "../../src/application/task-history.mjs";
+import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 
 function fixture({ terminalCommits = null } = {}) {
   const history = [];
@@ -197,4 +206,177 @@ test("terminal history keeps the observed date separate from recovery wall time"
   assert.equal(turn.messages[0].time, occurredAt);
   assert.equal(setup.snapshots[0].snapshot.activityAtMs, 123);
   assert.equal(setup.telemetry[0].completedAtMs, independentlyObservedMs);
+});
+
+async function sqliteHistoryFixture(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-managed-history-"));
+  const databaseFile = path.join(root, "task-sync.sqlite");
+  const store = new LocalTaskSyncStore({ filePath: path.join(root, "legacy.json"), databaseFile });
+  await store.load();
+  const writer = new DatabaseSync(databaseFile);
+  const traceStore = new CommandTraceWorkerStore({ databaseFile: path.join(root, "trace.sqlite") });
+  t.after(async () => {
+    if (writer.isTransaction) writer.exec("ROLLBACK");
+    writer.close();
+    await store.close();
+    await traceStore.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await traceStore.initialize();
+  const service = new ManagedRunHistoryService({
+    taskSyncStore: store,
+    mergeActiveHistory: mergeActiveTaskHistory,
+    nowIso: () => "2026-08-05T12:00:00.000Z",
+    nowMs: () => 123,
+    commandTrace: new CommandTraceService({ store: traceStore }),
+    logger: { error() {} },
+  });
+  const run = {
+    provider: "codex", projectRoot: root, threadId: "thread-final", turnId: "turn-final",
+    clientUserMessageId: "original-final",
+  };
+  const completion = { active: false, status: "completed", answer: "The exact final", terminalRevision: 1 };
+  return { store, writer, service, traceStore, run, completion };
+}
+
+test("the committed final returns while a later history write is still waiting", async (t) => {
+  const { store, writer, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
+  const later = { ...run, threadId: "thread-later", turnId: "turn-later", clientUserMessageId: "original-later" };
+  const recordHistory = store.recordHistory.bind(store);
+  const enqueued = Promise.withResolvers();
+  let foreignWrite;
+  store.recordHistory = async (...args) => {
+    const exactWrite = await recordHistory(...args);
+    writer.exec("BEGIN IMMEDIATE");
+    foreignWrite = recordHistory(later, [{ id: later.turnId, answer: "Later answer", completed: true }]);
+    enqueued.resolve();
+    return exactWrite;
+  };
+  const persist = service.persist(run, completion);
+  const pending = Symbol("pending history");
+  try {
+    await Promise.race([enqueued.promise, persist.then(() => assert.fail("no history write was enqueued"))]);
+    const result = await Promise.race([persist, nextTurn(pending)]);
+    assert.equal(store.historyTurn(run)?.answer, completion.answer);
+    assert.equal(store.historyTurn(later), null);
+    assert.equal(store.mutationDiagnostics().queued, 1);
+    assert.deepEqual(result, { absorbed: false, terminalRevision: 1 });
+    const traces = await traceStore.readCommandTimeline(run.clientUserMessageId);
+    const [span, extra] = traces.filter((trace) => trace.stage === "terminal-history-phases");
+    assert.equal(extra, undefined);
+    assert.equal(span.commandId, run.clientUserMessageId);
+    assert.equal(span.outcome, "succeeded");
+    assert.equal(span.queueDepth, 0);
+    assert.equal(span.metadata.terminalRevision, 1);
+    const preparation = ["revisionLookupMs", "responsePreparationMs", "historyReadMs",
+      "historyMergeMs", "receiptProjectionMs", "historyFinalizeMs"];
+    for (const key of [...preparation, "prepareMs", "captureMs", "queueWaitMs", "transactionMs", "postCommitMs"]) {
+      const time = span.metadata[key];
+      assert.ok(Number.isFinite(time) && time >= 0, key);
+    }
+    const prepareTotal = preparation.reduce((sum, key) => sum + span.metadata[key], 0);
+    assert.ok(Math.abs(prepareTotal - span.metadata.prepareMs) < 0.0001);
+    assert.equal("prepareFailedPhase" in span.metadata, false);
+    assert.ok(!JSON.stringify(span).includes(completion.answer));
+  } finally {
+    if (writer.isTransaction) writer.exec("ROLLBACK");
+    await Promise.allSettled([persist, foreignWrite]);
+  }
+  assert.equal(store.historyTurn(later)?.answer, "Later answer");
+});
+
+test("prepare trace retains the revision wait and the failing history read under the original ID", async (t) => {
+  const { store, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
+  const revision = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  service.terminalCommits = {
+    getRevision: async () => {
+      entered.resolve(performance.now());
+      return revision.promise;
+    },
+  };
+  let reads = 0;
+  store.history = () => {
+    reads += 1;
+    throw new Error("fixture private history read failure");
+  };
+  const persist = service.persist(run, completion);
+  const waitingSince = await entered.promise;
+  await nextTurn();
+  assert.equal(reads, 0);
+  const waitedMs = performance.now() - waitingSince;
+  revision.resolve(1);
+  assert.equal((await persist).failed, true);
+  assert.equal(reads, 1);
+  assert.equal(store.historyTurn(run), null);
+  const [span] = await traceStore.readCommandTimeline(run.clientUserMessageId);
+  assert.equal(span.commandId, run.clientUserMessageId);
+  assert.equal(span.stage, "terminal-history-phases");
+  assert.equal(span.outcome, "failed");
+  assert.ok(span.metadata.revisionLookupMs >= waitedMs);
+  assert.equal(span.metadata.prepareFailedPhase, "historyReadMs");
+  assert.ok(Number.isFinite(span.metadata.historyReadMs));
+  assert.equal("historyMergeMs" in span.metadata, false);
+  assert.equal("queueWaitMs" in span.metadata, false);
+  assert.ok(!JSON.stringify(span).includes("fixture private"));
+});
+
+test("terminal trace persists the number of preceding writes at enqueue", async (t) => {
+  const { store, writer, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
+  const recordHistory = store.recordHistory.bind(store);
+  const enqueued = Promise.withResolvers();
+  store.recordHistory = (...args) => {
+    const pending = recordHistory(...args);
+    enqueued.resolve();
+    return pending;
+  };
+  writer.exec("BEGIN IMMEDIATE");
+  const earlier = recordHistory({ ...run, threadId: "thread-earlier" }, [
+    { id: "turn-earlier", answer: "Earlier answer", completed: true },
+  ]);
+  const persist = service.persist(run, completion);
+  try {
+    await Promise.race([enqueued.promise, persist.then(() => assert.fail("no history write was enqueued"))]);
+    assert.equal(store.mutationDiagnostics().queued, 2);
+    assert.equal(store.historyTurn(run), null);
+    writer.exec("ROLLBACK");
+    await earlier;
+    assert.deepEqual(await persist, { absorbed: false, terminalRevision: 1 });
+    assert.equal(store.historyTurn(run)?.answer, completion.answer);
+    const traces = await traceStore.readCommandTimeline(run.clientUserMessageId);
+    const span = traces.find((trace) => trace.stage === "terminal-history-phases");
+    assert.equal(span.outcome, "succeeded");
+    assert.equal(span.queueDepth, 1);
+    assert.ok(span.metadata.queueWaitMs > 0);
+  } finally {
+    if (writer.isTransaction) writer.exec("ROLLBACK");
+    await Promise.allSettled([earlier, persist]);
+  }
+});
+
+test("a rolled-back history write reports failure without a commit or a success marker", async (t) => {
+  const { store, writer, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
+  writer.exec(`
+    CREATE TRIGGER reject_final BEFORE INSERT ON task_read_model_turns
+    WHEN NEW.id = 'turn-final'
+    BEGIN SELECT RAISE(ABORT, 'fixture write rejected'); END;
+  `);
+  const result = await service.persist(run, completion);
+  assert.equal(result.failed, true);
+  assert.match(result.error, /fixture write rejected/u);
+  assert.equal(store.historyTurn(run), null);
+  const traces = await traceStore.readCommandTimeline(run.clientUserMessageId);
+  assert.deepEqual(traces.map((trace) => trace.stage), ["terminal-history-phases"]);
+  const [span] = traces;
+  assert.equal(span.commandId, run.clientUserMessageId);
+  assert.equal(span.outcome, "failed");
+  assert.equal(span.queueDepth, 0);
+  assert.equal(span.metadata.attempts, 1);
+  assert.ok(Number.isFinite(span.metadata.transactionMs));
+  assert.equal("postCommitMs" in span.metadata, false);
+  assert.ok(!JSON.stringify(span).includes(result.error));
+
+  writer.exec("DROP TRIGGER reject_final");
+  assert.deepEqual(await service.persist(run, completion), { absorbed: false, terminalRevision: 1 });
+  assert.equal(store.historyTurn(run)?.answer, completion.answer);
 });
