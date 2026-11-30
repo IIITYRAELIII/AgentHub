@@ -852,6 +852,7 @@ export class TaskIntegrationGitService {
       await assertNativePreparedComposition({ git, baseCommit: source.baseCommit, tasks,
         historyAuthority, testRepositoryRoot: projectRoot,
         merges: manifest.merges, head: source.preReleaseHead, tree: source.tree,
+        awaitAppend: manifest.awaitAppend ?? null,
         identity: { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision, baseCommit: source.baseCommit, tasks },
         });
       if (historyAuthority?.adoptions.length) await assertNativeUpstreamOrigin({
@@ -1110,20 +1111,24 @@ export class TaskIntegrationGitService {
     const oid = value => /^[a-f0-9]{40}$/u.test(value ?? "");
     const branchRef = `refs/heads/${RELEASE_BRANCH}`;
     const before = journal.before;
+    const append = journal.awaitAppend;
+    const contained = append && before?.branch === journal.target;
     if (sha256(bytes) !== journalHash || journal.version !== 1 || journal.policy !== NATIVE_RELEASE_POLICY
         || journal.phase !== "prepared" || journal.publishedNotesArchive || journal.awaitSuccessor
         || (journal.requestId != null && journal.requestId !== original.operationId)
         || !/^[a-f0-9]{64}$/u.test(journal.manifestHash ?? "")
         || !oid(journal.target) || !oid(journal.targetTree) || !oid(before?.head)
-        || ![null, before.head].includes(before.branch) || before.head === journal.target
-        || before.checkout !== (before.branch ? branchRef : "refs/heads/main")) {
+        || (append
+          ? append.taskId !== original.taskId || !oid(append.before) || append.before !== before.branch
+          : ![null, before.head].includes(before.branch) || before.head === journal.target
+            || before.checkout !== (before.branch ? branchRef : "refs/heads/main"))) {
       throw interruptedAwaitRefusal("prepared journal or original owner changed");
     }
     const checkpointBytes = await awaitEvidenceBytes(clone.checkpointFile, { optional: true });
     const beforeBytes = before.checkpointBytes === null ? null : Buffer.from(before.checkpointBytes ?? "", "base64");
     if ((beforeBytes?.toString("base64") ?? null) !== before.checkpointBytes
         || (beforeBytes === null ? before.checkpoint !== null
-          : before.checkpoint?.phase !== "prepared" || before.checkpoint.preReleaseHead !== before.branch
+          : before.checkpoint?.phase !== "prepared" || (!append && before.checkpoint.preReleaseHead !== before.branch)
             || stableManifest(JSON.parse(beforeBytes)) !== stableManifest(before.checkpoint))) {
       throw interruptedAwaitRefusal("previous checkpoint evidence differs");
     }
@@ -1137,7 +1142,7 @@ export class TaskIntegrationGitService {
     // With an old unaddressed journal we only accept the exact state before
     // updating the ref. Later recovery steps require an original-owned journal.
     const priorRef = (branch || null) === before.branch;
-    const advancedRef = !priorRef && journal.requestId === original.operationId && branch === journal.target;
+    const advancedRef = (!priorRef || contained) && journal.requestId === original.operationId && branch === journal.target;
     if ((!priorRef && !advancedRef) || (checkout && (!advancedRef || checkout !== branchRef))
         || (!oldCheckpoint && (!advancedRef || checkout !== branchRef))) {
       throw interruptedAwaitRefusal("PreRelease ref, symbolic HEAD or checkpoint phase changed");
@@ -1299,7 +1304,7 @@ export class TaskIntegrationGitService {
     frozenTasks = [], approvedBaseCommit = null, baseProvenance = null,
     validateBeforeCommit = null, preserveFrozen = false, commitPrepared = null, preparationGuard = null,
     nativeAwaitRecovery = null, forwardPreparation = null, awaitOperationId = null, admitAwaitPromotion = null,
-    readAcceptedAwaitOutcome = null,
+    readAcceptedAwaitOutcome = null, awaitTaskId = null,
   } = {}) {
     this.#assertAvailable("prepareCandidate");
     if (!preparationObjectStore()) {
@@ -1309,7 +1314,7 @@ export class TaskIntegrationGitService {
         withPreparationGitIsolation(this.dataDir, () => this.prepareCandidate({
           planRevision, projectRoot, workspaceId, preflightRequestId, frozenTasks, approvedBaseCommit, baseProvenance,
           validateBeforeCommit, preserveFrozen, commitPrepared, preparationGuard,
-          nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome }), lease, objects));
+          nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome, awaitTaskId }), lease, objects));
     }
     const isolation = forwardPreparation?.readIsolation?.();
     if (isolation && !this.#isolationContext) return this.#prepareIsolatedCandidate({
@@ -1320,7 +1325,7 @@ export class TaskIntegrationGitService {
     if (authority && !preparationGitIsolationActive()) return withPreparationGitIsolation(authority.isolation.dataDir,
       () => this.prepareCandidate({ planRevision, projectRoot, workspaceId, preflightRequestId, frozenTasks,
         approvedBaseCommit, baseProvenance, validateBeforeCommit, preserveFrozen, commitPrepared, preparationGuard,
-        nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome }));
+        nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome, awaitTaskId }));
     if (authority && authority.phase !== "completed" && preflightRequestId !== authority.requestId) {
       throw new Error("Isolated original preparation still owns this candidate");
     }
@@ -1594,13 +1599,40 @@ export class TaskIntegrationGitService {
         git: historyGit, baseCommit, tasks, historyAuthority, testRepositoryRoot: initial.root,
         onVerified: recheck => { assertLegacyMetadataCurrent = recheck; },
       }));
-      const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision, baseCommit, tasks };
+      // Reading an unchanged Await set must retain an already accepted append.
+      // Set changes (including Return) still enter their existing rebuild path.
+      if (!awaitTaskId && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard
+          && !preflightRequestId && checkpoint?.phase === "prepared" && checkpoint.planRevision === revision
+          && checkpoint.baseCommit === baseCommit && stableManifest(checkpoint.baseProvenance ?? null) === stableManifest(provenance)
+          && /^[a-f0-9]{64}$/u.test(checkpoint.manifestHash ?? "")) {
+        const bytes = await readFile(path.join(clone.evidenceRoot, checkpoint.manifestHash + ".json"));
+        const manifest = JSON.parse(bytes);
+        if (manifest.awaitAppend && sha256(bytes) === checkpoint.manifestHash
+            && manifest.workspaceId === workspaceId && stableManifest(normalizedFrozenTasks(manifest.tasks)) === stableManifest(tasks)) {
+          const retained = await this.frozenCandidate(initial.root);
+          await validateBeforeCommit?.();
+          const result = { ...retained, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId), reused: true };
+          if (commitPrepared) await commitPrepared(result);
+          return result;
+        }
+      }
+      const branchRef = `refs/heads/${RELEASE_BRANCH}`;
+      const beforeAppend = awaitTaskId && awaitOperationId && commitPrepared && !nativeAwaitRecovery
+        && !preflightRequestId && !forwardPreparation && !preparationGuard
+        ? await git(["rev-parse", "--verify", "--quiet", `${branchRef}^{commit}`], { acceptableExitCodes: [1] }) : null;
+      const awaitAppend = preparedPromotion?.journal.awaitAppend
+        ?? (beforeAppend ? { before: beforeAppend, taskId: awaitTaskId } : null);
+      const mergeBase = awaitAppend?.before ?? baseCommit;
+      const mergeTasks = awaitAppend ? tasks.filter(task => task.taskId === awaitAppend.taskId) : tasks;
+      if (awaitAppend && mergeTasks.length !== 1) throw new Error("Await has no unique exact Test result to append");
+      const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision,
+        baseCommit: mergeBase, tasks: mergeTasks, ...(awaitAppend ? { awaitAppend } : {}) };
       const mergeRoot = path.join(layout.root, "native-merges", sha256(stableManifest(identity)).slice(0, 24));
       const canWitness = typeof readAcceptedAwaitOutcome === "function" && awaitOperationId && commitPrepared
         && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard && !localSource;
       const proofAuthority = canWitness ? taskGitIdentityHash({ repositoryRoot: initial.root,
         primaryGitCommonDir: initial.commonDir, baseProvenance: provenance, historyAuthority }) : null;
-      const readAcceptedPrefix = canWitness && checkpoint?.phase === "prepared" ? () =>
+      const readAcceptedPrefix = !awaitAppend && canWitness && checkpoint?.phase === "prepared" ? () =>
         measureTaskOperation("native:accepted-prefix", async () => {
           const bytes = await awaitEvidenceBytes(path.join(layout.root, "native-preparation.json"), { optional: true });
           const previous = bytes && JSON.parse(bytes);
@@ -1648,7 +1680,7 @@ export class TaskIntegrationGitService {
             sourceJournalHash: sha256(bytes) };
         }) : null;
       const readLegacyReuseBinding = async () => measureTaskOperation("native:legacy-prepared-verify", async () => {
-        if (checkpoint?.phase !== "prepared" || checkpoint.baseCommit !== baseCommit
+        if (awaitAppend || checkpoint?.phase !== "prepared" || checkpoint.baseCommit !== baseCommit
             || stableManifest(checkpoint.baseProvenance ?? null) !== stableManifest(provenance ?? null)) return null;
         const retained = await this.frozenCandidate(initial.root);
         const manifestBytes = await readFile(retained.manifestFile);
@@ -1687,24 +1719,24 @@ export class TaskIntegrationGitService {
         const state = JSON.parse(await awaitEvidenceBytes(path.join(mergeRoot, "merge.json")));
         const { target: head, targetTree: tree } = preparedPromotion.journal;
         if (state.version !== 1 || stableManifest(state.identity) !== stableManifest(identity)
-            || state.next !== tasks.length || state.conflict || state.merging || state.provisioningObjects
+            || state.next !== mergeTasks.length || state.conflict || state.merging || state.provisioningObjects
             || state.head !== head) throw interruptedAwaitRefusal("completed native selection differs");
         await preparationObjectStore().withInputMath({
-          sourceRoot: clone.releaseRoot, inputs: [head, baseCommit, ...tasks.map(task => task.resultCommit)],
+          sourceRoot: clone.releaseRoot, inputs: [head, mergeBase, ...mergeTasks.map(task => task.resultCommit)],
         }, ({ repository }) => assertNativeMergedResults({
           git: (args, options = {}) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repository }),
-          baseCommit, tasks, merges: state.merges, head, tree, identity,
+          baseCommit: mergeBase, tasks: mergeTasks, merges: state.merges, head, tree, identity,
         }));
         return { head, tree, merges: state.merges };
       };
       const composition = preparedPromotion ? await readPreparedComposition() : await mergeSelectedResults({
-        root: mergeRoot, sourceRoot: clone.releaseRoot, baseCommit, tasks, identity,
-        reuseContext: { repositoryRoot: initial.root, primaryGitCommonDir: initial.commonDir,
+        root: mergeRoot, sourceRoot: clone.releaseRoot, baseCommit: mergeBase, tasks: mergeTasks, identity,
+        reuseContext: awaitAppend ? null : { repositoryRoot: initial.root, primaryGitCommonDir: initial.commonDir,
           baseProvenance: provenance ?? null, historyAuthority: historyAuthority ?? null },
         readLegacyReuseBinding,
         readAcceptedPrefix,
-        deliveredHead: checkpoint?.preReleaseHead ?? null,
-        deferEmptyPrefixDiscovery: Boolean(awaitOperationId && !checkpoint && !forwardPreparation
+        deliveredHead: awaitAppend ? null : checkpoint?.preReleaseHead ?? null,
+        deferEmptyPrefixDiscovery: Boolean(awaitAppend || awaitOperationId && !checkpoint && !forwardPreparation
           && !preparationGuard && !nativeAwaitRecovery),
         gitAt: (cwd, args, options = {}) => runGit(args, { ...options, cwd, timeoutMs: null }),
         readJson, writeJson: writeJsonAtomic,
@@ -1762,12 +1794,12 @@ export class TaskIntegrationGitService {
         releaseRoot: clone.releaseRoot, releaseGitCommonDir: clone.releaseGitCommonDir,
         baseCommit, ...(provenance ? { baseProvenance: provenance } : {}),
         tasks, merges: composition.merges,
+        ...(awaitAppend ? { awaitAppend } : {}),
         ...(cutover ? { cutover } : {}),
       };
       const manifestText = stableManifest(manifest);
       const manifestHash = sha256(manifestText);
       const manifestFile = path.join(clone.evidenceRoot, `${manifestHash}.json`);
-      const branchRef = `refs/heads/${RELEASE_BRANCH}`;
       const journalFile = path.join(layout.root, "native-preparation.json");
       let journal = preparedPromotion?.journal ?? await readJson(journalFile);
       if (preparedPromotion && journal.manifestHash !== manifestHash) {
@@ -1863,7 +1895,9 @@ export class TaskIntegrationGitService {
         if (await git(["rev-parse", `${branchRef}^{commit}`]) !== composition.head) throw new Error("Native candidate ref changed");
         await requireCheckout(composition.head);
       } else {
-        if (!preparedPromotion) await git(["-c", "fetch.unpackLimit=1", "fetch", "--no-tags", composition.root, composition.head]);
+        if (!preparedPromotion && awaitAppend?.before !== composition.head) {
+          await git(["-c", "fetch.unpackLimit=1", "fetch", "--no-tags", composition.root, composition.head]);
+        }
         if (!journal || ["completed", "rolled_back"].includes(journal.phase)) {
           const before = {
             head: await git(["rev-parse", "HEAD^{commit}"]),
@@ -1875,10 +1909,12 @@ export class TaskIntegrationGitService {
               throw error;
             }))?.toString("base64") ?? null,
           };
+          if (awaitAppend && before.branch !== awaitAppend.before) throw new Error("PreRelease changed during Await append");
           await requireCheckout(before.head);
           if (newOrdinaryPromotion) await validate();
           journal = { version: 1, policy: NATIVE_RELEASE_POLICY, phase: "prepared",
             manifestHash, target: composition.head, targetTree: composition.tree, before,
+            ...(awaitAppend ? { awaitAppend } : {}),
             ...(preflightRequestId || awaitOperationId
               ? { requestId: String(preflightRequestId ?? awaitOperationId) } : {}),
             ...(archive ? { requestId: nativeAwaitRecovery.operationId, publishedNotesArchive: archive.descriptor,
@@ -1926,7 +1962,8 @@ export class TaskIntegrationGitService {
           await git(["update-ref", branchRef, composition.head, journal.before.branch || "0".repeat(40)]);
         }
         if (preparedPromotion) await readPromotion();
-        if (current?.checkout !== branchRef) await git(["symbolic-ref", "HEAD", branchRef]);
+        if (current?.checkout !== branchRef
+            && !(head === composition.head && journal.before.checkout === branchRef)) await git(["symbolic-ref", "HEAD", branchRef]);
         await requireCheckout(composition.head);
         promotionPhase = "checkpoint persistence";
         await mkdir(clone.evidenceRoot, { recursive: true });

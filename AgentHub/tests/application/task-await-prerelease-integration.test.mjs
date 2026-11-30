@@ -199,7 +199,7 @@ test("Await refuses a missing native runtime import before promotion and accepts
 
 // Await, return and re-acceptance exercise finite Git/SQLite transitions. Await
 // their assertions and cleanup instead of cancelling the scenario by wall time.
-test("ordinary Await reuses an exact accepted prefix and falls back if its durable proof differs", async t => {
+test("ordinary Await appends only the exact Test to current PreRelease and retains its manual history", async t => {
   const timings = [];
   const f = await fixture(t, { recordTiming: value => timings.push(value) });
   const accept = async (name, file, operationId) => {
@@ -211,24 +211,53 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
   };
   const first = await accept("first", "first.txt", "first-accepted");
   assert.ok(first.proof.manifestHash);
+  const firstOutcome = f.taskBoard.lifecycleOutcome("first-accepted");
+  const old = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const releaseRoot = old.releaseRoot;
+  await writeFile(path.join(releaseRoot, "app.txt"), "manual candidate\n");
+  await writeFile(path.join(releaseRoot, "manual-only.txt"), "reviewed manual pin\n");
+  await commit(releaseRoot, "checked manual candidate after the checkpoint");
+  const manual = await git(releaseRoot, "rev-parse", "PreRelease");
+  const manualTree = await git(releaseRoot, "rev-parse", "PreRelease^{tree}");
+  await assert.rejects(f.releaseGitWorkspaces.frozenCandidate(f.primary), /PreRelease branch no longer matches/u);
+  const started = performance.now();
   const second = await accept("second", "second.txt", "second-accepted");
+  const appendMs = performance.now() - started;
   assert.ok(second.proof.manifestHash);
+  const secondResult = f.taskBoard.task(second.task.id).gitReferences[0].resultCommit;
+  const head = await git(releaseRoot, "rev-parse", "PreRelease");
+  assert.equal(await git(releaseRoot, "show", "-s", "--format=%P", head), `${manual} ${secondResult}`);
+  assert.equal(await git(releaseRoot, "show", "PreRelease:manual-only.txt"), "reviewed manual pin");
+  assert.equal(await git(releaseRoot, "show", "PreRelease:first.txt"), "first");
+  assert.equal(await git(releaseRoot, "show", "PreRelease:second.txt"), "second");
+  assert.equal(await git(releaseRoot, "rev-parse", `${manual}^{tree}`), manualTree);
+  assert.deepEqual(f.taskBoard.lifecycleOutcome("first-accepted"), firstOutcome);
+  const readback = await f.releasePreflight.prepareAwaitSet({ workspaceId: f.workspace.id });
+  assert.equal(readback.releaseCandidates[0].preReleaseHead, head);
+  const manifest = JSON.parse(await readFile(readback.releaseCandidates[0].manifestFile, "utf8"));
+  assert.equal(manifest.tasks.length, 2);
+  assert.deepEqual(manifest.awaitAppend, { before: manual, taskId: second.task.id });
+  assert.deepEqual(manifest.merges.map(step => step.resultCommit), [secondResult]);
   assert.equal(timings.filter(event => event.operationId === "second-accepted"
-    && event.stage === "native:promotion-authority" && event.phase === "end").length, 3);
-  assert.equal(timings.find(event => event.operationId === "second-accepted"
-    && event.stage === "native:accepted-prefix-size")?.count, 1);
-  const read = f.taskBoard.lifecycleOutcome.bind(f.taskBoard);
-  f.taskBoard.lifecycleOutcome = id => {
-    const original = read(id);
-    if (id === "second-accepted") original.result.evidence.nativeAwaitProof.manifestHash = "f".repeat(64);
-    return original;
-  };
-  const third = await accept("third", "third.txt", "third-accepted");
-  assert.ok(third.proof.manifestHash);
-  assert.equal(timings.some(event => event.operationId === "third-accepted"
-    && event.stage === "native:accepted-prefix-size"), false);
-  assert.equal(timings.find(event => event.operationId === "third-accepted"
-    && event.stage === "native:prefix-reused")?.count, 2);
+    && event.stage === "native:merge" && event.phase === "end").length, 1);
+
+  const conflicting = await f.testedTask("Conflict", "app.txt", "task candidate\n");
+  const checkpointBeforeConflict = await readFile(readback.releaseCandidates[0].checkpointFile);
+  const conflictStarted = performance.now();
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: conflicting.id,
+    status: "awaiting_implementation", operationId: "conflicting-append" }), asyncError => {
+    assert.equal(asyncError.code, "TASK_AWAIT_INTEGRATION_FAILED");
+    assert.equal(asyncError.cause?.code, "RELEASE_NATIVE_MERGE_CONFLICT");
+    assert.deepEqual(asyncError.cause.conflicts, ["app.txt"]);
+    assert.ok(asyncError.cause.conflictRoot);
+    return true;
+  });
+  const conflictMs = performance.now() - conflictStarted;
+  assert.equal(f.taskBoard.task(conflicting.id).workflowStatus, "testing");
+  assert.equal(f.taskBoard.lifecycleTransition("conflicting-append").phase, "failed");
+  assert.equal(await git(releaseRoot, "rev-parse", "HEAD"), head);
+  assert.deepEqual(await readFile(readback.releaseCandidates[0].checkpointFile), checkpointBeforeConflict);
+  t.diagnostic(JSON.stringify({ appendMs, conflictMs }));
 });
 
 for (const changedAuthority of ["publication", "primary", "PreRelease"]) test(`ordinary Await handles a change to ${changedAuthority} during its final plan`, async t => {

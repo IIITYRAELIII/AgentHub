@@ -905,8 +905,17 @@ async function verifyMergeStep(git, before, result, target, {
 
 // Verify an already accepted native candidate without composing another one.
 export async function assertNativePreparedComposition({ git, baseCommit, tasks, merges, head, tree,
-  identity = { policy: NATIVE_RELEASE_POLICY, baseCommit, tasks }, historyAuthority = null, testRepositoryRoot = null }) {
+  identity = { policy: NATIVE_RELEASE_POLICY, baseCommit, tasks }, historyAuthority = null, testRepositoryRoot = null,
+  awaitAppend = null }) {
   await assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority, testRepositoryRoot });
+  if (awaitAppend) {
+    const selected = tasks.filter(task => task.taskId === awaitAppend.taskId);
+    if (selected.length !== 1 || !/^[a-f0-9]{40}$/u.test(awaitAppend.before ?? "")) {
+      throw failure("Prepared Await append evidence changed");
+    }
+    return assertNativeMergedResults({ git, baseCommit: awaitAppend.before, tasks: selected, merges, head, tree,
+      identity: { ...identity, baseCommit: awaitAppend.before, tasks: selected } });
+  }
   return assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree, identity });
 }
 

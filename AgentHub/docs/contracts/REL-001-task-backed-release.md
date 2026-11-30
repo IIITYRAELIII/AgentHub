@@ -293,6 +293,14 @@ change refuses/rolls back through the existing owner; a partial prospective
 composition is not an accepted PreRelease. Primary and unrelated checkouts,
 prepared/checkpoint state and prior accepted results remain protected.
 
+Ordinary acceptance uses the current owned PreRelease ref as the left parent
+and merges only the exact accepted Test result. A previous prepared checkpoint
+can describe an earlier ref. The new manifest retains the selected set and
+binds the single append to its exact starting ref. An already contained result
+keeps that ref after the selected-content proof, and a conflict is issued in the
+existing private native merge checkout. Return and an explicit set rebuild keep
+their existing composition path.
+
 Original-ID reconciliation can continue an ordinary prepared promotion using
 the exact pending Task transition, current publication and ordered selection,
 original prepared journal, and the physical standalone clone. The prepared
