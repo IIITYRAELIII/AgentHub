@@ -9,6 +9,7 @@ import { StorageRetentionService } from "../../../src/application/storage-retent
 import { createStorageRetentionComposition } from "../../../src/composition/storage-retention-composition.mjs";
 import { backupStoppedRuntime } from "../../../src/infrastructure/persistence/runtime-maintenance-backup.mjs";
 import { deleteVerifiedWindowsEntry } from "../../../src/infrastructure/persistence/windows-delete-verified-entry.mjs";
+import { withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const quiet = { log() {}, warn() {}, error() {} };
@@ -193,6 +194,37 @@ test("failed delete with existing entry stays UNKNOWN and is not blindly retried
   assert.equal(calls, 1); assert.equal(await f.count(), 6);
   assert.equal(owner.status().limitMet, false);
   assert.equal(f.store.latestStorageArtifactReadonly(owner.id, "update-0").status, "reconciling");
+});
+
+test("one scoped native producer retires exact entries of the same backup child", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const originals = [];
+  const { owner, service } = await f.make({ deleteEntry: async (target, identity, options) => {
+    originals.push(options.operationId);
+    return deleteVerifiedWindowsEntry(target, identity, options);
+  } });
+  await withSealedRuntimeExecutor(() => service.runOnce());
+  const result = f.store.latestStorageArtifactReadonly(owner.id, "update-0");
+  assert.equal(result.status, "succeeded");
+  assert.ok(originals.length > 1);
+  assert.deepEqual([...new Set(originals)], [result.operationId]);
+  assert.equal(await f.count(), 5);
+  assert.equal(owner.status().limitMet, true);
+});
+
+test("a scoped native fault cannot relaunch an admitted backup original", { skip: process.platform !== "win32" }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "verified-backup-native-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "file");
+  await writeFile(target, "original remains");
+  const info = await lstat(target, { bigint: true });
+  const identity = { dev: info.dev, ino: info.ino, size: info.size, directory: false };
+  const options = { operationId: "same-original" };
+  await assert.rejects(withSealedRuntimeExecutor(async () => {
+    await assert.rejects(deleteVerifiedWindowsEntry(target, { ...identity, size: 0 }, options), /identity mismatch: size/u);
+    await assert.rejects(deleteVerifiedWindowsEntry(target, identity, options), /identity mismatch: size/u);
+  }), /identity mismatch: size/u);
+  assert.equal(await readFile(target, "utf8"), "original remains");
 });
 
 test("ancestor replacement with a junction preserves foreign bytes before the native deletion port", async t => {

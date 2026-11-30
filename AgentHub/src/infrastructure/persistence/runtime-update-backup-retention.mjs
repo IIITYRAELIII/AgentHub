@@ -390,7 +390,7 @@ export class RuntimeUpdateBackupRetention {
       progress.intent = { next: progress.next }; this.#save(operationId, progress);
       await this.beforeDelete?.(target);
       await checkParents(target);
-      await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) });
+      await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId });
       bytes += target.directory ? 0 : Number(target.size); used++;
       progress.logicalBytes = (progress.logicalBytes ?? 0) + (target.directory ? 0 : Number(target.size));
       progress.next++; progress.intent = null; this.#save(operationId, progress);
