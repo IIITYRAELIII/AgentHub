@@ -52,9 +52,9 @@ with open(archive, "rb") as stream:
 `;
 
 const extractAndInstallPackage = String.raw`
-import hashlib, os, subprocess, sys, tempfile, types
+import hashlib, json, os, subprocess, sys, tempfile, types, zipfile
 from pathlib import Path
-installer, installer_sha, archive, archive_sha, parent, node, source, binding = sys.argv[1:]
+installer, installer_sha, archive, archive_sha, parent, node, source, binding, runtime_root = sys.argv[1:]
 code = Path(installer).read_bytes()
 if hashlib.sha256(code).hexdigest() != installer_sha:
     raise ValueError("Admitted package reader changed")
@@ -64,7 +64,23 @@ sys.modules[reader.__name__] = reader
 exec(compile(code, installer, "exec"), reader.__dict__)
 with tempfile.TemporaryDirectory(prefix=".agenthub-payload-", dir=parent) as staging:
     package = Path(staging)/"verified"
-    reader.extract_verified(Path(archive), archive_sha, package)
+    target = json.loads(binding)["target"]
+    installed = Path(runtime_root)/"releases"/target["releaseId"]/"runtime-manifest.json"
+    admitted = Path(target["runtimeManifest"]["file"]).read_bytes()
+    if hashlib.sha256(admitted).hexdigest() != target["runtimeManifest"]["sha256"]:
+        raise ValueError("Admitted runtime manifest changed")
+    prepared_sha = json.loads(admitted).get("distributionSource", {}).get("preparedManifestSha256")
+    if installed.is_file() and reader.file_hash(installed) in (target["runtimeManifest"]["sha256"], prepared_sha):
+        if reader.file_hash(Path(archive)) != archive_sha:
+            raise ValueError("Selected archive SHA-256 differs")
+        with zipfile.ZipFile(archive) as source_zip:
+            descriptor = source_zip.read("package-manifest.json")
+        if hashlib.sha256(descriptor).hexdigest() != target["packageManifestSha256"]:
+            raise ValueError("Admitted package inventory changed")
+        package.mkdir()
+        (package/"package-manifest.json").write_bytes(descriptor)
+    else:
+        reader.extract_verified(Path(archive), archive_sha, package)
     environment = {key: value for key, value in os.environ.items()
                    if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
     installed = subprocess.run([node, "--input-type=module", "--eval", source, str(package), binding],
@@ -85,7 +101,8 @@ async function installStoppedPackage(binding) {
   `;
   try {
     await execute("python", ["-I", "-B", "-c", extractAndInstallPackage, installer.file, installer.sha256,
-      archive.file, archive.sha256, binding.payloadParent.directory, process.execPath, source, JSON.stringify(binding)],
+      archive.file, archive.sha256, binding.payloadParent.directory, process.execPath, source, JSON.stringify(binding),
+      binding.runtimeRoot],
     { cwd: binding.scratchRoot, windowsHide: true, maxBuffer: 1024 * 1024 });
   } catch (error) {
     if (typeof error.stderr === "string" && error.stderr.trim()) error.message = error.stderr.trim();

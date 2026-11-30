@@ -21,6 +21,7 @@ import { packageBackupRecoveryRequest, recoverPackageBackup, assertPackageBackup
   settlePackageBackupRecoveryStage } from "../../src/runtime/runtime-package-backup-recovery.mjs";
 import { readInterprocessLockStatus } from "../../src/infrastructure/process/interprocess-lock.mjs";
 import { relativeModuleSpecifiers } from "../../src/infrastructure/filesystem/module-import-specifiers.mjs";
+import { prepareWindowsLockDirectoryPublisher } from "../../src/infrastructure/process/windows-lock-directory-publication.mjs";
 import { buildWindowsRuntimeHost, runtimeHostSourceHash, RUNTIME_HOST_SOURCE_INPUTS } from "../helpers/external-runtime-builder.fixture.mjs";
 
 const noop = async () => {};
@@ -245,6 +246,10 @@ async function recoveryHelper(t) {
   await writeFile(path.join(root, "AgentHub.RuntimeHost.source.sha256"), await runtimeHostSourceHash(source));
   await writeFile(path.join(root, "AgentHub.RuntimeHost.exe.sha256"), (await packageFile(path.join(root, "AgentHub.RuntimeHost.exe"))).sha256);
   included.add("AgentHub.RuntimeHost.source.sha256"); included.add("AgentHub.RuntimeHost.exe.sha256");
+  const lockPublisher = await prepareWindowsLockDirectoryPublisher();
+  await cp(await lockPublisher.ownedTaskProcessExecutable(), path.join(root, "ReleaseLockPublisher.exe"));
+  await writeFile(path.join(root, "ReleaseLockPublisher.source.sha256"), lockPublisher.provenance.sourceHash);
+  included.add("ReleaseLockPublisher.exe"); included.add("ReleaseLockPublisher.source.sha256");
   await writeFile(path.join(root, "package.json"), '{"name":"agent-hub","version":"2.1.5"}');
   included.add("AgentHub.RuntimeHost.exe"); included.add("package.json");
   const files = [];

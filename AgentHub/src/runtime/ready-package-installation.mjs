@@ -95,7 +95,8 @@ return withPublicationLock(async () => {
       if (error.code === "ENOENT" && admittedSha256) return null;
       throw error;
     });
-    const candidateBytes = sourceBytes ?? await readFile(path.join(releaseRoot, "runtime-manifest.json"));
+    const candidateBytes = sourceBytes ?? await readFile(expectedPackage?.runtimeManifest?.file
+      ?? path.join(releaseRoot, "runtime-manifest.json"));
     const candidateSha256 = packageDigest(candidateBytes);
     if (admittedSha256 && candidateSha256 !== admittedSha256) {
       throw new Error("Runtime manifest differs from the verified package");

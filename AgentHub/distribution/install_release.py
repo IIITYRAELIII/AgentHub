@@ -314,14 +314,16 @@ def extract_verified(archive: Path, expected_sha256: str, destination: Path, *, 
         if installed is not None and installed.exists():
             _plain_chain(installed.parent)
             _plain(installed)
-            if file_hash(installed) != indexed["runtime/runtime-manifest.json"]["sha256"]:
+            installed_sha = file_hash(installed)
+            if installed_sha not in (indexed["runtime/runtime-manifest.json"]["sha256"],
+                                      descriptor.get("preparedManifestSha256")):
                 installed = None
         else:
             installed = None
         if installed is not None:
             checked = set()
             for name, record in indexed.items():
-                if not name.startswith("runtime/"):
+                if not name.startswith("runtime/") or name == "runtime/runtime-manifest.json":
                     continue
                 file = installed.parent.joinpath(*PurePosixPath(name).parts[1:])
                 if file.parent not in checked:
@@ -333,11 +335,13 @@ def extract_verified(archive: Path, expected_sha256: str, destination: Path, *, 
         owned_destination = destination.resolve(strict=True)
         try:
             for name, entry in names.items():
-                if installed is not None and name != "package-manifest.json":
+                if installed is not None and name not in ("package-manifest.json","runtime/runtime-manifest.json"):
                     continue
                 if manifest_only and name not in ("package-manifest.json", "runtime/runtime-manifest.json"):
                     continue
-                target = destination.joinpath(*PurePosixPath(name).parts)
+                target = (destination/"runtime-manifest.public.json"
+                          if installed is not None and name == "runtime/runtime-manifest.json"
+                          else destination.joinpath(*PurePosixPath(name).parts))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 digest = hashlib.sha256()
                 size = 0
@@ -349,7 +353,8 @@ def extract_verified(archive: Path, expected_sha256: str, destination: Path, *, 
                 if name in indexed and (size != indexed[name]["bytes"] or digest.hexdigest() != indexed[name]["sha256"]):
                     raise ValueError("Ready package file integrity mismatch")
             if version_fields:
-                runtime = json.loads((installed or destination/"runtime/runtime-manifest.json").read_text(encoding="utf-8"))
+                manifest = destination/("runtime-manifest.public.json" if installed is not None else "runtime/runtime-manifest.json")
+                runtime = json.loads(manifest.read_text(encoding="utf-8"))
                 if (semantic_fields(runtime) != version_fields or runtime.get("releaseVersion") != descriptor["version"]
                         or runtime.get("releaseId") != descriptor["releaseId"]
                         or runtime.get("publicationRevision") != descriptor.get("sourceCommit")):
@@ -494,31 +499,13 @@ def runtime_volume_parent(root: Path) -> Path:
     return parent
 
 
-def ready_package_source(package, root, release_id):
-    extracted = package/"runtime"
-    return extracted if extracted.is_dir() else root/"releases"/release_id
-
-
-def ready_package_preflight(node, package, root, release_id, environment):
-    source = ready_package_source(package, root, release_id)/"src/runtime/ready-package-installation.mjs"
-    script = "import {pathToFileURL} from 'node:url'; const {assertReadyPackageVolume}=await import(pathToFileURL(process.argv[1])); await assertReadyPackageVolume({packageRoot:process.argv[2],runtimeRoot:process.argv[3]});"
-    subprocess.run([node,"--input-type=module","--eval",script,node_path(source),node_path(package),
-                    str(root/"releases" if (root/"releases").exists() else root if root.exists() else root.parent)],
-                   env=environment,check=True)
-
-
-def ready_package_command(node, package, root, release_id, *, rollback=False, project_root=None):
-    parameters = ["--project-root", str(project_root.resolve())] if project_root else []
-    if not rollback and (package/"runtime").is_dir():
-        return [node, node_path(package/"install-prepared.mjs"), "install", str(root), *parameters]
+def ready_rollback_command(node, package, root, release_id):
     source = root/"releases"/release_id
     _plain_chain(source)
     script = ("import {pathToFileURL} from 'node:url'; const {installReadyPackage}=await import(pathToFileURL(process.argv[1])); "
-              "await installReadyPackage({packageRoot:process.argv[2],runtimeRoot:process.argv[3],command:process.argv[4],"
-              "projectRoot:process.argv[5]||undefined});")
+              "await installReadyPackage({packageRoot:process.argv[2],runtimeRoot:process.argv[3],command:'rollback'});")
     return [node,"--input-type=module","--eval",script,str(source/"src/runtime/ready-package-installation.mjs"),
-            node_path(package),str(root),"rollback" if rollback else "install",
-            str(project_root.resolve()) if project_root else ""]
+            node_path(package),str(root)]
 
 
 def _read_record(path: Path) -> dict:
@@ -834,13 +821,26 @@ def install_recipient_package(args, *, offline=None):
             current = _read_record(root/"current.json").get("current", "")
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",current):
                 raise ValueError("Current runtime identity is unavailable for rollback")
-            command = ready_package_command(node, package, root, current, rollback=True)
+            result = subprocess.run(ready_rollback_command(node, package, root, current),check=False,env=environment)
+            if result.returncode:
+                raise RuntimeError("Rollback did not report success; inspect the existing runtime owner before retrying")
         else:
-            ready_package_preflight(node,package,root,descriptor["releaseId"],environment)
-            command = ready_package_command(node, package, root, descriptor["releaseId"], project_root=args.project_root)
-        result = subprocess.run(command,check=False,env=environment)
-        if result.returncode:
-            raise RuntimeError("Installation did not report success; inspect the existing runtime owner before retrying")
+            script = scratch/"installer-owner.mjs"
+            script.write_text(OWNER_MODULE, encoding="utf-8")
+            def invoke(action, value=None):
+                command = [node, node_path(script), node_path(package), str(root), "offline-install", action]
+                if action != "previous":
+                    input_file = scratch/("input-"+action+".json")
+                    _write_record(input_file, value)
+                    command.append(node_path(input_file))
+                result = subprocess.run(command,check=False,capture_output=True,encoding="utf-8",env=environment)
+                if result.returncode:
+                    raise RuntimeError("Installation owner "+action+" failed: "+result.stderr.strip())
+                return json.loads(result.stdout)
+            previous = invoke("previous") if (root/"current.json").exists() else None
+            proof = invoke("package-preflight", previous)
+            invoke("package-install", dict(previous=previous,package=proof,
+                   projectRoot=str(args.project_root.resolve()) if args.project_root else None))
         print(f"Package {descriptor['releaseId']} processed. Runtime was not started.")
 
 
@@ -1899,17 +1899,150 @@ if (!await fs.stat(packageBody).then(()=>true,error=>{if(error.code==='ENOENT') 
   if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(descriptor.releaseId??'')) throw Error('Invalid moved package identity');
   packageBody=path.join(root,'releases',descriptor.releaseId);
   const manifest=await fs.readFile(path.join(packageBody,'runtime-manifest.json'));
-  if (createHash('sha256').update(manifest).digest('hex')!==descriptor.files?.find(f=>f.path==='runtime/runtime-manifest.json')?.sha256)
+  const hash=createHash('sha256').update(manifest).digest('hex');
+  if (hash!==descriptor.files?.find(f=>f.path==='runtime/runtime-manifest.json')?.sha256
+    && hash!==descriptor.preparedManifestSha256)
     throw Error('Moved package manifest changed');
 }
 const load = p => import(pathToFileURL(path.join(packageBody,p)).href);
-if(action==='previous') {
-  const pointer=JSON.parse(await fs.readFile(path.join(root,'current.json'),'utf8'));
-  const {verifyRuntimeManifest}=await load('src/infrastructure/filesystem/runtime-manifest-verifier.mjs');
-  await verifyRuntimeManifest(path.join(root,'releases',pointer.current),pointer.current);
+if (["previous", "package-preflight", "package-install"].includes(action)) {
   const {createHash}=await import('node:crypto');
-  const manifest=await fs.readFile(path.join(root,'releases',pointer.current,'runtime-manifest.json'));
-  console.log(JSON.stringify({releaseId:pointer.current,manifestSha256:createHash('sha256').update(manifest).digest('hex')}));
+  const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const releaseIdPattern=/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  const releases=path.join(root,'releases');
+  const inside=(directory,entry)=>{
+    const rel=path.relative(directory,entry);
+    return rel==='' || (!rel.startsWith('..'+path.sep) && rel!=='..' && !path.isAbsolute(rel));
+  };
+  if(!path.isAbsolute(root) || !path.isAbsolute(pkg) || root===path.parse(root).root
+    || inside(root,pkg) || inside(pkg,root)) throw Error('Runtime and package scratch roots must be separate');
+  const {verifyRuntimeManifest}=await load('src/infrastructure/filesystem/runtime-manifest-verifier.mjs');
+  async function statOrMissing(file) {
+    return fs.lstat(file).catch(error=>{ if(error.code==='ENOENT') return null; throw error; });
+  }
+  async function verifyPlainDirectories(directory) {
+    for(let current=directory;;current=path.dirname(current)) {
+      const info=await statOrMissing(current);
+      if(info && (!info.isDirectory() || info.isSymbolicLink())) throw Error('Unsafe installation directory');
+      if(current===path.dirname(current)) break;
+    }
+  }
+  async function requireVolume(source) {
+    const destination = await statOrMissing(releases) ? releases
+      : await statOrMissing(root) ? root : path.dirname(root);
+    await verifyPlainDirectories(destination);
+    const [from,to]=await Promise.all([fs.lstat(source,{bigint:true}),fs.lstat(destination,{bigint:true})]);
+    if(!from.isDirectory() || from.isSymbolicLink() || !to.isDirectory()
+      || to.isSymbolicLink() || from.dev!==to.dev) throw Error('Verified package tree must be on the selected runtime volume');
+  }
+  async function readPrevious() {
+    const pointer=await fs.readFile(path.join(root,'current.json'),'utf8')
+      .then(JSON.parse,error=>{ if(error.code==='ENOENT') return null; throw error; });
+    if(pointer===null) return null;
+    if(!releaseIdPattern.test(pointer.current ?? '')) throw Error('Invalid current release ID');
+    const directory=path.join(releases,pointer.current);
+    await verifyPlainDirectories(directory);
+    await verifyRuntimeManifest(directory,pointer.current);
+    const raw=await fs.readFile(path.join(directory,'runtime-manifest.json'));
+    return {releaseId:pointer.current,manifestSha256:hash(raw)};
+  }
+  function samePrevious(actual,expected) {
+    return actual?.releaseId===expected?.releaseId && actual?.manifestSha256===expected?.manifestSha256;
+  }
+  if(action==='previous') {
+    const previous=await readPrevious();
+    console.log(JSON.stringify(previous));
+    process.exit(0);
+  }
+  const supplied=JSON.parse(await fs.readFile(input,'utf8'));
+  const source=path.join(pkg,'runtime');
+  const manifest=await fs.readFile(await statOrMissing(source) ? path.join(source,'runtime-manifest.json')
+    : path.join(pkg,'runtime-manifest.public.json'));
+  const descriptor=await fs.readFile(path.join(pkg,'package-manifest.json'));
+  const selected=JSON.parse(manifest), declared=JSON.parse(descriptor);
+  if(declared.schema!==1 || !releaseIdPattern.test(selected.releaseId ?? '') || declared.releaseId!==selected.releaseId
+    || declared.version!==selected.releaseVersion || declared.sourceCommit!==selected.publicationRevision
+    || declared.files?.find(file=>file.path==='runtime/runtime-manifest.json')?.sha256!==hash(manifest))
+    throw Error('Selected runtime and package identities differ');
+  const {manifestVersionIdentity}=await load('src/domain/agent-hub-version.mjs');
+  manifestVersionIdentity(selected);
+  const proof={releaseId:selected.releaseId,manifestSha256:hash(manifest),descriptorSha256:hash(descriptor)};
+  const target=path.join(releases,selected.releaseId);
+  const {runtimeManifestMatchesPackage}=await load('src/domain/runtime-package-identity.mjs');
+  async function verifyTargetIfPresent() {
+    await verifyPlainDirectories(target);
+    if(!await statOrMissing(target)) return false;
+    const installed=await fs.readFile(path.join(target,'runtime-manifest.json'));
+    if(!runtimeManifestMatchesPackage(installed,manifest)) throw Error('Release ID already exists with different bytes');
+    await verifyRuntimeManifest(target,selected.releaseId);
+    return hash(installed);
+  }
+  let manager=await load('src/runtime/runtime-manager.mjs');
+  const {protectRuntimeDirectory,protectRuntimeConfig}=await load('src/infrastructure/filesystem/runtime-security.mjs');
+  const {withPublicationLock}=await load('src/infrastructure/process/publication-lock.mjs');
+  const {initialRuntimeProjectConfiguration}=await load('src/infrastructure/filesystem/config.mjs');
+  if([verifyRuntimeManifest,runtimeManifestMatchesPackage,manager.installPreparedRuntime,manager.activateRuntime,manager.runtimeStatus,
+    protectRuntimeDirectory,protectRuntimeConfig,withPublicationLock,initialRuntimeProjectConfiguration]
+    .some(port=>typeof port!=='function')) throw Error('Selected package has no compatible installation primitives');
+  const previous=await readPrevious();
+  const expected=action==='package-preflight'?supplied:supplied.previous;
+  if(!samePrevious(previous,expected)) throw Error('Selected runtime changed before package installation');
+  await requireVolume(pkg);
+  if(await statOrMissing(source)) await verifyRuntimeManifest(source,selected.releaseId);
+  await verifyTargetIfPresent();
+  if(action==='package-preflight') {
+    console.log(JSON.stringify(proof));
+    process.exit(0);
+  }
+  if(Object.keys(proof).some(key=>proof[key]!==supplied.package?.[key])) throw Error('Selected package changed after preflight');
+  async function requireStopped() {
+    const status=await manager.runtimeStatus({runtimeRoot:root,requireProcessEvidence:true});
+    if(status.running) throw Error('Runtime is running; use the existing owner stopped-writer window');
+  }
+  const {constants}=await import('node:fs');
+  await requireStopped();
+  await fs.mkdir(root,{recursive:true});
+  await protectRuntimeDirectory(root);
+  await withPublicationLock(async()=>{
+    await requireStopped();
+    if(!samePrevious(await readPrevious(),expected)) throw Error('Selected current changed before installation');
+    await fs.mkdir(releases,{recursive:true});
+    await protectRuntimeDirectory(releases);
+    let targetSha=await verifyTargetIfPresent();
+    if(!targetSha) {
+      await requireVolume(source);
+      if(hash(await fs.readFile(path.join(source,'runtime-manifest.json')))!==proof.manifestSha256)
+        throw Error('Staged package manifest changed');
+      await requireStopped();
+      await fs.rename(source,target);
+      await verifyRuntimeManifest(target,selected.releaseId);
+      targetSha=proof.manifestSha256;
+      packageBody=target;
+      manager=await load('src/runtime/runtime-manager.mjs');
+    }
+    const config=path.join(root,'config.json');
+    const configInfo=await statOrMissing(config);
+    if(configInfo && (!configInfo.isFile() || configInfo.isSymbolicLink())) throw Error('Unsafe private config');
+    if(!configInfo) {
+      const template=path.join(pkg,'config.example.json');
+      if(supplied.projectRoot) {
+        const value=initialRuntimeProjectConfiguration(JSON.parse(await fs.readFile(template,'utf8')),supplied.projectRoot);
+        await fs.writeFile(config,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
+      } else await fs.copyFile(template,config,constants.COPYFILE_EXCL);
+      await protectRuntimeConfig(config);
+    }
+    async function beforeCommit() {
+      await requireStopped();
+      if(!samePrevious(await readPrevious(),expected)) throw Error('Current changed during installation');
+      if(hash(await fs.readFile(path.join(target,'runtime-manifest.json')))!==targetSha)
+        throw Error('Installed runtime manifest differs from the verified package');
+    }
+    await beforeCommit();
+    await manager.installPreparedRuntime({runtimeRoot:root,releaseRoot:target,releaseId:selected.releaseId,
+      beforeStableLauncherCommit:beforeCommit,beforePointerCommit:beforeCommit});
+    await manager.activateRuntime({sourceRoot:target,runtimeRoot:root,retireLegacyConfig:false,retireWorkspaceRuntime:false});
+  },{lockTarget:path.join(root,'publication'),timeoutMs:10000});
+  console.log(JSON.stringify({installed:selected.releaseId,restarted:false}));
   process.exit(0);
 }
 if(action==='codex-preflight') {
@@ -2242,7 +2375,7 @@ def autonomous_worker(request_file):
     node = shutil.which("node"); package = None
     def owner(action, value=None):
         data = cache/("input-"+action+".json")
-        if value is not None:
+        if value is not None or action == "package-preflight":
             if action in ("wait-probe", "wait-close", "wait-wake") and data.exists():
                 if _read_record(data) != value:
                     raise RuntimeError("Retained installer IPC input changed")
@@ -2250,7 +2383,7 @@ def autonomous_worker(request_file):
                 _write_record(data,value)
         before = time.monotonic()
         result = subprocess.run([node,str(cache/"installer-owner.mjs"),node_path(package),str(root),request["operationId"],action,
-                                 *([str(data)] if value is not None else [])],
+                                 *([str(data)] if value is not None or action == "package-preflight" else [])],
                                 check=False, capture_output=True,encoding="utf-8",env=environment,creationflags=0x08000000)
         stop_trace(dict(stage="owner-"+action,elapsedMs=(time.monotonic()-before)*1000,exitCode=result.returncode))
         if result.returncode:
@@ -2287,9 +2420,9 @@ def autonomous_worker(request_file):
         if request.get("release"): verify_release_descriptor(descriptor,package,selected)
         if not node: raise RuntimeError("Node.js 22.5 or newer is required")
         subprocess.run([node,"-e","require('node:sqlite')"],check=True,capture_output=True,env=environment,creationflags=0x08000000)
-        ready_package_preflight(node,package,root,descriptor["releaseId"],environment)
         (cache/"installer-owner.mjs").write_text(OWNER_MODULE,encoding="utf-8")
         previous = owner("previous")
+        verified_package = owner("package-preflight", previous)
         if job_scope is not None and any(previous.get(key) != job_scope[key]
                                          for key in ("releaseId", "manifestSha256")):
             raise RuntimeError("Selected runtime changed before installation admission")
@@ -2436,9 +2569,9 @@ def autonomous_worker(request_file):
         stop_selected(root,inspect_only=True)
         owner("apply-begin")
         install_started = True
-        with (cache/"install.stdout").open("w",encoding="utf-8") as out, (cache/"install.stderr").open("w",encoding="utf-8") as err:
-            subprocess.run(ready_package_command(node, package, root, descriptor["releaseId"]),check=True,
-                           stdout=out,stderr=err,env=environment,creationflags=0x08000000)
+        with (cache/"install.stdout").open("w",encoding="utf-8") as out:
+            result = owner("package-install", dict(previous=previous,package=verified_package))
+            out.write(json.dumps(result)+"\n")
         stage("starting-new-host")
         _write_record(cache/"launch-intent.json",dict(releaseId=descriptor["releaseId"],installerPid=os.getpid()))
         with (cache/"host.stdout").open("w",encoding="utf-8") as out, (cache/"host.stderr").open("w",encoding="utf-8") as err:
