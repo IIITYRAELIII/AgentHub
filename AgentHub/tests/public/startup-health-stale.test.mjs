@@ -18,10 +18,11 @@ async function fixture({ preferPublic = false } = {}) {
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
   await page.addInitScript(preferPublic => {
     window.authHealthCalls = 0;
+    window.privateHealthRequests = [];
     if (preferPublic) {
-      window.__agentHubStartupRuntimeHealth = Object.assign(() => {
+      window.__agentHubStartupRuntimeHealth = Object.assign((_requestId, signal) => {
         authHealthCalls += 1;
-        return new Promise(() => {});
+        return new Promise(resolve => privateHealthRequests.push({ signal, resolve }));
       }, { preferPublic: true });
     }
     window.healthRequests = []; window.recoveryRequests = [];
@@ -344,6 +345,60 @@ test("an open browser shows the original copy progress and returns to Ready with
   } finally { await f.browser.close(); }
 });
 
+
+test("held protected error details do not delay public failure, backup progress or Ready", { timeout: 20000 }, async () => {
+  const f = await fixture({ preferPublic: true }); const { page } = f;
+  const screen = page.locator(".hub-startup-screen");
+  const operationId = "backup-after-public-failure";
+  const failed = health(INITIAL_GENERATION + 1000);
+  failed.startup.operationId = "first-failed-boot";
+  failed.startup.operations[7].state = "failed";
+  const details = (snapshot, message) => {
+    const response = structuredClone(snapshot);
+    response.startup.operations[7].error = message;
+    return response;
+  };
+  const answerPrivate = (index, snapshot) => page.evaluate(({ index, snapshot }) =>
+    privateHealthRequests[index].resolve(snapshot), { index, snapshot });
+  try {
+    await f.call(1); await f.answer(1, health(INITIAL_GENERATION, true));
+    await screen.waitFor({ state: "hidden" });
+    await f.refresh();
+    await f.call(2); await f.answer(2, failed);
+    await screen.getByText(/Этап не завершён/).waitFor();
+    await page.waitForFunction(() => privateHealthRequests.length === 1);
+    const currentDetail = "Protected detail for the current startup";
+    await answerPrivate(0, details(failed, currentDetail));
+    await screen.getByText(new RegExp(currentDetail)).waitFor();
+
+    const nextFailure = structuredClone(failed);
+    nextFailure.startup.startedAtMs += 1000;
+    nextFailure.startup.operationId = "second-failed-boot";
+    await f.refresh();
+    await f.call(3); await f.answer(3, nextFailure);
+    await screen.getByText(/Этап не завершён/).waitFor();
+    await page.waitForFunction(() => privateHealthRequests.length === 2);
+    const startedAtMs = Date.now();
+    await f.refresh();
+    await f.call(4); await f.answer(4, { ready: false, diagnostics: { restart: {
+      status: "running", operationId, startedAtMs, phase: "backup",
+      backup: { state: "copying", filesCompleted: 2, filesTotal: 7 },
+    } } });
+    await screen.getByText(/Файлов: 2 из 7/).waitFor();
+    assert.equal(await page.evaluate(() => privateHealthRequests[1].signal.aborted), true);
+    await answerPrivate(1, details(nextFailure, "Stale protected detail"));
+    await f.refresh();
+    await f.call(5);
+    assert.doesNotMatch(await screen.textContent(), /Stale protected detail/);
+    assert.match(await screen.textContent(), /Файлов: 2 из 7/);
+    const ready = health(startedAtMs + 1, true);
+    ready.startup.operationId = operationId;
+    await f.answer(5, ready);
+    await screen.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => authHealthCalls), 2);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.browser.close(); }
+});
 
 test("the matching failed original can return to the still-ready previous runtime", { timeout: 20000 }, async () => {
   const f = await fixture(); const { page } = f;

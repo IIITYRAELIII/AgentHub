@@ -151,6 +151,7 @@ let maintenanceModel = null;
 let waitingSinceMs = 0;
 let healthEpoch = 0;
 let activeHealth = null;
+let protectedStartup = null;
 let refreshPending = false;
 let workingObservation = null;
 let workingPaintStarted = 0;
@@ -371,6 +372,7 @@ function scheduleRefresh(delayMs) {
 
 function invalidateHealth() {
   healthEpoch += 1;
+  clearProtectedStartup();
   workingObservation = null;
   activeHealth?.controller.abort();
   activeHealth = null;
@@ -409,6 +411,80 @@ function showDisconnectedState({ force = false, responding = false } = {}) {
   if (disconnectedModel && (force || !screen.hidden)) showModel(disconnectedModel);
 }
 
+function clearProtectedStartup() {
+  protectedStartup?.controller.abort();
+  protectedStartup = null;
+}
+
+function renderStartupDiagnostics(model) {
+  const failures = model.ready ? (model.operations ?? []).filter((operation) => operation.state === "failed") : [];
+  diagnostics.hidden = failures.length === 0;
+  diagnosticSummary.textContent = failures.length
+    ? `Недоступны интеграции: ${failures.map((operation) => operation.label).join(", ")}` : "";
+  diagnosticErrors.replaceChildren(...failures.map((operation) => {
+    const detail = document.createElement("p");
+    detail.textContent = `${operation.label}: ${operation.error || "Недоступно"}`;
+    return detail;
+  }));
+  diagnosticRetry.disabled = recoveryPending;
+}
+
+function mergeProtectedStartupErrors(health, model, details) {
+  const sameStartup = details.startup?.startedAtMs === health.startup?.startedAtMs
+    && details.startup?.operationId === health.startup?.operationId;
+  if (!sameStartup) return;
+  const merge = (entries, result, key) => (entries ?? []).map(entry => {
+    if (entry.state !== "failed") return entry;
+    const match = result?.find(item => item[key] === entry[key] && item.state === "failed");
+    return match?.error ? { ...entry, error: match.error } : entry;
+  });
+  const enriched = createStartupScreenModel({
+    ...health,
+    capabilities: merge(health.capabilities, details.capabilities, "name"),
+    ...(health.startup ? { startup: { ...health.startup,
+      operations: merge(health.startup.operations, details.startup?.operations, "id") } } : {}),
+  }, model.confirmedAtMs);
+  Object.assign(model, { ...enriched, elapsed: model.elapsed, operationId: model.operationId });
+}
+
+function updateProtectedStartup(health, model, readAuthenticated, request) {
+  const failedStages = health.startup?.operations?.filter(stage => stage.state === "failed").map(stage => stage.id) ?? [];
+  const failedCapabilities = health.capabilities?.filter(capability => capability.critical && capability.state === "failed")
+    .map(capability => capability.name) ?? [];
+  if (!readAuthenticated?.preferPublic || !model.available
+    || !(health.startup?.startedAtMs > 0)
+    || (!failedStages.length && !failedCapabilities.length)) {
+    clearProtectedStartup();
+    return;
+  }
+  const key = JSON.stringify([health.startup?.startedAtMs, health.startup?.operationId, failedStages, failedCapabilities]);
+  if (protectedStartup?.key === key) {
+    Object.assign(protectedStartup, { health, model });
+    if (protectedStartup.details) mergeProtectedStartupErrors(health, model, protectedStartup.details);
+    return;
+  }
+  clearProtectedStartup();
+  const controller = new AbortController();
+  const observation = { key, controller, health, model, epoch: healthEpoch };
+  protectedStartup = observation;
+  const timer = window.setTimeout(() => controller.abort(), CONNECTION_STALE_MS);
+  controller.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
+  const started = performance.now();
+  void Promise.resolve().then(() => readAuthenticated(request.id, controller.signal)).then(details => {
+    if (protectedStartup !== observation || observation.epoch !== healthEpoch
+      || controller.signal.aborted || confirmedModel !== observation.model || currentModel !== observation.model
+      || typeof details?.ready !== "boolean") return;
+    observation.details = details;
+    recordHealth("startup-health-authenticated", started, request);
+    mergeProtectedStartupErrors(observation.health, observation.model, details);
+    renderStartupDiagnostics(observation.model);
+    if (!observation.model.ready && !screen.hidden) showModel(observation.model);
+  }).catch(() => {
+    if (!controller.signal.aborted && protectedStartup === observation)
+      recordHealth("startup-health-authenticated", started, request, "failed");
+  }).finally(() => window.clearTimeout(timer));
+}
+
 async function refresh() {
   if (stopped) return;
   if (activeHealth) { refreshPending = true; return; }
@@ -421,7 +497,11 @@ async function refresh() {
   const isCurrent = () => !stopped && activeHealth === request && request.epoch === healthEpoch;
   let delay = ACTIVE_POLL_MS;
   clearConnectionTimer();
-  connectionTimer = window.setTimeout(() => { if (isCurrent()) showDisconnectedState(); }, CONNECTION_STALE_MS);
+  connectionTimer = window.setTimeout(() => {
+    if (!isCurrent()) return;
+    clearProtectedStartup();
+    showDisconnectedState();
+  }, CONNECTION_STALE_MS);
   try {
     let health;
     const readAuthenticated = window.__agentHubStartupRuntimeHealth;
@@ -458,12 +538,6 @@ async function refresh() {
         throw error;
       }
       if (!isCurrent()) return;
-      const needsDetails = health?.startup?.operations?.some(stage => stage.state === "failed")
-        || health?.capabilities?.some(capability => capability.critical && capability.state === "failed");
-      if (readAuthenticated?.preferPublic && needsDetails) {
-        const detail = await readPrivate();
-        if (detail && detail.startup?.startedAtMs === health.startup?.startedAtMs) health = detail;
-      }
     }
     if (!isCurrent()) return;
     clearConnectionTimer();
@@ -474,6 +548,7 @@ async function refresh() {
       && observedGeneration > handoff.startedAtMs;
     if (handoff && !bootingForHandoff && handoff.startedAtMs >= lastStartupStartedAtMs
       && (!maintenanceModel || handoff.startedAtMs >= maintenanceModel.startedAtMs)) {
+      clearProtectedStartup();
       if (!restartExpected) workingPaintStarted = performance.now();
       restartExpected = true;
       hadStartup = true;
@@ -491,6 +566,7 @@ async function refresh() {
       && (!observedGeneration || observedGeneration <= lastStartupStartedAtMs);
     if (olderGeneration || incompleteProgress) {
       outcome = "cancelled";
+      clearProtectedStartup();
       showDisconnectedState();
       return;
     }
@@ -512,23 +588,18 @@ async function refresh() {
     }
     request.trace ||= !model.ready;
     model.healthObservation = request.trace ? { id: request.id, started } : null;
-    const failures = model.ready ? (model.operations ?? []).filter((operation) => operation.state === "failed") : [];
-    diagnostics.hidden = failures.length === 0;
-    diagnosticSummary.textContent = failures.length
-      ? `Недоступны интеграции: ${failures.map((operation) => operation.label).join(", ")}` : "";
-    diagnosticErrors.replaceChildren(...failures.map((operation) => {
-      const detail = document.createElement("p");
-      detail.textContent = `${operation.label}: ${operation.error || "Недоступно"}`;
-      return detail;
-    }));
-    diagnosticRetry.disabled = recoveryPending;
     const replacementStartup = restartExpected
       && (!maintenanceModel || matchesMaintenance)
       && observedGeneration > (maintenanceModel
         ? Math.max(lastStartupStartedAtMs, waitingSinceMs) : lastStartupStartedAtMs || waitingSinceMs);
     if (replacementStartup) restartExpected = false;
-    if (!restartExpected) waitingSinceMs = 0;
+    if (!restartExpected) {
+      waitingSinceMs = 0;
+      updateProtectedStartup(health, model, readAuthenticated, request);
+      renderStartupDiagnostics(model);
+    }
     if (restartExpected) {
+      clearProtectedStartup();
       showDisconnectedState({ force: true, responding: true });
     } else if (model.ready) {
       const newGeneration = lastStartupStartedAtMs > 0 && observedGeneration > lastStartupStartedAtMs;
@@ -569,6 +640,7 @@ async function refresh() {
   } catch {
     if (!isCurrent()) return;
     clearConnectionTimer();
+    clearProtectedStartup();
     showDisconnectedState();
     delay = RETRY_POLL_MS;
   } finally {

@@ -443,6 +443,7 @@ function notifyAndroidAboutRelease(identity) {
 }
 
 const runtimeReload = new window.AgentHubRuntimeReload.RuntimeReloadController({
+  canAttempt: () => !document.documentElement.dataset.hubStartupScreen,
   prepare: () => agentHub.prepareForRuntimeReload?.() !== false,
   apply: () => {
     if (vscode) vscode.postMessage({ type: "agenthub:runtime-changed" });
