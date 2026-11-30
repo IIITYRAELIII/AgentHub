@@ -257,7 +257,8 @@ def verify_release_descriptor(package: dict, extracted: Path, release: dict) -> 
         raise ValueError("Extracted public version/build differs from release")
 
 
-def extract_verified(archive: Path, expected_sha256: str, destination: Path) -> dict:
+def extract_verified(archive: Path, expected_sha256: str, destination: Path, *, manifest_only=False,
+                     installed_runtime: Path | None = None) -> dict:
     archive = windows_filesystem_path(archive)
     if not archive.is_file() or archive.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("Ready archive is missing or exceeds its budget")
@@ -308,10 +309,34 @@ def extract_verified(archive: Path, expected_sha256: str, destination: Path) -> 
                     "runtime/runtime-manifest.json", "runtime/AgentHub.RuntimeHost.exe"}
         if not required.issubset(names):
             raise ValueError("Incomplete Windows ready package")
+        installed = (installed_runtime/"releases"/descriptor["releaseId"]/"runtime-manifest.json"
+                     if installed_runtime is not None else None)
+        if installed is not None and installed.exists():
+            _plain_chain(installed.parent)
+            _plain(installed)
+            if file_hash(installed) != indexed["runtime/runtime-manifest.json"]["sha256"]:
+                installed = None
+        else:
+            installed = None
+        if installed is not None:
+            checked = set()
+            for name, record in indexed.items():
+                if not name.startswith("runtime/"):
+                    continue
+                file = installed.parent.joinpath(*PurePosixPath(name).parts[1:])
+                if file.parent not in checked:
+                    _plain_chain(file.parent)
+                    checked.add(file.parent)
+                if _plain(file).st_size != record["bytes"] or file_hash(file) != record["sha256"]:
+                    raise ValueError("Existing runtime differs from the verified package")
         destination.mkdir(parents=True, exist_ok=False)
         owned_destination = destination.resolve(strict=True)
         try:
             for name, entry in names.items():
+                if installed is not None and name != "package-manifest.json":
+                    continue
+                if manifest_only and name not in ("package-manifest.json", "runtime/runtime-manifest.json"):
+                    continue
                 target = destination.joinpath(*PurePosixPath(name).parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 digest = hashlib.sha256()
@@ -324,7 +349,7 @@ def extract_verified(archive: Path, expected_sha256: str, destination: Path) -> 
                 if name in indexed and (size != indexed[name]["bytes"] or digest.hexdigest() != indexed[name]["sha256"]):
                     raise ValueError("Ready package file integrity mismatch")
             if version_fields:
-                runtime = json.loads((destination/"runtime/runtime-manifest.json").read_text(encoding="utf-8"))
+                runtime = json.loads((installed or destination/"runtime/runtime-manifest.json").read_text(encoding="utf-8"))
                 if (semantic_fields(runtime) != version_fields or runtime.get("releaseVersion") != descriptor["version"]
                         or runtime.get("releaseId") != descriptor["releaseId"]
                         or runtime.get("publicationRevision") != descriptor.get("sourceCommit")):
@@ -456,6 +481,44 @@ def _directory_identity(path: Path) -> dict:
 def _plain_chain(path: Path):
     for ancestor in reversed([path, *path.parents]):
         _plain(ancestor, directory=True)
+
+
+def runtime_volume_parent(root: Path) -> Path:
+    parent = root.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    _plain_chain(parent)
+    if root.exists():
+        _plain_chain(root)
+        if _plain(root, directory=True).st_dev != _plain(parent, directory=True).st_dev:
+            raise ValueError("Cannot create package staging on the selected runtime volume")
+    return parent
+
+
+def ready_package_source(package, root, release_id):
+    extracted = package/"runtime"
+    return extracted if extracted.is_dir() else root/"releases"/release_id
+
+
+def ready_package_preflight(node, package, root, release_id, environment):
+    source = ready_package_source(package, root, release_id)/"src/runtime/ready-package-installation.mjs"
+    script = "import {pathToFileURL} from 'node:url'; const {assertReadyPackageVolume}=await import(pathToFileURL(process.argv[1])); await assertReadyPackageVolume({packageRoot:process.argv[2],runtimeRoot:process.argv[3]});"
+    subprocess.run([node,"--input-type=module","--eval",script,node_path(source),node_path(package),
+                    str(root/"releases" if (root/"releases").exists() else root if root.exists() else root.parent)],
+                   env=environment,check=True)
+
+
+def ready_package_command(node, package, root, release_id, *, rollback=False, project_root=None):
+    parameters = ["--project-root", str(project_root.resolve())] if project_root else []
+    if not rollback and (package/"runtime").is_dir():
+        return [node, node_path(package/"install-prepared.mjs"), "install", str(root), *parameters]
+    source = root/"releases"/release_id
+    _plain_chain(source)
+    script = ("import {pathToFileURL} from 'node:url'; const {installReadyPackage}=await import(pathToFileURL(process.argv[1])); "
+              "await installReadyPackage({packageRoot:process.argv[2],runtimeRoot:process.argv[3],command:process.argv[4],"
+              "projectRoot:process.argv[5]||undefined});")
+    return [node,"--input-type=module","--eval",script,str(source/"src/runtime/ready-package-installation.mjs"),
+            node_path(package),str(root),"rollback" if rollback else "install",
+            str(project_root.resolve()) if project_root else ""]
 
 
 def _read_record(path: Path) -> dict:
@@ -678,7 +741,7 @@ def historical_main():
         parser.error("--sha256 is required with --url or --archive")
     if args.sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
         parser.error("--sha256 must be 64 lowercase hexadecimal characters")
-    if sum((args.rollback, args.inspect_package, args.prepare_update, args.update_status, args.offline)) > 1:
+    if sum((args.rollback, args.inspect_package, args.prepare_update, args.update_status)) > 1:
         parser.error("Choose one installer operation")
     if args.prepare_update or args.update_status:
         if not args.release or args.release == "latest" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.operation_id or ""):
@@ -716,9 +779,18 @@ def assert_offline_root(selected, root, identity):
         raise RuntimeError("Selected offline runtime root changed")
 
 
+def node_path(value: Path) -> str:
+    name = str(value)
+    if os.name == "nt" and name.startswith("\\\\?\\"):
+        return "\\\\" + name[8:] if name.startswith("\\\\?\\UNC\\") else name[4:]
+    return name
+
+
 def install_recipient_package(args, *, offline=None):
     args.scratch_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="agenthub-package-", dir=windows_filesystem_path(args.scratch_root)) as temporary:
+    root = args.runtime_root.resolve() if offline is None else offline[0]
+    with ExitStack() as staging:
+        temporary = staging.enter_context(tempfile.TemporaryDirectory(prefix="agenthub-package-", dir=windows_filesystem_path(args.scratch_root)))
         scratch = Path(temporary)
         archive = args.archive
         selected = None
@@ -732,13 +804,19 @@ def install_recipient_package(args, *, offline=None):
         elif args.url:
             archive = scratch/"release.zip"
             download(args.url, archive)
-        descriptor = extract_verified(archive, checksum, scratch/"verified")
+        # Inspection only needs the two bound manifests. Installation owns one
+        # tree on the actual runtime volume regardless of download location.
+        metadata_only = args.inspect_package or args.rollback
+        package = scratch/"verified" if metadata_only else Path(staging.enter_context(
+            tempfile.TemporaryDirectory(prefix=".agenthub-payload-",dir=windows_filesystem_path(runtime_volume_parent(root)))))/"verified"
+        descriptor = extract_verified(archive, checksum, package, manifest_only=metadata_only,
+                                      installed_runtime=None if metadata_only else root)
         if selected:
-            verify_release_descriptor(descriptor, scratch/"verified", selected)
+            verify_release_descriptor(descriptor, package, selected)
         if args.inspect_package:
-            manifest = (scratch/"verified/runtime/runtime-manifest.json").read_bytes()
+            manifest = (package/"runtime/runtime-manifest.json").read_bytes()
             print(json.dumps({"schema": 1, "kind": "verified-package-input", "releaseId": descriptor["releaseId"],
-                              "packageManifestSha256": file_hash(scratch/"verified/package-manifest.json"),
+                              "packageManifestSha256": file_hash(package/"package-manifest.json"),
                               "runtimeManifestSha256": hashlib.sha256(manifest).hexdigest(),
                               "runtimeManifestBase64": base64.b64encode(manifest).decode("ascii")}))
             return
@@ -746,23 +824,21 @@ def install_recipient_package(args, *, offline=None):
         if not node:
             raise RuntimeError("Node.js runtime with node:sqlite is required; no npm or compiler is needed")
         subprocess.run([node, "-e", "require('node:sqlite')"], check=True, capture_output=True)
-        # Python extraction/cleanup uses the extended filesystem namespace;
-        # Node's entry-point resolver accepts the ordinary absolute spelling.
-        entry = str(scratch/"verified/install-prepared.mjs")
-        if os.name == "nt" and entry.startswith("\\\\?\\"):
-            entry = "\\\\" + entry[8:] if entry.startswith("\\\\?\\UNC\\") else entry[4:]
         # Explicit offline update only; the existing owner checks live/unknown
         # process evidence. No automatic start, stop, autostart or retry.
-        if offline is None:
-            root = args.runtime_root.resolve()
-        else:
+        if offline is not None:
             root, identity = offline
             assert_offline_root(args.runtime_root, root, identity)
-        result = subprocess.run([node, entry,
-                                 "rollback" if args.rollback else "install", str(root),
-                                 *(["--project-root", str(args.project_root.resolve())] if args.project_root else [])],
-                                check=False, env={k: v for k, v in os.environ.items()
-                                                  if not k.startswith("AGENT_HUB_PUBLICATION_")})
+        environment = clean_installer_environment()
+        if args.rollback:
+            current = _read_record(root/"current.json").get("current", "")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",current):
+                raise ValueError("Current runtime identity is unavailable for rollback")
+            command = ready_package_command(node, package, root, current, rollback=True)
+        else:
+            ready_package_preflight(node,package,root,descriptor["releaseId"],environment)
+            command = ready_package_command(node, package, root, descriptor["releaseId"], project_root=args.project_root)
+        result = subprocess.run(command,check=False,env=environment)
         if result.returncode:
             raise RuntimeError("Installation did not report success; inspect the existing runtime owner before retrying")
         print(f"Package {descriptor['releaseId']} processed. Runtime was not started.")
@@ -1816,7 +1892,17 @@ import {appendFileSync} from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 const [pkg,root,id,action,input] = process.argv.slice(2);
-const load = p => import(pathToFileURL(path.join(pkg,'runtime',p)).href);
+let packageBody=path.join(pkg,'runtime');
+if (!await fs.stat(packageBody).then(()=>true,error=>{if(error.code==='ENOENT') return false; throw error;})) {
+  const {createHash}=await import('node:crypto');
+  const descriptor=JSON.parse(await fs.readFile(path.join(pkg,'package-manifest.json'),'utf8'));
+  if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(descriptor.releaseId??'')) throw Error('Invalid moved package identity');
+  packageBody=path.join(root,'releases',descriptor.releaseId);
+  const manifest=await fs.readFile(path.join(packageBody,'runtime-manifest.json'));
+  if (createHash('sha256').update(manifest).digest('hex')!==descriptor.files?.find(f=>f.path==='runtime/runtime-manifest.json')?.sha256)
+    throw Error('Moved package manifest changed');
+}
+const load = p => import(pathToFileURL(path.join(packageBody,p)).href);
 if(action==='previous') {
   const pointer=JSON.parse(await fs.readFile(path.join(root,'current.json'),'utf8'));
   const {verifyRuntimeManifest}=await load('src/infrastructure/filesystem/runtime-manifest-verifier.mjs');
@@ -1964,10 +2050,12 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   const [before,after]={
     'force-begin':['installer-preparing','installer-stopping'],
     'native-stop-begin':['installer-stopping','installer-retiring'],
-    'apply-begin':['installer-backed-up','installer-applying'],
+    'apply-begin':['installer-retiring','installer-applying'],
   }[action];
   const binding=op?.metadata?.autonomousInstaller;
-  if(op?.status!=='running' || op.phase!==before || !binding
+  const historicalStopped=action==='apply-begin' && op?.phase==='installer-stopping'
+    && (op.metadata?.autonomousResume || op.metadata?.autonomousPartialResume);
+  if(op?.status!=='running' || (op.phase!==before && !historicalStopped) || !binding
     || (action==='native-stop-begin' && (binding.nativeStopFence!==1 || binding.workerPid!==process.ppid)))
     throw Error('Installer effect checkpoint does not own this phase');
   const changed=await mutate(()=>store.transition(id,{phase:after},{expectedRevision:op.revision}));
@@ -1984,20 +2072,6 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   const key=action==='resume-prestop'?'autonomousResume':'autonomousPartialResume';
   const changed=await mutate(()=>store.transition(id,{phase:'installer-stopping',metadata:{[key]:{...value,workerPid:process.ppid}}},{expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Pre-stop continuation CAS refused'); op=changed.operation;
-} else if(action==='backup') {
-  const {backupStoppedRuntime}=await load('src/infrastructure/persistence/runtime-maintenance-backup.mjs');
-  const proof=await backupStoppedRuntime({runtimeRoot:root,destination:value.destination,
-    onCreated:async scope=>{
-      const {installerBackupIntent}=await load('src/infrastructure/persistence/autonomous-installer-storage.mjs');
-      const attempt=await installerBackupIntent(scope);
-      const saved=await mutate(()=>store.transition(id,{metadata:{autonomousBackupAttempt:attempt}},{expectedRevision:op.revision}));
-      if(!saved.applied) throw Error('Backup creation checkpoint refused'); op=saved.operation;
-    },
-    assertStopped:async()=>execFileSync(value.python,[value.installer,'--assert-stopped',root],{windowsHide:true,stdio:'pipe'})});
-  const {sealRuntimeUpdateBackup}=await load('src/infrastructure/persistence/runtime-update-backup-retention.mjs');
-  const sealed=await sealRuntimeUpdateBackup(proof);
-  const changed=await mutate(()=>store.transition(id,{phase:'installer-backed-up',metadata:{autonomousBackup:sealed}},{expectedRevision:op.revision}));
-  if(!changed.applied) throw Error('Original backup checkpoint refused'); op=changed.operation;
 } else if(action==='restore') {
   const {createHash}=await import('node:crypto');
   const pointer=JSON.parse(await fs.readFile(path.join(root,'current.json'),'utf8'));
@@ -2165,7 +2239,7 @@ def autonomous_worker(request_file):
         with (cache/"stop-targets.jsonl").open("a",encoding="utf-8") as out:
             out.write(json.dumps(dict(operationId=request["operationId"],processes=value))+"\n")
             out.flush(); os.fsync(out.fileno())
-    node = shutil.which("node"); package = cache/"verified"
+    node = shutil.which("node"); package = None
     def owner(action, value=None):
         data = cache/("input-"+action+".json")
         if value is not None:
@@ -2175,7 +2249,7 @@ def autonomous_worker(request_file):
             else:
                 _write_record(data,value)
         before = time.monotonic()
-        result = subprocess.run([node,str(cache/"installer-owner.mjs"),str(package),str(root),request["operationId"],action,
+        result = subprocess.run([node,str(cache/"installer-owner.mjs"),node_path(package),str(root),request["operationId"],action,
                                  *([str(data)] if value is not None else [])],
                                 check=False, capture_output=True,encoding="utf-8",env=environment,creationflags=0x08000000)
         stop_trace(dict(stage="owner-"+action,elapsedMs=(time.monotonic()-before)*1000,exitCode=result.returncode))
@@ -2196,6 +2270,9 @@ def autonomous_worker(request_file):
         worker_proof = verified_worker_scope(root, cache, worker_handle)
         job_scope = worker_proof.get("retirementScope")
         _write_record(cache/"worker-started.json",worker_proof)
+        old = read_update_original(root,request["operationId"])
+        if old is not None and not (request.get("resume") or request.get("resumePartial")):
+            stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
         stage("verifying-package")
         archive = Path(request["archive"]) if request.get("archive") else None
         checksum = request.get("sha256")
@@ -2203,10 +2280,14 @@ def autonomous_worker(request_file):
             archive, tag, selected = fetch_release(request["release"],cache)
             if checksum and checksum != selected["sha256"]: raise ValueError("Additional package pin differs")
             checksum = selected["sha256"]
-        descriptor = extract_verified(archive,checksum,package)
+        payload = lock.enter_context(tempfile.TemporaryDirectory(prefix=".agenthub-payload-",
+            dir=windows_filesystem_path(runtime_volume_parent(root))))
+        package = Path(payload)/"verified"
+        descriptor = extract_verified(archive, checksum, package, installed_runtime=root)
         if request.get("release"): verify_release_descriptor(descriptor,package,selected)
         if not node: raise RuntimeError("Node.js 22.5 or newer is required")
         subprocess.run([node,"-e","require('node:sqlite')"],check=True,capture_output=True,env=environment,creationflags=0x08000000)
+        ready_package_preflight(node,package,root,descriptor["releaseId"],environment)
         (cache/"installer-owner.mjs").write_text(OWNER_MODULE,encoding="utf-8")
         previous = owner("previous")
         if job_scope is not None and any(previous.get(key) != job_scope[key]
@@ -2351,14 +2432,12 @@ def autonomous_worker(request_file):
         if previous_observed_stopped and not stopped:
             previous_launch_root = root
         _write_record(cache/"retired.json",dict(processes=stopped))
-        stage("backing-up-durable-state")
-        owner("backup",dict(destination=str(cache/"backup"),python=sys.executable,installer=str(Path(__file__).resolve())))
         stage("installing-verified-package")
         stop_selected(root,inspect_only=True)
         owner("apply-begin")
         install_started = True
         with (cache/"install.stdout").open("w",encoding="utf-8") as out, (cache/"install.stderr").open("w",encoding="utf-8") as err:
-            subprocess.run([node,str(package/"install-prepared.mjs"),"install",str(root)],check=True,
+            subprocess.run(ready_package_command(node, package, root, descriptor["releaseId"]),check=True,
                            stdout=out,stderr=err,env=environment,creationflags=0x08000000)
         stage("starting-new-host")
         _write_record(cache/"launch-intent.json",dict(releaseId=descriptor["releaseId"],installerPid=os.getpid()))
@@ -2460,7 +2539,7 @@ def autonomous_main():
     if len(sys.argv)>1 and sys.argv[1]=="--assert-launch":
         return assert_launched(Path(sys.argv[2]).resolve(),int(sys.argv[3]),sys.argv[4],
                                json.loads(sys.argv[5]) if len(sys.argv)>5 else None)
-    parser=argparse.ArgumentParser(description="Autonomous AgentHub installer: verify, stop selected Hub, back up, install, start and verify Ready.")
+    parser=argparse.ArgumentParser(description="Autonomous AgentHub installer: verify, retire selected Hub, install, start and verify Ready.")
     source=parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--release"); source.add_argument("--archive",type=Path)
     parser.add_argument("--sha256"); parser.add_argument("--runtime-root",type=Path,required=True)
@@ -2472,6 +2551,8 @@ def autonomous_main():
     parser.add_argument("--resume-prestop",action="store_true",help="Continue the exact published pre-stop refusal, retaining its UNKNOWN history")
     parser.add_argument("--resume-partialstop",action="store_true",help="Continue the bound d148 partial-stop failure after previous Ready is restored")
     parser.add_argument("--inspect-package",action="store_true")
+    parser.add_argument("--rollback",action="store_true")
+    parser.add_argument("--project-root",type=Path)
     parser.add_argument("--offline",action="store_true",
                         help="Install after Hub is fully stopped, without launching a worker or starting Hub")
     args=parser.parse_args()
@@ -2481,6 +2562,7 @@ def autonomous_main():
             parser.error("--offline is separate from autonomous installation, continuation and readback")
         return historical_main()
     if args.inspect_package: return historical_main()
+    if args.rollback or args.project_root: parser.error("Use --offline for rollback or initial project configuration")
     if os.name!="nt": raise RuntimeError("This installer requires Windows")
     root=args.runtime_root.resolve(strict=True); _plain_chain(root)
     if args.update_status and args.operation_id:

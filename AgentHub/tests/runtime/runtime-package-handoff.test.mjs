@@ -149,7 +149,7 @@ async function fixture(t, phase = "package-writers-closed") {
   return { root, dataDir, scratchRoot, store, binding, envelope };
 }
 
-test("real package preparation keeps backup outside runtime-local TEMP and binds its physical scratch", async t => {
+test("new package preparation keeps only manifest scratch and reuses the admitted Host", async t => {
   const f = await versionedFixture(t);
   const manifest = JSON.parse(await readFile(f.binding.target.runtimeManifest.file, "utf8"));
   manifest.releaseVersion = "2.1.4+build.29900000";
@@ -159,6 +159,7 @@ test("real package preparation keeps backup outside runtime-local TEMP and binds
   f.binding.target.version = manifest.releaseVersion;
   f.binding.target.packageManifestSha256 = "b".repeat(64);
   const temp = path.join(f.root, "temp"); await mkdir(temp);
+  await writeFile(path.join(f.root, "releases", "old", "AgentHub.RuntimeHost.exe"), await readFile(f.binding.hostCopy));
   const priorTemp = process.env.TEMP, priorTmp = process.env.TMP;
   t.after(() => {
     if (priorTemp === undefined) delete process.env.TEMP; else process.env.TEMP = priorTemp;
@@ -180,14 +181,13 @@ test("real package preparation keeps backup outside runtime-local TEMP and binds
   assert.deepEqual(envelope.binding.scratch, await packageDirectory(envelope.binding.scratchRoot));
   f.store.transition(f.binding.operationId, { metadata: { packageHandoff: envelope } });
   await preflightPackageRestart(f.store.getReadonly(f.binding.operationId));
-  let backedUp = false;
+  const originalDatabase = await readFile(path.join(f.dataDir, "runtime.sqlite"));
   await continuePackageRestart({ store: f.store, operationId: f.binding.operationId, assertRetired: noop,
-    backup: async args => { const saved = await backupStoppedRuntime(args); backedUp = true; return saved; },
+    backup: async () => assert.fail("fresh admissions cannot produce a backup"),
     install: async () => {
-      assert.equal(backedUp, true);
-      const db = new DatabaseSync(path.join(envelope.binding.scratchRoot, "backup/data/runtime.sqlite"), { readOnly: true });
-      try { assert.ok(db.prepare("SELECT count(*) AS n FROM maintenance_operations").get().n > 0); }
-      finally { db.close(); }
+      assert.equal(envelope.binding.hostCopy, path.join(f.root, "releases", "old", "AgentHub.RuntimeHost.exe"));
+      await assert.rejects(readFile(path.join(envelope.binding.scratchRoot, "backup", "data", "runtime.sqlite")), { code: "ENOENT" });
+      assert.ok(originalDatabase.length > 0);
     }, verifyInstalled: noop, launch: async () => ({ pid: 900 }),
     ready: async () => { f.store.settle(f.binding.operationId, { succeeded: true, phase: "completed" }); },
   });
