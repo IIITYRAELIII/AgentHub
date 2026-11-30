@@ -116,8 +116,31 @@ export function readyAnswerFields(database, key, lastMessage, payload, lookupOri
     || completion.aggregateOnly || completion.serviceUsageKind) {
     return null;
   }
-  const interstream = readyAnswerIsInterstream(key, payload, lookupOrigin);
+  const interstream = readyAnswerIsInterstream(key, payload, lookupOrigin)
+    || retainedInterstreamOrigin(database, key, payload, lookupOrigin);
   return { completed_ms: completed, interstream: Number(interstream) };
+}
+
+// A sparse correction can drop the accepted inputs of a previously classified turn.
+// Keep that classification only with the same prompt and its original verified inputs.
+function retainedInterstreamOrigin(database, key, payload, lookupOrigin) {
+  const prompt = payload.history?.promptPreview || payload.completion?.prompt;
+  const hasInput = value => [value.history, value.completion].some(part => part?.providerStart?.clientUserMessageId
+    || part?.clientUserMessageId || part?.messageOrigin || part?.userMessages?.length);
+  if (!lookupOrigin || key.provider !== "codex" || key.terminalRevision <= 1 || !prompt || hasInput(payload)) return false;
+  const address = [key.provider, key.threadId, key.turnId];
+  if (!database.prepare(`SELECT 1 FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?
+    AND interstream=1 AND revision<=?`).get(...address, key.terminalRevision)) return false;
+  const earlier = database.prepare(`SELECT terminal_revision,payload_json FROM provider_turn_terminal_outbox
+    WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision<? ORDER BY terminal_revision DESC`);
+  let expected = key.terminalRevision - 1;
+  for (const row of earlier.iterate(...address, key.terminalRevision)) {
+    const previous = JSON.parse(row.payload_json);
+    if (row.terminal_revision !== expected || (previous.history?.promptPreview || previous.completion?.prompt) !== prompt) break;
+    if (hasInput(previous)) return readyAnswerIsInterstream(key, previous, lookupOrigin);
+    expected -= 1;
+  }
+  return false;
 }
 
 export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false, lookupOrigin } = {}) {

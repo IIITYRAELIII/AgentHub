@@ -194,13 +194,21 @@ export class TaskReadStateStore {
         NULL AS last_message_json, NULL AS payload_json
       FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
       WHERE i.provider=$provider AND i.thread_id=$threadId`;
-    const indexed = `${projection} AND i.completed_ms >= $at
-      UNION ALL ${projection} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
+    const indexed = select => `${select} AND i.completed_ms >= $at
+      UNION ALL ${select} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
     // Upgrades can leave an exact terminal in the old outbox without an index entry.
     // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
-      statement = this.#readyWithPending = this.#database.prepare(`${indexed}
+      const current = `${projection} AND NOT EXISTS (SELECT 1 FROM provider_turn_terminals t INDEXED BY terminal_current_revision
+        WHERE t.provider=i.provider AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id AND t.terminal_revision>i.revision)`;
+      // Older writers could deliver a newer terminal without updating its ready entry.
+      // Serve its canonical projection until the post-Ready migration repairs the index.
+      statement = this.#readyWithPending = this.#database.prepare(`${indexed(current)}
+        UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json
+        FROM ready_answer_index i CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+        WHERE i.provider=$provider AND i.thread_id=$threadId AND t.provider=i.provider
+          AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id AND i.revision<t.terminal_revision
         UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
         FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
@@ -218,7 +226,7 @@ export class TaskReadStateStore {
           AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
             AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)`);
     }
-    statement ??= this.#readyStatement ??= this.#database.prepare(indexed);
+    statement ??= this.#readyStatement ??= this.#database.prepare(indexed(projection));
     const rows = statement.all({ provider, threadId, at: cursor?.answerAtMs ?? 0,
       turnId: cursor?.answerTurnId ?? "", revision: cursor?.answerRevision ?? 0 });
     const answers = [];
