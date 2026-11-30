@@ -296,6 +296,10 @@ test("refresh keeps the old browser runtime readable throughout candidate prepar
         await gate;
         const releaseRoot = path.join(root, "releases", "release-new");
         await mkdir(releaseRoot, { recursive: true });
+        await writeFile(path.join(releaseRoot, "runtime-manifest.json"), JSON.stringify({
+          releaseId: "release-new",
+          files: [{ path: "src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs" }],
+        }));
         return { releaseId: "release-new", releaseRoot, sourceRoot, branch: "dev", headCommit: "head-new" };
       },
       stopRuntime: async () => {
@@ -331,6 +335,8 @@ test("refresh keeps the old browser runtime readable throughout candidate prepar
     assert.equal(stopped, true);
     const pointer = JSON.parse(await readFile(path.join(root, "current.json"), "utf8"));
     assert.equal(pointer.current, "release-new");
+    assert.equal(pointer.previous, null);
+    assert.equal(pointer.guardedPrevious, "release-old");
     const operation = await readTestContourOperationDocument(root);
     assert.equal(operation.current.status, "ready");
     assert.equal(operation.current.phase, "ready");

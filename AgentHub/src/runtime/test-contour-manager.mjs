@@ -19,7 +19,8 @@ import { pathToFileURL } from "node:url";
 import process from "node:process";
 import { DatabaseSync } from "node:sqlite";
 
-import { deployRuntime } from "./runtime-manager.mjs";
+import { deployRuntime, releaseSupportsTerminalPayloadReferences } from "./runtime-manager.mjs";
+import { guardRuntimePreviousRelease, runtimePreviousRelease } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 import { normalizeUsageSyncIdentity } from "../domain/usage-sync-identity.mjs";
 import { resolveCodexExecutable } from "../infrastructure/process/codex-executable.mjs";
 import {
@@ -945,11 +946,13 @@ async function publishPreparedTestContourCandidate({
   const published = {
     current: candidate.releaseId,
     previous: current === candidate.releaseId
-      ? pointer.previous ?? expectedPrevious
+      ? runtimePreviousRelease(pointer) ?? expectedPrevious
       : current,
     updatedAt: now.toISOString(),
   };
-  await writeTextAtomic(layout.currentFile, `${JSON.stringify(published, null, 2)}\n`);
+  const next = await releaseSupportsTerminalPayloadReferences(candidate.releaseRoot)
+    ? guardRuntimePreviousRelease(published) : published;
+  await writeTextAtomic(layout.currentFile, `${JSON.stringify(next, null, 2)}\n`);
   const source = {
     kind: candidate.kind,
     branch: candidate.branch,

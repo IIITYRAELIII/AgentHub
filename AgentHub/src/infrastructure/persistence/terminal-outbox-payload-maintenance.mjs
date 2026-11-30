@@ -1,6 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { configuredRuntimeDataDir, runtimeLayout } from "../filesystem/runtime-layout.mjs";
 
 export async function assertLegacyTerminalOutboxPayloads(databaseFile) {
   const exists = await stat(databaseFile).then(() => true, (error) => {
@@ -36,10 +37,13 @@ export async function rewriteTerminalOutboxPayloadPage(runtimeRoot, { databaseFi
   const stagedPath = await realpath(databaseFile);
   const staged = await stat(stagedPath, { bigint: true });
   if (!staged.isFile()) throw new TypeError("Terminal payload maintenance requires a file");
-  const live = await stat(path.join(runtimeRoot, "data", "runtime.sqlite"), { bigint: true })
-    .catch((error) => { if (error.code === "ENOENT") return null; throw error; });
-  if (live && live.dev === staged.dev && live.ino === staged.ino) {
-    throw new Error("Terminal payload maintenance requires a staged copy of runtime.sqlite");
+  const layout = runtimeLayout(runtimeRoot);
+  for (const dir of new Set([layout.dataDir, await configuredRuntimeDataDir(layout)])) {
+    const live = await stat(path.join(dir, "runtime.sqlite"), { bigint: true })
+      .catch((error) => { if (error.code === "ENOENT") return null; throw error; });
+    if (live && live.dev === staged.dev && live.ino === staged.ino) {
+      throw new Error("Terminal payload maintenance requires a staged copy of runtime.sqlite");
+    }
   }
   const db = new DatabaseSync(stagedPath);
   const limit = 32;

@@ -1,8 +1,9 @@
 import { readFile, mkdir, cp, rename, rm, lstat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { installPreparedRuntime, activateRuntime, runtimeStatus, assertRuntimeRollbackDataCompatible } from "./runtime-manager.mjs";
+import { installPreparedRuntime, activateRuntime, runtimeStatus } from "./runtime-manager.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
+import { runtimePreviousRelease } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 import { protectRuntimeDirectory, protectRuntimeConfig } from "../infrastructure/filesystem/runtime-security.mjs";
 import { withPublicationLock } from "../infrastructure/process/publication-lock.mjs";
 import { assertAgentHubUpgrade } from "../domain/agent-hub-version.mjs";
@@ -51,8 +52,8 @@ return withPublicationLock(async () => {
   let releaseId = descriptor.releaseId;
   if (command === "rollback") {
     const pointer = JSON.parse(await readFile(path.join(runtimeRoot, "current.json"), "utf8"));
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(pointer.previous ?? "")) throw new Error("No valid previous release");
-    releaseId = pointer.previous;
+    releaseId = runtimePreviousRelease(pointer);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(releaseId ?? "")) throw new Error("No valid previous release");
   }
   const releaseRoot = path.join(releases, releaseId);
   await requireRegularAncestors(releaseRoot);
@@ -112,7 +113,6 @@ return withPublicationLock(async () => {
     beforePointerCommit: async () => {
       await requireStopped();
       await requireUpgrade();
-      if (command === "rollback") await assertRuntimeRollbackDataCompatible(runtimeRoot, releaseRoot);
     } });
   await activateRuntime({ sourceRoot: releaseRoot, runtimeRoot, retireLegacyConfig: false, retireWorkspaceRuntime: false });
   return { installed: installed.releaseId, restarted: false,

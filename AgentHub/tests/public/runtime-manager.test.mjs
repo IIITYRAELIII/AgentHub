@@ -24,6 +24,8 @@ import { isRuntimeSourceFile, verifyRuntimeImportClosure } from "../../src/infra
 
 import { captureRuntimeReleaseBinding } from "../../src/infrastructure/filesystem/runtime-installation-custody.mjs";
 import { relativeModuleSpecifiers } from "../../src/infrastructure/filesystem/module-import-specifiers.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { rewriteTerminalOutboxPayloadPage } from "../../src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
 
@@ -43,6 +45,72 @@ test("rollback leaves the pointer unchanged while an older runtime cannot read t
     assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "old", previous: "new" });
   } finally {
     db.close();
+  }
+});
+
+test("failed Ready cannot select an old reader after the installed runtime commits a terminal reference", async t => {
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-failed-ready-"));
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const dataDir = path.join(runtimeRoot, "configured-data");
+  await mkdir(dataDir);
+  await writeFile(path.join(runtimeRoot, "config.json"), '{"dataDir":"configured-data","usageSyncServerUrl":""}');
+  const pointerFile = path.join(runtimeRoot, "current.json");
+  const supportModule = "src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
+  for (const releaseId of ["old", "new"]) {
+    const releaseRoot = path.join(runtimeRoot, "releases", releaseId);
+    await mkdir(releaseRoot, { recursive: true });
+    await writeFile(path.join(releaseRoot, "package.json"), '{"name":"agent-hub","version":"2.1.32"}');
+    const sources = ["codex-stop-hook-launcher.mjs", "AgentHub.RuntimeHost.exe",
+      "AgentHub.RuntimeHost.source.sha256", "AgentHub.RuntimeHost.exe.sha256", "runtime-launch.sh"];
+    if (releaseId === "new") sources.push(supportModule);
+    const files = [];
+    for (const relative of sources) {
+      const target = path.join(releaseRoot, relative);
+      const content = Buffer.from(relative.endsWith(".mjs") ? "export {};" : relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+      files.push({ path: relative, bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") });
+    }
+    await writeFile(path.join(releaseRoot, "runtime-manifest.json"), JSON.stringify({ releaseId, version: "2.1.32", files }));
+  }
+
+  await installPreparedRuntime({ runtimeRoot, releaseId: "old" });
+  await installPreparedRuntime({ runtimeRoot, releaseId: "new" });
+  assert.equal((await installPreparedRuntime({ runtimeRoot, releaseId: "new" })).reused, true);
+  const committedPointer = await readFile(pointerFile, "utf8");
+  const pointer = JSON.parse(committedPointer);
+  assert.equal(pointer.previous, null);
+  assert.equal(pointer.guardedPrevious, "old");
+  assert.equal(pointer.runtimeRetention.previous.releaseId, "old");
+  assert.equal((await runtimeStatus({ runtimeRoot })).previous, "old");
+
+  const identity = { provider: "codex", threadId: "failed-ready-thread", turnId: "turn" };
+  const payload = { completion: { ...identity, status: "completed", completedAt: "2026-11-30T00:00:00.000Z" },
+    history: { clientUserMessageId: "original-command", sample: "exact replay payload" } };
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  await store.commit({ ...identity, status: "completed", finalAnswer: "fixture", payload });
+  const databaseFile = path.join(dataDir, "runtime.sqlite");
+  const stagedFile = path.join(runtimeRoot, "staged.sqlite");
+  const db = new DatabaseSync(databaseFile);
+  let expected;
+  try {
+    assert.equal(db.prepare("SELECT payload_json FROM provider_turn_terminal_outbox").get().payload_json, "");
+    expected = db.prepare("SELECT payload_json FROM provider_turn_terminals").get().payload_json;
+    db.prepare("VACUUM INTO ?").run(stagedFile);
+  } finally {
+    db.close();
+  }
+  // This is the same sink the installer calls after its first Ready attempt fails.
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, releaseId: "old" }), /Restore the terminal outbox payloads/u);
+  await assert.rejects(rollbackRuntime({ runtimeRoot }), /Restore the terminal outbox payloads/u);
+  assert.equal(await readFile(pointerFile, "utf8"), committedPointer);
+  await assert.rejects(rewriteTerminalOutboxPayloadPage(runtimeRoot, { databaseFile, mode: "restore" }), /staged copy/u);
+  assert.equal((await rewriteTerminalOutboxPayloadPage(runtimeRoot, { databaseFile: stagedFile, mode: "restore" })).changed, 1);
+  const restored = new DatabaseSync(stagedFile, { readOnly: true });
+  try {
+    assert.equal(restored.prepare("SELECT payload_json FROM provider_turn_terminal_outbox").get().payload_json, expected);
+  } finally {
+    restored.close();
   }
 });
 

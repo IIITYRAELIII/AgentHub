@@ -190,7 +190,11 @@ terminal.
   byte-identical current duplicates in bounded pages. Unclassified legacy command
   rows retain their payload until the existing command migration resolves them.
   The reverse pass restores full payloads before a downgrade to a build that
-  predates references.
+  predates references. A release that can write references retains its
+  predecessor under guarded pointer custody before start. A retained installer
+  that only understands the legacy rollback field cannot select that target.
+  Current rollback and failed-install recovery check storage compatibility
+  before selecting a reader that predates references.
 - An exact later provider terminal may correct a previously committed Codex
   status through the same revision-CAS owner. Its new revision reprojects
   history, journal and command outcome without a second ordinary completion

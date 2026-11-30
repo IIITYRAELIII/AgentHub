@@ -16,7 +16,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 
 import { artifactVersionIdentity } from "../domain/agent-hub-version.mjs";
-import { defaultRuntimeRoot, runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
+import { configuredRuntimeDataDir, defaultRuntimeRoot, runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
 import { protectRuntimeConfig, protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
@@ -24,8 +24,8 @@ import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
-import { captureRuntimeReleaseBinding, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
-import { runtimePointerTransition, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
+import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
 
@@ -208,18 +208,20 @@ async function installPreparedRuntimeOwned({
     throw new Error("Prepared runtime must belong to the target runtime release directory");
   }
   await verifyRuntimeManifest(releaseRoot, releaseId);
-  if (await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
+  const priorPointerText = await readFile(layout.currentFile, "utf8").catch((error) => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
+  const previousPointer = JSON.parse(priorPointerText ?? "{}");
+  const supportsReferences = await releaseSupportsTerminalPayloadReferences(releaseRoot);
+  const mustGuardPrevious = supportsReferences && previousPointer.current === releaseId && Boolean(previousPointer.previous);
+  if (!mustGuardPrevious && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
     return { layout, releaseId, releaseRoot, reused: true, stableUpdateDeferred: false, blockedStableTarget: null };
   }
   await pruneReplacedStableFiles(layout);
 
     // The stable launchers select current.json.  They must therefore be fully
     // staged and installed before publishing a pointer to this release.
-    const priorPointerText = await readFile(layout.currentFile, "utf8").catch((error) => {
-      if (error?.code === "ENOENT") return null;
-      throw error;
-    });
-    const previousPointer = JSON.parse(priorPointerText ?? "{}");
     const installed = await captureRuntimeReleaseBinding(releaseRoot, releaseId);
     const transition = runtimePointerTransition({ pointer: previousPointer, installed });
     await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
@@ -227,9 +229,12 @@ async function installPreparedRuntimeOwned({
       beforeCommit: beforeStableLauncherCommit,
       commitFile: commitStableFile,
     });
-    const pointer = transition.pointer;
+    const pointer = supportsReferences ? guardRuntimePreviousRelease(transition.pointer) : transition.pointer;
     try {
       await beforePointerCommit?.({ layout, releaseId, releaseRoot, pointer });
+      if (previousPointer.current !== releaseId && !supportsReferences) {
+        await assertRuntimeRollbackDataCompatible(runtimeRoot);
+      }
       await lease.assertOwned();
       await writePointer(layout.currentFile, pointer);
       await protectPointer(layout.currentFile);
@@ -408,33 +413,49 @@ export async function rollbackRuntime({ runtimeRoot = defaultRuntimeRoot() } = {
 async function rollbackRuntimeOwned(runtimeRoot, lease) {
   const layout = runtimeLayout(runtimeRoot);
   const pointer = JSON.parse(await readFile(layout.currentFile, "utf8"));
-  if (!pointer.previous) throw new Error("No previous runtime release is available");
-  const releaseRoot = runtimeReleaseDirectory(runtimeRoot, pointer.previous);
+  const previous = runtimePreviousRelease(pointer);
+  if (!previous) throw new Error("No previous runtime release is available");
+  const releaseRoot = runtimeReleaseDirectory(runtimeRoot, previous);
   await access(releaseRoot);
-  await assertRuntimeRollbackDataCompatible(runtimeRoot, releaseRoot);
+  const supportsReferences = await releaseSupportsTerminalPayloadReferences(releaseRoot);
+  if (!supportsReferences) await assertRuntimeRollbackDataCompatible(runtimeRoot);
+  const next = runtimeRollbackPointer({ pointer });
   await lease.assertOwned();
-  await atomicJson(layout.currentFile, runtimeRollbackPointer({ pointer }));
-  return { current: pointer.previous, previous: pointer.current };
+  await atomicJson(layout.currentFile, supportsReferences ? guardRuntimePreviousRelease(next) : next);
+  return { current: previous, previous: pointer.current };
 }
 
-export async function assertRuntimeRollbackDataCompatible(runtimeRoot, releaseRoot) {
-  const supportsReferences = root => exists(path.join(root, "src", "infrastructure", "persistence",
-    "terminal-outbox-payload-maintenance.mjs"));
-  if (await supportsReferences(releaseRoot)) return;
-  const databaseFile = path.join(runtimeLayout(runtimeRoot).dataDir, "runtime.sqlite");
-  if (!await exists(databaseFile)) return;
-  const running = await runtimeStatus({ runtimeRoot, requireProcessEvidence: true });
+export async function releaseSupportsTerminalPayloadReferences(releaseRoot) {
+  const manifest = await readRuntimeManifest(releaseRoot).then(result => result.manifest, error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  return manifest?.files?.some(entry => entry?.path?.replaceAll("\\", "/")
+    === "src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs") ?? false;
+}
+
+async function assertRuntimeRollbackDataCompatible(runtimeRoot) {
+  const dataDir = await configuredRuntimeDataDir(runtimeLayout(runtimeRoot));
+  const databaseFile = path.join(dataDir, "runtime.sqlite");
+  const databaseInfo = await stat(databaseFile).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!databaseInfo) return;
+  const running = await runtimeStatus({ runtimeRoot, requireProcessEvidence: true, dataDir });
   if (running.running && (!running.runningRelease
-    || await supportsReferences(runtimeReleaseDirectory(runtimeRoot, running.runningRelease)))) {
+    || await releaseSupportsTerminalPayloadReferences(runtimeReleaseDirectory(runtimeRoot, running.runningRelease)))) {
     throw new Error("Stop the runtime before checking rollback storage compatibility");
   }
   await assertLegacyTerminalOutboxPayloads(databaseFile);
 }
 
-export async function runtimeStatus({ runtimeRoot = defaultRuntimeRoot(), requireProcessEvidence = false } = {}) {
+export async function runtimeStatus({
+  runtimeRoot = defaultRuntimeRoot(), requireProcessEvidence = false, dataDir,
+} = {}) {
   const layout = runtimeLayout(runtimeRoot);
   const pointer = JSON.parse(await readFile(layout.currentFile, "utf8").catch(() => "{}"));
-  const lockText = await readFile(path.join(layout.dataDir, "bot.lock"), "utf8").catch((error) => {
+  const lockText = await readFile(path.join(dataDir ?? layout.dataDir, "bot.lock"), "utf8").catch((error) => {
     if (requireProcessEvidence && error.code !== "ENOENT") throw error;
     return null;
   });
@@ -448,7 +469,7 @@ export async function runtimeStatus({ runtimeRoot = defaultRuntimeRoot(), requir
   return {
     root: layout.root,
     current: pointer.current ?? null,
-    previous: pointer.previous ?? null,
+    previous: runtimePreviousRelease(pointer),
     configured: await exists(layout.configFile),
     active: await exists(layout.activationFile),
     running,
