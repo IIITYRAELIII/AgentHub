@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
 import { listLocalBranches } from "../../src/runtime/local-window-branches.mjs";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { LocalWindowControl, observeLocalRuntime } from "../../src/runtime/local-window-control.mjs";
 
 const root = () => mkdtemp(path.join(os.tmpdir(), "local-window-"));
@@ -126,12 +127,128 @@ test("branch selection is grounded in a connected Git checkout and shows exact l
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base");
   const head = git("rev-parse", "HEAD");
   git("branch", "feature");
+  git("branch", "dev");
+  git("branch", "HUB-12");
+  git("update-ref", "refs/remotes/origin/main", head);
   git("update-ref", "refs/remotes/origin/other", head);
   git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/other");
+  const upstream = path.join(runtimeRoot, "upstream");
+  git("clone", "--no-local", repo, upstream);
+  const gitAt = (repository, ...args) => execFileSync("git", ["-C", repository, ...args], { encoding: "utf8" }).trim();
+  gitAt(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "remote");
+  const remoteHead = gitAt(upstream, "rev-parse", "HEAD");
+  git("remote", "add", "origin", upstream);
+  const key = taskRepositoryKey(repo);
+  const slot = path.join(runtimeRoot, "data", "release-repositories", key);
+  const releaseRoot = path.join(slot, "repository");
+  await mkdir(slot, { recursive: true });
+  git("clone", "--no-local", upstream, releaseRoot);
+  gitAt(releaseRoot, "branch", "PreRelease");
+  const releaseGitCommonDir = path.join(releaseRoot, ".git");
+  await writeFile(path.join(releaseGitCommonDir, "agent-hub-release-clone.json"), JSON.stringify({
+    kind: "agent-hub-owned-release-clone", schemaVersion: 1, primaryRoot: repo,
+    primaryGitCommonDir: path.join(repo, ".git"), releaseRoot, releaseGitCommonDir,
+  }));
+  const checkpoint = path.join(slot, "checkpoint.json");
+  const previous = JSON.stringify({ phase: "prepared", preReleaseHead: head });
+  await writeFile(checkpoint, previous);
   await writeFile(path.join(runtimeRoot, "config.json"), JSON.stringify({ projectRoot: repo }));
   const branches = await listLocalBranches(runtimeRoot);
   assert.deepEqual(branches.map(item => [item.ref, item.commit]),
-    [["refs/heads/feature", head], ["refs/heads/main", head], ["refs/remotes/origin/other", head]]);
+    [["refs/remotes/origin/main", remoteHead], ["refs/heads/main", head], ["refs/heads/PreRelease", remoteHead],
+      ["refs/heads/dev", head], ["refs/heads/HUB-12", head], ["refs/heads/feature", head], ["refs/remotes/origin/other", head]]);
+  assert.equal(branches[2].kind, "manual-pre-release");
+  assert.equal(await readFile(checkpoint, "utf8"), previous);
+  assert.equal(git("rev-parse", "refs/remotes/origin/main"), head);
   assert.equal(git("symbolic-ref", "HEAD"), "refs/heads/main");
   assert.equal((await readFile(path.join(repo, ".git", "HEAD"), "utf8")).trim(), "ref: refs/heads/main");
+});
+
+test("Stop retries the original retirement receipt without launching or installing", async (t) => {
+  const runtimeRoot = await root();
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const id = "46ece8b2-0fc7-49be-95a5-21bbb781da2f";
+  const commit = "b".repeat(40), token = "47656b37-d2d5-47bc-be13-d0ce308f4e3e";
+  let state = { state: "running", release: "current", commit, pid: 87, instanceToken: token };
+  const commands = [];
+  const control = new LocalWindowControl({ runtimeRoot, observe: async () => state,
+    runHost: async (...args) => {
+      commands.push(args);
+      if (args[0] === "--local-window-retire") {
+        await writeFile(path.join(runtimeRoot, "data", "local-window", id + ".retire"), "{}");
+        state = { state: "stopped", release: "current", commit };
+        throw new Error("Lost retirement reply");
+      }
+    },
+    install: () => assert.fail("Stop must not install"),
+  });
+  assert.equal((await control.request({ action: "stop-now", id })).operation.phase, "unknown");
+  assert.equal((await control.request({ action: "reconcile", id })).operation.phase, "stopped");
+  assert.equal((await control.request({ action: "stop-now", id })).operation.phase, "stopped");
+  assert.deepEqual(commands.map(args => args[0]), ["--local-window-retire", "--local-window-retirement-status"]);
+});
+
+test("a fresh command can reconcile a superseded original only through native custody", async (t) => {
+  const runtimeRoot = await root();
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const id = "002e9d72-50a2-425a-9723-cedb6eae2990", next = "01849c2b-8743-46f6-8c29-64cc0b5ffd11";
+  const original = { id, action: "launch-branch", phase: "unknown", release: "original", commit: "a".repeat(40) };
+  const directory = path.join(runtimeRoot, "data", "local-window");
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, "current.json"), JSON.stringify(original));
+  await writeFile(path.join(directory, id + ".json"), JSON.stringify(original));
+  await writeFile(path.join(directory, id + ".launched"), "73");
+  const token = "47656b37-d2d5-47bc-be13-d0ce308f4e3e";
+  let state = { state: "ready", release: "new", commit: "b".repeat(40), pid: 87, instanceToken: token };
+  let confirmed = false;
+  const commands = [];
+  const control = new LocalWindowControl({ runtimeRoot, observe: async () => state,
+    runHost: async (...args) => {
+      commands.push(args);
+      if (args[0] === "--local-window-superseded" && !confirmed) throw new Error("Old Job still live");
+      if (args[0] === "--local-window-retire") state = { state: "stopped", release: "new", commit: state.commit };
+    },
+  });
+  await assert.rejects(control.request({ action: "stop-now", id: next }), /предыдущей/u);
+  assert.deepEqual(JSON.parse(await readFile(path.join(directory, id + ".json"))), original);
+  confirmed = true;
+  assert.equal((await control.request({ action: "stop-now", id: next })).operation.phase, "stopped");
+  assert.equal(JSON.parse(await readFile(path.join(directory, id + ".json"))).phase, "superseded");
+  assert.deepEqual(commands, [
+    ["--local-window-superseded", id, "original", "87", token],
+    ["--local-window-superseded", id, "original", "87", token],
+    ["--local-window-retire", next, "new", "87", token],
+  ]);
+});
+
+test("replacing a still-running original joins its native retirement before launching again", async (t) => {
+  const runtimeRoot = await root();
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const id = "002e9d72-50a2-425a-9723-cedb6eae2990", next = "01849c2b-8743-46f6-8c29-64cc0b5ffd11";
+  const commit = "b".repeat(40), token = "47656b37-d2d5-47bc-be13-d0ce308f4e3e";
+  const original = { id, action: "launch-branch", phase: "unknown", release: "current", commit };
+  const directory = path.join(runtimeRoot, "data", "local-window");
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, "current.json"), JSON.stringify(original));
+  await writeFile(path.join(directory, id + ".json"), JSON.stringify(original));
+  await writeFile(path.join(directory, id + ".launched"), "73");
+  let state = { state: "running", release: "current", commit, pid: 87, instanceToken: token, launch: id };
+  const commands = [];
+  const control = new LocalWindowControl({ runtimeRoot, observe: async () => state,
+    runHost: async (action, operation) => {
+      commands.push(action);
+      if (action === "--local-window-retire-launch") {
+        assert.equal(operation, id);
+        state = { state: "stopped", release: "current", commit };
+      }
+      if (action === "--local-window-launch") {
+        assert.equal(operation, next);
+        assert.equal(JSON.parse(await readFile(path.join(directory, id + ".json"))).phase, "interrupted");
+        await writeFile(path.join(directory, next + ".launched"), "83");
+        state = { state: "ready", release: "current", commit, pid: 90, instanceToken: token, launch: next };
+      }
+    },
+  });
+  assert.equal((await control.request({ action: "restart-now", id: next })).operation.phase, "ready");
+  assert.deepEqual(commands, ["--local-window-retire-launch", "--local-window-launch", "--local-window-parent"]);
 });

@@ -214,8 +214,11 @@ async function installPreparedRuntimeOwned({
   await verifyRuntimeManifest(releaseRoot, releaseId);
   const targetManifest = (await readRuntimeManifest(releaseRoot)).manifest;
   const currentPointer = await readRuntimePointer(runtimeRoot);
-  const installLocalWindow = process.platform === "win32" && !currentPointer.localWindowRelease
-    && targetManifest.files.some(file => file.path === "src/composition/local-window-control-stdio.mjs");
+  const installLocalWindow = process.platform === "win32" && (
+    !currentPointer.localWindowRelease && targetManifest.files.some(file => file.path === "src/composition/local-window-control-stdio.mjs")
+    || currentPointer.localWindowRelease !== releaseId && !releaseId.startsWith("local-branch-")
+      && targetManifest.files.some(file => file.path === "src/composition/local-window-web/panel-server.mjs")
+  );
   if (!installLocalWindow && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
     return { layout, releaseId, releaseRoot, reused: true, stableUpdateDeferred: false, blockedStableTarget: null };
   }

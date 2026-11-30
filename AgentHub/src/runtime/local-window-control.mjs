@@ -15,7 +15,7 @@ import { listLocalBranches, prepareLocalBranch } from "./local-window-branches.m
 
 const execute = promisify(execFile);
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
-const settled = new Set(["ready", "failed"]);
+const settled = new Set(["ready", "stopped", "failed", "superseded", "interrupted"]);
 const readJson = async file => readFile(file, "utf8").then(JSON.parse, error => {
   if (error.code === "ENOENT") return null;
   throw error;
@@ -97,44 +97,83 @@ export class LocalWindowControl {
       .then(() => true, () => false);
   }
 
+  async reconcileOriginal(original, current, { replace = false } = {}) {
+    if (settled.has(original.phase)) return original;
+    const { id, release } = original;
+    const interrupted = () => ({ ...original, phase: "interrupted", error: "Previous launch was stopped before the next command." });
+    if (await readJson(path.join(this.directory, id + ".launch-retire"))) {
+      return this.runHost("--local-window-launch-retirement-status", id, release).then(interrupted, () => original);
+    }
+    if (original.action === "stop-now" || original.phase === "stopping" || original.retirementPending) {
+      const retirementRelease = original.retirementRelease ?? release;
+      const result = await this.runHost("--local-window-retirement-status", id, retirementRelease)
+        .then(() => "retired", error => error.code === 2 ? "canceled" : "unknown");
+      if (result === "retired") return { ...original, phase: original.action === "stop-now" ? "stopped" : "failed",
+        error: original.action === "stop-now" ? null : "Hub stopped before a replacement was launched." };
+      if (result === "canceled") return { ...original, phase: "failed", error: "Hub retirement was never admitted." };
+      return original;
+    }
+    const host = await this.hostPid(id);
+    if (await this.ownsReady(current, original, host)) return { ...original, phase: "ready", error: null };
+    if (!host && !await this.confirmedLaunchRefusal(original)) {
+      await this.runHost("--local-window-cancel-unstarted", id, release).catch(() => {});
+    }
+    const refusal = await this.confirmedLaunchRefusal(original);
+    if (refusal) return { ...original, phase: "failed", error: refusal };
+    if (host && !this.isAlive(host) && current.state === "stopped") {
+      return { ...original, phase: "failed", error: "Выбранная сборка завершилась до Ready" };
+    }
+    if (host && current.state === "ready" && current.launch !== id &&
+        await this.runHost("--local-window-superseded", id, release, String(current.pid), current.instanceToken)
+          .then(() => true, () => false)) {
+      return { ...original, phase: "superseded", error: "A different Hub instance reached Ready after this launch." };
+    }
+    if (replace && host && current.pid && current.release === release && current.commit === original.commit
+        && (!current.launch || current.launch === id)) {
+      return this.runHost("--local-window-retire-launch", id, release, String(current.pid), current.instanceToken)
+        .then(interrupted, () => original);
+    }
+    return original;
+  }
+
   async request({ action, id, branch = null }, onProgress = () => {}) {
     if (action === "status") return this.status();
     if (action === "branches") return { branches: await this.branches() };
     const reconcile = action === "reconcile";
-    if (!["restart-now", "launch-branch", "reconcile"].includes(action) || !idPattern.test(id ?? "")) {
+    if (!["restart-now", "stop-now", "launch-branch", "reconcile"].includes(action) || !idPattern.test(id ?? "")) {
       throw new Error("Некорректная локальная команда");
     }
     const key = createHash("sha256").update(JSON.stringify([action, branch])).digest("hex");
     const receipt = path.join(this.directory, id + ".json");
     await mkdir(this.directory, { recursive: true });
     return withInterprocessLocks([path.join(this.directory, "dispatch")], async () => {
+      const latest = path.join(this.directory, "current.json");
+      const reconcileAndSave = async (item, current, options) => {
+        const outcome = await this.reconcileOriginal(item, current, options);
+        if (outcome !== item) {
+          await writeTextAtomic(path.join(this.directory, item.id + ".json"), JSON.stringify(outcome));
+          if ((await readJson(latest))?.id === item.id) await writeTextAtomic(latest, JSON.stringify(outcome));
+        }
+        return outcome;
+      };
       let original = await readJson(receipt);
       if (original) {
         if (!reconcile && original.key !== key) throw new Error("Изменились параметры исходной команды");
         const current = await this.observe();
-        if (!settled.has(original.phase)) {
-          const host = await this.hostPid(id);
-          // Ask native custody to fence an original which never acquired its
-          // launch permit, rather than inferring a refusal from missing files.
-          if (!host && reconcile && !await this.confirmedLaunchRefusal(original))
-            await this.runHost("--local-window-cancel-unstarted", id, original.release).catch(() => {});
-          const refusal = await this.confirmedLaunchRefusal(original);
-          if (await this.ownsReady(current, original, host)) original = { ...original, phase: "ready", error: null };
-          else if (refusal) original = { ...original, phase: "failed", error: refusal };
-          else if (host && !this.isAlive(host) && current.state === "stopped") {
-            original = { ...original, phase: "failed", error: "Выбранная сборка завершилась до Ready" };
-          }
-          await writeTextAtomic(receipt, JSON.stringify(original));
-          const latest = path.join(this.directory, "current.json");
-          if ((await readJson(latest))?.id === id) await writeTextAtomic(latest, JSON.stringify(original));
-        }
+        if (reconcile) original = await reconcileAndSave(original, current);
         return { ...current, operation: original };
       }
       if (reconcile) throw new Error("Исходная команда не найдена");
-      const before = await this.observe();
+      let before = await this.observe();
       if (!before.release || before.state === "unknown") throw new Error("Точный экземпляр Hub не подтверждён");
-      const pending = await readJson(path.join(this.directory, "current.json"));
-      if (pending && !settled.has(pending.phase)) throw new Error("Уточни исход предыдущей команды");
+      const pending = await readJson(latest);
+      if (pending && !settled.has(pending.phase)) {
+        if (!settled.has((await reconcileAndSave(pending, before, { replace: true })).phase)) {
+          throw new Error("Уточни исход предыдущей команды");
+        }
+        before = await this.observe();
+        if (!before.release || before.state === "unknown") throw new Error("Точный экземпляр Hub не подтверждён");
+      }
       original = { id, key, action, phase: "checking", release: before.release, commit: before.commit, error: null };
       const started = performance.now();
       const update = async (phase, fields = {}) => {
@@ -158,9 +197,13 @@ export class LocalWindowControl {
         if (fresh.release !== before.release || fresh.instanceToken !== before.instanceToken) {
           throw new Error("Во время подготовки изменился исходный экземпляр Hub");
         }
-        if (fresh.pid) {
-          await update("stopping");
-          await this.runHost("--local-window-retire", id, fresh.release, String(fresh.pid), fresh.instanceToken);
+        if (fresh.pid || action === "stop-now") {
+          await update("stopping", { retirementRelease: fresh.release });
+          await this.runHost("--local-window-retire", id, fresh.release, String(fresh.pid ?? 0), fresh.instanceToken ?? "");
+        }
+        if (action === "stop-now") {
+          await update("stopped");
+          return { ...await this.observe(), operation: original };
         }
         if (original.release !== before.release) {
           await update("installing");
@@ -186,7 +229,10 @@ export class LocalWindowControl {
         throw new Error("Готовность запущенной сборки ещё не подтверждена");
       } catch (error) {
         const refusal = possibleLaunch && await this.confirmedLaunchRefusal(original);
-        await update(possibleLaunch && !refusal ? "unknown" : "failed", { error: refusal || error.message });
+        const retirementPending = original.phase === "stopping"
+          && await readJson(path.join(this.directory, id + ".retire")).catch(() => true);
+        await update((possibleLaunch && !refusal) || retirementPending ? "unknown" : "failed",
+          { error: refusal || error.message, ...(retirementPending ? { retirementPending: true } : {}) });
         return { ...await this.observe().catch(() => ({ state: "unknown" })), operation: original };
       }
     });

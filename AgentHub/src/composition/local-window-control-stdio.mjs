@@ -24,15 +24,15 @@ public static class HubPanelPresentation {
 '@
 [Windows.Forms.Application]::EnableVisualStyles()
 $window = [Windows.Forms.Form]::new()
-$window.Text = 'Agent Hub — аварийная панель'
-$window.ClientSize = [Drawing.Size]::new(700,310)
-$window.MinimumSize = [Drawing.Size]::new(716,349)
+$window.Text = 'Agent Hub — Emergency Panel'
+$window.ClientSize = [Drawing.Size]::new(700,356)
+$window.MinimumSize = [Drawing.Size]::new(716,395)
 $window.StartPosition = 'CenterScreen'
 $window.Font = [Drawing.Font]::new('Segoe UI',10)
 $summary = [Windows.Forms.Label]::new()
 $summary.Name = 'runtime-status'
 $summary.SetBounds(20,18,660,102)
-$summary.Text = 'Читаем состояние установленного Hub…'
+$summary.Text = 'Checking Agent Hub…'
 $window.Controls.Add($summary)
 $list = [Windows.Forms.ComboBox]::new()
 $list.Name = 'branch'
@@ -44,22 +44,23 @@ $selected.SetBounds(20,162,660,35)
 $window.Controls.Add($selected)
 $buttons = @()
 foreach ($definition in @(
-  @('restart-now','Перезапустить сейчас',20,200),
-  @('launch-branch','Запустить ветку',230,155),
-  @('branches','Обновить ветки',395,142),
-  @('reconcile','Уточнить исход',547,133)
+  @('restart-now','Restart Now',20,155,208),
+  @('launch-branch','Launch Branch',185,155,208),
+  @('branches','Refresh Branches',350,155,208),
+  @('reconcile','Check Result',515,165,208),
+  @('stop-now','Stop Hub',20,155,254)
 )) {
   $button = [Windows.Forms.Button]::new()
   $button.Name = $definition[0]
   $button.Text = $definition[1]
-  $button.SetBounds([int]$definition[2],208,[int]$definition[3],38)
+  $button.SetBounds([int]$definition[2],[int]$definition[4],[int]$definition[3],38)
   $button.Enabled = $false
   $window.Controls.Add($button)
   $buttons += $button
 }
 $detail = [Windows.Forms.Label]::new()
-$detail.SetBounds(20,258,660,45)
-$detail.Text = 'Немедленный перезапуск прерывает активные ходы.'
+$detail.SetBounds(20,303,660,45)
+$detail.Text = 'Restarting or stopping Hub interrupts active turns.'
 $window.Controls.Add($detail)
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.FileName = $env:AGENT_HUB_LOCAL_WINDOW_NODE
@@ -80,16 +81,17 @@ $script:state = 'unknown'
 $script:release = ''
 $script:refreshAt = [DateTime]::UtcNow
 function Set-Buttons {
-  $unsettled = $script:operation -and $script:operation.phase -notin @('ready','failed')
-  $buttons[0].Enabled = !$script:pending -and !$unsettled -and $script:state -ne 'unknown' -and $script:release
+  $unsettled = $script:operation -and $script:operation.phase -notin @('ready','stopped','failed','superseded','interrupted')
+  $buttons[0].Enabled = !$script:pending -and (!$unsettled -or $script:state -in @('ready','running')) -and $script:state -ne 'unknown' -and $script:release
   $buttons[1].Enabled = $buttons[0].Enabled -and $list.SelectedIndex -ge 0
   $buttons[2].Enabled = !$script:pending
   $buttons[3].Enabled = !$script:pending -and $unsettled
+  $buttons[4].Enabled = $buttons[0].Enabled -and $script:state -ne 'stopped'
 }
 function Send-Request([string]$action) {
   if ($script:pending) { return }
   $request = @{action=$action}
-  if ($action -in @('restart-now','launch-branch')) { $request.id = [guid]::NewGuid().ToString('D') }
+  if ($action -in @('restart-now','stop-now','launch-branch')) { $request.id = [guid]::NewGuid().ToString('D') }
   if ($action -eq 'reconcile') { $request.id = $script:operation.id }
   if ($action -eq 'launch-branch') {
     if ($list.SelectedIndex -lt 0) { return }
@@ -99,11 +101,11 @@ function Send-Request([string]$action) {
     $writer.WriteLine((ConvertTo-Json $request -Depth 5 -Compress))
     $script:pending = $true
     Set-Buttons
-  } catch { $summary.Text = 'Связь с локальной панелью потеряна. Открой окно ещё раз.' }
+  } catch { $summary.Text = 'Connection lost. Reopen Emergency Panel.' }
 }
 foreach ($button in $buttons) { $button.Add_Click({param($sender,$event) Send-Request $sender.Name}) }
 $list.Add_SelectedIndexChanged({
-  $selected.Text = if ($list.SelectedIndex -ge 0) {'Коммит: ' + $script:branches[$list.SelectedIndex].commit} else {''}
+  $selected.Text = if ($list.SelectedIndex -ge 0) {'Commit: ' + $script:branches[$list.SelectedIndex].commit} else {''}
   Set-Buttons
 })
 $timer = [Windows.Forms.Timer]::new()
@@ -112,7 +114,7 @@ $timer.Add_Tick({
   if ($script:reading.IsCompleted) {
     try {
       $line = $script:reading.GetAwaiter().GetResult()
-      if ($null -eq $line) { throw 'Локальный процесс панели завершился' }
+      if ($null -eq $line) { throw 'Emergency Panel controller exited' }
       $script:reading = $controller.StandardOutput.ReadLineAsync()
       $answer = ConvertFrom-Json $line
       if ($answer.final) { $script:pending = $false; $script:refreshAt = [DateTime]::UtcNow.AddSeconds(3) }
@@ -121,38 +123,41 @@ $timer.Add_Tick({
         $script:state = $answer.state
         $script:release = $answer.release
         $label = switch ($answer.state) {
-          ready {'Hub готов'}
-          running {'Процесс Hub работает, Ready не подтверждён'}
-          stopped {'Hub остановлен'}
-          default {'Состояние процесса Hub неизвестно'}
+          ready {'Hub is ready'}
+          running {'Hub is running. Readiness is pending.'}
+          stopped {'Hub is stopped'}
+          default {'Hub status is unknown'}
         }
         $summary.Text = $label + [Environment]::NewLine + $answer.release + [Environment]::NewLine + $answer.commit
       }
       if ($answer.PSObject.Properties['branches']) {
         $script:branches = @($answer.branches)
         $list.Items.Clear()
-        foreach ($branch in $script:branches) { [void]$list.Items.Add($branch.ref + '  ·  ' + $branch.repository) }
+        foreach ($branch in $script:branches) { [void]$list.Items.Add($branch.ref -replace '^refs/(heads|remotes)/','') }
         if ($list.Items.Count) { $list.SelectedIndex = 0 }
       }
       if ($answer.operation) {
         $script:operation = $answer.operation
         $phase = switch ($answer.operation.phase) {
-          checking {'Проверяем установленную сборку'}
-          building {'Готовим и собираем выбранную ветку'}
-          prepared {'Сборка проверена'}
-          stopping {'Завершаем старый процесс Hub'}
-          installing {'Устанавливаем выбранную сборку'}
-          starting {'Запускаем Hub и проверяем Ready'}
-          ready {'Готовность подтверждена'}
-          unknown {'Исход пока не подтверждён'}
-          failed {'Ошибка'}
+          checking {'Checking build'}
+          building {'Building branch'}
+          prepared {'Build verified'}
+          stopping {'Stopping Hub'}
+          installing {'Installing build'}
+          starting {'Starting Hub'}
+          ready {'Hub is ready'}
+          stopped {'Hub is stopped'}
+          unknown {'Result pending'}
+          superseded {'Another Hub instance reached Ready'}
+          interrupted {'Previous launch stopped'}
+          failed {'Failed'}
         }
         $detail.Text = $phase + '  ' + $answer.operation.error
       }
       Set-Buttons
     } catch {
       $timer.Stop()
-      $summary.Text = 'Локальный канал завершился. Открой панель ещё раз.'
+      $summary.Text = 'Controller disconnected. Reopen Emergency Panel.'
       foreach ($button in $buttons) { $button.Enabled = $false }
     }
   } elseif (!$script:pending -and $script:refreshAt -le [DateTime]::UtcNow) { Send-Request 'status' }
