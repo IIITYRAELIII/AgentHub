@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { RUNTIME_HOST_SOURCE_INPUTS } from "../process/runtime-host-source-identity.mjs";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { agentHubReleaseSequence, readAgentHubVersion } from "./agent-hub-package.mjs";
 import { relativeModuleSpecifiers } from "./module-import-specifiers.mjs";
 import { manifestVersionIdentity } from "../../domain/agent-hub-version.mjs";
+import { runtimeManifestMatchesPackage } from "../../domain/runtime-package-identity.mjs";
 
 export const LOCK_PUBLISHER_RUNTIME_ASSET = "src/infrastructure/process/release-lock-publisher.cs";
 export const NATIVE_CAPTURE_RUNTIME_ASSET = "src/infrastructure/filesystem/sealed-native-capture.cs";
@@ -149,4 +150,17 @@ export async function verifyRuntimeManifest(releaseRoot, releaseId) {
       throw new Error(`Agent Hub runtime file hash mismatch: ${relative}`);
     }
   }
+}
+
+export async function verifyExistingRuntimePackage(releaseRoot, releaseId, candidate) {
+  const info = await lstat(releaseRoot).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!info) return false;
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Unsafe runtime release directory");
+  const installed = await readFile(path.join(releaseRoot, "runtime-manifest.json"));
+  if (!runtimeManifestMatchesPackage(installed, candidate)) throw new Error("Release ID already exists with different bytes");
+  await verifyRuntimeManifest(releaseRoot, releaseId);
+  return true;
 }

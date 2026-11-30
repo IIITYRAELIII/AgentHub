@@ -77,18 +77,6 @@ export function manifestVersionIdentity(manifest) {
   return identity;
 }
 
-export function assertAgentHubUpgrade(previous, next, { sameArtifact = false } = {}) {
-  const b = manifestVersionIdentity(next);
-  if (!previous) return b;
-  const a = manifestVersionIdentity(previous);
-  if (sameArtifact) return b;
-  if (b.versionScheme !== SEMVER_BUILD_SCHEME
-      || (a.versionScheme === "legacy-calendar" && semanticVersion(b.publicVersion).core[0] < 2)
-      || (a.versionScheme === SEMVER_BUILD_SCHEME && compareSemanticVersions(b.publicVersion, a.publicVersion) < 0)
-      || b.buildNumber <= a.buildNumber) throw new Error("Version/build downgrade or reuse refused");
-  return b;
-}
-
 export function displayArtifactVersion(value) {
   try {
     const identity = artifactVersionIdentity(value);

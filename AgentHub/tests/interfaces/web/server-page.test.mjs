@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,7 @@ test("version status presents public SemVer and the real allocated build separat
   assert.equal(snapshot.process.versionLabel, "2.0.0 · сборка 30000001");
   assert.equal(snapshot.process.releaseId, "independent-runtime-id");
 });
-import { AGENT_HUB_VERSION } from "../../../src/infrastructure/filesystem/agent-hub-package.mjs";
+import { AGENT_HUB_VERSION, readAgentHubLaunchBranch } from "../../../src/infrastructure/filesystem/agent-hub-package.mjs";
 import {
   agentHubAutostartShortcut,
   readAgentHubAutostart,
@@ -20,6 +21,29 @@ import {
   setAgentHubAutostart,
   updateRootAgents,
 } from "../../../src/interfaces/web/server-page.mjs";
+
+test("the server version carries the exact manifest-declared branch and build", () => {
+  const releaseId = "installed-fixture";
+  const packageFile = path.resolve("fixture/package.json");
+  const commit = "a".repeat(40);
+  const file = "assets/local-window/launch-source.json";
+  let bytes = Buffer.from(JSON.stringify({ schema: 1, commit, launchBranch: "Dev" }));
+  const manifest = { releaseId, publicationRevision: commit, files: [
+    { path: file, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") },
+  ] };
+  const readFileImpl = name => path.basename(name) === "runtime-manifest.json" ? JSON.stringify(manifest) : bytes;
+  const options = { releaseId, packageFile, readFileImpl };
+  const runtime = () => serverPageSnapshot({ version: "2.1.7+build.29934376", releaseId,
+    launchBranch: readAgentHubLaunchBranch(options) }).runtimeVersion;
+  assert.deepEqual(runtime(), { version: "2.1.7", buildNumber: 29934376, launchBranch: "Dev" });
+  manifest.publicationRevision = "b".repeat(40);
+  assert.equal(runtime().launchBranch, null);
+  manifest.publicationRevision = commit;
+  bytes = Buffer.from(JSON.stringify({ schema: 1, commit, launchBranch: "Main" }));
+  assert.equal(runtime().launchBranch, null);
+  manifest.files = [];
+  assert.equal(runtime().launchBranch, null);
+});
 
 test("Agent Hub autostart uses only its own Windows Startup shortcut", () => {
   assert.equal(agentHubAutostartShortcut({ environment: { APPDATA: "C:/AppData" } }),

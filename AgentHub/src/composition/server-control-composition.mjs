@@ -1,3 +1,4 @@
+import { readAgentHubLaunchBranch } from "../infrastructure/filesystem/agent-hub-package.mjs";
 import {
   defaultAutostartInstallScript,
   ServerControlController,
@@ -24,6 +25,7 @@ export function createServerControlComposition({
     startedAt: serverStartedAt,
     instanceId: serverInstanceId,
     releaseId: serverReleaseId,
+    launchBranch: readAgentHubLaunchBranch({ releaseId: serverReleaseId }),
     shortcutPath,
     installScriptPath: defaultAutostartInstallScript(agentHubRoot),
     activeCount: activeRunCount,

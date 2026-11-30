@@ -21,6 +21,7 @@ export class ServerControlController {
     startedAt,
     instanceId,
     releaseId,
+    launchBranch = null,
     shortcutPath,
     installScriptPath,
     processId = process.pid,
@@ -46,6 +47,7 @@ export class ServerControlController {
     this.startedAt = startedAt;
     this.instanceId = instanceId;
     this.releaseId = releaseId;
+    this.launchBranch = launchBranch;
     this.shortcutPath = shortcutPath;
     this.installScriptPath = installScriptPath;
     this.processId = processId;
@@ -106,6 +108,7 @@ export class ServerControlController {
       startedAt: this.startedAt,
       instanceId: this.instanceId,
       releaseId: this.releaseId,
+      launchBranch: this.launchBranch,
       activeCount,
       restart: restart ?? this.restartState(),
       autostart: this.#settings.autostart,

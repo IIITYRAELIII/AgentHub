@@ -107,7 +107,7 @@ test('real controlled Host escapes the old Job, joins its relay and retains whol
     }));
     if (mode === 'acceptance-unowned' || mode === 'acceptance-closed') {
       assert.equal(outcome.launches, 1);
-      assert.ok(outcome.error);
+      assert.match(outcome.error, /refused before Resume/u);
       assert.equal(nodeIdentity, null, 'unowned or closed acceptance cannot admit a new Node');
       assert.match(failure, mode === 'acceptance-closed' ? /Release acceptance is closed/
         : /no exact live acceptance cohort owner/);

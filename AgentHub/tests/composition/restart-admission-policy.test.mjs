@@ -78,6 +78,28 @@ test("pending restart with a long foreign run permits ordinary intake and queued
   assert.equal(f.runs.get("foreign").status, "running");
 });
 
+test("explicit Desktop restart cuts over with an active turn and retains later input", async () => {
+  const f = fixture();
+  f.host.setRestartRequest({ ...f.host.restartRequest, metadata: { manualCutover: true } });
+  const active = { ...target, id: "active", status: "finishing" };
+  f.runs.set("active", active);
+  assert.equal((await f.wiring.performRestart()).status, "waiting-for-work");
+  active.status = "running";
+  const closed = gate(); const drain = gate();
+  f.controller.resources.close = async () => { closed.release(); await drain.promise; return { ok: true }; };
+  const restart = f.wiring.performRestart();
+  try {
+    assert.equal(f.host.stopping, true);
+    await closed.promise;
+    assert.equal(f.runs.get("active").status, "running");
+    const receipt = await f.coordinator.acceptClientInput({ input: "held input", target, clientUserMessageId: "held" });
+    assert.equal(receipt.reason, "runtime-restart");
+    assert.equal(receipt.providerAccepted, false);
+  } finally { drain.release(); }
+  assert.equal((await restart).status, "replaced");
+  assert.deepEqual(f.events, ["replacement"]);
+});
+
 test("pending restart permits exact steering without another turn", async () => {
   const f = fixture();
   f.runs.set("active", { ...target, id: "active", turnId: "original-turn", status: "running", executionOwner: "hub" });

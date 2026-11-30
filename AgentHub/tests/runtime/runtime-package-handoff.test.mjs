@@ -47,22 +47,21 @@ async function versionedFixture(t, phase = "package-writers-closed") {
   return f;
 }
 
-test("actual 506/public213 build ordering refuses in controller preflight before stopping", async t => {
+test("a verified lower-build package reaches the stopping fence", async t => {
   const f = await versionedFixture(t, "running");
-  let stops = 0, failure;
+  let stops = 0;
   const composition = createRuntimeRestartComposition({
     getRestartRequest: () => f.store.getReadonly(f.binding.operationId), setRestartRequest: noop,
     updateOffset: () => 99, hasBlockingWork: () => false, setWaiting: noop,
     beginStopping: () => { stops++; return false; },
     isStopping: () => false, setStopping: noop, saveState: noop, updateRestartMessage: noop,
-    failRestartOperation: async error => { failure = error; }, startRuntimeTimers: noop,
+    failRestartOperation: async error => { throw error; }, startRuntimeTimers: noop,
     stopCodexAppServerTree: noop, stopRuntimeTimers: noop,
     maintenanceOperations: f.store,
   });
   const result = await composition.runtimeRestart.perform();
-  assert.equal(result.status, "aborted");
-  assert.match(failure?.message ?? "", /Version\/build downgrade or reuse refused/u);
-  assert.equal(stops, 0);
+  assert.equal(result.status, "ignored");
+  assert.equal(stops, 1);
   assert.equal(f.store.getReadonly(f.binding.operationId).metadata.packageNative, undefined);
 });
 

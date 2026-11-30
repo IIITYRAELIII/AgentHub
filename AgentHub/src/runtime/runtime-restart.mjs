@@ -79,6 +79,7 @@ function replacementDetails(replacement) {
 
 function ownedReplacementControl(child, operationId) {
   let pending = "", bytes = 0, identity = null, terminal = "", failure = null, closed = false;
+  let refusedBeforeResume = false;
   let finish;
   const completion = new Promise(resolve => { finish = resolve; });
   child.stdout?.on("data", chunk => {
@@ -87,14 +88,19 @@ function ownedReplacementControl(child, operationId) {
     pending += chunk.toString("utf8");
     for (let index; (index = pending.indexOf("\n")) >= 0;) {
       const line = pending.slice(0, index).trim(); pending = pending.slice(index + 1);
-      if (!identity) {
+      if (!identity && !refusedBeforeResume) {
         try {
           const value = JSON.parse(line);
-          if (value.kind !== "agent-hub-owned-replacement-v1" || value.operationId !== operationId
-            || !Number.isSafeInteger(value.hostPid) || value.hostPid <= 0) throw new Error("identity");
-          identity = value;
+          if (value.operationId !== operationId) throw new Error("identity");
+          if (value.kind === "agent-hub-owned-replacement-refused-v1" && Object.keys(value).length === 2) {
+            refusedBeforeResume = true;
+          } else {
+            if (value.kind !== "agent-hub-owned-replacement-v1"
+              || !Number.isSafeInteger(value.hostPid) || value.hostPid <= 0) throw new Error("identity");
+            identity = value;
+          }
         } catch { failure = new Error("Owned replacement native identity was not confirmed"); }
-      } else if (!terminal && ["AGENT_HUB_REPLACEMENT_COMMITTED", "AGENT_HUB_REPLACEMENT_ABORTED"].includes(line)) terminal = line;
+      } else if (identity && !terminal && ["AGENT_HUB_REPLACEMENT_COMMITTED", "AGENT_HUB_REPLACEMENT_ABORTED"].includes(line)) terminal = line;
       else failure = new Error("Owned replacement returned an unexpected reply");
     }
   });
@@ -105,17 +111,19 @@ function ownedReplacementControl(child, operationId) {
   async function settle(command, expected) {
     let timer;
     try {
-      child.stdin?.end(command + "\n");
+      if (!refusedBeforeResume) child.stdin?.end(command + "\n");
       const code = await Promise.race([completion, new Promise(resolve => {
         timer = setTimeout(() => resolve(null), 12000); timer.unref?.();
       })]);
+      if (refusedBeforeResume) return code === 1 && expected === "AGENT_HUB_REPLACEMENT_ABORTED" && !pending.trim() && !failure;
       return code === 0 && terminal === expected && !failure;
     } catch { return false;
     } finally { clearTimeout(timer); }
   }
   return {
     admitted: () => identity !== null,
-    failure: () => failure ?? (closed ? new Error("Owned replacement launcher closed before handoff") : null),
+    failure: () => failure ?? (refusedBeforeResume ? new Error("Owned replacement refused before Resume")
+      : closed ? new Error("Owned replacement launcher closed before handoff") : null),
     commit: pid => settle(`AGENT_HUB_REPLACEMENT_READY ${pid}`, "AGENT_HUB_REPLACEMENT_COMMITTED"),
     abort: () => settle("AGENT_HUB_REPLACEMENT_ABORT", "AGENT_HUB_REPLACEMENT_ABORTED"),
   };
@@ -361,7 +369,7 @@ export async function launchReplacementAndWait({
       isAlive,
     });
     if (!replacementCleanup.confirmed) {
-      throw replacementFailure(`replacement bot did not acquire ${lockFile}`, replacementCleanup);
+      throw replacementFailure(lastError?.message ?? `replacement bot did not acquire ${lockFile}`, replacementCleanup);
     }
   }
   throw new Error(

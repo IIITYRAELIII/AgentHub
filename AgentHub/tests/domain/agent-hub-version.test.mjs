@@ -5,7 +5,7 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { artifactVersion, artifactVersionIdentity, assertAgentHubUpgrade, compareSemanticVersions,
+import { artifactVersion, artifactVersionIdentity, compareSemanticVersions,
   displayArtifactVersion, manifestVersionIdentity, semanticVersion } from "../../src/domain/agent-hub-version.mjs";
 import { nextRuntimeReleaseVersion, inspectAgentHubReleaseVersion, nextAgentHubPublicVersion } from "../helpers/external-release-recipe.fixture.mjs";
 
@@ -35,15 +35,11 @@ test("first installer is 2.0.0, later changes use semantic patch/minor/major", (
   assert.equal(nextAgentHubPublicVersion("2.3.9", "major"), "3.0.0");
   assert.equal(nextAgentHubPublicVersion("2.0.0-rc.1"), "2.0.0");
 });
-test("verified legacy identity migrates; semantic downgrade and build reuse refuse", () => {
+test("legacy and semantic artifact identities remain independently verifiable", () => {
   const old = { version: "2026.10.22", releaseVersion: "2026.10.22.31" };
-  assert.equal(assertAgentHubUpgrade(old, manifest("2.0.0", 32)).buildNumber, 32);
-  for (const next of [manifest("1.9.9", 33), manifest("2.0.0-rc.1", 33), manifest("2.0.0", 32)]) {
-    assert.throws(() => assertAgentHubUpgrade(manifest("2.0.0", 32), next), /downgrade|reuse/);
-  }
-  assert.doesNotThrow(() => assertAgentHubUpgrade(manifest("2.0.9", 32), manifest("2.0.10", 33)));
-  assert.throws(() => assertAgentHubUpgrade({ version: "untrusted" }, manifest("2.0.0", 33)));
-  assert.throws(() => assertAgentHubUpgrade(manifest("2.0.0", 32), old));
+  assert.equal(manifestVersionIdentity(old).buildNumber, 31);
+  assert.equal(manifestVersionIdentity(manifest("2.2.0", 29934325)).buildNumber, 29934325);
+  assert.throws(() => manifestVersionIdentity({ version: "untrusted" }));
 });
 test("artifact identities bind public version, bounded integer build and display", () => {
   const exact = manifest("2.0.0", 123);
