@@ -1754,6 +1754,9 @@ export class TaskIntegrationGitService {
     const preparationLockStarted = performance.now();
     return withInterprocessLocks([lock], async (promotionLease) => {
       const layout = await this.#layout(initial.root);
+      if (layout.shared && workspaceId !== layout.receipt.plan.workspaceId) {
+        throw new Error("Shared PreRelease belongs to another Workspace");
+      }
       recordTaskOperationTiming("preparation:candidate-lock-wait", {
         durationMs: performance.now() - preparationLockStarted,
       });

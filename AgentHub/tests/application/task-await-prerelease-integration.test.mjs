@@ -214,6 +214,9 @@ test("PreRelease can start without a clone and issues conflicts in the shared Gi
   assert.equal(migrated.phase, "succeeded");
   const shared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
   assert.equal(await git(shared.releaseRoot, "rev-parse", "--absolute-git-dir"), checkoutIdentity);
+  await assert.rejects(f.releaseGitWorkspaces.prepareCandidate({
+    projectRoot: f.primary, workspaceId: "another-workspace", planRevision: "foreign", approvedBaseCommit: main,
+  }), /belongs to another Workspace/u);
   await assert.rejects(readFile(path.join(path.dirname(path.dirname(shared.releaseRoot)), "repository", ".git")),
     { code: "ENOENT" });
   const task = await f.testedTask("Conflict", "app.txt", "from checked Task\n");
