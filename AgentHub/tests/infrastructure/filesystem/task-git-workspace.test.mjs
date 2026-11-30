@@ -496,6 +496,18 @@ test("dependent Task waits for publication at Claim or integration into dev at o
     operationId: "test-with-dev-dependency", lease,
   }, (_owner, merge) => merge()));
   assert.equal(restored.integration.integrated, true);
+  await writeFile(path.join(b.projectRoot, "b.txt"), "B retest\n", "utf8");
+  await git(b.projectRoot, "add", "b.txt");
+  await git(b.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Retest B");
+  const updatedTip = await git(b.projectRoot, "rev-parse", "HEAD");
+  const retested = await service.withTaskLock(b.taskId, lease => service.withOrdinaryTestRepository({
+    taskId: b.taskId, taskNumber: "HUB-802", projectRoot: b.projectRoot,
+    operationId: "retest-with-dev-dependency", lease,
+    expectedResultReferences: [{ projectRoot: root, branch: b.branch, resultCommit: restored.snapshot.headCommit }],
+  }, (_owner, merge) => merge()));
+  assert.equal(retested.integration.integrated, true);
+  assert.equal(retested.snapshot.headCommit, updatedTip);
+  await git(root, "merge-base", "--is-ancestor", updatedTip, "dev");
   await git(root, "update-ref", "refs/remotes/origin/main", firstA.snapshot.headCommit);
   await assert.rejects(service.prepare({ taskId: b.taskId, taskNumber: "HUB-802", projectRoot: root }), (error) => error.code === "TASK_AWAITING_DEPENDENCY_RELEASE");
   publish({ generation: "publication-A", revision: firstA.snapshot.headCommit });

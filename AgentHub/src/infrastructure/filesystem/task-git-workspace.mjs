@@ -3819,7 +3819,7 @@ export class TaskGitWorkspaceService {
     await this.#assertNoProcessTreeGuard(taskId);
     const repoRoot = this.#claimNamespace(normalizedTaskId(taskId))?.source.repositoryRoot ?? await repositoryRoot(projectRoot);
     const prepare = owner => this.prepareOwned({ taskId, taskNumber, projectRoot, lease: owner,
-      allowIntegratedDependency: ordinary });
+      allowIntegratedDependency: ordinary || Boolean(owner[ordinaryTestCutover]) });
     const capture = async (workspace, taskRoot, owner, observedHead) => {
       const headCommit = observedHead ?? await this.#runOwned(["rev-parse", "HEAD^{commit}"], { cwd: taskRoot, lease: owner });
       const diff = await this.#runOwned([
