@@ -79,8 +79,8 @@ namespace AgentHub.RuntimeHost
             public StartupInfo Startup; public IntPtr Attributes;
         }
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "CreateProcessW", SetLastError = true)]
-        private static extern bool CreateProcessExtended(string application, StringBuilder commandLine,
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "CreateProcessAsUserW", SetLastError = true)]
+        private static extern bool CreateProcessWithOwner(IntPtr token, string application, StringBuilder commandLine,
             IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags,
             IntPtr environment, string directory, ref StartupInfoEx startup, out ProcessInformation information);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -240,6 +240,11 @@ namespace AgentHub.RuntimeHost
             return CreateIndependentProcessCore(executable, arguments, directory, out parentPid, null);
         }
 
+        private sealed class SuspendedChildCleanupUnknownException : InvalidOperationException
+        {
+            public SuspendedChildCleanupUnknownException() : base("Suspended child cleanup remains unknown") { }
+        }
+
         private static ProcessInformation CreateIndependentProcessCore(string executable, string arguments,
             string directory, out uint parentPid, Action<ProcessInformation> beforeResume)
         {
@@ -248,7 +253,7 @@ namespace AgentHub.RuntimeHost
                 throw new InvalidOperationException("Interactive desktop shell is unavailable");
             IntPtr parent = OpenProcess(0x00100000 | 0x1000 | 0x80, false, parentPid);
             if (parent == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot pin desktop shell");
-            IntPtr list = IntPtr.Zero, value = IntPtr.Zero;
+            IntPtr list = IntPtr.Zero, value = IntPtr.Zero, ownerToken = IntPtr.Zero;
             bool initialized = false, resumed = false;
             ProcessInformation child = new ProcessInformation();
             try
@@ -269,16 +274,26 @@ namespace AgentHub.RuntimeHost
                 startup.Startup.Size = (uint)Marshal.SizeOf(typeof(StartupInfoEx));
                 startup.Startup.Flags = 1; startup.Startup.ShowWindow = 0; startup.Attributes = list;
                 VerifyShellParent(parent, parentPid);
-                if (!CreateProcessExtended(executable, new StringBuilder(QuoteArgument(executable) + arguments),
+                // The explicit desktop parent owns the process ancestry. Supply the
+                // requester's primary token so the shell's token cannot become the child's.
+                if (!OpenProcessToken(GetCurrentProcess(), 0x000B, out ownerToken)) // QUERY | DUPLICATE | ASSIGN_PRIMARY
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot pin RuntimeHost owner token");
+                if (!CreateProcessWithOwner(ownerToken, executable, new StringBuilder(QuoteArgument(executable) + arguments),
                     IntPtr.Zero, IntPtr.Zero, false, 0x00080000 | 0x08000000 | 0x00000200 | 4,
                     IntPtr.Zero, directory, ref startup, out child))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "Independent RuntimeHost creation failed");
                 bool childInJob;
                 if (!IsProcessInJob(child.Process, IntPtr.Zero, out childInJob) || childInJob)
                     throw new InvalidOperationException("New RuntimeHost inherited a process job before execution");
-                if (!String.Equals(ProcessSecurityContext(child.Process), ProcessSecurityContext(GetCurrentProcess()),
-                    StringComparison.Ordinal))
-                    throw new InvalidOperationException("New RuntimeHost security context differs from its requesting owner");
+                if (ProcessParentId(checked((int)child.ProcessId)) != checked((int)parentPid))
+                    throw new InvalidOperationException("New RuntimeHost has a different native parent");
+                string[] ownerContext = ProcessSecurityContext(GetCurrentProcess()).Split(';');
+                string[] childContext = ProcessSecurityContext(child.Process).Split(';');
+                string[] fields = { "user", "logon", "restricted", "groups", "privileges", "restricted-sids",
+                    "elevation-type", "elevation", "integrity", "ui-access", "app-container" };
+                for (int i = 0; i < fields.Length; i++)
+                    if (!String.Equals(ownerContext[i], childContext[i], StringComparison.Ordinal))
+                        throw new InvalidOperationException("New RuntimeHost security context differs: " + fields[i]);
                 VerifyShellParent(parent, parentPid);
                 if (beforeResume != null) beforeResume(child);
                 if (ResumeThread(child.Thread) != 1) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot resume owned RuntimeHost");
@@ -292,14 +307,19 @@ namespace AgentHub.RuntimeHost
                 {
                     // Only this exact, newly created suspended child; never a
                     // PID lookup or cleanup of an existing runtime/foreign job.
-                    cleanupUnknown = !TerminateProcess(child.Process, 1) || WaitForSingleObject(child.Process, 10000) != 0;
+                    if (WaitForSingleObject(child.Process, 0) != 0)
+                    {
+                        TerminateProcess(child.Process, 1);
+                        cleanupUnknown = WaitForSingleObject(child.Process, 10000) != 0;
+                    }
                     CloseHandle(child.Thread); CloseHandle(child.Process);
                 }
                 if (initialized) DeleteProcThreadAttributeList(list);
                 if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
                 if (value != IntPtr.Zero) Marshal.FreeHGlobal(value);
+                if (ownerToken != IntPtr.Zero) CloseHandle(ownerToken);
                 CloseHandle(parent);
-                if (cleanupUnknown) throw new InvalidOperationException("Suspended child cleanup remains unknown");
+                if (cleanupUnknown) throw new SuspendedChildCleanupUnknownException();
             }
         }
 
@@ -1269,6 +1289,7 @@ namespace AgentHub.RuntimeHost
             ProcessInformation child = new ProcessInformation();
             IntPtr job = IntPtr.Zero;
             bool committed = false;
+            bool cleanupUnknown = false;
             try
             {
                 int launcher = Process.GetCurrentProcess().Id;
@@ -1344,10 +1365,26 @@ namespace AgentHub.RuntimeHost
                     finally { if (node != IntPtr.Zero) CloseHandle(node); }
                 }
             }
+            catch (SuspendedChildCleanupUnknownException)
+            {
+                cleanupUnknown = true;
+                throw;
+            }
             finally
             {
                 try
                 {
+                    if (!committed && !cleanupUnknown && job == IntPtr.Zero && child.Process == IntPtr.Zero)
+                    {
+                        // No child ran. A suspended child, if created, was joined by its creator.
+                        bool inJob;
+                        if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob)) inJob = true;
+                        WriteLifetime(runtimeRoot, "replacement-refused-before-resume", 0, 1, inJob);
+                        Console.WriteLine(new JavaScriptSerializer().Serialize(new {
+                            kind = "agent-hub-owned-replacement-refused-v1", operationId = operation
+                        }));
+                        Console.Out.Flush();
+                    }
                     if (!committed && job != IntPtr.Zero)
                     {
                         if (!TerminateJobObject(job, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
