@@ -344,7 +344,8 @@
   const maintenanceTitles = new Map([
     ["automatic-post-turn", { preparing: "Ожидание свёртки контекста", starting: "Запуск свёртки контекста",
       running: "Свёртка контекста", measuring: "Проверка объёма контекста после свёртки" }],
-    ["automatic-post-turn-rotation", { preparing: "Ожидание ротации потока" }],
+    ["automatic-post-turn-rotation", { preparing: "Ожидание ротации потока",
+      measuring: "Проверка объёма контекста перед ротацией" }],
     ["manual-compaction", "Ручная свёртка контекста"],
     ["automatic-rotation", "Ротация потока"],
     ["manual-rotation", "Ротация потока"],

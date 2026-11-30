@@ -4269,6 +4269,8 @@ function renderStreamStatusCard(task, title, presentation) {
           "data-task-started-at": presentation.running && task?.startedAt ? task.startedAt : null,
         }),
       ]),
+      window.AgentHubStreamTabs.maintenanceStatusLabel(task)
+        ? el("span", { class: "activity-maintenance-label", text: window.AgentHubStreamTabs.maintenanceStatusLabel(task) }) : null,
       el("span", { class: "stream-tab-meta" }, [
         task?.activityUnknown
           ? el("span", { class: "task-runtime", text: presentation.statusLabel }) : null,
@@ -6236,7 +6238,8 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   renderStreamChatHeader(task);
   renderMessagePinShelf();
   for (const stop of chatStops) {
-    const preparing = contextMaintenancePreparing(task);
+    const preparing = contextMaintenancePreparing(task)
+      || (task?.maintenance?.reason === "automatic-post-turn-rotation" && task.maintenance.phase === "measuring");
     stop.hidden = !task.running && !task.canStop && !preparing;
     stop.title = preparing ? "Отменить подготовку обслуживания контекста" : "Остановить ход";
     stop.setAttribute("aria-label", stop.title);

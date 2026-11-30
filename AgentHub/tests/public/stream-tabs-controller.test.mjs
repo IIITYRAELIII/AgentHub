@@ -1462,6 +1462,7 @@ async function checkActivityRailTrace(t, protocol) {
     maintenance: { reason: "automatic-post-turn-rotation", phase: "preparing" } });
   await preparing;
   assert.match(await card("stream").getAttribute("title"), /Ожидание ротации/u);
+  assert.equal(await card("stream").getByText("Ожидание ротации потока", { exact: true }).isVisible(), true);
   assert.equal(await card("stream").getAttribute("data-running"), null);
   const settled = waitForRecord(++version);
   source.maintenance = null;
