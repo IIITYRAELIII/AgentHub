@@ -283,6 +283,30 @@ const serverState = document.querySelector("[data-server-state]");
 const serverStateNote = document.querySelector("[data-server-state-note]");
 const serverStateDot = document.querySelector("[data-server-state-dot]");
 const serverFacts = document.querySelector("[data-server-facts]");
+const localWindowAction = document.querySelector("[data-local-window-action]");
+if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) {
+  localWindowAction.hidden = false;
+  const button = localWindowAction.querySelector("button");
+  const status = localWindowAction.querySelector("[role=status]");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    status.textContent = "";
+    try {
+      await protectedLocalSessionReady;
+      const response = await fetch("/api/local-window", {
+        method: "POST",
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error("Emergency panel launch refused");
+      status.textContent = "Emergency panel launch requested.";
+    } catch {
+      status.textContent = "Could not open the panel from this session. Open AgentHub.Control.exe from the installation folder.";
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
 const serverComponents = document.querySelector("[data-server-components]");
 const serverAccounts = document.querySelector("[data-server-accounts]");
 const githubAccountPanel = document.querySelector("[data-github-account]");
