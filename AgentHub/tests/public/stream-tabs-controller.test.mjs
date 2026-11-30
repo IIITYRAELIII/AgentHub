@@ -147,7 +147,7 @@ async function openStreamTabsDomFixture(page, {
     }
     if (requestUrl.pathname === "/api/snapshot") {
       await route.fulfill({ status: 200, contentType: "application/json",
-        body: JSON.stringify(typeof snapshot === "function" ? snapshot() : snapshot ?? initialSnapshot) });
+        body: JSON.stringify(typeof snapshot === "function" ? snapshot(requestUrl) : snapshot ?? initialSnapshot) });
       return;
     }
     if (clientTrace && requestUrl.pathname === "/api/command-trace/client-events") {
@@ -1360,7 +1360,7 @@ test("activity rail separates attention from recent Streams and keeps active Oth
   assert.equal(includeTaskInActivityRail({ workspaceName: "Other" }, "recent"), false);
 });
 
-test("activity rail records snapshot causes and mounted sections through the client trace store", async (t) => {
+async function checkActivityRailTrace(t, protocol) {
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-rail-"));
@@ -1383,13 +1383,33 @@ test("activity rail records snapshot causes and mounted sections through the cli
     deferredInputs: [], settings: { provider: "codex", models: [] },
   });
   const commandIds = new Set();
+  const requests = [];
+  function pollingSnapshot(url) {
+    const result = snapshot();
+    if (protocol === 3) return result;
+    const params = url.searchParams;
+    const baseVersion = params.get("conversationsVersion");
+    const brokenBaseline = version === 3 && baseVersion === "tasks-2";
+    requests.push({ version: result.version, id: params.get("clientTraceId"),
+      protocol: params.get("snapshotProtocol"), baseVersion, brokenBaseline });
+    const { tasks, workspaces, boardTasks, messageReceipts, ...header } = result;
+    const conversations = baseVersion ? {
+      baseVersion: brokenBaseline ? "wrong-base" : baseVersion, upserts: tasks, removed: [],
+      order: tasks.map(task => [task.streamId, task.provider, task.threadId].join("\u0000")),
+    } : { reset: tasks };
+    return { ...header, apiVersion: 4, collectionDeltas: {
+      conversations: { ...conversations, version: `tasks-${version}` },
+      workspaces: { version: "w1", reset: workspaces }, boardTasks: { version: "b1", reset: boardTasks },
+      messageReceipts: { version: "r1", reset: messageReceipts }, messagePins: { version: "p1", reset: [] },
+    } };
+  }
   const waitForRecord = (number) => page.waitForResponse(response => {
     if (!response.url().endsWith("/api/command-trace/client-events")) return false;
     return response.request().postDataJSON().events.some(event =>
       event.metadata?.action === "activity-rail-card" && event.metadata.snapshotVersion === `rail-${number}`);
   });
   const initial = waitForRecord(1);
-  await openStreamTabsDomFixture(page, { includeHubClient: true, snapshot,
+  await openStreamTabsDomFixture(page, { includeHubClient: true, snapshot: pollingSnapshot,
     clientTrace: async body => {
       const spans = clientPerformanceTraceSpans(body).filter(span => span.metadata.action === "activity-rail-card");
       if (spans.length) await store.appendMany(spans);
@@ -1421,8 +1441,9 @@ test("activity rail records snapshot causes and mounted sections through the cli
   source.activityUnknown = true;
   await activeAgain;
   assert.equal(await card("stream").count(), 1);
-  const records = (await Promise.all([...commandIds].map(id => store.readCommandTimeline(id))))
-    .flat().sort((a, b) => a.sequence - b.sequence).map(span => span.metadata);
+  const spans = (await Promise.all([...commandIds].map(id => store.readCommandTimeline(id))))
+    .flat().sort((a, b) => a.sequence - b.sequence);
+  const records = spans.map(span => span.metadata);
   assert.deepEqual(records.map(m => [m.snapshotVersion, m.previousSection, m.section,
     m.activityUnknown, m.compacting, m.snapshotUnknown, m.snapshotRunning, m.running]), [
     ["rail-1", "absent", "active", true, false, true, false, false],
@@ -1439,7 +1460,28 @@ test("activity rail records snapshot causes and mounted sections through the cli
     assert.equal(record.serverReleaseId, "test-release");
     assert.ok(record.documentInstanceId);
   }
-});
+  if (protocol === 4) {
+    assert.ok(requests.some(r => r.version === "rail-2" && r.baseVersion === "tasks-1"));
+    const rejected = requests.find(r => r.brokenBaseline);
+    assert.ok(rejected?.id);
+    const recovery = requests.find(r => r.version === "rail-3" && !r.baseVersion);
+    assert.ok(recovery?.id);
+    assert.notEqual(recovery.id, rejected.id);
+    for (const span of spans) {
+      const request = requests.find(r => r.id === span.commandId && r.version === span.metadata.snapshotVersion);
+      assert.ok(request, `Stored command ${span.commandId} did not match a GET for ${span.metadata.snapshotVersion}`);
+      assert.equal(request.protocol, "4");
+      assert.equal(span.metadata.requestTraceId, request.id);
+      assert.notEqual(span.commandId, span.metadata.documentInstanceId);
+      if (span.metadata.snapshotVersion === "rail-3") assert.equal(span.commandId, recovery.id);
+    }
+  }
+}
+
+test("activity rail records snapshot causes and mounted sections through the client trace store",
+  t => checkActivityRailTrace(t, 3));
+test("activity rail correlates v4 deltas and full baseline recovery to their polling requests",
+  t => checkActivityRailTrace(t, 4));
 
 test("task list keeps unassigned Tasks beside Workspace groups", async () => {
   const { taskListSections } = await streamTabsApi();
