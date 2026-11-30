@@ -958,7 +958,9 @@ retry, total duration, depth and oldest pending age using a monotonic clock.
 The contention budget starts at dequeue. A drain fence is not a success receipt:
 the caller must observe its individual write result. These queues live in memory;
 accepted-message and terminal recovery continue to rely on their existing
-durable ledgers/outboxes. A bounded SQL retry does not establish durability by
+durable ledgers/outboxes. Derived task-title synchronization checks the journal
+revision on each committed batch and releases the writer between batches.
+Its existing trace reports transaction count, total and longest lock interval. A bounded SQL retry does not establish durability by
 itself and cannot justify replaying an unknown external effect.
 
 Unchanged journal HTTP/WebView reads resolve their ETag from content-free SQLite

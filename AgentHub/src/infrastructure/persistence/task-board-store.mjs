@@ -20,6 +20,7 @@ import {
   normalizedTaskTitle,
   normalizedTaskWorkflowStatus,
   TASK_WORKFLOW_STATUSES,
+  TaskLifecycleBeginContentionError,
   TaskLifecycleBeginRejectedError,
   workflowAdmissionNoEffectEvidence,
   ordinaryAwaitOriginalArguments,
@@ -2912,7 +2913,11 @@ export class TaskBoardStore {
     const target = targetWorkflowStatus == null ? null : normalizedTaskWorkflowStatus(targetWorkflowStatus);
     const timestamp = this.now();
     return this.#withDatabase((database) => {
-      database.exec("BEGIN IMMEDIATE");
+      try { database.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if ([5, 6].includes(Number(error.errcode) & 0xff)) throw new TaskLifecycleBeginContentionError(error);
+        throw error;
+      }
       try {
         if (database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(operation)) {
           throw new Error("Task lifecycle operation already has a terminal outcome");
