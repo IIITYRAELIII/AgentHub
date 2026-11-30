@@ -13,6 +13,9 @@ import { createPersistenceMutationCapabilities } from "../../src/composition/per
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { readPublicationState, writePublicationState } from "../../src/infrastructure/persistence/publication-state.mjs";
+import { publicationLockOwned, withPublicationLock } from "../../src/infrastructure/process/publication-lock.mjs";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 
 const execute = promisify(execFile);
 async function fixture(t, { readPublication = async () => null } = {}) {
@@ -111,6 +114,63 @@ test("a stale local main refuses a new Task base without changing existing claim
   assert.deepEqual(f.catalog.mcpOperation(input.request_id), refusal);
   const claimed = await f.hub.call("hub_task_claim", { ...input, request_id: "fresh-main-claim" });
   assert.equal(claimed.gitWorkspace.baseCommit, published);
+});
+
+test("publication cannot advance between the freshness read and new Task base pin", async t => {
+  const stateRoot = await mkdtemp(path.join(os.tmpdir(), "claim-publication-"));
+  const priorAppData = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = stateRoot;
+  t.after(async () => {
+    if (priorAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = priorAppData;
+    await rm(stateRoot, { recursive: true, force: true });
+  });
+
+  const { promise: reading, resolve: markReading } = Promise.withResolvers();
+  const { promise: pinnedMayProceed, resolve: releaseRead } = Promise.withResolvers();
+  let pause = false;
+  const f = await fixture(t, { readPublication: async () => {
+    const state = await readPublicationState();
+    if (pause) {
+      pause = false;
+      markReading({ state, lockOwned: publicationLockOwned() });
+      await pinnedMayProceed;
+    }
+    return state;
+  } });
+  const main = await f.git(f.repo, "rev-parse", "main");
+  await f.git(f.repo, "switch", "-c", "published");
+  await f.git(f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "--allow-empty", "-m", "publication");
+  const published = await f.git(f.repo, "rev-parse", "HEAD");
+  await f.git(f.repo, "switch", "main");
+  await writePublicationState({ repositories: [{ root: f.repo, revision: main }] });
+
+  const create = async text => f.tasks.create({ text, bucket: "workspace", workspaceId: f.workspace.id });
+  const task = await create("Claim concurrent with publication");
+  pause = true;
+  const claim = f.hub.call("hub_task_claim", { ...f.args, task_id: task.id, request_id: "claim-during-publication" });
+  const observed = await Promise.race([reading, claim.then(() => assert.fail("claim did not read publication"))]);
+  const writer = withPublicationLock(async () => {
+    const baseRef = `refs/agent-hub/task-bases/${task.id}/${taskRepositoryKey(f.repo)}`;
+    assert.equal(await f.git(f.repo, "rev-parse", baseRef), main);
+    await writePublicationState({ repositories: [{ root: f.repo, revision: published }] });
+  });
+  try {
+    assert.equal(observed.lockOwned, true);
+    assert.equal(observed.state.repositories[0].revision, main);
+    assert.equal(await readPublicationState().then(state => state.repositories[0].revision), main);
+  } finally {
+    releaseRead();
+    await Promise.all([claim, writer]);
+  }
+  assert.equal((await claim).gitWorkspace.baseCommit, main);
+  assert.equal(await readPublicationState().then(state => state.repositories[0].revision), published);
+
+  const later = await create("Claim after publication");
+  const input = { ...f.args, task_id: later.id, request_id: "claim-after-publication" };
+  await assert.rejects(f.hub.call("hub_task_claim", input), /Synchronize local main/);
+  assert.equal(f.catalog.mcpOperation(input.request_id).result.outcome, "NO_EFFECT");
 });
 
 test("invalid claim source seals a terminal refusal and a fresh corrected admission preserves dirty managed bytes", async t => {
