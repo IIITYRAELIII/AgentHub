@@ -200,15 +200,15 @@ export class TaskReadStateStore {
     // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
-      const current = `${projection} AND NOT EXISTS (SELECT 1 FROM provider_turn_terminals t INDEXED BY terminal_current_revision
-        WHERE t.provider=i.provider AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id AND t.terminal_revision>i.revision)`;
+      const current = `${projection} AND NOT EXISTS (SELECT 1 FROM stale_ready_answer s
+        WHERE s.provider=i.provider AND s.thread_id=i.thread_id AND s.turn_id=i.turn_id)`;
       // Older writers could deliver a newer terminal without updating its ready entry.
       // Serve its canonical projection until the post-Ready migration repairs the index.
       statement = this.#readyWithPending = this.#database.prepare(`${indexed(current)}
         UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json
-        FROM ready_answer_index i CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
-        WHERE i.provider=$provider AND i.thread_id=$threadId AND t.provider=i.provider
-          AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id AND i.revision<t.terminal_revision
+        FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
+        WHERE s.provider=$provider AND s.thread_id=$threadId AND t.provider=s.provider
+          AND t.thread_id=s.thread_id AND t.turn_id=s.turn_id
         UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
         FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
