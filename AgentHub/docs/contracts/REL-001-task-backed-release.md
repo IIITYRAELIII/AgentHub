@@ -37,6 +37,10 @@ Claim returns the canonical managed checkout with its claim/custody binding.
 Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt
 rolling dev, another checkout or a broader operational aggregate as Task source.
+A new Task base uses accepted local main. If a verified publication for the
+same repository is known, local main must already contain its commit. A refusal
+creates no Task base and preserves the original claim receipt. An existing
+Task keeps its recorded base when it is claimed again.
 Dependency ensure, explicit reviewed custody recovery, empty-WIP fencing and
 committed claim readback retain their existing checks and receipts.
 
