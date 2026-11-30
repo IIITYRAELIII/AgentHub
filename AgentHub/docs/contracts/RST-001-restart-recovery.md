@@ -118,8 +118,11 @@ case. Remove the pinned legacy route after the addressed originals are settled.
 Package preparation and the actual controller preflight verify the inspected,
 digest-bound package, manifest identity and exact current installation before
 stopping. The autonomous recipient checks the exact previous installation and
-package identity before admitting retirement or backup. The stopped installer
-repeats its stopped-writer, immutable release ID and manifest checks. Any
+package identity before admitting retirement or backup. The current recipient
+owns that decision and the stopped install. It uses the selected package's
+verified filesystem and installation primitives without executing its archived
+installer policy. The stopped installer repeats its stopped-writer, immutable
+release ID and manifest checks. Any
 explicitly selected verified package is eligible regardless of the ordering of
 its version or build number. See ADR-HUB-464-manual-restart-launch-authority.
 
