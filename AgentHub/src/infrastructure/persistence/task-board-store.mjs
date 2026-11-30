@@ -49,6 +49,7 @@ import {
   taskChecklistProjectionMap,
   taskChecklistRequestOutcome,
   manualDeliveryReleaseReferenceEvidence,
+  TASK_TITLE_WHITESPACE,
 } from "./task-checklist-repository.mjs";
 
 const NOTES_COLUMN_ID = "notes";
@@ -809,9 +810,6 @@ function sourceTaskRow(database, { source, chatId, userId, messageId }) {
   }) ?? null;
 }
 
-// Match String.trim() when choosing whether a legacy row needs its text.
-const TASK_TITLE_WHITESPACE = "\t\n\v\f\r \u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
-  + "\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
 const COMPACT_TASK_COLUMNS = `
   id, task_number, title, category, bucket, status, workflow_status, blocked_by_json,
   workspace_id, stream_id, source, source_key, source_json, placement_source,
