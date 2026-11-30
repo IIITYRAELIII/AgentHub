@@ -1716,6 +1716,7 @@ test("Mini App forwards authenticated control commands to Agent Hub", async () =
     recordCommandTrace: (span) => traces.push(span),
     controlHandler: async (request) => {
       calls.push(request);
+      request.context.selectionTiming?.sync("select-catalog-lookup", () => {});
       return { generatedAt: "now" };
     },
   });
@@ -1768,7 +1769,7 @@ test("Mini App forwards authenticated control commands to Agent Hub", async () =
       },
     ]);
 
-    for (const action of ["deferred-input", "move-stream"]) {
+    for (const action of ["deferred-input", "move-stream", "select-task", "open-task", "open-turn"]) {
       const traceId = `intent-${action}`;
       const wireId = `wire-${action}`;
       const response = await fetch(`${address.url}api/control`, {
@@ -1783,6 +1784,14 @@ test("Mini App forwards authenticated control commands to Agent Hub", async () =
       assert.equal(calls.at(-1).context.traceWireId, wireId);
       assert.ok(traces.some((span) => span.commandId === traceId && span.stage === "http-control"
         && span.outcome === "succeeded" && span.metadata.wireRequestId === wireId));
+      const control = traces.find((span) => span.commandId === traceId && span.stage === "http-control");
+      const selectionLookup = traces.find((span) => span.commandId === traceId && span.stage === "select-catalog-lookup"
+        && span.outcome === "succeeded");
+      if (["select-task", "open-task", "open-turn"].includes(action)) {
+        assert.equal(selectionLookup?.metadata.operationSpanId, control.metadata.operationSpanId);
+      } else {
+        assert.equal(selectionLookup, undefined);
+      }
     }
 
     const externalHeaders = {

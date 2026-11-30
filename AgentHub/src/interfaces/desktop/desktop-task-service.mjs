@@ -166,22 +166,26 @@ export class DesktopTaskService {
   }
 
   async select(params, context = null) {
-    let entry = this.#find(params);
+    const timing = context?.selectionTiming;
+    const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
+    const lookup = (entries) => this.#find(params, entries);
+    let entry = timing ? timing.sync("select-catalog-lookup", () => lookup()) : lookup();
     if (!entry) {
-      entry = this.#find(params, await this.refreshCatalog());
+      const entries = await measure("select-catalog-refresh", () => this.refreshCatalog());
+      entry = lookup(entries);
     } else {
-      void this.refreshCatalog().catch((error) => {
+      void measure("select-catalog-background-refresh", () => this.refreshCatalog()).catch((error) => {
         this.warn(`Cannot refresh task catalog after task selection: ${error.message}`);
       });
     }
     if (!entry) throw new Error("Поток не найден в локальном каталоге");
-    const activation = await this.activateBinding({
+    const activation = await measure("select-activate", () => this.activateBinding({
       streamId: entry.streamId ?? null,
       provider: entry.provider,
       projectRoot: entry.projectRoot,
       threadId: entry.threadId,
       taskTitle: taskDisplayTitle(entry),
-    });
+    }, timing));
     if (params[SELECTION_WITHOUT_SNAPSHOT] === true) {
       return { selectionChanged: activation.changed };
     }
@@ -189,7 +193,7 @@ export class DesktopTaskService {
       return { selectionChanged: activation.changed, snapshotDeferred: true };
     }
     return {
-      ...await this.snapshot(params, context),
+      ...await measure("select-snapshot", () => this.snapshot(params, context)),
       selectionChanged: activation.changed,
     };
   }

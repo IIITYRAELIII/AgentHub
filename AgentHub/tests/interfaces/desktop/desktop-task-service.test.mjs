@@ -94,6 +94,25 @@ test("Stream-only selection refuses a missing authoritative head instead of sele
   assert.equal(calls.some(([kind]) => kind === "activate"), false);
 });
 
+test("selection timing follows the exact activation and excludes a deferred snapshot", async () => {
+  const { service, calls } = fixture();
+  const stages = [];
+  const timing = {
+    sync(stage, run) { stages.push(stage); return run(); },
+    measure(stage, run) { stages.push(stage); return run(); },
+  };
+  const activate = service.activateBinding;
+  service.activateBinding = (binding, receivedTiming) => {
+    assert.equal(receivedTiming, timing);
+    return activate(binding);
+  };
+  const response = await service.select({ streamId: "stream-1", deferSnapshot: true }, { selectionTiming: timing });
+  assert.deepEqual(response, { selectionChanged: true, snapshotDeferred: true });
+  assert.equal(calls.find(([kind]) => kind === "activate")[1].threadId, "thread-1");
+  assert.ok(!calls.some(([kind]) => kind === "snapshot"));
+  assert.deepEqual(stages, ["select-catalog-lookup", "select-catalog-background-refresh", "select-activate"]);
+});
+
 test("explicit Stream reference cannot select a foreign or unknown Thread", async () => {
   const { service, calls } = fixture();
   for (const reference of [
