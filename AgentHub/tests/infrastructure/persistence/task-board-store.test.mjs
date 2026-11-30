@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { taskBranchName } from "../../../src/domain/task-git-reference.mjs";
 import { taskReleasePlanRevision } from "../../../src/domain/task-release-snapshot.mjs";
 import {
@@ -170,6 +171,33 @@ function admit(store, prepared, requestId, attemptId = `attempt-${requestId}`) {
     expectedRevision: prepared.revision,
   });
 }
+
+test("compact board cards keep exact presentation, order and detail revision for stored and legacy titles", async (t) => {
+  const store = await fixture(t);
+  const board = new TaskBoardService({ store, workspaceCatalog: { hierarchy: () => [] } });
+  const current = store.create({ text: "Current title\n" + "Description ".repeat(10_000) });
+  const legacy = store.create({ text: "Legacy raw title\nLegacy description" });
+  const raw = store.create({ text: "Raw-only legacy title\nLegacy description" });
+  const writer = new DatabaseSync(store.databaseFile);
+  try {
+    const edit = writer.prepare("UPDATE hub_board_tasks SET title = ?, corrected_text = ? WHERE id = ?");
+    edit.run("\t\u00A0\uFEFF", "Corrected title\nCorrected description", legacy.id);
+    edit.run("", null, raw.id);
+  } finally {
+    writer.close();
+  }
+  const wide = board.snapshot();
+  const compact = board.snapshot({ compactPresentation: true });
+  assert.deepEqual(compact, wide.map(({ rawText, correctedText, description, ...card }) => ({
+    ...card, text: card.title, presentationDeferred: true,
+  })));
+  assert.deepEqual(compact.map(({ title }) => title), ["Current title", "Corrected title", "Raw-only legacy title"]);
+  assert.ok(board.card(current.id).description.length > 100_000);
+  assert.deepEqual(board.snapshot({ includeDetails: true, compactPresentation: true }),
+    board.snapshot({ includeDetails: true }));
+  assert.deepEqual(store.list({ includeDone: false, includeDetails: false, compactPresentation: true })
+    .map(({ id }) => id), compact.map(({ id }) => id));
+});
 
 test("Task store revision changes on writes but not reads", async (t) => {
   const store = await fixture(t);

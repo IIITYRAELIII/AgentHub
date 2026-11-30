@@ -809,6 +809,19 @@ function sourceTaskRow(database, { source, chatId, userId, messageId }) {
   }) ?? null;
 }
 
+// Match String.trim() when choosing whether a legacy row needs its text.
+const TASK_TITLE_WHITESPACE = "\t\n\v\f\r \u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+  + "\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
+const COMPACT_TASK_COLUMNS = `
+  id, task_number, title, category, bucket, status, workflow_status, blocked_by_json,
+  workspace_id, stream_id, source, source_key, source_json, placement_source,
+  triage_status, triage_confidence, triage_reason, triage_error, created_at_ms,
+  updated_at_ms, started_at_ms, completed_at_ms, row_revision, release_revision,
+  start_request_id, start_stream_name, start_destination_stream_id, start_effect_state,
+  start_effect_owner_id, board_order,
+  CASE WHEN COALESCE(trim(title, ?), '') = '' THEN COALESCE(corrected_text, raw_text) END AS raw_text
+`;
+
 function taskFromRow(row) {
   if (!row) return null;
   const presentation = String(row.title ?? "").trim()
@@ -1700,14 +1713,16 @@ export class TaskBoardStore {
     });
   }
 
-  list({ includeDone = true, includeDetails = true } = {}) {
+  list({ includeDone = true, includeDetails = true, compactPresentation = false } = {}) {
     return this.#withDatabase((database) => {
-      const rows = database.prepare(`
-        SELECT * FROM hub_board_tasks
+      const compact = compactPresentation && !includeDetails;
+      const query = database.prepare(`
+        SELECT ${compact ? COMPACT_TASK_COLUMNS : "*"} FROM hub_board_tasks
         ${includeDone ? "" : "WHERE status != 'done'"}
         ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'started' THEN 1 ELSE 2 END,
           bucket, workspace_id, board_order, created_at_ms, id
-      `).all();
+      `);
+      const rows = compact ? query.all(TASK_TITLE_WHITESPACE) : query.all();
       const checklistProjections = taskChecklistProjectionMap(database, rows.map((row) => row.id));
       if (includeDetails) return rows.map((row) => this.#taskWithRelease(database, row, checklistProjections));
       const history = this.#tableExists(database, "hub_task_turn_projection_versions")
