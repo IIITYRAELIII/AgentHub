@@ -797,10 +797,19 @@ export class TaskIntegrationGitService {
           const { plan, checkpoint, manifest } = original;
           const digest = migrationDigest(plan);
           if (previous && previous.receipt.digest !== digest) throw new Error("PreRelease migration source changed after intake");
-          await assertRetainedReleaseResults(plan.sourceRoot ? sourceGit : primaryGit,
-            normalizedFrozenTasks(manifest.tasks), plan.head, plan.tree);
-          if (expectedDigest === null) return { phase: "preview", plan, digest };
-          if (expectedDigest !== digest) throw new Error("PreRelease migration source changed after preview");
+          if (expectedDigest !== null && expectedDigest !== digest) {
+            throw new Error("PreRelease migration source changed after preview");
+          }
+          try {
+            await assertRetainedReleaseResults(plan.sourceRoot ? sourceGit : primaryGit,
+              normalizedFrozenTasks(manifest.tasks), plan.head, plan.tree);
+          } catch (error) {
+            if (expectedDigest !== null || error.code !== "RELEASE_SELECTED_CONTENT_MISSING") throw error;
+            return { phase: "preview", plan, digest, selectedContent: {
+              status: "blocked", taskId: error.taskId, resultCommit: error.resultCommit, missingPaths: error.missingPaths,
+            } };
+          }
+          if (expectedDigest === null) return { phase: "preview", plan, digest, selectedContent: { status: "verified" } };
           const assertCurrent = async () => {
             await awaitLease.assertOwned();
             await releaseLease.assertOwned();

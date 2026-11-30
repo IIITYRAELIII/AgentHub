@@ -8,6 +8,9 @@ main, current PreRelease commit and tree, previous prepared manifest and
 journal. The existing Await and repository owners serialize the transition.
 The same confirmed request may resume its retained intent or return its
 original receipt. A change to the proof requires a fresh preview.
+The preview reports any accepted Task whose content is missing in the actual
+candidate. A confirmation of such a preview fails before writing migration
+intent or Git refs.
 
 Activation requires an exact clean managed PreRelease worktree in the
 registered Git common directory, owned PreRelease and archival refs, and

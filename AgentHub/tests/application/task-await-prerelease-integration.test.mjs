@@ -111,8 +111,6 @@ test("PreRelease migration preserves its actual history and ordinary Accept, wit
     "import { readFileSync } from 'node:fs'; import { execFileSync } from 'node:child_process';\n"
     + "process.stdout.write(JSON.stringify({ commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), first: readFileSync('first.txt', 'utf8') }));\n");
   await commit(legacy.releaseRoot, "Manual PreRelease build input");
-  const original = await git(legacy.releaseRoot, "rev-parse", "HEAD");
-  const originalTree = await git(legacy.releaseRoot, "rev-parse", "HEAD^{tree}");
   const second = await f.testedTask("Second", "second.txt", "selected second\n");
   const main = await git(f.primary, "rev-parse", "HEAD");
   const dev = await git(f.primary, "rev-parse", "dev");
@@ -127,11 +125,23 @@ test("PreRelease migration preserves its actual history and ordinary Accept, wit
   const migrate = args => runtimeMaintenance("prerelease-worktree-migrate", { ...input, ...args });
   const pinBuild = args => runtimeMaintenance("prerelease-build-pin", { ...input, ...args });
   await assert.rejects(migrate({ workspaceId: "other-workspace" }), /release-enabled Workspace/u);
+  await git(legacy.releaseRoot, "rm", "first.txt");
+  await commit(legacy.releaseRoot, "Remove an accepted path in the fixture");
+  const blocked = await migrate();
+  assert.equal(blocked.selectedContent.status, "blocked");
+  assert.deepEqual(blocked.selectedContent.missingPaths, ["first.txt"]);
+  await assert.rejects(migrate({ expectedDigest: blocked.digest }), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+  await assert.rejects(git(f.primary, "rev-parse", "--verify", "refs/heads/PreRelease"));
+  await writeFile(path.join(legacy.releaseRoot, "first.txt"), "selected first\n");
+  await commit(legacy.releaseRoot, "Restore the accepted bytes in the fixture");
+  const original = await git(legacy.releaseRoot, "rev-parse", "HEAD");
+  const originalTree = await git(legacy.releaseRoot, "rev-parse", "HEAD^{tree}");
   const preview = await migrate();
   assert.equal(preview.plan.head, original);
   assert.equal(preview.plan.preparedHead, legacy.preReleaseHead);
   assert.equal(preview.plan.tree, originalTree);
   assert.equal(preview.phase, "preview");
+  assert.deepEqual(preview.selectedContent, { status: "verified" });
   await assert.rejects(git(f.primary, "rev-parse", "--verify", "refs/heads/PreRelease"));
   // Changing the preview boundary cannot silently become the confirmed migration.
   await writeFile(path.join(f.primary, "personal.txt"), "new untracked data\n");
