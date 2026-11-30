@@ -239,7 +239,7 @@ test("ordinary Await appends only the exact Test to current PreRelease and retai
   assert.deepEqual(manifest.awaitAppend, { before: manual, taskId: second.task.id });
   assert.deepEqual(manifest.merges.map(step => step.resultCommit), [secondResult]);
   assert.equal(timings.filter(event => event.operationId === "second-accepted"
-    && event.stage === "native:merge" && event.phase === "end").length, 1);
+    && event.stage === "native:selected-content" && event.phase === "end").length, 1);
 
   const contained = await f.testedTask("Contained", "contained.txt", "contained\n");
   const containedResult = f.taskBoard.task(contained.id).gitReferences[0].resultCommit;
