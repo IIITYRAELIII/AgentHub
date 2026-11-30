@@ -29,6 +29,10 @@ Historical records remain unchanged. RuntimeHost/process/pointer, UNKNOWN,
 backup/restore and Ready invariants below remain mandatory. `publication-lock`
 and its Windows native publisher remain installation mutual exclusion.
 
+Terminal outbox cleanup and its reverse pass operate on a staged SQLite copy.
+Rollback to a runtime that predates payload references refuses before changing
+the pointer while the database has references or a capable writer is live.
+
 ## New owned replacement Job (ADR-HUB-450)
 
 The native launcher still proves the suspended replacement is outside every

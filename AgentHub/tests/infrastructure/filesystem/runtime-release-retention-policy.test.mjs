@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MAX_RETIRED_RUNTIMES, runtimePointerTransition, runtimeRetirementCandidates, runtimeRollbackPointer } from "../../../src/infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { guardRuntimePreviousRelease, MAX_RETIRED_RUNTIMES, runtimePointerTransition, runtimePreviousRelease, runtimeRetirementCandidates, runtimeRollbackPointer } from "../../../src/infrastructure/filesystem/runtime-release-retention-policy.mjs";
 
 const identity = n => ({ releaseId: `runtime-${n}`, manifestSha256: "a".repeat(64),
   root: { dev: "1", ino: String(n), birthFileTime: String(10000 + n) } });
@@ -27,6 +27,23 @@ test("reinstall preserves rollback; rollback swaps exact known bindings", () => 
   assert.equal(rollback.current, "runtime-1");
   assert.equal(rollback.runtimeRetention.current.releaseId, "runtime-1");
   assert.equal(rollback.runtimeRetention.previous.releaseId, "runtime-2");
+});
+
+test("guarded rollback custody survives reinstall and participates in normal retirement", () => {
+  const pointer = guardRuntimePreviousRelease(select(select({}, 1), 2));
+  assert.equal(pointer.previous, null);
+  assert.equal(runtimePreviousRelease(pointer), "runtime-1");
+  assert.deepEqual(runtimeRetirementCandidates({ pointer }).kept.sort(), ["runtime-1", "runtime-2"]);
+  const repair = guardRuntimePreviousRelease(select(pointer, 2));
+  assert.deepEqual(repair, pointer);
+  const rollback = runtimeRollbackPointer({ pointer: repair });
+  assert.equal(rollback.current, "runtime-1");
+  assert.equal(rollback.previous, "runtime-2");
+  assert.equal(Object.hasOwn(rollback, "guardedPrevious"), false);
+  assert.equal(rollback.runtimeRetention.current.releaseId, "runtime-1");
+  const next = guardRuntimePreviousRelease(select(repair, 3));
+  assert.equal(runtimePreviousRelease(next), "runtime-2");
+  assert.deepEqual(runtimeRetirementCandidates({ pointer: next }).candidates.map(binding => binding.releaseId), ["runtime-1"]);
 });
 
 test("rollback to an unbound legacy version preserves it without disabling future known custody", () => {

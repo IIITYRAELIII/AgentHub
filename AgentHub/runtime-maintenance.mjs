@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { runtimeStatus, verifyInstalledRuntime, installPreparedRuntime } from "./src/runtime/runtime-manager.mjs";
 import { MaintenanceOperationStore } from "./src/infrastructure/persistence/maintenance-operation-store.mjs";
+import { rewriteTerminalOutboxPayloadPage } from "./src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { loadProjects } from "./src/infrastructure/filesystem/config.mjs";
 import { installReadyPackage } from "./src/runtime/ready-package-installation.mjs";
 import { registerInstallerStorageEvidence, registerLegacyInstallerCustody } from "./src/infrastructure/persistence/autonomous-installer-storage.mjs";
@@ -21,6 +22,7 @@ export async function runtimeMaintenance(action, input) {
   if (action === "verify") return verifyInstalledRuntime(input);
   if (action === "install") return installPreparedRuntime(input);
   if (action === "package-install") return installReadyPackage(input);
+  if (action === "terminal-outbox-payload") return rewriteTerminalOutboxPayloadPage(input.runtimeRoot, input);
   if (action === "config-validate") {
     const raw = JSON.parse(await readFile(path.join(input.runtimeRoot, "config.json"), "utf8"));
     loadProjects(raw, path.resolve(raw.projectRoot || input.defaultProject));

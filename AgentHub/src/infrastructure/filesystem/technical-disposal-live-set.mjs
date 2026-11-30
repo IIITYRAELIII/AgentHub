@@ -4,6 +4,7 @@ import path from "node:path";
 import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 import { nativePhysicalIdentity } from "./native-capture-inventory.mjs";
 import { readRuntimeManifest, readRuntimePointer } from "./runtime-installation-custody.mjs";
+import { runtimePreviousRelease } from "./runtime-release-retention-policy.mjs";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const missing = error => { if (error.code === "ENOENT") return null; throw error; };
@@ -142,7 +143,7 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
       for (const relative of ["attachments", "history", "logs"]) check(path.join(item.path, relative));
       const pointer = await readRuntimePointer(item.path);
       if (!pointer?.current) throw Error("Live installation pointer unavailable");
-      for (const id of [pointer.current, pointer.previous].filter(Boolean)) {
+      for (const id of [pointer.current, runtimePreviousRelease(pointer)].filter(Boolean)) {
         const root = path.join(item.path, "releases", id); check(root);
         records.push({ path: root, identity: await plainDirectory(root), reason: item.reason });
         const { manifest } = await readRuntimeManifest(root);
