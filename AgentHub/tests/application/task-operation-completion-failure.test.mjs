@@ -372,3 +372,61 @@ test('successful work creates no additional failure timing spans', async t => {
   assert.equal((await f.get()).taskOperation.status, 'succeeded');
   assert.deepEqual((await reopenedFailureTimings(f)).timings, []);
 });
+
+
+for (const stage of ["begin", "commit"]) {
+  test("Await settles the same receipt when real SQLite contention clears at diagnostics: " + stage, async t => {
+    const f = await setup(t);
+    const workspace = f.catalog.workspace(f.prior.workspaceId);
+    await f.catalog.updateWorkspaceSettings(workspace.id, {...workspace.settings, releaseWorkflowEnabled: true});
+    await f.tasks.setWorkflowStatus({id: f.prior.id, status: "testing"});
+    await f.tasks.recordTaskGitReference({taskId: f.prior.id, projectRoot: f.source.repositoryRoot,
+      branch: f.source.branch, resultSnapshot: {repoRoot: f.source.repositoryRoot, tree: f.source.headCommit}});
+    const task = f.tasks.task(f.prior.id);
+    const writer = new DatabaseSync(path.join(f.root, "hub.sqlite"));
+    try {
+      const queueTaskWrite = f.rawTasks.runMutation.bind(f.rawTasks);
+      const queueReceiptWrite = f.rawCatalog.runMutation.bind(f.rawCatalog);
+      f.rawTasks.runMutation = (write, options) => queueTaskWrite(write, {...options, timeoutMs: 30});
+      f.rawCatalog.runMutation = (write, options) => queueReceiptWrite(write, {...options, timeoutMs: 30});
+      const record = f.rawCatalog.recordMcpOperationCompletionFailure.bind(f.rawCatalog);
+      let preparations = 0;
+      let diagnostics = 0;
+      f.rawCatalog.recordMcpOperationCompletionFailure = (...args) => {
+        assert.equal(writer.isTransaction, true);
+        diagnostics += 1;
+        writer.exec("ROLLBACK");
+        return record(...args);
+      };
+      f.hub.taskLifecycle = new TaskLifecycleService({taskBoard: f.tasks, workspaceCatalog: f.catalog,
+        taskGitWorkspaces: f.workspaces, releasePreflight: {
+          async withAwaitTransition(_id, run) {
+            if (stage === "begin") writer.exec("BEGIN IMMEDIATE");
+            return run();
+          },
+          async prepareAwaitAcceptance({commitPrepared}) {
+            preparations += 1;
+            writer.exec("BEGIN IMMEDIATE");
+            return commitPrepared({task: {resultCommit: f.source.headCommit}, planRevision: "fixture"});
+          },
+        }});
+      Object.assign(f.args, {request_id: "await-real-sqlite-" + stage, status: "awaiting_implementation",
+        expected_task_revision: task.revision, expected_workflow_status: "testing"});
+      await assert.rejects(f.hub.call("hub_task_status_update", f.args), {code: "MCP_COMPLETION_PERSISTENCE_FAILED"});
+      const receipt = await f.get();
+      assert.equal(receipt.taskOperation.status, stage === "begin" ? "failed" : "unknown");
+      assert.equal(receipt.taskOperation.active, false);
+      assert.equal(receipt.taskOperation.completionFailure.persistenceError.code, "ERR_SQLITE_ERROR");
+      assert.equal(f.tasks.lifecycleTransition(f.args.request_id)?.phase ?? null,
+        stage === "begin" ? null : "pending_git");
+      assert.equal(f.tasks.lifecycleOutcome(f.args.request_id), null);
+      assert.equal(f.tasks.task(task.id).revision, task.revision);
+      await f.hub.submitTaskOperation("hub_task_status_update", f.args);
+      assert.equal(preparations, stage === "begin" ? 0 : 1);
+      assert.equal(diagnostics, 1);
+    } finally {
+      if (writer.isTransaction) writer.exec("ROLLBACK");
+      writer.close();
+    }
+  });
+}

@@ -7,7 +7,7 @@ const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
 const SNAPSHOT_INPUT_MEASUREMENTS = ["selectedJournalRecords", "materializedRecordJsonBytes", "journalSelectionMode"];
 const TRACE_MEASUREMENTS = [
   ...SNAPSHOT_INPUT_MEASUREMENTS,
-  "workerProcessId", "sqlWriteAttempts", "sqlRowPreparationMs", "sqlBeginMs", "sqlTransactionMs", "sqlTransactionCount",
+  "workerProcessId", "sqlWriteAttempts", "sqlRowPreparationMs", "sqlBeginMs", "sqlTransactionMs", "sqlMaxTransactionMs", "sqlTransactionCount",
   "sqlFirstLockAtMs", "sqlFirstReleaseAtMs", "sqlLastLockAtMs", "sqlLastReleaseAtMs", "sqlUnreleasedTransactions",
   "sqlQueueWaitMs", "sqlExecutionMs", "sqlRetries", "sqlExhausted",
   "sqlBeginRefused", "sqlRolledBack", "sqlCommitted", "sqlRollbackRefused",

@@ -1394,7 +1394,7 @@ export class WorkspaceCatalogStore {
     ).get(id));
   }
 
-  recordMcpOperationCompletionFailure(requestId, { identity, ownerId, diagnostic } = {}) {
+  recordMcpOperationCompletionFailure(requestId, { identity, ownerId, diagnostic, settlement = null } = {}) {
     return this.#transaction(() => {
       const row = this.mcpOperation(requestId);
       if (!row || Object.entries(identity ?? {}).length !== 8 || identity.actorKind !== (row.actorKind ?? "provider")
@@ -1412,9 +1412,21 @@ export class WorkspaceCatalogStore {
           || Buffer.byteLength(JSON.stringify(diagnostic), "utf8") > 32_768) throw new Error("Invalid bounded completion diagnostic");
       if (row.taskExecution.completionFailure) return row;
       const completionFailure = { ...diagnostic, ownerId, argumentsHash: row.argumentsHash, observedAtMs: this.#nowMs() };
-      const changed = this.#database.prepare(`UPDATE hub_mcp_operations SET task_execution_json=?
-        WHERE request_id=? AND task_execution_json=? AND receipt_state IN ('pending','reconciling','unknown')`)
-        .run(JSON.stringify({ ...row.taskExecution, completionFailure }), requestId, JSON.stringify(row.taskExecution));
+      // After a contended receipt write, the existing diagnostic transaction
+      // can settle that exact receipt without re-entering the Task or Git owner.
+      const pendingWorkflow = row.toolName === "hub_task_status_update" && row.receiptState === "pending";
+      const unentered = settlement === "failed" && pendingWorkflow && !diagnostic.effectCompleted
+        && diagnostic.originalError.code === "TASK_LIFECYCLE_BEGIN_REJECTED"
+        && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE operation_id = ?").get(requestId)
+        && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(requestId);
+      const disposition = unentered ? "failed" : pendingWorkflow && settlement === "unknown" ? "unknown" : null;
+      const changed = this.#database.prepare(`UPDATE hub_mcp_operations SET task_execution_json=?,
+        receipt_state=COALESCE(?,receipt_state), status=COALESCE(?,status),
+        error_text=COALESCE(?,error_text), completed_at_ms=COALESCE(?,completed_at_ms)
+        WHERE request_id=? AND task_execution_json=? AND receipt_state=?`)
+        .run(JSON.stringify({ ...row.taskExecution, completionFailure }), disposition, unentered ? "failed" : null,
+          disposition ? diagnostic.originalError.message : null, disposition ? completionFailure.observedAtMs : null,
+          requestId, JSON.stringify(row.taskExecution), row.receiptState);
       if (Number(changed.changes) !== 1) throw new Error("Completion diagnostic owner CAS changed");
       return this.mcpOperation(requestId);
     });

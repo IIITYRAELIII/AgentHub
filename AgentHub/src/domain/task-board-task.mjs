@@ -20,10 +20,19 @@ export class ReleaseCandidateFrozenError extends Error {
   }
 }
 
-// Raised only after a rejected lifecycle begin has rolled back its transaction.
+// The database owner observed a native refusal at BEGIN, before any SQL effects.
+export class TaskLifecycleBeginContentionError extends Error {
+  constructor(cause) {
+    super(cause.message, { cause });
+    this.code = cause.code;
+    this.errcode = cause.errcode;
+  }
+}
+
+// Raised only after a rolled-back begin or a positively unentered workflow.
 export class TaskLifecycleBeginRejectedError extends Error {
-  constructor(message) {
-    super(message);
+  constructor(message, options) {
+    super(message, options);
     this.code = "TASK_LIFECYCLE_BEGIN_REJECTED";
   }
 }
