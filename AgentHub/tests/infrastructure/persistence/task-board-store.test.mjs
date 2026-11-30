@@ -6,14 +6,84 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { taskBranchName } from "../../../src/domain/task-git-reference.mjs";
 import { taskReleasePlanRevision } from "../../../src/domain/task-release-snapshot.mjs";
 import {
   LATEST_TASK_SQUASH_TRANSFER_OUTCOME_SQL,
+  SELECTED_TEST_OUTCOME_SQL,
   TaskBoardStore,
 } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
+
+test("selected Test outcome lookup uses its Task index and preserves legacy readback", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "selected-test-outcome-index-"));
+  const databaseFile = path.join(directory, "journal.sqlite");
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  new TaskBoardStore({ databaseFile }).close();
+  const index = "hub_task_lifecycle_outcome_selected_test_idx";
+  const taskId = "selected-task";
+  const base = "a".repeat(40), resultCommit = "b".repeat(40);
+  const proof = { kind: "selected-task-composition-v1", taskId, repositoryRoot: directory,
+    taskBaseCommit: base, taskCommit: resultCommit, devCommit: base, proofCommit: base,
+    publishedCommit: base, remoteCommit: base, proofTree: base, releaseParent: base,
+    selectedReleaseTree: base, proofHash: "c".repeat(64) };
+  proof.previewHash = createHash("sha256").update(JSON.stringify(proof)).digest("hex");
+  const reference = { projectRoot: directory, resultCommit };
+  const evidence = { selectedComposition: proof, resultCommit, devHeadCommit: base };
+  const database = new DatabaseSync(databaseFile);
+  try {
+    database.exec(`DROP INDEX ${index}`);
+    const insert = database.prepare(`INSERT INTO hub_task_lifecycle_outcomes
+      (operation_id, task_id, kind, result_json, completed_at_ms) VALUES (?, ?, ?, ?, ?)`);
+    const record = (refs, outcomeEvidence, workflowStatus = "testing") => JSON.stringify({
+      task: { workflowStatus, gitReferences: refs },
+      evidence: outcomeEvidence,
+    });
+    const ordinary = record([reference], {});
+    const selected = record([reference], evidence);
+    for (let n = 0; n < 80; n += 1) insert.run(`ordinary-${n}`, taskId, "workflow", ordinary, n + 20);
+    insert.run("foreign-task", "other-task", "workflow", selected, 10);
+    insert.run("foreign-result", taskId, "workflow", record([{ ...reference, resultCommit: base }], evidence), 10);
+    insert.run("foreign-root", taskId, "workflow", record([{ ...reference, projectRoot: os.tmpdir() }], evidence), 10);
+    insert.run("await", taskId, "workflow", record([reference], evidence, "awaiting_implementation"), 10);
+    insert.run("complete", taskId, "complete", selected, 10);
+    insert.run("selected-original", taskId, "workflow", selected, 1);
+    assert.equal(database.prepare(SELECTED_TEST_OUTCOME_SQL).all(taskId, resultCommit).length, 2);
+  } finally {
+    database.close();
+  }
+
+  const readSelected = () => {
+    const reader = new TaskBoardStore({ databaseFile, readOnly: true });
+    try {
+      assert.deepEqual(reader.selectedCompositionForRelease({ taskId, projectRoot: directory, resultCommit }), {
+        selectedCompositionRequired: true, selectedComposition: proof,
+      });
+      assert.equal(reader.selectedCompositionForRelease({ taskId: "missing", projectRoot: directory, resultCommit }), null);
+    } finally {
+      reader.close();
+    }
+  };
+  readSelected();
+  const migrated = new DatabaseSync(databaseFile);
+  try {
+    const hasIndex = () => migrated.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(index);
+    assert.equal(hasIndex(), undefined);
+    const before = migrated.prepare(SELECTED_TEST_OUTCOME_SQL).all(taskId, resultCommit);
+    new TaskBoardStore({ databaseFile }).close();
+    assert.equal(hasIndex().name, index);
+    const plan = migrated.prepare(`EXPLAIN QUERY PLAN ${SELECTED_TEST_OUTCOME_SQL}`)
+      .all(taskId, resultCommit).map((row) => row.detail).join("\n");
+    assert.match(plan, new RegExp(`SEARCH hub_task_lifecycle_outcomes USING INDEX ${index}`));
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+    assert.deepEqual(migrated.prepare(SELECTED_TEST_OUTCOME_SQL).all(taskId, resultCommit), before);
+    readSelected();
+  } finally {
+    migrated.close();
+  }
+});
 
 test("TaskBoardStore snapshot revision advances with the durable journal revision", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "task-journal-snapshot-revision-"));
@@ -101,6 +171,33 @@ function admit(store, prepared, requestId, attemptId = `attempt-${requestId}`) {
     expectedRevision: prepared.revision,
   });
 }
+
+test("compact board cards keep exact presentation, order and detail revision for stored and legacy titles", async (t) => {
+  const store = await fixture(t);
+  const board = new TaskBoardService({ store, workspaceCatalog: { hierarchy: () => [] } });
+  const current = store.create({ text: "Current title\n" + "Description ".repeat(10_000) });
+  const legacy = store.create({ text: "Legacy raw title\nLegacy description" });
+  const raw = store.create({ text: "Raw-only legacy title\nLegacy description" });
+  const writer = new DatabaseSync(store.databaseFile);
+  try {
+    const edit = writer.prepare("UPDATE hub_board_tasks SET title = ?, corrected_text = ? WHERE id = ?");
+    edit.run("\t\u00A0\uFEFF", "Corrected title\nCorrected description", legacy.id);
+    edit.run("", null, raw.id);
+  } finally {
+    writer.close();
+  }
+  const wide = board.snapshot();
+  const compact = board.snapshot({ compactPresentation: true });
+  assert.deepEqual(compact, wide.map(({ rawText, correctedText, description, ...card }) => ({
+    ...card, text: card.title, presentationDeferred: true,
+  })));
+  assert.deepEqual(compact.map(({ title }) => title), ["Current title", "Corrected title", "Raw-only legacy title"]);
+  assert.ok(board.card(current.id).description.length > 100_000);
+  assert.deepEqual(board.snapshot({ includeDetails: true, compactPresentation: true }),
+    board.snapshot({ includeDetails: true }));
+  assert.deepEqual(store.list({ includeDone: false, includeDetails: false, compactPresentation: true })
+    .map(({ id }) => id), compact.map(({ id }) => id));
+});
 
 test("Task store revision changes on writes but not reads", async (t) => {
   const store = await fixture(t);

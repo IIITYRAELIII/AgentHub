@@ -827,6 +827,8 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const DEFAULT_ROLLOUT_TAIL_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TERMINAL_TAIL_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TURN_START_SEARCH_BYTES = 1024 * 1024;
+const TURN_START_MARKER = Buffer.from("task_started");
+const JSON_UNICODE_ESCAPE = Buffer.from("\\u");
 
 export async function readCodexRolloutTail(transcriptPath, {
   openImpl = open,
@@ -892,8 +894,12 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
       }
 
       const completeStart = start > 0 ? firstNewline + 1 : 0;
+      // Skip complete lines with no possible marker. A line crossing the right
+      // boundary still needs inspection because the marker itself can be split.
+      const mayContainStart = chunk.includes(TURN_START_MARKER, completeStart)
+        || chunk.includes(JSON_UNICODE_ESCAPE, completeStart);
       let lineEnd = chunk.length;
-      while (lineEnd > completeStart || rightBytes > 0) {
+      while (rightBytes > 0 || (mayContainStart && lineEnd > completeStart)) {
         const newline = lineEnd > 0 ? chunk.lastIndexOf(0x0a, lineEnd - 1) : -1;
         const lineStart = Math.max(completeStart, newline + 1);
         const fragment = chunk.subarray(lineStart, lineEnd);
@@ -906,7 +912,7 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
         }
         // An escaped JSON key or value can still contain the lifecycle
         // marker after decoding, so those records always use JSON.parse.
-        if (line.includes("task_started") || line.includes("\\u")) {
+        if (line.includes(TURN_START_MARKER) || line.includes(JSON_UNICODE_ESCAPE)) {
           try {
             const entry = JSON.parse(line.toString("utf8"));
             if (entry?.type === "event_msg"
@@ -963,13 +969,10 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
   let pendingLength = 0;
   let bytesRead = 0;
 
-  const acceptLine = (parts, length) => {
-    if (!length) return;
-    const buffer = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
-    const line = buffer.toString("utf8").replace(/\r$/u, "");
-    if (!line) return;
+  const acceptLine = (buffer, start, end) => {
+    if (end === start || (end === start + 1 && buffer[start] === 0x0d)) return;
     try {
-      acceptEntry(JSON.parse(line));
+      acceptEntry(JSON.parse(buffer.toString("utf8", start, end)));
     } catch {
       // Ignore one malformed complete line without losing later JSONL records.
     }
@@ -982,15 +985,14 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
     let start = 0;
     let newline = buffer.indexOf(0x0a, start);
     while (newline >= 0) {
-      const part = buffer.subarray(start, newline);
       if (pendingLength) {
-        pendingParts.push(part);
-        pendingLength += part.length;
-        acceptLine(pendingParts, pendingLength);
+        pendingParts.push(buffer.subarray(start, newline));
+        pendingLength += newline - start;
+        acceptLine(Buffer.concat(pendingParts, pendingLength), 0, pendingLength);
         pendingParts = [];
         pendingLength = 0;
       } else {
-        acceptLine([part], part.length);
+        acceptLine(buffer, start, newline);
       }
       start = newline + 1;
       newline = buffer.indexOf(0x0a, start);

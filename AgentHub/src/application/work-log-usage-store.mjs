@@ -431,16 +431,29 @@ export class WorkLogUsageStore {
     return operation;
   }
 
-  getTurn({ provider = "codex", threadId, turnId }) {
+  getTurn({ provider = "codex", threadId, turnId }, { timing = null } = {}) {
     return this.#repository.enqueue(
       async () => structuredClone(await this.#repository.getRecord({ provider, threadId, turnId })),
-      { load: false, pointRead: true },
+      { load: false, pointRead: true, timing },
     );
   }
 
-  async ensureTurnUsageFact(identity) {
+  async ensureTurnUsageFact(identity, { traceCommandId = "" } = {}) {
     if (!this.#usageSyncStore?.importSnapshot) return { supported: false, added: 0, updated: 0 };
-    const record = await this.getTurn(identity);
+    const span = this.#startJournalSpan(traceCommandId, "journal-usage-fact-record-read", {});
+    const timing = span ? {} : null;
+    let record;
+    let outcome = "failed";
+    try {
+      record = await this.getTurn(identity, { timing });
+      outcome = "succeeded";
+    } finally {
+      if (timing?.repositoryFinishedAt !== undefined) {
+        timing.callerResumeMs = performance.now() - timing.repositoryFinishedAt;
+        delete timing.repositoryFinishedAt;
+      }
+      this.#finishJournalSpan(span, { outcome, metadata: timing });
+    }
     if (!record) return { supported: true, missing: true, added: 0, updated: 0 };
     const fact = usageSyncEventFromLedgerRecord(record, {
       deviceId: this.#usageSyncDeviceId,
@@ -448,7 +461,7 @@ export class WorkLogUsageStore {
     });
     if (!fact) return { supported: true, missing: true, added: 0, updated: 0 };
     if (typeof this.#usageSyncStore.ensureTurnFact === "function") {
-      const result = await this.#usageSyncStore.ensureTurnFact(fact);
+      const result = await this.#usageSyncStore.ensureTurnFact(fact, { traceCommandId });
       return { supported: true, missing: false, ...result };
     }
     const snapshot = usageSyncSnapshotFromLedger({ [workLogTurnKey(record)]: record }, {

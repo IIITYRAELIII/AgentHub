@@ -166,6 +166,7 @@ export function createDesktopRunRouterWiring({
       commandTrace: services.commandTrace,
     },
     desktopDeferredInput: {
+      commandTrace: services.commandTrace,
       pendingInputs: services.pendingInputs,
       queuedInputs: services.queuedInputs,
       findReceiptByResultId: services.findReceiptByResultId,
@@ -174,6 +175,7 @@ export function createDesktopRunRouterWiring({
       saveState: services.saveState,
       updateReceipt: services.updateDeferredReceipt,
       persistCancellation: services.persistDeferredCancellation,
+      reserveSteer: services.reserveDeferredSteer,
       findDurableInput: services.findDurableDeferredInput,
       cleanupFiles: services.cleanupDeferredFiles,
       updateMessage: services.updateDeferredMessage,

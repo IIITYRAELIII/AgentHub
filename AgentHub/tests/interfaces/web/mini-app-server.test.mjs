@@ -319,7 +319,7 @@ test("JSON compression is bounded, abort-safe, and preserves the raw fallback", 
   const callbacks = [];
   const json = createJsonResponder({
     maxConcurrentCompressions: 2,
-    compress: (_body, callback) => callbacks.push(callback),
+    compress: (_body, _options, callback) => callbacks.push(callback),
   });
   const response = () => ({
     headers: null,
@@ -1700,6 +1700,7 @@ test("Mini App forwards authenticated control commands to Agent Hub", async () =
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-mini-app-control-"));
   const attachmentDirectory = path.join(directory, "attachments");
   const calls = [];
+  const traces = [];
   const server = new MiniAppServer({
     host: "127.0.0.1",
     port: 0,
@@ -1707,8 +1708,10 @@ test("Mini App forwards authenticated control commands to Agent Hub", async () =
     botToken: BOT_TOKEN,
     allowedUserIds: new Set([42]),
     attachmentDirectory,
+    recordCommandTrace: (span) => traces.push(span),
     controlHandler: async (request) => {
       calls.push(request);
+      request.context.selectionTiming?.sync("select-catalog-lookup", () => {});
       return { generatedAt: "now" };
     },
   });
@@ -1743,7 +1746,7 @@ test("Mini App forwards authenticated control commands to Agent Hub", async () =
       {
         action: "snapshot",
         params: { refresh: true, messageReceiptIds: ["original-message-receipt"] },
-        context: { source: "local-mini-app", commandId: "local-command-1" },
+        context: { source: "local-mini-app", commandId: "local-command-1", traceWireId: "local-command-1" },
       },
       {
         action: "snapshot",
@@ -1760,6 +1763,31 @@ test("Mini App forwards authenticated control commands to Agent Hub", async () =
         context: { source: "local-mini-app" },
       },
     ]);
+
+    for (const action of ["deferred-input", "move-stream", "select-task", "open-task", "open-turn"]) {
+      const traceId = `intent-${action}`;
+      const wireId = `wire-${action}`;
+      const response = await fetch(`${address.url}api/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, commandId: `request-${action}`,
+          clientHttpRequestId: wireId, params: { clientTraceId: traceId, clientUserMessageId: "other-message" } }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("Server-Timing"), `hub-control;desc="${wireId}"`);
+      assert.equal((await response.json()).receiptId, `request-${action}`);
+      assert.equal(calls.at(-1).context.traceWireId, wireId);
+      assert.ok(traces.some((span) => span.commandId === traceId && span.stage === "http-control"
+        && span.outcome === "succeeded" && span.metadata.wireRequestId === wireId));
+      const control = traces.find((span) => span.commandId === traceId && span.stage === "http-control");
+      const selectionLookup = traces.find((span) => span.commandId === traceId && span.stage === "select-catalog-lookup"
+        && span.outcome === "succeeded");
+      if (["select-task", "open-task", "open-turn"].includes(action)) {
+        assert.equal(selectionLookup?.metadata.operationSpanId, control.metadata.operationSpanId);
+      } else {
+        assert.equal(selectionLookup, undefined);
+      }
+    }
 
     const externalHeaders = {
       "CF-Connecting-IP": "203.0.113.10",

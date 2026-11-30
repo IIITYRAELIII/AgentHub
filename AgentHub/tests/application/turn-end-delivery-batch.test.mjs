@@ -145,6 +145,54 @@ const historicalCompletion = {
   startedAt: "2026-11-19T09:25:06.232Z", completedAt: "2026-11-19T10:25:10.714Z",
 };
 
+test("terminal usage read and worker timings retain the original command ID", async (t) => {
+  const state = await completionRecoveryFixture(t);
+  const { commits, usage, worker } = state.openOwner();
+  const trace = createCommandTraceComposition({ dataDir: state.root });
+  try {
+    await trace.initialize();
+    state.service.commandTrace = trace.service;
+    usage.setTraceService(trace.service);
+    worker.setTraceService(trace.service);
+    const commandId = "terminal-usage-original";
+    const completion = { ...historicalCompletion, projectRoot: state.root,
+      clientUserMessageId: commandId, finalAnswer: "PRIVATE FINAL RESULT" };
+    const committed = await commits.commit(completion);
+    await state.service.deliverOutbox(committed.outbox);
+    const spans = await trace.service.readCommandTimeline(commandId);
+    const read = spans.find(span => span.stage === "journal-usage-fact-record-read" && span.outcome === "succeeded");
+    const measured = spans.find(span => span.stage === "usage-worker-request"
+      && span.metadata.action === "ensure-turn-fact" && span.outcome === "succeeded");
+    assert.ok(read?.metadata.queueWaitMs >= 0);
+    assert.ok(read?.metadata.ownerWorkMs >= 0);
+    assert.ok(measured?.metadata.queueWaitMs >= 0);
+    assert.ok(measured?.metadata.durationMs >= 0);
+    assert.ok(measured?.metadata.workerThreadId > 0);
+    assert.ok(spans.some(span => span.stage === "terminal-usage-fact" && span.outcome === "succeeded"));
+    assert.ok(spans.some(span => span.stage === "terminal-outbox-ack" && span.outcome === "succeeded"));
+    assert.doesNotMatch(JSON.stringify([read.metadata, measured.metadata]), /PRIVATE FINAL RESULT/u);
+    const [fact] = await worker.events();
+    const refined = { ...fact, usage: { ...fact.usage, inputTokens: fact.usage.inputTokens + 100 } };
+    for (const [originalId, expectedUpdates] of [["terminal-usage-update", 1], ["terminal-usage-replay", 0]]) {
+      const result = await worker.ensureTurnFact(refined, { traceCommandId: originalId });
+      assert.equal(result.updated, expectedUpdates);
+      assert.equal(Object.hasOwn(result, "queueWaitMs"), false);
+      const persisted = (await trace.service.readCommandTimeline(originalId))
+        .find(span => span.stage === "usage-worker-request" && span.outcome === "succeeded");
+      assert.equal(persisted?.metadata.updated, expectedUpdates);
+      assert.ok(persisted?.metadata.queueWaitMs >= 0);
+      assert.ok(persisted?.metadata.durationMs >= 0);
+    }
+    const rejectedId = "terminal-usage-rejected";
+    await assert.rejects(worker.ensureTurnFact({}, { traceCommandId: rejectedId }), /local usage turn fact identity/u);
+    const rejected = (await trace.service.readCommandTimeline(rejectedId))
+      .find(span => span.stage === "usage-worker-request" && span.outcome === "failed");
+    assert.ok(rejected?.metadata.queueWaitMs >= 0);
+    assert.ok(rejected?.metadata.durationMs >= 0);
+    assert.equal((await worker.events()).length, 1);
+  } finally { await trace.store.close(); }
+});
+
 test("repeated real Codex finalization retains the exact durable time after delivery and registry restart", async (t) => {
   const state = await completionRecoveryFixture(t);
   const owner = state.openOwner();

@@ -483,12 +483,14 @@ export class TaskIntegrationService {
         ...(lease ? { lease } : {}),
       });
       let localSource = null;
-      if ( (base.adoptions?.length
-          || !reviewed && base.baseCommit !== base.publishedBaseCommit)) {
+      const ordinarySelection = Boolean(acceptingTask && !nativeAwaitRecovery && !reviewed
+        && !prospectiveOnly && selectedRepositories.length === 1);
+      if (base.adoptions?.length || !reviewed && base.baseCommit !== base.publishedBaseCommit) {
         requiredMethod(this.releaseGitWorkspaces, "deriveInstalledLocalSourceBaselineForSelection");
         localSource = await this.releaseGitWorkspaces.deriveInstalledLocalSourceBaselineForSelection({
           projectRoot: repository.projectRoot, planRevision: plan.revision, tasks: evidence.tasks,
           publishedRevision: base.publishedBaseCommit, adoptions: base.adoptions ?? [], retainProof: true,
+          ordinarySelection, agreedMainCommit: base.baseCommit,
         });
       }
       if (localSource) {
@@ -531,8 +533,13 @@ export class TaskIntegrationService {
         ...(!nativeAwaitRecovery && !localSource && !reviewed && selectedRepositories.length === 1
           && readAcceptedAwaitOutcome ? { readAcceptedAwaitOutcome } : {}),
 
-        validateBeforeCommit: async ({ final = false } = {}) => {
-          if (final) {
+        validateBeforeCommit: async ({ final = false, deferGitBaseValidation = false } = {}) => {
+          if (deferGitBaseValidation && acceptingTask && !prospectiveOnly && !nativeAwaitRecovery
+              && !localSource && !reviewed && selectedRepositories.length === 1) {
+            // This Git candidate checks the exact same base and the adoption
+            // refs after the callback and before each effect.
+            await validatePlan();
+          } else if (final) {
             await validatePlan();
             await validateBases();
           } else await validateAcceptanceInputs();

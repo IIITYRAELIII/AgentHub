@@ -299,6 +299,11 @@ Task keeps its recorded base when it is claimed again.
 The publication lock covers the freshness read and first base ref transaction.
 Git verifies local main in that transaction, which also consumes an explicitly
 overridden dependency wait when present.
+Fresh ordinary Test uses Git authority from the registered base and exact
+publication. It does not inspect the installed runtime or import its retained
+source history. An explicitly adopted result and a resumed original with an
+installed-source binding keep the corresponding verification. See
+[ADR-HUB-584-ordinary-test-git-authority](../decisions/ADR-HUB-584-ordinary-test-git-authority.md).
 Dependency ensure, explicit reviewed custody recovery, empty-WIP fencing and
 committed claim readback retain their existing checks and receipts. A historical
 forward fence does not reserve the working copy against ordinary claims. Task
@@ -373,6 +378,16 @@ may reuse the immutable changed-file projection within the same invocation
 after reading the same live Git authorities again. The broader multiple-base and
 publication policy from canceled work remains outside this mechanism. See
 [ADR-HUB-461](../decisions/ADR-HUB-461-fresh-acceptance-plan-pair.md).
+
+For a fresh ordinary Await in one repository, a local main behind the
+publication does not require inspecting the installed runtime. An exact selected
+adoption or a retained partial Git publication for the selected Tasks can still
+require the installed-source proof. The native Git candidate owns the current
+main, selected adoption refs and publication checks at promotion.
+The application checks the current Task plan first. The Git owner reads
+publication once after the mutable adoption and historical checks, using the
+same record for the publish base and metadata. Each effect boundary reads the
+live inputs again.
 
 ## Native content and conflict preservation
 

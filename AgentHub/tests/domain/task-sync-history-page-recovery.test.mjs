@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
 
@@ -188,18 +190,158 @@ for (const invalid of ["missing", "conflict", "oversized"]) {
     const before = f.store.historyPage([task], { limit: 1 });
     assert.equal(before.items[0].turn.userMessageAuthority, undefined);
     const stages = [];
+    const mutationTimings = [];
     const timing = {
       sync(stage, run) { stages.push(stage); return run(); },
       measure(stage, run) { stages.push(stage); return run(); },
+      sqliteMutation: stage => metrics => mutationTimings.push({ stage, ...metrics }),
     };
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1, timing }), before);
     assert.ok(stages.includes("history-terminal-identity-repair"));
     assert.ok(!stages.includes("history-sqlite-reread"));
+    assert.equal(mutationTimings.length, 1);
+    assert.equal(mutationTimings[0].stage, "history-terminal-identity-repair-sqlite");
+    assert.equal(mutationTimings[0].outcome, "ok");
+    assert.equal(mutationTimings[0].attempts, 1);
+    assert.equal(mutationTimings[0].contentionWaitMs, 0);
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);
     await f.reopen();
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);
   });
 }
+
+test("page recovery skips an ambiguous turn without masking the same ID in another Thread", async (t) => {
+  const first = legacyTurn("shared");
+  const second = legacyTurn("different-position", "01");
+  const other = { ...task, threadId: "other-thread" };
+  const f = await fixture(t, [[task, [first, second]], [other, [first]]], [
+    { turnId: first.id, users: [{ role: "user", clientUserMessageId: "ambiguous", text: "Не заменять" }] },
+    { reference: other, turnId: first.id,
+      users: [{ role: "user", clientUserMessageId: "exact", text: "Заменить" }] },
+  ]);
+  const writer = new DatabaseSync(f.options.databaseFile);
+  try {
+    writer.prepare("UPDATE task_read_model_turns SET id = ? WHERE provider = ? AND thread_id = ? AND id = ?")
+      .run(first.id, task.provider, task.threadId, second.id);
+  } finally {
+    writer.close();
+  }
+  const ambiguous = f.store.historyPage([task], { limit: 2 });
+  assert.equal(ambiguous.items.length, 2);
+  assert.ok(ambiguous.items.every(({ turn }) => turn.id === first.id && !turn.userMessageAuthority));
+  const page = await f.store.readHistoryPage([task, other], { limit: 3 });
+  assert.deepEqual(page.items.filter(item => item.threadId === task.threadId), ambiguous.items);
+  const recovered = page.items.find(item => item.threadId === other.threadId)?.turn;
+  assert.equal(recovered?.userMessageAuthority, "terminal-ledger");
+  assert.deepEqual(recovered.messages.filter(message => message.role === "user")
+    .map(message => message.clientUserMessageId), ["exact"]);
+});
+
+test("repairing multiple positions in a page rebuilds the Thread summary once", async (t) => {
+  const turns = [legacyTurn("unopened", "00"), legacyTurn("repair-a", "01"),
+    legacyTurn("repair-b", "02"), legacyTurn("repair-no-proof", "03")];
+  const f = await fixture(t, [[task, turns]], turns.slice(0, 3).map(turn => ({
+    turnId: turn.id,
+    users: [{ role: "user", clientUserMessageId: `${turn.id}-command`, text: `Уникальный токен ${turn.id}` }],
+  })));
+  const unopened = f.store.history(task).find(turn => turn.id === "unopened");
+  const observer = new DatabaseSync(f.options.databaseFile);
+  try {
+    observer.exec(`
+      CREATE TABLE repair_summary_writes (thread_id TEXT NOT NULL);
+      CREATE TRIGGER observe_repair_totals AFTER INSERT ON chat_thread_totals
+      BEGIN INSERT INTO repair_summary_writes (thread_id) VALUES (NEW.thread_id); END;
+      CREATE TABLE repair_search_writes (thread_id TEXT NOT NULL);
+      CREATE TRIGGER observe_repair_search AFTER UPDATE ON task_message_search_inputs
+      BEGIN INSERT INTO repair_search_writes (thread_id) VALUES (NEW.thread_id); END;
+    `);
+    const phases = [];
+    const options = { ...CHAT_HISTORY_VISIBILITY, limit: 3 };
+    const page = await f.store.readHistoryPage([task], { ...options, timing: {
+      sync(stage, operation) { phases.push(stage); return operation(); },
+      measure(_stage, operation) { return operation(); },
+      start(stage) { phases.push(stage); return () => { throw new Error("unavailable trace sink"); }; },
+    } });
+    assert.deepEqual(page.items.map(({ turn }) => [turn.id, turn.userMessageAuthority ?? null]), [
+      ["repair-a", "terminal-ledger"], ["repair-b", "terminal-ledger"], ["repair-no-proof", null],
+    ]);
+    assert.equal(page.total, 4);
+    assert.deepEqual(f.store.history(task).find(turn => turn.id === "unopened"), unopened);
+    assert.deepEqual(f.store.historyPage([task], options), page);
+    assert.deepEqual(observer.prepare("SELECT thread_id AS threadId FROM repair_summary_writes").all()
+      .map(row => row.threadId), [task.threadId]);
+    assert.deepEqual(observer.prepare("SELECT thread_id AS threadId FROM repair_search_writes").all()
+      .map(row => row.threadId), [task.threadId]);
+    assert.deepEqual(f.store.searchMessages({ references: [task], query: "токен" }).results
+      .map(result => result.turnId).sort(), ["repair-a", "repair-b"]);
+    assert.deepEqual(phases.filter(stage => stage.startsWith("history-terminal-repair-")), [
+      "history-terminal-repair-rows", "history-terminal-repair-search", "history-terminal-repair-order",
+      "history-terminal-repair-commit",
+    ]);
+    await f.reopen();
+    assert.deepEqual(f.store.historyPage([task], options), page);
+  } finally {
+    observer.close();
+  }
+});
+
+test("history repair reports synchronous COMMIT on both failure and success", async (t) => {
+  const turn = legacyTurn("commit-timing");
+  const f = await fixture(t, [[task, [turn]]], [{
+    turnId: turn.id,
+    users: [{ role: "user", clientUserMessageId: "commit-command", text: "commitproof" }],
+  }]);
+  const observer = new DatabaseSync(f.options.databaseFile);
+  const options = { ...CHAT_HISTORY_VISIBILITY, limit: 1 };
+  const before = f.store.historyPage([task], options);
+  const spans = [];
+  const commitStage = "history-terminal-repair-commit";
+  const timingFor = (commandId, failTrace = false) => createHttpReadTiming({
+    commandId, route: "task-history",
+    response: Object.assign(new EventEmitter(), { setHeader() {} }),
+    record(span) {
+      spans.push(span);
+      if (failTrace && span.stage === commitStage) throw new Error("unavailable trace sink");
+    },
+  });
+
+  try {
+    observer.exec(`
+      CREATE TABLE repair_commit_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE repair_commit_child (
+        id INTEGER REFERENCES repair_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+      );
+      CREATE TRIGGER reject_repair_commit AFTER INSERT ON task_message_search_documents
+      WHEN NEW.message_text = 'commitproof'
+      BEGIN INSERT INTO repair_commit_child VALUES (1); END;
+    `);
+    await assert.rejects(
+      f.store.readHistoryPage([task], { ...options, timing: timingFor("commit-failure") }),
+      /FOREIGN KEY constraint failed/,
+    );
+    assert.deepEqual(f.store.historyPage([task], options), before);
+    assert.equal(f.store.searchMessages({ references: [task], query: "commitproof" }).total, 0);
+    assert.equal(observer.prepare("SELECT COUNT(*) AS count FROM repair_commit_child").get().count, 0);
+
+    observer.exec("DROP TRIGGER reject_repair_commit");
+    const after = await f.store.readHistoryPage([task], { ...options, timing: timingFor("commit-retry", true) });
+    assert.equal(after.items[0].turn.userMessageAuthority, "terminal-ledger");
+    await f.reopen();
+    assert.deepEqual(f.store.historyPage([task], options), after);
+
+    const commits = spans.filter(span => span.stage === commitStage && span.outcome !== "started");
+    assert.deepEqual(commits.map(span => [span.commandId, span.outcome, span.metadata.synchronous]), [
+      ["commit-failure", "failed", true],
+      ["commit-retry", "succeeded", true],
+    ]);
+    for (const commit of commits) {
+      const boundary = spans.find(span => span.stage === "http-read" && span.commandId === commit.commandId);
+      assert.equal(commit.metadata.operationSpanId, boundary.metadata.operationSpanId);
+    }
+  } finally {
+    observer.close();
+  }
+});
 
 test("history rereads after a concurrent connection writes during a no-op repair", async (t) => {
   const original = legacyTurn("concurrent-legacy");

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import path from "node:path";
 import { packageFile } from "../filesystem/runtime-package-target.mjs";
 import { deleteVerifiedWindowsEntry } from "./windows-delete-verified-entry.mjs";
@@ -37,6 +38,18 @@ async function ancestors(directory) {
 async function assertDirectories(entries) {
   for (const entry of entries) {
     if (!same(entry, await plainDirectory(entry.file))) throw new Error("backup-ancestor-changed");
+  }
+}
+
+async function discoverStorageRows(readPage) {
+  const rows = [];
+  let after = "";
+  for (;;) {
+    const { items, cursor, done } = readPage({ after, cooperative: true });
+    rows.push(...items);
+    await yieldToEventLoop();
+    if (done) return rows;
+    after = cursor;
   }
 }
 
@@ -129,16 +142,9 @@ export class RuntimeUpdateBackupRetention {
       throw new Error("backup-runtime-root-changed");
     }
     this.#runtimePin ??= physical;
-    const rows = []; let cursor = "", done = false;
-    while (!done) {
-      const page = this.store.listPackageBackupOriginsReadonly({ after: cursor });
-      rows.push(...page.items); cursor = page.cursor; done = page.done;
-    }
-    const evidenceRows = []; let evidenceCursor = "", evidenceDone = false;
-    while (this.store.listInstallerStorageEvidenceReadonly && !evidenceDone) {
-      const page = this.store.listInstallerStorageEvidenceReadonly({ after: evidenceCursor });
-      evidenceRows.push(...page.items); evidenceCursor = page.cursor; evidenceDone = page.done;
-    }
+    const rows = await discoverStorageRows((options) => this.store.listPackageBackupOriginsReadonly(options));
+    const evidenceRows = this.store.listInstallerStorageEvidenceReadonly
+      ? await discoverStorageRows((options) => this.store.listInstallerStorageEvidenceReadonly(options)) : [];
     const entries = [], migrations = []; let unverified = 0;
     const expanded = [];
     for (const operation of rows) {
@@ -172,11 +178,12 @@ export class RuntimeUpdateBackupRetention {
       let entry;
       try { entry = this.#original(operation, evidence, artifact); }
       catch { unverified++; continue; }
-      const child = this.store.latestStorageArtifactReadonly(this.id, entry.id);
+      const matchesMetadata = metadata => metadata?.binding?.snapshotDigest === entry.snapshotDigest
+        && (metadata?.updateBackupPrune?.complete === true
+          || ["removed", "already-removed"].includes(metadata?.result?.status));
+      const child = this.store.latestStorageArtifactReadonly(this.id, entry.id, { matchesMetadata });
       const exists = await lstat(entry.snapshot.directory, { bigint: true }).catch(error => { if (missing(error)) return null; throw error; });
-      const retired = child?.metadata?.binding?.snapshotDigest === entry.snapshotDigest
-        && (child.metadata?.updateBackupPrune?.complete === true
-          || ["removed", "already-removed"].includes(child.metadata?.result?.status));
+      const retired = matchesMetadata(child?.metadata);
       if (retired && (!exists || entry.snapshot.keepRoot && (await Promise.all(entry.snapshot.files.map(file =>
         lstat(path.join(entry.snapshot.directory, file.path)).then(() => false, error => { if (missing(error)) return true; throw error; })))).every(Boolean))) continue;
       entry.missing = !exists;
@@ -190,8 +197,17 @@ export class RuntimeUpdateBackupRetention {
       if (!entry.artifact && evidence?.backupUnverified) unverified++;
       entries.push(entry);
     }
-    const duplicate = new Set(entries.filter((entry, i) => entries.some((other, j) => j !== i
-      && normalize(entry.snapshot.directory) === normalize(other.snapshot.directory))).map(e => e.id));
+    const firstIdByDirectory = new Map();
+    const duplicate = new Set();
+    for (const entry of entries) {
+      const directory = normalize(entry.snapshot.directory);
+      if (firstIdByDirectory.has(directory)) {
+        duplicate.add(firstIdByDirectory.get(directory));
+        duplicate.add(entry.id);
+      } else {
+        firstIdByDirectory.set(directory, entry.id);
+      }
+    }
     for (const entry of entries) if (duplicate.has(entry.id)) { entry.protected = true; entry.duplicated = true; }
     const backups = entries.filter(entry => !entry.artifact);
     const protectedCount = backups.filter(entry => entry.protected).length;

@@ -114,7 +114,8 @@ export class TaskNavigationService {
     return { changed: true };
   }
 
-  async activate(binding) {
+  async activate(binding, timing) {
+    const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
     const project = this.findProject(binding.projectRoot);
     if (!project) throw new Error("проект привязанного сообщения больше не разрешён");
     if (binding.provider !== "codex" && binding.provider !== "claude") {
@@ -150,19 +151,19 @@ export class TaskNavigationService {
       }
     }
     if (streamSettings && !streamSettings.explicit) {
-      await this.rememberStreamAgentSettings?.(binding.streamId ?? null);
+      await measure("select-stream-settings-save", () => this.rememberStreamAgentSettings?.(binding.streamId ?? null));
     }
     this.setLatestDiff(this.storedTaskDiff(this.taskRunKey(this.selectedTask())) ?? "");
     try {
       // A UI selection is local state. Provider startup belongs to the first
       // command that actually needs the provider, never to a harmless click.
-      await this.saveState();
+      await measure("select-state-save", () => this.saveState());
       return { changed: true, activeTitle: this.activeTaskTitle() };
     } catch (error) {
       this.selectionStore.restore(previousSelection);
       this.setLatestDiff(previous.latestDiff);
       this.restoreCodexPreferences(previous.preferences);
-      await this.saveState();
+      await measure("select-state-rollback-save", () => this.saveState());
       throw error;
     }
   }

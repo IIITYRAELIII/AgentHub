@@ -426,6 +426,11 @@ a new sample after cooldown. See ADR-HUB-583-repeat-runtime-cpu-sample.
 This temporary owning-operator diagnostic is removable once the common runtime
 stall is localized and its corrected production path has verified AFTER evidence;
 it is not itself a latency fix or a new event-loop monitor.
+The read-only command report pairs an exact command timeline with retained CPU
+sample windows that overlap it in the same instance and release. Reported stack
+locations describe sampled work across the process. Timing spans separately
+describe the command and its elapsed waits. Overlap alone gives no attribution
+and missing coverage remains explicit.
 
 Restart readiness checkpoints use the original restart operation ID and bounded
 content-free blocker run IDs/counts, pending-admission state and request time.
@@ -861,6 +866,9 @@ It retains the same per-payload and aggregate byte bounds. Primary-key terminal
 lookups and indexed exact-turn read-model queries never hydrate the rest of a
 Thread. Recovery commits only the addressed turn positions and their history
 search documents through the existing asynchronous SQLite mutation owner.
+After repairing multiple positions in a Thread, that same transaction rebuilds
+its history order and totals once. A missing summary still triggers a full
+order reconstruction before commit.
 Already repaired pages remain read-only; stale cached or delayed history cannot
 replace the durable `terminal-ledger` authority.
 The persisted user-recovery version includes attachment recovery. Version-1
@@ -869,6 +877,11 @@ not repeat terminal payload reads or enter the mutation lane solely for recovery
 This attachment upgrade does not invalidate the completed global Journal
 terminal-history backfill. Recent startup recovery and old-page repair retain
 their own bounded recovery version instead of rewriting unopened Threads.
+The history trace records one SQLite repair outcome under the original request
+ID for each page mutation. It separates time before
+dequeue, execution, persistence attempts and SQLite contention. The enclosing
+history repair span still measures the user-visible wait; these intervals are
+nested and must not be added to it.
 
 Runtime durability saves coalesce pending requests before snapshot capture while
 preserving each caller's persistence fence. After the durable command ledger has
@@ -911,6 +924,13 @@ echoed HTTP request identity on the observed same-origin response. Resource
 queue, time to headers, body delivery and JSON read remain diagnostic evidence
 under the original command ID. Missing or aborted entries supply no fabricated
 timing and never affect recovery or acknowledgement.
+Queue controls and Stream moves use the same browser and HTTP timing. A queue
+control keeps the interaction ID separate from the addressed message ID and
+records its bounded subaction. The captured queue click ID follows deferred
+controls, composer transfer and its readback across asynchronous boundaries.
+Separate started and terminal spans distinguish
+per-item action waiting from execution and the awaited persistence, provider,
+composer, cleanup and presentation phases. Trace writes are best effort.
 Synchronous SQLite stores on the Hub loop reuse initialized handles,
 batch hierarchy metadata reads and use immediate `SQLITE_BUSY` failure with
 asynchronous retry rather than blocking busy waits. Mutation retries are
@@ -938,7 +958,9 @@ retry, total duration, depth and oldest pending age using a monotonic clock.
 The contention budget starts at dequeue. A drain fence is not a success receipt:
 the caller must observe its individual write result. These queues live in memory;
 accepted-message and terminal recovery continue to rely on their existing
-durable ledgers/outboxes. A bounded SQL retry does not establish durability by
+durable ledgers/outboxes. Derived task-title synchronization checks the journal
+revision on each committed batch and releases the writer between batches.
+Its existing trace reports transaction count, total and longest lock interval. A bounded SQL retry does not establish durability by
 itself and cannot justify replaying an unknown external effect.
 
 Unchanged journal HTTP/WebView reads resolve their ETag from content-free SQLite
@@ -1088,6 +1110,11 @@ arguments, content, tokens or paths. Client admission and final-result projectio
 join that original. Existing TaskGit traces retain queue/lease, composition,
 Git/I/O and persistence timings; do not count nested spans as additional wall
 time. Fast receipt delivery does not claim that composition became faster.
+Release planning seeks durable selected Test outcomes by Task in the existing
+journal. The partial index limits reads to outcomes that claim selected Test
+evidence. Exact result and repository validation, ordering and the existing
+proof limit still apply. The writable Task store creates the index for existing
+journals. A read-only Task store can read the same outcomes before migration.
 Transport deadlines remain distinct from real operation outcomes. Only read
 reconnection uses the existing transport cadence; valid work receives no new
 total deadline, arbitrary size cap or global execution lane.
@@ -1133,6 +1160,13 @@ at preview/admission, not rehashed before every deleted entry. A large copy may
 require multiple cooperative batches; observed pending excess is not a claim that
 five copies already remain. No production speed or disk saving is inferred from
 private fixture timings, and no periodic whole-disk scan is introduced.
+Backup original and installer evidence pages use their exact partial indexes in
+operation-ID order. Legacy read-only databases retain the same page query until
+the owning writable schema initialization creates the indexes. The background
+inventory reads the indexed pages in smaller batches and yields to the Node
+event loop between reads. It keeps the original page size on the legacy scan
+so it does not multiply scans before migration. Candidate eligibility and the
+artifact owner's deletion validation stay unchanged.
 
 
 The existing directory-security owner may avoid a repeated icacls invocation

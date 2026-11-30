@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import childProcess, { execFile, execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +10,8 @@ import { promisify } from "node:util";
 import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { defaultRuntimeRoot } from "../../../src/infrastructure/filesystem/runtime-layout.mjs";
+import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+import { partialOwnGitPublication } from "../../fixtures/own-git-publication-fixture.mjs";
 
 const run = promisify(execFile);
 const git = async (cwd, ...args) => (await run("git", args, { cwd, windowsHide: true })).stdout.trim();
@@ -66,6 +70,9 @@ async function fixture(t) {
 
 test("ordinary Test inherits exact published notes/version while main remains fixed, with terminal publication fencing", async t => {
   const f = await fixture(t), operationId = "published-notes-test";
+  // A locally selected build can lack retained source while the exact published
+  // Git history needed by Test is still available.
+  await save(f.runtimeRoot, "current.json", JSON.stringify({ current: "local-dev-without-source" }));
   const result = await f.service.snapshotAndMerge({ taskId: f.taskId, projectRoot: f.primary, operationId });
   assert.equal(result.integration.integrated, true);
   assert.equal(result.snapshot.headCommit, f.task.resultCommit);
@@ -96,6 +103,28 @@ test("ordinary Test keeps dev notes and still refuses unpublished package versio
   const data = JSON.parse(await readFile(file, "utf8")); data.version = "9.9.9";
   await writeFile(file, JSON.stringify(data) + "\n"); await commit(f.source.projectRoot, "unpublished version");
   await assert.rejects(f.service.snapshotAndMerge({ taskId: f.taskId, projectRoot: f.primary, operationId: "foreign-version" }), /release-owned package-version/u);
+});
+
+test("ordinary Await ignores archived publication receipts for a foreign repository or base", async t => {
+  const f = await fixture(t);
+  await save(f.runtimeRoot, "current.json", "invalid unrelated installation");
+  await git(f.primary, "remote", "set-url", "origin", path.join(f.root, "unavailable-origin.git"));
+  const candidate = new TaskIntegrationGitService({ dataDir: f.dataDir, environment: f.environment });
+  const request = { projectRoot: f.primary, publishedRevision: f.published, agreedMainCommit: f.main,
+    tasks: [f.task], planRevision: "foreign-legacy", ordinarySelection: true };
+  const tree = await git(f.primary, "rev-parse", f.published + "^{tree}");
+  const identity = { dataDir: f.dataDir, repositoryRoot: f.primary, localMainCommit: f.main,
+    publishedRevision: f.published, commit: f.published, tree, sourceBaseCommit: f.task.resultCommit, taskId: f.taskId };
+  for (const [operationId, mismatch] of [
+    ["foreign-repository", { repositoryRoot: path.join(f.root, "foreign-repository") }],
+    ["foreign-main", { localMainCommit: f.task.resultCommit }],
+    ["foreign-publication", { publishedRevision: f.main }],
+  ]) {
+    const input = { ...identity, ...mismatch, operationId };
+    const receipt = partialOwnGitPublication(input);
+    assert.ok(receipt.read({ ...input, originCommit: f.published, taskIds: [f.taskId] }));
+    assert.equal(await candidate.deriveInstalledLocalSourceBaselineForSelection(request), null);
+  }
 });
 
 test("ordinary candidate accepts only exact durable published context over the fixed agreed main", async t => {
@@ -145,3 +174,43 @@ test("ordinary candidate refuses publication record drift before the owning comm
   assert.equal(committed, false);
   assert.equal(await git(f.primary, "rev-parse", "refs/heads/main"), f.main);
 });
+
+for (const input of ["publication generation", "adoption ref"]) {
+  test(`ordinary Await refuses late ${input} drift before Task persistence`, async t => {
+    const f = await fixture(t);
+    const candidate = new TaskIntegrationGitService({ dataDir: f.dataDir, environment: f.environment });
+    const originalSpawn = childProcess.spawn;
+    let armed = false, injected = 0, committed = false;
+    childProcess.spawn = function (bin, args, options) {
+      if (armed && args?.includes("for-each-ref") && args.includes("refs/agent-hub/upstream-adoptions/")) {
+        armed = false;
+        injected++;
+        if (input === "publication generation") {
+          writeFileSync(path.join(f.runtimeRoot, "publication-state.json"),
+            JSON.stringify({ ...f.publication(), generation: "changed-during-adoption-read" }));
+        } else {
+          const ref = `refs/agent-hub/upstream-adoptions/${f.taskId}/${taskRepositoryKey(f.primary)}/${f.task.resultCommit}/${f.published}`;
+          // A late selected ref with a non-receipt object must refuse promotion.
+          execFileSync("git", ["update-ref", ref, f.published], { cwd: f.primary, windowsHide: true });
+        }
+      }
+      return originalSpawn.call(this, bin, args, options);
+    };
+    syncBuiltinESMExports();
+    t.after(() => {
+      childProcess.spawn = originalSpawn;
+      syncBuiltinESMExports();
+    });
+    await assert.rejects(candidate.prepareCandidate({ projectRoot: f.primary, workspaceId: "fixture",
+      planRevision: "late-authority-change", frozenTasks: [f.task], approvedBaseCommit: f.main,
+      awaitOperationId: "same-await-original", readAcceptedAwaitOutcome: async () => null,
+      validateBeforeCommit: async ({ final, deferGitBaseValidation } = {}) => {
+        assert.equal(deferGitBaseValidation, true);
+        if (final) armed = true;
+      },
+      commitPrepared: async () => { committed = true; },
+    }), input === "publication generation" ? /published metadata authority changed/u : /upstream adoption receipt/u);
+    assert.equal(injected, 1);
+    assert.equal(committed, false);
+  });
+}

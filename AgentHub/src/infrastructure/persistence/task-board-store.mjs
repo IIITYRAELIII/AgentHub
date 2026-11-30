@@ -20,6 +20,7 @@ import {
   normalizedTaskTitle,
   normalizedTaskWorkflowStatus,
   TASK_WORKFLOW_STATUSES,
+  TaskLifecycleBeginContentionError,
   TaskLifecycleBeginRejectedError,
   workflowAdmissionNoEffectEvidence,
   ordinaryAwaitOriginalArguments,
@@ -48,6 +49,7 @@ import {
   taskChecklistProjectionMap,
   taskChecklistRequestOutcome,
   manualDeliveryReleaseReferenceEvidence,
+  TASK_TITLE_WHITESPACE,
 } from "./task-checklist-repository.mjs";
 
 const NOTES_COLUMN_ID = "notes";
@@ -62,6 +64,20 @@ export const LATEST_TASK_SQUASH_TRANSFER_OUTCOME_SQL = `
     WHERE kind = 'workflow'
       AND json_extract(result_json, '$.evidence.squashTransfer.source.taskId') = ?
   ) ORDER BY completed_at_ms DESC LIMIT 1
+`;
+
+const SELECTED_TEST_OUTCOME_PREDICATE = `
+  kind = 'workflow' AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
+  AND (json_extract(result_json, '$.evidence.selectedCompositionRequired') = 1
+    OR json_type(result_json, '$.evidence.selectedComposition') IS NOT NULL)
+`;
+
+export const SELECTED_TEST_OUTCOME_SQL = `
+  SELECT result_json FROM hub_task_lifecycle_outcomes
+  WHERE task_id = ? AND ${SELECTED_TEST_OUTCOME_PREDICATE}
+    AND EXISTS (SELECT 1 FROM json_each(result_json, '$.task.gitReferences')
+      WHERE json_extract(value, '$.resultCommit') = ?)
+  ORDER BY completed_at_ms DESC, operation_id LIMIT 65
 `;
 
 function sameResolvedPath(left, right) {
@@ -304,6 +320,9 @@ function configure(database) {
     CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_squash_source_idx
       ON hub_task_lifecycle_outcomes(json_extract(result_json, '$.evidence.squashTransfer.source.taskId'))
       WHERE kind = 'workflow';
+    CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_selected_test_idx
+      ON hub_task_lifecycle_outcomes(task_id, completed_at_ms DESC, operation_id)
+      WHERE ${SELECTED_TEST_OUTCOME_PREDICATE};
     CREATE TABLE IF NOT EXISTS hub_task_release_revisions (
       task_id TEXT NOT NULL,
       task_revision INTEGER NOT NULL,
@@ -790,6 +809,16 @@ function sourceTaskRow(database, { source, chatId, userId, messageId }) {
       && linkedMessageIds.includes(identity[2]);
   }) ?? null;
 }
+
+const COMPACT_TASK_COLUMNS = `
+  id, task_number, title, category, bucket, status, workflow_status, blocked_by_json,
+  workspace_id, stream_id, source, source_key, source_json, placement_source,
+  triage_status, triage_confidence, triage_reason, triage_error, created_at_ms,
+  updated_at_ms, started_at_ms, completed_at_ms, row_revision, release_revision,
+  start_request_id, start_stream_name, start_destination_stream_id, start_effect_state,
+  start_effect_owner_id, board_order,
+  CASE WHEN COALESCE(trim(title, ?), '') = '' THEN COALESCE(corrected_text, raw_text) END AS raw_text
+`;
 
 function taskFromRow(row) {
   if (!row) return null;
@@ -1682,14 +1711,16 @@ export class TaskBoardStore {
     });
   }
 
-  list({ includeDone = true, includeDetails = true } = {}) {
+  list({ includeDone = true, includeDetails = true, compactPresentation = false } = {}) {
     return this.#withDatabase((database) => {
-      const rows = database.prepare(`
-        SELECT * FROM hub_board_tasks
+      const compact = compactPresentation && !includeDetails;
+      const query = database.prepare(`
+        SELECT ${compact ? COMPACT_TASK_COLUMNS : "*"} FROM hub_board_tasks
         ${includeDone ? "" : "WHERE status != 'done'"}
         ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'started' THEN 1 ELSE 2 END,
           bucket, workspace_id, board_order, created_at_ms, id
-      `).all();
+      `);
+      const rows = compact ? query.all(TASK_TITLE_WHITESPACE) : query.all();
       const checklistProjections = taskChecklistProjectionMap(database, rows.map((row) => row.id));
       if (includeDetails) return rows.map((row) => this.#taskWithRelease(database, row, checklistProjections));
       const history = this.#tableExists(database, "hub_task_turn_projection_versions")
@@ -2895,7 +2926,11 @@ export class TaskBoardStore {
     const target = targetWorkflowStatus == null ? null : normalizedTaskWorkflowStatus(targetWorkflowStatus);
     const timestamp = this.now();
     return this.#withDatabase((database) => {
-      database.exec("BEGIN IMMEDIATE");
+      try { database.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if ([5, 6].includes(Number(error.errcode) & 0xff)) throw new TaskLifecycleBeginContentionError(error);
+        throw error;
+      }
       try {
         if (database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(operation)) {
           throw new Error("Task lifecycle operation already has a terminal outcome");
@@ -3361,16 +3396,7 @@ export class TaskBoardStore {
   }
 
   #selectedCompositionForRelease(database, { taskId, projectRoot, resultCommit }) {
-      const rows = database.prepare(`
-        SELECT result_json FROM hub_task_lifecycle_outcomes
-        WHERE task_id = ? AND kind = 'workflow'
-          AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
-          AND EXISTS (SELECT 1 FROM json_each(result_json, '$.task.gitReferences')
-            WHERE json_extract(value, '$.resultCommit') = ?)
-          AND (json_extract(result_json, '$.evidence.selectedCompositionRequired') = 1
-            OR json_type(result_json, '$.evidence.selectedComposition') IS NOT NULL)
-        ORDER BY completed_at_ms DESC, operation_id LIMIT 65
-      `).all(taskId, resultCommit);
+      const rows = database.prepare(SELECTED_TEST_OUTCOME_SQL).all(taskId, resultCommit);
       if (rows.length > 64) throw selectedCompositionRequiredError("Test outcome history exceeds bounded proof lookup");
       let selected = null;
       for (const row of rows) {
