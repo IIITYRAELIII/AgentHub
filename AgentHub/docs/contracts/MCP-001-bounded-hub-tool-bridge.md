@@ -281,7 +281,9 @@ A rejected lifecycle begin is terminal only after its transaction rolls back.
 A fresh workflow with no earlier effects can also fail when its SQLite BEGIN
 was positively refused before any write. If the first receipt write is also
 busy, the existing original-owner completion diagnostic can record the same
-failed disposition atomically. A contended UNKNOWN write can be completed by
+failed disposition. Both writes require the exact receipt and execution owner,
+no cancellation, and absence of a transition or outcome for the original
+inside the transaction that sets the receipt to failed. A contended UNKNOWN write can be completed by
 that same diagnostic transaction without interpreting Git effects. An existing
 foreign transition, cancellation or terminal receipt remains untouched.
 

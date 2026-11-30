@@ -1317,9 +1317,20 @@ export class WorkspaceCatalogStore {
     });
   }
 
-  failMcpOperation(requestId, error, evidence = null) {
+  failMcpOperation(requestId, error, evidence = null, unenteredWorkflowOwner = null) {
     const id = safeIdentifier(requestId, "MCP request id");
+    if (unenteredWorkflowOwner) {
+      return this.#transaction(() => {
+        const row = this.#ownedCompletionReceipt(id, unenteredWorkflowOwner);
+        if (!this.#unenteredWorkflowReceipt(row)) return row;
+        return this.#writeMcpFailure(id, error, evidence);
+      });
+    }
     if (this.claimCustodyForOriginal(id)) throw new TaskClaimContinuationWithdrawnError();
+    return this.#writeMcpFailure(id, error, evidence);
+  }
+
+  #writeMcpFailure(id, error, evidence) {
     const updated = this.#database.prepare(`
       UPDATE hub_mcp_operations
       SET status = 'failed', receipt_state = 'failed', result_json = ?, error_text = ?, completed_at_ms = ?
@@ -1394,15 +1405,30 @@ export class WorkspaceCatalogStore {
     ).get(id));
   }
 
+  #ownedCompletionReceipt(requestId, { identity, ownerId }) {
+    const row = this.mcpOperation(requestId);
+    if (!row || Object.entries(identity ?? {}).length !== 8 || identity.actorKind !== (row.actorKind ?? "provider")
+        || !["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
+          .every(key => identity[key] === row[key])) throw new Error("Completion diagnostic receipt identity differs");
+    if (["succeeded", "failed"].includes(row.status) || row.taskExecution?.cancellation) return row;
+    if (this.claimCustodyForOriginal(requestId) || row.taskExecution?.protocol !== "task-operation-interruption-v1"
+        || !ownerId || row.taskExecution.ownerId !== ownerId) throw new Error("Completion diagnostic execution owner differs");
+    return row;
+  }
+
+  #unenteredWorkflowReceipt(row) {
+    // Both receipt writers inspect the winning lifecycle state under their
+    // transaction's write reservation before changing the receipt.
+    return row.toolName === "hub_task_status_update" && row.receiptState === "pending"
+      && !row.taskExecution?.cancellation
+      && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE operation_id = ?").get(row.requestId)
+      && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(row.requestId);
+  }
+
   recordMcpOperationCompletionFailure(requestId, { identity, ownerId, diagnostic, settlement = null } = {}) {
     return this.#transaction(() => {
-      const row = this.mcpOperation(requestId);
-      if (!row || Object.entries(identity ?? {}).length !== 8 || identity.actorKind !== (row.actorKind ?? "provider")
-          || !["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
-            .every(key => identity[key] === row[key])) throw new Error("Completion diagnostic receipt identity differs");
+      const row = this.#ownedCompletionReceipt(requestId, { identity, ownerId });
       if (["succeeded", "failed"].includes(row.status) || row.taskExecution?.cancellation) return row;
-      if (this.claimCustodyForOriginal(requestId) || row.taskExecution?.protocol !== "task-operation-interruption-v1"
-          || !ownerId || row.taskExecution.ownerId !== ownerId) throw new Error("Completion diagnostic execution owner differs");
       if (diagnostic?.version !== 1 || diagnostic.kind !== "mcp-completion-failure-v1"
           || diagnostic.effects !== "retained_unknown" || typeof diagnostic.effectCompleted !== "boolean"
           || ![diagnostic.originalError, diagnostic.persistenceError].every(error => error
@@ -1415,10 +1441,9 @@ export class WorkspaceCatalogStore {
       // After a contended receipt write, the existing diagnostic transaction
       // can settle that exact receipt without re-entering the Task or Git owner.
       const pendingWorkflow = row.toolName === "hub_task_status_update" && row.receiptState === "pending";
-      const unentered = settlement === "failed" && pendingWorkflow && !diagnostic.effectCompleted
+      const unentered = settlement === "failed" && !diagnostic.effectCompleted
         && diagnostic.originalError.code === "TASK_LIFECYCLE_BEGIN_REJECTED"
-        && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE operation_id = ?").get(requestId)
-        && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(requestId);
+        && this.#unenteredWorkflowReceipt(row);
       const disposition = unentered ? "failed" : pendingWorkflow && settlement === "unknown" ? "unknown" : null;
       const changed = this.#database.prepare(`UPDATE hub_mcp_operations SET task_execution_json=?,
         receipt_state=COALESCE(?,receipt_state), status=COALESCE(?,status),

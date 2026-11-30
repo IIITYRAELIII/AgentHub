@@ -51,6 +51,12 @@ function completionError(error) {
     message: String(error?.message ?? error ?? "Unknown failure").slice(0, 4000) };
 }
 
+function completionReceiptOwner(receipt, ownerId) {
+  const keys = ["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"];
+  return { identity: { ...Object.fromEntries(keys.map(key => [key, receipt[key]])),
+    actorKind: receipt.actorKind ?? "provider" }, ownerId };
+}
+
 function definiteMcpMutationFailure(error) {
   return error instanceof TaskClaimCustodyRejectedError || error instanceof TaskInputValidationError
     || error instanceof TaskIntegrationConflictError || error instanceof TaskAwaitIntegrationError
@@ -1174,8 +1180,7 @@ export class HubMcpService {
       if (typeof this.workspaceCatalog.recordMcpOperationCompletionFailure === "function") {
         diagnosticOutcome = "failed";
         const receipt = await this.workspaceCatalog.recordMcpOperationCompletionFailure(started.requestId, {
-          identity: { ...Object.fromEntries(["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
-            .map(key => [key, started[key]])), actorKind: started.actorKind ?? "provider" }, ownerId, diagnostic,
+          ...completionReceiptOwner(started, ownerId), diagnostic,
           settlement: failure.receiptSettlement ?? null,
         });
         if (["succeeded", "failed"].includes(receipt?.status)) { diagnosticOutcome = "terminal-winner"; return; }
@@ -3227,8 +3232,12 @@ export class HubMcpService {
         if (definiteMcpMutationFailure(error)) {
           const beforeWorkflow = error instanceof TaskLifecycleBeginRejectedError
             && error.cause instanceof TaskLifecycleBeginContentionError;
-          await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error),
-            beforeWorkflow ? "failed" : null);
+          if (beforeWorkflow) {
+            const owner = completionReceiptOwner(started, admittedExecution?.ownerId);
+            await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error, null, owner), "failed");
+          } else {
+            await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error));
+          }
           throw error;
         }
         const durableLifecycle = ["hub_task_start", "hub_task_reassign"].includes(toolName)

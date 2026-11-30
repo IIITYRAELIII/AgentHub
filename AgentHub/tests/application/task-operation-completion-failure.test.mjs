@@ -374,8 +374,11 @@ test('successful work creates no additional failure timing spans', async t => {
 });
 
 
-for (const stage of ["begin", "commit"]) {
-  test("Await settles the same receipt when real SQLite contention clears at diagnostics: " + stage, async t => {
+for (const [stage, settlement, competingLifecycle] of [
+  ["begin", "first", false], ["begin", "diagnostic", false], ["commit", "diagnostic", false],
+  ["begin", "first", true], ["begin", "diagnostic", true],
+]) {
+  test(`Await SQLite contention at ${stage}: ${settlement} receipt write${competingLifecycle ? " with competing lifecycle" : ""}`, async t => {
     const f = await setup(t);
     const workspace = f.catalog.workspace(f.prior.workspaceId);
     await f.catalog.updateWorkspaceSettings(workspace.id, {...workspace.settings, releaseWorkflowEnabled: true});
@@ -389,14 +392,22 @@ for (const stage of ["begin", "commit"]) {
       const queueReceiptWrite = f.rawCatalog.runMutation.bind(f.rawCatalog);
       f.rawTasks.runMutation = (write, options) => queueTaskWrite(write, {...options, timeoutMs: 30});
       f.rawCatalog.runMutation = (write, options) => queueReceiptWrite(write, {...options, timeoutMs: 30});
-      const record = f.rawCatalog.recordMcpOperationCompletionFailure.bind(f.rawCatalog);
       let preparations = 0;
-      let diagnostics = 0;
-      f.rawCatalog.recordMcpOperationCompletionFailure = (...args) => {
+      let settlementAttempts = 0;
+      const settle = settlement === "first" ? "failMcpOperation" : "recordMcpOperationCompletionFailure";
+      const originalSettlement = f.rawCatalog[settle].bind(f.rawCatalog);
+      f.rawCatalog[settle] = (...args) => {
         assert.equal(writer.isTransaction, true);
-        diagnostics += 1;
+        settlementAttempts += 1;
         writer.exec("ROLLBACK");
-        return record(...args);
+        if (competingLifecycle) {
+          const result = f.rawTasks.beginLifecycleTransition(task.id, {
+            operationId: f.args.request_id, kind: "workflow", targetWorkflowStatus: "awaiting_implementation",
+            expectedRevision: task.revision,
+          });
+          assert.equal(result.phase, "pending_git");
+        }
+        return originalSettlement(...args);
       };
       f.hub.taskLifecycle = new TaskLifecycleService({taskBoard: f.tasks, workspaceCatalog: f.catalog,
         taskGitWorkspaces: f.workspaces, releasePreflight: {
@@ -412,18 +423,22 @@ for (const stage of ["begin", "commit"]) {
         }});
       Object.assign(f.args, {request_id: "await-real-sqlite-" + stage, status: "awaiting_implementation",
         expected_task_revision: task.revision, expected_workflow_status: "testing"});
-      await assert.rejects(f.hub.call("hub_task_status_update", f.args), {code: "MCP_COMPLETION_PERSISTENCE_FAILED"});
+      await assert.rejects(f.hub.call("hub_task_status_update", f.args), {
+        code: settlement === "first" ? "TASK_LIFECYCLE_BEGIN_REJECTED" : "MCP_COMPLETION_PERSISTENCE_FAILED",
+      });
       const receipt = await f.get();
-      assert.equal(receipt.taskOperation.status, stage === "begin" ? "failed" : "unknown");
+      const status = competingLifecycle ? "pending" : stage === "begin" ? "failed" : "unknown";
+      assert.equal(receipt.taskOperation.status, status);
       assert.equal(receipt.taskOperation.active, false);
-      assert.equal(receipt.taskOperation.completionFailure.persistenceError.code, "ERR_SQLITE_ERROR");
+      assert.equal(receipt.taskOperation.completionFailure?.persistenceError.code,
+        settlement === "first" ? undefined : "ERR_SQLITE_ERROR");
       assert.equal(f.tasks.lifecycleTransition(f.args.request_id)?.phase ?? null,
-        stage === "begin" ? null : "pending_git");
+        competingLifecycle || stage === "commit" ? "pending_git" : null);
       assert.equal(f.tasks.lifecycleOutcome(f.args.request_id), null);
       assert.equal(f.tasks.task(task.id).revision, task.revision);
       await f.hub.submitTaskOperation("hub_task_status_update", f.args);
       assert.equal(preparations, stage === "begin" ? 0 : 1);
-      assert.equal(diagnostics, 1);
+      assert.equal(settlementAttempts, 1);
     } finally {
       if (writer.isTransaction) writer.exec("ROLLBACK");
       writer.close();
