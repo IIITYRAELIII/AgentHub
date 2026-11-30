@@ -8,6 +8,12 @@ const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
 const DEFAULT_PROJECTION_RETRY_LIMIT = 6;
 
+function terminalTraceCommandId(item) {
+  const completion = item?.payload?.completion ?? item ?? {};
+  return String(item?.payload?.history?.clientUserMessageId ?? completion.clientUserMessageId ?? "").trim()
+    || `terminal:${completion.provider ?? "hub"}:${completion.threadId ?? "recovery"}:${completion.turnId ?? "outbox"}`;
+}
+
 export function transientTurnProjectionFailure(error) {
   const code = String(error?.code ?? "").trim().toUpperCase();
   const primarySqliteCode = Number(error?.errcode) & 0xff;
@@ -153,11 +159,8 @@ export class TurnEndDeliveryService {
 
   #measure(stage, item, operation, metadata = {}) {
     const completion = item?.payload?.completion ?? item ?? {};
-    const history = item?.payload?.history ?? {};
-    const commandId = String(history.clientUserMessageId ?? completion.clientUserMessageId ?? "").trim()
-      || `terminal:${completion.provider ?? "hub"}:${completion.threadId ?? "recovery"}:${completion.turnId ?? "outbox"}`;
     return this.commandTrace?.measureBestEffort ? this.commandTrace.measureBestEffort({
-      commandId, stage, transport: "server-runtime",
+      commandId: terminalTraceCommandId(item), stage, transport: "server-runtime",
       metadata: {
         provider: item?.provider ?? completion.provider,
         threadId: item?.threadId ?? completion.threadId,
@@ -404,7 +407,7 @@ export class TurnEndDeliveryService {
             }
             if (this.ensureTurnUsageFact) {
               await measure("terminal-usage-fact", claimed,
-                () => this.ensureTurnUsageFact(projectedCompletion));
+                () => this.ensureTurnUsageFact(projectedCompletion, { traceCommandId: terminalTraceCommandId(claimed) }));
             }
             let flushFailure = null;
             if (waitForProjection) {

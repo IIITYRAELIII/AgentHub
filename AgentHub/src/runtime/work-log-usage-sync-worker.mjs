@@ -447,7 +447,15 @@ async function handle(message) {
       return result;
     }
     case "import-snapshot": return store.importSnapshot(message.payload.snapshot);
-    case "ensure-turn-fact": return store.ensureTurnFact(message.payload.fact);
+    case "ensure-turn-fact": {
+      const startedAt = performance.now();
+      message.measurements = { queueWaitMs: message.queueWaitMs, workerThreadId: threadId };
+      try {
+        return await store.ensureTurnFact(message.payload.fact);
+      } finally {
+        message.measurements.durationMs = performance.now() - startedAt;
+      }
+    }
     case "reconcile-snapshot": return store.reconcileSnapshot(message.payload.snapshot);
     case "replace-events": return store.replaceEvents(message.payload.events);
     case "adopt-device-ids": return store.adoptDeviceIds(message.payload.deviceIds);
@@ -506,7 +514,8 @@ parentPort.on("message", (message) => {
     message.queueWaitMs = performance.now() - queuedAt;
     try {
       const value = await handle(message);
-      parentPort.postMessage({ id: message.id, value });
+      parentPort.postMessage({ id: message.id, value,
+        ...(message.type === "ensure-turn-fact" ? { measurements: message.measurements } : {}) });
       if (message.type === "close") parentPort.close();
     } catch (error) {
       parentPort.postMessage({ id: message.id, error: serializedError(error, message.measurements) });
