@@ -11,7 +11,7 @@ import { retryAgentHubStartup } from "../application/agent-hub-startup-coordinat
 import { StreamMessagePinService } from "../application/stream-message-pin-service.mjs";
 import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-directory-picker-service.mjs";
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
-  installerCutoverSnapshot, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
+  installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 import { readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 
@@ -645,9 +645,13 @@ export function createDesktopShellComposition({
         store: maintenanceOperations, dataDir: config.dataDir, observe: runtimeHealth,
         isStopping: () => hostState.stopping || !desktopRunCoordinator,
       }, params),
-      wakeRefusedInstallerWait: ({ operationId }) => wakeRefusedInstallerWait({
-        store: maintenanceOperations, dataDir: config.dataDir, wake: wakeDeferredInputs,
-      }, operationId),
+      wakeRefusedInstallerWait: async ({ operationId }) => {
+        const owner = { store: maintenanceOperations, dataDir: config.dataDir };
+        await settlePreApplyInstallerRecovery({
+          ...owner, health: runtimeHealth(), operationId,
+        });
+        return wakeRefusedInstallerWait({ ...owner, wake: wakeDeferredInputs }, operationId);
+      },
       retryStartup: retryAgentHubStartup,
       taskHistory: desktopReadSystem.desktopTaskHistory,
       rateLimitHistory: desktopReadSystem.desktopRateLimitHistory,

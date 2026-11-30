@@ -1,4 +1,5 @@
 import path from "node:path";
+import { settlePreApplyInstallerRecovery } from "../application/installer-cutover.mjs";
 
 import { DurableApplicationCommandDispatcher } from "../application/durable-application-command-dispatcher.mjs";
 import { findMessageBinding } from "../infrastructure/persistence/message-bindings.mjs";
@@ -385,7 +386,17 @@ export function createExecutionBootstrapPhase({
       api.retryPendingTurnEndProjections({ ...options, recoverProjecting: true }),
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
-    startRuntimeTimers: runtime.startRuntimeTimers,
+    startRuntimeTimers: async () => {
+      try {
+        const health = await api.handleDesktopControl({ action: "runtime-health", params: {} });
+        await settlePreApplyInstallerRecovery({
+          store: provider.maintenanceOperations, dataDir: config.dataDir, runtimeRoot: runtimeCommandRoot, health,
+        });
+      } catch (error) {
+        console.error("Cannot settle installer recovery:", error.message);
+      }
+      return runtime.startRuntimeTimers();
+    },
     registerTelegramCommands: ({ signal } = {}) => clients.telegram("setMyCommands", {
       commands: settings.botCommands,
     }, { signal, timeoutMs: 5_000 }),

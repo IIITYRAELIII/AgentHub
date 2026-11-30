@@ -1,5 +1,6 @@
 import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
+import { readRuntimePointer } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 
 function installerScope(dataDir) {
   const root = path.resolve(dataDir, "..");
@@ -10,7 +11,7 @@ const runtimeKey = value => process.platform === "win32" ? path.resolve(value).t
 
 function matchesInstaller(operation, scope) {
   const binding = operation?.metadata?.autonomousInstaller;
-  return binding && operation.kind === scope.kind && operation.streamId === scope.streamId
+  return typeof binding?.runtimeRoot === "string" && operation.kind === scope.kind && operation.streamId === scope.streamId
     && operation.threadId === scope.threadId && runtimeKey(binding.runtimeRoot) === scope.threadId
     && ["wait", "force"].includes(binding.mode);
 }
@@ -28,8 +29,31 @@ function observesOpenWait(operation) {
   return operation?.phase === "installer-waiting" && binding?.mode === "wait" && binding.waitAdmissionProtocol === 2;
 }
 
+const STOPPING_PHASES = new Set(["installer-stopping", "installer-backed-up", "installer-applying"]);
+
 export function installerAdmissionClosed(operation) {
-  return Boolean(operation) && !observesOpenWait(operation);
+  return operation?.status === "running" && STOPPING_PHASES.has(operation.phase);
+}
+
+export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeRoot, health, operationId }) {
+  const original = installerCutoverOperation(store, dataDir);
+  const process = health?.process;
+  const proof = original?.metadata?.autonomousPreApplyFailure;
+  const binding = original?.metadata?.autonomousInstaller;
+  if (original?.status !== "reconciling" || original.phase !== "installer-recovery-required" || original.outcome !== "unknown"
+    || (operationId && operationId !== original.operationId)
+    || proof?.schema !== 1 || proof.previousReleaseId !== binding.previous?.releaseId
+    || !Number.isSafeInteger(proof.previousNodePid) || proof.previousNodePid <= 0
+    || !health?.live || !health.ready || health.degraded
+    || !Number.isSafeInteger(process?.pid) || process.pid <= 0 || process.pid === proof.previousNodePid
+    || !process.instanceId || !process.releaseId || process.releaseId === binding.releaseId) return false;
+
+  const pointer = await readRuntimePointer(runtimeRoot ?? path.resolve(dataDir, ".."));
+  if (pointer.current !== process.releaseId) return false;
+  return store.runMaintenanceMutation(() => store.transition(original.operationId, {
+    status: "failed", outcome: "recovered-before-apply", phase: "installer-recovered-before-apply",
+    metadata: { autonomousExternalRecovery: { ...process, originalRevision: original.revision } },
+  }, { expectedRevision: original.revision }).applied, { requestId: original.operationId });
 }
 
 export function installerCutoverSnapshot({ operation, runs, pendingAdmission, maintenanceCount = 0 }) {
@@ -82,9 +106,14 @@ export function claimInstallerWaitCutover({ store, dataDir, observe, isStopping 
 
 export function wakeRefusedInstallerWait({ store, dataDir, wake }, operationId) {
   const operation = store.getReadonly(operationId);
-  if (!matchesInstaller(operation, installerScope(dataDir)) || operation.status !== "failed"
-    || operation.phase !== "installer-wait-refused"
-    || operation.metadata.autonomousInstaller.waitAdmissionProtocol !== 2) return false;
+  if (!matchesInstaller(operation, installerScope(dataDir))) return false;
+  const released = (operation.status === "failed" && (
+    operation.phase === "previous-ready" || operation.phase === "installer-recovered-before-apply"
+    || (operation.phase === "installer-wait-refused"
+      && operation.metadata.autonomousInstaller.waitAdmissionProtocol === 2)
+  )) || (operation.status === "succeeded" && operation.phase === "ready")
+    || (operation.status === "reconciling" && operation.phase === "installer-recovery-required");
+  if (!released || installerAdmissionClosed(installerCutoverOperation(store, dataDir))) return false;
   wake();
   return true;
 }

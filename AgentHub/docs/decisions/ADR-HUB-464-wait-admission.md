@@ -18,10 +18,6 @@ Before native retirement, refusal or cancellation settles the original
 as refused and gives the live Hub a wake through its existing deferred-input
 owner. Unavailable Desktop IPC leaves the existing queue retry path available.
 The external installer still owns exact native-process verification,
-retirement, installation, rollback and Ready verification. Force is unchanged.
-
-The original protocol 1 drain remains for old participants. A new runtime
-treats originals without the negotiated binding as protocol 1, and a new
-installer uses the existing protocol 1 drain when the runtime lacks protocol 2.
-Retire this path when neither protocol 1 installers nor runtimes are supported
-for updates.
+retirement, installation, rollback and Ready verification. See
+[ADR-HUB-582](ADR-HUB-582-installer-admission-recovery.md) for preflight,
+recovery and the replacement of the protocol 1 drain.

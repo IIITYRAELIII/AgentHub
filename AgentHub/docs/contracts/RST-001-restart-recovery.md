@@ -1009,6 +1009,11 @@ Native rundown denial never proves exit: the original handle must signal.
 
 For the autonomous recipient entry, configured local web capability and TCP
 listener ownership must agree with the authenticated Node and launched Host.
+The worker resolves the Windows account from its effective context before
+stopping. Rollback probes the retained previous runtime address. An installer
+failure before package application can settle the same original once a different
+selected runtime has verified Ready. Unknown application effects remain unknown.
+See ADR-HUB-582-installer-admission-recovery.
 Headless installations keep disabled web semantics. Its existing observer may
 continue while the exact Host is live; elapsed startup time is not a joined
 failure authorizing rollback. Explicit startup capability failure or Host exit

@@ -1,0 +1,18 @@
+# ADR-HUB-582: Installer admission and recovery
+
+The Windows recipient verifies its worker and derives the account for ACL
+from that Windows context before stopping Hub. Rollback uses the retained
+launch address and verifies the launched Host, Ready Node and configured
+web listener under the same runtime directory.
+
+A running installer owns message admission only after entering actual stopping.
+Force preflight and waiting leave admission open. A recipient without the atomic
+wait handshake refuses wait mode before recording a cutover. A transient IPC
+timeout while waiting rechecks the same native process and observes the same
+original before proceeding.
+
+The installer writes the applying phase before launching package installation.
+If recovery fails before that phase, the original records typed pre-apply
+evidence. A different positively selected Ready runtime can settle that exact
+original by revision and wake the durable queue. Failure after applying retains
+the unknown outcome. An installer awaiting reconciliation has finished stopping.
