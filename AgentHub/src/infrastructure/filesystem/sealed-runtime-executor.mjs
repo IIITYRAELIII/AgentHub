@@ -5,6 +5,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 
 const scopes = new AsyncLocalStorage();
+const backupDeletionKey = operationId => JSON.stringify(["backup", operationId]);
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const identity = info => [info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs, info.ctimeNs, info.nlink].map(String).join(":");
 const script = [
@@ -176,7 +177,8 @@ class RuntimeExecutor {
 /** Resource lifetime only: callers retain every original, lease and fresh effect guard. */
 export async function withSealedRuntimeExecutor(operation) {
   if (scopes.getStore()) return operation();
-  const scope = { worker: null, key: null, producers: new Map(), failedKeys: new Map(), busy: false, execution: null, closing: false };
+  const scope = { worker: null, key: null, producers: new Map(), failedKeys: new Map(),
+    handledBackupFault: null, busy: false, execution: null, closing: false };
   return scopes.run(scope, async () => {
     let failed = false;
     try { return await operation(); }
@@ -184,7 +186,12 @@ export async function withSealedRuntimeExecutor(operation) {
     finally {
       scope.closing = true;
       await scope.execution;
-      if (scope.worker) await (await scope.worker).close({ throwFault: !failed });
+      try {
+        if (scope.worker) await (await scope.worker).close({ throwFault: !failed });
+      } catch (error) {
+        const handled = scope.handledBackupFault;
+        if (!handled || handled.key !== scope.key || handled.error !== error) throw error;
+      }
     }
   });
 }
@@ -201,13 +208,23 @@ export function executeScopedBackupDeletion(source, executable, environment, ope
   return executeScopedRetirement("backup", source, executable, environment, validate, null, { operationId, entry });
 }
 
+export function acknowledgeScopedBackupDeletionFault(operationId, error) {
+  const scope = scopes.getStore();
+  const key = backupDeletionKey(operationId);
+  if (scope?.key === key && scope.failedKeys.has(key) && scope.failedKeys.get(key) === error) {
+    // The owner converted this exact error to UNKNOWN. Join still drains the
+    // process and surfaces any fault the owner hasn't handled.
+    scope.handledBackupFault = { key, error };
+  }
+}
+
 function executeScopedRetirement(kind, source, executable, environment, validate, onClose, backup) {
   const scope = scopes.getStore();
   if (!scope) return null;
   if (scope.closing) return Promise.reject(Error("sealed-runtime-producer-closed"));
   if (scope.busy) return Promise.reject(Error("sealed-runtime-concurrent-batch-refused"));
   const capture = kind === "capture" ? JSON.parse(environment.AGENT_HUB_CAPTURE_INPUT) : null;
-  const key = kind === "backup" ? JSON.stringify([kind, backup.operationId])
+  const key = kind === "backup" ? backupDeletionKey(backup.operationId)
     : kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256])
     : JSON.stringify([kind, environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, environment.AGENT_HUB_RUNTIME_RETIRE_BINDING]);
   if (scope.failedKeys.has(key)) return Promise.reject(scope.failedKeys.get(key));

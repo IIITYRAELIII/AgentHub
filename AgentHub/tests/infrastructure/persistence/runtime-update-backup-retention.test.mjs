@@ -6,10 +6,10 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
-import { createStorageRetentionComposition } from "../../../src/composition/storage-retention-composition.mjs";
+import { createStorageRetentionComposition, withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { backupStoppedRuntime } from "../../../src/infrastructure/persistence/runtime-maintenance-backup.mjs";
 import { deleteVerifiedWindowsEntry } from "../../../src/infrastructure/persistence/windows-delete-verified-entry.mjs";
-import { withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
+import { acknowledgeScopedBackupDeletionFault, withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const quiet = { log() {}, warn() {}, error() {} };
@@ -212,7 +212,7 @@ test("one scoped native producer retires exact entries of the same backup child"
   assert.equal(owner.status().limitMet, true);
 });
 
-test("a scoped native fault cannot relaunch an admitted backup original", { skip: process.platform !== "win32" }, async t => {
+test("a scoped backup fault blocks relaunch and is only acknowledged for its own operation", { skip: process.platform !== "win32" }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "verified-backup-native-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const target = path.join(root, "file");
@@ -220,11 +220,41 @@ test("a scoped native fault cannot relaunch an admitted backup original", { skip
   const info = await lstat(target, { bigint: true });
   const identity = { dev: info.dev, ino: info.ino, size: info.size, directory: false };
   const options = { operationId: "same-original" };
-  await assert.rejects(withSealedRuntimeExecutor(async () => {
-    await assert.rejects(deleteVerifiedWindowsEntry(target, { ...identity, size: 0 }, options), /identity mismatch: size/u);
-    await assert.rejects(deleteVerifiedWindowsEntry(target, identity, options), /identity mismatch: size/u);
-  }), /identity mismatch: size/u);
+  const run = operationId => withSealedRuntimeExecutor(async () => {
+    let nativeFault;
+    await assert.rejects(deleteVerifiedWindowsEntry(target, { ...identity, size: 0 }, options), error => {
+      nativeFault = error;
+      return /identity mismatch: size/u.test(error.message);
+    });
+    acknowledgeScopedBackupDeletionFault(operationId, nativeFault);
+    await assert.rejects(deleteVerifiedWindowsEntry(target, identity, options), error => error === nativeFault);
+  });
+  await run(options.operationId);
+  await assert.rejects(run("different-original"), /identity mismatch: size/u);
   assert.equal(await readFile(target, "utf8"), "original remains");
+});
+
+test("the last backup producer's handled native fault preserves the retention pass result", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  let calls = 0;
+  const { owner, service } = await f.make({ deleteEntry: async (target, identity, options) => {
+    calls++;
+    return deleteVerifiedWindowsEntry(target, { ...identity, size: BigInt(identity.size) + 1n }, options);
+  } });
+  service.withLease = operation => withStorageRetentionLease(f.data, operation);
+
+  const result = await service.runOnce();
+  const child = f.store.latestStorageArtifactReadonly(owner.id, "update-0");
+  assert.equal(result.state, "idle");
+  assert.equal(result.pending, 1);
+  assert.equal(result.removed, 0);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.outcome, "unknown");
+  assert.equal(await f.count(), 6);
+
+  await service.runOnce();
+  assert.equal(calls, 1);
+  assert.equal(f.store.latestStorageArtifactReadonly(owner.id, "update-0").operationId, child.operationId);
 });
 
 test("ancestor replacement with a junction preserves foreign bytes before the native deletion port", async t => {
