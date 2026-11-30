@@ -117,6 +117,7 @@ const TRACED_CONTROL_ACTIONS = new Set([
   "deferred-input",
   "move-stream",
 ]);
+const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -1373,7 +1374,9 @@ export class MiniAppServer {
           record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
           receivedAtMonotonicMs: transportReceivedAtMonotonicMs, requestMetrics: { ...requestMetrics, ...wireMetrics },
         }) : null;
-        if (TRACED_CONTROL_ACTIONS.has(action)) {
+        const traceSelection = SELECTION_CONTROL_ACTIONS.has(action);
+        const traceControl = traceSelection || TRACED_CONTROL_ACTIONS.has(action);
+        if (traceControl) {
           const traceId = [
             action === "send-message" ? params.clientUserMessageId : undefined,
             params.clientTraceId, commandId,
@@ -1394,7 +1397,8 @@ export class MiniAppServer {
           context: {
             ...authorization,
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
-            ...(timing && TRACED_CONTROL_ACTIONS.has(action) && wireRequestId ? { traceWireId: wireRequestId } : {}),
+            ...(timing && traceControl && wireRequestId ? { traceWireId: wireRequestId } : {}),
+            ...(timing && traceSelection ? { selectionTiming: timing } : {}),
             ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
           },
         });
