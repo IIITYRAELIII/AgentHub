@@ -68,7 +68,9 @@ and reports exact 1 MiB receipt parts for compatibility. After a lost response
 the client reads status before transferring any bytes again. A partially staged
 file resumes through the indexed part protocol. Owners advertising only
 `supportsSingleRequest` allow one 1 MiB part. Other owners and files above the
-advertised limit use the indexed part protocol. See ADR-HUB-583.
+advertised limit use the indexed part protocol. A definite 413 on a larger
+single POST invalidates the cached capability for the next explicit retry,
+which reads status under the same attempt ID and deadline. See ADR-HUB-583.
 
 The local status read can verify a committed, unexpired ready receipt while
 other uploads of the same account hold the mutation queue. It reads the

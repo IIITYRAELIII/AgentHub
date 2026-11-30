@@ -140,7 +140,14 @@
               method: "POST", signal, body: file.blob,
               headers: { "Content-Type": file.type, "X-Agent-Hub-File-Name": encodeURIComponent(file.name),
                 "X-Agent-Hub-Chunk-Sha256": sha256 },
-            }, "single", attemptIdentity);
+            }, "single", attemptIdentity).catch(error => {
+              // An open tab may outlive a rollback to the older single-part cap.
+              // Only a definite refusal invalidates negotiation for explicit retry.
+              if (file.size > CHUNK_BYTES && error.attachmentUploadStatus === 413 && limits === policy) {
+                limits = undefined;
+              }
+              throw error;
+            });
             signal?.throwIfAborted();
             if (value.uploadId !== attemptId || value.protocol !== PROTOCOL || value.status !== "ready"
               || value.sha256 !== sha256 || !value.path) throw new Error("Загрузка файла не подтверждена");

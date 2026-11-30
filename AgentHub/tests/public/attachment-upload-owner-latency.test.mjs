@@ -254,3 +254,44 @@ test("interrupted whole-body receive preserves its digest and resumes through ex
   assert.deepEqual(await readFile(ready.path), bytes);
   assert.equal((await service.uploadSingle(user, metadata, bytes, sha(bytes))).path, ready.path);
 });
+
+test("a definite single-request 413 renegotiates on explicit retry under the original attempt", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-upload-single-cap-"));
+  const secret = "p".repeat(43), token = createLocalWebviewSession(secret).token;
+  const server = new MiniAppServer({ port: 0, attachmentDirectory: root, localAccessSecret: secret,
+    journalDatabase: { metadata: async () => ({ version: "isolated", revision: 0 }), subscribe: () => () => {} } });
+  t.after(async () => { await server.close(); await rm(root, { recursive: true, force: true }); });
+  const address = await server.start();
+  const context = vm.createContext({ Blob, URL, crypto: webcrypto, Uint8Array, console });
+  context.window = context;
+  for (const file of ["composer-files.js", "upload.js"]) vm.runInContext(
+    await readFile(new URL(`../../assets/web-app/attachments/${file}`, import.meta.url), "utf8"), context);
+  let olderCap = false, admitted;
+  const calls = [];
+  const uploader = context.AgentHubAttachmentUpload.create({ request: async (uri, init) => {
+    const url = new URL(uri, address.url);
+    const action = init.method === "GET" ? url.search ? "status" : "capabilities"
+      : init.method === "PUT" ? "chunk" : url.searchParams.has("single") ? "single" : url.search ? "complete" : "begin";
+    calls.push(action);
+    if (olderCap && action === "single") return Response.json({}, { status: 413 });
+    if (action === "begin") admitted = JSON.parse(init.body);
+    const response = await fetch(url, { ...init, headers: { ...init.headers, Authorization: `webview ${token}` } });
+    if (!olderCap || action !== "capabilities") return response;
+    const policy = await response.json();
+    delete policy.singleRequestMaxBytes;
+    return Response.json(policy);
+  } });
+  const { chunkBytes } = await uploader.capabilities();
+  const bytes = png().subarray(0, chunkBytes + 123);
+  const file = await context.AgentHubComposerFiles.prepare(new Blob([bytes]),
+    { name: "same.png", type: "image/png", size: bytes.length });
+  olderCap = true;
+  await assert.rejects(uploader.upload(file), { attachmentUploadStatus: 413 });
+  const attemptedAt = file.uploadAttemptedAt;
+  assert.deepEqual(calls.splice(0), ["capabilities", "single"]);
+  assert.deepEqual(await readFile(await uploader.upload(file)), bytes);
+  assert.deepEqual(calls, ["capabilities", "status", "begin", "chunk", "chunk", "complete"]);
+  assert.equal(admitted.uploadId, file.uploadId);
+  assert.equal(admitted.attemptedAtMs, attemptedAt);
+  assert.equal(file.uploadAttemptedAt, attemptedAt);
+});
