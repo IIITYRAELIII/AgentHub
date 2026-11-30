@@ -1815,6 +1815,27 @@ test("incremental retries scan only bytes appended after the first large pass", 
   assert.equal(result.usage.inputTokens, 50);
 });
 
+test("incremental rollout decoding keeps UTF-8 split across chunks and skips malformed CRLF lines", async () => {
+  const final = line(response("turn-1", "message", {
+    role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Готово 🦊" }],
+  }));
+  const source = Buffer.from([
+    "", line({ type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } }),
+    "{malformed", final, line(token(50, 40, 5, 1)),
+    line({ timestamp: "2026-07-27T01:00:00.000Z", type: "event_msg",
+      payload: { type: "task_complete", turn_id: "turn-1" } }),
+  ].join("\r\n"));
+  const split = source.indexOf(Buffer.from("🦊")) + 2;
+  const result = await scanCodexTurnJsonlIncrementally("chunked-rollout.jsonl", "turn-1", {
+    attempts: 1,
+    findTurnStartImpl: async () => 0,
+    createReadStreamImpl: () => Readable.from([source.subarray(0, split), source.subarray(split)]),
+  });
+  assert.equal(result.finalAnswer, "Готово 🦊");
+  assert.equal(result.usage.inputTokens, 50);
+  assert.equal(result.status, "completed");
+});
+
 test("cold exact-turn lookup searches backward and scans forward from task start", async () => {
   const oldPrefix = Array.from({ length: 64 }, (_, index) => `${line({
     type: "event_msg",
