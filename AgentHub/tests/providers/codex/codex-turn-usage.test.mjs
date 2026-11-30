@@ -1907,6 +1907,28 @@ test("backward lookup crosses a long record and respects escaped starts and byte
   }
 });
 
+test("backward lookup keeps split lifecycle markers and skips blocks of unrelated lines", async () => {
+  const prefix = Buffer.from('{"padding":"🦊"}\r\n');
+  const tail = Buffer.from('\r\n' + '{"type":"unrelated"}\n'.repeat(100));
+  for (const marker of ["task_started", String.raw`task_\u0073tarted`]) {
+    const start = Buffer.from(`{"type":"event_msg","payload":{"turn_id":"exact","type":"${marker}"}}`);
+    const source = Buffer.concat([prefix, start, tail]);
+    const openImpl = async () => ({
+      stat: async () => ({ size: source.length }),
+      read: async (buffer, offset, length, position) => ({
+        bytesRead: source.copy(buffer, offset, position, position + length),
+      }),
+      close: async () => {},
+    });
+    for (let split = 1; split < marker.length; split += 1) {
+      const boundary = prefix.length + start.indexOf(marker) + split;
+      const options = { openImpl, chunkBytes: source.length - boundary };
+      assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "exact", options), prefix.length);
+      assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "missing", options), 0);
+    }
+  }
+});
+
 test("incremental scanner handles a large JSONL record split into tiny chunks", async () => {
   const largeEntry = `${line({
     type: "event_msg",
