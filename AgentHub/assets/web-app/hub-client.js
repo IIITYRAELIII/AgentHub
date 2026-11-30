@@ -6258,9 +6258,12 @@ agentHub.on("hub:restart", () => runAction(async () => {
   else applySnapshot(await control("snapshot"));
   agentHub.toast(result?.message ?? "Перезапуск Agent Hub запрошен");
 }));
-// Same authenticated control/IPC owner as recovery; the public /health probe
-// intentionally strips local provider errors and is only a liveness fallback.
-window.__agentHubStartupRuntimeHealth = (clientTraceId) => control("runtime-health", { clientTraceId });
+// The browser reads the same-origin observer while the old control process is
+// gone. Authenticated control still supplies private errors and serves WebView.
+window.__agentHubStartupRuntimeHealth = Object.assign(
+  (clientTraceId, signal) => control("runtime-health", { clientTraceId }, { signal }),
+  { preferPublic: !vscode },
+);
 document.addEventListener("agenthub:startup-recovery", (event) => {
   const { action, startedAtMs } = event.detail ?? {};
   if (!["retry-startup", "restart-server"].includes(action)) return;

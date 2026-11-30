@@ -29,32 +29,38 @@ export async function withBackupProgressProbe({ runtimeRoot, operationId, create
   const startedAtMs = Date.parse(createdAt) || Date.now();
   const restart = { operationId, startedAtMs, status: "running", phase: "backup" };
   let backup = { state: "preparing" };
-  let copyStarted = false, copyEnded = false;
+  let copyStarted = false, copyEnded = false, observed = false;
+  const timing = sample => {
+    try { onTiming?.(sample); } catch { /* Timing is observational. */ }
+  };
   const report = next => {
     backup = next;
-    try {
-      if (!copyStarted && next.startedAtMs) {
-        copyStarted = true;
-        onTiming?.({ stage: "backup-copy-start", atMs: next.startedAtMs });
-      }
-      const copyEnd = next.copyCompletedAtMs || next.completedAtMs;
-      if (copyStarted && !copyEnded && copyEnd) {
-        copyEnded = true;
-        onTiming?.({ stage: "backup-copy-end", atMs: copyEnd,
-          elapsedMs: copyEnd - next.startedAtMs, outcome: next.state === "failed" ? "failed" : "succeeded" });
-      }
-    } catch { /* Timing is observational. */ }
+    if (!copyStarted && next.startedAtMs) {
+      copyStarted = true;
+      timing({ stage: "backup-copy-start", atMs: next.startedAtMs });
+    }
+    const copyEnd = next.copyCompletedAtMs || next.completedAtMs;
+    if (copyStarted && !copyEnded && copyEnd) {
+      copyEnded = true;
+      timing({ stage: "backup-copy-end", atMs: copyEnd,
+        elapsedMs: copyEnd - next.startedAtMs, outcome: next.state === "failed" ? "failed" : "succeeded" });
+    }
   };
   const config = await loadConfig({ configFile: path.join(runtimeRoot, "config.json") }).catch(() => null);
   const ports = config?.miniApp.enabled ? [config.miniApp.port] : [];
   if (config?.miniApp.enabled && config.miniApp.quickTunnel.enabled) ports.push(config.miniApp.quickTunnel.publicPort);
-  const servers = await Promise.all([...new Set(ports)].map(port => openProbe(config.miniApp.host, port,
-    () => ({ ok: true, live: false, ready: false, status: "starting",
-      diagnostics: { restart: { ...restart, backup } } }))));
+  const servers = (await Promise.all([...new Set(ports)].map(port => openProbe(config.miniApp.host, port, () => {
+    if (!observed) {
+      observed = true;
+      timing({ stage: "backup-probe-first-health", atMs: Date.now() });
+    }
+    return { ok: true, live: false, ready: false, status: "starting", diagnostics: { restart: { ...restart, backup } } };
+  })))).filter(Boolean);
+  if (ports.length) timing({ stage: "backup-probe-bound", atMs: Date.now(), listeners: servers.length });
   try {
     return await copy(report);
   } finally {
-    await Promise.all(servers.filter(Boolean).map(server => new Promise(resolve => {
+    await Promise.all(servers.map(server => new Promise(resolve => {
       server.close(resolve);
       server.closeAllConnections();
     })));

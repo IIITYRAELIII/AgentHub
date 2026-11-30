@@ -10,13 +10,20 @@ const health = (generation = INITIAL_GENERATION, ready = false) => ({ ready, sta
     state: ready || i < 7 ? "completed" : i === 7 ? "running" : "pending",
   })) } });
 
-async function fixture() {
+async function fixture({ preferPublic = false } = {}) {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
   const browser = await chromium.launch({ channel: "msedge", headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
-  await page.addInitScript(() => {
+  await page.addInitScript(preferPublic => {
+    window.authHealthCalls = 0;
+    if (preferPublic) {
+      window.__agentHubStartupRuntimeHealth = Object.assign(() => {
+        authHealthCalls += 1;
+        return new Promise(() => {});
+      }, { preferPublic: true });
+    }
     window.healthRequests = []; window.recoveryRequests = [];
     document.addEventListener("agenthub:startup-recovery", e => recoveryRequests.push(e.detail));
     window.fetch = (url, init) => new Promise((resolve, reject) => {
@@ -24,7 +31,7 @@ async function fixture() {
       window.healthRequests.push(item);
       // Deliberately ignore abort: late transport callbacks still must be fenced.
     });
-  });
+  }, preferPublic);
   await page.route("**/*", async route => {
     const u = new URL(route.request().url());
     if (u.hostname !== "startup.test") return route.abort();
@@ -288,7 +295,7 @@ test("a hidden tab retries the first working paint with the original Ready ID", 
 });
 
 test("an open browser shows the original copy progress and returns to Ready without navigation", { timeout: 35000 }, async () => {
-  const f = await fixture(); const { page } = f;
+  const f = await fixture({ preferPublic: true }); const { page } = f;
   const operationId = "owned-installer-original";
   const startedAtMs = Date.now();
   const projection = (phase, backup) => ({ ready: phase === "retiring",
@@ -332,6 +339,7 @@ test("an open browser shows the original copy progress and returns to Ready with
     await screen.waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => document === originalDocument
       && document.querySelector(".hub-startup-screen") === originalScreen), true);
+    assert.equal(await page.evaluate(() => authHealthCalls), 0);
     assert.deepEqual(f.errors, []);
   } finally { await f.browser.close(); }
 });

@@ -242,8 +242,10 @@ test("the stopped backup owner serves verified copy progress on the existing hea
       assert.equal(confirmed.diagnostics.restart.backup.state, "completed");
       assert.doesNotMatch(JSON.stringify(confirmed), /journal\.sqlite|private-fixture/);
     });
-  assert.deepEqual(timings.map(({ stage }) => stage), ["backup-copy-start", "backup-copy-end"]);
-  assert.ok(timings[1].atMs >= timings[0].atMs);
+  assert.deepEqual(timings.map(({ stage }) => stage),
+    ["backup-probe-bound", "backup-probe-first-health", "backup-copy-start", "backup-copy-end"]);
+  assert.equal(timings[0].listeners, 1);
+  assert.ok(timings[3].atMs >= timings[2].atMs);
   await assert.rejects(fetch(url + "/health"));
 
   const failure = new Error("owned backup refusal");

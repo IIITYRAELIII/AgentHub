@@ -425,19 +425,23 @@ async function refresh() {
   try {
     let health;
     const readAuthenticated = window.__agentHubStartupRuntimeHealth;
-    if (typeof readAuthenticated === "function") {
+    const readPrivate = async () => {
       const authStarted = performance.now();
       try {
-        health = await readAuthenticated(request.id);
-        recordHealth("startup-health-authenticated", authStarted, request,
-          typeof health?.ready === "boolean" ? "succeeded" : "failed");
+        const sample = await readAuthenticated(request.id, request.controller.signal);
+        const valid = typeof sample?.ready === "boolean";
+        recordHealth("startup-health-authenticated", authStarted, request, valid ? "succeeded" : "failed");
+        return valid ? sample : null;
       } catch {
         recordHealth("startup-health-authenticated", authStarted, request, "failed");
-        // The unauthenticated fallback grants no error disclosure.
+        return null;
       }
+    };
+    if (typeof readAuthenticated === "function" && !readAuthenticated.preferPublic) {
+      health = await readPrivate();
       if (!isCurrent()) return;
     }
-    if (typeof health?.ready !== "boolean") {
+    if (!health) {
       const headersStarted = performance.now();
       const url = request.id ? `/health?clientTraceId=${encodeURIComponent(request.id)}` : "/health";
       const response = await fetch(url, { cache: "no-store", signal: request.controller.signal });
@@ -452,6 +456,13 @@ async function refresh() {
         recordHealth("startup-health-body", bodyStarted, request, "failed",
           { failureKind: error?.name === "AbortError" ? "aborted" : "error" });
         throw error;
+      }
+      if (!isCurrent()) return;
+      const needsDetails = health?.startup?.operations?.some(stage => stage.state === "failed")
+        || health?.capabilities?.some(capability => capability.critical && capability.state === "failed");
+      if (readAuthenticated?.preferPublic && needsDetails) {
+        const detail = await readPrivate();
+        if (detail && detail.startup?.startedAtMs === health.startup?.startedAtMs) health = detail;
       }
     }
     if (!isCurrent()) return;
