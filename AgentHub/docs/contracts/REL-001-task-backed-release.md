@@ -1,5 +1,30 @@
 # REL-001 — Task Git integration
 
+## Shared Git PreRelease (ADR-HUB-592)
+
+The Release Manager can preview and confirm a one-time migration of the actual
+standalone PreRelease. The preview binds the request, registered repository,
+main, current PreRelease commit and tree, previous prepared manifest and
+journal. The existing Await and repository owners serialize the transition.
+The same confirmed request may resume its retained intent or return its
+original receipt. A change to the proof requires a fresh preview.
+
+Activation requires an exact clean managed PreRelease worktree in the
+registered Git common directory, owned PreRelease and archival refs, and
+the original selection demonstrably present in the exact transferred tree.
+The legacy checkout, checkpoint, manifests, operation receipts and release
+artifacts stay at their original locations. The primary HEAD, index and
+participant files are read-only during preparation and migration.
+
+For an activated repository, Accept appends the exact Test result to the
+current PreRelease and verifies the whole accepted composition. Ordinary
+Git conflicts use a separate Hub-owned worktree in the same common directory.
+The Release Manager pins a clean, detached build worktree with its own
+immutable commit and tree. Later accepts can advance PreRelease while that
+build retains the checked bytes. Publication stays separate and requires exact
+main and origin to match the verified build before manual delivery is confirmed.
+Legacy repositories continue using their existing ownership until migration.
+
 ## Exact retained insertion (ADR-HUB-460)
 
 The existing literal replay proof may also verify one pure insertion independently

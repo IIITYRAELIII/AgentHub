@@ -14,6 +14,8 @@ import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
+import { readManualPublishedRepository } from "../../src/infrastructure/filesystem/manual-task-delivery.mjs";
+import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 
 
 const exec = promisify(execFile);
@@ -25,7 +27,7 @@ async function commit(cwd, message) {
   await git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message);
 }
 
-async function fixture(t, { recordTiming = () => {} } = {}) {
+async function fixture(t, { recordTiming = () => {}, maintenance = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-await-integration-"));
   const primary = path.join(root, "primary");
   const origin = path.join(root, "origin.git");
@@ -46,7 +48,11 @@ async function fixture(t, { recordTiming = () => {} } = {}) {
   const publication = { repositories: [{ root: primary, revision: await git(primary, "rev-parse", "HEAD") }] };
   await git(primary, "remote", "add", "origin", origin);
   await git(primary, "push", "-u", "origin", "main");
-  const databaseFile = path.join(root, "tasks.sqlite");
+  if (maintenance) {
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(path.join(root, "config.json"), JSON.stringify({ projectRoot: primary }));
+  }
+  const databaseFile = maintenance ? path.join(dataDir, "journal.sqlite") : path.join(root, "tasks.sqlite");
   const catalogStore = new WorkspaceCatalogStore({ databaseFile });
   await catalogStore.load();
   const store = new TaskBoardStore({ databaseFile });
@@ -93,6 +99,130 @@ async function acceptAndPrepare(fixture, task, operationId) {
   const prepared = await fixture.releasePreflight.prepareAwaitSet({ workspaceId: fixture.workspace.id });
   return { response, prepared, candidate: prepared.releaseCandidates[0] };
 }
+
+test("PreRelease migration preserves its actual history and ordinary Accept, with a pinned build and separate dev", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const first = await f.testedTask("First", "first.txt", "selected first\n");
+  await f.lifecycle.updateWorkflowStatus({
+    taskId: first.id, status: "awaiting_implementation", operationId: "legacy-first",
+  });
+  const legacy = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  await writeFile(path.join(legacy.releaseRoot, "candidate-build.mjs"),
+    "import { readFileSync } from 'node:fs'; import { execFileSync } from 'node:child_process';\n"
+    + "process.stdout.write(JSON.stringify({ commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), first: readFileSync('first.txt', 'utf8') }));\n");
+  await commit(legacy.releaseRoot, "Manual PreRelease build input");
+  const original = await git(legacy.releaseRoot, "rev-parse", "HEAD");
+  const originalTree = await git(legacy.releaseRoot, "rev-parse", "HEAD^{tree}");
+  const second = await f.testedTask("Second", "second.txt", "selected second\n");
+  const main = await git(f.primary, "rev-parse", "HEAD");
+  const dev = await git(f.primary, "rev-parse", "dev");
+  await writeFile(path.join(f.primary, "app.txt"), "participant edit\n");
+  await writeFile(path.join(f.primary, "personal.txt"), "untracked data\n");
+  await git(f.primary, "add", "app.txt");
+  const primaryIndex = await readFile(path.join(f.primary, ".git", "index"));
+  const historicalCheckpoint = await readFile(legacy.checkpointFile);
+  const historicalManifest = await readFile(legacy.manifestFile);
+  const legacyStatus = await git(legacy.releaseRoot, "status", "--porcelain");
+  const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId: "pre-release-worktree-original" };
+  const migrate = args => runtimeMaintenance("prerelease-worktree-migrate", { ...input, ...args });
+  const pinBuild = args => runtimeMaintenance("prerelease-build-pin", { ...input, ...args });
+  await assert.rejects(migrate({ workspaceId: "other-workspace" }), /release-enabled Workspace/u);
+  const preview = await migrate();
+  assert.equal(preview.plan.head, original);
+  assert.equal(preview.plan.preparedHead, legacy.preReleaseHead);
+  assert.equal(preview.plan.tree, originalTree);
+  assert.equal(preview.phase, "preview");
+  await assert.rejects(git(f.primary, "rev-parse", "--verify", "refs/heads/PreRelease"));
+  // Changing the preview boundary cannot silently become the confirmed migration.
+  await writeFile(path.join(f.primary, "personal.txt"), "new untracked data\n");
+  await assert.rejects(migrate({ expectedDigest: preview.digest }),
+    /changed after preview/u);
+  await assert.rejects(git(f.primary, "rev-parse", "--verify", "refs/heads/PreRelease"));
+  await writeFile(path.join(f.primary, "personal.txt"), "untracked data\n");
+  const migration = await migrate({ expectedDigest: preview.digest });
+  assert.equal(migration.phase, "succeeded");
+  const shared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.equal(shared.preReleaseHead, original);
+  const common = cwd => git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  assert.equal(await common(shared.releaseRoot), await common(f.primary));
+  assert.notEqual(await common(legacy.releaseRoot), await common(f.primary));
+  const pin = await pinBuild({ commit: original, tree: originalTree });
+  assert.equal(await common(pin.releaseRoot), await common(f.primary));
+  assert.deepEqual(JSON.parse((await exec(process.execPath, ["candidate-build.mjs"], { cwd: pin.releaseRoot })).stdout),
+    { commit: original, first: "selected first\n" });
+  await assert.rejects(pinBuild({ commit: original, tree: "a".repeat(40) }),
+    /changed/u);
+  await f.lifecycle.updateWorkflowStatus({ taskId: second.id, status: "awaiting_implementation", operationId: "shared-second" });
+  const appended = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.equal(appended.manifest.taskIds.length, 2);
+  assert.equal(await git(appended.releaseRoot, "rev-parse", "HEAD^1"), original);
+  assert.equal(await git(appended.releaseRoot, "show", "HEAD:second.txt"), "selected second");
+  assert.equal(await git(appended.releaseRoot, "show", "HEAD:first.txt"), "selected first");
+  assert.equal(await git(pin.releaseRoot, "rev-parse", "HEAD"), original);
+  await assert.rejects(git(pin.releaseRoot, "show", "HEAD:second.txt"));
+  assert.deepEqual(await migrate({ expectedDigest: preview.digest }), migration);
+  assert.equal(await git(legacy.releaseRoot, "rev-parse", "HEAD"), original);
+  assert.equal(await git(legacy.releaseRoot, "status", "--porcelain"), legacyStatus);
+  assert.deepEqual(await readFile(legacy.checkpointFile), historicalCheckpoint);
+  assert.deepEqual(await readFile(legacy.manifestFile), historicalManifest);
+  assert.equal(await git(f.primary, "rev-parse", "HEAD"), main);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), dev);
+  assert.deepEqual(await readFile(path.join(f.primary, ".git", "index")), primaryIndex);
+  assert.equal(await readFile(path.join(f.primary, "app.txt"), "utf8"), "participant edit\n");
+  assert.equal(await readFile(path.join(f.primary, "personal.txt"), "utf8"), "untracked data\n");
+  const publication = () => readManualPublishedRepository({ dataDir: path.join(f.root, "data"),
+    repositoryRoot: f.primary, revision: original,
+    gitAt: async (cwd, args, { acceptableExitCodes = [] } = {}) => {
+      try { return await git(cwd, ...args); }
+      catch (error) { if (acceptableExitCodes.includes(error.code)) return error.stdout.trim(); throw error; }
+    } });
+  await assert.rejects(publication(), /pinned revision/u);
+  // Simulate the separately authorized exact publication on the local fixture remote.
+  await git(pin.releaseRoot, "push", "origin", `${original}:refs/heads/main`);
+  await assert.rejects(publication(), /pinned revision/u);
+  await git(f.primary, "merge", "--ff-only", original);
+  assert.equal((await publication()).root, pin.releaseRoot);
+});
+
+test("PreRelease can start without a clone and issues conflicts in the shared Git repository", async t => {
+  const f = await fixture(t);
+  const main = await git(f.primary, "rev-parse", "HEAD");
+  const input = { projectRoot: f.primary, workspaceId: f.workspace.id, requestId: "start-shared-pre-release" };
+  const preview = await f.releaseGitWorkspaces.migratePreReleaseWorktree(input);
+  assert.equal(preview.plan.head, main);
+  assert.equal(preview.plan.sourceRoot, null);
+  const migrationFile = path.join(path.dirname(preview.plan.releaseRoot), "migration.json");
+  await mkdir(path.dirname(migrationFile), { recursive: true });
+  // Persist the original boundary as if activation had stopped after allocating
+  // its linked checkout. The next invocation must reuse that exact worktree.
+  await writeFile(migrationFile, JSON.stringify({ phase: "requested", plan: preview.plan, digest: preview.digest }));
+  await git(f.primary, "worktree", "add", "--detach", "--lock", "--reason", `Agent Hub PreRelease ${preview.digest}`,
+    preview.plan.releaseRoot, main);
+  await assert.rejects(f.releaseGitWorkspaces.frozenCandidate(f.primary), /original PreRelease worktree migration/u);
+  const checkoutIdentity = await git(preview.plan.releaseRoot, "rev-parse", "--absolute-git-dir");
+  const migrated = await f.releaseGitWorkspaces.migratePreReleaseWorktree({ ...input, expectedDigest: preview.digest });
+  assert.equal(migrated.phase, "succeeded");
+  const shared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.equal(await git(shared.releaseRoot, "rev-parse", "--absolute-git-dir"), checkoutIdentity);
+  await assert.rejects(readFile(path.join(path.dirname(path.dirname(shared.releaseRoot)), "repository", ".git")),
+    { code: "ENOENT" });
+  const task = await f.testedTask("Conflict", "app.txt", "from checked Task\n");
+  await writeFile(path.join(shared.releaseRoot, "app.txt"), "from current PreRelease\n");
+  await commit(shared.releaseRoot, "Independent PreRelease amendment");
+  const prior = await git(shared.releaseRoot, "rev-parse", "HEAD");
+  const checkpoint = await readFile(shared.checkpointFile);
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation",
+    operationId: "shared-conflict" }), error => error.cause?.code === "RELEASE_NATIVE_MERGE_CONFLICT");
+  assert.equal(f.store.list().find(item => item.id === task.id).workflowStatus, "testing");
+  assert.equal(await git(shared.releaseRoot, "rev-parse", "refs/heads/PreRelease"), prior);
+  assert.deepEqual(await readFile(shared.checkpointFile), checkpoint);
+  const staging = path.join(path.dirname(shared.releaseRoot), "native-merges");
+  const [capture] = await readdir(staging);
+  const conflictRoot = path.join(staging, capture, "repository");
+  assert.equal(await git(conflictRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+    await git(f.primary, "rev-parse", "--path-format=absolute", "--git-common-dir"));
+  assert.match(await git(conflictRoot, "ls-files", "-u", "--", "app.txt"), /app\.txt/u);
+});
 
 test("Await refuses a missing native runtime import before promotion and accepts its reviewed private amendment", async t => {
   const timings = [];

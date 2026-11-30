@@ -24,6 +24,7 @@ import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
 import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
+import { sharedReleaseLayout } from "./release-worktree.mjs";
 import { manualDeliveryReferenceSourceBinding } from "../../domain/task-checklist.mjs";
 import { NativeMergeTransportRetention } from "./native-merge-transport-retention.mjs";
 import { OwnedNativeObjectStore, nativeObjectStorageDescriptor } from "./owned-native-object-store.mjs";
@@ -7108,8 +7109,9 @@ export class TaskGitWorkspaceService {
     const manifestCopies = [];
     const manifestFiles = [];
     for (const repositoryKey of repositoryKeys) {
-      manifestFiles.push(path.join(this.dataDir, "release-repositories", repositoryKey,
-        "evidence", `${manifestHash}.json`));
+      const owner = path.join(this.dataDir, "release-repositories", repositoryKey);
+      manifestFiles.push(path.join(owner, "evidence", `${manifestHash}.json`),
+        path.join(sharedReleaseLayout(owner).evidenceRoot, `${manifestHash}.json`));
     }
     if (completed) {
       const identityHash = createHash("sha256").update(
@@ -7408,7 +7410,7 @@ export class TaskGitWorkspaceService {
   async #readManualCleanupPublicationOwned(repoRoot, input, results, lease, onVerified) {
     return this.measureOperation("manual-cleanup-publication", async () => {
       const revision = exactCommitId(input?.revision, "published cleanup revision");
-      const gitAt = (cwd, args) => runGit(args, { cwd });
+      const gitAt = (cwd, args, options) => runGit(args, { ...options, cwd });
       const inspect = async (verifyOrigin) => {
         const published = await readManualPublishedRepository({ dataDir: this.dataDir, repositoryRoot: repoRoot,
           revision, gitAt, verifyOrigin });
