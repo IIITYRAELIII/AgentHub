@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cp, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { cp, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +11,7 @@ import { promisify } from "node:util";
 import { createRuntimeRestartComposition } from "../../src/composition/runtime-restart-composition.mjs";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { RuntimeRestartController } from "../../src/runtime/runtime-restart-controller.mjs";
+import { installReadyPackage } from "../../src/runtime/ready-package-installation.mjs";
 import { RuntimeResourceRegistry } from "../../src/runtime/runtime-resource-registry.mjs";
 import { RestartRequestService } from "../../src/application/restart-request-service.mjs";
 import { backupStoppedRuntime, inspectRuntimeBackupScope } from "../../src/infrastructure/persistence/runtime-maintenance-backup.mjs";
@@ -133,6 +135,74 @@ test("Desktop installs an earlier published ZIP through the current stopped owne
   assert.equal((await continuePackageRestart({ store: f.store, operationId,
     assertRetired: () => assert.fail("no retirement or install replay") })).status, "reconciliation-required");
 });
+
+for (const boundary of ["staging", "pointer"]) {
+  test(`Desktop refuses a self-consistent manifest change at ${boundary}`, {
+    skip: process.platform !== "win32",
+  }, async t => {
+    const f = await versionedFixture(t);
+    const packageRoot = path.join(f.scratchRoot, "verified");
+    const source = path.join(packageRoot, "runtime");
+    await mkdir(path.join(source, "assets"), { recursive: true });
+    const stableHost = path.join(f.root, "AgentHub.RuntimeHost.exe");
+    const oldHost = await readFile(stableHost);
+    const candidateHost = "candidate fixture Host";
+    const contents = {
+      "AgentHub.RuntimeHost.exe": candidateHost,
+      "AgentHub.RuntimeHost.exe.sha256": `${packageDigest(candidateHost)}\n`,
+      "AgentHub.RuntimeHost.source.sha256": `${packageDigest("candidate fixture sources")}\n`,
+      "package.json": '{"name":"agent-hub","version":"2.2.0"}',
+      "codex-stop-hook-launcher.mjs": "export {};\n",
+    };
+    const files = [];
+    for (const [file, value] of Object.entries(contents)) {
+      await writeFile(path.join(source, file), value);
+      files.push({ path: file, bytes: Buffer.byteLength(value), sha256: packageDigest(value) });
+    }
+    const descriptor = { schema: 1, releaseId: "candidate", sourceCommit: "a".repeat(40),
+      version: "2.2.0+build.29934324" };
+    const descriptorRaw = JSON.stringify(descriptor);
+    const manifest = { releaseId: descriptor.releaseId, publicationRevision: descriptor.sourceCommit,
+      releaseVersion: descriptor.version, versionScheme: "semver-build-v1", version: "2.2.0",
+      publicVersion: "2.2.0", buildNumber: 29934324, directories: ["assets"], files };
+    const original = JSON.stringify(manifest);
+    await writeFile(path.join(packageRoot, "package-manifest.json"), descriptorRaw);
+    await writeFile(path.join(source, "runtime-manifest.json"), original);
+    const candidateRoot = path.join(f.root, "releases", descriptor.releaseId);
+    const pointer = path.join(f.root, "current.json");
+    const oldPointer = await readFile(pointer);
+    let injected = false;
+    const drift = async directory => {
+      await writeFile(path.join(directory, "runtime-manifest.json"),
+        JSON.stringify({ ...manifest, publicationRevision: "b".repeat(40) }));
+      injected = true;
+    };
+    if (boundary === "staging") {
+      const copy = fs.cp;
+      fs.cp = async (from, to, options) => {
+        await copy(from, to, options);
+        if (from === source) await drift(to);
+      };
+      syncBuiltinESMExports();
+      t.after(() => { fs.cp = copy; syncBuiltinESMExports(); });
+    }
+    await assert.rejects(installReadyPackage({ packageRoot, runtimeRoot: f.root, command: "install" }, {
+      expectedPackage: { ...descriptor, packageManifestSha256: packageDigest(descriptorRaw),
+        runtimeManifest: { sha256: packageDigest(original) } },
+      assertCurrent: async () => {
+        if (boundary === "pointer" && await readFile(stableHost, "utf8") === candidateHost) {
+          await drift(candidateRoot);
+        }
+      },
+    }), /manifest differs from the verified package/u);
+    assert.equal(injected, true);
+    assert.deepEqual(await readFile(pointer), oldPointer);
+    assert.deepEqual(await readFile(stableHost), oldHost);
+    if (boundary === "staging") {
+      await assert.rejects(fs.stat(candidateRoot), { code: "ENOENT" });
+    }
+  });
+}
 
 test("definitive poststop installer failure restores verified same current and retains failed original", async t => {
   const f = await versionedFixture(t), prior = f.store.getReadonly(f.binding.operationId);

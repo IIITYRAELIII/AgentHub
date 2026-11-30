@@ -195,7 +195,7 @@ export async function installPreparedRuntime(options = {}) {
 
 async function installPreparedRuntimeOwned({
   runtimeRoot = defaultRuntimeRoot(), releaseId, releaseRoot = runtimeReleaseDirectory(runtimeRoot, releaseId),
-  beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease,
+  expectedManifestSha256, beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease,
   writePointer = atomicJson, protectPointer = protectRuntimeConfig,
   restorePointer = async (target, priorText) => {
     if (priorText === null) await rm(target, { force: true });
@@ -220,6 +220,9 @@ async function installPreparedRuntimeOwned({
     });
     const previousPointer = JSON.parse(priorPointerText ?? "{}");
     const installed = await captureRuntimeReleaseBinding(releaseRoot, releaseId);
+    if (expectedManifestSha256 && installed.manifestSha256 !== expectedManifestSha256) {
+      throw new Error("Runtime manifest differs from the verified package");
+    }
     const transition = runtimePointerTransition({ pointer: previousPointer, installed });
     await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
