@@ -5,7 +5,7 @@ import { constants } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, link, unlink } from "node:fs/promises";
 import { MaintenanceOperationStore } from "../persistence/maintenance-operation-store.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
-import { acquireNativeObjectLinks, unlinkOwnedNativeObjectAlias, retireSealedNativeCapture } from "./sealed-native-capture.mjs";
+import { unlinkOwnedNativeObjectAlias, retireSealedNativeCapture } from "./sealed-native-capture.mjs";
 import { inventoryNativeCapture } from "./native-capture-inventory.mjs";
 import { hasExactGitCommitObjects } from "./selected-git-bundle.mjs";
 
@@ -17,10 +17,10 @@ const oid = value => /^[a-f0-9]{40}$/u.test(value);
 const fail = message => Object.assign(new Error(message), { code: "NATIVE_OBJECT_STORAGE_UNPROVEN" });
 const absent = async file => lstat(file).then(() => false, e => { if (e.code === "ENOENT") return true; throw e; });
 const physical = s => ({ dev: String(s.dev), ino: String(s.ino), birthtimeNs: String(s.birthtimeNs) });
-const packStatIdentity = info => ({
-  ...physical(info), size: String(info.size), mtimeNs: String(info.mtimeNs), ctimeNs: String(info.ctimeNs),
-});
-const packFileIdentity = async file => packStatIdentity(await plain(file));
+const packFileIdentity = async file => {
+  const info = await plain(file);
+  return { ...physical(info), size: String(info.size), mtimeNs: String(info.mtimeNs), ctimeNs: String(info.ctimeNs) };
+};
 const packNames = hash => [`pack-${hash}.pack`, `pack-${hash}.idx`];
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -168,7 +168,7 @@ export class OwnedNativeObjectStore {
     return row.status === "succeeded" ? this.readArchive(row.metadata.archive) : null;
   }
 
-  async #mutation(fn, options) { return this.store.runRestartMutation(fn, options); }
+  async #mutation(fn) { return this.store.runRestartMutation(fn); }
   async #create(id, binding) {
     return this.#mutation(() => {
       const row = this.store.create({ operationId: id, kind: "storage-retention", streamId: "agent-hub-runtime",
@@ -177,12 +177,9 @@ export class OwnedNativeObjectStore {
       return row;
     });
   }
-  async #patch(row, phase, metadata, succeeded = false, beforeAttempt = null, commitLinked = null) {
-    const persist = linkedDatabase => this.#mutation(() => this.store.transition(row.operationId,
-      { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running",
-        phase, metadata }, { expectedRevision: row.revision, commitLinked, linkedDatabase }),
-    beforeAttempt ? { beforeAttempt } : undefined);
-    const result = await (commitLinked ? this.store.withLinkedDatabase(persist) : persist());
+  async #patch(row, phase, metadata, succeeded = false) {
+    const result = await this.#mutation(() => this.store.transition(row.operationId,
+      { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running", phase, metadata }, { expectedRevision: row.revision }));
     if (!result.applied) throw fail("Original object-storage revision changed");
     await this.afterCheckpoint(phase, result.operation);
     return result.operation;
@@ -458,7 +455,7 @@ export class OwnedNativeObjectStore {
   async #packConsumer(repository, objects, reusable) {
     const git = path.join(repository, ".git");
     const pack = path.join(git, "objects", "pack");
-    const directories = [repository, git, path.dirname(pack), path.join(git, "objects", "info"), pack];
+    const directories = [repository, git, path.dirname(pack), pack];
     const before = await readGroup(directories, directory => plain(directory, true).then(physical));
     return measureTaskOperation(reusable ? "native:object-consumer-copy" : "native:object-consumer-pack", async () => {
       // Let Git assemble the exact admitted closure using its indexed pool.
@@ -467,7 +464,6 @@ export class OwnedNativeObjectStore {
         "--delta-base-offset", path.join(pack, "pack")], { input: objects.join("\n") + "\n" }));
       if (!oid(hash)) throw fail("Native consumer pack output identity is malformed");
       const names = packNames(hash);
-      const ownedNames = [...names];
       if (reusable) {
         await this.#guard();
         const donorDirectory = reusable.directory;
@@ -488,18 +484,12 @@ export class OwnedNativeObjectStore {
           const deltaHash = await this.#git(this.repository, ["pack-objects", "--quiet", "--window=0",
             "--delta-base-offset", path.join(pack, "pack")], { input: reusable.delta.join("\n") + "\n" });
           if (!oid(deltaHash) || deltaHash === hash) throw fail("Native consumer delta pack identity is malformed");
-          ownedNames.push(...packNames(deltaHash));
         }
       }
-      const after = await readGroup(directories, directory => plain(directory, true));
-      if (!equal(before, after.map(physical))) throw fail("Native object consumer changed while Git was packing");
-      const files = ownedNames.map(name => path.join(pack, name));
-      const fileStats = await readGroup(files, file => plain(file));
-      return {
-        consumerPack: reusable?.delta.length ? null : { hash, files: fileStats.map(packStatIdentity) },
-        identities: new Map([...directories.map((directory, i) => [directory, after[i]]),
-          ...files.map((file, i) => [file, fileStats[i]])]),
-      };
+      const after = await readGroup(directories, directory => plain(directory, true).then(physical));
+      if (!equal(before, after)) throw fail("Native object consumer changed while Git was packing");
+      return reusable?.delta.length ? null
+        : { hash, files: await readGroup(names, name => packFileIdentity(path.join(pack, name))) };
     }, { objects: objects.length });
   }
 
@@ -571,55 +561,22 @@ export class OwnedNativeObjectStore {
           ?? (reuseCompleteImport && !shallow ? await this.#availableConsumerPack({
             directory: path.join(this.repository, "objects", "pack"), pack: imported.metadata.completePack, delta: [],
           }, { retiredIntake: true }) : null);
-        const { consumerPack, identities } = await this.#packConsumer(repository, objects, reusable);
+        const consumerPack = await this.#packConsumer(repository, objects, reusable);
         await measureTaskOperation("native:object-connectivity", async () => {
           if (!await hasExactGitCommitObjects((args, options) => this.#git(repository, args, options), inputs)) {
             throw fail("Object consumer is missing an exact input commit");
           }
           await this.#git(repository, ["fsck", "--connectivity-only", "--no-dangling", ...inputs]);
         });
-        row = await this.#checkpointLinks(row, repository, path.join(repository, ".git"), identities, consumerPack);
-      } else {
-        const git = path.join(repository, ".git");
-        if (!equal(row.metadata.physicalRepository, physical(await plain(repository, true)))
-            || !equal(row.metadata.physicalGit, physical(await plain(git, true)))) throw fail("Native object consumer replaced");
-        if (!await absent(path.join(git, "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
-        await this.#guard();
+        row = await this.#patch(row, "linked", { consumerPack, physicalRepository: physical(await plain(repository, true)),
+          physicalGit: physical(await plain(path.join(repository, ".git"), true)) }, true);
       }
+      if (!equal(row.metadata.physicalRepository, physical(await plain(repository, true)))
+          || !equal(row.metadata.physicalGit, physical(await plain(path.join(repository, ".git"), true)))) throw fail("Native object consumer replaced");
+      if (!await absent(path.join(repository, ".git", "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
+      await this.#guard();
       return { ...this.descriptor(), operationId: row.operationId, importOperationId: imported.operationId };
     });
-  }
-
-  async #checkpointLinks(row, repository, git, identities, consumerPack) {
-    const entries = [...identities];
-    const alternates = path.join(git, "objects", "info", "alternates");
-    // Windows holds the entire proof across the queue wait and SQL retries.
-    // Platforms without that lease keep fresh verification on each attempt.
-    const custody = process.platform === "win32"
-      ? await measureTaskOperation("native:object-link-readback", () => acquireNativeObjectLinks(entries.map(([file, stat]) => ({
-        path: file, directory: stat.isDirectory(), ...physical(stat), bytes: String(stat.size),
-        mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs),
-      })))) : null;
-    try {
-      return await this.#patch(row, "linked", {
-        consumerPack, physicalRepository: physical(identities.get(repository)), physicalGit: physical(identities.get(git)),
-      }, true, async () => {
-        if (!custody) {
-          await measureTaskOperation("native:object-link-readback", () => readInventory(entries, async ([file, before]) => {
-            const directory = before.isDirectory();
-            const after = await plain(file, directory);
-            if (!(directory ? equal(physical(before), physical(after)) : equal(packStatIdentity(before), packStatIdentity(after)))) {
-              throw fail("Owned object links changed before completion");
-            }
-          }));
-        }
-        if (!await absent(alternates)) throw fail("Native consumer cannot borrow objects");
-        await this.#guard();
-      }, custody && ((database, transition) => measureTaskOperation("native:object-link-fence",
-        () => custody.commitLinked(database, alternates, transition), { detail: true })));
-    } finally {
-      await custody?.release();
-    }
   }
 
   async archive({ sourceRoot, binding, inventory, assertCurrent }) {

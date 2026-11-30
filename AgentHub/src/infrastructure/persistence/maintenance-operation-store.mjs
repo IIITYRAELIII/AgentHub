@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -17,29 +16,6 @@ import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { packageBindingDigest } from "../../domain/runtime-package-identity.mjs";
 
 const LEGACY_RESTART_MIGRATION_KEY = "maintenance-operations:legacy-restart:v1";
-
-function unprovenLinkedDatabase(cause) {
-  return Object.assign(new Error("Native linked checkpoint runtime database is unproven"), {
-    code: "NATIVE_OBJECT_STORAGE_UNPROVEN", cause,
-  });
-}
-
-function linkedFileIdentity(name) {
-  const stat = lstatSync(name, { bigint: true });
-  if (!stat.isFile()) throw unprovenLinkedDatabase();
-  return { dev: String(stat.dev), ino: String(stat.ino), birthtimeNs: String(stat.birthtimeNs) };
-}
-
-function assertLinkedDatabase(file, identities) {
-  const names = [file, file + "-wal", file + "-shm"];
-  if (!Array.isArray(identities) || identities.length !== names.length) throw unprovenLinkedDatabase();
-  for (const [index, name] of names.entries()) {
-    const actual = linkedFileIdentity(name), expected = identities[index];
-    if (actual.dev !== expected?.dev || actual.ino !== expected?.ino || actual.birthtimeNs !== expected?.birthtimeNs) {
-      throw unprovenLinkedDatabase();
-    }
-  }
-}
 
 function operationFromRow(row) {
   if (!row?.operation_json) return null;
@@ -91,56 +67,6 @@ function writeOperation(database, operation) {
     operation.createdAt,
     operation.updatedAt,
   );
-}
-
-function updateOperation(database, operation, expectedRevision) {
-  const update = database.prepare(`
-    UPDATE maintenance_operations
-    SET provider_turn_id = ?, status = ?, revision = ?, operation_json = ?, updated_at = ?
-    WHERE operation_id = ? AND revision = ?
-  `).run(operation.providerTurnId, operation.status, operation.revision, JSON.stringify(operation),
-    operation.updatedAt, operation.operationId, expectedRevision);
-  if (update.changes !== 1) throw new Error("maintenance operation revision conflict");
-}
-
-// This process holds the Win32 handles until it exits. The originating
-// process retains its SQLite connection across the whole linked operation.
-export function commitNativeLinkedCheckpoint(file, binding, assertBeforeCommit) {
-  if (file !== binding.database || !path.isAbsolute(file) || path.basename(file) !== "runtime.sqlite") {
-    throw unprovenLinkedDatabase();
-  }
-  const next = operationFromRow({ operation_json: binding.next });
-  if (!next || next.operationId !== binding.operationId || next.kind !== "storage-retention" ||
-      next.phase !== "linked" || next.status !== "succeeded" || next.revision !== binding.revision + 1) {
-    throw unprovenLinkedDatabase();
-  }
-  assertLinkedDatabase(file, binding.files);
-  const database = new DatabaseSync(file);
-  try {
-    database.exec("PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0;");
-    // Attach the WAL before the pathname check. The original reader keeps
-    // the same physical DB/WAL/SHM open through COMMIT and readback.
-    database.prepare("SELECT 1 FROM maintenance_operations LIMIT 1").get();
-    assertLinkedDatabase(file, binding.files);
-    database.exec("BEGIN IMMEDIATE");
-    const current = database.prepare(`
-      SELECT operation_json FROM maintenance_operations
-      WHERE operation_id = ? AND revision = ? AND status = ?
-    `).get(binding.operationId, binding.revision, binding.status);
-    if (current?.operation_json !== binding.current) {
-      database.exec("ROLLBACK");
-      return false;
-    }
-    updateOperation(database, next, binding.revision);
-    assertBeforeCommit();
-    database.exec("COMMIT");
-    return true;
-  } catch (error) {
-    try { database.exec("ROLLBACK"); } catch {}
-    throw error;
-  } finally {
-    database.close();
-  }
 }
 
 export class MaintenanceOperationStore {
@@ -305,7 +231,6 @@ export class MaintenanceOperationStore {
   transition(operationId, patch = {}, options = {}) {
     const id = String(operationId ?? "").trim();
     if (!id) throw new TypeError("operationId is required");
-    if (options.commitLinked) return this.#transitionLinked(id, patch, options);
     return this.#withDatabase((database) => {
       database.exec("BEGIN IMMEDIATE");
       try {
@@ -324,7 +249,20 @@ export class MaintenanceOperationStore {
           database.exec("ROLLBACK");
           return result;
         }
-        updateOperation(database, result.operation, current.revision);
+        const update = database.prepare(`
+          UPDATE maintenance_operations
+          SET provider_turn_id = ?, status = ?, revision = ?, operation_json = ?, updated_at = ?
+          WHERE operation_id = ? AND revision = ?
+        `).run(
+          result.operation.providerTurnId,
+          result.operation.status,
+          result.operation.revision,
+          JSON.stringify(result.operation),
+          result.operation.updatedAt,
+          id,
+          current.revision,
+        );
+        if (update.changes !== 1) throw new Error("maintenance operation revision conflict");
         database.exec("COMMIT");
         return result;
       } catch (error) {
@@ -332,64 +270,6 @@ export class MaintenanceOperationStore {
         throw error;
       }
     });
-  }
-
-  async withLinkedDatabase(run) {
-    const file = runtimeDatabasePath(this.dataDir);
-    const main = linkedFileIdentity(file);
-    const database = new DatabaseSync(file, { readOnly: true });
-    try {
-      // A real read attaches the WAL and shared-memory files. Keep this
-      // connection open across retries and readback so SQLite retains them.
-      database.prepare("SELECT 1 FROM maintenance_operations LIMIT 1").get();
-      const files = [main, linkedFileIdentity(file + "-wal"), linkedFileIdentity(file + "-shm")];
-      const assertCurrent = () => assertLinkedDatabase(file, files);
-      assertCurrent();
-      const read = database.prepare("SELECT operation_json FROM maintenance_operations WHERE operation_id = ?");
-      return await run({ file, files, assertCurrent, read: id => read.get(id) });
-    } finally {
-      database.close();
-    }
-  }
-
-  async #transitionLinked(id, patch, { expectedRevision, commitLinked, linkedDatabase }) {
-    if (!/^native-object-consumer:[a-f0-9]{64}$/u.test(id) || patch.phase !== "linked"
-        || patch.status !== "succeeded" || !Number.isSafeInteger(expectedRevision)) {
-      throw new TypeError("Exact native consumer transition required");
-    }
-    const { file, files, assertCurrent, read } = linkedDatabase;
-    assertCurrent();
-    const row = read(id), current = operationFromRow(row);
-    if (!current || current.kind !== "storage-retention" || current.providerTurnId !== null) {
-      return { operation: current, applied: false, reason: "not-found" };
-    }
-    const result = transitionMaintenanceOperation(current, patch, { expectedRevision, updatedAt: this.now() });
-    if (!result.applied) return result;
-    const next = JSON.stringify(result.operation);
-    try {
-      if (!await commitLinked(file, { database: file, files, operationId: id, revision: expectedRevision, status: current.status,
-        current: row.operation_json, updatedAt: result.operation.updatedAt, next })) {
-        assertCurrent();
-        return { operation: operationFromRow(read(id)), applied: false, reason: "revision-conflict" };
-      }
-    } catch (error) {
-      // If the helper closed before acknowledging COMMIT, only the exact same
-      // committed row can settle the outcome.
-      if (error.code !== "NATIVE_OBJECT_STORAGE_UNPROVEN") throw error;
-      try {
-        assertCurrent();
-        if (read(id)?.operation_json === next) return result;
-      } catch { /* Preserve the native error. */ }
-      throw error;
-    }
-    try {
-      assertCurrent();
-      if (read(id)?.operation_json === next) return result;
-    } catch (error) {
-      // COMMIT already replied. A busy readback cannot restart the mutation.
-      throw unprovenLinkedDatabase(error);
-    }
-    throw unprovenLinkedDatabase();
   }
 
   assertPackageContinuation(current, request) {

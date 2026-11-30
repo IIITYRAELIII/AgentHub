@@ -18,8 +18,7 @@ export class AsyncSqliteMutationQueue {
     lastQueueWaitMs: 0, maxQueueWaitMs: 0, lastExecutionMs: 0, lastTotalMs: 0,
   };
 
-  async run(operation, { timeoutMs = 2_000, requestId = null, retryContention = true, beforeAttempt = null,
-    onTiming = null, recordMutationTiming = null } = {}) {
+  async run(operation, { timeoutMs = 2_000, requestId = null, retryContention = true, onTiming = null, recordMutationTiming = null } = {}) {
     if (typeof operation !== "function") throw new TypeError("SQLite mutation operation is required");
     const entry = { enqueuedAt: performance.now(), queueWaitMs: 0, executionMs: 0, retries: 0, exhausted: false };
     let failure = null;
@@ -34,16 +33,10 @@ export class AsyncSqliteMutationQueue {
       this.#diagnostics.maxQueueWaitMs = Math.max(this.#diagnostics.maxQueueWaitMs, this.#diagnostics.lastQueueWaitMs);
       // timeoutMs bounds contention after dequeue. It never cancels a queued
       // accepted write or allows a subsequent operation to overtake it.
-      let deadline = startedAt + Math.max(1, Number(timeoutMs) || 2_000);
+      const deadline = startedAt + Math.max(1, Number(timeoutMs) || 2_000);
       let delayMs = 10;
       try {
         for (;;) {
-          // Fresh external fences do not spend the write-contention budget.
-          if (beforeAttempt) {
-            const fenceAt = performance.now();
-            await beforeAttempt();
-            deadline += performance.now() - fenceAt;
-          }
           try {
             const attemptAt = performance.now();
             attempts += 1;

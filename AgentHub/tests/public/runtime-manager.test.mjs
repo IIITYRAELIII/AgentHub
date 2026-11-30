@@ -913,7 +913,6 @@ test("prepared native capture owner ships its exact CSharp companion and refuses
   t.after(() => rm(path.dirname(runtimeRoot), { recursive: true, force: true }));
   const module = "src/infrastructure/filesystem/sealed-native-capture.mjs";
   const asset = "src/infrastructure/filesystem/sealed-native-capture.cs";
-  const checkpoint = "src/infrastructure/filesystem/native-linked-checkpoint-worker.mjs";
   const boot = "src/infrastructure/process/system-boot-identity.mjs";
   await copyFixtureModuleClosure(sourceRoot, [module, asset, boot]);
   const unrelated = "src/infrastructure/filesystem/unrelated-capture.cs";
@@ -925,7 +924,6 @@ test("prepared native capture owner ships its exact CSharp companion and refuses
   assert.equal(isRuntimeSourceFile(asset), true);
   assert.equal(isRuntimeSourceFile(unrelated), false);
   await assert.rejects(verifyRuntimeImportClosure(prepared.releaseRoot, manifest.files.filter(f => f.path !== asset)), /sealed-native-capture\.cs/u);
-  await assert.rejects(verifyRuntimeImportClosure(prepared.releaseRoot, manifest.files.filter(f => f.path !== checkpoint)), /native-linked-checkpoint-worker\.mjs/u);
   await verifyRuntimeImportClosure(prepared.releaseRoot, manifest.files);
   const raw = await readFile(path.join(sourceRoot, asset));
   assert.equal(entry.sha256, createHash("sha256").update(raw).digest("hex"));

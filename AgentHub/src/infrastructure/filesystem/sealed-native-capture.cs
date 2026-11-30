@@ -19,14 +19,6 @@ public static class AgentHubSealedNativeCapture {
   }
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
   private static extern SafeFileHandle CreateFileW(string p,uint a,uint s,IntPtr sec,uint c,uint f,IntPtr t);
-  [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
-  [DllImport("kernel32.dll", SetLastError=true)]
-  private static extern bool DuplicateHandle(IntPtr source,SafeFileHandle file,SafeWaitHandle target,
-    out IntPtr handle,uint access,bool inherit,uint options);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  private static extern SafeWaitHandle OpenProcess(uint access,bool inherit,int processId);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  private static extern uint WaitForSingleObject(SafeWaitHandle handle,uint milliseconds);
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GetFileInformationByHandle(SafeFileHandle h,out Info i);
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int c,IntPtr b,uint n);
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool SetFileInformationByHandle(SafeFileHandle h,int c,ref uint d,uint n);
@@ -59,16 +51,9 @@ public static class AgentHubSealedNativeCapture {
     try {if(!GetFileInformationByHandleEx(h,0,b,40))throw new IOException("capture-change-time-unavailable");return (ulong)Marshal.ReadInt64(b,24);}
     finally{Marshal.FreeHGlobal(b);}
   }
-  private static SafeFileHandle Open(string p,bool directory,bool destructive,bool shared,bool linkLease=false) {
-    SafeFileHandle h=CreateFileW(p,Attr|(directory?0:Read)|(destructive?Delete:0),
-      destructive||(linkLease&&!directory)?1u:3u,IntPtr.Zero,3,0x200000|(directory?0x2000000u:0),IntPtr.Zero);
-    try {
-      Info i=Information(h);
-      if(((i.Attributes&DirBit)!=0)!=directory||(!directory&&i.Links!=1&&!shared))
-        throw new IOException("capture-type-or-hardlink-refused");
-      if(!linkLease)Streams(h,directory);
-      return h;
-    }
+  private static SafeFileHandle Open(string p,bool directory,bool destructive,bool shared) {
+    SafeFileHandle h=CreateFileW(p,Attr|(directory?0:Read)|(destructive?Delete:0),destructive?1u:3u,IntPtr.Zero,3,0x200000|(directory?0x2000000u:0),IntPtr.Zero);
+    try {Info i=Information(h);if(((i.Attributes&DirBit)!=0)!=directory||(!directory&&i.Links!=1&&!shared))throw new IOException("capture-type-or-hardlink-refused");Streams(h,directory);return h;}
     catch{h.Dispose();throw;}
   }
   private static string Hash(Stream stream) {using(SHA256 h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(stream)).Replace("-","").ToLowerInvariant();}
@@ -212,69 +197,6 @@ public static class AgentHubSealedNativeCapture {
     long total=0;foreach(long n in unique.Values)total+=n;
     return Serializer().Serialize(new Dictionary<string,object>{{"files",count},{"uniqueFiles",unique.Count},{"logicalBytes",logical},{"uniqueAllocatedBytes",total},{"roots",records}});
   }
-  // Win32 share restrictions follow the duplicated handles. The isolated
-  // Node checkpoint process owns them until its OS process exits.
-  public sealed class ObjectLinkLease : IDisposable {
-    private readonly List<SafeFileHandle> handles=new List<SafeFileHandle>();
-    private readonly Dictionary<string,SafeFileHandle> directories=new Dictionary<string,SafeFileHandle>(Case);
-    private SafeWaitHandle owner;
-
-    private SafeFileHandle HoldDirectory(string name) {
-      SafeFileHandle handle;
-      if(directories.TryGetValue(name,out handle))return handle;
-      string parent=Path.GetDirectoryName(name);
-      if(!String.IsNullOrEmpty(parent)&&!Case.Equals(parent,name))HoldDirectory(parent);
-      handle=Open(name,true,false,false,true);
-      handles.Add(handle);
-      directories.Add(name,handle);
-      return handle;
-    }
-
-    public static ObjectLinkLease Acquire(string inventoryJson,int ownerPid) {
-      Mode();
-      var entries=Serializer().DeserializeObject(inventoryJson) as object[];
-      if(entries==null||entries.Length==0)throw new IOException("capture-plan-malformed");
-      var lease=new ObjectLinkLease();
-      try {
-        lease.owner=OpenProcess(0x00100040,false,ownerPid);
-        if(lease.owner.IsInvalid||WaitForSingleObject(lease.owner,0)!=258)
-          throw new IOException("capture-link-owner-unavailable");
-        foreach(object entry in entries) {
-          var id=Map(entry);
-          string name=Full((string)id["path"]);
-          if((bool)id["directory"]) {
-            SafeFileHandle handle=lease.HoldDirectory(name);
-            Match(Information(handle),id);
-          } else {
-            lease.HoldDirectory(Path.GetDirectoryName(name));
-            SafeFileHandle handle=Open(name,false,false,true,true);
-            lease.handles.Add(handle);
-            var asset=new Asset{Volume=U(id["dev"]),Index=U(id["ino"]),Birth=Birth(id),Bytes=L(id["bytes"]),
-              Write=Time(id["mtimeNs"]),Change=Time(id["ctimeNs"]),Shared=true,EnforceTimes=true};
-            Match(handle,asset);
-          }
-        }
-        return lease;
-      } catch { lease.Dispose(); throw; }
-    }
-
-    public void TransferToCheckpoint() {
-      if(WaitForSingleObject(owner,0)!=258)throw new IOException("capture-link-owner-unavailable");
-      foreach(var file in handles) {
-        IntPtr duplicate;
-        if(!DuplicateHandle(GetCurrentProcess(),file,owner,out duplicate,0,false,2))
-          throw new IOException("capture-link-transfer-failed:"+Marshal.GetLastWin32Error());
-      }
-    }
-
-    public void Dispose() {
-      for(int i=handles.Count-1;i>=0;i--)handles[i].Dispose();
-      handles.Clear();
-      directories.Clear();
-      if(owner!=null)owner.Dispose();
-    }
-  }
-
   public static string UnlinkObjectAlias(string selected,string identityJson) {
     Mode();string target=Full(selected);var ancestors=Ancestors(target);
     try{
