@@ -768,6 +768,20 @@ function journalRevision(identity) {
   return Number.isSafeInteger(revision) ? revision : null;
 }
 
+function compareJournalSearchOrder(left, right) {
+  const a = left.completed_at_ms;
+  const b = right.completed_at_ms;
+  if (a !== b) {
+    if (a === null) return -1;
+    if (b === null) return 1;
+    if (a < b) return -1;
+    if (a > b) return 1;
+  }
+  return Buffer.compare(left.provider_order, right.provider_order)
+    || Buffer.compare(left.thread_order, right.thread_order)
+    || Buffer.compare(left.turn_order, right.turn_order);
+}
+
 function measureStartupWork(startSpan, stage, operation, metadata = {}) {
   if (!startSpan) return operation();
   const span = startSpan(stage);
@@ -2282,12 +2296,31 @@ export class LocalTaskSyncStore {
     // transaction. Only the owning journal's monotonic cursor can narrow it.
     const range = this.#journalSearchRange(previous, identity);
     const incremental = range !== null;
-    const rows = measureStartupWork(startStartupSpan, "pre-web-journal-search-read", () => this.#database.prepare(`
-      SELECT provider, thread_id, task_thread_id, turn_id, record_json
-      FROM journal_records
-      ${incremental ? "WHERE changed_revision > ? AND changed_revision <= ?" : ""}
-      ORDER BY completed_at_ms${incremental ? ", provider, thread_id, turn_id" : ""}
-    `).all(...(range ?? [])), { incremental });
+    const rows = measureStartupWork(startStartupSpan, "pre-web-journal-search-read", () => {
+      const columns = "provider, thread_id, task_thread_id, turn_id, record_json";
+      const filter = incremental ? "WHERE changed_revision > ? AND changed_revision <= ?" : "";
+      if (incremental) {
+        // Sort references to the records instead of copying record_json through
+        // SQLite's temporary sorter. Keep BINARY ties and exact SQLite integers.
+        const read = this.#database.prepare(`
+          SELECT ${columns}, completed_at_ms,
+            CAST(provider AS BLOB) AS provider_order, CAST(thread_id AS BLOB) AS thread_order,
+            CAST(turn_id AS BLOB) AS turn_order
+          FROM journal_records ${filter}
+        `);
+        read.setReadBigInts(true);
+        const changed = read.all(...range);
+        if (changed.every(({ provider, thread_id, turn_id, completed_at_ms }) =>
+          typeof provider === "string" && typeof thread_id === "string" && typeof turn_id === "string"
+          && (completed_at_ms === null || typeof completed_at_ms === "bigint" || typeof completed_at_ms === "number"))) {
+          return changed.sort(compareJournalSearchOrder);
+        }
+      }
+      return this.#database.prepare(`
+        SELECT ${columns} FROM journal_records ${filter}
+        ORDER BY completed_at_ms${incremental ? ", provider, thread_id, turn_id" : ""}
+      `).all(...(range ?? []));
+    }, { incremental });
     measureStartupWork(startStartupSpan, "pre-web-journal-search-apply", () => {
       const writeDocument = this.#searchDocumentWriter({ replace: false });
       for (const row of rows) {
