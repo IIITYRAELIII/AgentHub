@@ -68,11 +68,12 @@ export class TaskCompositionPlanService {
     return tasks;
   }
 
-  async #resolve(tasks, previousDiffs = null) {
+  async #resolve(tasks, previousDiffs = null, receiptRead = null) {
     const evidence = new Map(), authorities = new Map();
     for (const task of tasks) {
       const changedFiles = [];
       const selectedCompositions = [];
+      const integrateReceipts = [];
       let gitError = null;
       // Metadata remains available for draft/legacy audit projections, but only
       // the prospective Await set needs live Git evidence. Archived branches
@@ -82,6 +83,12 @@ export class TaskCompositionPlanService {
       }
       try {
         for (const reference of task.gitReferences ?? []) {
+          const receipt = receiptRead?.(task, reference);
+          if (receipt) {
+            integrateReceipts.push(receipt);
+            if (receipt.selectedComposition) selectedCompositions.push({ projectRoot: reference.projectRoot, ...receipt });
+            continue;
+          }
           const selected = await this.#selected(task, reference);
           if (selected) selectedCompositions.push({ projectRoot: reference.projectRoot, ...selected });
           const key = JSON.stringify([task.id, reference.projectRoot, reference.branch, reference.resultCommit]);
@@ -90,6 +97,7 @@ export class TaskCompositionPlanService {
             taskId: task.id,
             ...(task.taskNumber ? { taskNumber: task.taskNumber } : {}),
             ...reference,
+            ...(receiptRead ? { acceptedReferenceOnly: true } : {}),
             ...(previousDiff ? { previousDiff } : {}),
           }), { detail: true });
           if (result.diffAuthority && !previousDiff) previousDiffs?.set(key, {
@@ -102,15 +110,16 @@ export class TaskCompositionPlanService {
         gitError = error.message;
       }
       authorities.set(task.id, selectedCompositions);
-      evidence.set(task.id, { changedFiles, gitError,
+      evidence.set(task.id, { changedFiles, gitError, integrateReceipts,
         ...(selectedCompositions.length ? { selectedCompositions } : {}) });
     }
     return { evidence, authorities };
   }
 
-  #readTasks(workspaceId) {
+  #readTasks(workspaceId, acceptingTaskId = null) {
     return this.measureOperation("release:planner:canonical-read", () =>
-      structuredClone(this.taskBoard.releaseTasks(workspaceId)));
+      structuredClone(acceptingTaskId ? this.taskBoard.releaseTasksSnapshot(workspaceId, { acceptingTaskId })
+        : this.taskBoard.releaseTasks(workspaceId)));
   }
 
   #selected(task, reference) {
@@ -124,11 +133,16 @@ export class TaskCompositionPlanService {
         ? evidence.get(task.id) : { changedFiles: [], gitError: null }) }))));
   }
 
-  async #currentAuthorities(tasks) {
+  async #currentAuthorities(tasks, receiptRead) {
     const result = new Map();
     for (const task of tasks.filter(task => task.status !== "done" && task.workflowStatus === "awaiting_implementation")) {
       const selected = [];
       for (const reference of task.gitReferences ?? []) {
+        const receipt = receiptRead?.(task, reference);
+        if (receipt) {
+          if (receipt.selectedComposition) selected.push({ projectRoot: reference.projectRoot, ...receipt });
+          continue;
+        }
         const value = await this.#selected(task, reference);
         if (value) selected.push({ projectRoot: reference.projectRoot, ...value });
       }
@@ -139,8 +153,18 @@ export class TaskCompositionPlanService {
 
   // This pair is invocation-local to EACH existing preflight boundary.
   // It never grants authority to a later boundary, retry or process.
-  async planAcceptance(workspaceId, { acceptingTask, selectedTaskIds = null, checkBaseline = null, previousDiffs = null } = {}) {
-    const rows = await this.#readTasks(workspaceId);
+  async planAcceptance(workspaceId, { acceptingTask, selectedTaskIds = null, checkBaseline = null,
+    previousDiffs = null, integrateReceipts = null } = {}) {
+    const receiptRead = integrateReceipts && typeof this.taskBoard.integrateReceiptForRelease === "function"
+      && typeof this.taskBoard.releaseTasksSnapshot === "function" ? (task, reference) => {
+        if (task.squashTransfer) return null;
+        const key = JSON.stringify([task.id, reference.projectRoot, reference.branch, reference.resultCommit]);
+        if (!integrateReceipts.has(key)) integrateReceipts.set(key,
+          this.taskBoard.integrateReceiptForRelease({ taskId: task.id, workspaceId, ...reference }));
+        return integrateReceipts.get(key);
+      } : null;
+    const readRows = () => this.#readTasks(workspaceId, receiptRead ? acceptingTask.id : null);
+    const rows = await readRows();
     const baselineTasks = this.#projectTasks(rows, null, selectedTaskIds);
     let tasks, prospectiveError;
     try {
@@ -148,24 +172,26 @@ export class TaskCompositionPlanService {
     } catch (error) {
       prospectiveError = error;
     }
-    const { evidence, authorities } = await this.#resolve(tasks ?? baselineTasks, previousDiffs);
+    const { evidence, authorities } = await this.#resolve(tasks ?? baselineTasks, previousDiffs, receiptRead);
     const baseline = await this.#projection(workspaceId, baselineTasks, evidence);
     // A stale current Await revision takes precedence over prospective errors.
     checkBaseline?.(baseline);
     if (prospectiveError) throw prospectiveError;
     const prospective = await this.#projection(workspaceId, tasks, evidence);
-    if (!prospective.blocked.length) {
+    const validateCurrent = async () => {
       // The old separate plans could observe changes while Git was awaited.
       // Reread full canonical rows AND durable selected/closure authority here;
       // an identity-only snapshot cannot stand in for those proofs.
-      const fresh = await this.#readTasks(workspaceId);
+      const fresh = await readRows();
       const currentTasks = this.#projectTasks(fresh, acceptingTask, selectedTaskIds);
-      const currentAuthorities = await this.#currentAuthorities(currentTasks);
+      const currentAuthorities = await this.#currentAuthorities(currentTasks, receiptRead);
       if (releaseAuthority(rows, acceptingTask, authorities)
           !== releaseAuthority(fresh, acceptingTask, currentAuthorities)) {
         throw new Error("release plan authority changed during PreRelease rebuild");
       }
-    }
-    return { baseline, prospective };
+    };
+    if (!prospective.blocked.length) await validateCurrent();
+    return { baseline, prospective,
+      ...(receiptRead && prospective.ready.every(entry => entry.integrateReceipt) ? { validateCurrent } : {}) };
   }
 }

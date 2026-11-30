@@ -23,6 +23,16 @@ original Test result as the right parent when a merge is necessary. A prepared
 append binds that exact merge and the continued presence of the prior selection.
 The existing Git promotion and Task CAS remain the owners of the outcome.
 
+The exact successful Integrate receipt authorizes a Task result independently
+of its current branch. First-parent history remains a compatibility proof for
+pre-receipt results. An ordinary append derives its base and selection from the
+current confirmed PreRelease and its durable manifest. The owner reuses the
+proven tree when the append touches none of the retained paths and uses native
+content proof for overlaps. This keeps the normal path independent of the
+primary checkout, installed runtime, and publication service. Adoption,
+historical metadata and releases keep their dedicated authority checks.
+An interruption retains the same prepared target, manifest and original ID.
+
 The release build uses an immutable SHA ref and a separate detached worktree
 with the same common directory. It cannot attach the release worktree to main
 or change the registered primary's index or files. The existing publication and
