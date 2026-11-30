@@ -27,6 +27,72 @@ const execute = promisify(execFile);
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const terminal = (operation) => ["succeeded", "failed"].includes(operation?.status);
 
+// Reuse the SHA-pinned recipient's verified ZIP reader. The current Node
+// owner alone installs, and Python joins it before removing its extraction.
+const extractAndInstallPackage = String.raw`
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+
+installer, installer_sha, archive, archive_sha, scratch, *installation = sys.argv[1:]
+installer_path = Path(installer)
+code = installer_path.read_bytes()
+if hashlib.sha256(code).hexdigest() != installer_sha:
+    raise ValueError("Admitted package reader changed")
+reader = types.ModuleType("agent_hub_verified_archive_reader")
+reader.__file__ = installer
+sys.modules[reader.__name__] = reader
+exec(compile(code, installer, "exec"), reader.__dict__)
+with tempfile.TemporaryDirectory(prefix="verified-package-", dir=scratch) as temporary:
+    package = Path(temporary)/"verified"
+    descriptor = reader.extract_verified(Path(archive), archive_sha, package)
+    if not installation:
+        manifest = (package/"runtime/runtime-manifest.json").read_bytes()
+        print(json.dumps({"schema": 1, "kind": "verified-package-input", "releaseId": descriptor["releaseId"],
+                          "packageManifestSha256": hashlib.sha256((package/"package-manifest.json").read_bytes()).hexdigest(),
+                          "runtimeManifestSha256": hashlib.sha256(manifest).hexdigest(),
+                          "runtimeManifestBase64": base64.b64encode(manifest).decode("ascii")}))
+    else:
+        node, source, binding = installation
+        environment = {key: value for key, value in os.environ.items()
+                       if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
+        installed = subprocess.run([node, "--input-type=module", "--eval", source, str(package), binding],
+                                   env=environment, check=False)
+        sys.exit(installed.returncode)
+`;
+
+function readVerifiedPackageArgs({ archive, installer }, scratchRoot) {
+  return ["-I", "-B", "-c", extractAndInstallPackage, installer.file, installer.sha256,
+    archive.file, archive.sha256, scratchRoot];
+}
+
+async function installStoppedPackage(binding) {
+  const installSource = `
+    import { installReadyPackage } from ${JSON.stringify(new URL("./ready-package-installation.mjs", import.meta.url).href)};
+    import { assertOldPackageCurrent } from ${JSON.stringify(new URL("../infrastructure/filesystem/runtime-package-current.mjs", import.meta.url).href)};
+    const [packageRoot, serialized] = process.argv.slice(1);
+    const binding = JSON.parse(serialized);
+    await installReadyPackage({ packageRoot, runtimeRoot: binding.runtimeRoot, command: "install" }, {
+      expectedPackage: binding.target,
+      assertCurrent: () => assertOldPackageCurrent(binding),
+    });
+  `;
+  try {
+    await execute("python", [...readVerifiedPackageArgs(binding.target, binding.scratchRoot),
+      process.execPath, installSource, JSON.stringify(binding)],
+    { cwd: binding.scratchRoot, windowsHide: true, maxBuffer: 1024 * 1024 });
+  } catch (error) {
+    if (typeof error.stderr === "string" && error.stderr.trim()) error.message = error.stderr.trim();
+    throw error;
+  }
+}
+
 function assertRetainedPackageRequest(input, evidence, root, existing) {
   if (!existing) throw new Error("Original package is missing");
   const modern = packageRestartInput({ operationId: input.operationId, tag: input.tag,
@@ -76,9 +142,7 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
   const scratch = await packageDirectory(scratchRoot);
   await preflightRuntimeBackupDestination({ runtimeRoot: current.runtimeRoot,
     destination: path.join(scratchRoot, "backup") });
-  const inspection = await inspect("python", [target.installer.file, "--archive", target.archive.file,
-    "--sha256", target.archive.sha256, "--runtime-root", current.runtimeRoot,
-    "--scratch-root", path.join(scratchRoot, "inspection"), "--inspect-package"], {
+  const inspection = await inspect("python", readVerifiedPackageArgs(target, scratchRoot), {
     windowsHide: true, encoding: "utf8", maxBuffer: 12 * 1024 * 1024,
   });
   const inspected = JSON.parse(inspection.stdout);
@@ -610,10 +674,7 @@ export async function waitForPackageReplacement({ store, binding, replacement,
 }
 
 export async function continuePackageRestart({ store, operationId, assertRetired,
-  install = async (binding) => execute("python", [binding.target.installer.file,
-    "--archive", binding.target.archive.file, "--sha256", binding.target.archive.sha256,
-    "--runtime-root", binding.runtimeRoot, "--scratch-root", binding.scratchRoot],
-  { cwd: binding.scratchRoot, windowsHide: true, maxBuffer: 1024 * 1024 }),
+  install = installStoppedPackage,
   backup = backupStoppedRuntime, verifyInstalled = verifyInstalledPackage,
   launch = async (binding) => {
     const invocation = directWindowsLauncherInvocation({ launcher: path.join(binding.runtimeRoot,
@@ -646,9 +707,9 @@ export async function continuePackageRestart({ store, operationId, assertRetired
   await validateOld(binding);
   await validateFiles(binding.target);
   try {
-    await install(binding); // Unchanged public installer repeats stopped/upgrade checks.
+    await install(binding);
   } catch (error) {
-    // execFile joins the exact Python process. Signal/timeout/transport/buffer
+    // execFile joins the recipient reader and its stopped installation owner. Signal/timeout/transport/buffer
     // errors do not establish its outcome and cannot authorize another launch.
     installerFailed = [1, 2].includes(error.code) && !error.signal && !error.killed;
     throw error;

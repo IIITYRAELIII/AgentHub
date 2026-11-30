@@ -24,6 +24,10 @@ installation identity. Compare no public version or build number to decide
 whether an explicitly selected package can replace another. Keep hash,
 stopped-writer, runtime custody and immutable release ID checks before the
 corresponding effects. The installer verifies the selection before retirement.
+For Desktop package handoff, the verified recipient supplies ZIP extraction.
+The installed continuation calls its own stopped installation owner and joins
+it before launching. The original binding pins both manifests, and installation
+checks the exact old installation again under the existing write boundaries.
 
 The server snapshot displays the running package version and build separately.
 It reads the branch only from the build's manifest-declared

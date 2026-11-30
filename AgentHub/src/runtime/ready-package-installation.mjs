@@ -6,11 +6,13 @@ import { verifyExistingRuntimePackage, verifyRuntimeManifest } from "../infrastr
 import { protectRuntimeDirectory, protectRuntimeConfig } from "../infrastructure/filesystem/runtime-security.mjs";
 import { withPublicationLock } from "../infrastructure/process/publication-lock.mjs";
 import { manifestVersionIdentity } from "../domain/agent-hub-version.mjs";
+import { packageDigest } from "../domain/runtime-package-identity.mjs";
 import { initialRuntimeProjectConfiguration } from "../infrastructure/filesystem/config.mjs";
 
 // Application maintenance owns stable files, stopped-writer checks and pointer
 // transitions. An external recipient calls this through the public JSON CLI.
-export async function installReadyPackage({ packageRoot, runtimeRoot: root, command, projectRoot } = {}) {
+export async function installReadyPackage({ packageRoot, runtimeRoot: root, command, projectRoot } = {},
+  { expectedPackage, assertCurrent = async () => {} } = {}) {
 if (process.platform !== "win32" || process.arch !== "x64") throw new Error("This ready package supports Windows x64 only");
 if (!["install", "rollback"].includes(command) || !path.isAbsolute(root ?? "")
     || !path.isAbsolute(packageRoot ?? "") || projectRoot != null && (command !== "install" || typeof projectRoot !== "string")) {
@@ -20,9 +22,14 @@ const runtimeRoot = path.resolve(root);
 if (runtimeRoot === path.parse(runtimeRoot).root
     || runtimeRoot === packageRoot || runtimeRoot.startsWith(packageRoot+path.sep)
     || packageRoot.startsWith(runtimeRoot+path.sep)) throw new Error("Runtime and package scratch roots must be separate");
-const descriptor = JSON.parse(await readFile(path.join(packageRoot, "package-manifest.json"), "utf8"));
+const descriptorRaw = await readFile(path.join(packageRoot, "package-manifest.json"));
+const descriptor = JSON.parse(descriptorRaw);
 if (descriptor.schema !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(descriptor.releaseId)) {
   throw new Error("Unsupported distribution descriptor");
+}
+if (expectedPackage && (packageDigest(descriptorRaw) !== expectedPackage.packageManifestSha256
+    || ["releaseId", "sourceCommit", "version"].some(key => descriptor[key] !== expectedPackage[key]))) {
+  throw new Error("Extracted descriptor differs from the admitted package");
 }
 async function requireStopped() {
   const status = await runtimeStatus({ runtimeRoot, requireProcessEvidence: true });
@@ -58,10 +65,14 @@ return withPublicationLock(async () => {
   let verifyCurrent = async () => {};
   if (command === "install") {
     const source = path.join(packageRoot, "runtime");
-    await verifyRuntimeManifest(source, releaseId);
     const candidate = await readFile(path.join(source, "runtime-manifest.json"));
+    if (expectedPackage && packageDigest(candidate) !== expectedPackage.runtimeManifest?.sha256) {
+      throw new Error("Extracted runtime manifest differs from the admitted package");
+    }
+    await verifyRuntimeManifest(source, releaseId);
     manifestVersionIdentity(JSON.parse(candidate));
     verifyCurrent = async () => {
+      await assertCurrent();
       const pointer = await readFile(path.join(runtimeRoot, "current.json"), "utf8")
         .then(JSON.parse, error => { if (error.code === "ENOENT") return null; throw error; });
       if (!pointer) return;

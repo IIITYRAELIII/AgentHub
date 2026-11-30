@@ -65,6 +65,75 @@ test("a verified lower-build package reaches the stopping fence", async t => {
   assert.equal(f.store.getReadonly(f.binding.operationId).metadata.packageNative, undefined);
 });
 
+const legacyArchive = process.env.AGENT_HUB_LEGACY_PACKAGE_FIXTURE;
+const legacyArchiveSha = process.env.AGENT_HUB_LEGACY_PACKAGE_SHA256;
+const legacyInstaller = process.env.AGENT_HUB_LEGACY_PACKAGE_INSTALLER;
+
+test("Desktop installs an earlier published ZIP through the current stopped owner", {
+  skip: process.platform !== "win32" || !legacyArchive || !legacyArchiveSha || !legacyInstaller,
+}, async t => {
+  const f = await versionedFixture(t);
+  const oldRelease = path.join(f.root, "releases/old");
+  const old = JSON.parse(await readFile(path.join(oldRelease, "runtime-manifest.json")));
+  const oldRaw = JSON.stringify({ ...old, version: "2.3.0", publicVersion: "2.3.0",
+    releaseVersion: "2.3.0+build.29999999", buildNumber: 29999999 });
+  await writeFile(path.join(oldRelease, "runtime-manifest.json"), oldRaw);
+  await writeFile(path.join(oldRelease, "package.json"), '{"name":"agent-hub","version":"2.3.0"}');
+  f.binding.old.manifestSha256 = packageDigest(oldRaw);
+  const archive = await packageFile(legacyArchive);
+  assert.equal(archive.sha256, legacyArchiveSha);
+  const descriptor = await packageFile(`${legacyArchive}.json`);
+  const installerCopy = path.join(path.dirname(f.root), "install_release.py");
+  await cp(legacyInstaller, installerCopy);
+  const installer = await packageFile(installerCopy);
+  const selected = JSON.parse(await readFile(descriptor.file));
+  assert.equal(selected.publicVersion, "2.2.0");
+  assert.equal(selected.sha256, archive.sha256);
+  const marker = path.join(f.dataDir, "retained-marker");
+  await writeFile(marker, "kept");
+  const configFile = path.join(f.root, "config.json");
+  await writeFile(configFile, '{"auth":"fixture-private","cursor":17,"usageSyncServerUrl":""}');
+  const originalConfig = await readFile(configFile);
+  const operationId = f.binding.operationId;
+  const envelope = await preparePackageRestart({ operationId, tag: selected.publicVersion,
+    archive: archive.file, descriptor: descriptor.file, installer: installer.file }, {
+    dataDir: f.dataDir, environment: { AGENT_HUB_RUNTIME_ROOT: f.root, AGENT_HUB_HOST_PID: "123" },
+    verifyTarget: async () => ({ releaseId: selected.releaseId, sourceCommit: selected.sourceCommit,
+      version: selected.version, packageManifestSha256: selected.packageManifestSha256, archive, descriptor, installer }),
+    captureCurrent: async () => ({ runtimeRoot: f.root, dataDir: f.dataDir,
+      roots: f.binding.roots, old: f.binding.old }),
+  });
+  await packageCheckpoint(f.store, operationId, "package-writers-closed", { packageHandoff: envelope });
+  await preflightPackageRestart(f.store.getReadonly(operationId));
+  let launches = 0;
+  const result = await continuePackageRestart({ store: f.store, operationId, assertRetired: noop,
+    launch: async binding => {
+      launches++;
+      assert.equal(binding.target.releaseId, selected.releaseId);
+      assert.equal(f.store.getReadonly(operationId).phase, "package-launching");
+      return { pid: 900 };
+    },
+    ready: async () => {
+      const service = new RestartRequestService({ operationStore: f.store, currentTarget: () => ({}),
+        currentReleaseId: () => selected.releaseId });
+      await service.complete(operationId);
+      return { pid: 901 };
+    },
+  });
+  assert.equal(result.status, "replaced");
+  assert.equal(result.operationId, operationId);
+  assert.equal(launches, 1);
+  assert.equal((await packageHostMain(["read", f.root, operationId])).status, "succeeded");
+  const pointer = JSON.parse(await readFile(path.join(f.root, "current.json")));
+  assert.deepEqual([pointer.current, pointer.previous], [selected.releaseId, "old"]);
+  const currentManifest = await readFile(path.join(f.root, "releases", selected.releaseId, "runtime-manifest.json"));
+  assert.equal(packageDigest(currentManifest), envelope.binding.target.runtimeManifest.sha256);
+  assert.equal(await readFile(marker, "utf8"), "kept");
+  assert.deepEqual(await readFile(configFile), originalConfig);
+  assert.equal((await continuePackageRestart({ store: f.store, operationId,
+    assertRetired: () => assert.fail("no retirement or install replay") })).status, "reconciliation-required");
+});
+
 test("definitive poststop installer failure restores verified same current and retains failed original", async t => {
   const f = await versionedFixture(t), prior = f.store.getReadonly(f.binding.operationId);
   let installs = 0, launches = 0;
