@@ -141,7 +141,8 @@ export class DesktopReadModelService {
       ...task,
       readyAnswers,
       running: userRunning,
-      activityUnknown: task?.activityUnknown === true || (task?.running === true && operation.kind === "unknown"),
+      activityUnknown: !terminalAbsorbsRun
+        && (task?.activityUnknown === true || (task?.running === true && operation.kind === "unknown")),
       lastAnswerRevision: latestFinal?.revision ?? null,
       latestFinal,
       ...(priority ? { priorityFinal: priority } : {}),

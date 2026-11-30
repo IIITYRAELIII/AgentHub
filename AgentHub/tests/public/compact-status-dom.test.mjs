@@ -10,7 +10,7 @@ test("compact picker and header preserve unknown occupancy and preparation", asy
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     const diagnostics = await openFixture(page, { surface: "web", followSelection: true });
     for (const [flags, status, state] of [
-      [{ activityUnknown: true, preparing: false }, "Состояние уточняется · поток занят", "unknown"],
+      [{ activityUnknown: true, preparing: false }, "Состояние уточняется", "unknown"],
       [{ activityUnknown: false, preparing: true }, "Подготовка хода · Ход выполняется", "running"],
     ]) {
       await page.evaluate((flags) => AgentHub.patchTask("stream-a", {

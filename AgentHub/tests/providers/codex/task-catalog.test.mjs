@@ -74,6 +74,14 @@ test("mergeTaskCatalog ignores terminal runs when calculating activity", () => {
   assert.equal(entry.running, false);
 });
 
+test("merged unknown occupancy retains only the reporting catalog's turn", () => {
+  const cached = { provider: "codex", threadId: "thread", projectRoot: project.path,
+    updatedAtMs: 2000, running: true, turnId: "cached" };
+  const report = { ...cached, updatedAtMs: 1000, running: false, activityUnknown: true };
+  assert.equal(mergeTaskCatalog([cached, { ...report, turnId: "reported" }])[0].turnId, "reported");
+  assert.equal(mergeTaskCatalog([cached, { ...report, turnId: null }])[0].turnId, null);
+});
+
 test("fresh provider activity overrides a newer stale durable catalog row", () => {
   const [entry] = mergeTaskCatalog([{
     provider: "codex",

@@ -1293,6 +1293,7 @@ test("desktopTaskSnapshot does not expose a retained completed run as active", (
 test("desktopTaskSnapshot does not resurrect a catalog run after its final answer", () => {
   const { desktopTaskSnapshot, entry, state } = fixture({ run: null });
   entry.turnId = "turn-1";
+  entry.activityUnknown = true;
   state.lastMessage = {
     text: "Финальный ответ",
     updatedAt: "2026-07-30T10:01:30.000Z",
@@ -1303,6 +1304,13 @@ test("desktopTaskSnapshot does not resurrect a catalog run after its final answe
 
   assert.equal(snapshot.running, false);
   assert.equal(snapshot.run, null);
+  assert.equal(snapshot.activityUnknown, false);
+  entry.running = false;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, false);
+  entry.turnId = "another-turn";
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+  entry.turnId = null;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
 });
 
 test("selected snapshot reports its bounded run source and visibility gate", async () => {

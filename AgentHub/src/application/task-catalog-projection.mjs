@@ -50,7 +50,7 @@ export function mergeTaskCatalog(entries, runs = []) {
     merged.running = entry.running === true;
     merged.activityUnknown = entry.activityUnknown === true;
     merged.executionOwner = merged.running ? entry.executionOwner ?? null : null;
-    merged.turnId = merged.running ? entry.turnId ?? null : null;
+    merged.turnId = merged.running || merged.activityUnknown ? entry.turnId ?? null : null;
     merged.startedAt = merged.running ? entry.startedAt ?? null : null;
     if (entry.lastActivityAtMs != null) merged.lastActivityAtMs = entry.lastActivityAtMs;
     if (entry.contextUsage) merged.contextUsage = structuredClone(entry.contextUsage);

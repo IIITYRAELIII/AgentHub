@@ -138,7 +138,8 @@ export class StreamContextMaintenanceService {
     const reservation = this.registry.entry(target);
     if (!reservation) return null;
     if (!["automatic-post-turn", "automatic-post-turn-rotation"].includes(reservation.reason)
-      || reservation.phase !== "preparing"
+      || !(reservation.phase === "preparing"
+        || (reservation.reason === "automatic-post-turn-rotation" && reservation.phase === "measuring"))
       || this.maintenanceProvider(target)?.compactions?.isRunning?.(normalized(target.threadId))) {
       return { accepted: false, message: "Обслуживание контекста уже запущено; его остановка не подтверждена" };
     }
@@ -180,7 +181,9 @@ export class StreamContextMaintenanceService {
       if (reservation.reason === "automatic-post-turn-rotation") {
         compactionId = this.#completedTurnCompaction(run)?.id ?? null;
         if (!compactionId) throw new Error("Завершённая свёртка текущего хода больше недоступна");
+        this.registry.update(reservation, { phase: "measuring" });
         await this.#estimatedContextAfterCompaction(run, compactionId);
+        if (!this.registry.entry(reservation)) return { compacted: true, cancelled: true };
         const compaction = this.#completedTurnCompaction(run);
         if (!compaction) throw new Error("Завершённая свёртка текущего хода больше недоступна");
         compactionId = compaction.id;
