@@ -1005,6 +1005,7 @@ export class TaskLifecycleService {
       if (preparesBlockedTask) {
         await this.taskGitWorkspaces.prepareOwned({
           taskId: task.id, taskNumber: task.taskNumber, projectRoot: selectedProjectRoot, lease,
+          ...(ordinaryTest ? { allowIntegratedDependency: true } : {}),
         });
       }
       let acceptedReference = null;

@@ -299,11 +299,17 @@ Task keeps its recorded base when it is claimed again.
 The publication lock covers the freshness read and first base ref transaction.
 Git verifies local main in that transaction, which also consumes an explicitly
 overridden dependency wait when present.
-Fresh ordinary Test uses Git authority from the registered base and exact
-publication. It does not inspect the installed runtime or import its retained
-source history. An explicitly adopted result and a resumed original with an
-installed-source binding keep the corresponding verification. See
-[ADR-HUB-584-ordinary-test-git-authority](../decisions/ADR-HUB-584-ordinary-test-git-authority.md).
+
+Fresh ordinary Test from the agreed main uses its registered Claim base and
+committed Git inputs. It does not inspect the installed runtime or import its
+retained source history. A recorded dependency can pass ordinary Test when its
+exact result is already in committed dev. Adopted results, historical bases
+and resumed originals with publication or installed-source bindings keep
+their corresponding verification. A composition proved by the same live
+operation can use its existing capture at terminal readback after checking
+the capture identity and exact Git refs. See
+[ADR-HUB-584-ordinary-test-git-authority](../decisions/ADR-HUB-584-ordinary-test-git-authority.md) and
+[ADR-HUB-584-ordinary-integration-claim](../decisions/ADR-HUB-584-ordinary-integration-claim.md).
 Dependency ensure, explicit reviewed custody recovery, empty-WIP fencing and
 committed claim readback retain their existing checks and receipts. A historical
 forward fence does not reserve the working copy against ordinary claims. Task
