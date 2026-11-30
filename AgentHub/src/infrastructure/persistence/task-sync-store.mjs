@@ -2364,7 +2364,7 @@ export class LocalTaskSyncStore {
       const result = run();
       const changed = this.#database.prepare("SELECT total_changes() AS count").get().count !== changesBefore;
       let finishCommit;
-      try { finishCommit = commitTiming?.start?.("history-terminal-repair-commit"); }
+      try { finishCommit = commitTiming?.start?.("history-terminal-repair-commit", { synchronous: true }); }
       catch { /* Tracing must not interrupt a commit. */ }
       let outcome = "failed";
       try {
