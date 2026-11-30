@@ -961,7 +961,7 @@ provider, Thread or request identity.
 The snapshot exposes the latest final and chronological ready answers by
 `provider + threadId + turnId + revision`. Choosing a queued answer opens its exact
 card and sends `mark-task-read` for that entry. A direct answer button shows the first line of its answer as plain text, falling back to `Ответ готов` when no title is available. Inter-Stream entries retain `Межпоточный ответ`. The ready index carries a bounded title prefix for each direct answer revision. Existing index entries acquire their titles in background recovery after Ready. An explicit click on the tail button («Вниз» or «Ход идёт») opens
-the tail and acknowledges the last queued answer observed at that click, including in an idle Thread. Scrolling alone preserves the cursor. The server compares
+the tail and acknowledges the last queued answer observed at that click, including in an idle Thread. In manual mode scrolling preserves the cursor. In automatic mode (the default) the visible end of a rendered exact queued answer in an open chat acknowledges through that revision. Returning with queued answers restores the saved message and offset even when the reader left near the old tail. The server compares
 the requested revision with the exact queue entry before advancing the account cursor;
 stale requests are rejected with the newer identity and retries are idempotent.
 The same canonical projection runs before snapshot versioning for both full

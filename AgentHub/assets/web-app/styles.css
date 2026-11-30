@@ -8673,6 +8673,16 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   padding: 0.6rem 0.75rem;
 }
 
+.msg-agent:has(> [data-answer-end]) { position: relative; }
+.msg-agent > [data-answer-end] {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
 .msg-user {
   align-self: flex-end;
   background: var(--accent-soft);

@@ -39,6 +39,7 @@
       this.working = false;
       this.unreadCount = 0;
       this.pinned = this.isNearBottom();
+      this.holdReadingPosition = false;
       this.lastDistance = distanceFromBottom(scroll);
       this.lastScrollHeight = Number(scroll.scrollHeight) || 0;
       this.nearTopPending = false;
@@ -76,13 +77,13 @@
     capture() {
       return {
         distance: distanceFromBottom(this.scroll),
-        pinned: this.pinned || this.isNearBottom(),
+        pinned: !this.holdReadingPosition && (this.pinned || this.isNearBottom()),
       };
     }
 
     sync() {
       const nearBottom = this.isNearBottom();
-      if (nearBottom) {
+      if (nearBottom && !this.holdReadingPosition) {
         this.pinned = true;
         this.unreadCount = 0;
       }
@@ -128,6 +129,7 @@
     }
 
     noteUserIntent() {
+      this.holdReadingPosition = false;
       this.animationGeneration += 1;
       if (this.animationFrame) this.cancelFrame(this.animationFrame);
       this.animationFrame = 0;
@@ -170,13 +172,13 @@
         this.syncExactNavigation();
         return;
       }
-      this.pinned = this.isNearBottom();
+      this.pinned = !this.holdReadingPosition && this.isNearBottom();
       this.sync();
     }
 
     handleResize() {
       const nextHeight = Number(this.scroll.scrollHeight) || 0;
-      if (this.exactNavigationActive) {
+      if (this.exactNavigationActive || this.holdReadingPosition) {
         this.syncExactNavigation();
         return;
       }
@@ -189,6 +191,7 @@
     }
 
     pinNow() {
+      this.holdReadingPosition = false;
       this.animationGeneration += 1;
       if (this.animationFrame) this.cancelFrame(this.animationFrame);
       this.animationFrame = 0;
@@ -204,7 +207,7 @@
         this.pinNow();
         return;
       }
-      if (preserveDistance && Number.isFinite(Number(snapshot?.distance))) {
+      if (preserveDistance && !this.holdReadingPosition && Number.isFinite(Number(snapshot?.distance))) {
         this.scroll.scrollTop = Math.max(
           0,
           this.scroll.scrollHeight - this.scroll.clientHeight - Number(snapshot.distance),
