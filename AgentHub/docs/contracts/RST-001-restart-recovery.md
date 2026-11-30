@@ -115,10 +115,13 @@ and its original history intact. Normal future automatic updates require a new
 isolated acceptance with the corrected mechanism, independently of this closed
 case. Remove the pinned legacy route after the addressed originals are settled.
 
-Package preparation and the actual controller preflight apply the existing
-installer version/build eligibility to the inspected, digest-bound public
-manifest and exact current manifest before stopping. The installer keeps its
-own stopped checks; early acceptance does not permit a downgrade or cutover.
+Package preparation and the actual controller preflight verify the inspected,
+digest-bound package, manifest identity and exact current installation before
+stopping. The autonomous recipient checks the exact previous installation and
+package identity before admitting retirement or backup. The stopped installer
+repeats its stopped-writer, immutable release ID and manifest checks. Any
+explicitly selected verified package is eligible regardless of the ordering of
+its version or build number. See ADR-HUB-464-manual-restart-launch-authority.
 
 After a positively joined nonzero installer exit, the same native owner may
 restore only the unchanged admitted current: physical roots, current pointer,
@@ -464,10 +467,13 @@ measure local disposition and Ready/new input without message content.
   gain this ordinary-steer exception (MSG-001, ADR-0136).
 - A restart requested with no selected Stream and Thread is persisted under the
   explicit runtime scope; a target naming only one of them is rejected.
-- Restart waits for durable finals, command receipts, delivery outbox and
-  maintenance reconciliation. A pending/scheduled request does not block intake,
-  ordinary starts, steering or queued dispatch, and never causes automatic Stop
-  or pause. User Stop/pause retains its authority (ADR-0127).
+- Telegram and package restart wait for active turns and the existing safety
+  barriers. An explicit Desktop restart bypasses the active-turn wait, enters
+  the same stopping fence and closes its exact provider/runtime resources. It
+  still observes pending intake, background work and maintenance guards and
+  joins in-flight durable writes and delivery. A pending request leaves normal
+  intake open until the stopping fence. See ADR-0127 and
+  ADR-HUB-464-manual-restart-launch-authority.
 - One durable restart launches one owned RuntimeHost tree. Windows restart never
   submits an escaping WMI start, retries an ownership timeout or adds a fallback
   launch. The controlled Windows path uses the existing Host's pipe-connected
@@ -483,8 +489,9 @@ measure local disposition and Ready/new input without message content.
   No live old writer is subtracted from historical Job retirement.
   Cold `--spawn-independent` uses
   synchronous native process creation with the pinned actual desktop shell as
-  explicit parent. A suspended child must be outside every Job, have that exact
-  parent and the same effective security context before Resume. Missing or
+  explicit parent and the requester's primary token. A suspended child must be
+  outside every Job, have that exact parent and the same effective security
+  context before Resume. Missing or
   changed shell/token/job proof fails visibly, with no flags-only or WMI fallback
   or delayed launch. This observation does not prohibit later foreign Job
   assignment. Cold start
@@ -500,9 +507,12 @@ measure local disposition and Ready/new input without message content.
   identity without a provider-start claim. Every real input/queued dispatch factory
   receives that stopping fence. Ordinary terminal completion still wakes the queue
   while a restart is pending; the restart rechecks safety rather than starving it.
-- A replacement runtime finalizes the persisted restart and marks its instance
-  ready before it starts deferred-input timers. Queued commands are then
-  admitted once under their original `clientUserMessageId`.
+- A replacement runtime finalizes only the original named by its verified
+  launch and bound to its release before it publishes Ready and starts
+  deferred-input timers. Cold boot may record an interruption but carries no
+  completion authority. A newer branch can reach Ready while an older original
+  remains UNKNOWN. Queued commands are admitted once under their original
+  `clientUserMessageId`.
 - When replacement fails and the previous runtime restores ownership and its
   services, recovery settles that exact persisted restart as failed before
   clearing its request and publishing readiness. The restored runtime marks

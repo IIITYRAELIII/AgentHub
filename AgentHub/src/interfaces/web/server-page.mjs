@@ -5,7 +5,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { AGENT_HUB_VERSION } from "../../infrastructure/filesystem/agent-hub-package.mjs";
-import { displayArtifactVersion } from "../../domain/agent-hub-version.mjs";
+import { artifactVersionIdentity, displayArtifactVersion } from "../../domain/agent-hub-version.mjs";
 import { serverConfigurationEntries } from "./server-configuration.mjs";
 
 export const ROOT_AGENTS_MAX_BYTES = 128 * 1024;
@@ -148,6 +148,7 @@ export function serverPageSnapshot({
   instanceId = "",
   releaseId = "",
   version = AGENT_HUB_VERSION,
+  launchBranch = null,
   activeCount = 0,
   restart = {},
   autostart = { supported: false, enabled: false },
@@ -161,7 +162,10 @@ export function serverPageSnapshot({
   const contextOptimizationEnabled = config?.contextAutomation?.autoCompactAfterTurn === true
     || config?.contextAutomation?.autoRotateAfterCompaction === true;
 
+  let artifact = null;
+  try { artifact = artifactVersionIdentity(version); } catch { /* A source checkout has no artifact build. */ }
   return {
+    runtimeVersion: { version: artifact?.publicVersion ?? version, buildNumber: artifact?.buildNumber ?? null, launchBranch },
     process: {
       status: "running",
       pid: Number(processId) || null,

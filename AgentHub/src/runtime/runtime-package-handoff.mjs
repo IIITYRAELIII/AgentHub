@@ -11,7 +11,7 @@ import { RUNTIME_RESTART_SCOPE } from "../domain/maintenance-operation.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
 import { assertRuntimeExternalDirectory, backupStoppedRuntime, preflightRuntimeBackupDestination, preflightRuntimeBackupScope } from "../infrastructure/persistence/runtime-maintenance-backup.mjs";
 import { sealRuntimeUpdateBackup } from "../infrastructure/persistence/runtime-update-backup-retention.mjs";
-import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
+import { verifyExistingRuntimePackage, verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
 import { assertPackageFiles, capturePackageRuntime, packageBindingDigest, packageDigest,
   packageFile, packageDirectory, verifyPublicPackageTarget } from "../infrastructure/filesystem/runtime-package-target.mjs";
@@ -19,7 +19,7 @@ import { waitForReplacementLock, directWindowsLauncherInvocation } from "./runti
 import { waitForRuntimeReplacement } from "./publication-readiness.mjs";
 import { runtimeManifestMatchesPackage, packageHandoffBinding, packageRestartInput, packageResumeInput } from "../domain/runtime-package-identity.mjs";
 import { assertOldPackageCurrent } from "../infrastructure/filesystem/runtime-package-current.mjs";
-import { assertAgentHubUpgrade } from "../domain/agent-hub-version.mjs";
+import { manifestVersionIdentity } from "../domain/agent-hub-version.mjs";
 import { callDesktopControl } from "../infrastructure/process/desktop-control.mjs";
 import { runtimeStatus } from "./runtime-manager.mjs";
 
@@ -89,7 +89,7 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
   const manifestFile = path.join(scratchRoot, "runtime-manifest.public.json");
   await writeFile(manifestFile, publicManifest, { flag: "wx" });
   target.runtimeManifest = await packageFile(manifestFile);
-  await assertPackageUpgrade({ ...current, target });
+  await assertPackagePreflight({ ...current, target });
   const hostCopy = path.join(scratchRoot, "AgentHub.RuntimeHost.exe");
   await copyFile(current.old.launcher.file, hostCopy, constants.COPYFILE_EXCL);
   if ((await packageFile(hostCopy)).sha256 !== current.old.launcher.sha256) {
@@ -111,24 +111,23 @@ export async function packageCheckpoint(store, operationId, phase, metadata = {}
 
 export { assertOldPackageCurrent };
 
-// Use the installer's existing domain policy on its exact inspected manifest.
-// This is repeated while admission is open, before the stopping fence. The
-// stopped installer still rechecks; early eligibility never grants cutover.
-export async function assertPackageUpgrade(binding) {
+// Verify both owners before retirement. The stopped installer independently
+// checks the selected payload and current installation.
+export async function assertPackagePreflight(binding) {
   await assertOldPackageCurrent(binding);
-  const oldRaw = await readFile(path.join(binding.runtimeRoot, "releases", binding.old.releaseId, "runtime-manifest.json"));
   const nextRaw = await readFile(binding.target.runtimeManifest.file);
   if (packageDigest(nextRaw) !== binding.target.runtimeManifest.sha256) throw new Error("Admitted target manifest changed");
   const next = JSON.parse(nextRaw);
   if (next.releaseId !== binding.target.releaseId || next.releaseVersion !== binding.target.version
     || next.publicationRevision !== binding.target.sourceCommit) throw new Error("Target version/source binding changed");
-  assertAgentHubUpgrade(JSON.parse(oldRaw), next, { sameArtifact: runtimeManifestMatchesPackage(oldRaw, nextRaw) });
+  manifestVersionIdentity(next);
+  await verifyExistingRuntimePackage(path.join(binding.runtimeRoot, "releases", next.releaseId), next.releaseId, nextRaw);
 }
 
 export async function preflightPackageRestart(request) {
   const binding = packageHandoffBinding(request);
   await assertPackageFiles(binding.target);
-  await assertPackageUpgrade(binding);
+  await assertPackagePreflight(binding);
   await preflightRuntimeBackupScope({ runtimeRoot: binding.runtimeRoot });
   await assertPackageScratch(binding);
 }
@@ -213,7 +212,7 @@ export async function startPackageBootstrap(requestFile, { spawnImpl = spawn, re
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(pointer.current ?? "")
     || instance.releaseId !== pointer.current || instance.ready !== true || !Number.isSafeInteger(instance.pid)
     || instance.pid <= 0 || typeof instance.instanceToken !== "string") throw new Error("Old ready instance is unavailable");
-  await assertPackageUpgrade({ runtimeRoot: root, dataDir: path.join(root, "data"),
+  await assertPackagePreflight({ runtimeRoot: root, dataDir: path.join(root, "data"),
     roots: { runtime: await packageDirectory(root), data: await packageDirectory(path.join(root, "data")) },
     old: { releaseId: pointer.current, currentSha256: packageDigest(pointerRaw),
       manifestSha256: packageDigest(await readFile(path.join(root, "releases", pointer.current, "runtime-manifest.json"))) }, target });

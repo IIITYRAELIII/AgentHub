@@ -1802,13 +1802,26 @@ import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 const [pkg,root,id,action,input] = process.argv.slice(2);
 const load = p => import(pathToFileURL(path.join(pkg,'runtime',p)).href);
-if(action==='previous') {
+if(action==='previous' || action==='package-preflight') {
   const pointer=JSON.parse(await fs.readFile(path.join(root,'current.json'),'utf8'));
-  const {verifyRuntimeManifest}=await load('src/infrastructure/filesystem/runtime-manifest-verifier.mjs');
+  const {verifyRuntimeManifest,verifyExistingRuntimePackage}=await load('src/infrastructure/filesystem/runtime-manifest-verifier.mjs');
+  if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(pointer.current ?? '')) throw Error('Invalid current release ID');
   await verifyRuntimeManifest(path.join(root,'releases',pointer.current),pointer.current);
   const {createHash}=await import('node:crypto');
   const manifest=await fs.readFile(path.join(root,'releases',pointer.current,'runtime-manifest.json'));
-  console.log(JSON.stringify({releaseId:pointer.current,manifestSha256:createHash('sha256').update(manifest).digest('hex')}));
+  const previous={releaseId:pointer.current,manifestSha256:createHash('sha256').update(manifest).digest('hex')};
+  if(action==='package-preflight') {
+    const expected=JSON.parse(await fs.readFile(input,'utf8'));
+    if(previous.releaseId!==expected.releaseId || previous.manifestSha256!==expected.manifestSha256)
+      throw Error('Selected runtime changed before version preflight');
+    const candidate=await fs.readFile(path.join(pkg,'runtime','runtime-manifest.json'));
+    const {manifestVersionIdentity}=await load('src/domain/agent-hub-version.mjs');
+    const selected=JSON.parse(candidate);
+    if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(selected.releaseId ?? '')) throw Error('Invalid selected release ID');
+    manifestVersionIdentity(selected);
+    await verifyExistingRuntimePackage(path.join(root,'releases',selected.releaseId),selected.releaseId,candidate);
+  }
+  console.log(JSON.stringify(previous));
   process.exit(0);
 }
 if(action==='codex-preflight') {
@@ -2118,6 +2131,11 @@ def autonomous_worker(request_file):
                                          for key in ("releaseId", "manifestSha256")):
             raise RuntimeError("Selected runtime changed before installation admission")
         _write_record(cache/"previous.json",previous)
+        old = read_update_original(root,request["operationId"])
+        if old is not None and not request.get("resumePartial") and not request.get("resume"):
+            stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
+        stage("checking-package-before-stop")
+        owner("package-preflight",previous)
         mode = request["mode"]
         if mode not in INSTALL_MODES: raise ValueError("Missing explicit installation mode")
         wait_process = None
@@ -2157,7 +2175,6 @@ def autonomous_worker(request_file):
             binding.update(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root))
         if atomic_wait_admission:
             binding["waitAdmissionProtocol"] = 2
-        old = read_update_original(root,request["operationId"])
         if request.get("resumePartial"):
             if old != request["resumePartial"]["original"]: raise RuntimeError("Original changed before partial-stop continuation")
             proof = verify_partial_stop_resume(root,Path(request["resumePartial"]["cache"]),old)
@@ -2170,8 +2187,6 @@ def autonomous_worker(request_file):
             if previous != proof["previous"] or binding["archiveSha256"] != old["metadata"]["autonomousInstaller"]["archiveSha256"]:
                 raise RuntimeError("Continuation package or previous release changed")
             owner("resume-prestop",proof)
-        elif old is not None:
-            stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
         else:
             if mode != "wait":
                 recheck_job_scope()

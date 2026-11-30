@@ -283,17 +283,22 @@ try {
   let admissionError;
   try { await run("public-installer-admission", "python", cli, { input: "\n", env: { ...cleanEnvironment, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` } }); }
   catch (error) { admissionError = error; }
-  if (mode === "downgrade") {
-    assert.match(admissionError?.message ?? "", /Version\/build downgrade or reuse refused/u);
-    assert.equal(operation(), null);
-    assert.deepEqual(await json(path.join(root, "data/bot.lock")), before);
-    assert.ok(processIsAlive(before.pid));
-    assert.equal((await json(path.join(root, "current.json"))).current, before.releaseId);
-    await fs.writeFile(path.join(fixtures, "work-complete"), "complete normally");
-    report.after = before; report.status = "passed";
-    await event("downgrade-refused-before-any-original-or-stop", { previousVersion: previousManifest.releaseVersion, targetVersion: target.value.version });
-  } else {
   if (admissionError) throw admissionError;
+  if (mode === "downgrade") {
+    await fs.writeFile(path.join(fixtures, "work-complete"), "complete normally");
+    const completed = await wait(() => operation()?.status === "succeeded" && operation(), "verified branch switch succeeds", 180_000);
+    const lock = await wait(async () => {
+      const value = await json(path.join(root, "data/bot.lock")).catch(() => null);
+      return value?.ready && value.releaseId === input.artifacts[1].releaseId && value;
+    }, "selected branch Ready");
+    const health = await callDesktopControl("runtime-health", {}, { runtimeRoot: root });
+    assert.equal(health.process.pid, lock.pid);
+    assert.equal(health.process.releaseId, lock.releaseId);
+    assert.equal(health.ready, true);
+    assert.notEqual(lock.pid, before.pid);
+    report.completed = completed; report.after = lock; report.status = "passed";
+    await event("verified-version-switch-ready", { previousVersion: previousManifest.releaseVersion, targetVersion: target.value.version });
+  } else {
   let blocked;
   if (mode === "whole") {
   blocked = await wait(() => operation()?.status === "blocked" && operation(), "canonical blocked request");

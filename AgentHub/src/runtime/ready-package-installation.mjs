@@ -2,11 +2,10 @@ import { readFile, mkdir, cp, rename, rm, lstat, writeFile } from "node:fs/promi
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { installPreparedRuntime, activateRuntime, runtimeStatus } from "./runtime-manager.mjs";
-import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
+import { verifyExistingRuntimePackage, verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { protectRuntimeDirectory, protectRuntimeConfig } from "../infrastructure/filesystem/runtime-security.mjs";
 import { withPublicationLock } from "../infrastructure/process/publication-lock.mjs";
-import { assertAgentHubUpgrade } from "../domain/agent-hub-version.mjs";
-import { runtimeManifestMatchesPackage } from "../domain/runtime-package-identity.mjs";
+import { manifestVersionIdentity } from "../domain/agent-hub-version.mjs";
 import { initialRuntimeProjectConfiguration } from "../infrastructure/filesystem/config.mjs";
 
 // Application maintenance owns stable files, stopped-writer checks and pointer
@@ -56,28 +55,23 @@ return withPublicationLock(async () => {
   }
   const releaseRoot = path.join(releases, releaseId);
   await requireRegularAncestors(releaseRoot);
-  let requireUpgrade = async () => {};
+  let verifyCurrent = async () => {};
   if (command === "install") {
     const source = path.join(packageRoot, "runtime");
     await verifyRuntimeManifest(source, releaseId);
-    const candidateBytes = await readFile(path.join(source, "runtime-manifest.json"));
-    const candidateManifest = JSON.parse(candidateBytes);
-    requireUpgrade = async () => {
+    const candidate = await readFile(path.join(source, "runtime-manifest.json"));
+    manifestVersionIdentity(JSON.parse(candidate));
+    verifyCurrent = async () => {
       const pointer = await readFile(path.join(runtimeRoot, "current.json"), "utf8")
         .then(JSON.parse, error => { if (error.code === "ENOENT") return null; throw error; });
-      if (!pointer) return assertAgentHubUpgrade(null, candidateManifest);
+      if (!pointer) return;
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(pointer.current ?? "")) throw new Error("Unknown current runtime identity");
       const currentRoot = path.join(releases, pointer.current);
       await requireRegularAncestors(currentRoot);
       await verifyRuntimeManifest(currentRoot, pointer.current);
-      const currentBytes = await readFile(path.join(currentRoot, "runtime-manifest.json"));
-      assertAgentHubUpgrade(JSON.parse(currentBytes), candidateManifest, {
-        sameArtifact: runtimeManifestMatchesPackage(currentBytes, candidateBytes),
-      });
     };
-    await requireUpgrade();
-    const exists = await lstat(releaseRoot).catch(error => { if (error.code === "ENOENT") return null; throw error; });
-    if (!exists) {
+    await verifyCurrent();
+    if (!await verifyExistingRuntimePackage(releaseRoot, releaseId, candidate)) {
       const staging = path.join(releases, `.distribution-${randomUUID()}`);
       try {
         await cp(source, staging, { recursive: true, errorOnExist: true, force: false });
@@ -87,11 +81,6 @@ return withPublicationLock(async () => {
       } finally {
         await rm(staging, { recursive: true, force: true });
       }
-    } else {
-      const [actual, expected] = await Promise.all([readFile(path.join(releaseRoot, "runtime-manifest.json")),
-        readFile(path.join(source, "runtime-manifest.json"))]);
-      if (!runtimeManifestMatchesPackage(actual, expected)) throw new Error("Release ID already exists with different bytes");
-      await verifyRuntimeManifest(releaseRoot, releaseId);
     }
   }
   await requireStopped();
@@ -108,8 +97,8 @@ return withPublicationLock(async () => {
     await protectRuntimeConfig(config);
   }
   const installed = await installPreparedRuntime({ runtimeRoot, releaseRoot, releaseId,
-    beforeStableLauncherCommit: async () => { await requireStopped(); await requireUpgrade(); },
-    beforePointerCommit: async () => { await requireStopped(); await requireUpgrade(); } });
+    beforeStableLauncherCommit: async () => { await requireStopped(); await verifyCurrent(); },
+    beforePointerCommit: async () => { await requireStopped(); await verifyCurrent(); } });
   await activateRuntime({ sourceRoot: releaseRoot, runtimeRoot, retireLegacyConfig: false, retireWorkspaceRuntime: false });
   return { installed: installed.releaseId, restarted: false,
     next: "Configure your project/provider, then start the installed RuntimeHost explicitly." };

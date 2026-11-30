@@ -330,7 +330,10 @@ export async function createClientRuntimeComposition({
         threadId: selectedThreadId(),
       };
       const interruptedRestart = await recoverRestartOperation(
-        maintenanceOperations, restoredState.restartRequest, restartTarget,
+        maintenanceOperations, restoredState.restartRequest, restartTarget, {
+          operationId: process.env.AGENT_HUB_RESTART_OPERATION_ID ?? "",
+          releaseId: process.env.AGENT_HUB_RELEASE_ID ?? "",
+        },
       );
       hostState.setRestartRequest(interruptedRestart ? restartRequestProjection(interruptedRestart) : null);
       replaceCodexHookReceipts(restoredState.codexHookReceipts);

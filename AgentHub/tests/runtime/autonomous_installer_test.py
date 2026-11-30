@@ -1190,6 +1190,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         if action == "wait-close": claimed = True
                         result = {
                             "previous": previous,
+                            "package-preflight": previous,
                             "codex-preflight": dict(status="eligible"),
                             "wait-probe": dict(live=True, ready=True, installerCutover=dict(
                                 protocol=1, waitAdmissionProtocol=2 if atomic_wait else 1,
@@ -1251,8 +1252,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     self.assertEqual(stop.call_args.kwargs["expected_host"], host)
                     launch.assert_not_called()
                     self.assertEqual(terminate.call_count, int(change_after_attempt))
-                prefix = ["previous","create","codex-preflight"] if mode == "force" else [
-                    "previous","wait-probe","create","codex-preflight","wait-probe",
+                prefix = ["previous","package-preflight","create","codex-preflight"] if mode == "force" else [
+                    "previous","package-preflight","wait-probe","create","codex-preflight","wait-probe",
                     "wait-close" if atomic_wait else "wait-complete",
                 ]
                 pre_stop_refusal = atomic_wait and not change_after_attempt
@@ -1287,7 +1288,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 actions.append(action)
                 replies = {
                     "previous": dict(releaseId="old", manifestSha256="a"*64),
-                    "codex-preflight": dict(status="eligible"), "backup": {}, "unknown": {},
+                    "package-preflight": {}, "codex-preflight": dict(status="eligible"), "backup": {}, "unknown": {},
                 }
                 response = (dict(metadata=dict(autonomousInstaller=installer._read_record(Path(args[6]))))
                             if action == "create" else replies[action])
@@ -1308,9 +1309,70 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 with self.assertRaises(subprocess.CalledProcessError):
                     installer.autonomous_worker(request)
                 launch.assert_not_called()
-            self.assertEqual(actions, ["previous", "create", "codex-preflight", "backup", "unknown"])
+            self.assertEqual(actions, ["previous", "package-preflight", "create", "codex-preflight", "backup", "unknown"])
             self.assertIn("Previous runtime lexical launch root could not be verified",
                           (cache/"worker.log").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("node"), "Node process fixture")
+    def test_package_preflight_checks_identity_but_accepts_any_version_or_build_order(self):
+        for public, build, eligible in [("2.2.0", 29934325, True), ("2.1.7", 29934375, True),
+                                        ("2.1.6", 29934377, True), ("2.2.0", 29934326, False)]:
+            with self.subTest(public=public, build=build), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp)
+                root, cache = base/"hub", base/"scratch"
+                previous, runtime = root/"releases/temporary", cache/"verified/runtime"
+                previous.mkdir(parents=True)
+                runtime.mkdir(parents=True)
+                archive = base/"test.zip"
+                archive.touch()
+                for location, release, version, number in [(previous, "temporary", "2.1.7", 29934376),
+                                                            (runtime, "target", public, build)]:
+                    installer._write_record(location/"package.json", dict(name="agent-hub", version=version))
+                    installer._write_record(location/"runtime-manifest.json", dict(releaseId=release,
+                        version=version, publicVersion=version, releaseVersion=f"{version}+build.{number}",
+                        buildNumber=number + int(release == "target" and not eligible),
+                        versionScheme="semver-build-v1", files=[]))
+                for name in ("src/infrastructure/filesystem/runtime-manifest-verifier.mjs",
+                             "src/domain/agent-hub-version.mjs", "src/domain/runtime-package-identity.mjs"):
+                    module = runtime/name
+                    module.parent.mkdir(parents=True, exist_ok=True)
+                    module.write_text("export * from " + json.dumps((SOURCE.parents[1]/name).as_uri()), encoding="utf-8")
+                installer._write_record(root/"current.json", dict(current="temporary"))
+                request = cache/"request.json"
+                installer._write_record(request, dict(runtimeRoot=str(root), runtimeIdentity=installer._directory_identity(root),
+                    archive=str(archive), sha256=installer.file_hash(archive), operationId="package-preflight-fixture",
+                    installerSha256="a"*64, mode="wait"))
+                run = subprocess.run
+                stages = []
+
+                def real_owner(args, **options):
+                    if args[1] == "-e":
+                        return run(args, **options)
+                    stages.append(args[5])
+                    if args[5] == "wait-probe":
+                        return subprocess.CompletedProcess(args, 0, "{}", "")
+                    return run(args, **options)
+
+                with ExitStack() as mocks:
+                    for name, result in (("extract_verified", dict(releaseId="target")),
+                                         ("verified_worker_scope", dict(pid=os.getpid())),
+                                         ("read_update_original", None)):
+                        mocks.enter_context(patch.object(installer, name, return_value=result))
+                    mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=real_owner))
+                    retire = mocks.enter_context(patch.object(installer, "stop_selected"))
+                    launch = mocks.enter_context(patch.object(installer.subprocess, "Popen", wraps=subprocess.Popen))
+                    pattern = "cannot confirm wait-current" if eligible else "package-preflight exited"
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        installer.autonomous_worker(request)
+                    retire.assert_not_called()
+                    self.assertTrue(all(Path(call.args[0][0]).name.lower() in ("node", "node.exe")
+                                        for call in launch.call_args_list))
+                self.assertEqual(stages, ["previous", "package-preflight"] + (["wait-probe"] if eligible else []))
+                self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
+                self.assertFalse((cache/"backup").exists())
+                if not eligible:
+                    self.assertIn("Manifest version scheme/build mismatch",
+                                  (cache/"owner-package-preflight.stderr").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("node"), "Node process fixture")
     def test_rejected_codex_signature_preflight_records_terminal_refusal_without_stop(self):
@@ -1362,7 +1424,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     return real_run(args, **kwargs)
                 action = args[5]
                 calls.append(action)
-                if action == "previous":
+                if action in ("previous", "package-preflight"):
                     return subprocess.CompletedProcess(args, 0, json.dumps(
                         dict(releaseId="old", manifestSha256="b" * 64)), "")
                 return real_run(args, **kwargs)
@@ -1376,8 +1438,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=run))
                 stop = mocks.enter_context(patch.object(installer, "stop_selected"))
                 installer.autonomous_worker(request)
-                stop.assert_not_called()
-            self.assertEqual(calls, ["previous", "create", "codex-preflight", "codex-preflight-blocked"])
+                stop.assert_called_once_with(root, inspect_only=True)
+            self.assertEqual(calls, ["previous", "package-preflight", "create", "codex-preflight", "codex-preflight-blocked"])
             original_readback = installer.read_update_original(root, "codex-preflight-test")
             status = installer.original_status("codex-preflight-test", original_readback)
             self.assertEqual(status["status"], "failed")
