@@ -208,7 +208,7 @@ test("compression timing preserves async fallback and exactly one terminal recor
     end(body) { this.body = body; this.writableFinished = true; this.emit("finish"); }, destroy() {} });
   const timing = createHttpReadTiming({ commandId: "gzip-1", route: "snapshot", response, record: x => spans.push(x) });
   let callback;
-  const json = createJsonResponder({ compress: (body, done) => { callback = done; } });
+  const json = createJsonResponder({ compress: (_body, _options, done) => { callback = done; } });
   json(response, 200, { text: "large".repeat(10000) }, "GET", { acceptEncoding: "gzip", timing });
   assert.equal(response.body, undefined);
   callback(new Error("private compressor error")); callback(null, Buffer.from("duplicate"));
@@ -220,7 +220,7 @@ test("compression timing preserves async fallback and exactly one terminal recor
 
 test("small cold history can write while the gzip worker is occupied", () => {
   const pending = [];
-  const json = createJsonResponder({ compress: (body, done) => pending.push({ body, done }) });
+  const json = createJsonResponder({ compress: (body, _options, done) => pending.push({ body, done }) });
   const target = () => ({
     headers: {},
     getHeader(key) { return this.headers[key]; },
@@ -298,7 +298,7 @@ test("authenticated short cold history honors required gzip and refuses unaccept
 test("recent history can finish before a delayed gzip callback without freeing its worker slot early", async () => {
   const pending = [];
   const json = createJsonResponder({
-    compress: (body, done) => pending.push(done), maxConcurrentCompressions: 1,
+    compress: (_body, _options, done) => pending.push(done), maxConcurrentCompressions: 1,
   });
   const target = () => {
     let resolve;
@@ -393,16 +393,16 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
   } finally { await server.close(); }
 });
 
-test("forwarded runtime health and answer open finish before delayed gzip while an exact quote waits", async () => {
+test("forwarded health and answer open use fast gzip with fallback while an exact quote waits", async () => {
   let compression = Promise.withResolvers();
   const nativeGzip = zlib.gzip;
   let releaseCompression;
-  zlib.gzip = (body, done) => {
+  zlib.gzip = (body, options, done) => {
     releaseCompression = () => {
       releaseCompression = null;
-      done(null, zlib.gzipSync(body));
+      done(null, zlib.gzipSync(body, options));
     };
-    compression.resolve();
+    compression.resolve(options);
   };
   syncBuiltinESMExports();
   let HeldGzipMiniAppServer;
@@ -430,7 +430,9 @@ test("forwarded runtime health and answer open finish before delayed gzip while 
     let receivedHeaders = false;
     const response = forward("task-history", { tracePage: { turnId: "exact-turn", groupId: "reasoning:exact" } })
       .then(reply => { receivedHeaders = true; return reply; });
-    await Promise.race([compression.promise, response.then(() => assert.fail("forwarded request skipped gzip"))]);
+    const exactOptions = await Promise.race([compression.promise,
+      response.then(() => assert.fail("forwarded request skipped gzip"))]);
+    assert.equal(exactOptions, undefined);
     await delay(350);
     assert.equal(receivedHeaders, false, "forwarded request fell back to identity while gzip was pending");
     releaseCompression();
@@ -442,7 +444,7 @@ test("forwarded runtime health and answer open finish before delayed gzip while 
     for (const [action, params] of [["open-turn", { turnId: "exact-turn" }], ["runtime-health", {}]]) {
       compression = Promise.withResolvers();
       const open = forward(action, params);
-      await compression.promise;
+      assert.equal((await compression.promise)?.level, zlib.constants.Z_BEST_SPEED);
       const deadline = new AbortController();
       try {
         const opened = await Promise.race([open, delay(1500, null, { signal: deadline.signal })

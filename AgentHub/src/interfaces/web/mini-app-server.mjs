@@ -7,7 +7,7 @@ import { observeAuthorizedUpload, UPLOAD_TRACE_HEADERS } from "./upload-transpor
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { gzip } from "node:zlib";
+import { constants as zlibConstants, gzip } from "node:zlib";
 import { agentHubRuntimeHealth } from "../../application/runtime-health.mjs";
 import { clientCommandAckTraceSpan } from "../../application/client-command-trace.mjs";
 import { clientPerformanceTraceSpans } from "../../application/client-performance-trace.mjs";
@@ -227,6 +227,7 @@ const VSCODE_WEBVIEW_ORIGIN = /^(?:vscode-webview:\/\/[a-z0-9-]+|https:\/\/[a-z0
 const JSON_GZIP_MIN_BYTES = 16 * 1_024;
 const COLD_HISTORY_IDENTITY_MAX_BYTES = 128 * 1_024;
 const INTERACTIVE_JSON_GZIP_WAIT_MS = 250;
+const INTERACTIVE_JSON_GZIP_OPTIONS = { level: zlibConstants.Z_BEST_SPEED };
 
 function safeEqualText(left, right) {
   const leftBytes = Buffer.from(String(left ?? ""), "utf8");
@@ -514,7 +515,7 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
       else deliverAsync(error ? body : compressedBody, !error);
     };
     try {
-      compress(body, finish);
+      compress(body, interactive ? INTERACTIVE_JSON_GZIP_OPTIONS : undefined, finish);
     } catch (error) {
       finish(error);
     }

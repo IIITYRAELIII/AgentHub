@@ -258,6 +258,7 @@ test("repairing multiple positions in a page rebuilds the Thread summary once", 
     const page = await f.store.readHistoryPage([task], { ...options, timing: {
       sync(stage, operation) { phases.push(stage); return operation(); },
       measure(_stage, operation) { return operation(); },
+      start(stage) { phases.push(stage); return () => { throw new Error("unavailable trace sink"); }; },
     } });
     assert.deepEqual(page.items.map(({ turn }) => [turn.id, turn.userMessageAuthority ?? null]), [
       ["repair-a", "terminal-ledger"], ["repair-b", "terminal-ledger"], ["repair-no-proof", null],
@@ -273,6 +274,7 @@ test("repairing multiple positions in a page rebuilds the Thread summary once", 
       .map(result => result.turnId).sort(), ["repair-a", "repair-b"]);
     assert.deepEqual(phases.filter(stage => stage.startsWith("history-terminal-repair-")), [
       "history-terminal-repair-rows", "history-terminal-repair-search", "history-terminal-repair-order",
+      "history-terminal-repair-commit",
     ]);
     await f.reopen();
     assert.deepEqual(f.store.historyPage([task], options), page);

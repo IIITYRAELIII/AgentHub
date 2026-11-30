@@ -2357,13 +2357,22 @@ export class LocalTaskSyncStore {
     return true;
   }
 
-  #transaction(run) {
+  #transaction(run, commitTiming = null) {
     this.#database.exec("BEGIN IMMEDIATE");
     try {
       const changesBefore = this.#database.prepare("SELECT total_changes() AS count").get().count;
       const result = run();
       const changed = this.#database.prepare("SELECT total_changes() AS count").get().count !== changesBefore;
-      this.#database.exec("COMMIT");
+      let finishCommit;
+      try { finishCommit = commitTiming?.start?.("history-terminal-repair-commit"); }
+      catch { /* Tracing must not interrupt a commit. */ }
+      let outcome = "failed";
+      try {
+        this.#database.exec("COMMIT");
+        outcome = "succeeded";
+      } finally {
+        try { finishCommit?.(outcome); } catch { /* Preserve the SQLite outcome. */ }
+      }
       if (changed) this.#revision += 1;
       return result;
     } catch (error) {
@@ -2896,7 +2905,7 @@ export class LocalTaskSyncStore {
     if (!candidates.length) return page;
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
       this.#recoverTerminalCommandIdentities(candidates, timing)
-    )), {
+    ), timing), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: "task-sync:page-terminal-recovery",
       onTiming: timing?.sqliteMutation?.("history-terminal-identity-repair-sqlite"),
