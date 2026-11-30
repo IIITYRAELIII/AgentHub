@@ -12421,10 +12421,13 @@ const AgentHub = {
   savedChatPosition(id) {
     return savedChatPosition(state.tasks.find(task => task.id === id));
   },
-  settleChatReadingPosition(id) {
+  settleChatReadingPosition(id, { refreshSource }) {
     const controller = chatScrollControllers.get(chatScroll);
     if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
     const queued = currentTask()?.readyAnswers?.at(-1);
+    // A cached page (including notModified) and the pre-navigation snapshot
+    // can both describe the old tail while completed answers are catching up.
+    if (!queued && !refreshSource) return;
     if (queued && !state.messages.get(id)?.some(message => message.role === "agent"
       && message.threadId === queued.threadId && message.turnId === queued.turnId
       && message.terminalRevision === queued.revision)) return;

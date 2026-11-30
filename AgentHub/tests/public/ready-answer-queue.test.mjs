@@ -8,8 +8,8 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
 
-for (const mode of ["auto", "manual"]) for (const historyFirst of [true, false]) test(
-  `return from the old tail above three unread answers in ${mode}, history first: ${historyFirst}`, async t => {
+for (const mode of ["auto", "manual"]) for (const order of ["history-first", "snapshot-first", "cached-first"]) test(
+  `return from the old tail above three unread answers in ${mode}, ${order}`, async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -41,18 +41,41 @@ for (const mode of ["auto", "manual"]) for (const historyFirst of [true, false])
   const updated = await page.evaluate(() => window.__agentHubFixture.snapshot);
   Object.assign(updated.tasks.find(x => x.streamId === task.streamId), { unread: true, readyAnswers: answers,
     latestFinal: latest, lastAnswerTurnId: latest.turnId, lastAnswerAt: latest.completedAt });
-  await page.evaluate(h => { window.__agentHubFixture.history = h; },
+  const publishHistory = () => page.evaluate(h => { window.__agentHubFixture.history = h; },
     { ...history, end: 5, total: 5, messageTotal: 5, version: "after" });
-  if (!historyFirst) await applyFixtureSnapshot(page, { ...updated, version: "return-with-three" });
+  if (order === "cached-first") {
+    await page.evaluate(() => {
+      const bridge = window.__agentHubVscode;
+      const post = bridge.postMessage;
+      bridge.postMessage = message => {
+        const { params } = message;
+        if (message.action !== "task-history" || params.streamId !== "stream-a"
+          || params.refreshSource || params.knownVersion !== "before") return post(message);
+        bridge.postMessage = post;
+        queueMicrotask(() => {
+          window.dispatchEvent(new MessageEvent("message", { data: { type: "agenthub:control-result",
+            id: message.id, ok: true, result: { provider: params.provider, threadId: params.threadId,
+              streamId: params.streamId, version: params.knownVersion, notModified: true } } }));
+          requestAnimationFrame(() => { window.__cachedHistoryReturned = true; });
+        });
+      };
+    });
+  } else await publishHistory();
+  if (order === "snapshot-first") await applyFixtureSnapshot(page, { ...updated, version: "return-with-three" });
   await page.locator('.stream-tabs-track [data-stream-tab-id="stream-a"]').click();
-  await log.locator('[data-turn-id="turn-4"][data-role=agent]').waitFor();
-  if (historyFirst) {
+  const last = log.locator('[data-turn-id="turn-4"][data-role=agent]');
+  if (order === "cached-first") {
+    await page.waitForFunction(() => window.__cachedHistoryReturned);
+    await publishHistory();
+  } else await last.waitFor();
+  if (order !== "snapshot-first") {
     assert.ok(Math.abs((await offset()) - before) <= 2, "stay at old anchor before queue metadata arrives");
     const selected = await page.evaluate(() => window.__agentHubFixture.snapshot);
     Object.assign(selected.tasks.find(x => x.streamId === task.streamId), { unread: true, readyAnswers: answers,
       latestFinal: latest, lastAnswerTurnId: latest.turnId, lastAnswerAt: latest.completedAt });
     await applyFixtureSnapshot(page, { ...selected, version: "late-ready" });
   }
+  await last.waitFor();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const after = await offset();
   assert.ok(Math.abs(after - before) <= 2, JSON.stringify({ before, after,
