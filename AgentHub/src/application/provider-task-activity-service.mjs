@@ -39,6 +39,7 @@ export class ProviderTaskActivityService {
     ensureCodex,
     readCodexThread,
     capturedCodexExecutionOwner,
+    isRetiredCodexTurn = () => false,
     claudeTaskSnapshots,
     claudeRuntimeState,
     readRolloutActivity,
@@ -52,6 +53,7 @@ export class ProviderTaskActivityService {
     this.ensureCodex = ensureCodex;
     this.readCodexThread = readCodexThread;
     this.capturedCodexExecutionOwner = capturedCodexExecutionOwner;
+    this.isRetiredCodexTurn = isRetiredCodexTurn;
     this.claudeTaskSnapshots = claudeTaskSnapshots;
     this.claudeRuntimeState = typeof claudeRuntimeState === "function"
       ? claudeRuntimeState
@@ -71,6 +73,7 @@ export class ProviderTaskActivityService {
     let rolloutPath = await step("deferred-rollout-path", () => this.knownCodexRolloutPath(target.threadId));
     let threadStatus = null;
     let sourceIssue = null;
+    let threadMismatch = false;
     const discover = async () => {
       if (!this.codexRunning()) await step("deferred-provider-ready", () => this.ensureCodex());
       let result;
@@ -90,13 +93,16 @@ export class ProviderTaskActivityService {
       }
       rolloutPath = String(result.thread?.path ?? "").trim();
       threadStatus = result.thread?.status;
-      if (admission && result.thread?.id && result.thread.id !== target.threadId) {
+      threadMismatch = Boolean(result.thread?.id && result.thread.id !== target.threadId);
+      if (threadMismatch) {
         rolloutPath = "";
         threadStatus = null;
       }
     };
-    const discovered = !rolloutPath || forceFresh;
+    let discovered = !rolloutPath || forceFresh;
     if (discovered) await discover();
+    const unknown = { state: "unknown", executionOwner: TASK_EXECUTION_OWNERS.EXTERNAL };
+    if (threadMismatch) return unknown;
     const readAdmission = (path) => path
       ? step("deferred-rollout-read", () => this.readAdmissionRolloutActivity(path, target.threadId, performance.timeOrigin + deadline), (observation) => ({
         queueWaitMs: observation?.timing?.queueWaitMs,
@@ -106,11 +112,24 @@ export class ProviderTaskActivityService {
         sourceIssue: observation?.activity?.sourceIssue,
       })).then((observation) => observation.activity)
       : { sourceUnavailable: true, sourceIssue };
-    let activity = admission ? await readAdmission(rolloutPath) : await this.readRolloutActivity(rolloutPath);
-    const unknown = { state: "unknown", executionOwner: TASK_EXECUTION_OWNERS.EXTERNAL };
+    const readActivity = path => admission ? readAdmission(path) : this.readRolloutActivity(path);
+    let activity = await readActivity(rolloutPath);
     const active = { ...unknown, state: "active" };
+    const retiredRollout = (plain) => plain.running && plain.activeTurnIds?.length > 0
+      && plain.activeTurnIds.every(id => this.isRetiredCodexTurn(target.threadId, id));
+    const initiallyRetired = retiredRollout(activity);
+    if (!discovered && initiallyRetired) {
+      const previousPath = rolloutPath;
+      await discover();
+      discovered = true;
+      if (!rolloutPath || !threadStatus) return unknown;
+      if (previousPath !== rolloutPath) {
+        activity = await readActivity(rolloutPath);
+        if (!admission && activity.sourceUnavailable) return unknown;
+      }
+    }
     const resolveMaterializedRollout = (plain) => {
-      if (threadStatus?.type === "active" || plain.running) return active;
+      if (threadStatus?.type === "active" || (plain.running && !retiredRollout(plain))) return active;
       if (!["idle", "notLoaded"].includes(threadStatus?.type)) return unknown;
       return step("deferred-runtime-owner", () => this.resolveActivity({ threadStatus, activity: plain }, {
         rolloutPath: plain.rolloutPath ?? rolloutPath, agentHubPid: this.codexPid(), forceFresh: true,
@@ -151,6 +170,17 @@ export class ProviderTaskActivityService {
       if (threadStatus?.type === "active") return active;
       const plain = rolloutPath === previousPath ? current : await readAdmission(rolloutPath);
       return !plain.sourceUnavailable && plain.sourceKind === "plain" ? resolveMaterializedRollout(plain) : unknown;
+    }
+    if (retiredRollout(activity) || (initiallyRetired && !activity.running)) {
+      // The old Hub released this exact run. Check whether a writer holds the
+      // Thread now instead of extending its occupancy from the rollout mtime.
+      if (!rolloutPath || !threadStatus) return unknown;
+      return step("deferred-runtime-owner", () => this.resolveActivity({ threadStatus }, {
+        rolloutPath, agentHubPid: this.codexPid(), forceFresh: true,
+      }), result => ({
+        activityState: result.state, executionOwner: result.executionOwner,
+        reason: "retired-local-turn", turnId: activity.activeTurnIds?.at(-1),
+      }));
     }
     const activeTurnId = this.selectActiveTurnId(activity);
     return step("deferred-runtime-owner", () => this.resolveActivity({ threadStatus, activity }, {

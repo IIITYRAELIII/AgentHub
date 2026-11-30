@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ProviderTaskActivityService } from "../../src/application/provider-task-activity-service.mjs";
+import { resolveCodexTaskActivity } from "../../src/providers/codex/codex-runtime-owner.mjs";
 
 function fixture({
   rolloutPath = "C:/rollout.jsonl",
@@ -46,6 +47,46 @@ function fixture({
   });
   return { service, events };
 }
+
+test("a retired Hub turn waits only for a current writer, including a real external owner", async () => {
+  const { service } = fixture();
+  const observed = { running: true, activeTurnIds: ["retired"], lastActivityAtMs: Date.now() };
+  service.readAdmissionRolloutActivity = async () => ({ activity: observed });
+  service.readRolloutActivity = async () => observed;
+  service.isRetiredCodexTurn = (thread, turn) => thread === "arch" && turn === "retired";
+  service.capturedCodexExecutionOwner = () => null;
+  service.selectActiveTurnId = a => a.activeTurnIds[0];
+  let status = "notLoaded";
+  service.readCodexThread = async id => ({ thread: { id, path: "C:/rollout.jsonl", status: { type: status } } });
+  let writers = [];
+  let probeFails = false;
+  service.resolveActivity = (source, options) => resolveCodexTaskActivity(source, {
+    ...options, platform: "win32", probe: async () => {
+      if (probeFails) throw new Error("Windows probe unavailable");
+      return { rootProcessIds: writers, processes: [] };
+    },
+  });
+  const target = { threadId: "arch" };
+  const trace = (_stage, operation) => operation();
+  for (const options of [{ admissionTrace: trace }, {}]) {
+    assert.equal((await service.readCodex(target, options)).state, "inactive");
+    writers = [123];
+    assert.equal((await service.readCodex(target, options)).state, "active");
+    writers = [];
+    probeFails = true;
+    assert.equal((await service.readCodex(target, options)).state, "unknown");
+    probeFails = false;
+    status = "active";
+    assert.equal((await service.readCodex(target, options)).state, "active");
+    status = "idle";
+  }
+  // A new turn in the same file retains its ordinary activity evidence.
+  observed.activeTurnIds = ["retired", "new-turn"];
+  assert.equal((await service.readCodex(target, { admissionTrace: trace })).state, "active");
+  observed.activeTurnIds = ["retired"];
+  service.readCodexThread = async () => ({ thread: { id: "another-thread", path: "C:/other.jsonl", status: { type: "idle" } } });
+  assert.equal((await service.readCodex(target, { admissionTrace: trace })).state, "unknown");
+});
 
 test("ProviderTaskActivityService reads a known Codex rollout without starting another server", async () => {
   const state = fixture();
