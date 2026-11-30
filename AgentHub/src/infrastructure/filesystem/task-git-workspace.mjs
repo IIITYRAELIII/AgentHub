@@ -19,6 +19,7 @@ import { selectedCompositionFields, selectedCompositionIdentity, selectedComposi
 import { readSelectedCheckoutAuthority, verifySelectedCompositionFiles, verifySelectedCompositionRecord }
   from "./selected-composition-materializer.mjs";
 import { canonicalPath } from "./config.mjs";
+import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { mergeSelectedResults, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields } from "./native-release-merge.mjs";
@@ -3084,26 +3085,30 @@ export class TaskGitWorkspaceService {
       const branch = taskBranchName(id, repoRoot, taskNumber);
       const baseRef = this.#custodyBaseRef(id, repoKey);
       let baseCommit = await gitMaybe(["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: repoRoot });
-      const createBase = !baseCommit;
-      if (createBase) {
-        baseCommit = await localMainCommit(repoRoot);
-        const publication = await this.readPublication();
-        const published = publicationStateRepositories(publication ?? {}).find(entry => samePath(entry.root, repoRoot));
-        if (published && published.revision !== baseCommit && await gitMaybe([
-          "merge-base", "--is-ancestor", exactCommitId(published.revision, "published main"), baseCommit,
-        ], { cwd: repoRoot }) === null) {
-          return refuseSource(undefined, ownedLease, "main-behind-publication");
-        }
-      }
-      if (overrideWaitRef) {
-        const object = await gitMaybe(["rev-parse", "--verify", overrideWaitRef], { cwd: repoRoot });
-        if (object) await this.#runOwned(["update-ref", "-d", overrideWaitRef, object], { cwd: repoRoot, lease: ownedLease });
-      }
-      if (createBase) {
-        await this.#runOwned(["update-ref", "--stdin"], {
-          cwd: repoRoot,
-          input: `start\nverify refs/heads/main ${baseCommit}\ncreate ${baseRef} ${baseCommit}\nprepare\ncommit\n`,
-          lease: ownedLease,
+      const overriddenWait = overrideWaitRef
+        ? await gitMaybe(["rev-parse", "--verify", overrideWaitRef], { cwd: repoRoot })
+        : null;
+      if (!baseCommit) {
+        baseCommit = await withPublicationLock(async () => {
+          await ownedLease.assertOwned();
+          const main = await localMainCommit(repoRoot);
+          const publication = await this.readPublication();
+          const published = publicationStateRepositories(publication ?? {}).find(entry => samePath(entry.root, repoRoot));
+          if (published && published.revision !== main && await gitMaybe([
+            "merge-base", "--is-ancestor", exactCommitId(published.revision, "published main"), main,
+          ], { cwd: repoRoot }) === null) {
+            return refuseSource(undefined, ownedLease, "main-behind-publication");
+          }
+          await this.#runOwned(["update-ref", "--stdin"], {
+            cwd: repoRoot,
+            input: [
+              "start", `verify refs/heads/main ${main}`, `create ${baseRef} ${main}`,
+              ...(overriddenWait ? [`delete ${overrideWaitRef} ${overriddenWait}`] : []),
+              "prepare", "commit", "",
+            ].join("\n"),
+            lease: ownedLease,
+          });
+          return main;
         });
         const pinned = await this.#runOwned(["rev-parse", "--verify", `${baseRef}^{commit}`], {
           cwd: repoRoot, lease: ownedLease,
@@ -3111,6 +3116,8 @@ export class TaskGitWorkspaceService {
         if (pinned !== baseCommit) {
           throw new Error("Task base ref did not preserve the accepted local main identity");
         }
+      } else if (overriddenWait) {
+        await this.#runOwned(["update-ref", "-d", overrideWaitRef, overriddenWait], { cwd: repoRoot, lease: ownedLease });
       }
       const taskRootPath = path.join(this.taskWorktreesRoot, id, repoKey);
       await this.#alignExistingTaskBranch({

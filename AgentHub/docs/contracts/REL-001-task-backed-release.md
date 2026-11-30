@@ -41,6 +41,9 @@ A new Task base uses accepted local main. If a verified publication for the
 same repository is known, local main must already contain its commit. A refusal
 creates no Task base and preserves the original claim receipt. An existing
 Task keeps its recorded base when it is claimed again.
+The publication lock covers the freshness read and first base ref transaction.
+Git verifies local main in that transaction, which also consumes an explicitly
+overridden dependency wait when present.
 Dependency ensure, explicit reviewed custody recovery, empty-WIP fencing and
 committed claim readback retain their existing checks and receipts.
 
