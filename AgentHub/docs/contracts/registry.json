@@ -250,6 +250,8 @@
         "tests/public/desktop-package-restart.test.mjs",
         "docs/decisions/ADR-HUB-396-desktop-package-input.md",
         "docs/decisions/ADR-HUB-297-startup-inspection-phases.md",
+        "docs/decisions/ADR-HUB-590-unified-startup-progress.md",
+        "src/interfaces/web/maintenance-startup-probe.mjs",
         "src/application/managed-run-lifecycle-service.mjs",
         "src/application/hub-runtime-state-coordinator.mjs",
         "src/domain/task-runs.mjs",

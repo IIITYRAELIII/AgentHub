@@ -83,6 +83,7 @@ export function createStartupScreenModel(snapshot, nowMs = Date.now()) {
       ?? (failed ? "Запуск завершён с ошибкой" : "Agent Hub готов"),
     elapsed: formatStartupElapsed(snapshot.startup.startedAtMs, snapshot.startup.completedAtMs || nowMs),
     startedAtMs: Number(snapshot.startup.startedAtMs) || Number(nowMs),
+    operationId: snapshot.startup.operationId,
     stageNumber: currentIndex >= 0 ? currentIndex + 1 : operations.length,
     stageTotal: operations.length,
     operations,
@@ -95,6 +96,36 @@ export function createStartupScreenModel(snapshot, nowMs = Date.now()) {
     )),
     queueOperations,
   };
+}
+
+export function createMaintenanceStartupModel(restart, nowMs = Date.now()) {
+  const startedAtMs = Number(restart?.startedAtMs);
+  if (restart?.status !== "running" || !restart.operationId
+    || !["retiring", "backup"].includes(restart.phase)
+    || !Number.isFinite(startedAtMs) || startedAtMs <= 0) return null;
+  const backup = restart.backup;
+  const copying = restart.phase === "backup";
+  const label = copying ? "Резервное копирование" : "Остановка текущего процесса";
+  const model = createStartupScreenModel({ ready: false, startup: {
+    startedAtMs, operationId: restart.operationId,
+    operations: [{ id: restart.phase, label, state: "running" }],
+  } }, nowMs);
+  model.maintenanceActive = true;
+  model.eyebrow = "Agent Hub перезапускается";
+  if (copying) {
+    const details = [];
+    if (Number.isSafeInteger(backup?.filesTotal) && Number.isSafeInteger(backup.filesCompleted)) {
+      details.push(`Файлов: ${backup.filesCompleted} из ${backup.filesTotal}`);
+    }
+    if (Number.isSafeInteger(backup?.totalPages) && Number.isSafeInteger(backup.remainingPages)) {
+      details.push(`Страниц SQLite: ${backup.totalPages - backup.remainingPages} из ${backup.totalPages}`);
+    }
+    model.stageLabel = details.join(" · ") || "Подготовка резервной копии";
+    if (backup?.state === "verifying") model.title = "Проверка резервной копии";
+    if (backup?.state === "completed") model.title = "Копирование завершено";
+    if (backup?.state === "failed") model.title = "Сбой резервного копирования";
+  }
+  return model;
 }
 
 export function createStartupDisconnectedModel(model, {

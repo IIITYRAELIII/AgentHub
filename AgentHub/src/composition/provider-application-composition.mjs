@@ -4,7 +4,7 @@ import { StreamContextMaintenanceService } from "../application/stream-context-m
 import { UsageSyncAutoService } from "../application/usage-sync-auto-service.mjs";
 import { UsageSyncRemoteClient } from "../infrastructure/http/usage-sync-remote-client.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
-import { installerCutoverOperation } from "../application/installer-cutover.mjs";
+import { installerAdmissionClosed, installerCutoverOperation } from "../application/installer-cutover.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
 import { ClaudeContextMaintenanceService } from "../providers/claude/claude-context-maintenance-service.mjs";
 import { processIsAlive } from "../providers/claude/claude-run-io.mjs";
@@ -186,6 +186,14 @@ export async function createProviderApplicationComposition({
     readBusy: () => runtimeData.taskRuns.size > 0, isStopping: () => hostState.stopping,
     health: agentHubRuntimeHealth, trace: commandTraceService });
   agentHubRuntimeHealth.setDiagnosticSource("restart", () => {
+    const stoppingId = hostState.stopping && hostState.restartRequest?.operationId;
+    const installer = stoppingId ? null : installerCutoverOperation(maintenanceOperations, config.dataDir);
+    const retiring = stoppingId ? maintenanceOperations.getReadonly(stoppingId)
+      : installer?.phase === "installer-retiring" && installerAdmissionClosed(installer, true) ? installer : null;
+    if (retiring && ["requested", "running"].includes(retiring.status)) {
+      return { operationId: retiring.operationId, startedAtMs: Date.parse(retiring.createdAt),
+        status: "running", phase: "retiring" };
+    }
     const settled = maintenanceOperations.latestSettledRestart();
     return settled ? { operationId: settled.operationId, status: settled.status,
       completedAt: settled.completedAt } : null;

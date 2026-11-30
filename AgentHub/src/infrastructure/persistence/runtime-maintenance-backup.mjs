@@ -172,7 +172,7 @@ export async function preflightRuntimeBackupDestination({ runtimeRoot, destinati
   return { ...proof, destination: path.resolve(destination) };
 }
 
-export async function backupStoppedRuntime({ runtimeRoot, destination, assertStopped, onCreated = null }) {
+export async function backupStoppedRuntime({ runtimeRoot, destination, assertStopped, onCreated = null, onProgress = null }) {
   await assertStopped();
   const inventory = await inspectRuntimeBackupScope({ runtimeRoot });
   await preflightRuntimeBackupDestination({ runtimeRoot, destination });
@@ -182,6 +182,14 @@ export async function backupStoppedRuntime({ runtimeRoot, destination, assertSto
   // A caught partial backup can later be sealed without adopting foreign files.
   await onCreated?.({ directory: destination, files: inventory.files });
   const reservations = [], records = [];
+  let startedAtMs = null;
+  const report = (state, pages = {}) => {
+    try {
+      onProgress?.({ state, startedAtMs, filesCompleted: records.length, filesTotal: inventory.files.length, ...pages,
+        ...(["completed", "failed"].includes(state) ? { completedAtMs: Date.now() } : {}) });
+    } catch { /* The progress observer has no backup authority. */ }
+  };
+  report("preparing");
   let failure;
   try {
     await assertRuntimeBackupScope(inventory);
@@ -192,13 +200,19 @@ export async function backupStoppedRuntime({ runtimeRoot, destination, assertSto
       catch (error) { db.close(); throw error; }
       reservations.push(db);
     }
+    startedAtMs = Date.now();
+    report("copying");
     for (const entry of inventory.files) {
       await assertSelectedEntry(inventory, entry);
       const target = path.join(destination, entry.relative);
       await mkdir(path.dirname(target), { recursive: true });
       if (entry.sqlite) {
         const source = new DatabaseSync(entry.source, { readOnly: true });
-        try { await backup(source, target); } finally { source.close(); }
+        try {
+          await backup(source, target, onProgress ? {
+            progress: ({ totalPages, remainingPages }) => report("copying", { totalPages, remainingPages }),
+          } : {});
+        } finally { source.close(); }
         const check = new DatabaseSync(target, { readOnly: true });
         try {
           if (check.prepare("PRAGMA integrity_check").get().integrity_check !== "ok") {
@@ -217,14 +231,18 @@ export async function backupStoppedRuntime({ runtimeRoot, destination, assertSto
       await assertSelectedEntry(inventory, entry);
       records.push({ path: entry.relative, bytes: saved.bytes, sha256: saved.sha256,
         ...(entry.sqlite ? { integrity: "ok" } : {}) });
+      report("copying");
     }
+    report("verifying", { copyCompletedAtMs: Date.now() });
     await assertRuntimeBackupScope(inventory);
     await assertStopped();
     await assertRuntimeBackupScope(inventory);
+    report("completed");
     return { directory: destination, scope, files: records, retained: inventory.retained,
       wholeDataBackup: false, originalsRestoredOrReplayed: false };
   } catch (error) {
     failure = error;
+    report("failed");
     throw error;
   } finally {
     const cleanupFailures = [];

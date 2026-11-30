@@ -37,6 +37,31 @@ test("runtime reload waits for transient UI state and retries once it is safe", 
   assert.equal(controller.pending, false);
 });
 
+test("runtime reload waits for the startup screen without a draft warning", async () => {
+  const { RuntimeReloadController } = await runtimeReloadApi();
+  let startupVisible = true;
+  let checked = 0;
+  let applied = 0;
+  let scheduled;
+  const controller = new RuntimeReloadController({
+    canAttempt: () => !startupVisible,
+    prepare: () => { checked += 1; return true; },
+    apply: () => { applied += 1; },
+    onDeferred: () => assert.fail("startup does not require the draft warning"),
+    setTimer: callback => { scheduled = callback; return 1; },
+    clearTimer: () => { scheduled = null; },
+  });
+  assert.equal(controller.request(), false);
+  scheduled();
+  assert.equal(checked, 0);
+  assert.equal(applied, 0);
+  startupVisible = false;
+  scheduled();
+  assert.equal(checked, 1);
+  assert.equal(applied, 1);
+  assert.equal(controller.pending, false);
+});
+
 test("runtime reload applies immediately when the UI is safe", async () => {
   const { RuntimeReloadController } = await runtimeReloadApi();
   let applied = 0;

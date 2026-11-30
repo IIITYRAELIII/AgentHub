@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
-import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
+import { AGENT_HUB_STARTUP_OPERATIONS, AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
@@ -43,6 +43,26 @@ function coordinator(overrides = {}) {
   });
   return { service, calls, health };
 }
+
+test("runtime activation continues the early startup plan through Ready", async () => {
+  const { service, health } = coordinator();
+  health.begin({ operations: AGENT_HUB_STARTUP_OPERATIONS, operationId: "same-original" });
+  health.startOperation("database");
+  health.completeOperation("database");
+  health.startOperation("infrastructure");
+  const early = health.snapshot().startup;
+  await service.start();
+  await service.waitForBackgroundWork();
+  const result = health.snapshot();
+  assert.equal(result.ready, true);
+  assert.equal(result.startup.startedAtMs, early.startedAtMs);
+  assert.equal(result.startup.operationId, early.operationId);
+  assert.deepEqual(result.startup.operations.map(operation => operation.id),
+    early.operations.map(operation => operation.id));
+  assert.deepEqual(result.startup.operations.find(operation => operation.id === "database"),
+    early.operations.find(operation => operation.id === "database"));
+  assert.equal(result.startup.operations.find(operation => operation.id === "infrastructure").state, "completed");
+});
 
 test("actual automatic initialize heals its startup failure without replaying completed ports", async () => {
   let running = false;

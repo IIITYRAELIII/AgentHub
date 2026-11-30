@@ -29,7 +29,9 @@ import { createExecutionBootstrapPhase } from "./execution-bootstrap-phase-compo
 import { HubSessionState } from "../runtime/hub-session-state.mjs";
 if (process.platform === "win32") dns.setDefaultResultOrder("ipv4first");
 const agentHubDeferred = createAgentHubDeferredPorts();
-const startupTraceId = randomUUID();
+const startupTraceId = process.env.AGENT_HUB_RESTART_OPERATION_ID || process.env.AGENT_HUB_LOCAL_START_OPERATION_ID
+  || process.env.AGENT_HUB_STARTUP_PRESENTATION_ID || randomUUID();
+delete process.env.AGENT_HUB_STARTUP_PRESENTATION_ID;
 const { value: config, record: recordConfiguration } = await measureStartupBeforeTrace("configuration", loadConfig, { startupTraceId });
 const serverStartedAt = new Date().toISOString();
 const serverInstanceId = randomUUID();
