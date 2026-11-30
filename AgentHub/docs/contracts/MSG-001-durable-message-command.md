@@ -164,6 +164,15 @@ Same-ID retries retain that outcome, including compact tombstones; later exact
 provider terminal evidence may still reconcile it through the existing owner.
 History and attachment files are not deleted by this expiry operation. See ADR-0071.
 
+A committed provider terminal releases capacity through the ledger transition for
+the original command and current terminal revision. If its top-level command ID
+is absent, an exact accepted provider start can bind it to a durable acceptance.
+Legacy recovery uses the retained exact revision or agrees with both the current
+ledger result and the exact durable receipt. Ambiguous, foreign, steered and
+active bindings do not acquire a terminal outcome through legacy recovery.
+Capacity rejection before provider dispatch identifies Agent Hub and preserves
+the draft for correction or an explicit retry.
+
 A provider rejection received before provider acceptance normally moves that command to
 `attention-required` and releases its FIFO lane only after the rejection is
 durable. A launch with an unknown outcome keeps the lane until exact
