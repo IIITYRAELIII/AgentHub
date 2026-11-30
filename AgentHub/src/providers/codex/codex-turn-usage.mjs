@@ -968,13 +968,10 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
   let pendingLength = 0;
   let bytesRead = 0;
 
-  const acceptLine = (parts, length) => {
-    if (!length) return;
-    const buffer = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
-    const line = buffer.toString("utf8").replace(/\r$/u, "");
-    if (!line) return;
+  const acceptLine = (buffer, start, end) => {
+    if (end === start || (end === start + 1 && buffer[start] === 0x0d)) return;
     try {
-      acceptEntry(JSON.parse(line));
+      acceptEntry(JSON.parse(buffer.toString("utf8", start, end)));
     } catch {
       // Ignore one malformed complete line without losing later JSONL records.
     }
@@ -987,15 +984,14 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
     let start = 0;
     let newline = buffer.indexOf(0x0a, start);
     while (newline >= 0) {
-      const part = buffer.subarray(start, newline);
       if (pendingLength) {
-        pendingParts.push(part);
-        pendingLength += part.length;
-        acceptLine(pendingParts, pendingLength);
+        pendingParts.push(buffer.subarray(start, newline));
+        pendingLength += newline - start;
+        acceptLine(Buffer.concat(pendingParts, pendingLength), 0, pendingLength);
         pendingParts = [];
         pendingLength = 0;
       } else {
-        acceptLine([part], part.length);
+        acceptLine(buffer, start, newline);
       }
       start = newline + 1;
       newline = buffer.indexOf(0x0a, start);
