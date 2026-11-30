@@ -1521,6 +1521,8 @@ export async function readCodexRolloutActivityOnCurrentThread(
     throw error;
   }
   if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
+  // An empty rollout can be the gap before Codex writes the new history.
+  const sourceAvailability = info.size === 0 ? { sourceUnavailable: true } : null;
   if (nowMs - info.mtimeMs > freshnessMs) {
     const cached = cachedActivity(normalized, shouldPinCache());
     return ({
@@ -1535,6 +1537,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
         new Map(cached?.lastSeenAtByTurnId ?? []),
       ),
       lastActivityAtMs: info.mtimeMs,
+      ...sourceAvailability,
       model: cached?.model || null,
       reasoningEffort: cached?.reasoningEffort || null,
       latestTurnId: cached?.latestTurnId || null,
@@ -1582,6 +1585,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
         nowMs,
       ),
       lastActivityAtMs: info.mtimeMs,
+      ...sourceAvailability,
       model: cached.model || null,
       reasoningEffort: cached.reasoningEffort || null,
       latestTurnId: cached.latestTurnId || null,
@@ -1952,6 +1956,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
       nowMs,
     ),
     lastActivityAtMs: info.mtimeMs,
+    ...sourceAvailability,
     model: metadata.model || null,
     reasoningEffort: metadata.reasoningEffort || null,
     latestTurnId: metadata.latestTurnId || null,

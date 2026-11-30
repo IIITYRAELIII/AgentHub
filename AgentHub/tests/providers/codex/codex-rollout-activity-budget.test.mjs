@@ -137,6 +137,13 @@ test("admission worker reads only the activity tail and retains exact active tur
   ]);
   const original = await history;
   assert.equal(unavailable.activity.sourceUnavailable, true);
+  const emptyHistory = await readCodexRolloutActivity(empty);
+  assert.equal(emptyHistory.sourceUnavailable, true);
+  assert.deepEqual(emptyHistory.finalMessages, {});
+  await writeFile(empty, session + "\n" + tail);
+  const writtenHistory = await readCodexRolloutActivity(empty);
+  assert.equal(writtenHistory.sourceUnavailable, undefined);
+  assert.deepEqual(writtenHistory.activeTurnIds, ["active-exact-turn"]);
   assert.deepEqual(large.activity.activeTurnIds, original.activeTurnIds);
   assert.deepEqual(large.activity.activeTurnIds, ["active-exact-turn"]);
   assert.equal(large.activity.running, true);
