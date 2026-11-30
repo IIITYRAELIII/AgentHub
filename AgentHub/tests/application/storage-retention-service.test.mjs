@@ -51,6 +51,90 @@ test("after-ready work is bounded, durable before effect, and has no restart pro
   assert.equal(f.store.activeFor({ kind: "restart", streamId: "agent-hub-runtime", threadId: "agent-hub-runtime" }), null);
 });
 
+test("eight admitted originals leave room for new work while the same originals keep reconciling", async t => {
+  const f = await setup(t);
+  const installed = ["runtime-update-backup", "native-merge-transport", "runtime-release"];
+  const historical = ["release-generation-transport", "release-selected-repository", "task-git-artifact"];
+  const kind = "storage-retention", streamId = "agent-hub-runtime";
+  const rows = Array.from({ length: 16 }, (_, index) => {
+    const owner = index < 8 ? installed[0] : historical[index % historical.length];
+    const id = `held-${index}`, candidate = { id, cursor: id };
+    const operationId = `existing-${index}`;
+    const observation = index < 2 ? { status: "partial", logicalBytes: 11 } : { status: "unknown" };
+    const threadId = owner + ":" + createHash("sha256").update(id).digest("hex");
+    const created = f.store.create({ kind, streamId, threadId, operationId, status: "running",
+      metadata: { version: 1, owner, candidate, admitted: true, binding: { id }, receipt: operationId } });
+    const child = f.store.transition(operationId, { status: "reconciling", outcome: "unknown",
+      phase: index < 2 ? "partial" : "reconciling", metadata: { lastObservation: observation } },
+    { expectedRevision: created.revision }).operation;
+    return { child, pending: { operationId, owner, candidate } };
+  });
+  const previous = f.store.create({ operationId: "storage-retention:v1", kind, streamId, threadId: "storage-retention",
+    metadata: { version: 1, policyVersion: STORAGE_RETENTION_POLICY_VERSION, ownerIds: [...installed, ...historical],
+      pending: rows.map(row => row.pending), retainedHistoricalPending: rows.slice(8).map(row => row.child.operationId),
+      summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} } } });
+  const reconciled = [];
+  const makeOwner = (id, item) => ({ ...f.owner, id,
+    list: async ({ after }) => ({ items: item && !after ? [{ id: item, cursor: item }] : [], done: true }),
+    reconcile: async input => {
+      assert.equal(input.candidate.id, f.store.get(input.operationId).metadata.binding.id);
+      reconciled.push(input.operationId);
+      return f.store.get(input.operationId).metadata.lastObservation;
+    } });
+  const owners = [makeOwner(installed[0], "fresh-backup"), makeOwner(installed[1], "fresh-git"), makeOwner(installed[2])];
+  const service = f.make({ owners });
+  t.after(() => service.close());
+  const first = await service.runOnce();
+  assert.equal(first.removed, 2, JSON.stringify(first));
+  assert.equal(first.pending, 16);
+  const restarted = f.make({ owners });
+  t.after(() => restarted.close());
+  await restarted.runOnce();
+  assert.deepEqual(reconciled, ["existing-0", "existing-1"]);
+  assert.deepEqual(f.calls.map(record => record.candidate.id), ["fresh-backup", "fresh-git"]);
+  const parent = f.store.get(previous.operationId);
+  assert.deepEqual(parent.metadata.ownerIds, previous.metadata.ownerIds);
+  assert.deepEqual(parent.metadata.retainedHistoricalPending, previous.metadata.retainedHistoricalPending);
+  assert.deepEqual(parent.metadata.pending.map(row => row.operationId).sort(), rows.map(row => row.child.operationId).sort());
+  for (const { child } of rows) {
+    const current = f.store.get(child.operationId);
+    assert.equal(current.status, "reconciling");
+    assert.deepEqual(current.metadata.binding, child.metadata.binding);
+    assert.equal(current.metadata.receipt, child.metadata.receipt);
+  }
+});
+
+test("full parent journal keeps the candidate cursor and creates no orphan intent", async t => {
+  const f = await setup(t);
+  const kind = "storage-retention", streamId = "agent-hub-runtime";
+  const candidate = { id: "fresh-candidate", cursor: "fresh-candidate" };
+  const scope = id => f.owner.id + ":" + createHash("sha256").update(id).digest("hex");
+  const pending = Array.from({ length: 14 }, (_, index) => {
+    const id = `original-${index}`, held = { id, cursor: id, evidence: "x".repeat(4000) };
+    const original = f.store.create({ kind, streamId, threadId: scope(id), operationId: id, status: "running",
+      metadata: { version: 1, owner: f.owner.id, candidate: held, admitted: true, binding: { id } } });
+    return { operationId: original.operationId, owner: f.owner.id, candidate: held };
+  });
+  const parent = f.store.create({ operationId: "storage-retention:v1", kind, streamId, threadId: "storage-retention",
+    metadata: { version: 1, policyVersion: STORAGE_RETENTION_POLICY_VERSION, ownerIds: [f.owner.id], pending,
+      summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} } } });
+  let proven = false;
+  f.owner.list = async ({ after }) => ({ items: after ? [] : [candidate], done: true });
+  f.owner.reconcile = async () => ({ status: proven ? "already-removed" : "unknown" });
+  const service = f.make();
+  t.after(() => service.close());
+  const blocked = await service.runOnce();
+  assert.equal(blocked.reasons["pending-owner-budget"], 1);
+  assert.equal(f.store.get(parent.operationId).metadata.cursor, null);
+  assert.equal(f.store.activeFor({ kind, streamId, threadId: scope(candidate.id) }), null);
+  assert.deepEqual(f.calls, []);
+  proven = true;
+  await service.runOnce();
+  assert.deepEqual(f.calls.map(call => call.candidate), [candidate]);
+  assert.equal(f.store.get("original-1").status, "succeeded");
+  assert.equal(f.store.get("original-0").status, "reconciling");
+});
+
 test("SQLite contention waits for SAME retention intent without repeating artifact work", async t => {
   const f = await setup(t, { maxUnits: 1 });
   const writer = new DatabaseSync(runtimeDatabasePath(f.root));
