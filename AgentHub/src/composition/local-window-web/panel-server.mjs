@@ -20,13 +20,14 @@ const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const commitPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const terminal = new Set(["ready", "stopped", "failed", "superseded", "interrupted"]);
 const assets = new Map(await Promise.all([
-  ["/", "panel.html", "text/html; charset=utf-8"],
-  ["/panel.js", "panel.js", "text/javascript; charset=utf-8"],
-  ["/panel.css", "panel.css", "text/css; charset=utf-8"],
-].map(async ([url, filename, type]) => [url, {
-  type, body: (await readFile(new URL("../../../assets/local-window/" + filename, import.meta.url), "utf8"))
-    .replace("__PANEL_TOKEN__", token),
-}])));
+  ["/", "local-window/panel.html", "text/html; charset=utf-8"],
+  ["/panel.js", "local-window/panel.js", "text/javascript; charset=utf-8"],
+  ["/panel.css", "local-window/panel.css", "text/css; charset=utf-8"],
+  ["/agent-hub-mark.png", "web-app/agent-hub-mark.png", "image/png"],
+].map(async ([url, filename, type]) => {
+  const bytes = await readFile(new URL("../../../assets/" + filename, import.meta.url));
+  return [url, { type, body: url === "/" ? bytes.toString("utf8").replace("__PANEL_TOKEN__", token) : bytes }];
+})));
 
 const traceStore = new CommandTraceWorkerStore({ databaseFile: path.join(runtimeRoot, "data", "command-traces.sqlite") });
 const trace = new CommandTraceService({ store: traceStore, logger: { warn() {} } });
@@ -84,7 +85,7 @@ async function perform(command) {
 
 const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, async (request, response) => {
   response.setHeader("Cache-Control", "no-store");
-  response.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+  response.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
   response.setHeader("X-Content-Type-Options", "nosniff");
   if (request.headers.host !== authority) return response.writeHead(400).end();
   if (request.method === "GET" && request.url === "/open") return response.writeHead(303, { Location: "/" }).end();
