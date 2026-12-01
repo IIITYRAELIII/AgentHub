@@ -178,7 +178,7 @@ export async function taskSourceVersionOwner(git, result) {
     await assertSourceOnlyResult(git, result);
     return parent;
   }
-  throw new Error("Source-only branch has no verified versioned main parent");
+  return null;
 }
 
 // Adapt Git's right-hand tree to the metadata of the common ancestor. Its

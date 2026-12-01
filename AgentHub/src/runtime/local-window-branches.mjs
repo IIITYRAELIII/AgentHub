@@ -115,11 +115,13 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   });
   const sourceRoot = nested ? path.join(scratch, "AgentHub") : scratch;
   const build = () => prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit });
-  if (nested && !Object.hasOwn(JSON.parse(nested), "version")) {
+  const base = nested
+    ? await taskSourceVersionOwner((args, options) => gitCommand(scratch, args, options), subject.commit)
+    : null;
+  if (base) {
     // Materialize the exact agreed-main version in the existing private build
     // checkout. The selected Task and its recorded publicationRevision remain
     // source-only, and the checkout is restored before the source recheck.
-    const base = await taskSourceVersionOwner((args, options) => gitCommand(scratch, args, options), subject.commit);
     const lockPath = path.join(sourceRoot, "package-lock.json"), packagePath = path.join(sourceRoot, "package.json");
     const lock = await readFile(lockPath, "utf8");
     const [mainPackage, mainLock] = await Promise.all([

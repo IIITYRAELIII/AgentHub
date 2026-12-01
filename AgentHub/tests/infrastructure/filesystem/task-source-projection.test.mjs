@@ -213,4 +213,9 @@ test("local build provenance keeps the original versioned main even after main c
   assert.equal(await f.git(["merge-base", "refs/heads/main", continued]), result);
   assert.equal(await taskSourceVersionOwner(f.git, result), f.main);
   assert.equal(await taskSourceVersionOwner(f.git, continued), f.main);
+  assert.equal(await taskSourceVersionOwner(f.git, published), null);
+  await f.write(f.source + "package.json", f.pkg);
+  await f.git(["commit", "-am", "Try restoring the release version"]);
+  await assert.rejects(taskSourceVersionOwner(f.git, await f.git(["rev-parse", "HEAD"])),
+    /Source-only Task result restores release metadata/u);
 });
