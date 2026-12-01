@@ -333,7 +333,8 @@ export class TaskIntegrationService {
     const planOptions = selectedTaskIds ? { selectedTaskIds } : {};
     if (acceptingTask) requiredMethod(this.releasePlanner, "planAcceptance");
     const previousDiffs = acceptingTask && !nativeAwaitRecovery && !prospectiveOnly && !validateOnly ? new Map() : null;
-    const integrateReceipts = previousDiffs && committedDev && !reviewedMainApprovals && !selectedTaskIds ? new Map() : null;
+    const integrateReceipts = previousDiffs && (committedDev || reviewedAwaitContinuation)
+      && !reviewedMainApprovals && !selectedTaskIds ? new Map() : null;
     const readPlans = (checkBaseline = null) => this.measureOperation("release:planner", async () => {
       if (acceptingTask) return this.releasePlanner.planAcceptance(workspaceId, { ...planOptions, acceptingTask, checkBaseline,
         previousDiffs, integrateReceipts });

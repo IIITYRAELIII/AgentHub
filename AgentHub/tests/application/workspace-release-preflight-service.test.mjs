@@ -389,6 +389,13 @@ test("reviewed guard recovery uses the sealed Accept base and preserves an ambig
     return continuation;
   };
   service.readPublicationState = async () => assert.fail("ordinary base derivation must not replace the sealed base");
+  const planAcceptance = service.releasePlanner.planAcceptance.bind(service.releasePlanner);
+  const receiptMaps = [];
+  service.releasePlanner.planAcceptance = (workspaceId, options) => {
+    assert.ok(options.integrateReceipts instanceof Map);
+    receiptMaps.push(options.integrateReceipts);
+    return planAcceptance(workspaceId, options);
+  };
   let drifted = true, commits = 0;
   service.releaseGitWorkspaces.prepareCandidate = async request => {
     assert.equal(request.reviewedAwaitContinuation, continuation);
@@ -406,6 +413,10 @@ test("reviewed guard recovery uses the sealed Accept base and preserves an ambig
   assert.equal(commits, 0);
   drifted = false;
   assert.equal(await service.prepareAwaitAcceptance(request), 1);
+  assert.equal(receiptMaps.length, 4);
+  assert.equal(receiptMaps[0], receiptMaps[1]);
+  assert.equal(receiptMaps[2], receiptMaps[3]);
+  assert.notEqual(receiptMaps[0], receiptMaps[2]);
 });
 
 test("prospective composition validation does not promote candidates or commit acceptance", async () => {
