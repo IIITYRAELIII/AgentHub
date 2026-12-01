@@ -155,7 +155,7 @@ export async function rolloutObservationGeneration(
   filePath,
   info,
   maximumBytes = CODEX_ROLLOUT_PROVENANCE_BYTES,
-  { handle: heldFile = null, maxFirstRecordBytes = 0 } = {},
+  { handle: heldFile = null, maxFirstRecordBytes = 0, expectedSessionId, onRead } = {},
 ) {
   const size = Math.max(0, Number(info?.size) || 0);
   if (!size) return "";
@@ -164,11 +164,13 @@ export async function rolloutObservationGeneration(
   try {
     const head = Buffer.alloc(length);
     const { bytesRead: headBytes } = await handle.read(head, 0, length, 0);
+    onRead?.(headBytes);
     const tailStart = Math.max(0, size - length);
     const tail = Buffer.alloc(size <= length ? 0 : length);
     const tailBytes = tail.length
       ? (await handle.read(tail, 0, tail.length, tailStart)).bytesRead
       : 0;
+    onRead?.(tailBytes);
     const lines = completeJsonlLines(head.subarray(0, headBytes), { startsAtZero: true });
     if (headBytes === length && !lines.length && length < size && maxFirstRecordBytes > length) {
       const fragments = [head];
@@ -176,6 +178,7 @@ export async function rolloutObservationGeneration(
       for (let offset = length; offset < limit;) {
         const fragment = Buffer.allocUnsafe(Math.min(length, limit - offset));
         const { bytesRead } = await handle.read(fragment, 0, fragment.length, offset);
+        onRead?.(bytesRead);
         if (!bytesRead) break;
         const bytes = fragment.subarray(0, bytesRead);
         const newline = bytes.indexOf(0x0a);
@@ -193,7 +196,7 @@ export async function rolloutObservationGeneration(
       lines.push(...completeJsonlLines(tail.subarray(0, tailBytes), { startsAtZero: false }));
     }
     const session = rolloutSessionMeta(lines);
-    if (!session) return "";
+    if (!session || (expectedSessionId && session.sessionId !== expectedSessionId)) return "";
     return createHash("sha256")
       .update("codex-rollout-session-meta\0")
       .update(session.sessionId)

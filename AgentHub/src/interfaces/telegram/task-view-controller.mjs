@@ -600,10 +600,11 @@ export class TaskViewController {
         throw error;
       }
       traceTiming?.("trace-source-locate", "succeeded", performance.now() - started);
-      return d.readCodexTracePage(file, tracePage, traceTiming && ((timing, outcome) => {
+      const request = { ...tracePage, expectedSessionId: binding.threadId };
+      return d.readCodexTracePage(file, request, traceTiming && ((timing, outcome) => {
         if (!timing) return;
         traceTiming("trace-worker-wait", "succeeded", timing.queueWaitMs);
-        traceTiming("trace-source-read", outcome, timing.readMs);
+        traceTiming("trace-source-read", outcome, timing.readMs, timing.traceMetrics);
         if (Number.isFinite(timing.returnMs)) traceTiming("trace-worker-return", "succeeded", timing.returnMs);
       }));
     }

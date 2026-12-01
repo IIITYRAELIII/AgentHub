@@ -10,8 +10,8 @@ import {
   readCodexRolloutActivityOnCurrentThread,
 } from "./codex-rollout-activity.mjs";
 
-async function execute(message) {
-  if (message.operation === "trace-page") return readCodexTracePage(message.rolloutPath, message.options);
+async function execute(message, traceMetrics) {
+  if (message.operation === "trace-page") return readCodexTracePage(message.rolloutPath, message.options, traceMetrics);
   if (message.operation === "visualization") return readCodexVisualization(message.rolloutPath, message.options);
   if (message.operation === "recover-subagents") {
     return recoverCodexRolloutSubagentsOnCurrentThread(message.rolloutPath, message.candidates);
@@ -43,17 +43,18 @@ async function execute(message) {
 
 async function respond(message) {
   const startedAt = performance.timeOrigin + performance.now();
+  const traceMetrics = message.operation === "trace-page" ? {} : null;
   const timing = () => {
     if (!Number.isFinite(message.sentAt)) return null;
     const finishedAt = performance.timeOrigin + performance.now();
     return {
       queueWaitMs: Math.max(0, startedAt - message.sentAt),
       readMs: finishedAt - startedAt,
-      ...(message.operation === "trace-page" && message.options?.groupId ? { finishedAt } : {}),
+      ...(traceMetrics ? { finishedAt, traceMetrics } : {}),
     };
   };
   try {
-    const result = await execute(message);
+    const result = await execute(message, traceMetrics);
     parentPort.postMessage({
       requestId: message.requestId,
       ok: true,

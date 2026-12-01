@@ -550,7 +550,7 @@ export function createDesktopTaskHistoryFactory({
   }
 
   return async function desktopTaskHistory(params, context) {
-    const exactTraceStarted = params.tracePage?.groupId ? performance.now() : null;
+    const traceStarted = params.tracePage ? performance.now() : null;
     const timing = context?.historyTiming;
     const sync = (stage, operation) => timing ? timing.sync(stage, operation) : operation();
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
@@ -629,13 +629,13 @@ export function createDesktopTaskHistoryFactory({
       if (typeof traceTurnId === "string" && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,299}$/u.test(traceTurnId)) {
         traceSource.turnId = traceTurnId;
       }
-      const traceTiming = exactTraceStarted !== null && commandId && commandTrace
+      const traceTiming = traceStarted !== null && commandId && commandTrace
         ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
           commandId, transport: context?.source ?? "desktop-control",
           stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...traceSource, ...metadata },
         })
         : undefined;
-      traceTiming?.("trace-history-binding", "succeeded", performance.now() - exactTraceStarted);
+      traceTiming?.("trace-history-binding", "succeeded", performance.now() - traceStarted);
       let tracePage;
       try {
         tracePage = await historyReader.refresh(source, {
@@ -651,6 +651,7 @@ export function createDesktopTaskHistoryFactory({
             "Trace source changed during read": "source-changed-during-read",
             "Trace source changed": "source-changed",
             "Trace source prefix changed": "prefix-changed",
+            "Trace source range changed": "range-changed",
             "Trace source contains an invalid record": "invalid-record",
             "Trace source contains an incomplete record": "incomplete-record",
           };

@@ -51,7 +51,7 @@ test("real quote clicks acknowledge immediately and paint the exact card after l
     service.applyObserved(run, observed);
     const group = activity.activityGroups[turnId][0];
     const full = quote + " More reasoning.";
-    await writeFile(file, row("session_meta", { id: "01a0ea85-db2c-7bd3-bfad-2634824c6069" })
+    await writeFile(file, row("session_meta", { id: binding.threadId })
       + start() + message("quote-item", "commentary", full));
 
     const owner = new TaskViewController({
@@ -161,6 +161,9 @@ test("real quote clicks acknowledge immediately and paint the exact card after l
       && Number.isFinite(event.monotonicDurationMs) && event.metadata.provider === binding.provider
       && event.metadata.streamId === binding.streamId && event.metadata.threadId === binding.threadId
       && event.metadata.turnId === turnId));
+    const sourceRead = serverEvents.find(event => event.stage === "trace-source-read").metadata;
+    assert.equal(sourceRead.scope, "turn-range");
+    assert.ok(sourceRead.seekReadBytes > 0 && sourceRead.sourceReadBytes > 0);
     const clientEvents = await page.evaluate(async id => {
       for (let i = 0; i < 30; i += 1) {
         await new Promise(resolve => requestAnimationFrame(resolve));
