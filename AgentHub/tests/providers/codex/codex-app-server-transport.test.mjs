@@ -757,3 +757,82 @@ test("Codex memory diagnostics separate concurrent page occupancy and queued tim
   assert.equal(memory.fullRead.currentUnknownPages, 0);
   assert.equal(memory.rpc["thread/read"].timeouts, 0);
 });
+
+test("queued Thread release is skipped when work starts before dispatch", async () => {
+  const { child, transport } = await startedTransport({ maxBackgroundRequests: 1 });
+  const reply = (request, result) => child.stdout.write(JSON.stringify({ id: request.id, result }) + "\n");
+  const readWire = nextWrittenJson(child.stdin);
+  const read = transport.request("thread/list");
+  const readRequest = await readWire;
+  let idle = true;
+  const release = transport.request("thread/unsubscribe", { threadId: "a" }, { canUnsubscribe: () => idle });
+  idle = false;
+  reply(readRequest, { data: [] });
+  assert.deepEqual(await read, { data: [] });
+  assert.deepEqual(await release, { status: "skipped" });
+
+  const turnWire = nextWrittenJson(child.stdin);
+  const turn = transport.request("turn/start", { threadId: "a", input: [] });
+  const request = await turnWire;
+  assert.equal(request.method, "turn/start");
+  reply(request, { turn: { id: "a2" } });
+  assert.equal((await turn).turn.id, "a2");
+});
+
+test("in-flight Thread release orders same-Thread rejoin without delaying another Thread", async () => {
+  const { child, transport } = await startedTransport();
+  const requests = [];
+  child.stdin.on("data", (chunk) => requests.push(JSON.parse(String(chunk))));
+  const reply = (request, result) => child.stdout.write(JSON.stringify({ id: request.id, result }) + "\n");
+  const release = transport.request("thread/unsubscribe", { threadId: "a" });
+  const resumedWire = nextWrittenJson(child.stdin);
+  const same = transport.request("turn/start", { threadId: "a", clientUserMessageId: "original-id" });
+  const other = transport.request("turn/start", { threadId: "b" });
+  assert.deepEqual(requests.map(({ method, params }) => [method, params.threadId]),
+    [["thread/unsubscribe", "a"], ["turn/start", "b"]]);
+  assert.equal((await resumedWire).params.threadId, "b");
+  reply(requests[1], { turn: { id: "b1" } });
+  assert.equal((await other).turn.id, "b1");
+
+  const rejoinWire = nextWrittenJson(child.stdin);
+  reply(requests[0], { status: "unsubscribed" });
+  assert.deepEqual(await release, { status: "unsubscribed" });
+  const rejoin = await rejoinWire;
+  assert.equal(rejoin.method, "thread/resume");
+  assert.deepEqual(rejoin.params, { threadId: "a", excludeTurns: true });
+  assert.equal(requests.length, 3);
+
+  const sameWire = nextWrittenJson(child.stdin);
+  reply(rejoin, { thread: { id: "a" } });
+  const turn = await sameWire;
+  assert.equal(turn.method, "turn/start");
+  assert.deepEqual(turn.params, { threadId: "a", clientUserMessageId: "original-id" });
+  reply(turn, { turn: { id: "a2" } });
+  assert.equal((await same).turn.id, "a2");
+});
+
+test("Thread rejoin failure does not send the pending turn and a later attempt can rejoin", async () => {
+  const { child, transport } = await startedTransport();
+  const requests = [];
+  child.stdin.on("data", (chunk) => requests.push(JSON.parse(String(chunk))));
+  const send = (payload) => child.stdout.write(JSON.stringify(payload) + "\n");
+  const release = transport.request("thread/unsubscribe", { threadId: "a" });
+  send({ id: requests[0].id, result: { status: "unsubscribed" } });
+  await release;
+
+  const badResumeWire = nextWrittenJson(child.stdin);
+  const failed = transport.request("turn/start", { threadId: "a" });
+  const badResume = await badResumeWire;
+  assert.equal(badResume.method, "thread/resume");
+  send({ id: badResume.id, error: { code: -32600, message: "resume unavailable" } });
+  await assert.rejects(failed, (error) => error.deliveryOutcome === "not-sent" && !error.uncertain);
+  assert.equal(requests.some(({ method }) => method === "turn/start"), false);
+
+  const explicitWire = nextWrittenJson(child.stdin);
+  const explicit = transport.request("thread/resume", { threadId: "a", excludeTurns: true, sandbox: "workspace-write" });
+  const explicitResume = await explicitWire;
+  assert.equal(explicitResume.method, "thread/resume");
+  assert.equal(explicitResume.params.sandbox, "workspace-write");
+  send({ id: explicitResume.id, result: { thread: { id: "a" } } });
+  assert.deepEqual(await explicit, { thread: { id: "a" } });
+});
