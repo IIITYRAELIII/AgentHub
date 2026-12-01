@@ -40,6 +40,90 @@ const historyFor = activity => ({ provider: "codex", threadId: "thread-a", strea
   start: 0, end: 1, total: 1, messageTotal: 1, version: "citation-context",
   items: codexRolloutHistory(activity) });
 
+test("a live final and its retained alias quote the same canonical body across handoff", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5_000);
+    const text = "First exact fragment, then the second fragment.";
+    const identity = { provider: binding.provider, threadId: binding.threadId, turnId,
+      itemId: "ordinary-final", role: "agent" };
+    const history = { ...binding, start: 0, end: 1, total: 1, version: "final-body-handoff", items: [{
+      id: turnId, status: "completed", completed: true, messages: [
+        { role: "user", itemId: "ordinary-prompt", text: "Summarize." },
+        { ...identity, phase: "final_answer", text },
+      ],
+    }] };
+    const errors = await openFixture(page, { fixtureHistory: history, surface: "browser", localWeb: true });
+    await page.evaluate(() => {
+      window.AgentHub.showSelectedTask();
+      window.__quoteSourceTrace = [];
+      window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__quoteSourceTrace.push(...events));
+    });
+    const retained = page.locator('[data-chat-log] article[data-item-id="ordinary-final"] .msg-body');
+    await retained.waitFor();
+    const live = page.locator("[data-chat-live] [data-live-body]");
+    const addLive = (owner, body) => page.evaluate(({ owner, body }) => window.AgentHub.setLive("stream-a", {
+      ...owner, text: body, responsePhase: "final_answer",
+    }), { owner, body });
+    const menu = page.locator('[data-action="annotate-selection"]');
+    const quote = async (surface, start, end, beforeAccept) => {
+      await surface.scrollIntoViewIfNeeded();
+      await surface.evaluate((node, { start, end }) => {
+        const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, start, end);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }, { start, end });
+      await surface.click({ button: "right", position: { x: 8, y: 8 } });
+      await menu.waitFor();
+      if (beforeAccept) await beforeAccept();
+      await menu.click();
+    };
+    const draft = () => page.evaluate(() => composerDraftState("stream-a").annotations);
+    const cards = page.locator("[data-annotations] .annotation-quote");
+    const first = "First exact fragment";
+    await addLive(identity, text);
+    assert.notEqual(await live.evaluate(node => node.closest("[data-message-key]").dataset.messageKey),
+      await retained.evaluate(node => node.closest("[data-message-key]:not([data-message-key=''])").dataset.messageKey));
+    await quote(live, 0, first.length);
+    await cards.filter({ hasText: first }).waitFor();
+    const firstSource = (await draft())[0].source;
+    assert.deepEqual([firstSource.threadId, firstSource.turnId, firstSource.itemId, firstSource.start, firstSource.end],
+      [identity.threadId, identity.turnId, identity.itemId, 0, first.length]);
+
+    await addLive(identity, text.replace("second", "stale"));
+    await quote(live, 0, first.length);
+    const refused = page.getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true });
+    await refused.waitFor();
+    assert.equal((await draft()).length, 1);
+
+    await page.evaluate(() => window.AgentHub.setLive("stream-a", null));
+    const second = "the second fragment";
+    const start = text.indexOf(second);
+    await quote(retained, start, start + second.length, () => page.evaluate(message => {
+      window.AgentHub.setMessages("stream-a", [message]);
+    }, { id: "history-repaint", ...identity, text }));
+    await cards.filter({ hasText: second }).waitFor();
+    const secondSource = (await draft())[1].source;
+    assert.deepEqual([secondSource.messageKey, secondSource.contentHash, secondSource.surfaceHash],
+      [firstSource.messageKey, firstSource.contentHash, firstSource.surfaceHash]);
+    assert.notEqual(secondSource.selectionHash, firstSource.selectionHash);
+
+    await quote(retained, 0, first.length, () => page.evaluate(message => {
+      window.AgentHub.setMessages("stream-a", [message]);
+    }, { id: "unrelated-repaint", ...identity, itemId: "unrelated-final", text }));
+    await refused.waitFor();
+    assert.equal((await draft()).length, 2, "identical text from another native item cannot take over the selection");
+    const decisions = await page.evaluate(async () => {
+      for (let batch = 0; batch < 12; batch += 1) await window.AgentHubCommandTrace.flush();
+      return window.__quoteSourceTrace.filter(event => event.metadata?.action === "annotation-source")
+        .map(event => event.metadata.decision).filter(Boolean);
+    });
+    assert.deepEqual(decisions, ["source-body-changed", "source-projection-missing"]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("a retained exact body opens beyond the current page and a wrong hash shows a result", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-source-"));
   const filePath = path.join(directory, "tasks.json");

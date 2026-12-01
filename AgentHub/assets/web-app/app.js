@@ -56,6 +56,7 @@ const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
+const responseAnnotationBodyOwners = new WeakMap();
 let activeSourceCitationCleanup = null;
 let sourceCitationNavigation = 0;
 let recoveredCitationSource = null;
@@ -7060,6 +7061,7 @@ function patchRenderedMessage(node, message) {
     ? node
     : node.querySelector?.("article.msg, details.msg");
   if (!article) return;
+  bindResponseAnnotationBody(article, message, state.selectedId);
   article.dataset.messageId = message.id ?? "";
   article.dataset.turnId = message.turnId ?? "";
   article.dataset.provider = message.provider ?? article.dataset.provider ?? "";
@@ -8282,6 +8284,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     ...(subagent ? { "data-subagent-response": true } : {}),
   });
 
+  if (!readOnly) bindResponseAnnotationBody(article, message, task?.id);
   const author = renderedMessageAuthor(message, role);
   const head = el(subagent ? "summary" : "div", { class: "msg-head" }, [
     subagent
@@ -8923,6 +8926,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     ? { ...liveMessage, streamId: liveMessage.streamId || task?.streamId }
     : null;
   node.dataset.messageKey = MessageView.messageKey(liveMessage, historyMessages.length);
+  bindResponseAnnotationBody(node, liveMessage, task?.id);
   const renderParts = window.AgentHubLiveCardRender.liveCardRenderParts({
     visibleText,
     standaloneReasoning,
@@ -10309,7 +10313,8 @@ function selectedQuotableSelection() {
     endSurface: scope.endSurface,
   });
   if (!quote) return null;
-  return { quote, message: scope.message, surface: scope.startSurface, offsets };
+  return { quote, message: scope.message, surface: scope.startSurface, offsets,
+    bodyOwner: responseAnnotationBodyOwners.get(scope.message) };
 }
 
 function selectedQuotableSelectionAt(target) {
@@ -10329,7 +10334,8 @@ function selectedQuotableSelectionAt(target) {
     endSurface: boundary.surface,
   });
   if (!quote) return null;
-  return { quote, message: boundary.message, surface: boundary.surface, offsets };
+  return { quote, message: boundary.message, surface: boundary.surface, offsets,
+    bodyOwner: responseAnnotationBodyOwners.get(boundary.message) };
 }
 
 function normalizedAnnotationQuote(value) {
@@ -10387,6 +10393,34 @@ function sourceMessageForSelection(selection) {
   return { message: group ? { ...messages[index], ...(groupIdentity ? { itemId: groupIdentity.itemId } : {}), activityGroups: [group] } : messages[index], root: renderedRoot };
 }
 
+function bindResponseAnnotationBody(article, message, taskId) {
+  if (message.role === "agent" && taskId) {
+    responseAnnotationBodyOwners.set(article, {
+      taskId, identity: responseAnnotationSourceIdentity(message), text: String(message.text ?? ""),
+    });
+  }
+}
+
+function isAgentBodySelection(selection) {
+  return selection?.message?.dataset.role === "agent" && selection.surface?.classList.contains("msg-body");
+}
+
+function sourceMessageForBodySelection(selection, onMissing) {
+  const owner = selection.bodyOwner;
+  if (!owner) return onMissing("source-dom-binding-missing");
+  if (owner.taskId !== state.selectedId) return onMissing("source-replaced");
+  const { identity } = owner;
+  if (!identity) return onMissing("item-identity-unavailable");
+  // The rendered live alias and its retained item can have different UI keys.
+  const matches = selectedResponseAnnotationSourceMessages().filter(message =>
+    responseAnnotationSourceIdentity(message)?.messageKey === identity.messageKey);
+  if (!matches.length) return onMissing("source-projection-missing");
+  if (matches.length > 1) return onMissing("source-projection-ambiguous");
+  const [message] = matches;
+  if (String(message.text ?? "") !== owner.text) return onMissing("source-body-changed");
+  return { message };
+}
+
 function responseAnnotationRefusal(decision, commandId) {
   try {
     window.AgentHubCommandTrace?.record("ui-interaction", "annotation-source", 0, commandId,
@@ -10400,13 +10434,15 @@ async function responseAnnotationFromSelection(selection, commandId) {
   const quote = normalizedAnnotationQuote(selection?.quote);
   const captured = selection?.traceSource;
   if (captured && captured.taskId !== state.selectedId) return refuse("source-replaced");
-  const projection = captured?.projection ?? sourceMessageForSelection(selection);
+  const agentBody = isAgentBodySelection(selection);
+  const projection = captured?.projection ?? (agentBody
+    ? sourceMessageForBodySelection(selection, refuse) : sourceMessageForSelection(selection));
   const identity = responseAnnotationSourceIdentity(projection?.message);
   const locator = captured?.locator ?? responseAnnotationSurfaceLocator(selection?.message, selection?.surface);
   const start = Number(selection?.offsets?.start);
   const end = Number(selection?.offsets?.end);
   if (!quote) return refuse("empty-selection");
-  if (!projection) return refuse("source-unavailable");
+  if (!projection) return agentBody ? null : refuse("source-unavailable");
   if (!identity) return refuse("item-identity-unavailable");
   if (!locator) return refuse("surface-unavailable");
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return refuse("invalid-range");
@@ -10416,6 +10452,9 @@ async function responseAnnotationFromSelection(selection, commandId) {
   const selectedSurfaceText = captured?.text ?? String(sourceSurface.textContent ?? "");
   const selectedNativeItemId = captured?.nativeItemId ?? traceDetailSources.get(sourceSurface)?.sourceItemId;
   const selectedPrefix = selectedSurfaceText.trimEnd();
+  if (agentBody && domRangeFromOffsets(sourceSurface, start, end)?.toString().trim() !== quote) {
+    return refuse("selected-range-mismatch");
+  }
   // An exact native group can keep growing or move into collapsed history.
   // Verify ownership and the captured rendering even if its DOM was replaced.
   const currentTraceSelection = () => {
@@ -10447,6 +10486,8 @@ async function responseAnnotationFromSelection(selection, commandId) {
     responseAnnotationSha256(sourceSurface.textContent),
     responseAnnotationSha256(quote),
   ]);
+  if (agentBody && (sourceSurface.textContent !== selectedSurfaceText
+      || !sourceMessageForBodySelection(selection, () => null))) return refuse("source-replaced");
   if (locator.traceGroupId && identity.provider === "codex" && !currentTraceSelection()) return refuse("source-replaced");
   const source = normalizedResponseAnnotationSource({
     version,

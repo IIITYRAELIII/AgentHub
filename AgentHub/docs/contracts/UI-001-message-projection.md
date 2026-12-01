@@ -178,6 +178,14 @@ Refusal, dismissal or a Stream/binding change removes the provisional card
 without adding an annotation. All three hashes remain mandatory on navigation.
 Legacy citations already bound to shortened content are not rewritten.
 
+For an agent answer body, the renderer binds the selected surface to its Stream
+and exact provider/Thread/turn/item identity. Live and retained aliases may
+use different UI keys. A selection can survive their replacement when the
+same canonical item still owns the body and the selected UTF-16 range agrees.
+A missing render binding and a missing canonical projection produce distinct
+content-free trace decisions. Content, surface and selection hashes remain
+mandatory for source navigation.
+
 Large compaction snapshots and user-input records do not become agent trace
 items. Exact source reads validate their complete JSON structure with bounded
 memory while retaining their original bytes in the source hash. Agent trace
