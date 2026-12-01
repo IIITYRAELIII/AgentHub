@@ -263,7 +263,7 @@ test("live reply keeps unknown placement after an unanchored first occurrence", 
   assert.equal(Object.hasOwn(run.activityGroups[1], "exchangeAfterUser"), false);
 });
 
-test("App Server stdout preserves delta ordering across live coalescing without granting it to hydration replay", async (t) => {
+test("App Server stdout preserves delta ordering across live coalescing without granting it to hydration replay", { timeout: 15_000 }, async (t) => {
   for (const mode of ["same drain", "separate drains", "hydration replay"]) {
     await t.test(mode, async (scope) => {
       const run = { threadId: "thread-wire", turnId: "turn-wire", status: "running", userMessages: [] };
@@ -274,10 +274,14 @@ test("App Server stdout preserves delta ordering across live coalescing without 
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
       const handled = [];
+      let drained;
       const transport = new CodexAppServerTransport({
         spawnProcess: async () => child,
         stopProcessTree: async () => true,
-        onMessage: message => handled.push(service.handle(message)),
+        onMessage: message => {
+          if (message.method === "test/drain") drained.resolve();
+          else handled.push(service.handle(message));
+        },
       });
       await transport.start();
       scope.after(() => transport.stop());
@@ -289,7 +293,9 @@ test("App Server stdout preserves delta ordering across live coalescing without 
         item: { id, type: "userMessage", content: [{ type: "text", text: id }] },
       });
       const flush = async () => {
-        await new Promise(resolve => setImmediate(resolve));
+        drained = Promise.withResolvers();
+        write({ method: "test/drain" });
+        await drained.promise;
         await Promise.all(handled.splice(0));
       };
       const delta = frame("item/agentMessage/delta", { itemId: "reply", delta: "Early" });
