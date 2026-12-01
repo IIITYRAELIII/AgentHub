@@ -965,6 +965,7 @@ function mergeLiveUserMessages(messages, {
   userMessages = [],
   prompt = "",
   promptAuthor = "",
+  promptOrigin = null,
   clientUserMessageId = "",
   submittedAt = null,
   startedAt = null,
@@ -979,6 +980,7 @@ function mergeLiveUserMessages(messages, {
           itemId: `${String(turnId ?? "active-turn")}:live:user`,
           clientUserMessageId,
           text: prompt,
+          ...(promptOrigin ? { kind: "interstream", origin: promptOrigin } : {}),
         }]
       : [];
   for (const [index, message] of live.entries()) {
@@ -1643,6 +1645,11 @@ function historicalMessagesForDisplay(item) {
       itemId: `${item.id}:prompt`,
       role: "user",
       author: item.promptAuthor,
+      ...(item.promptOrigin ? {
+        kind: "interstream",
+        origin: item.promptOrigin,
+        ...(item.promptOrigin.requestId ? { clientUserMessageId: "mcp:" + item.promptOrigin.requestId } : {}),
+      } : {}),
       text: item.prompt,
       responseAnnotations: item.promptAnnotations,
       responseAnnotationRequest: item.promptRequest,
