@@ -44,6 +44,35 @@ def foreign_layout(root, entries):
 
 @unittest.skipUnless(os.name == "nt", "Windows recipient installer")
 class AutonomousInstallerTests(unittest.TestCase):
+    def test_package_owner_reuses_only_exact_immutable_inputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "input-package-preflight.json"
+            previous = {"releaseId": "previous", "manifestSha256": "1" * 64}
+            installer._write_package_owner_input(path, previous)
+            before = path.stat()
+            original = path.read_bytes()
+            installer._write_package_owner_input(path, previous)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+            with self.assertRaisesRegex(RuntimeError, "Retained installer package input changed"):
+                installer._write_package_owner_input(path, {**previous, "manifestSha256": "2" * 64})
+            self.assertEqual(path.read_bytes(), original)
+            no_previous = path.with_name("first-install-input.json")
+            installer._write_package_owner_input(no_previous, None)
+            installer._write_package_owner_input(no_previous, None)
+            self.assertEqual(no_previous.read_bytes(), b"null")
+            package_input = path.with_name("input-package-install.json")
+            package = {"releaseId": "new", "manifestSha256": "3" * 64}
+            admitted = {"previous": previous, "package": package}
+            installer._write_record(package_input, admitted)
+            sealed = package_input.stat()
+            installer._write_package_owner_input(package_input, admitted)
+            self.assertEqual((package_input.stat().st_ino, package_input.stat().st_mtime_ns),
+                             (sealed.st_ino, sealed.st_mtime_ns))
+            with self.assertRaisesRegex(RuntimeError, "Retained installer package input changed"):
+                installer._write_package_owner_input(package_input, {**admitted, "package": previous})
+            self.assertEqual(installer._read_record(package_input), admitted)
+
     def test_explicit_offline_install_uses_stopped_owner_without_worker(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()

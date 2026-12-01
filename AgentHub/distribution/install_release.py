@@ -508,7 +508,7 @@ def ready_rollback_command(node, package, root, release_id):
             node_path(package),str(root)]
 
 
-def _read_record(path: Path) -> dict:
+def _read_record(path: Path, *, allow_null=False) -> dict | None:
     before = _plain(path)
     if before.st_size > MAX_METADATA_BYTES:
         raise ValueError("Oversized update preparation record")
@@ -517,18 +517,28 @@ def _read_record(path: Path) -> dict:
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
         raise ValueError("Update preparation record changed during read")
     result = json.loads(body.decode("utf-8"))
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) and not (allow_null and result is None):
         raise ValueError("Invalid update preparation record")
     return result
 
 
-def _write_record(path: Path, value: dict):
+def _write_record(path: Path, value: dict | None):
     # Exclusive publication: a process crash can leave a partial record, which
     # refuses rather than being repaired, adopted or interpreted as absence.
     with windows_filesystem_path(path).open("x", encoding="utf-8") as output:
         json.dump(value, output, sort_keys=True, separators=(",", ":"))
         output.flush()
         os.fsync(output.fileno())
+
+
+def _write_package_owner_input(path: Path, value: dict | None):
+    # Preflight can verify again after original readback. The install input
+    # can already be sealed before stopping the previous runtime.
+    try:
+        _write_record(path, value)
+    except FileExistsError:
+        if _read_record(path, allow_null=value is None) != value:
+            raise RuntimeError("Retained installer package input changed")
 
 
 @contextmanager
@@ -2376,7 +2386,9 @@ def autonomous_worker(request_file):
     def owner(action, value=None):
         data = cache/("input-"+action+".json")
         if value is not None or action == "package-preflight":
-            if action in ("wait-probe", "wait-close", "wait-wake") and data.exists():
+            if action in ("package-preflight", "package-install"):
+                _write_package_owner_input(data, value)
+            elif action in ("wait-probe", "wait-close", "wait-wake") and data.exists():
                 if _read_record(data) != value:
                     raise RuntimeError("Retained installer IPC input changed")
             else:
