@@ -14,6 +14,11 @@ original receipt. A change to the proof requires a fresh preview.
 The preview reports any accepted Task whose content is missing in the actual
 candidate. A confirmation of such a preview fails before writing migration
 intent or Git refs.
+The owner verifies the original ordered preparation before replaying each
+selected result against the historical common ancestor of that preparation
+base and the result. Changes inherited from that ancestor are distinct from
+the selected Task's own delta. A later manual amendment may replace inherited
+content while preserving each selected result.
 
 Activation requires an exact clean managed PreRelease worktree in the
 registered Git common directory, owned PreRelease and archival refs, and
@@ -21,6 +26,13 @@ the original selection demonstrably present in the exact transferred tree.
 The legacy checkout, checkpoint, manifests, operation receipts and release
 artifacts stay at their original locations. The primary HEAD, index and
 participant files are read-only during preparation and migration.
+The Release Manager can bind an explicit local-main and origin-main approval
+to the migration preview. Both ends must name the same exact main above the
+repository's recorded publication. Confirm rechecks the approval. The receipt
+authorizes history checks for newly integrated results claimed at that main
+while the local main and recorded publication still match the approved input.
+Existing selected results keep their original history proof, and the approval
+does not update the published revision.
 
 For an activated repository, Accept appends the exact Test result to the
 current PreRelease and verifies the whole accepted composition. Ordinary

@@ -777,6 +777,16 @@ async function retainsOrderedResolution({ git, baseCommit, merges, resolutions, 
   return retained === head;
 }
 
+export async function historicalSelectedBase(git, historicalBase, task) {
+  const taskBase = task.baseCommit ?? historicalBase;
+  if (taskBase === historicalBase) return taskBase;
+  const commonBase = String(await git(["merge-base", "--all", historicalBase, task.resultCommit],
+    { acceptableExitCodes: [1] }));
+  return /^[a-f0-9]{40}$/u.test(commonBase) && commonBase !== task.resultCommit
+      && await maybe(git, ["merge-base", "--is-ancestor", taskBase, commonBase]) !== null
+    ? commonBase : taskBase;
+}
+
 // Reachability alone does not prove content. Reproduce each selected delta, but
 // retain the actual automatic context and verified conflict resolutions instead
 // of requiring a message to authorize that same Git evidence.
@@ -807,6 +817,11 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     ? new Map(await entries(git, ["ls-tree", "-r", "-z", publication.commit])) : new Map();
   const capturedComposition = identity.policy === NATIVE_RELEASE_POLICY && identity.baseCommit === baseCommit
     && Array.isArray(identity.tasks) && taskGitIdentityHash(identity.tasks) === taskGitIdentityHash(tasks);
+  const contentBase = identity.retainedContentBase ?? identity.commonGitAppend?.contentReplayBase ?? null;
+  if (contentBase && (!/^[a-f0-9]{40}$/u.test(contentBase)
+      || await maybe(git, ["merge-base", "--is-ancestor", contentBase, head]) === null)) {
+    throw failure("Selected content base is outside the candidate history");
+  }
   const treeEntries = new Map();
   const inventory = async tree => {
     if (!treeEntries.has(tree)) treeEntries.set(tree, new Map(await entries(git, ["ls-tree", "-r", "-z", tree])));
@@ -826,13 +841,9 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     // after the publication advances on a separate branch. Use the common
     // history of the captured base and result, never the later candidate,
     // whose ancestry already includes every selected result.
-    if (capturedComposition && !publishedBase && replayBase !== baseCommit) {
-      const commonBase = String(await git(["merge-base", "--all", baseCommit, task.resultCommit],
-        { acceptableExitCodes: [1] }));
-      if (/^[a-f0-9]{40}$/u.test(commonBase) && commonBase !== task.resultCommit
-          && await maybe(git, ["merge-base", "--is-ancestor", replayBase, commonBase]) !== null) {
-        replayBase = commonBase;
-      }
+    const historicalBase = contentBase ?? (capturedComposition ? baseCommit : null);
+    if (historicalBase && !publishedBase && replayBase !== historicalBase) {
+      replayBase = await historicalSelectedBase(git, historicalBase, { ...task, baseCommit: replayBase });
     }
     const replayBefore = virtualReplay ? baseCommit : head;
     const replay = String(await git(["merge-tree", "--write-tree", "--name-only", "-z",
