@@ -478,6 +478,7 @@ export async function createHubInfrastructure({
   });
   const hubMcpService = new HubMcpService({
     claimCustodyRuntime: createClaimCustodyRuntime({ dataDir: config.dataDir }),
+    withLaunchMessageCommand: (id, operation) => runtimeStateStore.withMessageCommand(id, operation),
     measureOperation: measureTaskOperation,
     recordCommandTrace: (span) => commandTrace?.service?.recordBestEffort?.(span) ?? false,
     workspaceCatalog: workspaceCatalogStore,

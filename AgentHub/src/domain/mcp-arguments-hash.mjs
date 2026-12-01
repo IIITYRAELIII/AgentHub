@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
 
+// Text accepted by the tool boundary. Receipt hashes still use the raw arguments.
+export function boundedMcpText(value, maximumLength) {
+  const text = String(value ?? "").trim();
+  return text && text.length <= maximumLength && !text.includes("\0") ? text : null;
+}
+
 // The one MCP receipt argument identity. Admission stores it; release
 // recovery recomputes it from exact original arguments. Keys are sorted
 // recursively and context_token is never part of the identity.

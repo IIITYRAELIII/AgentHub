@@ -677,6 +677,19 @@ the original launch replayable; another exact cancellation request may finish
 the cleanup. A different caller, Task state, revision, destination effect,
 admitted content or successful/failed launch is not cancellable.
 
+For an admitted Start into an existing Stream, `hub_task_launch_cancel` also
+supports exact pre-dispatch intake refusal (ADR-HUB-597). Recovery requires the
+unknown original receipt, current Task revision and admitted attempt, the bound
+message and arguments hashes, and the exact initial failed command and receipt
+from the durable intake ledger. Both results must confirm rejection before
+dispatch. The command's provider Thread must belong to the recorded destination,
+which must already have existed when the Start was admitted. Missing, compacted,
+queued, accepted, unknown or superseded evidence cannot release the Task.
+While the ledger revision is fenced, one Task-journal transaction fails the
+original and reopens its Task. The existing Stream, Threads and ledger command
+are retained. The recovery request ID can read back the same result after a lost
+acknowledgment, and the old Start ID retains its failed outcome.
+
 Before the planned destination Stream exists, `task.starting` is an idempotent
 Workspace event whose payload names that Stream; the event write is awaited
 before the durable effect-admission CAS and Stream/thread/delivery effects. Its
