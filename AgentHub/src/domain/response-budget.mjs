@@ -39,26 +39,30 @@ export function truncateUtf8(value, maxBytes, suffix = ELLIPSIS) {
 const isParentAgent = (message) => message.role === "agent" && message.kind !== "subagent";
 const isFinalPhase = (message) => ["final", "final_answer", "finalAnswer"].includes(message.phase);
 
-function textSlots(payload, includeTruncationProof, protectedFinal, budget) {
+function displayedFinalMessage(item) {
+  // Phase groups render separately from the visible answer in history.
+  const parentMessages = item.messages?.filter(message => isParentAgent(message)
+    && !item.activityGroups?.some(group => group.phase && group.phase === message.phase
+      && group.sourceItemId === message.itemId));
+  return parentMessages?.findLast(isFinalPhase) ?? parentMessages?.at(-1);
+}
+
+function textSlots(payload, includeTruncationProof, protectedBytes) {
   const slots = [];
   for (const item of payload.items ?? []) {
-    const displayedFinal = item === protectedFinal
-      ? item.messages?.findLast(message => isParentAgent(message) && isFinalPhase(message))
-        ?? item.messages?.findLast(isParentAgent)
-      : null;
+    const displayedFinal = item.completed === true ? displayedFinalMessage(item) : null;
     for (const key of ["prompt", "answer"]) {
       if (typeof item[key] === "string") {
-        if (item === protectedFinal && key === "answer" && !displayedFinal
-          && utf8ByteLength(item[key]) <= budget) continue;
+        const displayedAnswer = item.completed === true && key === "answer" && !displayedFinal;
+        if (displayedAnswer && utf8ByteLength(item[key]) <= protectedBytes) continue;
         slots.push({ read: () => item[key], write: (value) => { item[key] = value; },
-          ...(includeTruncationProof && item.completed === true && key === "answer"
-            && !item.messages?.some(isParentAgent)
+          ...(includeTruncationProof && displayedAnswer
             ? { proofOwner: item, proofKey: "transportOriginalAnswerSha256" } : {}) });
       }
     }
     for (const message of item.messages ?? []) {
       if (typeof message.text === "string") {
-        if (message === displayedFinal && utf8ByteLength(message.text) <= budget) continue;
+        if (message === displayedFinal && utf8ByteLength(message.text) <= protectedBytes) continue;
         slots.push({ read: () => message.text, write: (value) => { message.text = value; },
           ...(includeTruncationProof && item.completed === true && isParentAgent(message)
             ? { proofOwner: message, proofKey: "transportOriginalTextSha256" } : {}) });
@@ -82,10 +86,10 @@ function coldPageFinal(items, knownFinal) {
       && (!message.phase || isFinalPhase(message)))));
 }
 
-function shrinkTextToBudget(page, excessBytes, minimum, proofs, protectedFinal, budget) {
+function shrinkTextToBudget(page, excessBytes, minimum, proofs, protectedBytes = 0) {
   // Each slot is one JSON string. Updating its encoded byte delta avoids
   // serializing the entire page again for every shortened message.
-  const slots = textSlots(page, Boolean(proofs), protectedFinal, budget)
+  const slots = textSlots(page, Boolean(proofs), protectedBytes)
     .map(slot => ({ slot, bytes: utf8ByteLength(slot.read()) }));
   while (excessBytes > 0) {
     let largest;
@@ -209,11 +213,9 @@ export function fitTaskHistoryPayload(payload, {
   const usesAliases = !ownedProjection && hasSharedHistoryRecords(result.items);
   const remaining = (estimate) => usesAliases ? jsonBytes(result) - budget : estimate;
   const proofs = includeTruncationProof && !usesAliases ? new Map() : null;
-  let protectedFinal = coldPageFinal(result.items, knownFinal);
-  if (protectedFinal?.completed !== true) protectedFinal = null;
   let excessBytes = envelopeSize() + itemListBytes(sizes) - budget;
   if (excessBytes > 0) {
-    excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs, protectedFinal, budget));
+    excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs, budget));
   }
   while (excessBytes > 0) {
     const activityItem = result.items.find(item => (item.activities?.length ?? 0) > 0);
@@ -229,13 +231,6 @@ export function fitTaskHistoryPayload(payload, {
       excessBytes = remaining(excessBytes - trimActivities(group));
       continue;
     }
-    if (protectedFinal && result.items[0] === protectedFinal) {
-      // The page has shed optional detail and older turns. Only now may
-      // fitting shorten a final that could fit on its own.
-      protectedFinal = null;
-      excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs));
-      if (excessBytes <= 0) break;
-    }
     if (result.items.length > 1) {
       const previousEnvelopeSize = envelopeSize();
       const removed = result.items.shift();
@@ -243,6 +238,10 @@ export function fitTaskHistoryPayload(payload, {
       result.nextBefore = result.start > 0 ? result.start : null;
       excessBytes = remaining(excessBytes + envelopeSize() - previousEnvelopeSize - (jsonBytes(removed) || 4) - 1);
       continue;
+    }
+    if (result.items[0]?.completed === true) {
+      // This exchange still exceeds the cap on its own.
+      excessBytes = remaining(shrinkTextToBudget(result, excessBytes, minimumTextBytes, proofs));
     }
     break;
   }
