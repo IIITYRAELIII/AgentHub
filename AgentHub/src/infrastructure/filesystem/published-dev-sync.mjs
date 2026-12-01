@@ -83,19 +83,21 @@ export async function readConfirmedManualDelivery({ dataDir, repositoryRoot, run
 export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBranch, identity,
   gitAt, readJson, writeJson, fence, beforeDelivery, afterDelivery,
   beforeCheckout = null, beforeRefUpdate = null, beforeReadback = null,
-  nativeResolutionReview = null, verifyManualReview = null }) {
+  nativeResolutionReview = null, verifyManualReview = null, allowTerminalReadback = false }) {
   const git = (args, options) => gitAt(devRoot, args, options);
   const file = path.join(root, "merge.json");
   const previous = await readJson(file);
   const delivery = previous?.delivery;
-  const inspect = async (target = null) => {
+  const inspect = async (target = null, { completed = false } = {}) => {
     const head = await git(["rev-parse", "HEAD^{commit}"]);
     const ref = await git(["rev-parse", `refs/heads/${devBranch}^{commit}`]);
     const branch = await git(["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] });
-    if (![identity.devCommit, target].filter(Boolean).includes(head)
-        || ![identity.devCommit, target].filter(Boolean).includes(ref)
-        || (branch !== `refs/heads/${devBranch}` && !(branch === "" && target && head === target))
-        || (ref === target && head !== target)
+    const expected = [identity.devCommit, target].filter(Boolean);
+    const bound = completed ? head === ref && branch === `refs/heads/${devBranch}`
+      : expected.includes(head) && expected.includes(ref)
+        && (branch === `refs/heads/${devBranch}` || branch === "" && target && head === target)
+        && (ref !== target || head === target);
+    if (!bound
         || await git(["write-tree"]) !== await git(["rev-parse", `${head}^{tree}`])
         || await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])) {
       throw unknown("Published dev synchronization has changed head, branch, index or worktree; foreign state retained");
@@ -107,6 +109,24 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
     return { head, ref, branch };
   };
   await fence();
+  if (allowTerminalReadback && previous) {
+    if (JSON.stringify(previous.identity) !== JSON.stringify(identity)) {
+      throw unknown("Agreed main synchronization original identity changed");
+    }
+    if (readbackMatches(delivery, devBranch)) {
+      const state = await inspect(delivery.commit, { completed: true });
+      if (previous.head !== delivery.commit || previous.next !== 1 || previous.merging || previous.conflict
+          || await git(["rev-parse", `${delivery.commit}^{tree}`]) !== delivery.tree
+          || await git(["merge-base", delivery.commit, state.ref]) !== delivery.commit) {
+        throw unknown("Agreed main synchronization completed dev identity changed");
+      }
+      await fence();
+      return { status: "already_synchronized", integrated: true, repositoryRoot: identity.repositoryRoot,
+        projectRoot: devRoot, branch: devBranch, devHeadBefore: identity.devCommit,
+        mainCommit: identity.publishedRevision, headCommit: delivery.commit, tree: delivery.tree,
+        nativeRoot: path.join(root, "repository") };
+    }
+  }
   await inspect(delivery?.commit);
   const composition = await mergeSelectedResults({ root, sourceRoot, baseCommit: identity.devCommit,
     tasks: [{ taskId: `published:${identity.operationId}`,
@@ -153,7 +173,7 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
     state = await inspect(composition.head);
     if (state.head !== composition.head || state.ref !== composition.head
         || state.branch !== `refs/heads/${devBranch}`) throw new Error("Published dev synchronization readback differs");
-    if (identity.manualDelivery && !readbackMatches(delivery, devBranch)) {
+    if ((identity.manualDelivery || identity.previousMainCommit) && !readbackMatches(delivery, devBranch)) {
       const journal = await readJson(file);
       if (journal?.delivery?.commit !== state.ref || journal.delivery.tree !== composition.tree) {
         throw new Error("Published dev synchronization readback journal changed");

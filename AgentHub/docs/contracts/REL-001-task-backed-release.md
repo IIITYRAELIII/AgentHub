@@ -196,6 +196,17 @@ published. Canonical referenced repositories and managed source still require
 the full delivery proof; retention cannot exclude them from it. A cleanup preview
 identifies this retained repository as an obstacle instead of deleting it.
 
+## Agreed local main synchronization (ADR-HUB-594)
+
+The operator's agreed local main advance can use the existing native
+main-to-dev owner without publication or installation evidence. It binds the
+original operation, repository, previous and current main, and expected dev.
+The same native journal owns any conflict and the later dev CAS. A changed
+main or an independently advanced dev preserves the original conflict and
+refuses stale delivery. A completed retry reads back the original result
+without moving later dev. Integrate with stale dev stops before preparing a
+detached Task merge and leaves synchronization to the main owner.
+
 ## Scope after removal of the release mechanism (ADR-HUB-463)
 
 The application has no release operation, generation, freeze, publication worker,
