@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { prepareLocalBranch } from "../../../src/runtime/local-window-branches.mjs";
 
 import {
   NATIVE_RELEASE_POLICY,
@@ -218,4 +220,52 @@ test("local build provenance keeps the original versioned main even after main c
   await f.git(["commit", "-am", "Try restoring the release version"]);
   await assert.rejects(taskSourceVersionOwner(f.git, await f.git(["rev-parse", "HEAD"])),
     /Source-only Task result restores release metadata/u);
+});
+
+test("prepared local runtimes cannot bypass source-only metadata and version authority", async t => {
+  const f = await repository(t);
+  const projected = await projectTaskSource(f.git, f.main);
+  await f.git(["switch", "-c", "task", projected]);
+  const runtime = await mkdtemp(path.join(os.tmpdir(), "hub-source-cache-"));
+  t.after(() => rm(runtime, { force: true, recursive: true }));
+  const tools = path.join(runtime, "tools");
+  await mkdir(path.join(tools, "src"), { recursive: true });
+  const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+  const toolFiles = {
+    "package.json": JSON.stringify({ name: "test-tools", version: "0.1.0", type: "module" }),
+    "src/runtime-build.mjs": "export function prepareRuntime() { throw new Error('Unnecessary rebuild') }",
+  };
+  const names = Object.keys(toolFiles).sort();
+  for (const name of names) await writeFile(path.join(tools, name), toolFiles[name]);
+  await writeFile(path.join(tools, "export-manifest.json"), JSON.stringify({ apiVersion: 1, files: names }));
+  const toolHash = sha(JSON.stringify(names.map(name => ({
+    path: name, bytes: Buffer.byteLength(toolFiles[name]), sha256: sha(toolFiles[name]),
+  }))));
+  await writeFile(path.join(runtime, "config.json"), JSON.stringify({
+    projectRoot: f.root, localWindow: { releaseToolsRoot: tools, releaseToolsSha256: toolHash },
+  }));
+  const repositoryRoot = await realpath(await f.git(["rev-parse", "--show-toplevel"]));
+  async function cache(commit, version) {
+    const releaseId = "local-branch-" + commit;
+    const directory = path.join(runtime, "releases", releaseId);
+    await mkdir(directory, { recursive: true });
+    const pkg = JSON.stringify({ name: "agent-hub", version });
+    await writeFile(path.join(directory, "package.json"), pkg);
+    await writeFile(path.join(directory, "runtime-manifest.json"), JSON.stringify({
+      releaseId, publicationRevision: commit, version,
+      files: [{ path: "package.json", bytes: Buffer.byteLength(pkg), sha256: sha(pkg) }],
+    }));
+  }
+  const attempt = commit => prepareLocalBranch(runtime,
+    { repository: repositoryRoot, ref: "refs/heads/task", commit }, "reuse-check");
+  await cache(projected, "9.9.9");
+  await assert.rejects(attempt(projected), /Prepared source-only runtime version differs from its agreed main/u);
+  await cache(projected, f.pkg.version);
+  assert.equal((await attempt(projected)).commit, projected);
+
+  await f.write(f.source + "package.json", { ...f.pkg, version: "9.9.9" });
+  await f.git(["commit", "-am", "Try restoring Task version"]);
+  const invalid = await f.git(["rev-parse", "HEAD"]);
+  await cache(invalid, "9.9.9");
+  await assert.rejects(attempt(invalid), /Source-only Task result restores release metadata/u);
 });
