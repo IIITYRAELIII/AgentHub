@@ -335,9 +335,21 @@ async function withdrawalFixture(context, { dependent = false } = {}) {
 
 test("ordinary Test integrates the final Task commit after two Git merges", async (t) => {
   const root = await repository(t);
-  const dataDir = path.join(root, "..", `\${path.basename(root)}-merged-tasks`);
+  const dataDir = path.join(root, "..", path.basename(root) + "-merged-tasks");
   t.after(() => rm(dataDir, { recursive: true, force: true }));
-  const owner = new TaskGitWorkspaceService({ dataDir });
+  const published = await git(root, "rev-parse", "main");
+  await writeFile(path.join(root, "agreed-main.txt"), "agreed main after publication\n");
+  await git(root, "add", "agreed-main.txt");
+  await git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "agreed main");
+  let publicationReads = 0;
+  let historyDiffs = 0;
+  const owner = new TaskGitWorkspaceService({ dataDir, readPublication: async () => {
+    publicationReads++;
+    return { generation: "prior-release", repositories: [{ root, revision: published }] };
+  }, runCommand: (args, options) => {
+    if (args[0] === "diff" && args.includes(":(glob)**/package-lock.json")) historyDiffs++;
+    return runTaskGitCommand(args, options);
+  } });
   const target = await owner.prepare({ taskId: "18181818-1818-4818-8818-181818181818", taskNumber: "HUB-18", projectRoot: root });
   for (const [taskId, taskNumber, file] of [
     ["19191919-1919-4919-8919-191919191919", "HUB-19", "first.txt"],
@@ -351,8 +363,18 @@ test("ordinary Test integrates the final Task commit after two Git merges", asyn
       "merge", "--no-ff", source.branch, "-m", file);
   }
   const head = await git(target.projectRoot, "rev-parse", "HEAD");
-  const result = await owner.snapshotAndMerge({ taskId: target.taskId, taskNumber: "HUB-18",
-    projectRoot: target.projectRoot, operationId: "test-final-merged-task" });
+  const before = publicationReads;
+  const operationId = "test-final-merged-task";
+  const result = await owner.withTaskLock(target.taskId, lease => owner.withOrdinaryTestRepository({
+    taskId: target.taskId, taskNumber: "HUB-18", projectRoot: target.projectRoot,
+    operationId, lease,
+  }, async (owned, merge) => {
+    const result = await merge();
+    await owner.withNativeIntegrationTerminalOwned(result.snapshot, { operationId, lease: owned }, () => {});
+    return result;
+  }));
+  assert.equal(publicationReads, before + 1);
+  assert.equal(historyDiffs, 1);
   assert.equal(result.integration.integrated, true);
   assert.equal(result.snapshot.headCommit, head);
   const dev = await owner.prepareDev(root);
@@ -457,7 +479,7 @@ test("withdrawing a Task based on another result preserves that ancestor Task", 
   await git(root, "merge-base", "--is-ancestor", firstA.snapshot.headCommit, "dev");
 });
 
-test("dependent Task withdraws first and waits for proven publication before claim or Test", async (context) => {
+test("dependent Task waits for publication at Claim or integration into dev at ordinary Test", async (context) => {
   const { root, service, a, b, firstA, tasks, withdraw, publish } = await withdrawalFixture(context, { dependent: "first-parent" });
   const before = await git(root, "rev-parse", "dev");
   await assert.rejects(withdraw(a), (error) => error.code === "TASK_WITHDRAWAL_DEPENDENCY" && error.blockedTaskIds[0] === b.taskId);
@@ -466,6 +488,25 @@ test("dependent Task withdraws first and waits for proven publication before cla
   await withdraw(a, { tasks: tasks.filter((item) => item.taskId !== b.taskId) });
   await assert.rejects(service.prepare({ taskId: b.taskId, taskNumber: "HUB-802", projectRoot: root }), (error) => error.code === "TASK_AWAITING_DEPENDENCY_RELEASE");
   await assert.rejects(service.snapshotAndMerge({ taskId: b.taskId, taskNumber: "HUB-802", projectRoot: b.projectRoot }), (error) => error.code === "TASK_AWAITING_DEPENDENCY_RELEASE");
+  await service.snapshotAndMerge({ taskId: a.taskId, taskNumber: "HUB-801", projectRoot: a.projectRoot,
+    operationId: "restore-dependency-to-dev" });
+  const restored = await service.withTaskLock(b.taskId, lease => service.withOrdinaryTestRepository({
+    taskId: b.taskId, taskNumber: "HUB-802", projectRoot: b.projectRoot,
+    operationId: "test-with-dev-dependency", lease,
+  }, (_owner, merge) => merge()));
+  assert.equal(restored.integration.integrated, true);
+  await writeFile(path.join(b.projectRoot, "b.txt"), "B retest\n", "utf8");
+  await git(b.projectRoot, "add", "b.txt");
+  await git(b.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Retest B");
+  const updatedTip = await git(b.projectRoot, "rev-parse", "HEAD");
+  const retested = await service.withTaskLock(b.taskId, lease => service.withOrdinaryTestRepository({
+    taskId: b.taskId, taskNumber: "HUB-802", projectRoot: b.projectRoot,
+    operationId: "retest-with-dev-dependency", lease,
+    expectedResultReferences: [{ projectRoot: root, branch: b.branch, resultCommit: restored.snapshot.headCommit }],
+  }, (_owner, merge) => merge()));
+  assert.equal(retested.integration.integrated, true);
+  assert.equal(retested.snapshot.headCommit, updatedTip);
+  await git(root, "merge-base", "--is-ancestor", updatedTip, "dev");
   await git(root, "update-ref", "refs/remotes/origin/main", firstA.snapshot.headCommit);
   await assert.rejects(service.prepare({ taskId: b.taskId, taskNumber: "HUB-802", projectRoot: root }), (error) => error.code === "TASK_AWAITING_DEPENDENCY_RELEASE");
   publish({ generation: "publication-A", revision: firstA.snapshot.headCommit });
@@ -504,6 +545,54 @@ async function repositoryWithOrigin(context) {
   await git(origin, "symbolic-ref", "HEAD", "refs/heads/main");
   return { root, origin };
 }
+
+test("ordinary Test uses agreed main for inherited metadata and repeated Task results", async (context) => {
+  const root = await repository(context);
+  const dataDir = path.join(root, "..", path.basename(root) + "-claim-history-data");
+  context.after(() => rm(dataDir, { recursive: true, force: true }));
+  const save = async (cwd, relative, content) => {
+    await writeFile(path.join(cwd, relative), content + "\n", "utf8");
+    await git(cwd, "add", "--", relative);
+    await git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", relative);
+    return git(cwd, "rev-parse", "HEAD");
+  };
+  const manifest = version => JSON.stringify({ name: "fixture", version });
+  const published = await save(root, "package.json", manifest("1.0.0"));
+  const owner = new TaskGitWorkspaceService({ dataDir,
+    readPublication: async () => ({ generation: "g1", repositories: [{ root, revision: published }] }) });
+  const legacy = await owner.prepare({ taskId: "c1c1c1c1-4141-4141-8141-414141414141", projectRoot: root });
+  const main = await save(root, "package.json", manifest("2.0.0"));
+  await git(legacy.projectRoot, "merge", "--ff-only", main);
+  const legacyResult = await save(legacy.projectRoot, "legacy.txt", "legacy");
+  const integrate = (task, operationId, previous = null) =>
+    owner.withTaskLock(task.taskId, lease => owner.withOrdinaryTestRepository({
+      taskId: task.taskId, projectRoot: root, lease, operationId,
+      expectedResultReferences: previous ? [{ projectRoot: root, resultCommit: previous }] : null,
+    }, (_lease, run) => run()));
+  const legacyOutcome = await integrate(legacy, "inherited-main-version");
+  assert.equal(legacyOutcome.snapshot.headCommit, legacyResult);
+  assert.equal(legacyOutcome.integration.integrated, true);
+
+  const task = await owner.prepare({ taskId: "c2c2c2c2-4242-4242-8242-424242424242", projectRoot: root });
+  const firstResult = await save(task.projectRoot, "app.txt", "first");
+  const first = await integrate(task, "claim-first");
+  assert.equal(first.snapshot.headCommit, firstResult);
+  const secondResult = await save(task.projectRoot, "app.txt", "second");
+  const second = await integrate(task, "claim-retest", firstResult);
+  assert.equal(second.snapshot.headCommit, secondResult);
+  assert.equal(await git(root, "show", "dev:app.txt"), "second");
+  assert.equal(await git(root, "show", "dev:package.json"), manifest("2.0.0"));
+
+  await save(legacy.projectRoot, "package.json", manifest("3.0.0"));
+  const before = await git(root, "rev-parse", "dev");
+  await assert.rejects(integrate(legacy, "edited-version", legacyResult), /release-owned package-version metadata/u);
+  assert.equal(await git(root, "rev-parse", "dev"), before);
+
+  await save(legacy.projectRoot, "package.json", manifest("1.0.0"));
+  await assert.rejects(integrate(legacy, "reverted-to-claim-version", legacyResult), /release-owned package-version metadata/u);
+  assert.equal(await git(root, "rev-parse", "dev"), before);
+  assert.equal(await git(root, "show", "dev:package.json"), manifest("2.0.0"));
+});
 
 test("Task Git preview includes committed, staged and untracked work without changing refs or index", async (context) => {
   const root = await repository(context);

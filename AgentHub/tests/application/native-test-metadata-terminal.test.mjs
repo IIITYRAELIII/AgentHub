@@ -159,6 +159,8 @@ test("CAS-bound ordinary native Test recovers its original terminal without revi
   const primary = path.join(root, "primary"), dataDir = path.join(root, "data");
   await mkdir(primary); await git(primary, "init", "--initial-branch=main");
   await writeFile(path.join(primary, "CHANGELOG.md"), "older published notes\n");
+  await mkdir(path.join(primary, "docs"));
+  await writeFile(path.join(primary, "docs", "CHANGELOG.md"), "nested notes\n");
   await writeFile(path.join(primary, "package.json"), JSON.stringify({ name: "fixture", version: "1.0.0" }) + "\n");
   await writeFile(path.join(primary, "main.txt"), "main\n"); await git(primary, "add", ".");
   await git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "-m", "main");
@@ -262,12 +264,14 @@ test("CAS-bound ordinary native Test recovers its original terminal without revi
   assert.equal(await git(primary, "show", "dev:CHANGELOG.md"), "already published notes");
   // Inheriting publication is not permission for Task-authored notes/version.
   for (const [name, filename, content, message] of [
-    ["UnpublishedNotes", "CHANGELOG.md", "unaccepted Task notes\n", /changes release-owned CHANGELOG/u],
+    ["UnpublishedNotes", "docs/CHANGELOG.md", "unaccepted Task notes\n", /changes release-owned CHANGELOG/u],
     ["UnpublishedVersion", "package.json", '{"name":"fixture","version":"3.0.0"}\n', /changes release-owned package-version/u],
   ]) {
     const rejected = await create(name, "rejected metadata\n", `${name}.txt`);
     await git(rejected.source.projectRoot, "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "merge", "--no-edit", published);
-    await writeFile(path.join(rejected.source.projectRoot, filename), content);
+    const destination = path.join(rejected.source.projectRoot, filename);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await writeFile(destination, content);
     await git(rejected.source.projectRoot, "add", "--sparse", "--force", "--", filename);
     await git(rejected.source.projectRoot, "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "-m", name);
     await assert.rejects(lifecycle.updateWorkflowStatus({ taskId: rejected.task.id, status: "testing", operationId: name }), message);
