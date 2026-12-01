@@ -134,19 +134,23 @@ export class StreamContextMaintenanceService {
     return this.maintainAfterTurn(run);
   }
 
-  cancelPreparing(target) {
+  cancelPreparing(target, { reservationId = null, wakeQueue = true } = {}) {
     const reservation = this.registry.entry(target);
     if (!reservation) return null;
+    if (reservationId && reservation.reservationId !== reservationId) {
+      return { accepted: false, state: "selection-changed" };
+    }
     if (!["automatic-post-turn", "automatic-post-turn-rotation"].includes(reservation.reason)
       || reservation.phase !== "preparing"
       || this.maintenanceProvider(target)?.compactions?.isRunning?.(normalized(target.threadId))) {
       return { accepted: false, message: "Обслуживание контекста уже запущено; его остановка не подтверждена" };
     }
     const released = this.registry.end(reservation);
-    if (released) this.#wakeQueue(target);
-    return { accepted: released, message: released
+    if (released && wakeQueue) this.#wakeQueue(target);
+    if (!released) return { accepted: false, message: "Подготовка обслуживания контекста уже завершилась" };
+    return { accepted: true, message: wakeQueue
       ? "Подготовка обслуживания контекста отменена. Очередь продолжит работу."
-      : "Подготовка обслуживания контекста уже завершилась" };
+      : "Подготовка обслуживания контекста отменена." };
   }
 
   async maintainAfterTurn(run) {

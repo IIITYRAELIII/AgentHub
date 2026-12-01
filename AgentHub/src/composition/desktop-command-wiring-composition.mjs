@@ -182,7 +182,7 @@ export function createDesktopCommandWiring({
       diffs: services.diffs,
       providerCancel: services.providerCancel,
       commandTrace: services.commandTrace,
-      cancelContextMaintenance: (target) => services.streamContextMaintenance.cancelPreparing(target),
+      cancelContextMaintenance: (target, options) => services.streamContextMaintenance.cancelPreparing(target, options),
       progress: services.progress,
       dismissedExternalTasks: services.dismissedExternalTasks,
       completeRun: services.completeRun,

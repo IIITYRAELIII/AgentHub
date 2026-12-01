@@ -1,4 +1,4 @@
-import { TaskOperationInterruption, INTERRUPTIBLE_TASK_TOOLS, taskOperationInterrupted } from "./task-operation-interruption.mjs";
+import { TaskOperationInterruption, taskOperationInterruptible, taskOperationInterrupted } from "./task-operation-interruption.mjs";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { TaskCleanupConfirmationRejectedError, archivedArtifactCapsule, archivedArtifactPreview, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
 import { constants } from "node:fs";
@@ -1036,7 +1036,7 @@ export class HubMcpService {
       taskId: boundTask ?? null, status: row.status, terminal, active, execution,
       ...(progress ? { progress } : {}),
       ...(row.taskExecution?.completionFailure ? { completionFailure: row.taskExecution.completionFailure } : {}),
-      canCancel: INTERRUPTIBLE_TASK_TOOLS.has(row.toolName) && !terminal && cancellation?.phase !== "stopped",
+      canCancel: taskOperationInterruptible(row.toolName, row.taskExecution?.arguments) && !terminal && cancellation?.phase !== "stopped",
       phase: cancellation?.phase ?? lifecycle?.phase ?? (terminal ? row.status : active ? "executing" : "not-observed-here"),
       createdAtMs: row.createdAtMs, completedAtMs: row.completedAtMs,
       elapsedMs: Math.max(0, (row.completedAtMs ?? Date.now()) - row.createdAtMs), error: row.error,
@@ -1083,6 +1083,20 @@ export class HubMcpService {
     return (this.taskOperationInterruption?.list(taskId) ?? []).map(operation => {
       const progress = this.taskGitWorkspaces?.readOperationProgress?.({ operationId: operation.requestId, taskId }) ?? null;
       return progress ? { ...operation, progress } : operation;
+    });
+  }
+
+  cancelDesktopPreparedStart({ taskId, launchRequestId, expectedRevision, cancellationRequestId }) {
+    const task = this.#taskById(taskId);
+    const original = this.workspaceCatalog.mcpOperation(launchRequestId);
+    if (original?.toolName === "hub_task_start" && original.status === "failed"
+      && original.result?.cancelled === true && original.result.taskId === task.id
+      && original.result.cancellationRequestId === cancellationRequestId && task.startRequestId !== launchRequestId) {
+      return { task: compactTask(task), state: "start-cancelled", launchRequestId };
+    }
+    return this.#cancelTaskLaunch({ actorKind: "authenticated-user" }, {
+      task_id: taskId, launch_request_id: launchRequestId, expected_task_revision: expectedRevision,
+      request_id: cancellationRequestId,
     });
   }
 
@@ -3101,7 +3115,7 @@ export class HubMcpService {
         if (existingRefusal) throw new TaskLifecycleNoEffectError(existingRefusal);
         const committedClaimReadback = custodyConsume && started.replayed
           && Boolean(this.taskBoard.claimBindingForOperation(requestId));
-        const result = this.taskOperationInterruption && INTERRUPTIBLE_TASK_TOOLS.has(toolName)
+        const result = this.taskOperationInterruption && taskOperationInterruptible(toolName, args)
           ? await this.taskOperationInterruption.run(started, args,
             () => committedClaimReadback ? this.#claimTask(context, args, { committedReadbackOnly: true }) : operation(started),
             { committedClaimReadback })

@@ -10,6 +10,7 @@ import { RuntimeUpdateBackupRetention } from "./src/infrastructure/persistence/r
 import { withStorageRetentionLease } from "./src/composition/storage-retention-composition.mjs";
 import { StorageRetentionService } from "./src/application/storage-retention-service.mjs";
 import { callDesktopControl } from "./src/infrastructure/process/desktop-control.mjs";
+import { ManualLockControl } from "./src/runtime/manual-lock-control.mjs";
 
 // Application maintenance protocol, separate from release orchestration. The
 // application remains the sole owner of its pointer, installation and database.
@@ -19,6 +20,11 @@ export async function runtimeMaintenance(action, input) {
   }
   if (action === "status") return runtimeStatus({ runtimeRoot: input.runtimeRoot, requireProcessEvidence: true });
   if (action === "verify") return verifyInstalledRuntime(input);
+  if (["manual-locks", "manual-lock-retire", "manual-lock-command"].includes(action)) {
+    const locks = new ManualLockControl({ runtimeRoot: input.runtimeRoot });
+    if (action === "manual-locks") return locks.inventory();
+    return action === "manual-lock-retire" ? locks.release(input) : locks.command(input);
+  }
   if (action === "install") return installPreparedRuntime(input);
   if (action === "package-install") return installReadyPackage(input);
   if (action === "config-validate") {

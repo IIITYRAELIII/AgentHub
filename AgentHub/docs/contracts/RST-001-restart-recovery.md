@@ -18,6 +18,28 @@ Branch preparation uses the selected connected Git reference and exact commit,
 a detached source checkout, and the pinned external builder. Preparation
 precedes retirement. Existing installation ownership publishes the candidate.
 
+## Manual lock recovery (ADR-HUB-599)
+
+The local emergency panel reads lock evidence independently of the server.
+An unavailable Desktop IPC connection makes live state unknown. Durable task
+rows and on-disk lease observations remain available through their own readers.
+The panel uses its existing loopback Origin and session token, then uses
+authenticated Desktop IPC for actions that belong to a live Hub.
+
+Manual retirement of an interprocess lock requires the observed native file
+identities and exact owner. The interprocess owner admits retirement only
+after proving that owner dead, mismatched or already released. A replaced
+owner, an ambiguous record and a failed read keep their own dispositions.
+The local command receipt records the effect and returns a fresh read of
+the resource on repeat. Loss of the action reply never reruns a Task,
+Git operation, installer, or input.
+
+An installer wait can be refused through its maintenance original while the
+verified v2 waiter is still in the open wait phase. The request binds the
+original and revision. Native-stop admission and wait cancellation contend
+on the same CAS. A committed stop permit is still governed by the installer
+and native retirement owners.
+
 ## Application and independent package boundary (ADR-HUB-463)
 
 The application owns status, Ready evidence, maintenance admission, package
