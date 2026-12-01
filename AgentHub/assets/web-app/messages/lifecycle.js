@@ -157,6 +157,7 @@ function completedLiveAgentMessage(previous, selected) {
     time: completionTime,
     activities: Array.isArray(previous.activities) ? previous.activities : [],
     activityCount: previous.activityCount,
+    activityTimeline: previous.activityTimeline,
     activityGroups: Array.isArray(previous.activityGroups) ? previous.activityGroups : [],
     turnStartedAt: previous.turnStartedAt ?? null,
     turnCompletedAt: completionTime,
@@ -1887,6 +1888,7 @@ function createHistoryMessageProjection({
         ? item.activities
         : [],
       ...(messageIndex === traceMessageIndex && item.activityCount != null ? { activityCount: item.activityCount } : {}),
+      ...(messageIndex === traceMessageIndex && item.activityTimeline ? { activityTimeline: item.activityTimeline } : {}),
       activityGroups: messageIndex === traceMessageIndex && Array.isArray(item.activityGroups)
         ? item.activityGroups
         : [],
@@ -1956,6 +1958,7 @@ function createHistoryMessageProjection({
           ? focusedTurn.activities
           : [],
         ...(itemId === focusedTraceItemId && focusedTurn.activityCount != null ? { activityCount: focusedTurn.activityCount } : {}),
+        ...(itemId === focusedTraceItemId && focusedTurn.activityTimeline ? { activityTimeline: focusedTurn.activityTimeline } : {}),
         activityGroups: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activityGroups)
           ? focusedTurn.activityGroups
           : [],
@@ -2014,6 +2017,7 @@ function createHistoryMessageProjection({
       ),
       activities: Array.isArray(focusedTurn.activities) ? focusedTurn.activities : [],
       activityCount: focusedTurn.activityCount,
+      activityTimeline: focusedTurn.activityTimeline,
       activityGroups: Array.isArray(focusedTurn.activityGroups) ? focusedTurn.activityGroups : [],
       time: focusedTurn.completedAt,
       turnStartedAt: focusedTurn.startedAt ?? null,

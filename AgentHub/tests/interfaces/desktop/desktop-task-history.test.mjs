@@ -2222,6 +2222,14 @@ test("activity detail loads only by exact Stream and turn and paginates without 
     offset = result.activityPage.nextOffset;
   }
   assert.deepEqual(entries, actions);
+  const [{ groupIndex }, { seriesId, count }] = preview.items[0].activityTimeline;
+  assert.equal(groupIndex, 0);
+  assert.equal(count, actions.length);
+  const seriesPage = { ...activityPage, scope: "series", groupId: seriesId };
+  const series = (await desktopTaskHistory({ ...request, activityPage: seriesPage })).activityPage;
+  assert.deepEqual(series.entries, first.activityPage.entries);
+  assert.equal(series.nextOffset, first.activityPage.nextOffset);
+  await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...seriesPage, groupId: "foreign-series" } }), /Группа действий недоступна/u);
   assert.equal(calls.refreshes, 0);
   await assert.rejects(() => desktopTaskHistory({ ...request, threadId: "foreign-thread", activityPage }), /Некорректный источник/u);
   await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...activityPage, scope: "group", groupId: "foreign-group" } }), /Группа действий недоступна/u);
@@ -2259,13 +2267,18 @@ test("archived activity reads allow append and reject rewritten bytes under the 
   const read = page => desktopTaskHistory({ ...identity, activityPage: page });
   const first = (await read(activityPage)).activityPage;
   assert.equal(first.entries.length, 1);
+  const seriesRequest = { ...activityPage, scope: "archive-series", groupId: tracePage.activityTimeline[0].seriesId,
+    archiveSource: { ...activityPage.archiveSource, offset: tracePage.offset } };
+  assert.deepEqual((await read(seriesRequest)).activityPage.entries, first.entries);
   await appendFile(rollout, appended);
   assert.deepEqual((await read(activityPage)).activityPage, first);
+  assert.deepEqual((await read(seriesRequest)).activityPage.entries, first.entries);
   const continued = { ...activityPage, offset: 1, generation: first.generation };
   assert.deepEqual((await read(continued)).activityPage.entries, []);
 
   await writeFile(rollout, prefix + action("action-1", "fixture_after_") + appended);
   const rewritten = (await desktopTaskHistory({ ...identity, tracePage: { turnId, offset: 0 } })).tracePage;
+  await assert.rejects(() => read(seriesRequest), /Trace source (?:prefix |range )?changed/u);
   assert.equal(rewritten.groups[0].id, group.id);
   assert.notEqual(rewritten.sourceHash, sourceHash);
   for (const request of [activityPage, continued]) {

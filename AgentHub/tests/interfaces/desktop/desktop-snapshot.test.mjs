@@ -1001,7 +1001,9 @@ test("desktopContextSnapshot shows exact current estimate and never reuses pre-c
 
 test("desktopRunSnapshot preserves run fields and nested context", () => {
   const { desktopRunSnapshot, run } = fixture();
-  assert.deepEqual(desktopRunSnapshot(run), {
+  const { activityTimeline, ...snapshot } = desktopRunSnapshot(run);
+  assert.deepEqual(activityTimeline.map(entry => entry.seriesId ? entry.count : entry.groupIndex), [0, 1]);
+  assert.deepEqual(snapshot, {
     id: "run-1",
     turnId: "turn-1",
     provider: "codex",

@@ -10,7 +10,7 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
-import { retainPartialAnswerGroups, turnActivityPreview } from "../../domain/run-activity.mjs";
+import { retainPartialAnswerGroups, turnActivityPreview, turnActivitySeries } from "../../domain/run-activity.mjs";
 import { TaskHistoryResponseBudgetError, utf8ByteLength } from "../../domain/response-budget.mjs";
 import {
   BODY_SOURCE_VERSION,
@@ -714,28 +714,37 @@ export function createDesktopTaskHistoryFactory({
     if (params.activityPage) {
       const request = params.activityPage;
       const { turnId, scope, groupId } = request;
+      const archive = scope === "archive" || scope === "archive-series";
       const source = threadBindings.find(thread => thread.provider === provider && thread.threadId === selectedThreadId);
       if ((!selectedStreamId && binding.streamId) || !source || typeof turnId !== "string" || !turnId || turnId.length > 200
-        || !["turn", "grouped", "group", "archive"].includes(scope)
-        || ((scope === "group" || scope === "archive")
+        || !["turn", "grouped", "group", "series", "archive", "archive-series"].includes(scope)
+        || ((scope === "group" || scope === "series" || archive)
           ? typeof groupId !== "string" || !groupId || groupId.length > 300
           : groupId != null && groupId !== "")) {
         throw new Error("Некорректный источник выполненных действий");
       }
       const readActivities = async () => {
-        if (scope === "archive") {
+        if (archive) {
           if (provider !== "codex") throw new Error("Архив действий недоступен");
-          const { generation, sourceSize, sourceHash } = request.archiveSource ?? {};
+          const { generation, sourceSize, sourceHash, offset: archiveOffset } = request.archiveSource ?? {};
           if (typeof generation !== "string" || !generation || !Number.isSafeInteger(sourceSize) || sourceSize <= 0
-            || typeof sourceHash !== "string" || !/^[a-f0-9]{64}$/u.test(sourceHash)) {
+            || typeof sourceHash !== "string" || !sourceHash
+            || (scope === "archive-series" && (!Number.isSafeInteger(archiveOffset) || archiveOffset < 0))) {
             throw new Error("Некорректный источник архива действий");
           }
           const page = await historyReader.refresh(source, {
-            tracePage: { turnId, groupId, generation, sourceSize, sourceHash },
+            tracePage: { turnId, generation, sourceSize, sourceHash,
+              ...(scope === "archive-series" ? { offset: archiveOffset } : { groupId }) },
           });
-          const groups = page?.groups?.filter(group => group.id === groupId) ?? [];
           if (page?.turnId !== turnId || page.generation !== generation || page.sourceSize !== sourceSize
-            || page.sourceHash !== sourceHash || groups.length !== 1) throw new Error("Группа действий недоступна");
+            || page.sourceHash !== sourceHash) throw new Error("Группа действий недоступна");
+          if (scope === "archive-series") {
+            const actions = page.offset === archiveOffset && turnActivitySeries({ activityGroups: page.groups }).series.get(groupId);
+            if (!actions) throw new Error("Группа действий недоступна");
+            return actions;
+          }
+          const groups = page.groups?.filter(group => group.id === groupId) ?? [];
+          if (groups.length !== 1) throw new Error("Группа действий недоступна");
           return groups[0].activities ?? [];
         }
         const run = runs.forTask(source);
@@ -748,6 +757,11 @@ export function createDesktopTaskHistoryFactory({
           ? mergeCachedTaskHistory(cached ? [cached] : [], [durable])[0]
           : cached ?? readCachedTurn(hydratedHistories, key, turnId);
         if (!turn) throw new Error("Действия этого хода недоступны");
+        if (scope === "series") {
+          const actions = turnActivitySeries(turn).series.get(groupId);
+          if (!actions) throw new Error("Группа действий недоступна");
+          return actions;
+        }
         if (scope === "turn") return turn.activities ?? [];
         const groups = turn.activityGroups ?? [];
         if (scope === "grouped") return groups.flatMap(group => group.activities ?? []);
@@ -829,9 +843,10 @@ export function createDesktopTaskHistoryFactory({
         throw error;
       }
       const presentationStarted = performance.now();
-      const { activityGroups: groups = [] } = turnActivityPreview({ activityGroups: tracePage.groups });
+      const { activityGroups: groups = [], activityTimeline } = turnActivityPreview({ activityGroups: tracePage.groups });
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
-      return { provider, threadId: selectedThreadId, tracePage: { ...tracePage, groups } };
+      return { provider, threadId: selectedThreadId,
+        tracePage: { ...tracePage, groups, ...(activityTimeline ? { activityTimeline } : {}) } };
     }
     const history = [];
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
