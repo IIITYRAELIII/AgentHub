@@ -1354,6 +1354,8 @@ export function createDesktopTaskHistoryFactory({
               return [{
                 itemId: String(message.itemId ?? ""),
                 ...(clientUserMessageId ? { clientUserMessageId } : {}),
+                ...(role === "user" && message.submissionId ? { submissionId: String(message.submissionId) } : {}),
+                ...(role === "user" && message.turnUserSlot ? { turnUserSlot: String(message.turnUserSlot) } : {}),
                 ...(String(message.sourceOccurrenceId ?? "").trim()
                   ? { sourceOccurrenceId: String(message.sourceOccurrenceId).trim() }
                   : {}),

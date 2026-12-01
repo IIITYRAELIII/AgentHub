@@ -1583,6 +1583,43 @@ test("live inter-Stream messages preserve the source agent author", () => {
   assert.equal(fromPrompt[0].author, author);
 });
 
+test("a synthetic inter-Stream root never binds to ambiguous, inferred or conflicting history", () => {
+  const origin = { kind: "interstream", requestId: "source-report" };
+  const input = {
+    provider: "codex", threadId: "thread-1", turnId: "turn-1",
+    clientUserMessageId: "mcp:source-report", prompt: "Same text", promptOrigin: origin,
+  };
+  const native = {
+    ...message("native", input.prompt), projectionAuthority: "canonical", clientUserMessageId: "",
+    turnUserSlot: "root",
+  };
+  const [legacy] = lifecycle.historicalMessagesForDisplay({
+    id: input.turnId, messages: [{ ...native, turnUserSlot: undefined }],
+  });
+  const cases = [
+    ["second root", [native, { ...native, itemId: "other-root" }]],
+    ["inferred slot", [legacy]],
+    ["ordinary steer", [{ ...native, turnUserSlot: "steer" }]],
+    ["client alias", [{ ...native, clientUserMessageId: "different-client" }]],
+    ["submission alias", [{ ...native, submissionId: "different-submission" }]],
+    ["different Thread", [{ ...native, threadId: "thread-other" }]],
+  ];
+  for (const [description, entries] of cases) {
+    const merged = lifecycle.mergeLiveUserMessages(entries, input);
+    assert.equal(merged.length, entries.length + 1, description);
+    for (const entry of entries) {
+      assert.equal(merged.find(item => item.itemId === entry.itemId).origin, undefined, description);
+    }
+    assert.equal(merged.at(-1).clientUserMessageId, input.clientUserMessageId, description);
+  }
+  const real = lifecycle.mergeLiveUserMessages([native], {
+    ...input,
+    userMessages: [{ itemId: "live-native", text: input.prompt, clientUserMessageId: input.clientUserMessageId, origin }],
+  });
+  assert.equal(real.length, 2);
+  assert.equal(real[0].origin, undefined);
+});
+
 test("inter-Stream rollout aliases the receipt without replacing the root user", () => {
   const origin = {
     kind: "interstream",

@@ -1166,7 +1166,7 @@ test("desktop task history uses durable origin before cleaning interstream messa
     answer: "Готово",
     completed: true,
     messages: [
-      { itemId: "legacy-user", role: "user", origin, text: input },
+      { itemId: "legacy-user", role: "user", origin, text: input, turnUserSlot: "root", submissionId: "root-submission" },
       { itemId: "legacy-agent", role: "agent", text: "Готово" },
     ],
   }];
@@ -1177,6 +1177,8 @@ test("desktop task history uses durable origin before cleaning interstream messa
   assert.equal(result.items[0].promptAuthor, "Agent HUB - Release Manager (Codex)");
   assert.equal(result.items[0].messages[0].text, "Проверь доставку.");
   assert.equal(result.items[0].messages[0].author, "Agent HUB - Release Manager (Codex)");
+  assert.equal(result.items[0].messages[0].turnUserSlot, "root");
+  assert.equal(result.items[0].messages[0].submissionId, "root-submission");
 });
 
 test("desktop task history attributes a prompt-only interstream turn", async () => {
