@@ -1457,12 +1457,17 @@ async function checkActivityRailTrace(t, protocol) {
   source.activityUnknown = true;
   await activeAgain;
   assert.equal(await card("stream").count(), 1);
+  const reason = protocol === 3 ? "automatic-post-turn" : "automatic-post-turn-rotation";
+  const label = protocol === 3 ? "Ожидание свёртки контекста" : "Ожидание ротации потока";
   const preparing = waitForRecord(++version);
-  Object.assign(source, { running: false, activityUnknown: false,
-    maintenance: { reason: "automatic-post-turn-rotation", phase: "preparing" } });
+  Object.assign(source, { running: false, activityUnknown: false, maintenance: { reason, phase: "preparing" } });
   await preparing;
-  assert.match(await card("stream").getAttribute("title"), /Ожидание ротации/u);
-  assert.equal(await card("stream").getByText("Ожидание ротации потока", { exact: true }).isVisible(), true);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok((await card("stream").getAttribute("title")).includes(label));
+    assert.ok((await card("stream").getAttribute("aria-label")).includes(label));
+    assert.equal((await card("stream").textContent()).includes(label), false);
+  }
   assert.equal(await card("stream").getAttribute("data-running"), null);
   const settled = waitForRecord(++version);
   source.maintenance = null;
@@ -1481,7 +1486,7 @@ async function checkActivityRailTrace(t, protocol) {
     ["rail-7", "active", "active", false, false, false, false, false],
     ["rail-8", "active", "recent", false, false, false, false, false],
   ]);
-  assert.equal(records.at(-2).maintenanceReason, "automatic-post-turn-rotation");
+  assert.equal(records.at(-2).maintenanceReason, reason);
   assert.equal(records.at(-2).maintenancePhase, "preparing");
   assert.equal(records[1].compactionTurnId, "compact-1");
   for (const record of records) {

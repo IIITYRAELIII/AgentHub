@@ -521,17 +521,6 @@ html[data-view="chat"][data-surface][data-theme] {
   align-items: center;
 }
 
-.activity-stream-item .activity-maintenance-label {
-  display: block;
-  white-space: normal;
-  font-size: 0.72rem;
-  line-height: 1.15;
-}
-
-.activity-stream-item:has(.activity-maintenance-label) {
-  height: auto;
-}
-
 .activity-stream-list .provider-dot,
 .activity-stream-list .task-time {
   align-self: center;
