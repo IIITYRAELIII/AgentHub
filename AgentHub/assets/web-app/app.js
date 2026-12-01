@@ -8275,13 +8275,24 @@ function turnHistoryPlan(owner, exchangeUsers) {
     }
     items.push(item);
   }
-  for (const group of groups) {
-    if (String(group.reasoning ?? "").trim()) place({ group }, group.exchangeAfterUser);
-    for (const activity of group.activities ?? []) place({ activity }, activity.exchangeAfterUser);
+  const entries = groups.length ? groups.flatMap(group => [
+    ...(String(group.reasoning ?? "").trim() ? [{ group }] : []),
+    ...(group.activities ?? []).map(activity => ({ activity })),
+  ]) : (owner.activities ?? []).map(activity => ({ activity }));
+  const positioned = new Map();
+  for (const [slot, entry] of entries.entries()) {
+    const position = (entry.group ?? entry.activity).nativeOrder;
+    if (!position?.sequence || !Number.isSafeInteger(position.index)) continue;
+    if (!positioned.has(position.sequence)) positioned.set(position.sequence, []);
+    positioned.get(position.sequence).push({ slot, entry, index: position.index });
   }
-  if (!groups.length) {
-    for (const activity of owner.activities ?? []) place({ activity }, activity.exchangeAfterUser);
+  // Late text may materialize an earlier item. Reorder only comparable native
+  // entries, leaving legacy entries and other observation sequences in place.
+  for (const sequence of positioned.values()) {
+    const ordered = sequence.toSorted((a, b) => a.index - b.index);
+    for (const [index, { slot }] of sequence.entries()) entries[slot] = ordered[index].entry;
   }
+  for (const entry of entries) place(entry, (entry.group ?? entry.activity).exchangeAfterUser);
   while (placedSteers < steers.length) items.push({ user: steers[placedSteers++] });
   return { items, groups };
 }
@@ -8293,7 +8304,8 @@ function turnHistoryEntries(history, owner, { readOnly = false, task = currentTa
     if (group) return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId },
       traceOutputNodes(group, owner));
     const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
-    return el("section", { "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
+    return el("section", { class: "turn-history-user",
+      "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
   });
   return omission ? [omission, ...nodes] : nodes;
 }

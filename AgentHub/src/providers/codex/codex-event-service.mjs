@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import {
   codexTerminalTraceInput,
@@ -24,7 +25,7 @@ import {
 
 const MAX_EXCHANGE_OCCURRENCES = 5000;
 
-function projectAgentTraceItem(dependencies, run, item, sourceItemId, exchangeAfterUser) {
+function projectAgentTraceItem(dependencies, run, item, sourceItemId, exchangePosition) {
   const phase = String(item?.phase ?? "");
   if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return;
   const block = {
@@ -33,8 +34,8 @@ function projectAgentTraceItem(dependencies, run, item, sourceItemId, exchangeAf
     kind: "commentary",
     phase,
     text: codexAgentMessageSourceText(item),
+    ...exchangePosition,
   };
-  if (exchangeAfterUser) block.exchangeAfterUser = exchangeAfterUser;
   if (item.responseAnnotationTarget) block.responseAnnotationTarget = item.responseAnnotationTarget;
   dependencies.upsertReasoningBlock(run, block);
 }
@@ -119,6 +120,7 @@ export class CodexEventService {
       // Replay can bridge unobserved users. Keep established item bindings,
       // but require new wire evidence for the next first occurrence.
       order.latestUser = null;
+      order.sequence = null;
     }
     const itemEvent = method === "item/started" || method === "item/completed";
     const user = itemEvent && params.item?.type === "userMessage";
@@ -131,7 +133,8 @@ export class CodexEventService {
     }
     if (params.agentHubHydrationReplay === true && !message.agentHubLiveDelta) return undefined;
     if (!sameOrder) {
-      order = { turnId, threadId: params.threadId, users: new Map(), items: new Map(), latestUser: null };
+      order = { turnId, threadId: params.threadId, users: new Map(), items: new Map(),
+        latestUser: null, sequence: null };
       this.#exchangeOrder.set(run, order);
     }
     if (user) {
@@ -153,9 +156,18 @@ export class CodexEventService {
     // occurrence whose predecessor was unavailable at the time.
     if (!order.items.has(id) && order.items.size < MAX_EXCHANGE_OCCURRENCES) {
       const earlierItem = run.responseItems?.some(item => item.id === id && item.turnId === turnId)
-        || run.activities?.some(item => item.id === `item:${id}`);
+        || run.activities?.some(item => item.id === `item:${id}`)
+        || run.activityGroups?.some(group => group.sourceItemId === id);
       const predecessor = method === "item/completed" || earlierItem ? undefined : order.latestUser?.target;
-      order.items.set(id, predecessor);
+      if (predecessor) {
+        order.sequence ??= randomUUID();
+        order.items.set(id, {
+          exchangeAfterUser: predecessor,
+          nativeOrder: { sequence: order.sequence, index: order.items.size },
+        });
+      } else {
+        order.items.set(id, undefined);
+      }
     }
     return order.items.get(id);
   }
@@ -210,7 +222,7 @@ export class CodexEventService {
       // A late task_started from a stopped turn cannot adopt a new unbound
       // input by Thread alone. The new RPC receipt/exact command readback can.
     }
-    const exchangeAfterUser = run ? this.#observeExchangeOrder(run, message, eventTurnId) : undefined;
+    const exchangePosition = run ? this.#observeExchangeOrder(run, message, eventTurnId) : undefined;
     if (message.agentHubOccurrenceOnly) return;
     const terminalTrace = method === "turn/completed" && d.commandTrace && run?.status === "running"
       ? codexTerminalTraceInput(run, eventTurnId, "codex-terminal-event-received")
@@ -375,7 +387,7 @@ export class CodexEventService {
         delta,
         hydrationReplay: params.agentHubHydrationReplay === true,
       });
-      projectAgentTraceItem(d, run, item, params.itemId ?? "", exchangeAfterUser);
+      projectAgentTraceItem(d, run, item, params.itemId ?? "", exchangePosition);
       if (delta && params.agentHubHydrationReplay !== true) {
         const reasoning = ["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""));
         markProviderTurnContent(run, {
@@ -389,7 +401,7 @@ export class CodexEventService {
     }
     if ((method === "item/reasoning/summaryTextDelta" || method === "item/plan/delta") && run) {
       d.appendReasoning(run, params.delta);
-      d.upsertReasoningBlock(run, { id: params.itemId, delta: params.delta, exchangeAfterUser });
+      d.upsertReasoningBlock(run, { id: params.itemId, delta: params.delta, ...exchangePosition });
       if (params.delta && params.agentHubHydrationReplay !== true) {
         markProviderTurnContent(run, { turnId: eventTurnId, kind: "reasoning" });
       }
@@ -419,11 +431,11 @@ export class CodexEventService {
       }
       if (run) {
         const item = startCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangeAfterUser);
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangePosition);
         d.startLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, false));
         const activity = d.itemActivity(params.item, false);
-        if (activity) d.appendActivity(run, exchangeAfterUser ? { ...activity, exchangeAfterUser } : activity);
+        if (activity) d.appendActivity(run, { ...activity, ...exchangePosition });
       }
     }
     if (method === "item/completed") {
@@ -439,11 +451,11 @@ export class CodexEventService {
       }
       if (run) {
         const item = completeCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangeAfterUser);
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangePosition);
         d.completeLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, true));
         const activity = d.itemActivity(params.item, true);
-        if (activity) d.appendActivity(run, exchangeAfterUser ? { ...activity, exchangeAfterUser } : activity);
+        if (activity) d.appendActivity(run, { ...activity, ...exchangePosition });
         if (params.item?.type === "mcpToolCall") {
           const call = {
             id: String(params.item.id ?? "").trim(),

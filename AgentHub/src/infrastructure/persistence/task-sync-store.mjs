@@ -7,7 +7,7 @@ import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
-import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
+import { normalizedNativeTraceOrder, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
@@ -110,6 +110,8 @@ function cleanActivities(activities) {
       ...(activity?.time ? { time: cleanText(activity.time, 80) } : {}),
       ...(normalizedResponseAnnotationTarget(activity?.exchangeAfterUser)
         ? { exchangeAfterUser: normalizedResponseAnnotationTarget(activity.exchangeAfterUser) } : {}),
+      ...(normalizedNativeTraceOrder(activity?.nativeOrder)
+        ? { nativeOrder: normalizedNativeTraceOrder(activity.nativeOrder) } : {}),
     }))
     .filter((activity) => activity.id || activity.label);
 }
@@ -125,6 +127,7 @@ function cleanActivityGroups(groups) {
         ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
       ...(Object.hasOwn(group ?? {}, "exchangeAfterUser")
         ? { exchangeAfterUser: normalizedResponseAnnotationTarget(group.exchangeAfterUser) } : {}),
+      ...(normalizedNativeTraceOrder(group?.nativeOrder) ? { nativeOrder: normalizedNativeTraceOrder(group.nativeOrder) } : {}),
       ...(normalizedResponseAnnotationItemId(group?.sourceItemId) ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
       reasoning,
       activities,
