@@ -1313,6 +1313,49 @@ test("desktopTaskSnapshot does not resurrect a catalog run after its final answe
   assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
 });
 
+test("cached catalog activity cannot outlive its exact SQLite terminal after a later answer", async (t) => {
+  const { ProviderTurnTerminalStore } = await import("../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs");
+  const { TaskReadStateStore } = await import("../../../src/infrastructure/persistence/task-read-state-store.mjs");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-catalog-old-turn-"));
+  const terminals = new ProviderTurnTerminalStore({ dataDir });
+  const store = new TaskReadStateStore({ dataDir });
+  t.after(async () => { await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "old-turn" };
+  await terminals.commit({ ...identity, status: "completed" });
+  await store.initialize();
+  const { entry, state, run, desktopSnapshot, desktopTaskSnapshot } = fixture({
+    run: null,
+    createFactory: (snapshot, state) => createDesktopReadComposition({
+      snapshot, history: {}, readModel: {
+        readStateStore: store, trustedDeviceUserId: () => "owner", lastTaskMessage: () => state.lastMessage,
+      },
+    }),
+  });
+  state.lastMessage.turnId = "later-answer";
+  Object.assign(entry, { ...identity, running: true, activityUnknown: true });
+  const projected = (await desktopSnapshot()).tasks[0];
+  assert.equal(projected.run, null);
+  assert.equal(projected.activityUnknown, false);
+  assert.equal(projected.latestFinal.turnId, "later-answer");
+  for (const running of [true, false]) {
+    entry.running = running;
+    const task = desktopTaskSnapshot(entry);
+    assert.deepEqual([task.run, task.running, task.activityUnknown], [null, false, false]);
+    assert.equal(task.lastAnswerTurnId, "later-answer");
+  }
+  entry.turnId = "new-turn";
+  entry.running = true;
+  entry.activityUnknown = false;
+  assert.equal(desktopTaskSnapshot(entry).run.turnId, "new-turn");
+  entry.turnId = identity.turnId;
+  entry.threadId = "other-thread";
+  entry.activityUnknown = true;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+  entry.threadId = identity.threadId;
+  state.run = run;
+  assert.equal(desktopTaskSnapshot(entry).run.turnId, run.turnId);
+});
+
 test("selected snapshot reports its bounded run source and visibility gate", async () => {
   const { desktopSnapshot, state, entry } = fixture();
   const originalRun = state.run;

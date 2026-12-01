@@ -219,8 +219,6 @@ export function createDesktopSnapshotFactory({
     if (!provider || !threadId) return null;
     const turnId = String(entry.turnId ?? "").trim();
     if (provider.toLowerCase() === "codex" && !turnId) return null;
-    const lastAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
-    if (turnId && turnId === lastAnswerTurnId) return null;
     const lastActivityAtMs = Number(entry.lastActivityAtMs);
     const startedAtMs = Date.parse(String(entry.startedAt ?? ""));
     const lastAnswerAtMs = Date.parse(String(lastMessage?.updatedAt ?? ""));
@@ -654,14 +652,18 @@ export function createDesktopSnapshotFactory({
     // is registered. A matching terminal run remains authoritative and is not
     // converted back into an active one.
     const lastMessage = tasks.savedLastMessage(task);
-    const run = boundRun ?? catalogActiveRun(entry, lastMessage);
+    const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
+    const catalogTurnId = String(entry.turnId ?? "").trim();
+    const catalogTurnFinished = Boolean(catalogTurnId && (
+      catalogTurnId === savedAnswerTurnId
+      || (!boundRun && (entry.running || entry.activityUnknown)
+        && readState?.hasTerminalTurn?.({ provider: task.provider, threadId: task.threadId, turnId: catalogTurnId }))
+    ));
+    const run = boundRun ?? (catalogTurnFinished ? null : catalogActiveRun(entry, lastMessage));
     const context = desktopContextSnapshot(entry.threadId, run?.turnId, entry.contextUsage);
     const internalMaintenanceObserver = isInternalMaintenanceObserver(run, context);
     const runActive = taskRunIsActive(run);
     const runTurnId = String(run?.turnId ?? "").trim();
-    const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
-    const catalogTurnFinished = Boolean(savedAnswerTurnId
-      && savedAnswerTurnId === String(entry.turnId ?? "").trim());
     const savedCompletionMatchesRun = Boolean(
       runActive
       && runTurnId
