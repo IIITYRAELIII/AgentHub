@@ -4269,11 +4269,9 @@ function renderStreamStatusCard(task, title, presentation) {
           "data-task-started-at": presentation.running && task?.startedAt ? task.startedAt : null,
         }),
       ]),
-      window.AgentHubStreamTabs.maintenanceStatusLabel(task)
-        ? el("span", { class: "activity-maintenance-label", text: window.AgentHubStreamTabs.maintenanceStatusLabel(task) }) : null,
       el("span", { class: "stream-tab-meta" }, [
         task?.activityUnknown
-          ? el("span", { class: "task-runtime", text: presentation.statusLabel }) : null,
+          ? el("span", { class: "task-runtime", text: "Состояние уточняется" }) : null,
         el("span", { class: "task-agent", text: presentation.agentLabel }),
         task?.modelLabel
           ? el("span", {
