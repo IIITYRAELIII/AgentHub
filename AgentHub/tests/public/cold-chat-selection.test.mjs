@@ -334,3 +334,94 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
       }
     });
 }
+
+test("opening and reloading a Stream URL paints its local page before the ordered selection reply",
+  { timeout: 30000 }, async () => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const selections = [];
+    const reads = [];
+    const pageHistory = {
+      provider: "codex", streamId: "stream-b", threadId: "thread-b",
+      start: 20, end: 50, total: 50, nextBefore: 20, version: "direct-route-latest",
+      items: Array.from({ length: 30 }, (_, index) => ({
+        id: "route-turn-" + index, status: "completed",
+        prompt: "Route question " + index, answer: "Route answer " + index,
+      })),
+    };
+    try {
+      const errors = await openFixture(page, {
+        surface: "web", initialHash: "#/chat/stream/stream-b",
+        holdRecoveryAuthority: true, expectedTaskId: null,
+      });
+      await page.route(url => url.pathname === "/api/control", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (params?.streamId !== "stream-b") return route.fallback();
+        if (action === "open-task" || action === "select-task") {
+          const reply = Promise.withResolvers();
+          selections.push({ action, params, reply });
+          await reply.promise;
+          await route.fulfill({ json: { ok: true, result: action === "open-task"
+            ? { history: pageHistory, snapshotDeferred: true } : { snapshotDeferred: true } } }).catch(() => {});
+        } else if (action === "task-history" && params.coldHistory === true) {
+          reads.push(params);
+          await route.fulfill({ json: { ok: true, result: pageHistory } });
+        } else if (action === "task-history") {
+          await route.fulfill({ json: { ok: true, result: { ...pageHistory, notModified: true, items: [] } } });
+        } else {
+          await route.fallback();
+        }
+      });
+
+      for (let visit = 0; visit < 2; visit += 1) {
+        if (visit) await page.reload({ waitUntil: "load" });
+        await page.waitForFunction(() => {
+          window.__releaseComposerRecoveryAuthority?.();
+          return window.AgentHub?.composerRecoveryDiagnostics()?.restored === true;
+        });
+        await page.waitForFunction(() => document.querySelectorAll("[data-chat-log] [data-item-id]").length === 40,
+          null, { timeout: 5000 });
+        const pane = page.locator("[data-chat-pane]");
+        assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-b");
+        assert.ok(await pane.getByText("Route answer 29", { exact: true }).isVisible());
+        assert.equal(selections.length, visit + 1);
+        assert.equal(reads.length, visit + 1);
+        assert.equal(selections[visit].action, "select-task");
+        assert.equal(selections[visit].params.deferSnapshot, true);
+        assert.ok(reads[visit].clientTraceId);
+        assert.equal(reads[visit].clientTraceId, selections[visit].params.clientTraceId);
+        const selectionResponse = page.waitForResponse(response => response.request().postDataJSON()?.action === "select-task");
+        selections[visit].reply.resolve();
+        await selectionResponse;
+      }
+      assert.deepEqual(errors, []);
+    } finally {
+      for (const { reply } of selections) reply.resolve();
+      await browser.close();
+    }
+  });
+
+
+test("a short live projection cannot shrink the first history window", { timeout: 15000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  try {
+    const errors = await openFixture(page, { surface: "web" });
+    const counts = await page.evaluate(() => {
+      const messages = Array.from({ length: 48 }, (_, index) => ({
+        id: "history-" + index, itemId: "history-" + index, role: "agent", text: "History answer " + index,
+      }));
+      const log = document.querySelector("[data-chat-log]");
+      const count = () => log.querySelectorAll("[data-item-id]").length;
+      window.AgentHub.setMessages("stream-a", []);
+      window.AgentHub.setMessagesPreservingScroll("stream-a", messages.slice(6, 11));
+      const first = count();
+      window.AgentHub.setMessagesPreservingScroll("stream-a", messages.slice(3, 11));
+      const extended = count();
+      window.AgentHub.setMessagesPreservingScroll("stream-a", messages);
+      return { first, extended, latest: count(), newest: Array.from(log.querySelectorAll("[data-item-id]")).at(-1)?.dataset.itemId };
+    });
+    assert.deepEqual(counts, { first: 5, extended: 8, latest: 40, newest: "history-47" });
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

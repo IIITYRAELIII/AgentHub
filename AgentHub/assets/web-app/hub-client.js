@@ -3874,7 +3874,7 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-agentHub.on("task:select", ({ id, selectionStarted }) => {
+function selectChatTask({ id, selectionStarted }) {
   const identity = taskIdentity(id);
   if (!identity) {
     const draft = emptyStreamModels(lastSnapshot ?? {}, id).find((task) => task.id === id);
@@ -3988,7 +3988,9 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
     if (pendingSelectionId === id) pendingSelectionId = "";
   });
   return selectionTail;
-});
+}
+
+agentHub.on("task:select", selectChatTask);
 
 async function settleOpenedTaskHistory(id, identity, { preserveScroll = false } = {}) {
   await enqueueTaskHistoryLoad(id, identity, {
@@ -6473,6 +6475,12 @@ async function openRoute() {
     const streamId = parts[2];
     const task = snapshotTask(lastSnapshot, streamId);
     if (task) {
+      // The initial Stream route has the same current binding as a tab click.
+      // Let its canonical page paint while the ordered selection is pending.
+      const saved = agentHub.savedChatPosition?.(streamId);
+      if (initialRouteOpening && (!saved || saved.pinned)) {
+        return Boolean(await selectChatTask({ id: streamId }));
+      }
       const identity = {
         provider: task.provider,
         threadId: task.threadId,
