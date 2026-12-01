@@ -16,6 +16,8 @@ const NUMBERS = new Set(["count", "longTaskCount", "maxLongTaskMs", "totalLongTa
 const FAILURE_KINDS = new Set(["aborted", "timeout", "error", "hidden", "superseded"]);
 const READ_IDS = new Set(["streamId", "threadId", "turnId", "instanceId", "releaseId", "documentId"]);
 const READ_FLAGS = new Set(["viewport", "tabReady", "cardReady", "tabPresent", "cardPresent"]);
+const RAIL_FLAGS = new Set(["snapshotRunning", "snapshotUnknown", "snapshotUnread", "running",
+  "preparing", "activityUnknown", "unread", "openQuestion", "compacting"]);
 const READ_HTTP_DURATIONS = new Set(["sessionWaitMs", "fetchToRequestMs", "requestToHeadersMs"]);
 
 // Client diagnostics are measurements, never command or lifecycle authority.
@@ -58,6 +60,16 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if (key === "terminalRevision" && Number.isSafeInteger(value) && value > 0) metadata[key] = value;
         if (READ_FLAGS.has(key) && typeof value === "boolean") metadata[key] = value;
         if (key === "codeMarker" && typeof value === "string" && TOKEN.test(value)) metadata[key] = value;
+      }
+      if (action === "activity-rail-card") {
+        if (key === "compactionTurnId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
+        if (RAIL_FLAGS.has(key) && typeof value === "boolean") metadata[key] = value;
+        if (key === "section" && ["active", "recent"].includes(value)) metadata[key] = value;
+        if (key === "previousSection" && ["active", "recent", "absent"].includes(value)) metadata[key] = value;
+        if (key === "rotation" && ["", "manual-rotation", "automatic-rotation"].includes(value)) metadata[key] = value;
+        if (key === "maintenanceReason" && ["automatic-post-turn", "automatic-post-turn-rotation",
+          "manual-compaction", "automatic-rotation", "manual-rotation"].includes(value)) metadata[key] = value;
+        if (key === "maintenancePhase" && ["preparing", "starting", "running", "measuring"].includes(value)) metadata[key] = value;
       }
       if (action === "read-marker-http") {
         if (READ_HTTP_DURATIONS.has(key) && Number.isFinite(value) && value >= 0 && value <= duration) {

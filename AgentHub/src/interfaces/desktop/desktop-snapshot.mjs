@@ -219,8 +219,6 @@ export function createDesktopSnapshotFactory({
     if (!provider || !threadId) return null;
     const turnId = String(entry.turnId ?? "").trim();
     if (provider.toLowerCase() === "codex" && !turnId) return null;
-    const lastAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
-    if (turnId && turnId === lastAnswerTurnId) return null;
     const lastActivityAtMs = Number(entry.lastActivityAtMs);
     const startedAtMs = Date.parse(String(entry.startedAt ?? ""));
     const lastAnswerAtMs = Date.parse(String(lastMessage?.updatedAt ?? ""));
@@ -634,6 +632,7 @@ export function createDesktopSnapshotFactory({
 
   function desktopTaskSnapshot(entry, {
     accountId = "", compactSnapshot = false, computeUnread = true, onProjection = null,
+    catalogTerminalReads = null,
   } = {}) {
     const displayTitle = taskDisplayTitle(entry);
     const task = {
@@ -654,12 +653,20 @@ export function createDesktopSnapshotFactory({
     // is registered. A matching terminal run remains authoritative and is not
     // converted back into an active one.
     const lastMessage = tasks.savedLastMessage(task);
-    const run = boundRun ?? catalogActiveRun(entry, lastMessage);
+    const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
+    const catalogTurnId = String(entry.turnId ?? "").trim();
+    let catalogTurnFinished = Boolean(catalogTurnId && catalogTurnId === savedAnswerTurnId);
+    if (!catalogTurnFinished && catalogTurnId && !boundRun
+      && (entry.running || entry.activityUnknown) && readState?.hasTerminalTurn) {
+      const identity = { provider: task.provider, threadId: task.threadId, turnId: catalogTurnId };
+      catalogTurnFinished = Boolean(readState.hasTerminalTurn(identity));
+      catalogTerminalReads?.push({ identity, finished: catalogTurnFinished });
+    }
+    const run = boundRun ?? (catalogTurnFinished ? null : catalogActiveRun(entry, lastMessage));
     const context = desktopContextSnapshot(entry.threadId, run?.turnId, entry.contextUsage);
     const internalMaintenanceObserver = isInternalMaintenanceObserver(run, context);
     const runActive = taskRunIsActive(run);
     const runTurnId = String(run?.turnId ?? "").trim();
-    const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
     const savedCompletionMatchesRun = Boolean(
       runActive
       && runTurnId
@@ -715,7 +722,7 @@ export function createDesktopSnapshotFactory({
       model: visibleRun?.model ?? entry.model ?? null,
       selected,
       running: Boolean(visibleRun) && visibleRun.activityUnknown !== true,
-      activityUnknown: visibleRun ? visibleRun.activityUnknown === true : entry.activityUnknown === true,
+      activityUnknown: visibleRun ? visibleRun.activityUnknown === true : entry.activityUnknown === true && !catalogTurnFinished,
       executionOwner: visibleRun?.executionOwner ?? entry.executionOwner ?? null,
       runtime: visibleRun?.appServer ?? (entry.executionOwner
         ? tasks.executionRuntimeLabel(entry.executionOwner)
@@ -832,6 +839,9 @@ export function createDesktopSnapshotFactory({
       && cached.revision === beforeRevision
       && cached.receiptRequestKey === receiptRequestKey
       && collectionVersionsMatch(cached.collectionVersions)
+      // A terminal without an answer can change the catalog fallback alone.
+      && cached.catalogTerminalReads.every(({ identity, finished }) =>
+        Boolean(readState.hasTerminalTurn(identity)) === finished)
     ) {
       return finishTiming({ notModified: true, version: knownVersion }, true);
     }
@@ -857,9 +867,10 @@ export function createDesktopSnapshotFactory({
         running: false,
       }]);
     }
+    const catalogTerminalReads = [];
     const taskSnapshots = entries.map((entry) => {
       const task = desktopTaskSnapshot(entry, {
-        accountId, compactSnapshot, computeUnread: !projectTask,
+        accountId, compactSnapshot, computeUnread: !projectTask, catalogTerminalReads,
         onProjection: (diagnostic) => { snapshotTiming.selectedProjection = diagnostic; },
       });
       return projectTask ? projectTask(task) : task;
@@ -1086,7 +1097,7 @@ export function createDesktopSnapshotFactory({
     const afterRevision = await sourceRevision(revisionParams);
     snapshotTiming.revisionAfterMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     if (beforeRevision !== null && beforeRevision === afterRevision) {
-      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey });
+      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey, catalogTerminalReads });
     } else {
       versionCache.delete(cacheKey);
     }

@@ -1293,6 +1293,7 @@ test("desktopTaskSnapshot does not expose a retained completed run as active", (
 test("desktopTaskSnapshot does not resurrect a catalog run after its final answer", () => {
   const { desktopTaskSnapshot, entry, state } = fixture({ run: null });
   entry.turnId = "turn-1";
+  entry.activityUnknown = true;
   state.lastMessage = {
     text: "Финальный ответ",
     updatedAt: "2026-07-30T10:01:30.000Z",
@@ -1303,6 +1304,80 @@ test("desktopTaskSnapshot does not resurrect a catalog run after its final answe
 
   assert.equal(snapshot.running, false);
   assert.equal(snapshot.run, null);
+  assert.equal(snapshot.activityUnknown, false);
+  entry.running = false;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, false);
+  entry.turnId = "another-turn";
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+  entry.turnId = null;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+});
+
+test("cached catalog activity cannot outlive its exact SQLite terminal after a later answer", async (t) => {
+  const { ProviderTurnTerminalStore } = await import("../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs");
+  const { TaskReadStateStore } = await import("../../../src/infrastructure/persistence/task-read-state-store.mjs");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-catalog-old-turn-"));
+  const terminals = new ProviderTurnTerminalStore({ dataDir });
+  const store = new TaskReadStateStore({ dataDir });
+  t.after(async () => { await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "old-turn" };
+  await terminals.commit({ ...identity, status: "completed" });
+  await store.initialize();
+  const { entry, state, run, desktopSnapshot, desktopTaskSnapshot } = fixture({
+    run: null,
+    createFactory: (snapshot, state) => createDesktopReadComposition({
+      snapshot, history: {}, readModel: {
+        readStateStore: store, trustedDeviceUserId: () => "owner", lastTaskMessage: () => state.lastMessage,
+      },
+    }),
+  });
+  state.lastMessage.turnId = "later-answer";
+  Object.assign(entry, { ...identity, running: true, activityUnknown: true });
+  const projected = (await desktopSnapshot()).tasks[0];
+  assert.equal(projected.run, null);
+  assert.equal(projected.activityUnknown, false);
+  assert.equal(projected.latestFinal.turnId, "later-answer");
+  entry.turnId = "pending-terminal";
+  const polls = [];
+  for (const snapshotProtocol of [3, 4]) {
+    const options = { snapshotProtocol, compactSnapshot: true };
+    const initial = await desktopSnapshot(options);
+    const task = initial.tasks?.[0] ?? initial.collectionDeltas.conversations.reset[0];
+    assert.equal(task.activityUnknown, true);
+    const request = { ...options, knownVersion: initial.version };
+    for (const [name, delta] of Object.entries(initial.collectionDeltas ?? {})) {
+      request[name + "Version"] = delta.version;
+    }
+    assert.equal((await desktopSnapshot(request)).snapshotTiming.cacheHit, true);
+    polls.push({ request, task });
+  }
+  await terminals.commit({ ...identity, turnId: entry.turnId, status: "aborted" });
+  for (const { request, task } of polls) {
+    const next = await desktopSnapshot(request);
+    const updated = next.tasks?.[0] ?? next.collectionDeltas.conversations.upserts[0];
+    assert.equal(updated.activityUnknown, false);
+    assert.equal(updated.run, null);
+    assert.equal(updated.unread, task.unread);
+    assert.deepEqual(updated.readyAnswers, task.readyAnswers);
+  }
+  entry.turnId = identity.turnId;
+  for (const running of [true, false]) {
+    entry.running = running;
+    const task = desktopTaskSnapshot(entry);
+    assert.deepEqual([task.run, task.running, task.activityUnknown], [null, false, false]);
+    assert.equal(task.lastAnswerTurnId, "later-answer");
+  }
+  entry.turnId = "new-turn";
+  entry.running = true;
+  entry.activityUnknown = false;
+  assert.equal(desktopTaskSnapshot(entry).run.turnId, "new-turn");
+  entry.turnId = identity.turnId;
+  entry.threadId = "other-thread";
+  entry.activityUnknown = true;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+  entry.threadId = identity.threadId;
+  state.run = run;
+  assert.equal(desktopTaskSnapshot(entry).run.turnId, run.turnId);
 });
 
 test("selected snapshot reports its bounded run source and visibility gate", async () => {

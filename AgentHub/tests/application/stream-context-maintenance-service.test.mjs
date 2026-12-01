@@ -284,6 +284,24 @@ test("hung post-turn rollout read releases maintenance and wakes the original qu
   state.registry.end(otherReservation);
 });
 
+test("post-turn rotation measures after idle and can be cancelled before rotation", async t => {
+  const state = fixture({ observedCompaction: true, observedAfterPercent: null, beforePercent: 10 });
+  t.after(() => state.tracker.dispose());
+  const measuring = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  state.service.waitForContextUpdate = () => { measuring.resolve(); return result.promise; };
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  const operation = state.service.maintainAfterTurn(state.source);
+  await measuring.promise;
+  assert.equal(state.registry.entry(state.source).phase, "measuring");
+  assert.equal(state.service.cancelPreparing(state.source).accepted, true);
+  const replacement = state.registry.begin({ ...state.source, turnId: "next" }, "automatic-post-turn");
+  result.resolve(null);
+  assert.equal((await operation).cancelled, true);
+  assert.equal(state.registry.entry(state.source), replacement);
+  assert.equal(state.events.some(([name]) => name === "rotate"), false);
+});
+
 test("cancelling preparation wakes once and late idle read cannot start work or release a replacement", async () => {
   const state = fixture();
   state.deferredInputs.put({ id: "queued-cancel", streamId: state.source.streamId,

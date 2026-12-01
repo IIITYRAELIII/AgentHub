@@ -2467,7 +2467,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     preparing: activity.preparing === true,
     activityUnknown: unknown,
     status: running ? "running" : unknown ? "unknown" : unread ? "ready" : "idle",
-    statusLabel: running ? "Выполняется" : unknown ? "Состояние уточняется · поток занят"
+    statusLabel: running ? "Выполняется" : unknown ? "Состояние уточняется"
       : activity.preparing ? "Подготовка хода" : unread ? "Ответ готов" : "",
     lastActivity: task.orderingActivityAtMs
       ? new Date(task.orderingActivityAtMs).toISOString()
@@ -3027,6 +3027,13 @@ function traceSnapshotGate(snapshot, { decision, id = selectedTaskId, before = l
   }));
 }
 
+function materializeSnapshot(previous, response) {
+  const snapshot = window.AgentHubSnapshotTransport.materialize(previous, response);
+  const requestTraceId = commandTrace.objectId(response);
+  if (requestTraceId) commandTrace.associate(snapshot, requestTraceId);
+  return snapshot;
+}
+
 function applySnapshot(snapshot, { materialized = false } = {}) {
   if (snapshotResponseIsStale(snapshot)) {
     void refresh();
@@ -3039,9 +3046,7 @@ function applySnapshot(snapshot, { materialized = false } = {}) {
 
 function applySnapshotContent(snapshot, { materialized = false } = {}) {
   if (!snapshot) return;
-  const requestTraceId = commandTrace.objectId(snapshot);
-  if (!materialized) snapshot = window.AgentHubSnapshotTransport.materialize(lastSnapshot, snapshot);
-  if (requestTraceId) commandTrace.associate(snapshot, requestTraceId);
+  if (!materialized) snapshot = materializeSnapshot(lastSnapshot, snapshot);
   if (observeServerIdentity(snapshot)) return;
   const priorSnapshotForTrace = lastSnapshot;
   const acceptedQueuePaints = [];
@@ -3204,7 +3209,14 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       conversations: snapshot.tasks ?? [],
       deferredInputs: snapshot.deferredInputs ?? [],
     });
-    agentHub.setTasks(tasks);
+    agentHub.setTasks(tasks, {
+      sources: currentReadTasks,
+      models: new Map(tasks.map(model => [model.id, model])),
+      documentInstanceId,
+      serverReleaseId: boundedTraceIdentifier(serverIdentity(snapshot)?.releaseId),
+      snapshotVersion: boundedTraceIdentifier(snapshot.version),
+      requestTraceId: boundedTraceIdentifier(commandTrace.objectId(snapshot)),
+    });
     canonicalAcceptedEvidence(snapshot);
     for (const task of tasks.filter((candidate) => candidate.draftStream)) agentHub.setMessages(task.id, []);
     if (maintenanceChanged.has(effectiveSelectedId)) {
@@ -6868,7 +6880,7 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
     let snapshot = lastSnapshot;
     if (snapshotResult?.notModified !== true) {
       try {
-        snapshot = window.AgentHubSnapshotTransport.materialize(lastSnapshot, snapshotResult);
+        snapshot = materializeSnapshot(lastSnapshot, snapshotResult);
       } catch (error) {
         if (!window.AgentHubSnapshotTransport.isBaselineError(error)) throw error;
         snapshotResult = await control(
@@ -6884,7 +6896,7 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
         if (snapshotResult?.notModified === true) {
           throw new Error("Agent Hub returned notModified without a snapshot baseline");
         }
-        snapshot = window.AgentHubSnapshotTransport.materialize(null, snapshotResult);
+        snapshot = materializeSnapshot(null, snapshotResult);
       }
     }
     void refreshConnectionLatency();

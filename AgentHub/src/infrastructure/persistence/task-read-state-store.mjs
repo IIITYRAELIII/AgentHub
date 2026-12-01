@@ -1,4 +1,5 @@
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
+import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
 import { configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
@@ -93,6 +94,7 @@ export class TaskReadStateStore {
   #readyWithPending;
   #answerRecord;
   #terminalRevision;
+  #terminalStatus;
   #dataDir;
   #now;
   #revision = 0;
@@ -168,6 +170,13 @@ export class TaskReadStateStore {
     this.#terminalRevision ??= this.#database.prepare(`SELECT terminal_revision FROM provider_turn_terminals INDEXED BY terminal_current_revision
       WHERE provider=? AND thread_id=? AND turn_id=?`);
     return this.#terminalRevision.get(provider, threadId, turnId)?.terminal_revision > revision;
+  }
+
+  hasTerminalTurn({ provider, threadId, turnId }) {
+    if (!this.#terminalStatus && !this.#hasTerminalStore()) return false;
+    this.#terminalStatus ??= this.#database.prepare(`SELECT status FROM provider_turn_terminals
+      WHERE provider=? AND thread_id=? AND turn_id=?`);
+    return providerRunTerminalStatusSupported(this.#terminalStatus.get(provider, threadId, turnId)?.status);
   }
 
   committedAnswer({ provider, threadId, turnId }) {
@@ -363,5 +372,6 @@ export class TaskReadStateStore {
     this.#readyWithPending = null;
     this.#answerRecord = null;
     this.#terminalRevision = null;
+    this.#terminalStatus = null;
   }
 }

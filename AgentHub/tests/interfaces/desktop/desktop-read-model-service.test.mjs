@@ -146,11 +146,13 @@ test("Desktop read model terminal revision absorbs a late active snapshot", asyn
     provider: "codex",
     threadId: "thread-1",
     running: true,
+    activityUnknown: true,
     run: { turnId: "turn-1", clientUserMessageId: "client-1", progress: "late" },
   }] } });
   const [task] = (await service.snapshot()).tasks;
   assert.equal(task.running, false);
   assert.equal(task.run, null);
+  assert.equal(task.activityUnknown, false);
   assert.equal(task.latestFinal.revision, 2);
 });
 
