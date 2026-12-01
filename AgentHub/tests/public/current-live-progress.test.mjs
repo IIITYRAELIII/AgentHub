@@ -103,7 +103,7 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
   } finally { await browser.close(); }
 });
 
-test("historical reasoning opens while its separate action page is pending", { timeout: 30_000 }, async () => {
+test("one historical disclosure shows reasoning while its action page is pending", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1280, height: 844 } });
   const firstAttempt = Promise.withResolvers();
@@ -123,30 +123,31 @@ test("historical reasoning opens while its separate action page is pending", { t
       },
     });
     const article = page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="previous-turn"]');
-    const reasoning = article.locator("details.turn-trace");
-    const actions = article.locator("details.activity-feed");
-    await actions.locator(":scope > summary").waitFor();
+    const trace = article.locator("details.turn-trace");
+    const summary = trace.locator(":scope > summary");
+    await summary.waitFor();
+    assert.match(await summary.innerText(), /Рассуждения и действия|Выполненные действия/u);
+    assert.equal(await article.locator("summary").count(), 1);
     assert.equal(requests.length, 0);
-    await reasoning.locator(":scope > summary").click();
-    await reasoning.getByText("Reasoning from the common history").waitFor();
-    assert.equal(requests.length, 0);
-    await reasoning.locator(":scope > summary").click();
-    await actions.locator(":scope > summary").click();
-    await actions.getByText("..................", { exact: true }).waitFor();
-    await reasoning.locator(":scope > summary").click();
-    await reasoning.getByText("Reasoning from the common history").waitFor();
-    assert.equal(await actions.getByText("..................", { exact: true }).isVisible(), true);
+    await summary.click();
+    await trace.getByText("Reasoning from the common history").waitFor();
+    await trace.getByText("..................", { exact: true }).waitFor();
     firstAttempt.resolve("wrong-turn");
-    await actions.getByText("Сервер вернул другую страницу действий").waitFor();
-    assert.equal(await actions.getByText("MCP result").count(), 0);
-    await actions.getByRole("button", { name: "Повторить" }).click();
-    await actions.getByText("..................", { exact: true }).waitFor();
-    await actions.locator(":scope > summary").click();
-    await actions.locator(":scope > summary").click();
+    await trace.getByText("Сервер вернул другую страницу действий").waitFor();
+    assert.equal(await trace.getByText("MCP result").count(), 0);
+    await trace.getByRole("button", { name: "Повторить" }).click();
+    await trace.getByText("..................", { exact: true }).waitFor();
+    await summary.click();
+    assert.equal(await trace.getByText("..................", { exact: true }).isVisible(), false);
+    await summary.click();
+    await trace.getByText("..................", { exact: true }).waitFor();
     retryAttempt.resolve("previous-turn");
-    await actions.getByText("Requested detail").waitFor();
-    assert.equal(await actions.getByText("..................", { exact: true }).count(), 0);
-    assert.equal(await reasoning.getByText("Reasoning from the common history").isVisible(), true);
+    await trace.getByText("Requested detail").waitFor();
+    assert.equal(await trace.getByText("..................", { exact: true }).count(), 0);
+    assert.equal(await trace.getByText("Reasoning from the common history").isVisible(), true);
+    await summary.click();
+    await summary.click();
+    await trace.getByText("Requested detail").waitFor();
     assert.deepEqual(requests.map(({ provider, threadId, streamId, activityPage }) =>
       [provider, threadId, streamId, activityPage.turnId, activityPage.scope, activityPage.offset]),
     Array.from({ length: 2 }, () => ["codex", "thread-a", "stream-a", "previous-turn", "grouped", 0]));
