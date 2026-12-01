@@ -29,6 +29,7 @@ import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
   readCodexRolloutActivityInWorker,
+  readCodexTerminalRolloutInWorker,
   readCodexAdmissionActivityInWorker,
 } from "./codex-rollout-activity-worker-client.mjs";
 
@@ -721,6 +722,19 @@ function rememberPendingGeneratedImageCall(metadata, turnId, entry) {
 function pendingGeneratedImageCallOwner(metadata, callId) {
   const owner = callId ? metadata.pendingGeneratedImageCalls.get(callId) : null;
   return typeof owner === "string" ? owner : "";
+}
+
+function pendingGeneratedImageOwners(calls) {
+  const turnIds = new Set();
+  let ambiguous = false;
+  for (const [, owner] of calls ?? []) {
+    if (typeof owner === "string") turnIds.add(owner);
+    else if (owner?.state === AMBIGUOUS_GENERATED_IMAGE_CALL_OWNER.state) ambiguous = true;
+  }
+  return {
+    ...(turnIds.size ? { pendingGeneratedImageTurnIds: [...turnIds] } : {}),
+    ...(ambiguous ? { ambiguousGeneratedImageOwner: true } : {}),
+  };
 }
 
 function consumePendingGeneratedImageCall(metadata, callId, turnId) {
@@ -1416,6 +1430,7 @@ export function parseCodexRolloutActivity(text, options = {}) {
       : {}),
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
     userMessages: Object.fromEntries(metadata.userMessages),
+    ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.generatedImageSources.size
       ? { generatedImageSources: Object.fromEntries(metadata.generatedImageSources) }
       : {}),
@@ -1569,6 +1584,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
         : {}),
       userMessages: Object.fromEntries(cached?.userMessages ?? []),
       generatedImageSources: Object.fromEntries(cached?.generatedImageSources ?? []),
+      ...pendingGeneratedImageOwners(cached?.pendingGeneratedImageCalls),
       ...(cached?.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
@@ -1620,6 +1636,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
       ),
       userMessages: Object.fromEntries(cached.userMessages ?? []),
       generatedImageSources: Object.fromEntries(cached.generatedImageSources ?? []),
+      ...pendingGeneratedImageOwners(cached.pendingGeneratedImageCalls),
       ...(cached.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
@@ -1988,6 +2005,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
     userMessages: Object.fromEntries(metadata.userMessages),
     generatedImageSources: Object.fromEntries(metadata.generatedImageSources),
+    ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.activityGroups.size
       ? { activityGroups: Object.fromEntries(metadata.activityGroups) }
       : {}),
@@ -2026,6 +2044,10 @@ function codexActivityReadKey(rolloutPath, {
 
 export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineAt) {
   return readCodexAdmissionActivityInWorker(rolloutPath, `${codexActivityReadPathKey(rolloutPath)}\0${threadId}`, threadId, deadlineAt);
+}
+
+export function readCodexTerminalAttachmentActivity(rolloutPath, options, onTiming) {
+  return readCodexTerminalRolloutInWorker(rolloutPath, options, onTiming);
 }
 
 export function readCodexRolloutActivity(rolloutPath, options = {}) {

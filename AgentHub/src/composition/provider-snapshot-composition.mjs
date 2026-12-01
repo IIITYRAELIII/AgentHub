@@ -28,6 +28,7 @@ import {
 } from "../domain/task-execution-owner.mjs";
 
 export function createProviderSnapshotComposition({
+  readStoppedTurnRollout,
   readClaudeSessionSnapshot,
   findProject,
   saveState,
@@ -108,6 +109,7 @@ export function createProviderSnapshotComposition({
     logError: (...args) => console.error(...args),
   });
   const codexTaskSnapshots = new CodexTaskSnapshotService({
+    readStoppedTurnRollout,
     knownRolloutPath: knownCodexRolloutPath,
     readCompletedTurnAnswer: readCodexCompletedTurnAnswer,
     readRolloutActivity: readCodexRolloutActivity,

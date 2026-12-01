@@ -1,3 +1,4 @@
+import { normalizeProviderRunTerminalStatus } from "../../domain/provider-run-terminal.mjs";
 import { preserveRunActivityAnnotationTargets, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { codexAssistantResponseProjection, preferredResponseAnnotationTarget, responseAnnotationTargetAtIndex } from "../../domain/codex-response-annotation.mjs";
 import {
@@ -318,6 +319,7 @@ export class CodexTaskSnapshotService {
 
   async completedAnswer(run, completedTurnId, eventTurn = null) {
     const turnId = String(completedTurnId ?? "").trim();
+    if (!turnId) return "";
     const eventStatus = String(eventTurn?.status ?? "").trim().toLowerCase();
     const interrupted = eventStatus && eventStatus !== "completed";
     let rolloutPath = "";
@@ -325,7 +327,10 @@ export class CodexTaskSnapshotService {
       try {
         rolloutPath ||= await this.#d.knownRolloutPath(run.threadId);
         if (!rolloutPath) return "";
-        const activity = await this.#d.readRolloutActivity(rolloutPath);
+        const activity = this.#d.readStoppedTurnRollout && run.turnId === turnId
+          && normalizeProviderRunTerminalStatus(eventStatus) === "aborted"
+          ? await this.#d.readStoppedTurnRollout(run, turnId, rolloutPath)
+          : await this.#d.readRolloutActivity(rolloutPath);
         return String(
           activity?.finalMessages?.[turnId]
           || (includeLatest ? activity?.latestMessages?.[turnId] : "")
