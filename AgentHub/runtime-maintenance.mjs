@@ -4,13 +4,16 @@ import { readFile } from "node:fs/promises";
 import { runtimeStatus, verifyInstalledRuntime, installPreparedRuntime } from "./src/runtime/runtime-manager.mjs";
 import { MaintenanceOperationStore } from "./src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { rewriteTerminalOutboxPayloadPage } from "./src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
-import { loadProjects } from "./src/infrastructure/filesystem/config.mjs";
+import { loadProjects, samePath } from "./src/infrastructure/filesystem/config.mjs";
 import { installReadyPackage } from "./src/runtime/ready-package-installation.mjs";
 import { registerInstallerStorageEvidence, registerLegacyInstallerCustody } from "./src/infrastructure/persistence/autonomous-installer-storage.mjs";
 import { RuntimeUpdateBackupRetention } from "./src/infrastructure/persistence/runtime-update-backup-retention.mjs";
 import { withStorageRetentionLease } from "./src/composition/storage-retention-composition.mjs";
 import { StorageRetentionService } from "./src/application/storage-retention-service.mjs";
 import { callDesktopControl } from "./src/infrastructure/process/desktop-control.mjs";
+import { TaskIntegrationGitService } from "./src/infrastructure/filesystem/task-integration-git.mjs";
+import { WorkspaceCatalogStore } from "./src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { TaskBoardStore } from "./src/infrastructure/persistence/task-board-store.mjs";
 
 // Application maintenance protocol, separate from release orchestration. The
 // application remains the sole owner of its pointer, installation and database.
@@ -23,6 +26,34 @@ export async function runtimeMaintenance(action, input) {
   if (action === "install") return installPreparedRuntime(input);
   if (action === "package-install") return installReadyPackage(input);
   if (action === "terminal-outbox-payload") return rewriteTerminalOutboxPayloadPage(input.runtimeRoot, input);
+  if (action === "prerelease-worktree-migrate" || action === "prerelease-build-pin") {
+    if (typeof input.projectRoot !== "string" || !path.isAbsolute(input.projectRoot)) {
+      throw new Error("PreRelease maintenance requires an absolute registered project root");
+    }
+    const raw = JSON.parse(await readFile(path.join(input.runtimeRoot, "config.json"), "utf8"));
+    const projects = loadProjects(raw, path.resolve(raw.projectRoot));
+    const projectRoot = projects.find(project => samePath(project.path, input.projectRoot))?.path;
+    if (!projectRoot) throw new Error("PreRelease maintenance requires a registered project root");
+    const dataDir = path.join(input.runtimeRoot, "data");
+    const databaseFile = path.join(dataDir, "journal.sqlite");
+    const catalog = new WorkspaceCatalogStore({ databaseFile, readOnly: true });
+    try {
+      await catalog.load();
+      const workspace = catalog.workspace(input.workspaceId);
+      if (workspace?.archivedAtMs != null || workspace?.settings?.releaseWorkflowEnabled !== true
+          || !samePath(workspace.settings.workingDirectory || raw.projectRoot, projectRoot)) {
+        throw new Error("PreRelease maintenance requires the release-enabled Workspace for this project");
+      }
+      const owner = new TaskIntegrationGitService({ dataDir,
+        readPreparationAuthority: root => catalog.preparationIsolationAuthority(root) });
+      if (action === "prerelease-build-pin") return await owner.pinPreReleaseBuild({ ...input, projectRoot });
+      const tasks = new TaskBoardStore({ databaseFile, readOnly: true });
+      try {
+        return await owner.migratePreReleaseWorktree({ ...input, projectRoot,
+          readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root) });
+      } finally { tasks.close(); }
+    } finally { catalog.close(); }
+  }
   if (action === "config-validate") {
     const raw = JSON.parse(await readFile(path.join(input.runtimeRoot, "config.json"), "utf8"));
     loadProjects(raw, path.resolve(raw.projectRoot || input.defaultProject));

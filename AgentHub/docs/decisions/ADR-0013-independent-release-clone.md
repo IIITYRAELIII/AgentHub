@@ -3,6 +3,9 @@
 ## Status
 
 Accepted. Refines ADR-0010 and REL-001 after the HUB-122 recovery incident.
+Superseded for migrated repositories by ADR-HUB-592. The standalone
+checkout remains the authority before verified migration and is retained for
+historical receipts and recovery.
 
 ## Context
 

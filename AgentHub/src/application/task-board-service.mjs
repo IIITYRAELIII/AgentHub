@@ -492,6 +492,14 @@ export class TaskBoardService {
     return this.store.releaseTasks(workspaceId);
   }
 
+  releaseTasksSnapshot(workspaceId, options) {
+    return this.store.releaseTasksSnapshot(workspaceId, options);
+  }
+
+  integrateReceiptForRelease(binding) {
+    return this.store.integrateReceiptForRelease(binding);
+  }
+
   selectedCompositionForRelease(payload) {
     requiredMethod(this.store, "selectedCompositionForRelease");
     return this.store.selectedCompositionForRelease(payload);
