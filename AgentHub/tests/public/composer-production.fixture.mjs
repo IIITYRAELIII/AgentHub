@@ -217,6 +217,7 @@ async function openFixture(page, {
   tracePageReader = null,
   annotationSourceReader = null,
   folderControlHandler = null,
+  activityPageReader = null,
 } = {}) {
   const diagnostics = [];
   page.on("pageerror", (error) => diagnostics.push(error.message));
@@ -226,6 +227,7 @@ async function openFixture(page, {
   if (tracePageReader) await page.exposeFunction("__fixtureTracePageReader", tracePageReader);
   if (annotationSourceReader) await page.exposeFunction("__fixtureAnnotationSourceReader", annotationSourceReader);
   if (folderControlHandler) await page.exposeFunction("__fixtureFolderControl", folderControlHandler);
+  if (activityPageReader) await page.exposeFunction("__fixtureActivityPageReader", activityPageReader);
   await page.addInitScript(({
     initialSnapshot, initialHistory, initialDrafts, authorityAvailable, holdAuthority, attachmentOpenFailure,
     transportSurface, direct, followSelection,
@@ -411,6 +413,14 @@ async function openFixture(page, {
           || (message.params.annotationSource && typeof window.__fixtureAnnotationSourceReader === "function"))) {
           const reader = message.params.annotationSource ? window.__fixtureAnnotationSourceReader : window.__fixtureTracePageReader;
           void reader(message.params).then(
+            result => respond({ id: message.id, result }),
+            failure => respond({ id: message.id, ok: false, error: String(failure?.message ?? failure) }),
+          );
+          return;
+        }
+        else if (message.action === "task-history" && message.params.activityPage
+          && typeof window.__fixtureActivityPageReader === "function") {
+          void window.__fixtureActivityPageReader(message.params).then(
             result => respond({ id: message.id, result }),
             failure => respond({ id: message.id, ok: false, error: String(failure?.message ?? failure) }),
           );

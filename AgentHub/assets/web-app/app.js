@@ -8232,17 +8232,98 @@ function syncDeferredDisclosure(details) {
   deferredDisclosureControllers.get(details)?.sync();
 }
 
-function activityFeedNode(activities, { groupId = "", open = false } = {}) {
+function activityCountOf(value) {
+  return value?.activityCount ?? value?.activities?.length ?? 0;
+}
+
+const actionDisclosureLoads = new WeakMap();
+
+function clearActionDisclosure(details) {
+  const owner = actionDisclosureLoads.get(details);
+  if (!owner) return;
+  details.removeEventListener("toggle", owner.onToggle);
+  actionDisclosureLoads.delete(details);
+}
+
+function configureActionDisclosure(details, content, identity, scope, groupId, archiveSource) {
+  const { provider, threadId, turnId } = identity;
+  const streamId = identity.streamId ?? "";
+  const key = JSON.stringify([streamId, provider, threadId, turnId, scope, groupId, archiveSource]);
+  const previous = actionDisclosureLoads.get(details);
+  if (previous?.key === key) return details;
+  clearActionDisclosure(details);
+  deferredDisclosureControllers.get(details)?.dispose();
+  deferredDisclosureControllers.delete(details);
+  details.open = false;
+  content.replaceChildren();
+  const owner = { key, onToggle, pending: false };
+  actionDisclosureLoads.set(details, owner);
+  details.addEventListener("toggle", onToggle);
+
+  function onToggle() {
+    if (details.open) void load(0);
+  }
+  async function load(offset, generation) {
+    if (owner.pending || !details.isConnected) return;
+    owner.pending = true;
+    const status = el("div", {
+      class: "activity-load-status", role: "status", "aria-label": "Загрузка выполненных действий",
+      text: "..................",
+    });
+    const current = () => details.isConnected && actionDisclosureLoads.get(details) === owner;
+    if (offset === 0) content.replaceChildren(status);
+    else content.append(status);
+    try {
+      const read = new Promise((resolve, reject) => emit("history:activity-page", {
+        identity: { provider, threadId, turnId, streamId },
+        activityPage: { turnId, scope, ...(groupId ? { groupId } : {}), offset,
+          ...(generation ? { generation } : {}), ...(archiveSource ? { archiveSource } : {}) },
+        resolve, reject,
+      }));
+      const page = await read;
+      if (!current()) return;
+      status.replaceWith(...(page.entries.length ? page.entries.map(activityItemNode)
+        : [el("div", { role: "status", text: "Действий нет" })]));
+      if (page.nextOffset != null) {
+        const more = el("button", { type: "button", text: "Ещё действия" });
+        more.addEventListener("click", () => { more.remove(); void load(page.nextOffset, page.generation); }, { once: true });
+        content.append(more);
+      }
+    } catch (error) {
+      if (!current()) return;
+      const failure = el("div", { role: "status", text: error.message || "Не удалось загрузить действия" });
+      status.replaceWith(failure);
+      const retry = el("button", { type: "button", text: "Повторить" });
+      retry.addEventListener("click", () => { failure.remove(); retry.remove(); void load(offset, generation); }, { once: true });
+      content.append(retry);
+    } finally {
+      owner.pending = false;
+    }
+  }
+  return details;
+}
+
+function activityFeedNode(activities, {
+  groupId = "", open = false, identity = null, scope = "turn", count, existing, archiveSource,
+} = {}) {
   const values = Array.isArray(activities) ? activities : [];
-  if (!values.length) return null;
+  const lazy = count != null && identity?.provider && identity?.threadId && identity?.turnId;
+  if (!(lazy ? count : values.length)) return null;
+  const requestedGroup = scope === "group" || scope === "archive" ? groupId : "";
+  if (lazy && existing) {
+    renderActivityDisclosureSummary(existing.querySelector("summary"), { count });
+    return configureActionDisclosure(existing, existing.querySelector(".activity-list"), identity, scope,
+      requestedGroup, archiveSource);
+  }
   const content = el("div", { class: "activity-list", "data-deferred-disclosure-content": "" });
   const details = el("details", {
     class: "activity-feed",
-    ...(groupId ? { "data-trace-group-id": groupId, open } : {}),
+    ...(groupId ? { "data-trace-group-id": groupId, open: !lazy && open } : {}),
   }, [
-    activityDisclosureSummary({ count: values.length }),
+    activityDisclosureSummary({ count: count ?? values.length }),
     content,
   ]);
+  if (lazy) return configureActionDisclosure(details, content, identity, scope, requestedGroup, archiveSource);
   return configureDeferredDisclosure(details, content, (target) => {
     target.replaceChildren(...values.map(activityItemNode));
   });
@@ -8250,7 +8331,7 @@ function activityFeedNode(activities, { groupId = "", open = false } = {}) {
 
 function visibleTurnTraceGroups(groups) {
   return (Array.isArray(groups) ? groups : []).filter((group) => (
-    String(group?.reasoning ?? "").trim() || (group?.activities?.length ?? 0) > 0
+    String(group?.reasoning ?? "").trim() || activityCountOf(group) > 0
     || Number(group?.omittedGroupsBefore) > 0
   ));
 }
@@ -8323,6 +8404,7 @@ function turnHistoryPlan(owner, exchangeUsers) {
   const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
   const steers = users.filter(message => message.turnUserSlot === "steer");
   const groups = visibleTurnTraceGroups(owner.activityGroups);
+  const perPhaseActions = groups.some(group => group.phase === "partial_answer");
   const items = [];
   let placedSteers = 0;
   function place(item, anchor) {
@@ -8337,7 +8419,7 @@ function turnHistoryPlan(owner, exchangeUsers) {
     items.push(item);
   }
   const entries = groups.length ? groups.flatMap(group => [
-    ...(String(group.reasoning ?? "").trim() ? [{ group }] : []),
+    ...(String(group.reasoning ?? "").trim() || (perPhaseActions && group.activityCount > 0) ? [{ group }] : []),
     ...(group.activities ?? []).map(activity => ({ activity })),
   ]) : (owner.activities ?? []).map(activity => ({ activity }));
   const positioned = new Map();
@@ -8355,15 +8437,22 @@ function turnHistoryPlan(owner, exchangeUsers) {
   }
   for (const entry of entries) place(entry, (entry.group ?? entry.activity).exchangeAfterUser);
   while (placedSteers < steers.length) items.push({ user: steers[placedSteers++] });
-  return { items, groups };
+  return { items, groups, perPhaseActions };
 }
 
-function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask() } = {}) {
+function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask(), actionFeeds } = {}) {
   const omission = traceOmissionNode(history.groups, owner);
   const nodes = history.items.map(({ user, group, activity }) => {
     if (activity) return el("div", { class: "activity-list" }, [activityItemNode(activity)]);
-    if (group) return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId },
-      traceOutputNodes(group, owner));
+    if (group) {
+      const actions = history.perPhaseActions && group.activityCount > 0
+        ? activityFeedNode(null, { count: group.activityCount, identity: owner, groupId: group.id,
+          scope: "group", existing: actionFeeds?.get(group.id) }) : null;
+      return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId }, [
+        ...traceOutputNodes(group, owner),
+        ...(actions ? [actions] : []),
+      ]);
+    }
     const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
     return el("section", { class: "turn-history-user",
       "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
@@ -8371,11 +8460,27 @@ function turnHistoryEntries(history, owner, { readOnly = false, task = currentTa
   return omission ? [omission, ...nodes] : nodes;
 }
 
+function turnHistoryActionFeed(history, owner, actionFeeds) {
+  const grouped = history.groups.some(group => group.activityCount > 0);
+  if (grouped && history.perPhaseActions) return null;
+  const count = grouped
+    ? history.groups.reduce((total, group) => total + (group.activityCount ?? 0), 0)
+    : owner.activityCount;
+  if (!count) return null;
+  const groupId = TURN_TRACE_ACTIVITY_GROUP_ID;
+  const actions = activityFeedNode(null, { count, identity: owner, groupId,
+    scope: grouped ? "grouped" : "turn", existing: actionFeeds?.get(groupId) });
+  actions?.classList.add("turn-trace-activities");
+  return actions;
+}
+
 function savedTurnHistoryNode(history, owner, options) {
   if (!history.items.length && !history.groups.length) return null;
+  if (!history.items.length && history.groups.every(group => !group.omittedGroupsBefore && !group.omittedActivities)) return null;
   const content = el("div", { class: "turn-history-items turn-trace-groups", "data-deferred-disclosure-content": "" });
   const details = el("details", { class: "turn-trace", "data-turn-history": "" }, [
-    activityDisclosureSummary({ count: history.items.length }),
+    activityDisclosureSummary({ count: history.items.length,
+      label: history.items.some(item => item.group?.reasoning) ? "Рассуждения" : "Этапы хода" }),
     content,
   ]);
   if (history.items.some(item => item.user)) {
@@ -8405,6 +8510,7 @@ function traceArchiveNode(identity) {
     el("summary", { text: "Все этапы" }), content, previous, next, status,
   ]);
   let page = null;
+  let source = null;
   let pending = false;
   const trace = window.AgentHubCommandTrace;
   const offsets = [];
@@ -8417,8 +8523,7 @@ function traceArchiveNode(identity) {
     status.textContent = "Загрузка…";
     try {
       const result = await requestTracePage(identity, {
-        turnId: identity.turnId, offset,
-        ...(page ? { generation: page.generation, sourceSize: page.sourceSize, sourceHash: page.sourceHash } : {}),
+        turnId: identity.turnId, offset, ...source,
       }, commandId);
       if (!details.isConnected) {
         trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "cancelled");
@@ -8427,10 +8532,16 @@ function traceArchiveNode(identity) {
       if (direction === "next") offsets.push(page.offset);
       if (direction === "previous") offsets.pop();
       page = result;
-      content.replaceChildren(...page.groups.map((group) => el("section", {}, [
-        ...(group.reasoning ? traceOutputNodes(group, identity) : []),
-        ...group.activities.map(activityItemNode),
-      ])));
+      const { generation, sourceSize, sourceHash } = result;
+      source = { generation, sourceSize, sourceHash };
+      content.replaceChildren(...page.groups.map(group => {
+        const actions = activityFeedNode(group.activities, { count: group.activityCount, identity,
+          groupId: group.id, scope: "archive", archiveSource: source });
+        return el("section", {}, [
+          ...(group.reasoning ? traceOutputNodes(group, identity) : []),
+          ...(actions ? [actions] : []),
+        ]);
+      }));
       status.textContent = "";
       trace.afterPaint("ui-render", "trace-page-paint", started, commandId, { direction, groupCount: page.groups.length },
         null, () => details.isConnected && details.open && page === result);
@@ -8465,13 +8576,14 @@ function traceOmissionNode(groups, identity = null) {
     : el("div", { class: "turn-trace-omission", text: "Показаны последние этапы" });
 }
 
-function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(), identity = null } = {}) {
+function turnTraceGroupsNode(values, { openGroupIds = new Set(), identity = null, actionFeeds } = {}) {
   const omission = traceOmissionNode(values, identity);
   if (values.some(group => group.phase === "partial_answer")) {
     const blocks = values.map((group, index) => {
       const output = group.reasoning ? traceOutputNodes(group, identity) : [];
       const activities = activityFeedNode(group.activities, {
         groupId: group.id, open: openGroupIds.has(group.id),
+        count: group.activityCount, identity, scope: "group", existing: actionFeeds?.get(group.id),
       });
       return el("section", {
         class: "turn-trace-block",
@@ -8485,25 +8597,15 @@ function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(),
     class: "turn-trace-block",
     "data-trace-index": String(index),
   }, traceOutputNodes(group, identity)));
-  if (content.activities.length) {
-    const activityContent = el("div", {
-      class: "activity-list",
-      "data-deferred-disclosure-content": "",
-    });
-    const activityDetails = el("details", {
-      class: "turn-trace-activities",
-      "data-trace-group-id": TURN_TRACE_ACTIVITY_GROUP_ID,
-      open: liveTraceDisclosureOpen({
-        groupId: TURN_TRACE_ACTIVITY_GROUP_ID,
-        openGroupIds,
-      }),
-    }, [
-      activityDisclosureSummary({ count: content.activities.length, stage: liveStage }),
-      activityContent,
-    ]);
-    blocks.push(configureDeferredDisclosure(activityDetails, activityContent, (target) => {
-      target.replaceChildren(...content.activities.map(activityItemNode));
-    }));
+  const actionCount = values.some(group => group.activityCount != null)
+    ? values.reduce((total, group) => total + activityCountOf(group), 0) : undefined;
+  const activities = activityFeedNode(content.activities, {
+    groupId: TURN_TRACE_ACTIVITY_GROUP_ID, open: liveTraceDisclosureOpen({ groupId: TURN_TRACE_ACTIVITY_GROUP_ID, openGroupIds }),
+    count: actionCount, identity, scope: "grouped", existing: actionFeeds?.get(TURN_TRACE_ACTIVITY_GROUP_ID),
+  });
+  if (activities) {
+    activities.classList.add("turn-trace-activities");
+    blocks.push(activities);
   }
   return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
 }
@@ -8512,12 +8614,15 @@ function turnTraceNode(groups, identity = null) {
   const values = visibleTurnTraceGroups(groups);
   if (!values.length) return null;
   if (identity?.traceOnly || values.some(group => group.phase === "partial_answer")) return turnTraceGroupsNode(values, { identity });
-  const activityCount = values.reduce((total, group) => total + (group.activities?.length ?? 0), 0);
   const content = turnTraceContent(values);
-  const summary = turnTraceSummary({
-    reasoningCount: content.reasoningBlocks.length,
-    activityCount,
+  const actionCount = values.some(group => group.activityCount != null)
+    ? values.reduce((total, group) => total + activityCountOf(group), 0) : undefined;
+  const actions = activityFeedNode(content.activities, {
+    count: actionCount, identity, scope: "grouped", groupId: TURN_TRACE_ACTIVITY_GROUP_ID,
   });
+  if (!content.reasoningBlocks.length) return traceOmissionNode(values, identity)
+    ? turnTraceGroupsNode(values, { identity }) : actions;
+  const summary = turnTraceSummary({ reasoningCount: content.reasoningBlocks.length });
   if (traceOmissionNode(values)) summary.label += " · последние";
   const expanded = el("div", {
     class: "turn-trace-groups",
@@ -8527,7 +8632,7 @@ function turnTraceNode(groups, identity = null) {
     activityDisclosureSummary(summary),
     expanded,
   ]);
-  return configureDeferredDisclosure(details, expanded, (target) => {
+  configureDeferredDisclosure(details, expanded, (target) => {
     const omission = traceOmissionNode(values, identity);
     if (omission) target.append(omission);
     values.filter(group => String(group.reasoning ?? "").trim()).forEach((group, index) => {
@@ -8536,10 +8641,8 @@ function turnTraceNode(groups, identity = null) {
         "data-trace-index": String(index),
       }, traceOutputNodes(group, identity)));
     });
-    if (content.activities.length) {
-      target.append(el("div", { class: "activity-list" }, content.activities.map(activityItemNode)));
-    }
   });
+  return actions ? el("div", { class: "turn-trace-disclosures" }, [details, actions]) : details;
 }
 
 function messageActionButton({ icon, label, action, onClick, pressed = null, disabled = false }) {
@@ -8747,10 +8850,15 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
 
   if (maintenance) article.append(body);
   else { article.append(head); if (!readOnly) syncMessageUploadActions(head, message); }
-  const trace = message.turnHistory
-    ? savedTurnHistoryNode(message.turnHistory, message, { readOnly, task })
-    : turnTraceNode(message.activityGroups, message);
-  const activity = trace ? null : activityFeedNode(message.activities);
+  const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
+  const stages = message.turnHistory
+    ? savedTurnHistoryNode(message.turnHistory, traceIdentity, { readOnly, task })
+    : turnTraceNode(message.activityGroups, traceIdentity);
+  const activity = message.turnHistory
+    ? turnHistoryActionFeed(message.turnHistory, traceIdentity)
+    : message.activityGroups?.some(group => activityCountOf(group)) ? null
+      : activityFeedNode(message.activities, { count: message.activityCount, identity: traceIdentity });
+  const trace = stages && activity ? el("div", { class: "turn-trace-disclosures" }, [stages, activity]) : stages;
   if (trace) article.append(trace);
   else if (activity) article.append(activity);
   const attachmentStrip = Array.isArray(message.attachments) && message.attachments.length > 0
@@ -9287,6 +9395,7 @@ function liveCardHasContent(live) {
     liveTextAfterMessages(live)
     || normalizedMessageText(live.reasoning)
     || normalizedMessageText(live.stage)
+    || activityCountOf(live) > 0
     || visibleTurnTraceGroups(live.activityGroups).length
     || (Array.isArray(live.attachments) && live.attachments.length)
   ));
@@ -9329,6 +9438,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const historyMessages = state.messages.get(state.selectedId) ?? [];
   const liveMessage = {
     ...live,
+    streamId: live.streamId || task?.streamId,
     role: "agent",
     responseCitationPresentations: MessageView.responseCitationPresentations(
       [...historyMessages, { ...live, role: "agent" }],
@@ -9345,6 +9455,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     standaloneReasoning,
     traceGroups: groups,
     activities,
+    activityCount: live.activityCount,
     stageDetail: liveStage.detail,
     fileContext,
     bodyState: visualizationOwner ? {
@@ -9358,13 +9469,20 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   });
   reasoning.hidden = !standaloneReasoning;
   const liveTrace = node.querySelector("[data-live-trace]");
+  const traceOwner = [liveMessage.streamId, liveMessage.provider, liveMessage.threadId, liveMessage.turnId];
   const historyItems = history?.items.filter(item => !item.activity).map(item => item.group
     ? { group: traceCitationPresentation(item.group, liveMessage) } : item);
   liveCardRenderController.reconcile(node, "trace",
-    history ? [state.selectedId, turnExchangeKey(live), historyItems, history.groups[0]?.omittedGroupsBefore,
-      history.groups.some(group => group.omittedActivities)] : renderParts.trace, () => {
+    history ? [traceOwner, historyItems, liveMessage.activityCount, history.perPhaseActions,
+      history.groups.map(({ id, activityCount, omittedGroupsBefore, omittedActivities }) =>
+        [id, activityCount, omittedGroupsBefore, omittedActivities])]
+      : { ...renderParts.trace, owner: traceOwner }, () => {
+    const actionFeeds = new Map(Array.from(liveTrace.querySelectorAll("details[data-trace-group-id]"),
+      details => [details.dataset.traceGroupId, details]));
     if (history) {
-      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage);
+      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage, { actionFeeds });
+      const activity = turnHistoryActionFeed(history, liveMessage, actionFeeds);
+      if (activity) entries.push(activity);
       liveTrace.replaceChildren(...(entries.length
         ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []));
       return;
@@ -9374,9 +9492,9 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       (details) => details.dataset.traceGroupId,
     ));
     liveTrace.replaceChildren(...(groups.length ? [turnTraceGroupsNode(groups, {
-      liveStage: liveStage.detail,
       openGroupIds,
       identity: liveMessage,
+      actionFeeds,
     })] : []));
   });
   liveCardRenderController.reconcile(node, "trace-summary", renderParts.traceSummary, () => {
@@ -9418,7 +9536,8 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   }
   if (history) return true;
   const activityFeed = node.querySelector("[data-activity-feed]");
-  liveCardRenderController.reconcile(node, "activity-feed", renderParts.activityFeed, () => {
+  liveCardRenderController.reconcile(node, "activity-feed", { ...renderParts.activityFeed, owner: traceOwner,
+    lazy: live.activityCount != null }, () => {
     activityFeed.open = liveActivityDisclosureOpen({
       open: activityFeed.open,
       wasHidden: activityFeed.hidden,
@@ -9426,9 +9545,14 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     });
     activityFeed.hidden = !renderParts.activityFeed.visible;
     const activityList = node.querySelector("[data-activity-list]");
-    configureDeferredDisclosure(activityFeed, activityList, (target) => {
-      target.replaceChildren(...renderParts.activityFeed.activities.map(activityItemNode));
-    });
+    if (!activityFeed.hidden && live.activityCount && liveMessage.turnId) {
+      configureActionDisclosure(activityFeed, activityList, liveMessage, "turn", "");
+    } else {
+      clearActionDisclosure(activityFeed);
+      configureDeferredDisclosure(activityFeed, activityList, (target) => {
+        target.replaceChildren(...renderParts.activityFeed.activities.map(activityItemNode));
+      });
+    }
   });
   liveCardRenderController.reconcile(node, "activity-feed-summary", renderParts.activityFeedSummary, () => {
     renderActivityDisclosureSummary(node.querySelector("[data-activity-summary]"), {
