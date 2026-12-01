@@ -6,7 +6,8 @@ import test from "node:test";
 import { taskGitIdentityHash } from "../../../src/domain/task-git-reference.mjs";
 import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
-import { assertNativeMergedResults, assertNativePreparedComposition, mergeSelectedResults, NATIVE_RELEASE_POLICY }
+import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { assertNativeMergedResults, assertNativePreparedComposition, mergeSelectedResults, nativeIntegrationRecordFile, NATIVE_RELEASE_POLICY, readRepeatedNativeTest }
   from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 
 const gitAt = (cwd, args, options = {}) => runTaskGitCommand(args, { ...options, cwd });
@@ -246,6 +247,78 @@ test("native replay uses the sealed agreed main without resurrecting its deleted
   await gitAt(f.sourceRoot, ["fetch", "--no-tags", "--no-write-fetch-head", merged.root, badHead]);
   await assert.rejects(f.compose(badHead, tasks, { identity: { ...identity, before: badHead } }, "lost-on-repeat"),
     error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+});
+
+test("repeated Test uses agreed main and one exact previously integrated result as its common bases", async t => {
+  const f = await fixture(t);
+  const panel = path.join(f.sourceRoot, "retired-panel.txt");
+  await writeFile(panel, "panel inherited from agreed main\n");
+  const agreed = await commit(f.sourceRoot, "agreed main after Claim");
+  const prior = await f.create("previous Task result", "prior selected\n");
+  const git = (args, options) => gitAt(f.sourceRoot, args, options);
+  const merge = target => git(["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
+    "merge", "--no-ff", "--no-edit", target]);
+  await git(["checkout", "--detach", agreed]);
+  await merge(prior);
+  const priorDev = await git(["rev-parse", "HEAD"]);
+  const priorTree = await git(["rev-parse", "HEAD^{tree}"]);
+  await rm(panel);
+  const before = await commit(f.sourceRoot, "dev retires the inherited panel");
+  await git(["checkout", "--detach", prior]);
+  await merge(agreed);
+  await writeFile(path.join(f.sourceRoot, "selection.txt"), "prior selected\nnew selected\n");
+  const result = await commit(f.sourceRoot, "new Task result");
+  assert.deepEqual(new Set((await git(["merge-base", "--all", before, result])).split("\n")), new Set([agreed, prior]));
+  const dataDir = path.join(f.root, "data");
+  await mkdir(dataDir);
+  const store = new TaskBoardStore({ databaseFile: path.join(dataDir, "journal.sqlite") });
+  try {
+    const task = store.create({ text: "Repeat Test", bucket: "workspace", workspaceId: "workspace", taskPrefix: "HUB" });
+    const operationId = "prior-native-Test";
+    const snapshot = { taskId: task.id, repositoryRoot: f.sourceRoot, baseCommit: f.base, headCommit: result };
+    const lookup = { git, dataDir, snapshot, dev: { headCommit: before }, agreedMainBase: agreed };
+    assert.equal(await readRepeatedNativeTest(lookup), null);
+    const journal = nativeIntegrationRecordFile(dataDir, task.id, f.sourceRoot, operationId);
+    await mkdir(path.dirname(journal), { recursive: true });
+    const priorJournal = { version: 1, kind: "native-task-integration-v1", phase: "prepared", operationId,
+      snapshot: { ...snapshot, headCommit: prior }, before: agreed, mainCommit: agreed, target: priorDev, targetTree: priorTree };
+    await writeJson(journal, priorJournal);
+    assert.equal(await readRepeatedNativeTest(lookup), null, "Git and a prepared journal alone are not prior Test authority");
+    store.beginLifecycleTransition(task.id, { operationId, kind: "workflow",
+      targetWorkflowStatus: "testing", expectedRevision: task.revision });
+    store.commitWorkflowTransition({ operationId,
+      gitReferences: [{ projectRoot: f.sourceRoot, branch: task.taskNumber, resultCommit: prior }],
+      evidence: { resultCommit: prior, devHeadCommit: priorDev, outcome: "integrated" } });
+    const receipt = store.lifecycleOutcome(operationId);
+    const repeatedTest = await readRepeatedNativeTest(lookup);
+    assert.equal(repeatedTest.resultCommit, prior);
+    assert.equal(repeatedTest.operationId, operationId);
+    assert.deepEqual(await readRepeatedNativeTest({ ...lookup, expected: repeatedTest }), repeatedTest);
+    await assert.rejects(readRepeatedNativeTest({ ...lookup, expected: { ...repeatedTest, before: f.base } }),
+      { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+
+    const tasks = [{ taskId: task.id, baseCommit: f.base, resultCommit: result }];
+    const claimAuthority = { claimBase: f.base, agreedMainBase: agreed, baseline: null, adoptions: [] };
+    const identity = { policy: "native-dev-merge-v1", taskId: task.id, resultCommit: result, before, mainCommit: agreed,
+      nativeHistoryAuthority: { ...claimAuthority, repeatedTest } };
+    const tested = await f.compose(before, tasks, { identity });
+    assert.equal(await gitAt(tested.root, ["show", "HEAD:selection.txt"]), "prior selected\nnew selected");
+    await assert.rejects(gitAt(tested.root, ["cat-file", "-e", "HEAD:retired-panel.txt"]));
+    const args = { git: (argv, options) => gitAt(tested.root, argv, options), baseCommit: before,
+      tasks, merges: tested.merges, head: tested.head, tree: tested.tree, identity };
+    await assert.rejects(assertNativeMergedResults({ ...args, identity: { ...identity, nativeHistoryAuthority: claimAuthority } }),
+      error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("retired-panel.txt"));
+    await writeFile(path.join(tested.root, "selection.txt"), "prior selected\n");
+    await gitAt(tested.root, ["add", "selection.txt"]);
+    await gitAt(tested.root, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "--amend", "--no-edit"]);
+    const lost = await gitAt(tested.root, ["rev-parse", "HEAD"]);
+    await assert.rejects(assertNativeMergedResults({ ...args, head: lost,
+      tree: await gitAt(tested.root, ["rev-parse", "HEAD^{tree}"]),
+      merges: [{ ...tested.merges[0], commit: lost }] }),
+      error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+    assert.deepEqual(store.lifecycleOutcome(operationId), receipt);
+    assert.deepEqual(await readJson(journal), priorJournal);
+  } finally { store.close(); }
 });
 
 test("an ancestor result cannot silently lose its selected content", async t => {

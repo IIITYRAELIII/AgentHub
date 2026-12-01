@@ -21,7 +21,7 @@ import { canonicalPath } from "./config.mjs";
 import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
-import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
+import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, readRepeatedNativeTest } from "./native-release-merge.mjs";
 import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
 import { manualDeliveryReferenceSourceBinding } from "../../domain/task-checklist.mjs";
@@ -5002,6 +5002,24 @@ export class TaskGitWorkspaceService {
   }
 
   async #nativeHistoryAuthority(snapshot, dev, lease, expected = undefined, savedAbsorption = false, proof = null) {
+    const { repeatedTest: expectedTest, ...baseAuthority } = expected ?? {};
+    const authority = await this.#nativeHistoryBaseAuthority(snapshot, dev, lease,
+      expected === undefined ? undefined : baseAuthority, savedAbsorption, proof);
+    if (!authority.binding.agreedMainBase) {
+      if (expectedTest) throw new Error("Repeated Test requires the original agreed main authority");
+      return authority;
+    }
+    // Older journals had no repeat evidence. Reading one must never add a
+    // promise to its original invocation, even after a later Test succeeds.
+    if (expected !== undefined && !expectedTest) return authority;
+    const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: snapshot.repositoryRoot, lease });
+    const repeatedTest = await readRepeatedNativeTest({ git, dataDir: this.dataDir, snapshot, dev,
+      agreedMainBase: authority.binding.agreedMainBase, expected: expectedTest });
+    if (repeatedTest) authority.binding.repeatedTest = repeatedTest;
+    return authority;
+  }
+
+  async #nativeHistoryBaseAuthority(snapshot, dev, lease, expected, savedAbsorption, proof) {
     const tasks = [{ taskId: snapshot.taskId, baseCommit: snapshot.baseCommit, resultCommit: snapshot.headCommit }];
     const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: snapshot.repositoryRoot, lease });
     const adoptions = await readNativeUpstreamAdoptions({ git, tasks, repositoryRoot: snapshot.repositoryRoot,
