@@ -26,6 +26,14 @@
       heading.append(title, help);
       const status = element("span", "", "server-component-status");
       const identity = element("small");
+      const localSessionHelp = element("small", "Для входа нужен защищённый локальный сеанс.");
+      localSessionHelp.id = "github-account-local-session-help";
+      if (["127.0.0.1", "localhost"].includes(window.location.hostname)) {
+        const command = element("code", `npm run open:web -- ${window.location.origin}/`);
+        localSessionHelp.append(" Выполни в каталоге Agent Hub ", command, ".");
+      } else {
+        localSessionHelp.append(" Открой Hub на компьютере, где он запущен.");
+      }
       const connect = element("button", "Войти", "chip-button");
       connect.type = "button";
       const disconnect = element("button", "Отключить", "chip-button ghost");
@@ -42,8 +50,9 @@
       error.setAttribute("role", "status");
       const actions = element("div", "", "server-account-actions");
       actions.append(connect, disconnect);
-      root.append(heading, status, identity, actions, login, error);
-      view = { status, identity, connect, disconnect, error, login, link, busy: false, localAccess: false, waiting: false };
+      root.append(heading, status, identity, localSessionHelp, actions, login, error);
+      view = { status, identity, localSessionHelp, connect, disconnect, error, login, link,
+        busy: false, localAccess: false, waiting: false };
       states.set(root, view);
       connect.addEventListener("click", () => {
         if (view.busy || !view.localAccess) return;
@@ -62,6 +71,9 @@
     }
     const account = accountState.account;
     view.localAccess = localAccess === true;
+    view.localSessionHelp.hidden = view.localAccess;
+    if (view.localAccess) view.connect.removeAttribute("aria-describedby");
+    else view.connect.setAttribute("aria-describedby", view.localSessionHelp.id);
     view.status.textContent = ({ connected: "Подключён", disconnected: "Не подключён",
       expired: "Авторизация истекла — войди через GitHub снова" })[accountState.status] ?? "Подключение недоступно";
     view.identity.textContent = account ? `${account.login} · ${account.name} <${account.email}>` : "";

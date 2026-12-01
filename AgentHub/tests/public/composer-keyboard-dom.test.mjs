@@ -11,6 +11,12 @@ import path from "node:path";
 
 const keyboardDiagnostics = new WeakMap();
 
+async function closeKeyboardPage(page) {
+  // The HTTP fixture uses page.evaluate inside route handlers.
+  await page.unrouteAll({ behavior: "wait" });
+  await page.close();
+}
+
 async function openMobileConversation(page) {
   await page.locator('[data-mobile-dialogs-tab="chat"]').click();
   assert.equal(await page.locator("[data-composer-input]").isVisible(), true);
@@ -92,7 +98,7 @@ test("production left-edge Back saves composer and shortcut dirty-close owns onl
       assert.equal(await page.evaluate(() => document.documentElement.dataset.pane), pane);
       assert.equal(await input.inputValue(), "Draft retained by left-edge Back");
       assert.equal((await bridgeCalls(page, "send-message")).length, 0);
-      await page.close();
+      await closeKeyboardPage(page);
     }
   } finally { await browser.close(); }
 });
@@ -117,7 +123,7 @@ test("opt-in queue/newline mappings preserve slash precedence, repeat and IME ow
       assert.equal((await sends(page)).length, 1);
       assert.equal((await sends(page))[0].followUpMode, "queue");
       assert.equal(await page.evaluate(() => window.__keyboardIntents.filter((i) => i.type === "status:open").length), 0);
-      await page.close();
+      await closeKeyboardPage(page);
     }
     const page = await openKeyboardPage(browser, { mapping: { enter: "newline", ctrlEnter: "newline", shiftEnter: "newline" } });
     const input = page.locator("[data-composer-input]");
@@ -199,8 +205,7 @@ test("shortcut queue/steer reuse ordinary send-message for both providers on Web
       }
       assert.equal((await bridgeCalls(page, "send-message")).length, count);
       assert.deepEqual(diagnostics, []);
-      await page.unrouteAll({ behavior: "ignoreErrors" });
-      await page.close();
+      await closeKeyboardPage(page);
     }
   } finally { await browser.close(); }
 });
@@ -288,7 +293,7 @@ test("shipped composer defaults Enter and button to queue while Meta+Enter expli
       assert.equal(emitted[0].followUpMode, followUpMode);
       assert.equal(emitted[0].deferWhileRunning, deferWhileRunning);
       assert.deepEqual(keyboardDiagnostics.get(page), []);
-      await page.close();
+      await closeKeyboardPage(page);
     }
   } finally {
     await browser.close();
@@ -356,7 +361,7 @@ test("shipped quote comments insert newlines without sending and preserve Enter/
       assert.equal(emitted[0].text, "Composer body");
       assert.equal(emitted[0].annotations[0].annotation, "A\nB");
       assert.equal(emitted[0].followUpMode, expectedMode);
-      await page.close();
+      await closeKeyboardPage(page);
     }
   } finally {
     await browser.close();
@@ -414,7 +419,7 @@ test("custom steer shortcuts never change ordinary button, quote or quick-send d
       if (process.env.AGENT_HUB_DEFAULT_QUEUE_QA_DIR && action === "button") {
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_DEFAULT_QUEUE_QA_DIR, `queue-${mobile ? 390 : 1366}.png`) });
       }
-      await page.close();
+      await closeKeyboardPage(page);
     }
   } finally { await browser.close(); }
 });

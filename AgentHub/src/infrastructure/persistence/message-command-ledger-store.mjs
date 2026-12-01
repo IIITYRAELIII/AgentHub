@@ -5,6 +5,9 @@ import { MESSAGE_COMMAND_LIFETIME_MS } from "../../domain/message-command-expiry
 import { streamMessageDelivery } from "../../domain/deferred-input.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
+// node:sqlite versions including 24.15.0 truncate TEXT at NUL. The ledger
+// stores UTF-8 TEXT, so read the key's bytes without changing its storage or index.
+const COMMAND_RECORD_COLUMNS = "*, CAST(occupancy_key AS BLOB) AS occupancy_key_bytes";
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
 const TERMINAL_STATES_SQL = [...TERMINAL_STATES].map((state) => `'${state}'`).join(", ");
 const ACTIVE_STATES = ["accepted", "queued", "attention-required", "dispatching", "started", "unknown"];
@@ -314,10 +317,11 @@ function repairPreAcceptanceStartedCommands(database, now) {
 function recordFromRow(row) {
   if (!row) return null;
   const parsedItem = parseJson(row.item_json);
-  const item = parsedItem && row.occupancy_key
+  const occupancyKey = row.occupancy_key_bytes == null ? null : Buffer.from(row.occupancy_key_bytes).toString("utf8");
+  const item = parsedItem && occupancyKey
     ? {
         ...parsedItem,
-        occupancyKey: row.occupancy_key,
+        occupancyKey,
         occupancyBinding: row.occupancy_binding,
         queueOrder: row.queue_order != null && Number.isFinite(Number(row.queue_order))
           ? Number(row.queue_order)
@@ -334,7 +338,7 @@ function recordFromRow(row) {
     result: parseJson(row.result_json),
     ...(row.dispatch_run_json ? { dispatchRun: parseJson(row.dispatch_run_json) } : {}),
     ...(row.withdrawn_run_id ? { withdrawnRunId: row.withdrawn_run_id } : {}),
-    occupancyKey: row.occupancy_key ?? null,
+    occupancyKey,
     occupancyBinding: row.occupancy_binding ?? null,
     queueOrder: row.queue_order != null && Number.isFinite(Number(row.queue_order))
       ? Number(row.queue_order)
@@ -902,7 +906,7 @@ export class MessageCommandLedgerStore {
       // reading their payloads and reuse the statement for the exact IDs.
       const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
       const find = this.#database.prepare(`
-        SELECT * FROM message_commands WHERE client_user_message_id = ? AND state IN (${placeholders})
+        SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands WHERE client_user_message_id = ? AND state IN (${placeholders})
       `);
       records = [...evidenceIds].map(id => recordFromRow(find.get(id, ...ACTIVE_STATES))).filter(Boolean);
     }
@@ -1099,7 +1103,7 @@ export class MessageCommandLedgerStore {
   deferredInputForCancellation({ id, clientUserMessageId = "" }) {
     const commandId = String(clientUserMessageId).trim();
     const records = commandId ? [this.get(commandId)].filter(Boolean) : this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN ('accepted', 'queued', 'attention-required')
         AND CASE WHEN json_valid(item_json) THEN json_extract(item_json, '$.id') END = ?
       LIMIT 2
@@ -1142,7 +1146,7 @@ export class MessageCommandLedgerStore {
     const now = this.#now();
     const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
     const candidates = this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN (${placeholders}) AND accepted_at_ms <= ?
       ORDER BY accepted_at_ms, client_user_message_id
     `).all(...ACTIVE_STATES, now - MESSAGE_COMMAND_LIFETIME_MS).map(recordFromRow);
@@ -1275,7 +1279,7 @@ export class MessageCommandLedgerStore {
   activeRecords() {
     const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
     return this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN (${placeholders})
       ORDER BY accepted_at_ms, client_user_message_id
     `).all(...ACTIVE_STATES).map(recordFromRow);
@@ -1286,7 +1290,7 @@ export class MessageCommandLedgerStore {
     const placeholders = terminalStates.map(() => "?").join(", ");
     const terminal = this.#terminalHotLimit > 0
       ? this.#database.prepare(`
-          SELECT * FROM message_commands
+          SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
           WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
           ORDER BY terminal_at_ms DESC, client_user_message_id
           LIMIT ?
@@ -1372,7 +1376,7 @@ export class MessageCommandLedgerStore {
 
   get(id) {
     return recordFromRow(this.#database.prepare(`
-      SELECT * FROM message_commands WHERE client_user_message_id = ?
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands WHERE client_user_message_id = ?
     `).get(String(id ?? "").trim()));
   }
 
@@ -1396,7 +1400,7 @@ export class MessageCommandLedgerStore {
 
   records() {
     return this.#database.prepare(`
-      SELECT * FROM message_commands ORDER BY accepted_at_ms, client_user_message_id
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands ORDER BY accepted_at_ms, client_user_message_id
     `).all().map(recordFromRow);
   }
 
@@ -1464,7 +1468,7 @@ export class MessageCommandLedgerStore {
     `).get(...terminalStates).count);
     const hasExcess = hotCount > this.#terminalHotLimit ? 1 : 0;
     const candidates = this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
         AND (terminal_at_ms <= ? OR ? = 1)
       ORDER BY terminal_at_ms, client_user_message_id
