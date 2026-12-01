@@ -34,11 +34,20 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
       return value;
     };
     await f.poll();
+    const heldPage = Promise.withResolvers();
+    const secondPageStarted = Promise.withResolvers();
+    let activityReads = 0;
     const errors = await openFixture(page, { fixtureSnapshot: project(), fixtureHistory: history,
-      activityPageReader: ({ provider, threadId, streamId, activityPage }) => ({
-        provider, threadId, streamId, activityPage: { ...activityPage, generation: "live-actions", nextOffset: null,
-          entries: turnActivitySeries(f.run).series.get(activityPage.groupId) },
-      }),
+      activityPageReader: async ({ provider, threadId, streamId, activityPage }) => {
+        const entries = turnActivitySeries(f.run).series.get(activityPage.groupId);
+        if (++activityReads === 2) {
+          secondPageStarted.resolve();
+          await heldPage.promise;
+        }
+        return { provider, threadId, streamId, activityPage: {
+          ...activityPage, generation: "live-actions", nextOffset: null, entries,
+        } };
+      },
     });
     if (width === 390) await page.locator("[data-mobile-button='chat']").click();
     const live = page.locator("[data-chat-live]");
@@ -75,9 +84,8 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     assert.equal(await page.getByText("Previous final", { exact: true }).count(), 1);
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);
     await toolSummary.evaluate(summary => { window.__openToolSeries = summary.parentElement; });
-    f.run.activityGroups.find(group => group.activities.length).activities.push({
-      id: "another-live-call", type: "tool", label: "Another live call",
-    });
+    const actions = f.run.activityGroups.find(group => group.activities.length).activities;
+    actions.push({ id: "another-live-call", type: "tool", label: "Another live call" });
     await applyFixtureSnapshot(page, project());
     assert.match(await toolSummary.innerText(), /\(2\)/u);
     assert.ok(await toolSummary.evaluate(summary =>
@@ -87,8 +95,24 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     await toolSummary.click();
     await command.waitFor({ state: "hidden" });
     await toolSummary.click();
-    await live.getByText("Another live call", { exact: true }).waitFor();
+    await secondPageStarted.promise;
+    actions.push({ id: "third-live-call", type: "tool", label: "Third live call" });
+    await applyFixtureSnapshot(page, project());
+    assert.match(await toolSummary.innerText(), /\(3\)/u);
     assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 2);
+    await toolSummary.click();
+    await toolSummary.click();
+    if (width === 390) await toolSummary.click();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 2);
+    heldPage.resolve();
+    if (width === 390) {
+      await live.getByText("Another live call", { exact: true }).waitFor({ state: "attached" });
+      assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 2);
+      await toolSummary.click();
+    }
+    await live.getByText("Third live call", { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 3);
     assert.equal(await live.count(), 1);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     for (let batch = 0; batch < 8 && !trace.some(event => event.metadata.action === "snapshot-live-dom"

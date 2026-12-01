@@ -8186,11 +8186,16 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
   const owner = { key, onToggle, count, pending: false };
   let started = false;
   let requestedCount;
+  let reopenedWhilePending = false;
   actionDisclosureLoads.set(details, owner);
   details.addEventListener("toggle", onToggle);
 
   function onToggle() {
-    if (!details.open || !details.isConnected || owner.pending) return;
+    if (!details.open || !details.isConnected) return;
+    if (owner.pending) {
+      if (scope === "series") reopenedWhilePending = true;
+      return;
+    }
     if (started && (inline || scope === "archive-series" || scope === "series" && requestedCount === owner.count)) return;
     void load(0);
   }
@@ -8233,6 +8238,10 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
       content.append(retry);
     } finally {
       owner.pending = false;
+      if (reopenedWhilePending) {
+        reopenedWhilePending = false;
+        if (current()) onToggle();
+      }
     }
   }
   return details;
