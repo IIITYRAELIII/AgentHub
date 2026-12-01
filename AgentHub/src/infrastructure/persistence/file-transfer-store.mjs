@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS transfer_artifacts (
 );
 CREATE INDEX IF NOT EXISTS transfer_artifacts_owner ON transfer_artifacts(owner,source_key,created_at);
 CREATE INDEX IF NOT EXISTS transfer_artifacts_expiry ON transfer_artifacts(state,expires_at);
+CREATE TABLE IF NOT EXISTS transfer_prepare_reuses (
+  owner TEXT NOT NULL, request_id TEXT NOT NULL, artifact_id TEXT NOT NULL REFERENCES transfer_artifacts(id),
+  PRIMARY KEY(owner,request_id)
+);
 CREATE TABLE IF NOT EXISTS transfer_blocks (
   artifact_id TEXT NOT NULL REFERENCES transfer_artifacts(id), block INTEGER NOT NULL,
   hash TEXT NOT NULL, PRIMARY KEY(artifact_id,block)
@@ -251,7 +255,10 @@ export class FileTransferStore {
         || !aliases.some((alias) => exactText(alias, sourceKey))) {
         throw transferError("transfer-invalid-source", 400);
       }
-      const existing = db.prepare("SELECT * FROM transfer_artifacts WHERE owner=? AND request_id=?").get(owner, requestId);
+      const existing = db.prepare(`SELECT * FROM transfer_artifacts WHERE owner=? AND id=coalesce(
+        (SELECT id FROM transfer_artifacts WHERE owner=? AND request_id=?),
+        (SELECT artifact_id FROM transfer_prepare_reuses WHERE owner=? AND request_id=?))`)
+        .get(owner, owner, requestId, owner, requestId);
       if (existing) {
         const sameSource = aliases.some((alias) => exactText(existing.source_key, alias));
         if (!sameSource) {
@@ -275,7 +282,12 @@ export class FileTransferStore {
           WHERE owner=? AND source_key IN (${placeholders}) AND source_identity_json=? AND name=? AND size=?
             AND state IN ('preparing','publishing','ready') AND expires_at>? ORDER BY created_at DESC LIMIT 1`)
           .get(owner, ...aliases, sourceIdentityValue, name, size, now);
-        if (reusable) return artifactView(reusable);
+        if (reusable) {
+          // Reuse has the same immutable source identity, name and size as the artifact.
+          db.prepare("INSERT INTO transfer_prepare_reuses(owner,request_id,artifact_id) VALUES(?,?,?)")
+            .run(owner, requestId, reusable.id);
+          return artifactView(reusable);
+        }
       }
       const total = db.prepare("SELECT coalesce(sum(size),0) bytes,count(*) count FROM transfer_artifacts WHERE state!='deleted'").get();
       const mine = db.prepare("SELECT coalesce(sum(size),0) bytes,count(*) count FROM transfer_artifacts WHERE owner=? AND state!='deleted'").get(owner);
@@ -368,32 +380,44 @@ export class FileTransferStore {
     return this.#tx((db, now) => {
       const keys = Array.isArray(sourceKeys) ? sourceKeys.map(String) : [];
       if (!keys.length || keys.length > 32) throw transferError("transfer-invalid-source", 400);
-      const sourceIdentityValue = sourceIdentityJson(sourceIdentity);
+      const sourceIdentityValue = sourceIdentityJson(sourceIdentity, { optional: true });
       this.#recoverPreparations(db, now);
       const placeholders = keys.map(() => "?").join(",");
       const artifact = db.prepare(`SELECT * FROM transfer_artifacts WHERE owner=? AND source_key IN (${placeholders})
         AND source_identity_json=? AND state!='deleted' ORDER BY created_at DESC LIMIT 1`)
         .get(owner, ...keys, sourceIdentityValue);
-      if (!artifact) return null;
-      let share = db.prepare("SELECT t.*,s.bytes_served,s.first_byte_at FROM transfer_shares t LEFT JOIN transfer_sessions s ON s.share_id=t.id WHERE t.artifact_id=? ORDER BY t.created_at DESC LIMIT 1")
-        .get(artifact.id);
-      if (share) {
+      // Live capabilities belong to their immutable snapshots. A replacement at
+      // the same path changes which snapshot may be used for new issuance only.
+      const activeShares = db.prepare(`SELECT t.* FROM transfer_artifacts a
+        JOIN transfer_shares t ON t.artifact_id=a.id AND t.owner=a.owner
+        WHERE a.owner=? AND a.source_key IN (${placeholders})
+        AND a.state IN ('preparing','publishing','ready')
+        AND t.state IN ('ready','claimed','downloading','revoking','expiring') AND t.expires_at>?
+        ORDER BY t.created_at DESC,t.rowid DESC`).all(owner, ...keys, now);
+      for (const share of activeShares) {
         this.#expire(db, now, share);
-        share = db.prepare("SELECT t.*,s.bytes_served,s.first_byte_at FROM transfer_shares t LEFT JOIN transfer_sessions s ON s.share_id=t.id WHERE t.id=?")
-          .get(share.id);
+        if (!TERMINAL.has(share.state)) return { artifact: artifactView(artifact), share: this.#ownerShare(db, share.id) };
       }
-      return {
-        artifact: artifactView(db.prepare("SELECT * FROM transfer_artifacts WHERE id=?").get(artifact.id)),
-        share: share ? {
-          ...shareView({ ...share, name: artifact.name, size: artifact.size, sha256: artifact.sha256,
-            failure_code: artifact.failure_code,
-            artifact_state: artifact.state, prepared_bytes: artifact.prepared_bytes }),
-          kid: share.kid,
-          requestId: share.request_id,
-          secretHash: share.secret_hash,
-        } : null,
-      };
+      if (!artifact) return null;
+      const latest = db.prepare("SELECT * FROM transfer_shares WHERE artifact_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1")
+        .get(artifact.id);
+      if (latest) this.#expire(db, now, latest);
+      return { artifact: artifactView(artifact), share: latest ? this.#ownerShare(db, latest.id) : null };
     });
+  }
+  #ownerShare(db, shareId) {
+    const row = db.prepare(`SELECT t.*,a.name,a.size,a.sha256,a.state artifact_state,a.failure_code,
+      a.prepared_bytes,s.bytes_served,s.first_byte_at
+      FROM transfer_shares t JOIN transfer_artifacts a ON a.id=t.artifact_id
+      LEFT JOIN transfer_sessions s ON s.share_id=t.id WHERE t.id=?`).get(shareId);
+    return { ...shareView(row), kid: row.kid, requestId: row.request_id, secretHash: row.secret_hash };
+  }
+  async replayCreate({ owner, artifactId, requestId, ttlMs }) {
+    await this.initialize();
+    if (!this.#database.prepare("SELECT 1 FROM transfer_shares WHERE owner=? AND request_id=?").get(owner, requestId)) {
+      return null;
+    }
+    return this.create({ owner, artifactId, requestId, ttlMs, replayOnly: true });
   }
   create({ owner, artifactId, requestId, kid, secretHash, ttlMs,
     sourceAliases = null, sourceIdentity = null, replayOnly = false }) {
@@ -407,23 +431,11 @@ export class FileTransferStore {
       }
       const requestHash = transferHash(JSON.stringify(["agenthub-transfer-create-v1", owner, artifactId,
         requestId, ttlMs]));
-      const persistedView = (shareId) => {
-        const row = db.prepare(`SELECT t.*,a.name,a.size,a.sha256,a.state artifact_state,a.failure_code,
-          a.prepared_bytes,s.bytes_served,s.first_byte_at
-          FROM transfer_shares t JOIN transfer_artifacts a ON a.id=t.artifact_id
-          LEFT JOIN transfer_sessions s ON s.share_id=t.id WHERE t.id=?`).get(shareId);
-        return {
-          ...shareView(row),
-          kid: row.kid,
-          requestId: row.request_id,
-          secretHash: row.secret_hash,
-        };
-      };
       const old = db.prepare("SELECT * FROM transfer_shares WHERE owner=? AND request_id=?").get(owner, requestId);
       if (old) {
         if (old.request_hash !== requestHash) throw transferError("transfer-request-conflict", 409);
         this.#expire(db, now, old);
-        return persistedView(old.id);
+        return this.#ownerShare(db, old.id);
       }
       if (replayOnly) throw transferError("transfer-client-refresh-required", 409);
       const artifact = db.prepare("SELECT * FROM transfer_artifacts WHERE id=? AND owner=? AND state IN ('preparing','publishing','ready') AND expires_at>?").get(artifactId, owner, now);
@@ -438,7 +450,7 @@ export class FileTransferStore {
       db.prepare("INSERT INTO transfer_shares(id,artifact_id,owner,request_id,request_hash,kid,secret_hash,state,created_at,expires_at) VALUES(?,?,?,?,?,?,?,'ready',?,?)")
         .run(id, artifactId, owner, requestId, requestHash, kid, secretHash, now, now + ttlMs);
       this.#audit(db, now, "created", { shareId: id, artifactId });
-      return persistedView(id);
+      return this.#ownerShare(db, id);
     });
   }
   #expire(db, now, row) {

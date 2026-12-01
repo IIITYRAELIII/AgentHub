@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdtemp, mkdir, open as openFile, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, open as openFile, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -165,7 +165,7 @@ test("file transfer preparation creates an immutable managed snapshot and explic
     "the managed snapshot must not follow later source changes");
   const staleStatus = await value.service.ownerStatus("device:one", source);
   assert.equal(staleStatus.artifact, null, "changed source identity must not project an old ready snapshot");
-  assert.equal(staleStatus.share, null, "changed source identity must not project an old share as current");
+  assert.deepEqual(staleStatus.share, share, "source replacement leaves the original share manageable");
   const [, , kid, shareId, secret] = /^https:\/\/[^/]+\/transfer\/#(v1)\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
   const inspected = await value.service.inspect({ kid, shareId, secret });
   assert.equal(inspected.name, "пример.bin");
@@ -362,7 +362,7 @@ test("same-path same-size replacement creates one new snapshot while the old sha
   await writeFile(source, bytesB);
   const stale = await value.service.ownerStatus(owner, source);
   assert.equal(stale.artifact, null);
-  assert.equal(stale.share, null);
+  assert.deepEqual(stale.share, shareA, "the current path still manages its live immutable capability");
   await assert.rejects(value.service.createShare({ owner, sourcePath: source, artifactId: artifactA.id,
     requestId: "share-stale-a", ttlMs: 3_600_000 }), /transfer-source-changed/u,
   "backend share creation must reject a stale artifact even if a client cached its id");
@@ -395,6 +395,7 @@ test("same-path same-size replacement creates one new snapshot while the old sha
   services.push(restarted);
   const afterRestart = await restarted.ownerStatus(owner, source);
   assert.equal(afterRestart.artifact.id, artifactB.id);
+  assert.deepEqual(afterRestart.share, shareA, "finding the new snapshot must not hide the old share");
   const reused = await restarted.prepare({ owner, sourcePath: source, requestId: "prepare-b-reuse" });
   assert.equal(reused.id, artifactB.id, "unchanged source may reuse its persisted ready snapshot");
   const shareB = await restarted.createShare({ owner, artifactId: artifactB.id,
@@ -411,7 +412,8 @@ test("same-path same-size replacement creates one new snapshot while the old sha
 test("expired ready snapshot is not reused before GC while its prepare receipt still replays", async (t) => {
   let now = Date.now();
   const value = await fixture({ now: () => now });
-  t.after(async () => { await value.service.close(); await rm(value.root, { recursive: true, force: true }); });
+  let restarted;
+  t.after(async () => { await restarted?.close(); await value.service.close(); await rm(value.root, { recursive: true, force: true }); });
   const owner = "device:expired-snapshot";
   const source = path.join(value.workspace, "expires.bin");
   const bytes = Buffer.alloc(64 * 1024, 0x65);
@@ -421,6 +423,8 @@ test("expired ready snapshot is not reused before GC while its prepare receipt s
   await value.service.waitForPreparation(first.id);
   const ready = await value.service.status(owner, first.id);
   assert.equal(ready.state, "ready");
+  const reusedRequest = { owner, sourcePath: source, requestId: "expires:prepare:reuse" };
+  assert.equal((await value.service.prepare(reusedRequest)).id, first.id);
 
   now = ready.expiresAt + 1;
   const replacement = await value.service.prepare({ owner, sourcePath: source, requestId: "expires:prepare:new" });
@@ -434,6 +438,23 @@ test("expired ready snapshot is not reused before GC while its prepare receipt s
   assert.equal(replay.expiresAt, ready.expiresAt);
   assert.deepEqual(await readFile(value.service.artifactPath(first.id)), bytes,
     "creating the replacement must not mutate or delete the old managed bytes before GC");
+  now = ready.expiresAt + 86_400_001;
+  await value.service.gc();
+  await value.service.close();
+  const store = new FileTransferStore({ dataDir: value.dataDir, policy: value.policy, now: () => now });
+  restarted = new FileTransferService({ dataDir: value.dataDir, roots: [value.workspace], store,
+    policy: value.policy, keyring: { currentKid: "test-v1", keys: { "test-v1": value.key } } });
+  t.after(() => restarted.close());
+  const reused = await restarted.prepare(reusedRequest);
+  assert.equal(reused.id, first.id, "expiry, collection and reopening retain the alias receipt");
+  assert.equal(reused.state, "deleted");
+  assert.equal(reused.reserved, false);
+
+  const other = path.join(value.workspace, "other.bin");
+  await writeFile(other, bytes);
+  await assert.rejects(restarted.prepare({ ...reusedRequest, sourcePath: other }), /transfer-request-conflict/u);
+  assert.equal((await restarted.prepare({ ...reusedRequest, requestId: "expires:prepare:after-gc" })).id,
+    replacement.id);
 });
 
 test("pathless owner create permits only exact replay and cannot issue stale bytes", async (t) => {
@@ -460,6 +481,15 @@ test("pathless owner create permits only exact replay and cannot issue stale byt
   "a pathless new request must fail closed instead of issuing the old artifact");
   assert.deepEqual(await downloadIssuedShare(value.service, issued), oldBytes,
     "the replayed old capability remains bound to its original immutable bytes");
+
+  await rename(source, path.join(value.workspace, "renamed.bin"));
+  const modernRequest = { owner, sourcePath: source, artifactId: artifact.id,
+    requestId: "legacy:share", ttlMs: 3_600_000 };
+  assert.equal((await value.service.createShare(modernRequest)).id, issued.id);
+  await assert.rejects(value.service.createShare({ ...modernRequest, ttlMs: 86_400_000 }),
+    /transfer-request-conflict/u);
+  await assert.rejects(value.service.createShare({ ...modernRequest, requestId: "modern:fresh" }), { code: "ENOENT" });
+  await assert.rejects(value.service.createShare({ ...modernRequest, owner: "other-owner" }), { code: "ENOENT" });
 });
 
 test("same-size replacement during preparation fails closed without publishing mixed bytes", async (t) => {
@@ -527,7 +557,14 @@ test("legacy ready artifacts without source identity migrate fail-closed and are
   await store.initialize();
   const sourceIdentity = { dev: "1", ino: "2", size: 1, mtimeNs: "3", ctimeNs: "4" };
   assert.equal(await store.ownerFile("device:legacy", ["source:legacy"], sourceIdentity), null,
-    "unknown legacy identity must not project stale ready state");
+    "unknown legacy identity is not a reusable snapshot");
+  const legacyShare = await store.create({ owner: "device:legacy", artifactId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    requestId: "legacy-share", kid: "legacy-kid", secretHash: "legacy-hash", ttlMs: 3_600_000 });
+  const management = await store.ownerFile("device:legacy", ["source:legacy"], sourceIdentity);
+  assert.equal(management.artifact, undefined);
+  assert.equal(management.share.id, legacyShare.id);
+  assert.equal(await store.ownerFile("foreign-device", ["source:legacy"], sourceIdentity), null);
+  assert.deepEqual(await store.revoke("device:legacy", management.share.id), { id: legacyShare.id, state: "revoked" });
   const replacement = await store.reserve({ owner: "device:legacy", sourceKey: "source:legacy",
     sourceIdentity, requestId: "replacement-request", name: "legacy.bin", size: 1,
     availableBytes: 2 * 1024 ** 3 });

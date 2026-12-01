@@ -433,22 +433,32 @@ export class FileTransferService {
 
   async createShare({ owner, artifactId, requestId, ttlMs, sourcePath = null, replayOnly = false }) {
     const ownerId = String(owner), artifactKey = String(artifactId), requestKey = String(requestId);
-    const issuanceKid = this.#keyring.currentKid;
-    const issuanceKey = this.#keyring.keys.get(issuanceKid);
-    const issuanceSecret = derivedSecret(issuanceKey, "share", ownerId, artifactKey, requestKey, ttlMs);
-    const secretHash = transferMac(issuanceKey, "share", issuanceSecret);
-    let sourceBinding = {};
-    if (sourcePath !== null) {
-      const { target } = await this.#resolveSourcePath(sourcePath);
-      const info = await stat(target, { bigint: true });
-      if (!info.isFile() || info.size < 1n || info.size > BigInt(this.#policy.maxBytes)) {
-        throw transferError("transfer-invalid-source", 400);
+    const request = { owner: ownerId, artifactId: artifactKey, requestId: requestKey, ttlMs };
+    let share = sourcePath === null ? null : await this.#store.replayCreate(request);
+    if (!share) {
+      let sourceBinding = {};
+      if (sourcePath !== null) {
+        try {
+          const { target } = await this.#resolveSourcePath(sourcePath);
+          const info = await stat(target, { bigint: true });
+          if (!info.isFile() || info.size < 1n || info.size > BigInt(this.#policy.maxBytes)) {
+            throw transferError("transfer-invalid-source", 400);
+          }
+          sourceBinding = { sourceAliases: this.#sourceAliases(target), sourceIdentity: sourceIdentity(info) };
+        } catch (error) {
+          // A concurrent exact request may commit while the source is being checked.
+          share = await this.#store.replayCreate(request);
+          if (!share) throw error;
+        }
       }
-      sourceBinding = { sourceAliases: this.#sourceAliases(target), sourceIdentity: sourceIdentity(info) };
+      if (!share) {
+        const kid = this.#keyring.currentKid;
+        const key = this.#keyring.keys.get(kid);
+        const secret = derivedSecret(key, "share", ownerId, artifactKey, requestKey, ttlMs);
+        share = await this.#store.create({ ...request, kid, secretHash: transferMac(key, "share", secret),
+          replayOnly: replayOnly === true, ...sourceBinding });
+      }
     }
-    const share = await this.#store.create({ owner: ownerId, artifactId: artifactKey,
-      requestId: requestKey, kid: issuanceKid, secretHash, ttlMs, replayOnly: replayOnly === true,
-      ...sourceBinding });
     const persistedKey = this.#keyring.keys.get(share.kid);
     if (!persistedKey) throw transferError("transfer-unavailable", 410);
     const secret = derivedSecret(persistedKey, "share", ownerId, artifactKey, requestKey, ttlMs);
@@ -625,10 +635,9 @@ export class FileTransferService {
     await this.initialize();
     const { target } = await this.#resolveSourcePath(sourcePath);
     const info = await stat(target, { bigint: true });
-    if (!info.isFile() || info.size < 1n || info.size > BigInt(this.#policy.maxBytes)) {
-      throw transferError("transfer-invalid-source", 400);
-    }
-    const result = await this.#store.ownerFile(String(owner), this.#sourceAliases(target), sourceIdentity(info));
+    const usable = info.isFile() && info.size >= 1n && info.size <= BigInt(this.#policy.maxBytes);
+    const result = await this.#store.ownerFile(String(owner), this.#sourceAliases(target), usable ? sourceIdentity(info) : null);
+    if (!usable && !result?.share) throw transferError("transfer-invalid-source", 400);
     let share = result?.share ?? null;
     if (["preparing", "ready"].includes(share?.state)) {
       const key = this.#keyring.keys.get(share.kid);
