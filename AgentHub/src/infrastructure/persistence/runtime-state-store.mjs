@@ -353,10 +353,13 @@ export class RuntimeStateStore {
     return this.#messageCommands.overlay(readMergedRuntimeState(this.#database));
   }
 
-  save(value) {
-    this.#messageCommands.projectSnapshot(value);
-    const compacted = this.#messageCommands.withoutOwnedProjections(value);
-    return this.#writer.request("save-state", { content: JSON.stringify(compacted) });
+  save(value, timing = null) {
+    const sync = (phase, operation) => timing ? timing.sync(phase, operation) : operation();
+    sync("ledger", () => this.#messageCommands.projectSnapshot(value, timing?.ledger));
+    const compacted = sync("compaction", () => this.#messageCommands.withoutOwnedProjections(value));
+    const content = sync("serialization", () => JSON.stringify(compacted));
+    if (timing && typeof content === "string") timing.serializedCodeUnits = content.length;
+    return sync("writerDispatch", () => this.#writer.request("save-state", { content }));
   }
 
   saveDeferredIntake({ item, destination = "pending", receipt = null }) {
