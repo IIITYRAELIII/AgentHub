@@ -2334,6 +2334,7 @@ export class TaskIntegrationGitService {
           // The previous terminal proof already verifies its exact tree. Only
           // changes to that selected path set can invalidate the saved proof.
           if (!changed.some(file => retained.has(file))) return;
+          // Replay may carry an accepted edit to a rename destination outside the prior path index.
           if (clone.shared && Array.isArray(prefix.manifest.retainedReleasePaths)
               && stableManifest(retainedTasks) === stableManifest(prefix.tasks)) {
             return measureTaskOperation("native:await-retained-delta",
