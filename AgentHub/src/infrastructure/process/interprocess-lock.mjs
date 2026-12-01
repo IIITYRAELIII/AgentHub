@@ -158,7 +158,7 @@ function ownerPayload(value, extra = {}) {
   })}\n`;
 }
 
-async function readOwner(lockPath) {
+async function readOwner(lockPath, held = null) {
   try {
     const entries = await measureTaskOperationAwait("lock-owner-readdir-await", () => readdir(lockPath));
     const candidates = entries.filter((entry) => entry === "owner.json" || /^owner-[a-f0-9]{64}\.json$/u.test(entry));
@@ -167,8 +167,9 @@ async function readOwner(lockPath) {
     }
     if (candidates.length !== 1) return { unresolved: true };
     const fileName = candidates[0];
+    const ownerPath = path.join(lockPath, fileName);
     const value = JSON.parse(await measureTaskOperationAwait("lock-owner-read-await",
-      () => readFile(path.join(lockPath, fileName), "utf8")));
+      () => held?.owner?.fileName === fileName ? readHeldOwner(ownerPath, held) : readFile(ownerPath, "utf8")));
     const token = String(value?.token ?? "");
     const format = fileName === "owner.json" ? "legacy" : "token";
     if (!token || (format === "token" && ownerFileName(token) !== fileName)) {
@@ -182,7 +183,7 @@ async function readOwner(lockPath) {
       leaseExpiresAt: Number(value?.leaseExpiresAt),
       releasedAt: value?.releasedAt == null ? Number.NaN : Number(value.releasedAt),
       fileName,
-      ownerPath: path.join(lockPath, fileName),
+      ownerPath,
       format,
     };
   } catch (error) {
@@ -191,6 +192,28 @@ async function readOwner(lockPath) {
     if (["EPERM", "EACCES", "EBUSY"].includes(error?.code)) return { unresolved: true };
     throw error;
   }
+}
+
+async function readHeldOwner(ownerPath, { handle, fileIdentity, initialOwnerBytes }) {
+  if (handle && fileIdentity?.ino) {
+    // The existing open Windows handle saves reopening, sizing and closing
+    // the tiny immutable owner file. Read from offset zero on every fence.
+    // The canonical entry must still name that file, even if the old handle
+    // remains readable after the directory or entry is moved.
+    const buffer = Buffer.alloc(initialOwnerBytes + 1);
+    const [read, entry] = await Promise.allSettled([
+      handle.read(buffer, 0, buffer.length, 0),
+      lstat(ownerPath, { bigint: true }),
+    ]);
+    if (read.status === "fulfilled" && entry.status === "fulfilled"
+        && entry.value.isFile() && sameFileIdentity(fileIdentity, entry.value)
+        && entry.value.size === BigInt(read.value.bytesRead) && read.value.bytesRead < buffer.length) {
+      return buffer.toString("utf8", 0, read.value.bytesRead);
+    }
+  }
+  // A replaced, extended or nonstandard entry keeps the canonical reader's
+  // original ownership, release-marker and error semantics.
+  return readFile(ownerPath, "utf8");
 }
 
 function sameOwnerIdentity(expected, actual) {
@@ -211,7 +234,7 @@ function sameOwner(expected, actual) {
 
 async function renewLease(lockPath, token, _staleMs, ownership = null) {
   const expected = ownership?.owner ?? { token };
-  const owner = await readOwner(lockPath);
+  const owner = await readOwner(lockPath, ownership);
   if (ownership?.owner) return sameOwner(expected, owner);
   return owner?.token === token && !owner?.unresolved && !Number.isFinite(owner?.releasedAt);
 }
@@ -389,7 +412,8 @@ async function createOwnership(lockPath, token, staleMs, processInstanceId, publ
         }
       } finally { settlePublication(); }
     }
-    return { lockPath, token, owner, handle, directoryObservation: published };
+    return { lockPath, token, owner, handle, fileIdentity: preparedFile,
+      initialOwnerBytes: Buffer.byteLength(ownerPayload(owner)), directoryObservation: published };
   } catch (error) {
     staged?.identify(null);
     published?.forget();
