@@ -250,10 +250,12 @@ to truncate or infer an annotation source.
 
 ## Invariants
 
-- Collapsed long Inter-Stream reports activate only complete Task links in the
-  existing bounded preview. Other text stays literal, including link-shaped
-  code and truncated tokens. The full body renders on disclosure, and message
-  copy uses the original full text.
+- Inter-Stream user messages start collapsed in the chat and in the active or
+  retained turn timeline. The collapsed card shows its service heading and one
+  line of literal preview next to "Показать ещё". The full body, Task links and
+  attachments render on disclosure, while copy uses the original full text.
+  Ordinary user messages keep the existing height-based disclosure and
+  authorship still comes from the canonical projection (ADR-HUB-535).
 
 - Copying a selected ordered list inside one message preserves its visible
   ordinals in plain text, including a non-one start, selected item values,

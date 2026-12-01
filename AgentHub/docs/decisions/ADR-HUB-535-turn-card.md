@@ -17,3 +17,10 @@ predecessor when available. They retain the tool's first binding when the
 status changes. Older records without that binding remain readable in their
 retained group order. The existing terminal, ready and read owners remain
 responsible for their respective state.
+
+Inter-Stream input uses the same compact disclosure in the active timeline,
+retained timeline and standalone chat card. Before expansion it shows the
+service heading and one literal line of message text beside "Показать ещё".
+Expansion materializes the full message and restores its links, attachments
+and actions. Input from the user keeps the previous height and disclosure
+behavior.

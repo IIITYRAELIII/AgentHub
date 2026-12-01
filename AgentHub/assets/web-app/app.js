@@ -7153,9 +7153,7 @@ function updateUserMessageDisclosure(article) {
     return;
   }
 
-  const expanded = Boolean(id && expandedUserMessageIds.has(id));
-  syncDeferredUserMessageBody(body, expanded);
-  body.classList.toggle("is-collapsed", !expanded);
+  const interstream = article.classList.contains("msg-interstream");
   const button = existing ?? el("button", {
     type: "button",
     class: "msg-disclosure",
@@ -7172,18 +7170,21 @@ function updateUserMessageDisclosure(article) {
       ),
     );
   };
-  renderButton(expanded);
-  button.setAttribute("aria-expanded", String(expanded));
+  const setExpanded = (expanded) => {
+    syncDeferredUserMessageBody(body, expanded);
+    body.classList.toggle("is-collapsed", !expanded);
+    if (interstream) bubble.toggleAttribute("data-interstream-collapsed", !expanded);
+    renderButton(expanded);
+    button.setAttribute("aria-expanded", String(expanded));
+  };
+  setExpanded(Boolean(id && expandedUserMessageIds.has(id)));
   button.onclick = () => {
     const nextExpanded = body.classList.contains("is-collapsed");
-    syncDeferredUserMessageBody(body, nextExpanded);
-    body.classList.toggle("is-collapsed", !nextExpanded);
     if (id) {
       if (nextExpanded) expandedUserMessageIds.add(id);
       else expandedUserMessageIds.delete(id);
     }
-    renderButton(nextExpanded);
-    button.setAttribute("aria-expanded", String(nextExpanded));
+    setExpanded(nextExpanded);
   };
   if (!existing) bubble.append(button);
 }
@@ -7826,50 +7827,6 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
     cursor = match.index + token.length;
   }
   target.append(document.createTextNode(text.slice(cursor)));
-}
-
-function appendReportPreviewLine(target, line) {
-  let cursor = 0;
-  for (const { index, token } of MessageView.inlineMarkdownTokens(line)) {
-    const before = line.slice(0, index);
-    if ((before.match(/\\+$/u)?.[0].length ?? 0) % 2) continue;
-    if (token.startsWith("*")) {
-      const width = token.startsWith("**") ? 2 : 1;
-      target.append(line.slice(cursor, index + width));
-      appendReportPreviewLine(target, token.slice(width, -width));
-      target.append(token.slice(-width));
-    } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
-      target.append(line.slice(cursor, index));
-      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
-    } else {
-      continue;
-    }
-    cursor = index + token.length;
-  }
-  target.append(line.slice(cursor));
-}
-
-function renderDeferredMessagePreview(target, source, message) {
-  const preview = el("p", { class: "msg-deferred-preview" });
-  if (message.kind !== "interstream" || !/agent-hub:\/\/task\//iu.test(source)) {
-    preview.textContent = source;
-  } else {
-    let fence = null;
-    const lines = source.split(/(\r\n?|\n)/u);
-    for (let index = 0; index < lines.length; index += 2) {
-      if (index) preview.append(lines[index - 1]);
-      const line = lines[index];
-      if (fence) {
-        preview.append(line);
-        if (MessageView.markdownFenceEnd(line, fence)) fence = null;
-      } else if ((fence = MessageView.markdownFenceStart(line))) {
-        preview.append(line);
-      } else {
-        appendReportPreviewLine(preview, line);
-      }
-    }
-  }
-  target.append(preview);
 }
 
 function markdownTableCells(line) {
@@ -8778,6 +8735,7 @@ function syncAnswerEnd(article, message) {
 function renderMessage(message, { readOnly = false, task = currentTask() } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
+  const interstream = role === "user" && message.kind === "interstream";
   const subagent = role === "agent" && message.kind === "subagent";
   const subagentTitle = subagent ? subagentResponseTitle(message) : "";
   const article = el(subagent ? "details" : "article", {
@@ -8865,7 +8823,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     body.dataset.deferredMessageBody = "";
     configureDeferredUserMessageBody(body, {
       expanded: Boolean(message.id && expandedUserMessageIds.has(message.id)),
-      renderPreview: (target) => renderDeferredMessagePreview(target, deferredPreview, message),
+      renderPreview: (target) => target.append(el("p", { class: "msg-deferred-preview", text: deferredPreview })),
       renderFull: renderBody,
     });
   } else renderBody(body);
@@ -8886,6 +8844,10 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     : null;
   if (!maintenance && role === "user") {
     article.append(el("div", { class: "msg-user-bubble" }, [body, attachmentStrip]));
+    if (interstream) {
+      article.classList.add("msg-interstream");
+      updateUserMessageDisclosure(article);
+    }
   } else if (!maintenance) {
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
@@ -9146,14 +9108,16 @@ function focusResponseAnnotationCard(button) {
   const index = String(button?.dataset?.responseCitationIndex ?? "");
   if (!targetKey || !index) return false;
   const root = renderedResponseAnnotationSourceRoot(targetKey);
-  const target = root?.querySelector?.(
+  const article = root?.matches(".msg-user") ? root : root?.querySelector(":scope > .msg-user");
+  if (!article) return false;
+  materializeDeferredCitationSource(article, "message-body");
+  const target = article.querySelector(
     `.msg-annotation-content[data-response-annotation-index="${index}"]`,
   );
   if (!target) return false;
-  const article = target.closest(".msg-user");
-  const exchange = article?.closest("details[data-turn-history]");
+  const exchange = article.closest("details[data-turn-history]");
   if (exchange) exchange.open = true;
-  const body = article?.querySelector(".msg-body[data-user-message-disclosure]");
+  const body = article.querySelector(".msg-body[data-user-message-disclosure]");
   if (body?.classList.contains("is-collapsed")) {
     const id = messageDisclosureId(article);
     if (id) expandedUserMessageIds.add(id);

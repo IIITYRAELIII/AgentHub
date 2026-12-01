@@ -395,6 +395,10 @@
           String(message?.responseAnnotationRequest ?? message?.text ?? "").trim(),
         ].filter(Boolean).join("\n")
       : String(message?.text ?? "");
+    if (message.kind === "interstream") {
+      return text.trimStart().slice(0, DEFERRED_USER_MESSAGE_PREVIEW_CHARS)
+        .split(/\r\n?|\n/u, 1)[0].trimEnd();
+    }
     if (text.length < DEFERRED_USER_MESSAGE_THRESHOLD) return null;
     const head = text.slice(0, DEFERRED_USER_MESSAGE_PREVIEW_CHARS);
     const newline = head.lastIndexOf("\n");
