@@ -8167,12 +8167,15 @@ function clearActionDisclosure(details) {
   actionDisclosureLoads.delete(details);
 }
 
-function configureActionDisclosure(details, content, identity, scope, groupId, archiveSource, { inline = false } = {}) {
+function configureActionDisclosure(details, content, identity, scope, groupId, archiveSource, { inline = false, count } = {}) {
   const { provider, threadId, turnId } = identity;
   const streamId = identity.streamId ?? "";
   const key = JSON.stringify([streamId, provider, threadId, turnId, scope, groupId, archiveSource, inline]);
   const previous = actionDisclosureLoads.get(details);
-  if (previous?.key === key) return details;
+  if (previous?.key === key) {
+    previous.count = count;
+    return details;
+  }
   clearActionDisclosure(details);
   if (!inline) {
     deferredDisclosureControllers.get(details)?.dispose();
@@ -8180,14 +8183,15 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
     details.open = false;
   }
   content.replaceChildren();
-  const owner = { key, onToggle, pending: false };
+  const owner = { key, onToggle, count, pending: false };
   let started = false;
+  let requestedCount;
   actionDisclosureLoads.set(details, owner);
   details.addEventListener("toggle", onToggle);
 
   function onToggle() {
-    if (!details.open || ((inline || scope.endsWith("series")) && started) || !details.isConnected) return;
-    started = true;
+    if (!details.open || !details.isConnected || owner.pending) return;
+    if (started && (inline || scope === "archive-series" || scope === "series" && requestedCount === owner.count)) return;
     void load(0);
   }
   async function load(offset, generation) {
@@ -8198,7 +8202,11 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
       text: "..................",
     });
     const current = () => details.isConnected && actionDisclosureLoads.get(details) === owner;
-    if (offset === 0) content.replaceChildren(status);
+    if (offset === 0) {
+      started = true;
+      requestedCount = owner.count;
+      content.replaceChildren(status);
+    }
     else content.append(status);
     try {
       const read = new Promise((resolve, reject) => emit("history:activity-page", {
@@ -8240,7 +8248,7 @@ function activityFeedNode(activities, {
   if (lazy && existing) {
     renderActivityDisclosureSummary(existing.querySelector("summary"), { count, label });
     return configureActionDisclosure(existing, existing.querySelector(".activity-list"), identity, scope,
-      requestedGroup, archiveSource);
+      requestedGroup, archiveSource, { count });
   }
   const content = el("div", { class: "activity-list", "data-deferred-disclosure-content": "" });
   const details = el("details", {
@@ -8250,7 +8258,7 @@ function activityFeedNode(activities, {
     activityDisclosureSummary({ count: count ?? values.length, label }),
     content,
   ]);
-  if (lazy) return configureActionDisclosure(details, content, identity, scope, requestedGroup, archiveSource);
+  if (lazy) return configureActionDisclosure(details, content, identity, scope, requestedGroup, archiveSource, { count });
   return configureDeferredDisclosure(details, content, (target) => {
     target.replaceChildren(...values.map(activityItemNode));
   });
