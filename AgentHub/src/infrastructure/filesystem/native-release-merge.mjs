@@ -812,7 +812,7 @@ async function retainedReplayBatch(git, replays) {
     results.push({ ...replay, replayTree, conflicts: new Set(records.slice(offset, end)) });
     offset = end + 1;
   }
-  if (offset !== records.length - 1) throw failure("Selected Task content replay is unavailable");
+  if (offset !== records.length - 1 || records[offset] !== "") throw failure("Selected Task content replay is unavailable");
   return results;
 }
 

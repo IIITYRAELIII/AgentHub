@@ -570,6 +570,13 @@ test("retained delta requires the exact Git tree and still detects removal throu
   const input = { git: check, tasks, head, tree, contentBase: baseCommit,
     paths: ["already accepted.txt", "moved.txt"] };
   await assertRetainedReleasePathDelta({ ...input, head: prefix, tree: prefixTree });
+  const invalidTail = async (args, options) => {
+    const output = await check(args, options);
+    return args[0] === "merge-tree" && args.includes("--stdin")
+      ? Buffer.concat([output, Buffer.from("unexpected")]) : output;
+  };
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, git: invalidTail, head: prefix, tree: prefixTree }),
+    { code: "RELEASE_NATIVE_HISTORY_REQUIRED" });
   await assert.rejects(assertRetainedReleasePathDelta({ ...input, tree: baseTree }), /head or tree changed/u);
   await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: baseCommit, tree: baseTree }),
     { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
