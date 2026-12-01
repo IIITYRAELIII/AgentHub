@@ -15,7 +15,7 @@ export class TaskAbsorptionCompositionError extends Error {
 
 export class ReleaseCandidateFrozenError extends Error {
   constructor() {
-    super("Release is frozen until completion. Task status was not changed; keep new work in Test and repeat acceptance after the release.");
+    super("Release is frozen until completion. Task status was not changed; keep new work in Test and repeat Accept after the release.");
     this.code = "RELEASE_CANDIDATE_FROZEN";
   }
 }
@@ -39,7 +39,7 @@ export class TaskLifecycleBeginRejectedError extends Error {
 
 export class TaskLifecycleNoEffectError extends Error {
   constructor(evidence, { cause } = {}) {
-    super(evidence.code === "WORKFLOW_AWAIT_NOT_ADMITTED" ? "Task Await was not admitted; its original lifecycle is fenced"
+    super(evidence.code === "WORKFLOW_AWAIT_NOT_ADMITTED" ? "Task Accept was not admitted; its original lifecycle is fenced"
       : evidence.code === "WORKFLOW_REVISION_CHANGED"
       ? "Task workflow cutover revision changed" : "Task workflow cutover status changed", { cause });
     this.code = "TASK_WORKFLOW_NO_EFFECT";

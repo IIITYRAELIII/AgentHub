@@ -203,7 +203,7 @@ The retirement owner proves complete original object/tag/raw preservation and
 the original native graph/review through the SAME admitted maintenance child.
 It retains the canonical completed Task evidence, raw integration record,
 deterministic archive intent and full binding. This storage proof does not give
-an old candidate current selected-content certification; ordinary Test/Await
+an old candidate current selected-content certification; ordinary Integrate/Accept
 and historical Task readers keep that check. An unreviewed graph, foreign or
 changed original, incomplete archive or late source data still refuses. See
 ADR-HUB-385-historical-capture-preservation.

@@ -6,9 +6,9 @@ automatic publication/recovery or automatic Task finalization. No replacement
 orchestrator is introduced. Archived receipts, frozen artifacts and SQLite
 history remain under their original identities and are not replayed/deleted.
 
-Tasks keep CRUD/history/checklists, managed claim/branches, Test in dev, Await
+Tasks keep CRUD/history/checklists, managed claim/branches, Integrate in dev, Accept
 in PreRelease, native conflict continuation and existing content/authority/CAS
-guards. Task Await is acceptance into PreRelease, not installation or Done.
+guards. Accept integrates the Task result into PreRelease, not installation or Done.
 
 ## Manual delivery order
 

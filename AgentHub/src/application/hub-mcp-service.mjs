@@ -782,9 +782,9 @@ export class HubMcpService {
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
         dependency_override_reason: { type: "string", maxLength: 2000, description: "Only for an explicit user instruction to bypass a prerequisite release wait, e.g. Task consolidation. Persist that instruction here; ordinary start is not an override." },
       }, ["task_id"]),
-      tool("hub_task_status_update", "Change workflow status only after exact Git result evidence is integrated. Test/Await/Done fail closed when no result or integration fails. Await also composes the accepted result into PreRelease before it commits: a composition conflict leaves the Task in Test with the last good candidate.", {
+      tool("hub_task_status_update", "Change Task workflow status. Integrate (`testing`) integrates the exact result into dev. Accept (`awaiting_implementation`) composes it into PreRelease and leaves the Task in Test if composition fails. Integrate, Accept and Done require exact Git evidence.", {
         task_id: { type: "string" },
-        manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Confirmed manual release identity for Done with exact Task/status CAS; does not create a Test reference.", properties: {
+        manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Confirmed manual release identity for Done with exact Task/status CAS; does not create an Integrate reference.", properties: {
           revision: { type: "string", pattern: "^[a-f0-9]{40}$" }, releaseId: { type: "string" }, manifestSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
         } },
         status: { type: "string", enum: ["new", "in_progress", "blocked", "testing", "awaiting_implementation", "done"] },
@@ -802,7 +802,7 @@ export class HubMcpService {
         selected_proof_bundle_path: { type: "string", description: "Immutable selected-composition proof bundle; preview has no live Git or lifecycle effect." },
         selected_proof_bundle_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
         selected_published_resolution: { type: "object", description: "Historical original reconciliation envelope; new selected materialization admission is closed." },
-        selected_absorption_handoff: { type: "object", description: "Compatibility field for explicit historical absorption. Ordinary Task branch merges use Test on the final commit." },
+        selected_absorption_handoff: { type: "object", description: "Compatibility field for explicit historical absorption. Ordinary Task branch merges use Integrate on the final commit." },
         selected_proof_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         selected_preview_request_id: { type: "string", description: "Exact original preview request_id on confirmation." },
         expected_selected_preview_hash: { type: "string", pattern: "^[0-9a-f]{64}$", description: "Omit for preview; exact returned hash is required for confirmation." },
@@ -819,7 +819,7 @@ export class HubMcpService {
             offset: { type: "integer", minimum: 0 },
           }, description: "Read one bounded page of an omitted archive preview. Include the exact operation arguments hash and Task id." },
       }, ["operation_request_id"]),
-      tool("hub_task_operation_cancel", "Stop one exact claim/Test/Await worker, preserving its original receipt and prior unknown effects. Historical workers require verified retirement; a requested cancellation is not yet stopped.", {
+      tool("hub_task_operation_cancel", "Stop one exact claim/Integrate/Accept worker, preserving its original receipt and prior unknown effects. Historical workers require verified retirement; a requested cancellation is not yet stopped.", {
         task_id: { type: "string" }, operation_request_id: { type: "string" },
         request_id: { type: "string" }, expected_arguments_hash: { type: "string" },
         expected_task_revision: { type: "integer" }, confirm_cancel: { type: "boolean" },
@@ -859,7 +859,7 @@ export class HubMcpService {
         cutover_projector_sha256: { type: "string", description: "Required only to reproduce an original local cutover receipt." },
         cutover_source_task_id: { type: "string", description: "Required only when the original local cutover used a separate source Task." },
         cutover_source_task_revision: { type: "integer", minimum: 1, description: "Required only when the original local cutover used a separate source Task." },
-        initial_native_test: { type: "object", description: "Complete original local initial native Test identity, for terminal reconciliation only. Pending source recovery uses the existing local cutover entry." },
+        initial_native_test: { type: "object", description: "Complete original local initial native Integrate identity, for terminal reconciliation only. Pending source recovery uses the existing local cutover entry." },
         native_resolution_review: { type: "object", description: "Supply exactly the reviewed resolution argument of the original status request." },
         squash_source_task_id: { type: "string" },
         squash_source_task_revision: { type: "integer", minimum: 1 },
@@ -880,7 +880,7 @@ export class HubMcpService {
         selected_proof_bundle_path: { type: "string" },
         selected_proof_bundle_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
         selected_published_resolution: { type: "object", description: "Historical original reconciliation envelope; new selected materialization admission is closed." },
-        selected_absorption_handoff: { type: "object", description: "Exact original saved/stopped handoff for native or admitted historical Test reconciliation." },
+        selected_absorption_handoff: { type: "object", description: "Exact original saved/stopped handoff for native or admitted historical Integrate reconciliation." },
         selected_proof_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         selected_preview_request_id: { type: "string" },
         expected_selected_preview_hash: { type: "string", pattern: "^[0-9a-f]{64}$" },
@@ -902,7 +902,7 @@ export class HubMcpService {
         task_id: { type: "string" },
         confirm_cleanup: { type: "boolean", description: "Optional legacy selector. Supplying the preview token selects confirmation." },
         expected_cleanup_token: { type: "string" },
-        absorbed_into_task_id: { type: "string", description: "Surviving tested Task that contains the source work. The source must already be returned from Test/Await." },
+        absorbed_into_task_id: { type: "string", description: "Surviving tested Task that contains the source work. The source must already be returned from Test or Await status." },
         absorption_mode: { type: "string", enum: ["published_duplicate"], description: "An open zero-own-delta source whose survivor is already Done and exactly published." },
         completion_mode: { type: "string", enum: ["close", "published_release_service", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"], description: "Archive retains history and workflow status. Manual delivery verifies actual delivery. Abandoned release service preserves exact failed release history." },
         retain_artifacts: { type: "boolean", description: "For archive only. On confirmation use the exact retainArtifacts value returned in its preview." },
@@ -1283,22 +1283,22 @@ export class HubMcpService {
     if (args.initial_native_test != null) {
       const identity = normalizedInitialNativeTest(args.initial_native_test);
       if (argumentsHash({ initial_native_test: identity }) !== argumentsHash({ initial_native_test: args.initial_native_test })) {
-        throw new Error("Initial native Test requires canonical exact source arguments");
+        throw new Error("Initial native Integrate requires canonical exact source arguments");
       }
       if (args.status !== "testing" || args.expected_workflow_status !== "in_progress"
           || !Number.isInteger(args.expected_task_revision) || args.expected_task_revision < 1
           || Object.keys(args).some(key => !["context_token", "request_id", "task_id", "status",
             "expected_task_revision", "expected_workflow_status", "initial_native_test", "native_resolution_review"].includes(key))) {
-        throw new Error("Initial native Test requires exact ordinary Progress CAS and no other cutover family");
+        throw new Error("Initial native Integrate requires exact ordinary Progress CAS and no other cutover family");
       }
       if (typeof verifySource !== "function" || typeof inspectInstalledNativeOwner !== "function") {
-        throw new Error("Initial native Test requires the existing local source inspection entrypoint");
+        throw new Error("Initial native Integrate requires the existing local source inspection entrypoint");
       }
       const original = this.workspaceCatalog.mcpOperation?.(args.request_id);
       if (original && (original.workspaceId !== context.workspaceId || original.streamId !== context.streamId
           || original.provider !== context.provider || original.threadId !== context.auditThreadId
           || original.toolName !== "hub_task_status_update" || original.argumentsHash !== argumentsHash(args))) {
-        throw new Error("Initial native Test original caller or arguments changed");
+        throw new Error("Initial native Integrate original caller or arguments changed");
       }
       const source = { kind: "initial-native-test", identity, verifySource, inspectInstalledNativeOwner,
         authority: { workspaceId: context.workspaceId, streamId: context.streamId,
@@ -1310,7 +1310,7 @@ export class HubMcpService {
           expectedWorkflowStatus: args.expected_workflow_status, initialNativeTest: identity,
           verifyInitialNativeTest: source,
         });
-        if (!recovered.resolved) throw new Error(`Initial native Test original remains UNKNOWN: ${recovered.error ?? "readback incomplete"}`);
+        if (!recovered.resolved) throw new Error(`Initial native Integrate original remains UNKNOWN: ${recovered.error ?? "readback incomplete"}`);
       }
       return this.#mutate(context, "hub_task_status_update", args, () => this.#updateTaskWorkflowStatus(context, args, { source }));
     }
@@ -2106,7 +2106,7 @@ export class HubMcpService {
       stage: "task-workflow-input-validation", outcome: "succeeded", monotonicDurationMs: performance.now() - validationStarted,
       metadata: { valid: 1 } }); pending?.catch?.(() => {}); } catch {}
     if (initialNativeTest != null && source?.kind !== "initial-native-test") {
-      throw new TaskInputValidationError("Initial native Test requires the supported local cutover entrypoint");
+      throw new TaskInputValidationError("Initial native Integrate requires the supported local cutover entrypoint");
     }
     if ((sourceTaskId != null || sourceTaskRevision != null) && !source) {
       throw new Error("Cross-Task cutover requires the supported local cutover entrypoint");
@@ -2129,12 +2129,12 @@ export class HubMcpService {
       throw new TaskInputValidationError("Manual delivery Done cannot combine another integration input");
     }
     if (selectedRequested) {
-      throw Object.assign(new TaskInputValidationError("New selected materialization is closed; use ordinary native Git Test and isolated conflict resolution"),
+      throw Object.assign(new TaskInputValidationError("New selected materialization is closed; use ordinary native Git Integrate and isolated conflict resolution"),
         { code: "TASK_NATIVE_GIT_REQUIRED" });
     }
     if (selectedAbsorptionHandoff != null && (workflowStatus !== "testing" || squashRequested || source
         || expectedRevision == null || expectedWorkflowStatus !== "in_progress")) {
-      throw new TaskInputValidationError("Native absorption requires exact ordinary Test CAS from Progress");
+      throw new TaskInputValidationError("Native absorption requires exact ordinary Integrate CAS from Progress");
     }
     if (squashRequested) {
       if (squashValues.some((value) => value == null)) {

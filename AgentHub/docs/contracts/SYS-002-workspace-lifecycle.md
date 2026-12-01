@@ -253,7 +253,7 @@ and lifecycle outcome remain available as history.
 
 The bounded local squash bootstrap is the only exception to the ordinary
 Test-to-Test admission precondition. It may start with the survivor in Progress
-only when that survivor still has its exact previously accepted Test result and
+only when that survivor still has its exact previously accepted Integrate result and
 the source remains in Test. The pending lifecycle transition does not project a
 synthetic Test state. The survivor becomes Test, and the source returns to
 Progress, only in the same two-row commit after exact cutover and squash Git

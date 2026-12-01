@@ -41,7 +41,7 @@ export class TaskIntegrationConflictError extends Error {
 
 export class TaskAwaitIntegrationError extends Error {
   constructor(cause) {
-    super(`Await integration evidence failed; Task status was not changed: ${cause.message}`, { cause });
+    super(`Accept integration evidence failed; Task status was not changed: ${cause.message}`, { cause });
     this.code = "TASK_AWAIT_INTEGRATION_FAILED";
     if (cause.binding) this.details = { nativeResolutionBinding: cause.binding,
       diffPath: cause.diffPath, extraPaths: cause.extraPaths ?? [] };
@@ -298,7 +298,7 @@ export class TaskLifecycleService {
     const identity = normalizedInitialNativeTest(evidence.identity);
     if (!source || JSON.stringify(source.identity) !== JSON.stringify(identity)
         || JSON.stringify(source.authority) !== JSON.stringify(evidence.authority)) {
-      throw new Error("Initial native Test source verifier differs from its original binding");
+      throw new Error("Initial native Integrate source verifier differs from its original binding");
     }
     const task = this.#task(evidence.taskId);
     const workspace = this.workspaceCatalog.workspace(evidence.authority.workspaceId);
@@ -309,7 +309,7 @@ export class TaskLifecycleService {
     if (returned && (refs.length !== 1 || refs[0].resultCommit !== returned
         || !samePath(refs[0].projectRoot, evidence.projectRoot)
         || JSON.stringify(await this.taskBoard.returnedNativeTestPriorResult(task.id)) !== JSON.stringify(evidence.priorResult))) {
-      throw new Error("Returned native Test prior accepted result or outcome changed");
+      throw new Error("Returned native Integrate prior accepted result or outcome changed");
     }
     if (task.revision !== evidence.taskRevision || task.workflowStatus !== "in_progress"
         || task.status !== "started" || (!returned && refs.length) || task.workspaceId !== workspace?.id
@@ -317,22 +317,22 @@ export class TaskLifecycleService {
         || workspace?.settings?.releaseWorkflowEnabled !== true
         || thread?.provider !== evidence.authority.provider || thread?.threadId !== evidence.authority.threadId
         || !samePath(taskProjectRoot({ workspace, stream }), evidence.projectRoot)) {
-      throw new Error("Initial native Test current caller, assignment, Task or repository changed");
+      throw new Error("Initial native Integrate current caller, assignment, Task or repository changed");
     }
     const inspected = await source.verifySource();
     if (!samePath(inspected.sourceRoot, identity.sourceRoot) || inspected.headCommit !== identity.sourceCommit
         || inspected.headTree !== identity.sourceTree || inspected.branch !== identity.sourceBranch) {
-      throw new Error("Initial native Test reviewed source changed");
+      throw new Error("Initial native Integrate reviewed source changed");
     }
     if (!recovery) {
       const installed = await source.inspectInstalledNativeOwner();
       if (installed.available || installed.hash !== identity.runtimeHash) {
-        throw new Error("Initial native Test bootstrap is closed or installed runtime changed");
+        throw new Error("Initial native Integrate bootstrap is closed or installed runtime changed");
       }
     }
     const state = await this.releasePreflight.initialNativeTestState({ workspaceId: workspace.id, projectRoot: evidence.projectRoot });
     if (["planRevision", "publicationHash", "candidateHash"].some(key => state[key] !== identity[key])) {
-      throw new Error("Initial native Test current publication, candidate or release plan changed");
+      throw new Error("Initial native Integrate current publication, candidate or release plan changed");
     }
     await this.taskGitWorkspaces.assertInitialNativeTestOwned(evidence, { lease, record });
   }
@@ -348,7 +348,7 @@ export class TaskLifecycleService {
     const task = this.#task(options.taskId);
     const identity = normalizedInitialNativeTest(source.identity);
     if (options.status !== "testing" || options.expectedWorkflowStatus !== "in_progress"
-        || options.expectedRevision == null || !this.releasePreflight) throw new Error("Initial native Test admission is incomplete");
+        || options.expectedRevision == null || !this.releasePreflight) throw new Error("Initial native Integrate admission is incomplete");
     return this.releasePreflight.withAwaitTransition(task.workspaceId, () => this.#withLock(task.id, async lease => {
       const original = this.taskBoard.lifecycleTransition(options.operationId);
       const evidence = original?.evidence?.initialNativeTest ?? { identity, authority: source.authority,
@@ -358,7 +358,7 @@ export class TaskLifecycleService {
       if (original && (original.taskId !== task.id || original.kind !== "workflow"
           || original.targetWorkflowStatus !== "testing" || original.phase !== "pending_git"
           || !original.evidence?.initialNativeTest
-          || JSON.stringify(evidence.identity) !== JSON.stringify(identity))) throw new Error("Initial native Test lifecycle original changed");
+          || JSON.stringify(evidence.identity) !== JSON.stringify(identity))) throw new Error("Initial native Integrate lifecycle original changed");
       try {
         const record = recovery ? await this.taskGitWorkspaces.pendingNativeIntegrationOwned({
           taskId: task.id, operationId: options.operationId, projectRoot: options.projectRoot, lease }) : null;
@@ -892,7 +892,7 @@ export class TaskLifecycleService {
   } = {}, { releaseWorkflow = false, ordinaryTestWorkspaceId = null } = {}) {
     const handoff = selectedAbsorptionHandoff(handoffInput);
     if (handoff && (!releaseWorkflow || status !== "testing" || expectedRevision == null
-        || expectedWorkflowStatus !== "in_progress")) throw new Error("Native absorption requires exact Test admission");
+        || expectedWorkflowStatus !== "in_progress")) throw new Error("Native absorption requires exact Integrate admission");
     const operation = (lease = {}) => {
       const task = this.#task(taskId);
       if (ordinaryTestWorkspaceId != null && (
@@ -1018,7 +1018,7 @@ export class TaskLifecycleService {
         ));
         if (references.length !== 1) {
           throw new Error(
-            `Task has no unique Test-owned result for ${selectedProjectRoot}; `
+            `Task has no unique Integrate result for ${selectedProjectRoot}; `
             + `recorded roots: ${(task.gitReferences ?? []).map((reference) => reference.projectRoot).join(", ") || "none"}`,
           );
         }
@@ -1073,7 +1073,7 @@ export class TaskLifecycleService {
           const references = task.gitReferences ?? [];
           const reference = references.find((item) => samePath(item.projectRoot, selectedProjectRoot))
             ?? (references.length === 1 ? references[0] : null);
-          if (!reference) throw new Error("Task return requires its exact Test result");
+          if (!reference) throw new Error("Task return requires its exact Integrate result");
           await this.#assertOwned(lease);
           const current = await this.#mutation(() => this.taskBoard.commitWorkflowTransition({
             operationId,
@@ -1138,21 +1138,21 @@ export class TaskLifecycleService {
               validateAwaitOriginal: nativeAwaitRecovery?.preparedPromotion ? async () => {
                 const { receipt } = this.#readPendingNativeAwait(task.id, operationId);
                 if (receipt.argumentsHash !== nativeAwaitRecovery.argumentsHash
-                    || receipt.taskExecution?.cancellation) throw new Error("Original Await receipt or cancellation changed");
+                    || receipt.taskExecution?.cancellation) throw new Error("Original Accept receipt or cancellation changed");
                 await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
                 await this.#assertOwned(repositoryLease);
               } : null,
 
               commitPrepared: async (prepared) => {
                 if (prepared.task.resultCommit !== acceptedReference.resultCommit) {
-                  throw new Error("Task prospective Await result changed before acceptance");
+                  throw new Error("Task prospective result changed before Accept");
                 }
                 await this.#assertOwned(repositoryLease);
                 let current;
                 try {
                   current = await this.#mutation(async () => {
                     if (nativeAwaitRecovery || prepared.verifyNativeAwaitAuthority) {
-                      if (typeof prepared.verifyNativeAwaitAuthority !== "function") throw new Error("Native Await terminal authority recheck is unavailable");
+                      if (typeof prepared.verifyNativeAwaitAuthority !== "function") throw new Error("Native Accept terminal authority recheck is unavailable");
                       await prepared.verifyNativeAwaitAuthority();
                       if (nativeAwaitRecovery?.predecessor) this.#assertFailedAwaitPredecessor(task, nativeAwaitRecovery.predecessor, selectedProjectRoot);
                       await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
@@ -1184,11 +1184,11 @@ export class TaskLifecycleService {
                     } else {
                       const transition = this.taskBoard.lifecycleTransition(operationId);
                       if (!outcome && transition?.taskId === task.id && transition.phase === "pending_git") throw error;
-                      throw new Error("Await acceptance durable outcome does not match its exact result");
+                      throw new Error("Accept durable outcome does not match its exact result");
                     }
                   } catch (readError) {
                     if (readError === error) throw error;
-                    const unknown = new Error(`Await acceptance outcome is unknown: ${readError.message}`);
+                    const unknown = new Error(`Accept outcome is unknown: ${readError.message}`);
                     unknown.code = "AWAIT_ACCEPTANCE_UNKNOWN";
                     throw unknown;
                   }
@@ -1236,7 +1236,7 @@ export class TaskLifecycleService {
           throw new Error("Task Git workspace is unavailable; workflow status was not changed");
         }
         const validateOrdinaryTask = ordinaryTest ? () => {
-          if (!sameTaskWorkflowState(this.#task(task.id), task)) throw new Error("Task changed while Test was prepared");
+          if (!sameTaskWorkflowState(this.#task(task.id), task)) throw new Error("Task changed while Integrate was prepared");
         } : null;
         const testInput = {
           operationId,
@@ -1303,7 +1303,7 @@ export class TaskLifecycleService {
               response: {
                 gitWorkspace: gitWorkspaceResult, gitIntegration: gitIntegrationResult,
                 ...(affectsAwait ? { releaseCandidate: {
-                  status: "pending", reason: "Await result changed; candidate preparation requires readback or retry",
+                  status: "pending", reason: "Accept result changed; candidate preparation requires readback or retry",
                 } } : {}),
               },
             },
@@ -1318,7 +1318,7 @@ export class TaskLifecycleService {
             gitWorkspace: gitWorkspaceResult,
             gitIntegration: gitIntegrationResult,
             ...(affectsAwait ? {
-              releaseCandidate: { status: "invalidated", reason: "Await result changed" },
+              releaseCandidate: { status: "invalidated", reason: "Accept result changed" },
             } : {}),
           };
         };
@@ -1334,7 +1334,7 @@ export class TaskLifecycleService {
           const native = await this.taskGitWorkspaces.pendingNativeIntegrationOwned({
             taskId: task.id, projectRoot: selectedProjectRoot, operationId, lease,
           });
-          if (native?.target) throw Object.assign(new Error(`Native Test terminal outcome requires original readback: ${error.message}`),
+          if (native?.target) throw Object.assign(new Error(`Native Integrate terminal outcome requires original readback: ${error.message}`),
             { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
         }
         if (releaseWorkflow && workflowStatus === "awaiting_implementation") {
@@ -1400,7 +1400,7 @@ export class TaskLifecycleService {
         || !sameTaskWorkflowState(task, transition.priorTask)
         || receipt?.operationStatus !== "pending" || receipt.receiptState !== "unknown"
         || receipt.toolName !== "hub_task_status_update" || receipt.workspaceId !== task.workspaceId) {
-      throw new Error("Original native Await identity or Task state changed");
+      throw new Error("Original native Accept identity or Task state changed");
     }
     return { task, receipt };
   }
@@ -1414,7 +1414,7 @@ export class TaskLifecycleService {
     if (!original?.preparedPromotion || original.operationId !== operationId || original.taskId !== taskId
         || original.workspaceId !== task.workspaceId || outcome.taskId !== taskId
         || task.workflowStatus !== "awaiting_implementation" || task.revision !== outcome.result.task.revision
-        || !planRevision) throw new Error("Interrupted Await committed original changed");
+        || !planRevision) throw new Error("Interrupted Accept committed original changed");
     await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(taskId, { lease });
     await this.#assertOwned(lease);
     return this.releasePreflight.finalizeInterruptedAwait({ projectRoot, original, planRevision });
@@ -1425,7 +1425,7 @@ export class TaskLifecycleService {
     const { task, receipt } = this.#readPendingNativeAwait(taskId, operationId);
     await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease });
     const references = task.gitReferences.filter(reference => samePath(reference.projectRoot, projectRoot));
-    if (references.length !== 1) throw new Error("Original native Await requires its unique result");
+    if (references.length !== 1) throw new Error("Original native Accept requires its unique result");
     const original = await this.#failedArchivedAwaitSuccessor({ task, operationId, projectRoot, lease }) ?? { operationId, taskId: task.id, workspaceId: task.workspaceId,
       argumentsHash: receipt.argumentsHash, taskRevision: task.revision, resultCommit: references[0].resultCommit };
     const proof = await this.releasePreflight.pendingNativeAwaitRecovery({ workspaceId: task.workspaceId,
@@ -1451,7 +1451,7 @@ export class TaskLifecycleService {
         || failed.targetWorkflowStatus !== "awaiting_implementation" || failed.expectedRevision !== task.revision
         || !sameTaskWorkflowState(this.#task(task.id), failed.priorTask)
         || this.taskBoard.lifecycleOutcome(original.operationId)) {
-      throw new Error("Archived Await predecessor is not an exact terminal failed ordinary operation");
+      throw new Error("Archived Accept predecessor is not an exact terminal failed ordinary operation");
     }
   }
 
@@ -1463,7 +1463,7 @@ export class TaskLifecycleService {
     this.#assertFailedAwaitPredecessor(task, original, projectRoot);
     const receipt = this.workspaceCatalog.mcpOperation(operationId);
     if (receipt?.operationStatus !== "pending" || receipt.workspaceId !== task.workspaceId
-        || receipt.toolName !== "hub_task_status_update") throw new Error("New ordinary Await receipt is unavailable");
+        || receipt.toolName !== "hub_task_status_update") throw new Error("New ordinary Accept receipt is unavailable");
     return { operationId, taskId: task.id, workspaceId: task.workspaceId, taskRevision: task.revision,
       resultCommit: original.resultCommit, argumentsHash: receipt.argumentsHash,
       originMainCommit: original.originMainCommit, predecessor: original };
@@ -1540,7 +1540,7 @@ export class TaskLifecycleService {
     const current = this.#task(taskId);
     const transition = this.taskBoard.lifecycleTransition?.(operationId);
     if (allowMetadataRecovery) {
-      if (guardId || !nativeTestMetadataDrift(current, transition)) throw new Error("Native Test metadata recovery state changed");
+      if (guardId || !nativeTestMetadataDrift(current, transition)) throw new Error("Native Integrate metadata recovery state changed");
       const readCommittedSuccessor = devCommit => {
         const outcome = this.taskBoard.committedNativeTestForDev({ workspaceId: current.workspaceId, devCommit });
         const committed = outcome?.result?.task, evidence = outcome?.result?.evidence;
@@ -1556,7 +1556,7 @@ export class TaskLifecycleService {
             || evidence.devHeadCommit !== devCommit || evidence.response?.gitIntegration?.integrated !== true
             || receipt?.workspaceId !== current.workspaceId || receipt.toolName !== "hub_task_status_update"
             || receipt.operationStatus !== "succeeded" || receipt.receiptState !== "succeeded") {
-          throw new Error("Native dev successor canonical Test identity changed");
+          throw new Error("Native dev successor canonical Integrate identity changed");
         }
         return { taskId: committed.id, operationId: outcome.operationId, resultCommit: reference.resultCommit };
       };
@@ -1565,7 +1565,7 @@ export class TaskLifecycleService {
         async (native, verify) => {
           const fresh = this.#task(taskId);
           if (!nativeTestMetadataDrift(fresh, this.taskBoard.lifecycleTransition(operationId))) {
-            throw new Error("Native Test metadata recovery state changed");
+            throw new Error("Native Integrate metadata recovery state changed");
           }
           const nativeTerminalRecovery = { kind: "native-test-metadata-terminal-v1",
             expectedCurrentRevision: fresh.revision, sourceCommit: native.snapshot.headCommit,
@@ -1733,10 +1733,10 @@ export class TaskLifecycleService {
         && this.taskGitWorkspaces.pendingNativeIntegrationOwned) {
       if (transition.operationId !== operationId || transition.taskId !== current.id
           || transition.kind !== "workflow" || transition.expectedRevision !== current.revision) {
-        throw new Error("Native Test original lifecycle identity changed");
+        throw new Error("Native Integrate original lifecycle identity changed");
       }
       const native = await this.taskGitWorkspaces.pendingNativeIntegrationOwned({ taskId, projectRoot, operationId, lease });
-      if (!native) throw new Error("Native Test recovery has no original Git intent");
+      if (!native) throw new Error("Native Integrate recovery has no original Git intent");
       if (guardId) await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, { repositoryRoot: projectRoot, guardId, proof, operationId, lease });
       else await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(current.id, { lease });
       return { result: await this.#updateWorkflowStatusWithLease({ taskId, status: "testing", operationId, projectRoot,
@@ -1759,7 +1759,7 @@ export class TaskLifecycleService {
     const nativeAwaitRecovery = !pendingWithdrawal && !guardId
       && typeof this.releasePreflight?.pendingNativeAwaitRecovery === "function"
       ? await this.#pendingNativeAwaitRecovery({ taskId, operationId, projectRoot, lease }) : null;
-    if (!pendingWithdrawal && !guardId && !nativeAwaitRecovery) throw new Error("Pending Await recovery requires its process-tree guard");
+    if (!pendingWithdrawal && !guardId && !nativeAwaitRecovery) throw new Error("Pending Accept recovery requires its process-tree guard");
     const recovery = guardId ? await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, {
       repositoryRoot: projectRoot,
       guardId,
@@ -2219,7 +2219,7 @@ export class TaskLifecycleService {
         id: taskId, operationId, kind: "complete", expectedRevision: task.revision, evidence,
       }), operationId);
       // The original durable cleanup intent survives partial Git deletion or a
-      // lost reply. No failure path manufactures a new publication or Test ref.
+      // lost reply. No failure path manufactures a new publication or Integrate ref.
       await this.taskGitWorkspaces.cleanupOwned(taskId, { lease, allowDirty: false, requirePublished: true,
         gitReferences: task.gitReferences, expectedPreview: cleanup, publishedDelivery: cleanup.publishedDelivery });
       await this.#assertOwned(lease);

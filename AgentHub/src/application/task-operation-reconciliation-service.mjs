@@ -406,7 +406,7 @@ export class TaskOperationReconciliationService {
     };
     if (initial && (squash || selected || cutoverArguments(options)
         || initial.expected_workflow_status !== "in_progress" || !initial.expected_task_revision)) {
-      throw new Error("Initial native Test reconciliation requires its complete original family");
+      throw new Error("Initial native Integrate reconciliation requires its complete original family");
     }
     const cutover = squash || selected || initial ? null : cutoverArguments(options);
     const workflowCas = squash || selected || cutover || initial ? null : workflowCasArguments(options);
@@ -836,7 +836,7 @@ export class TaskOperationReconciliationService {
         await this.taskLifecycle.refuseUnadmittedAwaitOwned({ taskId: identity.task.id, receipt: identity.receipt,
           projectRoot: identity.projectRoot, lease, beforeRecord: () => { effectsStarted = true; } });
         identity = this.#identity(options);
-        if (identity.state !== "no_effect") throw new Error("Unadmitted Await durable refusal is not confirmed");
+        if (identity.state !== "no_effect") throw new Error("Unadmitted Accept durable refusal is not confirmed");
         return this.#settle(identity);
       }
       if (identity.state === "invalid_input") {

@@ -28,7 +28,7 @@ async function physicalRoot(root) {
   return { root: path.resolve(root), dev: info.dev, ino: info.ino, birthtimeMs: info.birthtimeMs };
 }
 
-// Called only inside the release owner's publication/Await/generation/repository
+// Called only inside the release owner's publication/Accept/generation/repository
 // leases. This is metadata reconciliation, not preparation or publication.
 export async function recoverPreparedEvidenceOwned({
   layout, generationLayout, generationRoot, generationOperationId, generation,

@@ -202,7 +202,7 @@ export class TaskIntegrationService {
 
   async initialNativeTestState({ workspaceId, projectRoot } = {}) {
     const plan = await this.measureOperation("release:planner", async () => this.releasePlanner.plan(workspaceId));
-    if (plan.blocked?.length) throw new Error("Initial native Test current release plan is blocked");
+    if (plan.blocked?.length) throw new Error("Initial native Integrate current release plan is blocked");
     const publication = await this.measureOperation("release:publication", async () => this.readPublicationState());
     publicationBaselineFor({ projectRoot }, publication);
     const candidate = await this.releaseGitWorkspaces.initialNativeTestCandidate(projectRoot);
@@ -218,7 +218,7 @@ export class TaskIntegrationService {
         ? repository.frozenTasks.filter((task) => task.taskId === String(acceptingTask?.id ?? ""))
         : []
     ));
-    if (matches.length !== 1) throw new Error("Task has no unique prospective Await result to accept");
+    if (matches.length !== 1) throw new Error("Task has no unique result for Accept");
     const evidence = await this.taskGitWorkspaces.releaseIntegrationEvidence({
       projectRoot: root,
       tasks: matches,
@@ -227,14 +227,14 @@ export class TaskIntegrationService {
     if (evidence.tasks?.length !== 1
         || evidence.tasks[0].taskId !== String(acceptingTask.id)
         || evidence.tasks[0].resultCommit !== matches[0].resultCommit) {
-      throw new Error("Task prospective Await integration evidence changed");
+      throw new Error("Task prospective Accept integration evidence changed");
     }
     return { planRevision: plan.revision, task: evidence.tasks[0] };
   }
 
   async pendingNativeAwaitRecovery({ workspaceId, acceptingTask, projectRoot, lease, original }) {
     const prospective = await this.validateAwaitAcceptance({ workspaceId, acceptingTask, projectRoot, lease });
-    if (prospective.task.resultCommit !== original.resultCommit) throw new Error("Original Await source changed");
+    if (prospective.task.resultCommit !== original.resultCommit) throw new Error("Original Accept source changed");
     return this.releaseGitWorkspaces.inspectNativeAwaitRecovery({ projectRoot, original,
       frozenTasks: [prospective.task] });
   }
@@ -257,7 +257,7 @@ export class TaskIntegrationService {
     const root = path.resolve(String(projectRoot ?? "").trim());
     const operation = String(operationId ?? "").trim();
     if (!operation) throw new TypeError("operationId is required");
-    // Lifecycle owns Workspace Await and the accepting Task. The committed
+    // Lifecycle owns Workspace Accept and the accepting Task. The committed
     // dev ref supplies integration history; original recovery keeps its repository lease.
     try {
       return await this.#prepareAwaitSet({
@@ -269,13 +269,13 @@ export class TaskIntegrationService {
               ? candidate.frozenTasks.filter((task) => task.taskId === String(acceptingTask?.id ?? ""))
               : []
           ));
-          if (matches.length !== 1) throw new Error("Task has no unique prepared Await result to accept");
+          if (matches.length !== 1) throw new Error("Task has no unique result for Accept");
           const acceptedCandidate = prepared.releaseCandidates.find(candidate =>
             canonicalRoot(candidate.repositoryRoot) === canonicalRoot(root));
           const needsAuthority = nativeAwaitRecovery
             || acceptedCandidate?.manifest?.baseProvenance?.kind === LOCAL_SOURCE_BASELINE_PROVENANCE;
           if (needsAuthority && typeof acceptedCandidate?.verifyNativeAwaitAuthority !== "function") {
-            throw new Error("Native Await candidate authority recheck is unavailable");
+            throw new Error("Native Accept candidate authority recheck is unavailable");
           }
           return commitPrepared({ ...prepared, task: matches[0],
             ...(acceptedCandidate?.nativeAwaitProof ? { nativeAwaitProof: acceptedCandidate.nativeAwaitProof } : {}),
@@ -319,7 +319,7 @@ export class TaskIntegrationService {
     if (validateOnly && commitPrepared) throw new Error("Composition validation cannot commit Task acceptance");
     if (validateOnly) requiredMethod(this.releaseGitWorkspaces, "validateCandidate");
     if (acceptingTask && !validateOnly && !prospectiveOnly && typeof commitPrepared !== "function") {
-      throw new Error("Prospective Await preparation requires its lifecycle commit");
+      throw new Error("Prospective Accept preparation requires its lifecycle commit");
     }
     const planOptions = selectedTaskIds ? { selectedTaskIds } : {};
     if (acceptingTask) requiredMethod(this.releasePlanner, "planAcceptance");
@@ -356,7 +356,7 @@ export class TaskIntegrationService {
     const checkedPrimaries = new Set();
     for (const projectRoot of fallbackProjectRoots) {
       const primary = await this.measureOperation("release:primary-validation", async () => this.releaseGitWorkspaces.assertPrimaryInvariant(projectRoot, {
-        phase: "Await PreRelease rebuild", includeDirty: false,
+        phase: "Accept PreRelease rebuild", includeDirty: false,
       }));
       fallbackRepositories.push(primary.projectRoot);
       checkedPrimaries.add(canonicalRoot(primary.projectRoot));
@@ -369,7 +369,7 @@ export class TaskIntegrationService {
     if (nativeAwaitRecovery?.preparedPromotion && (selectedRepositories.length !== 1
         || awaitOperationId !== nativeAwaitRecovery.operationId || typeof validateAwaitOriginal !== "function"
         || typeof admitAwaitPromotion !== "function")) {
-      throw new Error("Interrupted Await requires the original operation and its sole repository");
+      throw new Error("Interrupted Accept requires the original operation and its sole repository");
     }
     const releaseCandidates = [];
     requiredMethod(this.taskGitWorkspaces, "releaseBaseEvidence");
@@ -428,7 +428,7 @@ export class TaskIntegrationService {
     });
     let committedResult;
     // Retain each repository's rollback boundary until every candidate and the
-    // one Task status CAS succeed. All callers hold the Workspace Await lock.
+    // one Task status CAS succeed. All callers hold the Workspace Accept lock.
     const prepare = async (index, finalInputsChecked = false) => {
       if (index === selectedRepositories.length) {
         if (!finalInputsChecked) {
@@ -441,7 +441,7 @@ export class TaskIntegrationService {
       const repository = selectedRepositories[index];
       if (!checkedPrimaries.has(canonicalRoot(repository.projectRoot))) {
         await this.measureOperation("release:primary-validation", async () => this.releaseGitWorkspaces.assertPrimaryInvariant(repository.projectRoot, {
-          phase: "Await PreRelease rebuild", includeDirty: false,
+          phase: "Accept PreRelease rebuild", includeDirty: false,
         }));
       }
       const base = await this.taskGitWorkspaces.releaseBaseEvidence({
@@ -499,7 +499,7 @@ export class TaskIntegrationService {
         requiredMethod(this.releaseGitWorkspaces, "assertDerivedInstalledSourceCurrent");
         localSourceChecks.push(request);
         if (localSource.compositionBaseCommit !== (localSource.ownGitPublication?.commit ?? base.publishedBaseCommit)) {
-          throw new TaskPreparationRejectedError("Installed source is operational only; rebuild the PUBLIC Await candidate from its published base");
+          throw new TaskPreparationRejectedError("Installed source is operational only; rebuild the PUBLIC Accept candidate from its published base");
         }
       }
       const approvedBaseCommit = localSource ? releaseBaseProvenanceApprovedBase(localSource)
@@ -547,7 +547,7 @@ export class TaskIntegrationService {
         },
         ...((acceptingTask && !prospectiveOnly) ? { commitPrepared: async (prepared, { finalInputsChecked = false } = {}) => {
           if (acceptingTask && localSource && typeof prepared.verifyNativeAwaitAuthority !== "function") {
-            throw new Error("Native Await candidate authority recheck is unavailable");
+            throw new Error("Native Accept candidate authority recheck is unavailable");
           }
           releaseCandidates.push(prepared);
           await prepare(index + 1, finalInputsChecked && selectedRepositories.length === 1);
