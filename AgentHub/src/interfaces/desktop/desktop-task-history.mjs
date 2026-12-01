@@ -481,8 +481,9 @@ export function createDesktopTaskHistoryFactory({
     if (!Number.isSafeInteger(generation) || generation < 1 || generation > refresh.generation
       || requestedId !== `${refresh.epoch}:${generation}`) return null;
     // A successful later refresh also covers earlier reads of this Thread.
-    if (generation <= refresh.successfulGeneration) return true;
-    return generation === refresh.generation ? refresh.result : false;
+    if (generation <= refresh.successfulGeneration) return { sourceFresh: true };
+    if (generation === refresh.generation && refresh.operation) return null;
+    return { sourceFresh: refresh.operation ? false : refresh.result };
   }
 
   function scheduleRefresh(binding, {
@@ -518,7 +519,7 @@ export function createDesktopTaskHistoryFactory({
           { replace: true },
         );
       }
-      return true;
+      return refreshed?.sourceFresh ?? null;
     };
     const operation = (measureDeferredRefresh
       ? new Promise((resolve) => setImmediate(resolve)).then(() => measureDeferredRefresh(read))
@@ -533,7 +534,6 @@ export function createDesktopTaskHistoryFactory({
         return result;
       })
       .finally(() => {
-        refresh.result ??= false;
         refresh.operation = null;
       });
     refresh.operation = operation;
@@ -666,7 +666,7 @@ export function createDesktopTaskHistoryFactory({
     }
     const history = [];
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
-    let sourceFresh = true;
+    let sourceFresh = null;
     let sourceRefreshId = "";
     const currentThreadBinding = threadBindings.find((threadBinding) => (
       threadBinding.provider === binding.provider && threadBinding.threadId === binding.threadId
@@ -682,7 +682,7 @@ export function createDesktopTaskHistoryFactory({
       && typeof historyReader.refresh === "function";
     const refreshKey = `${currentThreadBinding.provider}:${currentThreadBinding.threadId}`;
     const refreshBeforePage = preferLocal ? refreshes.get(refreshKey) : null;
-    const refreshResultBeforePage = refreshBeforePage?.result;
+    const refreshWasSettled = refreshBeforePage && !refreshBeforePage.operation;
     const requestedRefreshResult = settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
     const readLocalPage = () => typeof historyReader.readPage === "function"
       ? measure("history-local-read", () => historyReader.readPage(threadBindings, {
@@ -697,7 +697,7 @@ export function createDesktopTaskHistoryFactory({
     if (!replyFromLocalPage) {
       if (refreshRequested) {
         sourceFresh = await measure("history-provider-refresh",
-          () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds })) !== false;
+          () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds }));
       }
       pagedHistory = await readLocalPage();
     }
@@ -924,10 +924,10 @@ export function createDesktopTaskHistoryFactory({
       // Only acknowledge a result that finished before the local SQLite read.
       // If it finished during the read, the next request will see its result.
       if (requestedRefreshResult != null) {
-        sourceFresh = requestedRefreshResult;
+        sourceFresh = requestedRefreshResult.sourceFresh;
       } else {
         let refresh = refreshes.get(refreshKey);
-        if (!refresh || (refresh === refreshBeforePage && refreshResultBeforePage != null)) {
+        if (!refresh || (refresh === refreshBeforePage && refreshWasSettled)) {
           scheduleRefresh(currentThreadBinding, {
             force: true,
             measureDeferredRefresh: (read) => measure("history-provider-refresh", read),
@@ -948,7 +948,7 @@ export function createDesktopTaskHistoryFactory({
       title: taskDisplayTitle(entry),
       total,
       messageTotal,
-      ...(sourceFresh ? {} : { sourceFresh: false }),
+      ...(sourceFresh === false ? { sourceFresh: false } : {}),
       ...(sourceRefreshId ? { sourceRefreshId } : {}),
       start,
       end,
@@ -1267,6 +1267,8 @@ export function createDesktopTaskHistoryFactory({
       .update(JSON.stringify(fitted))
       .digest("base64url")
       .slice(0, HISTORY_VERSION_LENGTH));
+    // This request's refresh outcome also matters when its page bytes match.
+    const refreshOutcome = typeof sourceFresh === "boolean" ? { sourceFresh } : {};
     if (params.knownVersion && String(params.knownVersion) === version) {
       return {
         ...(binding.streamId ? { streamId: binding.streamId } : {}),
@@ -1274,8 +1276,9 @@ export function createDesktopTaskHistoryFactory({
         threadId: binding.threadId,
         notModified: true,
         version,
+        ...refreshOutcome,
       };
     }
-    return { ...fitted, version };
+    return { ...fitted, version, ...refreshOutcome };
   };
 }
