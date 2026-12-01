@@ -47,4 +47,5 @@ html[data-surface="mobile"] .folder-catalog-dialog .eyebrow { display: block; }
 }
 @media (max-width: 959px) {
   .task-workspace-item, .task-workspace-folder-summary { min-height: 44px; box-sizing: border-box; }
+  [data-folder-dialog="edit"] :is(button, input, textarea) { min-height: 44px; }
 }

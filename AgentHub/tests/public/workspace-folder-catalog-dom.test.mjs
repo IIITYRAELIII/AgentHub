@@ -462,8 +462,9 @@ for (const config of [
     await capture(page,key,"move-unknown-restored");
     server.faults.readFailure=true;
     await page.locator('[data-folder-notices] button').click();
-    await page.getByRole("alert").filter({hasText:"Не удалось проверить результат. Повторная команда не отправлена."}).waitFor();
-    await page.getByRole("alert").getByRole("button",{name:"Закрыть",exact:true}).click();
+    const recoveringMove = page.locator("[data-folder-notice-id]");
+    await recoveringMove.getByRole("alert").filter({hasText:"Не удалось проверить результат. Повторная команда не отправлена."}).waitFor();
+    assert.equal(await recoveringMove.getByRole("button",{name:"Проверить результат",exact:true}).isEnabled(),true);
     if (config.mobile) await source.locator("[data-mobile-workspace-edit]").click();
     else await source.press("Shift+F10");
     assert.equal(await page.getByRole("menuitem",{ name:"Переместить в папку…" }).isDisabled(),true);
