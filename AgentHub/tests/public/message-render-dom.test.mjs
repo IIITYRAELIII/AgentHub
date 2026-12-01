@@ -511,6 +511,19 @@ test("bounded trace archive loads only on demand and citations recover an evicte
   } finally { await page.close(); }
 });
 
+async function expectRejectedTraceCitation(page, selector) {
+  await page.evaluate(() => {
+    window.__traceCitationEvents = [];
+    window.AgentHubCommandTrace.bindReporter(({ events }) => window.__traceCitationEvents.push(...events));
+  });
+  await page.locator(selector).click();
+  await page.waitForFunction(async () => {
+    await window.AgentHubCommandTrace.flush();
+    return window.__traceCitationEvents.some(event => event.outcome === "failed"
+      && event.metadata?.action === "trace-citation-paint");
+  });
+}
+
 test("long trace citations survive persistence reload, shortened preview and omission", { timeout: 40_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub239-citation-"));
   const page = await browser.newPage();
@@ -579,9 +592,7 @@ test("long trace citations survive persistence reload, shortened preview and omi
     await page.locator('[data-message-id="long-source"]').evaluate(article => {
       article.querySelector("[data-citation-trace]")?.remove();
     });
-    const changedSourceAccepted = await page.locator('[data-message-id="long-quote"] [data-response-annotation-source]')
-      .evaluate(button => focusResponseCitationSource(button));
-    assert.equal(changedSourceAccepted, false);
+    await expectRejectedTraceCitation(page, '[data-message-id="long-quote"] [data-response-annotation-source]');
     assert.equal(await page.locator(".msg-source-citation-highlight").count(), 0);
     await seedMessages(page, [message]);
     await page.locator('[data-message-id="long-source"] details.turn-trace > summary').click();
@@ -1126,13 +1137,13 @@ test("active quote binds native reasoning before response item and survives draf
       const overlapHighlight=page.locator('[data-message-id="completed-source"] .msg-source-citation-highlight');
       await overlapHighlight.first().waitFor();
       assert.equal((await overlapHighlight.allTextContents()).join(''),annotation.quote);
-      assert.deepEqual(await page.evaluate(()=>window.__navigationReads),[{turnId:'quote-turn',groupId:group.id}]);
-      const ambiguous=await page.evaluate(({source,user,answer,group})=>{
+      assert.deepEqual(await page.evaluate(()=>window.__navigationReads),
+        [{turnId:'quote-turn',groupId:group.id,sourceProof:'turn-range-v1'}]);
+      await page.evaluate(({source,user,answer,group})=>{
         window.AgentHub.setMessages('task-1',[{...source,itemId:'final-answer-item',
           activityGroups:[{...group,reasoning:'Different rendered group'}]},user,answer]);
-        return focusResponseCitationSource(document.querySelector('[data-message-id="quoted-user"] [data-response-annotation-source]'));
       },{source,user,answer,group});
-      assert.equal(ambiguous,false);
+      await expectRejectedTraceCitation(page, '[data-message-id="quoted-user"] [data-response-annotation-source]');
       assert.equal(await page.evaluate(()=>window.__navigationReads.length),1);
       await page.reload();await page.waitForFunction(()=>window.AgentHub);
       await seedMessages(page,[source,user,answer]);if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());
