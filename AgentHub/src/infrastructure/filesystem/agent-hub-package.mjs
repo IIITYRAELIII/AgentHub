@@ -67,4 +67,19 @@ export function readAgentHubReleaseVersion({
   return manifest.releaseVersion;
 }
 
-export const AGENT_HUB_VERSION = readAgentHubReleaseVersion();
+// An unpackaged Task worktree has no release version. Installed runtimes
+// still use the validated package and manifest identity above.
+function runningAgentHubVersion() {
+  const pkg = JSON.parse(readFileSync(AGENT_HUB_PACKAGE_FILE, "utf8"));
+  if (pkg.name === "agent-hub" && !Object.hasOwn(pkg, "version")) {
+    try {
+      readFileSync(path.join(path.dirname(AGENT_HUB_PACKAGE_FILE), "runtime-manifest.json"));
+    } catch (error) {
+      if (error.code === "ENOENT") return "0.0.0-dev";
+      throw error;
+    }
+  }
+  return readAgentHubReleaseVersion();
+}
+
+export const AGENT_HUB_VERSION = runningAgentHubVersion();
