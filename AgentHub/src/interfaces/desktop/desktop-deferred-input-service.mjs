@@ -243,7 +243,7 @@ export class DesktopDeferredInputService {
       if (!cancelled?.duplicate) {
         await measure("attachment-cleanup", () => d.cleanupFiles(item));
         await measure("presentation", () => d.updateMessage(item, "❌ Сохранённое сообщение отменено."));
-        d.scheduleNext(item);
+        if (!(context?.source === "desktop-control" && params.manualLockRelease === true)) d.scheduleNext(item);
       }
       return { accepted: true, id, clientUserMessageId: item.clientUserMessageId,
         cancelled: true, cancellationScope: "future-hub-dispatch",

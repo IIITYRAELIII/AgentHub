@@ -156,6 +156,16 @@ export class TaskCommandService {
       : operation();
     const target = await measure("cancel-run-target", () => this.resolveTarget(params));
     const run = this.runForTask(target);
+    if (params.expectedRunId && (!run || run.id !== params.expectedRunId
+      || (run.turnId ?? null) !== (params.expectedTurnId ?? null))) {
+      return { accepted: false, state: "selection-changed", message: "Исходный ход больше не удерживает ресурс" };
+    }
+    if (params.expectedMaintenanceReservationId) {
+      if (run) return { accepted: false, state: "selection-changed" };
+      return await measure("cancel-run-preparation", () => this.cancelContextMaintenance(target, {
+        reservationId: params.expectedMaintenanceReservationId, wakeQueue: false,
+      })) ?? { accepted: false, state: "selection-changed" };
+    }
     if (!run) return await measure("cancel-run-preparation", () => this.cancelContextMaintenance(target))
       ?? { accepted: false, message: "В выбранном потоке сейчас ничего не выполняется" };
     const span = commandId ? this.commandTrace?.startBestEffortSpan?.({

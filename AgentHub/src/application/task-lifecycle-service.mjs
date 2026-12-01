@@ -223,6 +223,48 @@ export class TaskLifecycleService {
       : operation();
   }
 
+  async cancelDependencyWait({ taskId, operationId, expectedRevision, blocker }) {
+    if (!operationId || !blocker?.taskId || !/^[a-f0-9]{40}$/u.test(blocker.resultCommit ?? "")
+      || !Number.isSafeInteger(expectedRevision)) throw new TypeError("Exact Task dependency selection is required");
+    return this.#withLock(taskId, async lease => {
+      const task = this.#task(taskId);
+      const exact = value => value?.blocker?.taskId === blocker?.taskId
+        && value?.blocker?.resultCommit === blocker.resultCommit && value.expectedRevision === expectedRevision;
+      const outcome = this.taskBoard.lifecycleOutcome(operationId);
+      if (outcome) {
+        if (outcome.taskId !== task.id || !exact(outcome.result?.evidence?.cancelDependencyWait)) {
+          throw new Error("Dependency cancellation receipt identity differs");
+        }
+        return { state: "dependency-wait-cancelled", taskId, operationId, revision: outcome.result.task.revision };
+      }
+      if (task.workflowStatus !== "blocked" || task.startRequestId || task.revision !== expectedRevision
+        || !blocker?.taskId || task.blockedBy?.taskId !== blocker.taskId
+        || task.blockedBy?.resultCommit !== blocker.resultCommit) {
+        throw new Error("Task dependency wait changed");
+      }
+      const active = this.taskBoard.lifecycleTransition(operationId);
+      const previous = active?.evidence?.cancelDependencyWait;
+      if (active && (active.taskId !== taskId || active.phase !== "pending_git" || !exact(previous))) {
+        throw new Error("Task dependency cancellation original differs");
+      }
+      const projectRoot = this.#projectRoot(task);
+      if (!projectRoot) throw new Error("Task dependency wait repository is unavailable");
+      const record = wait => ({ cancelDependencyWait: { blocker, expectedRevision, wait } });
+      const wait = await this.taskGitWorkspaces.clearDependencyWaitOwned({
+        taskId, blocker, projectRoot, lease, prior: previous?.wait,
+        persist: intent => this.#mutation(() => this.taskBoard.beginLifecycleTransition({
+          id: taskId, operationId, expectedRevision, kind: "workflow",
+          targetWorkflowStatus: task.streamId ? "in_progress" : "new", evidence: record(intent),
+        }), operationId),
+      });
+      await this.#assertOwned(lease);
+      const finished = await this.#mutation(() => this.taskBoard.commitWorkflowTransition({
+        operationId, replaceGitReferences: false, evidence: record(wait),
+      }), operationId);
+      return { state: "dependency-wait-cancelled", taskId, operationId, revision: finished.revision };
+    });
+  }
+
   async #updateWorkflowStatusTraced(options) {
     const task = this.#task(options.taskId);
     if (options.manualDelivery) {

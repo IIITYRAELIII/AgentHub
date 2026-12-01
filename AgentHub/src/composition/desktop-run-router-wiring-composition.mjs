@@ -11,6 +11,7 @@ import { DesktopTaskBoardController } from "../interfaces/desktop/desktop-task-b
 import { publicUsageSyncStatus } from "../interfaces/web/mini-app-journal-data.mjs";
 import { TaskBoardLaunchService } from "../application/task-board-launch-service.mjs";
 import { taskReferenceDescriptor } from "../domain/task-board-task.mjs";
+import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
 
 export function createDesktopRunRouterWiring({
   config,
@@ -300,6 +301,14 @@ export function createDesktopRunRouterWiring({
       boardTaskUpdate: (params, context) => taskBoardController.update(params, { ...context, taskOperationReceipt: true }),
       boardTaskRead: (params) => taskBoardController.read(params),
       boardTaskOperationCancel: (params) => taskBoardController.cancelOperation(params),
+      cancelDesktopPreparedStart: params => services.hubMcpService.cancelDesktopPreparedStart(params),
+      cancelDesktopDependencyWait: params => services.taskLifecycle.cancelDependencyWait(params),
+      manualLockInventory: () => manualLockInventory({
+        taskBoard: services.taskBoard, catalog: services.workspaceCatalog,
+        taskExecution: services.hubMcpService?.taskOperationInterruption,
+        activeRuns: services.activeRuns, deferredInputs: services.deferredInputs,
+        streamMaintenance: services.streamMaintenance,
+      }),
       boardTaskDiff: (params) => taskBoardController.diff(params),
       boardTaskChecklist: (params) => taskBoardController.checklist(params),
       boardTaskChecklistLinkedAction: (params) => taskBoardController.checklistLinkedTaskAction(params),

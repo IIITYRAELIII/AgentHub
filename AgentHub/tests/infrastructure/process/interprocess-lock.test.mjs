@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
-  assertInterprocessLeasesOwned, withInterprocessLocks,
+  assertInterprocessLeasesOwned, inspectManualInterprocessLock, retireManualInterprocessLock, withInterprocessLocks,
 } from "../../../src/infrastructure/process/interprocess-lock.mjs";
 import { runOwnedGit, runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
@@ -32,6 +32,48 @@ async function currentOwner(lock) {
   const [file] = (await readdir(lock)).filter((entry) => entry.startsWith("owner-"));
   return JSON.parse(await readFile(path.join(lock, file), "utf8"));
 }
+
+test("manual lock retirement fences an exact dead owner and leaves a live replacement untouched", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-lock-operator-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "first");
+  const other = path.join(root, "second");
+  const old = { pid: 123, token: "old", processInstanceId: "original", operationId: "original-operation" };
+  await writeOwner(`${target}.lock`, old);
+  const processIdentityState = ({ token }) => token === old.token ? "dead" : "alive";
+  const options = { processIdentityState };
+  const inspected = await inspectManualInterprocessLock(target, options);
+  assert.equal(inspected.status, "recoverable");
+  assert.equal(inspected.owner.operationId, old.operationId);
+  assert.equal(Object.hasOwn(inspected.owner, "token"), false);
+  const first = await retireManualInterprocessLock(target, inspected.selection, options);
+  assert.equal(first.disposition, "original-retired");
+  assert.equal(first.lock.status, "available");
+  await Promise.all([
+    withInterprocessLocks([target], async lease => {
+      const replay = await retireManualInterprocessLock(target, inspected.selection, options);
+      assert.equal(replay.disposition, "selection-changed");
+      assert.equal(replay.lock.status, "held");
+      assert.equal((await retireManualInterprocessLock(target, replay.lock.selection, options)).disposition, "held");
+      await lease.assertOwned();
+    }),
+    withInterprocessLocks([other], lease => lease.assertOwned()),
+  ]);
+});
+
+test("manual lock observation preserves an empty or ambiguous owner record", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-lock-unresolved-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "journal.sqlite");
+  const lock = `${target}.lock`;
+  await mkdir(lock);
+  assert.equal((await inspectManualInterprocessLock(target)).status, "unknown");
+  await writeFile(path.join(lock, "owner.json"), "");
+  const observation = await inspectManualInterprocessLock(target);
+  assert.equal(observation.status, "unknown");
+  assert.equal(observation.selection, null);
+  assert.deepEqual(await readdir(lock), ["owner.json"]);
+});
 
 test("held ownership fences an ambiguous extra owner before allowing work", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-lock-ambiguous-fence-"));

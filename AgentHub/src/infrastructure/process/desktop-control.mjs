@@ -475,6 +475,7 @@ async function callDesktopControlOnce(action, params, {
   runtimeRoot,
   timeoutMs,
   commandId,
+  persistResult,
 }) {
   const [secret, descriptor] = await Promise.all([
     readFile(desktopControlSecretFile(runtimeRoot), "utf8").then((value) => value.trim()),
@@ -577,15 +578,27 @@ async function callDesktopControlOnce(action, params, {
           new Error(value.error || "Desktop control request failed"),
           { desktopControlRejected: true },
         ));
-        else if (value.ackRequired === true && String(value.commandId ?? "") === commandId) {
-          deliveredResult = value.result;
-          state = "retirement";
-          socket.write(`${JSON.stringify({ type: "result-ack", commandId })}\n`, () => {
-            // Business completion must not wait for receipt housekeeping, but
-            // keep the existing exchange alive until retirement or close.
-            resolve(deliveredResult);
-          });
-        } else finish(resolve, value.result);
+        else {
+          const deliver = () => {
+            if (settled) return;
+            if (value.ackRequired !== true || String(value.commandId ?? "") !== commandId) {
+              finish(resolve, value.result);
+              return;
+            }
+            deliveredResult = value.result;
+            state = "retirement";
+            socket.write(`${JSON.stringify({ type: "result-ack", commandId })}\n`, () => {
+              // Business completion must not wait for receipt housekeeping, but
+              // keep the existing exchange alive until retirement or close.
+              resolve(deliveredResult);
+            });
+          };
+          if (persistResult) {
+            state = "persist-result";
+            Promise.resolve().then(() => persistResult(value.result))
+              .then(deliver, error => finish(reject, error));
+          } else deliver();
+        }
       } catch (error) {
         finish(reject, error);
       }
@@ -599,7 +612,7 @@ async function callDesktopControlOnce(action, params, {
         Object.defineProperty(error, "desktopControlRequestMayHaveReachedServer", {
           configurable: true,
           enumerable: false,
-          value: state === "response",
+          value: state === "response" || state === "persist-result",
         });
       }
       finish(reject, error);
@@ -615,7 +628,7 @@ async function callDesktopControlOnce(action, params, {
       Object.defineProperty(error, "desktopControlRequestMayHaveReachedServer", {
         configurable: true,
         enumerable: false,
-        value: state === "response",
+        value: state === "response" || state === "persist-result",
       });
       finish(reject, error);
     });
@@ -635,10 +648,11 @@ export async function callDesktopControl(action, params = {}, {
   runtimeRoot = defaultRuntimeRoot(),
   timeoutMs = 10_000,
   commandId = randomUUID(),
+  persistResult,
 } = {}) {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await callDesktopControlOnce(action, params, { runtimeRoot, timeoutMs, commandId });
+      return await callDesktopControlOnce(action, params, { runtimeRoot, timeoutMs, commandId, persistResult });
     } catch (error) {
       const delayMs = CLIENT_RECONNECT_DELAYS_MS[attempt];
       if (delayMs == null || !canReconnectDesktopControl(error)) throw error;

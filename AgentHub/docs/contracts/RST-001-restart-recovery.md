@@ -30,6 +30,33 @@ does not validate the candidate for publication. A selected branch is recorded i
 verified runtime manifest closure and kept through normal restart.
 Existing installation ownership publishes the candidate.
 
+## Manual lock recovery (ADR-HUB-599)
+
+The local emergency panel reads lock evidence independently of the server.
+An unavailable Desktop IPC connection makes live state unknown. Durable task
+rows and on-disk lease observations remain available through their own readers.
+The panel uses its existing loopback Origin and session token, then uses
+authenticated Desktop IPC for actions that belong to a live Hub.
+
+Manual retirement of an interprocess lock requires the observed native file
+identities and exact owner. The interprocess owner admits retirement only
+after proving that owner dead, mismatched or already released. A replaced
+owner, an ambiguous record and a failed read keep their own dispositions.
+The local command receipt records the effect and returns a fresh read of
+the resource on repeat. Loss of the action reply never reruns a Task,
+Git operation, installer, or input.
+
+The local caller saves the exact manual stop result before acknowledging it
+to Desktop IPC. Retrying the same panel command after a lost reply reads that
+receipt. A cancelled context reservation cannot start compaction or rotation
+after a wait. The exact reservation enters starting before the provider call.
+
+An installer wait can be refused through its maintenance original while the
+verified v2 waiter is still in the open wait phase. The request binds the
+original and revision. Native-stop admission and wait cancellation contend
+on the same CAS. A committed stop permit is still governed by the installer
+and native retirement owners.
+
 ## Application and independent package boundary (ADR-HUB-463)
 
 The application owns status, Ready evidence, maintenance admission, package

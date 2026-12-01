@@ -59,6 +59,8 @@ export class StreamMaintenanceRegistry {
       reason: String(reason ?? "context-maintenance").trim() || "context-maintenance",
       streamId: String(target?.streamId ?? "").trim() || null,
       threadId: String(target?.threadId ?? "").trim() || null,
+      provider: String(target?.provider ?? "").trim() || null,
+      projectRoot: String(target?.projectRoot ?? "").trim() || null,
       ownerRunId: String(target?.id ?? target?.runId ?? "").trim() || null,
       ownerTurnId: String(target?.turnId ?? "").trim() || null,
       startedAt: new Date().toISOString(),
@@ -83,6 +85,10 @@ export class StreamMaintenanceRegistry {
 
   activeCount() {
     return this.#entries.size;
+  }
+
+  activeReservations() {
+    return [...this.#entries.values()].map(entry => ({ ...entry }));
   }
 
   entry(target) {

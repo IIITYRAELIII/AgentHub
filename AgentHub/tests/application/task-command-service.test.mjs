@@ -146,6 +146,23 @@ test("stop without a user run delegates exact maintenance cancellation without k
   assert.equal((await service.cancel({})).accepted, false);
 });
 
+test("manual lock stop refuses a replacement turn and keeps context cancellation addressable", async () => {
+  const run = { id: "run", turnId: "replacement" };
+  const { service } = fixture({ run });
+  let stopped = 0;
+  service.providerCancel = async () => { stopped += 1; return { accepted: true }; };
+  assert.equal((await service.cancel({ expectedRunId: "run", expectedTurnId: "previous" })).state, "selection-changed");
+  assert.equal(stopped, 0);
+  assert.equal((await service.cancel({ expectedRunId: "run", expectedTurnId: "replacement" })).accepted, true);
+  assert.equal(stopped, 1);
+  service.runForTask = () => null;
+  service.cancelContextMaintenance = (_target, input) => {
+    assert.deepEqual(input, { reservationId: "selected-preparation", wakeQueue: false });
+    return { accepted: true };
+  };
+  assert.equal((await service.cancel({ expectedMaintenanceReservationId: "selected-preparation" })).accepted, true);
+});
+
 test("provider Stop trace distinguishes a fulfilled refusal from a requested stop, reconciliation and detach intent", async () => {
   const events = [];
   const trace = new CommandTraceService({

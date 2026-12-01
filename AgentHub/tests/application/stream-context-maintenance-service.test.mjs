@@ -206,6 +206,34 @@ test("unregistered completed turn rotates only its bound above-threshold compact
     "a restarted Hub must retain the one-shot rotation decision");
 });
 
+test("manual cancellation during post-turn estimation fences the late rotation and keeps the successor", async t => {
+  const state = fixture({ observedCompaction: true, observedAfterPercent: null, beforePercent: 10, afterPercent: 34 });
+  t.after(() => state.tracker.dispose());
+  const estimating = Promise.withResolvers();
+  const releaseEstimate = Promise.withResolvers();
+  const estimate = state.service.waitForContextUpdate;
+  state.service.waitForContextUpdate = async (...args) => {
+    estimating.resolve();
+    await releaseEstimate.promise;
+    return estimate(...args);
+  };
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  const maintaining = state.service.maintainAfterTurn(state.source);
+  let successor;
+  try {
+    await estimating.promise;
+    const original = state.registry.entry(state.source);
+    assert.equal(original.phase, "preparing");
+    const cancelled = state.service.cancelPreparing(state.source, { reservationId: original.reservationId, wakeQueue: false });
+    assert.equal(cancelled.accepted, true);
+    successor = state.registry.begin(state.source, "new-owner");
+    assert.ok(successor);
+  } finally { releaseEstimate.resolve(); }
+  assert.deepEqual(await maintaining, { compacted: true, cancelled: true });
+  assert.equal(state.registry.entry(state.source), successor);
+  assert.equal(state.events.some(([event]) => ["rotate", "bind", "wake", "discard"].includes(event)), false);
+});
+
 test("unregistered turn keeps current Thread at or below threshold and on missing estimate", async () => {
   for (const percent of [20, null]) {
     const state = fixture({ observedCompaction: true, observedAfterPercent: percent,

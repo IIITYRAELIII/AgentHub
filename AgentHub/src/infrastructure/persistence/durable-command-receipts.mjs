@@ -100,6 +100,16 @@ export class DurableCommandReceipts {
     return (await this.#readJournal()).map(({ id }) => id);
   }
 
+  async readTerminal({ id, fingerprint }) {
+    const record = (await this.#readJournal()).find((value) => value.id === id);
+    if (!record) return null;
+    if (record.fingerprint !== fingerprint) throw new Error("durable command receipt fingerprint conflict");
+    if (record.phase === "failed") throw new Error(record.error || "command failed");
+    if (!["completed", "reconciled"].includes(record.phase)) return null;
+    if (!Object.hasOwn(record, "result")) throw new Error("durable command result is absent from the journal");
+    return { result: record.result };
+  }
+
   async retainFrom(source, { id, fingerprint }) {
     const original = (await source.#readJournal()).find((record) => record.id === id);
     if (!original) throw new DurableCommandRetryableError("original command receipt is temporarily unavailable");

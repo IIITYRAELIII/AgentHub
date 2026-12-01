@@ -4,9 +4,17 @@ import { randomUUID } from "node:crypto";
 import { mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 
-export const INTERRUPTIBLE_TASK_TOOLS = new Set(["hub_task_claim", "hub_task_status_update"]);
+const interruptibleTaskTools = new Set(["hub_task_claim", "hub_task_status_update"]);
+
+export function taskOperationInterruptible(toolName, args) {
+  if (interruptibleTaskTools.has(toolName)) return true;
+  return toolName === "hub_task_complete" && Boolean(args)
+    && (args.completion_mode === "close" || (!args.completion_mode && !args.absorbed_into_task_id
+      && !args.absorption_mode && !args.expected_cleanup_token && !Object.hasOwn(args, "confirm_cleanup")));
+}
 function publicCancellation(value) {
   return { phase: value.phase, requestId: value.requestId, taskId: value.taskId,
+    cancellationRequestId: value.cancellationRequestId,
     effects: value.effects, requestedAtMs: value.requestedAtMs,
     ...(value.stoppedAtMs == null ? {} : { stoppedAtMs: value.stoppedAtMs }),
     ...(value.waitingFor ? { waitingFor: value.waitingFor } : {}) };
@@ -91,7 +99,7 @@ export class TaskOperationInterruption {
       streamId: row.streamId, provider: row.provider, threadId: row.threadId,
       ...(row.actorKind ? { actorKind: row.actorKind } : {}),
       createdAtMs: row.createdAtMs, status: row.status, error: row.error,
-      canCancel: INTERRUPTIBLE_TASK_TOOLS.has(row.toolName),
+      canCancel: taskOperationInterruptible(row.toolName, row.taskExecution.arguments),
       targetStatus: row.taskExecution.arguments?.status ?? null,
       cancellation: row.taskExecution.cancellation ? publicCancellation(row.taskExecution.cancellation) : null,
     }));
@@ -109,7 +117,7 @@ export class TaskOperationInterruption {
     expectedArgumentsHash, expectedTaskRevision, cancellationRequestId, runtimeWitness = null, guardRecovery = null }) {
     const original = this.catalog.mcpOperation(operationRequestId);
     const task = this.tasks.task(taskId);
-    if (!original || !task || !INTERRUPTIBLE_TASK_TOOLS.has(original.toolName)
+    if (!original || !task || !taskOperationInterruptible(original.toolName, original.taskExecution?.arguments ?? originalArguments)
       || original.argumentsHash !== expectedArgumentsHash) throw new Error("Task operation cancellation identity differs");
     const old = original.taskExecution;
     if (old && old.taskId !== taskId) throw new Error("Task operation cancellation Task identity differs");
