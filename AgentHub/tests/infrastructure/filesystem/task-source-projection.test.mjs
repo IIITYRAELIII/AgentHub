@@ -233,7 +233,7 @@ test("prepared local runtimes cannot bypass source-only metadata and version aut
   const sha = bytes => createHash("sha256").update(bytes).digest("hex");
   const toolFiles = {
     "package.json": JSON.stringify({ name: "test-tools", version: "0.1.0", type: "module" }),
-    "src/runtime-build.mjs": "export function prepareRuntime() { throw new Error('Unnecessary rebuild') }",
+    "src/runtime-build.mjs": "export function prepareRuntime({ releaseId }) { throw new Error('CACHE_PROBE:' + releaseId) }",
   };
   const names = Object.keys(toolFiles).sort();
   for (const name of names) await writeFile(path.join(tools, name), toolFiles[name]);
@@ -245,19 +245,33 @@ test("prepared local runtimes cannot bypass source-only metadata and version aut
     projectRoot: f.root, localWindow: { releaseToolsRoot: tools, releaseToolsSha256: toolHash },
   }));
   const repositoryRoot = await realpath(await f.git(["rev-parse", "--show-toplevel"]));
+  const attempt = commit => prepareLocalBranch(runtime,
+    { repository: repositoryRoot, ref: "refs/heads/task", commit }, "reuse-check");
+  const prefix = "local-branch-" + projected;
+  let cacheSuffix;
+  await assert.rejects(attempt(projected), error => {
+    if (!error.message.startsWith("CACHE_PROBE:" + prefix)) return false;
+    cacheSuffix = error.message.slice(("CACHE_PROBE:" + prefix).length);
+    return true;
+  });
   async function cache(commit, version) {
-    const releaseId = "local-branch-" + commit;
+    const releaseId = "local-branch-" + commit + cacheSuffix;
     const directory = path.join(runtime, "releases", releaseId);
     await mkdir(directory, { recursive: true });
     const pkg = JSON.stringify({ name: "agent-hub", version });
+    const proofPath = "assets/local-window/launch-source.json";
+    const proof = JSON.stringify({ schema: 1, commit, launchBranch: "task" }) + "\n";
+    await mkdir(path.join(directory, "assets", "local-window"), { recursive: true });
+    await writeFile(path.join(directory, proofPath), proof);
     await writeFile(path.join(directory, "package.json"), pkg);
     await writeFile(path.join(directory, "runtime-manifest.json"), JSON.stringify({
       releaseId, publicationRevision: commit, version,
-      files: [{ path: "package.json", bytes: Buffer.byteLength(pkg), sha256: sha(pkg) }],
+      files: [
+        { path: "package.json", bytes: Buffer.byteLength(pkg), sha256: sha(pkg) },
+        { path: proofPath, bytes: Buffer.byteLength(proof), sha256: sha(proof) },
+      ],
     }));
   }
-  const attempt = commit => prepareLocalBranch(runtime,
-    { repository: repositoryRoot, ref: "refs/heads/task", commit }, "reuse-check");
   await cache(projected, "9.9.9");
   await assert.rejects(attempt(projected), /Prepared source-only runtime version differs from its agreed main/u);
   await cache(projected, f.pkg.version);

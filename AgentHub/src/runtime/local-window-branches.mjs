@@ -81,7 +81,10 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     throw new Error("Ветка изменилась. Обнови список и проверь коммит.");
   }
   const sourceGit = (args, options) => gitCommand(subject.repository, args, options);
-  const base = await taskSourceVersionOwner(sourceGit, subject.commit);
+  // The upstream publisher selects a versioned main. Its advertised commit
+  // can be absent locally until the remote build checkout fetches it.
+  const base = subject.ref === "refs/remotes/origin/main"
+    ? null : await taskSourceVersionOwner(sourceGit, subject.commit);
   const ownerPackage = base ? JSON.parse(await sourceGit(["show", base + ":AgentHub/package.json"])) : null;
   const assertVersionOwner = manifest => {
     if (ownerPackage && manifest.version !== ownerPackage.version) {
