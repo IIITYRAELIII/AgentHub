@@ -11,8 +11,13 @@ This input carries no delivery or publication authority.
 Conflict preparation and continuation use the same isolated native checkout,
 merge validation and dev delivery checkpoints as manual delivery. A repeated
 call with the original input reads the same checkout. A stale input cannot
-replace its binding. The native delivery intent is recorded before checkout
-or dev CAS. After completion, an exact retry verifies the terminal result as
+replace its binding. The native delivery intent is recorded before checkout.
+One Git ref transaction verifies main and compares and updates dev. If main
+advances, the original owner reads back only the sealed old and target dev
+checkpoints after its Git child has stopped. It restores and releases an
+unapplied checkout or finishes attachment of the already applied target.
+Ambiguous or foreign state keeps the original recovery block.
+After completion, an exact retry verifies the terminal result as
 an ancestor of clean managed dev and performs no additional Git delivery.
 Primary main, index and working files stay with the operator.
 

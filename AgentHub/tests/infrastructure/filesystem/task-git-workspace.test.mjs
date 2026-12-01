@@ -2262,7 +2262,8 @@ for (const conflicts of [false, true]) {
       let lostReply = false;
       service.runCommand = async (args, options) => {
         const result = await run(args, options);
-        if (!lostReply && args[0] === "update-ref" && args[1] === "refs/heads/dev") {
+        if (!lostReply && args[0] === "update-ref" && args[1] === "--stdin"
+            && options.input?.includes("update refs/heads/dev ")) {
           lostReply = true;
           throw Object.assign(new Error("lost exact dev CAS reply"), { processTreeStopped: true });
         }
@@ -2287,6 +2288,88 @@ for (const conflicts of [false, true]) {
     assert.deepEqual(await readFile(path.join(root, ".git", "index")), primaryIndex);
     assert.equal(await git(root, "status", "--porcelain=v1"), primaryStatus);
     assert.equal((await nativeRoots()).length, 1);
+  });
+}
+
+for (const timing of ["before CAS", "after CAS", "interrupted restoration"]) {
+  test(`agreed main change at the dev CAS: ${timing}`, { timeout: 120_000 }, async t => {
+    const root = await repository(t);
+    const dataDir = path.join(root, "..", `${path.basename(root)}-main-at-cas`);
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const makeOwner = () => new TaskGitWorkspaceService({ dataDir, recordTiming: () => {},
+      readPublication: () => assert.fail("local agreement has no delivery") });
+    const service = makeOwner();
+    const previousMainCommit = await git(root, "rev-parse", "main");
+    const dev = await service.prepareDev(root);
+    const expectedDevCommit = await commitMainSyncFiles(dev.projectRoot, { "dev-only.txt": "preserve dev\n" });
+    const expectedMainCommit = await commitMainSyncFiles(root, { "main-only.txt": "preserve main\n" });
+    const laterMain = await git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "commit-tree", await git(root, "rev-parse", "HEAD^{tree}"), "-p", expectedMainCommit, "-m", "next main");
+    const agreedMainSync = { operationId: "main-at-cas", workspaceId: "workspace",
+      previousMainCommit, expectedMainCommit, expectedDevCommit };
+    const options = { projectRoot: root, agreedMainSync };
+    const before = await git(root, "reflog", "show", "dev");
+    const run = service.runCommand;
+    let injected = false, restorationInterrupted = false;
+    const moveMain = () => git(root, "update-ref", "refs/heads/main", laterMain, expectedMainCommit);
+    service.runCommand = async (args, opts) => {
+      if (!injected && args[0] === "update-ref"
+          && (args[1] === "refs/heads/dev" || opts.input?.includes("update refs/heads/dev "))) {
+        injected = true;
+        if (timing !== "after CAS") await moveMain();
+        const result = await run(args, opts);
+        if (timing === "after CAS") await moveMain();
+        return result;
+      }
+      const result = await run(args, opts);
+      if (injected && timing === "interrupted restoration" && args[0] === "checkout" && args.at(-1) === expectedDevCommit) {
+        restorationInterrupted = true;
+        throw Object.assign(new Error("lost restoration reply"), { processTreeStopped: true });
+      }
+      return result;
+    };
+
+    let outcome;
+    if (timing === "interrupted restoration") {
+      await assert.rejects(service.synchronizeMainIntoDev(options), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      assert.equal(restorationInterrupted, true);
+      assert.equal(await git(root, "rev-parse", "dev"), expectedDevCommit);
+      const obstruction = path.join(dev.projectRoot, "foreign-local.txt");
+      await writeFile(obstruction, "keep worktree bytes\n");
+      await assert.rejects(makeOwner().synchronizeMainIntoDev(options), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      assert.equal(await readFile(obstruction, "utf8"), "keep worktree bytes\n");
+      await unlink(obstruction);
+      outcome = await makeOwner().synchronizeMainIntoDev(options);
+    } else {
+      outcome = await service.synchronizeMainIntoDev(options);
+    }
+    assert.equal(injected, true);
+    assert.equal(await git(root, "rev-parse", "main"), laterMain);
+    assert.equal(await git(dev.projectRoot, "symbolic-ref", "HEAD"), "refs/heads/dev");
+    assert.equal(await git(dev.projectRoot, "status", "--porcelain"), "");
+    const actualDev = await git(root, "rev-parse", "dev");
+    if (timing === "after CAS") {
+      assert.equal(outcome.status, "synchronized");
+      assert.equal(actualDev, outcome.headCommit);
+      assert.equal(await git(root, "show", "-s", "--format=%P", actualDev), `${expectedDevCommit} ${expectedMainCommit}`);
+    } else {
+      assert.equal(outcome.status, "main_changed");
+      assert.equal(outcome.integrated, false);
+      assert.equal(actualDev, expectedDevCommit);
+      assert.equal(await git(root, "reflog", "show", "dev"), before);
+    }
+    const next = await makeOwner().synchronizeMainIntoDev({ projectRoot: root, agreedMainSync: {
+      ...agreedMainSync, operationId: "next-agreed-main", previousMainCommit: expectedMainCommit,
+      expectedMainCommit: laterMain, expectedDevCommit: actualDev,
+    } });
+    assert.equal(next.integrated, true);
+    await git(root, "merge-base", "--is-ancestor", laterMain, next.headCommit);
+    await git(root, "merge-base", "--is-ancestor", expectedDevCommit, next.headCommit);
+    const afterNext = await git(root, "reflog", "show", "dev");
+    const replay = await makeOwner().synchronizeMainIntoDev(options);
+    assert.equal(replay.status, timing === "after CAS" ? "already_synchronized" : "main_changed");
+    assert.equal(replay.headCommit, outcome.headCommit);
+    assert.equal(await git(root, "reflog", "show", "dev"), afterNext);
   });
 }
 

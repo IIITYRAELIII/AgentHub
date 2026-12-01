@@ -3073,11 +3073,11 @@ export class TaskGitWorkspaceService {
             || operationId.length > 200 || operationId.includes("\0") || typeof workspaceId !== "string" || !workspaceId.trim()) {
           throw new Error("Agreed local main synchronization requires an exact original operation and workspace");
         }
-        if (currentLocalMain !== expectedMainCommit || previousMainCommit === expectedMainCommit) {
+        if (previousMainCommit === expectedMainCommit) {
           throw new Error("Agreed local main synchronization requires the exact new main");
         }
         await this.#runOwned(["merge-base", "--is-ancestor", previousMainCommit, expectedMainCommit], { cwd: repoRoot, lease });
-        return this.#synchronizePublishedMainOwned({ repoRoot, expectedMainCommit, currentLocalMain,
+        return this.#synchronizePublishedMainOwned({ repoRoot, expectedMainCommit, currentLocalMain: expectedMainCommit,
           publishedSync: agreedMainSync, previousMainCommit, lease });
       }
       if (manualSync) {
@@ -3188,10 +3188,13 @@ export class TaskGitWorkspaceService {
     };
     const blockFile = await this.#integrationBlockFile(repoRoot);
     const priorBlock = await readJson(blockFile);
-    if (priorBlock && priorBlock.publishedDevSync !== identityHash) throw new Error("Published sync preserves another recovery owner");
+    if (priorBlock && (priorBlock.publishedDevSync !== identityHash
+        || previousMainCommit && !samePath(priorBlock.nativeRoot, root))) {
+      throw new Error("Published sync preserves another recovery owner");
+    }
     if (!boundDevRoot && !priorBlock?.publishedDevSync) throw new Error("Published sync detached dev lacks its original recovery intent");
     if (!priorBlock) await this.#assertRecoverableDev(repoRoot, devRoot, { lease });
-    const fence = async () => {
+    const fence = async ({ allowAdvancedMain = false } = {}) => {
       await lease.assertOwned();
       if (published) await validatePublishedSync();
       const retainedReview = manualDelivery && (await readJson(path.join(root, "merge.json")))?.manualCompatibilityReview;
@@ -3205,7 +3208,7 @@ export class TaskGitWorkspaceService {
       const current = published ? await this.readPublication() : null;
       const currentEntry = publicationStateRepositories(current ?? {}).find(item => samePath(item.root, repoRoot));
       if ((published && JSON.stringify({ generation: current?.generation, entry: currentEntry }) !== publicationIdentity)
-          || await localMainCommit(repoRoot) !== currentLocalMain
+          || !allowAdvancedMain && await localMainCommit(repoRoot) !== currentLocalMain
           || await directoryIdentity(devRoot) !== devDirectory || await directoryIdentity(commonDir) !== commonDirectory) {
         throw new Error("Published sync publication, main or directory identity changed");
       }
@@ -3219,7 +3222,10 @@ export class TaskGitWorkspaceService {
     return this.withOperationTrace({ operationId: publishedSync.operationId }, () =>
       measureTaskOperation(previousMainCommit ? "agreed-main-dev-sync" : "published-dev-sync", () => synchronizePublishedDev({
         root, sourceRoot: mathRoot, devRoot, devBranch: this.devBranch, identity, readJson, writeJson,
-        allowTerminalReadback: !!previousMainCommit && !priorBlock,
+        agreedMainRecovery: previousMainCommit ? {
+          blockOwned: !!priorBlock,
+          readMain: () => localMainCommit(repoRoot),
+        } : null,
         nativeResolutionReview,
         verifyManualReview: (review, binding) => this.measureOperation("native:review-receipt", () =>
           verifyManualDevResolutionReview({ dataDir: this.dataDir, review, binding })),
@@ -3239,8 +3245,8 @@ export class TaskGitWorkspaceService {
             await writeSelectedRecord(blockFile, { publishedDevSync: identityHash, nativeRoot: root });
           }
         },
-        afterDelivery: async () => {
-          if (!manualDelivery) await fence();
+        afterDelivery: async (options) => {
+          if (!manualDelivery) await fence(options);
           const block = await readJson(blockFile);
           if (block?.publishedDevSync !== identityHash) throw new Error("Published sync recovery owner changed");
           await unlink(blockFile);
