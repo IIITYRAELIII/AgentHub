@@ -85,6 +85,51 @@ test("selected Test outcome lookup uses its Task index and preserves legacy read
   }
 });
 
+test("Accept receipt discovery restricts the ordered workflow read before inspecting JSON", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "workflow-receipt-index-"));
+  const databaseFile = path.join(directory, "journal.sqlite");
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  new TaskBoardStore({ databaseFile }).close();
+  const database = new DatabaseSync(databaseFile);
+  try {
+    const index = "hub_task_lifecycle_outcome_workflow_task_idx";
+    database.exec(`DROP INDEX IF EXISTS ${index}`);
+    const insert = database.prepare("INSERT INTO hub_task_lifecycle_outcomes VALUES (?, ?, ?, ?, ?)");
+    const record = (evidence) => JSON.stringify({
+      task: { workflowStatus: "testing", gitReferences: [{ resultCommit: "wanted" }] }, evidence,
+    });
+    insert.run("old", "task", "workflow", record({ outcome: "integrated", resultCommit: "wanted" }), 1);
+    insert.run("new-a", "task", "workflow", record({ resultCommit: "wanted" }), 2);
+    insert.run("new-b", "task", "workflow", record({ response: { gitIntegration: { integrated: true } } }), 2);
+    insert.run("wrong-task", "other", "workflow", record({ resultCommit: "wanted" }), 3);
+    insert.run("wrong-kind", "task", "complete", record({ resultCommit: "wanted" }), 3);
+    insert.run("wrong-result", "task", "workflow", JSON.stringify({
+      task: { workflowStatus: "testing" }, evidence: { resultCommit: "other" },
+    }), 4);
+    const sql = `SELECT operation_id, result_json, completed_at_ms FROM hub_task_lifecycle_outcomes
+      WHERE task_id = ? AND kind = 'workflow'
+        AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
+        AND (json_extract(result_json, '$.evidence.outcome') = 'integrated'
+          OR json_type(result_json, '$.evidence.resultCommit') = 'text'
+          OR json_extract(result_json, '$.evidence.response.gitIntegration.integrated') = 1)
+        AND (json_extract(result_json, '$.evidence.resultCommit') = ?
+          OR json_extract(result_json, '$.evidence.response.gitWorkspace.headCommit') = ?
+          OR EXISTS (SELECT 1 FROM json_each(result_json, '$.task.gitReferences')
+            WHERE json_extract(value, '$.resultCommit') = ?))
+      ORDER BY completed_at_ms DESC, operation_id DESC`;
+    const args = ["task", "wanted", "wanted", "wanted"];
+    const before = database.prepare(sql).all(...args);
+    assert.deepEqual(before.map((row) => row.operation_id), ["new-b", "new-a", "old"]);
+    assert.match(database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args)[0].detail, /SCAN hub_task_lifecycle_outcomes/);
+    new TaskBoardStore({ databaseFile }).close();
+    assert.equal(database.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get(index)?.name, index);
+    const plan = database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((row) => row.detail).join("\n");
+    assert.match(plan, new RegExp(`SEARCH hub_task_lifecycle_outcomes USING INDEX ${index}`));
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+    assert.deepEqual(database.prepare(sql).all(...args), before);
+  } finally { database.close(); }
+});
+
 test("TaskBoardStore snapshot revision advances with the durable journal revision", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "task-journal-snapshot-revision-"));
   const databaseFile = path.join(directory, "journal.sqlite");

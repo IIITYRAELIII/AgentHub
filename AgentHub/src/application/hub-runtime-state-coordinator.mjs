@@ -27,27 +27,27 @@ function observeRuntimeSave(trace, waiters) {
           ...(consumed ? { threadCpuMs: (consumed.user + consumed.system) / 1_000 } : {}) };
       }
     },
-    async waitForWriter(reply) {
+    writerPosted() {
       const before = performance.now();
-      try { await reply; }
-      finally { writerReplyWaitMs = performance.now() - before; }
+      return () => { writerReplyWaitMs = performance.now() - before; };
     },
     finish(outcome) {
       const elapsedMs = performance.now() - started;
-      const queueWaitMs = started - waiters[0].enqueuedAt;
+      const batchQueueWaitMs = started - waiters[0].enqueuedAt;
       const syncMs = Object.values(phases).reduce((total, phase) => total + phase.elapsedMs, 0);
-      if (outcome === "succeeded" && syncMs < SLOW_SYNC_SAVE_MS && queueWaitMs + elapsedMs < SLOW_SAVE_MS) return;
+      if (outcome === "succeeded" && syncMs < SLOW_SYNC_SAVE_MS && batchQueueWaitMs + elapsedMs < SLOW_SAVE_MS) return;
       try {
         const operationSpanId = randomUUID();
-        const commandIds = new Set();
+        const byCommandId = new Map();
         for (const waiter of waiters) {
-          if (waiter.commandId) commandIds.add(waiter.commandId);
-          if (commandIds.size === 8) break;
+          if (waiter.commandId && !byCommandId.has(waiter.commandId)) byCommandId.set(waiter.commandId, waiter);
+          if (byCommandId.size === 8) break;
         }
-        if (!commandIds.size) commandIds.add(`runtime-save:${operationSpanId}`);
-        for (const commandId of commandIds) {
+        if (!byCommandId.size) byCommandId.set(`runtime-save:${operationSpanId}`, waiters[0]);
+        for (const [commandId, waiter] of byCommandId) {
           trace.recordBestEffort({ commandId, stage: "runtime-state-save", transport: "runtime", outcome,
-            monotonicDurationMs: elapsedMs, metadata: { operationSpanId, startedAtMs, queueWaitMs,
+            queueDepth: waiter.queueDepth, monotonicDurationMs: elapsedMs,
+            metadata: { operationSpanId, startedAtMs, queueWaitMs: started - waiter.enqueuedAt, batchQueueWaitMs,
               waiters: waiters.length, phases, ledger, writerReplyWaitMs,
               serializedCodeUnits: this.serializedCodeUnits } });
         }
@@ -97,7 +97,8 @@ export class HubRuntimeStateCoordinator {
   save({ commandId = null } = {}) {
     const saved = new Promise((resolve, reject) => {
       this.pendingSave = true;
-      this.pendingSaveWaiters.push({ resolve, reject, commandId, enqueuedAt: performance.now() });
+      this.pendingSaveWaiters.push({ resolve, reject, commandId, enqueuedAt: performance.now(),
+        queueDepth: this.pendingSaveWaiters.length });
     });
     if (!this.draining) this.#startDrain();
     return saved;
@@ -129,9 +130,7 @@ export class HubRuntimeStateCoordinator {
       let outcome = "failed";
       try {
         const snapshot = timing ? timing.sync("snapshot", () => this.createSnapshot()) : this.createSnapshot();
-        const reply = this.store.save(snapshot, timing);
-        if (timing) await timing.waitForWriter(reply);
-        else await reply;
+        await this.store.save(snapshot, timing);
         outcome = "succeeded";
         for (const waiter of waiters) waiter.resolve();
       } catch (error) {

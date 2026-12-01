@@ -167,6 +167,7 @@ class RuntimeStateWriter {
       const request = this.pending.get(message?.id);
       if (!request) return;
       this.pending.delete(message.id);
+      request.finishReply?.();
       if (message.error) {
         const error = new Error(message.error.message);
         error.code = message.error.code;
@@ -183,13 +184,18 @@ class RuntimeStateWriter {
     });
   }
 
-  request(type, payload = {}) {
+  request(type, payload = {}, timing = null) {
     if (this.closed) return Promise.reject(this.failure ?? new Error("runtime state writer is closed"));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const request = { resolve, reject };
+      this.pending.set(id, request);
       try {
-        this.worker.postMessage({ id, type, payload });
+        const post = () => this.worker.postMessage({ id, type, payload });
+        if (timing) {
+          timing.sync("writerDispatch", post);
+          request.finishReply = timing.writerPosted();
+        } else post();
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -210,7 +216,10 @@ class RuntimeStateWriter {
   }
 
   #rejectPending(error) {
-    for (const request of this.pending.values()) request.reject(error);
+    for (const request of this.pending.values()) {
+      request.finishReply?.();
+      request.reject(error);
+    }
     this.pending.clear();
   }
 }
@@ -359,7 +368,7 @@ export class RuntimeStateStore {
     const compacted = sync("compaction", () => this.#messageCommands.withoutOwnedProjections(value));
     const content = sync("serialization", () => JSON.stringify(compacted));
     if (timing && typeof content === "string") timing.serializedCodeUnits = content.length;
-    return sync("writerDispatch", () => this.#writer.request("save-state", { content }));
+    return this.#writer.request("save-state", { content }, timing);
   }
 
   saveDeferredIntake({ item, destination = "pending", receipt = null }) {

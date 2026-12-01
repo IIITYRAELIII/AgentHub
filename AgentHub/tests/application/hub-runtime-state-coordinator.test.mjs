@@ -271,6 +271,9 @@ test("slow runtime save exposes its synchronous phases under the original IDs ev
   assert.equal(metadata.releaseId, "fixture-release");
   assert.equal(metadata.operationSpanId, traces[1].metadata.operationSpanId);
   assert.equal(metadata.waiters, 2);
+  assert.deepEqual(traces.map((event) => event.queueDepth), [0, 1]);
+  assert.ok(metadata.queueWaitMs >= traces[1].metadata.queueWaitMs);
+  assert.equal(metadata.batchQueueWaitMs, traces[1].metadata.batchQueueWaitMs);
   assert.equal(metadata.ledger.evidenceIds, 1);
   assert.equal(metadata.ledger.matchingRecords, 0);
   assert.equal(metadata.serializedCodeUnits, 14);
