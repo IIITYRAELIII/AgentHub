@@ -341,18 +341,34 @@ test("opening and reloading a Stream URL paints its local page before the ordere
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const selections = [];
     const reads = [];
+    const previews = [Promise.withResolvers(), Promise.withResolvers()];
+    const previewReplies = [];
     const pageHistory = {
       provider: "codex", streamId: "stream-b", threadId: "thread-b",
       start: 20, end: 50, total: 50, nextBefore: 20, version: "direct-route-latest",
       items: Array.from({ length: 30 }, (_, index) => ({
         id: "route-turn-" + index, status: "completed",
         prompt: "Route question " + index, answer: "Route answer " + index,
+        ...(index === 29 ? { messages: [{
+          role: "user", itemId: "route-screenshot-request", text: "Route question 29",
+          attachments: [{ name: "history.png", type: "image/png", thumbnailUrl: "/held-history-thumbnail.png" }],
+        }] } : {}),
       })),
     };
     try {
       const errors = await openFixture(page, {
         surface: "web", initialHash: "#/chat/stream/stream-b",
         holdRecoveryAuthority: true, expectedTaskId: null,
+      });
+      await page.route("**/held-history-thumbnail.png", async route => {
+        const reply = Promise.withResolvers();
+        previews[previewReplies.length].resolve(reply);
+        previewReplies.push(reply);
+        await reply.promise;
+        await route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>',
+        }).catch(() => {});
       });
       await page.route(url => url.pathname === "/api/control", async route => {
         const { action, params } = route.request().postDataJSON();
@@ -384,6 +400,15 @@ test("opening and reloading a Stream URL paints its local page before the ordere
         const pane = page.locator("[data-chat-pane]");
         assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-b");
         assert.ok(await pane.getByText("Route answer 29", { exact: true }).isVisible());
+        const thumbnail = pane.locator('img[alt="history.png"]');
+        assert.equal(await thumbnail.getAttribute("loading"), "lazy");
+        await thumbnail.scrollIntoViewIfNeeded();
+        await thumbnail.waitFor({ state: "visible" });
+        assert.equal(await thumbnail.evaluate(img => img.naturalWidth), 0);
+        const previewResponse = page.waitForResponse(response => response.url().endsWith("/held-history-thumbnail.png"));
+        const preview = await previews[visit].promise;
+        preview.resolve();
+        await previewResponse;
         assert.equal(selections.length, visit + 1);
         assert.equal(reads.length, visit + 1);
         assert.equal(selections[visit].action, "select-task");
@@ -397,10 +422,10 @@ test("opening and reloading a Stream URL paints its local page before the ordere
       assert.deepEqual(errors, []);
     } finally {
       for (const { reply } of selections) reply.resolve();
+      for (const reply of previewReplies) reply.resolve();
       await browser.close();
     }
   });
-
 
 test("a short live projection cannot shrink the first history window", { timeout: 15000 }, async () => {
   const browser = await launchBrowser();
