@@ -404,7 +404,12 @@ export function codexTurnActivityGroups(turn) {
       current = { id: `activity:${String(item?.id ?? index)}`, reasoning: "", activities: [] };
       groups.push(current);
     }
-    current.activities.push(exchangeAfterUser ? { ...activity, exchangeAfterUser } : activity);
+    const sourceItemId = normalizedResponseAnnotationItemId(item?.id);
+    current.activities.push({
+      ...activity,
+      ...(sourceItemId ? { sourceItemId } : {}),
+      ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
+    });
   }
   return groups;
 }

@@ -431,11 +431,12 @@ export class CodexTaskSnapshotService {
         : groups;
       run.activityGroups = currentGroups.map((group) => ({
         ...group,
-        activities: (group.activities ?? []).map((activity) => (
-          existingActivities.has(activity.id)
-            ? { ...activity, ...existingActivities.get(activity.id) }
-            : { ...activity }
-        )),
+        activities: (group.activities ?? []).map((activity) => {
+          const previous = existingActivities.get(activity.id);
+          if (!previous) return { ...activity };
+          const { sourceItemId, nativeOrder, exchangeAfterUser, ...details } = previous;
+          return { ...activity, ...details, ...(!nativeOrder && exchangeAfterUser ? { exchangeAfterUser } : {}) };
+        }),
       }));
       run.currentActivityGroupId = run.activityGroups.at(-1)?.id ?? null;
     }

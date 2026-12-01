@@ -16,6 +16,7 @@ import { TaskRunRegistry, markProviderTurnRequested } from "../../../src/domain/
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { CodexAppServerTransport } from "../../../src/providers/codex/codex-app-server-transport.mjs";
+import { observer, row } from "./codex-rollout-answer.fixture.mjs";
 
 test("late old turn callbacks cannot capture the next input before its provider acknowledgement", async () => {
   const registry = new TaskRunRegistry();
@@ -281,8 +282,54 @@ test("live tools keep the exact predecessor of their first native occurrence", a
   assert.deepEqual(retained.flatMap(group => group.activities).map(activity => activity.exchangeAfterUser?.itemId),
     ["root", "steer"]);
 
+  const responseRow = (item) => row("response_item", {
+    ...item, internal_chat_message_metadata_passthrough: { turn_id: turnId },
+  });
+  const rollout = parseCodexRolloutActivity(row("event_msg", { type: "task_started", turn_id: turnId })
+    + responseRow({ ...user("root"), type: "message", role: "user" })
+    + responseRow({ type: "function_call", id: "first-tool", name: "first-tool" })
+    + responseRow({ ...user("steer"), type: "message", role: "user" })
+    + responseRow({ type: "function_call", id: "second-tool", name: "second-tool" })
+    + responseRow({ type: "reasoning", id: reasoning.id, summary: [{ type: "summary_text", text: "Visible full summary" }] }));
+  const observed = rollout.activityGroups[turnId];
+  assert.deepEqual(observed.find(group => group.sourceItemId === reasoning.id).exchangeAfterUser, { itemId: "steer" });
+  const readSnapshot = observer(async () => rollout);
+  const applyObservation = (target, activityGroups, owner = {}) => readSnapshot.applyObserved(target, {
+    provider: "codex", threadId, turnId, active: true, activityGroups, ...owner,
+  });
+  const liveEvidence = structuredClone(run.activityGroups);
+  for (const owner of [{ threadId: "foreign-thread" }, { turnId: "foreign-turn" }, { turnId: undefined }]) {
+    const other = { ...run, activityGroups: structuredClone(liveEvidence) };
+    applyObservation(other, observed, owner);
+    assert.equal(other.activityGroups.find(group => group.sourceItemId === reasoning.id).nativeOrder, undefined);
+  }
+  const ambiguous = structuredClone(observed);
+  const observedTool = positions(ambiguous).get("item:second-tool");
+  ambiguous.at(-1).activities.push({ ...observedTool });
+  const withDuplicate = { ...run, activityGroups: structuredClone(liveEvidence) };
+  applyObservation(withDuplicate, ambiguous);
+  assert.equal(positions(withDuplicate.activityGroups).get("item:second-tool").nativeOrder, undefined);
+  const fallback = parseCodexRolloutActivity(row("event_msg", { type: "task_started", turn_id: turnId })
+    + responseRow({ type: "function_call", call_id: "second-tool", name: "second-tool" }));
+  const withFallback = { ...run, activityGroups: structuredClone(liveEvidence) };
+  applyObservation(withFallback, fallback.activityGroups[turnId]);
+  assert.equal(positions(withFallback.activityGroups).get("item:second-tool").nativeOrder, undefined);
+
+  const withoutFlatActivities = { ...run, activities: [], activityGroups: structuredClone(liveEvidence) };
+  applyObservation(withoutFlatActivities, observed);
+  const observedSummary = withoutFlatActivities.activityGroups.find(group => group.sourceItemId === reasoning.id);
+  assert.equal(observedSummary.reasoning, "Visible full summary");
+  assert.deepEqual(observedSummary.exchangeAfterUser, summary.exchangeAfterUser);
+  assert.deepEqual(observedSummary.nativeOrder, summary.nativeOrder);
+  assert.deepEqual(positions(withoutFlatActivities.activityGroups).get("item:second-tool").nativeOrder,
+    activities.get("item:second-tool").nativeOrder);
+
   const restored = {};
-  replaceRunActivityGroups(restored, run.activityGroups);
+  replaceRunActivityGroups(restored, withoutFlatActivities.activityGroups);
+  const completed = { ...run, activityGroups: structuredClone(liveEvidence) };
+  replaceRunActivityGroups(completed, retained);
+  assert.deepEqual(positions(completed.activityGroups).get("item:second-tool").nativeOrder,
+    activities.get("item:second-tool").nativeOrder);
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-native-trace-order-"));
   const filePath = path.join(directory, "task-sync.json");
   const databaseFile = path.join(directory, "task-sync.sqlite");
@@ -292,6 +339,11 @@ test("live tools keep the exact predecessor of their first native occurrence", a
     await store.load();
     await store.recordHistory(task, [{ id: turnId, prompt: "Root", answer: "Final",
       activityGroups: restored.activityGroups }]);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath, databaseFile });
+    await store.load();
+    await store.recordHistory(task, [{ id: turnId, prompt: "Root", answer: "Final",
+      activityGroups: observed }]);
     store.close();
     store = new LocalTaskSyncStore({ filePath, databaseFile });
     await store.load();
