@@ -100,6 +100,9 @@ namespace AgentHub.RuntimeHost
         private static extern uint GetFinalPathNameByHandle(IntPtr file, StringBuilder path, uint length, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern uint ResumeThread(IntPtr thread);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -499,10 +502,8 @@ namespace AgentHub.RuntimeHost
                 Path.AltDirectorySeparatorChar);
             try
             {
-                if ((args.Length == 1 && args[0] == "--local-window")
-                    || (args.Length == 0 && String.Equals(Path.GetFileName(Assembly.GetExecutingAssembly().Location),
-                        "AgentHub.Control.exe", StringComparison.OrdinalIgnoreCase)))
-                    return OpenLocalWindow(runtimeRoot);
+                if (args.Length == 1 && (args[0] == "--local-window-web" || args[0] == "--local-window"))
+                    return OpenLocalWindowWeb(runtimeRoot);
                 if (args.Length >= 4 && args[0] == "--local-window-worker")
                 {
                     runtimeRoot = Path.GetFullPath(args[1]);
@@ -512,7 +513,7 @@ namespace AgentHub.RuntimeHost
                     EnsureDirectoryWithoutReparsePoint(workerDirectory, "Unsafe local window worker directory");
                     var workerArguments = new string[args.Length - 2];
                     Array.Copy(args, 2, workerArguments, 0, workerArguments.Length);
-                    return RunLocalWindowWorker(runtimeRoot, workerArguments);
+                    return DispatchLocalWindowWorker(runtimeRoot, args, workerArguments);
                 }
                 if (args.Length == 3 && args[0] == "--local-window-entry")
                 {
@@ -579,6 +580,7 @@ namespace AgentHub.RuntimeHost
                 {
                     throw new InvalidOperationException("Unsupported RuntimeHost arguments");
                 }
+                if (!checkOnly) StartLocalWindowWebAtStartup(runtimeRoot);
                 return Run(runtimeRoot, checkOnly);
             }
             catch (Exception error)
@@ -1258,7 +1260,24 @@ namespace AgentHub.RuntimeHost
                 throw new InvalidOperationException("Invalid local window operation or release");
         }
 
-        private static int OpenLocalWindow(string root)
+        private static void StartLocalWindowWebAtStartup(string root)
+        {
+            try
+            {
+                var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
+                string release = RequiredString(pointer, pointer.ContainsKey("localWindowRelease") ? "localWindowRelease" : "current");
+                CheckLocalWindowIdentity(Guid.Empty.ToString("D"), release);
+                if (!ManifestDeclares(Path.Combine(root, "releases", release), "src/composition/local-window-web/panel-server.mjs")) return;
+                var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--local-window-web");
+                start.WorkingDirectory = root;
+                start.UseShellExecute = false;
+                start.CreateNoWindow = true;
+                using (Process child = Process.Start(start)) { }
+            }
+            catch (Exception error) { WriteFailure(root, error); }
+        }
+
+        private static int OpenLocalWindowWeb(string root)
         {
             bool inherited;
             if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inherited))
@@ -1267,36 +1286,38 @@ namespace AgentHub.RuntimeHost
             {
                 uint parent;
                 ProcessInformation child = CreateIndependentProcess(Assembly.GetExecutingAssembly().Location,
-                    " --local-window", root, out parent);
+                    " --local-window-web", root, out parent);
                 CloseHandle(child.Thread);
                 CloseHandle(child.Process);
                 return 0;
             }
-            string gateName = AcceptanceObjectName(Path.GetDirectoryName(StableHostImage(root))) + ".local-window";
+            string gateName = AcceptanceObjectName(Path.GetDirectoryName(StableHostImage(root))) + ".local-window-web";
             using (var gate = new Mutex(false, gateName))
             {
                 bool held;
                 try { held = gate.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
                 if (!held) return 0;
-                try { return RunLocalWindow(root); }
+                try { return RunLocalWindowWeb(root); }
                 finally { gate.ReleaseMutex(); }
             }
         }
 
-        private static int RunLocalWindow(string root)
+        private static int RunLocalWindowWeb(string root)
         {
             Dictionary<string, object> pointer = ReadJsonObject(Path.Combine(root, "current.json"));
             string release = RequiredString(pointer, pointer.ContainsKey("localWindowRelease") ? "localWindowRelease" : "current");
             CheckLocalWindowIdentity(Guid.Empty.ToString("D"), release);
             string directory = Path.Combine(root, "releases", release);
-            const string relative = "src/composition/local-window-control-stdio.mjs";
+            const string relative = "src/composition/local-window-web/panel-server.mjs";
             VerifyManifest(directory, release, root);
             if (!ManifestDeclares(directory, relative))
-                throw new InvalidOperationException("The installed package has no local window");
-            var start = new ProcessStartInfo(FindNodeExecutable(), QuoteArgument(Path.Combine(directory, relative)) + " --window");
+                throw new InvalidOperationException("The installed package has no emergency web panel");
+            var start = new ProcessStartInfo(FindNodeExecutable(), QuoteArgument(Path.Combine(directory, relative)));
             start.WorkingDirectory = directory;
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
+            start.EnvironmentVariables.Remove("AGENT_HUB_RESTART_OPERATION_ID");
+            start.EnvironmentVariables.Remove("AGENT_HUB_PACKAGE_LAUNCH_TOKEN");
             start.EnvironmentVariables["AGENT_HUB_RUNTIME_ROOT"] = root;
             start.EnvironmentVariables["AGENT_HUB_LOCAL_WINDOW_HELPER"] = Path.Combine(directory, "AgentHub.RuntimeHost.exe");
             using (Process child = Process.Start(start))
@@ -1306,23 +1327,37 @@ namespace AgentHub.RuntimeHost
             }
         }
 
-        private static int RetireFromLocalWindow(string root, string[] args)
+        private static int RetireFromLocalWindow(string root, string[] args, bool interruptedLaunch = false)
         {
             string original = args[1], release = args[2], instanceToken = args[4];
             CheckLocalWindowIdentity(original, release);
             int nodePid;
             Guid token;
             if (!Int32.TryParse(args[3], NumberStyles.None, CultureInfo.InvariantCulture, out nodePid)
-                || nodePid <= 0 || !Guid.TryParseExact(instanceToken, "D", out token))
+                || nodePid < 0 || (nodePid != 0 && !Guid.TryParseExact(instanceToken, "D", out token)))
                 throw new InvalidOperationException("Invalid original Hub instance");
             Mutex gate = EnterPackageGate(root);
             IntPtr job = IntPtr.Zero;
+            string retirement = interruptedLaunch ? ".launch-retire" : ".retire";
             try
             {
                 string originalFile = Path.Combine(root, "data", "bot.lock");
-                Dictionary<string, object> instance = ReadSharedInstance(originalFile);
                 if (RequiredString(ReadJsonObject(Path.Combine(root, "current.json")), "current") != release
-                    || RequiredString(instance, "instanceToken") != instanceToken
+                    || File.Exists(LocalWindowReceipt(root, original, retirement + "-canceled")))
+                    throw new InvalidOperationException("The selected Hub instance changed or retirement was canceled");
+                if (nodePid == 0)
+                {
+                    if (File.Exists(originalFile) && LocalWindowProcessIsLive(
+                        Convert.ToInt32(ReadSharedInstance(originalFile)["pid"], CultureInfo.InvariantCulture)))
+                        throw new InvalidOperationException("An installed Hub instance is still live");
+                    EnsureNoLocalWindowCohort(root);
+                    if (interruptedLaunch) return 1;
+                    WriteLocalWindowReceipt(root, original, retirement + "d",
+                        new JavaScriptSerializer().Serialize(new { original, release }));
+                    return 0;
+                }
+                Dictionary<string, object> instance = ReadSharedInstance(originalFile);
+                if (RequiredString(instance, "instanceToken") != instanceToken
                     || RequiredString(instance, "releaseId") != release
                     || Convert.ToInt32(instance["pid"], CultureInfo.InvariantCulture) != nodePid)
                     throw new InvalidOperationException("The selected Hub instance changed");
@@ -1333,17 +1368,12 @@ namespace AgentHub.RuntimeHost
                     job = OpenJobObject(4 | 8, false, PackageCohortJobName(root, hostPid));
                     if (job == IntPtr.Zero)
                         throw new InvalidOperationException("The installed Host Job is unavailable");
-                    bool childMember, hostMember, ownMember;
-                    if (!IsProcessInJob(node.Handle, job, out childMember) || !childMember
-                        || !IsProcessInJob(host.Handle, job, out hostMember) || !hostMember
-                        || !IsProcessInJob(GetCurrentProcess(), job, out ownMember) || ownMember
-                        || ProcessSecurityContext(host.Handle) != ProcessSecurityContext(GetCurrentProcess())
-                        || !String.Equals(ProcessImage(host.Handle), StableHostImage(root), StringComparison.OrdinalIgnoreCase)
-                        || ProcessParentId(nodePid) != hostPid
-                        || RequiredString(ReadSharedInstance(originalFile), "instanceToken") != instanceToken)
-                        throw new InvalidOperationException("The old Host or its Job could not be verified");
+                    VerifyLocalWindowCohort(root, node, host, job);
+                    if (interruptedLaunch && !OwnsLocalWindowLaunch(root, original, release, instance, host)) return 1;
+                    if (RequiredString(ReadSharedInstance(originalFile), "instanceToken") != instanceToken)
+                        throw new InvalidOperationException("The selected Hub instance changed before retirement");
                     Directory.CreateDirectory(Path.Combine(root, "data", "local-window"));
-                    string intent = Path.Combine(root, "data", "local-window", original + ".retire");
+                    string intent = LocalWindowReceipt(root, original, retirement);
                     using (var receipt = new FileStream(intent, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                     {
                         byte[] bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new {
@@ -1357,6 +1387,8 @@ namespace AgentHub.RuntimeHost
                     Environment.SetEnvironmentVariable("AGENT_HUB_LOCAL_START_OPERATION_ID", original);
                     WriteLifetime(root, "local-window-retire", nodePid, null, false);
                     RetirePackageCohort(job, node, host, delegate { }, 0, 45000);
+                    WriteLocalWindowReceipt(root, original, retirement + "d",
+                        new JavaScriptSerializer().Serialize(new { original, release }));
                     WriteLifetime(root, "local-window-retired", nodePid, null, false);
                     return 0;
                 }
@@ -1366,6 +1398,97 @@ namespace AgentHub.RuntimeHost
                 if (job != IntPtr.Zero) CloseHandle(job);
                 LeaveAcceptanceGate(ref gate);
             }
+        }
+
+        private static bool OwnsLocalWindowLaunch(string root, string id, string release,
+            Dictionary<string, object> instance, Process host)
+        {
+            var admitted = ReadJsonObject(LocalWindowReceipt(root, id, ".launching"));
+            int launchedPid;
+            if (RequiredString(admitted, "original") != id || RequiredString(admitted, "release") != release
+                || admitted["error"] != null
+                || !Int32.TryParse(File.ReadAllText(LocalWindowReceipt(root, id, ".launched")), out launchedPid)
+                || launchedPid != host.Id) return false;
+            object token;
+            if (instance.TryGetValue("localStartOperationId", out token) && token != null) return Object.Equals(token, id);
+            string file = LocalWindowReceipt(root, id, ".legacy-pointer");
+            if (!File.Exists(file)) return false;
+            var legacy = ReadJsonObject(file);
+            return RequiredString(legacy, "original") == id && RequiredString(legacy, "release") == release
+                && Convert.ToInt32(legacy["hostPid"], CultureInfo.InvariantCulture) == host.Id
+                && RequiredString(legacy, "hostStarted") == host.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static bool LocalWindowProcessIsLive(int pid)
+        {
+            if (pid <= 0) throw new InvalidOperationException("Invalid local process identity");
+            IntPtr process = OpenProcess(0x00100000, false, (uint)pid);
+            if (process == IntPtr.Zero)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 87) return false;
+                throw new Win32Exception(error, "Local process state is unavailable");
+            }
+            try
+            {
+                uint state = WaitForSingleObject(process, 0);
+                if (state == 0 || state == 258) return state == 258;
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Local process state is unavailable");
+            }
+            finally { CloseHandle(process); }
+        }
+
+        private static void VerifyLocalWindowCohort(string root, Process node, Process host, IntPtr job)
+        {
+            bool childMember, hostMember, ownMember;
+            if (job == IntPtr.Zero || !IsProcessInJob(node.Handle, job, out childMember) || !childMember
+                || !IsProcessInJob(host.Handle, job, out hostMember) || !hostMember)
+                throw new InvalidOperationException("The selected Node and Host are not both in the installed Job");
+            if (!IsProcessInJob(GetCurrentProcess(), job, out ownMember) || ownMember)
+                throw new InvalidOperationException("The emergency worker belongs to the selected Hub Job");
+            if (ProcessSecurityContext(host.Handle) != ProcessSecurityContext(GetCurrentProcess())
+                || !String.Equals(ProcessImage(host.Handle), StableHostImage(root), StringComparison.OrdinalIgnoreCase)
+                || node.StartTime < host.StartTime || ProcessParentId(node.Id) != host.Id)
+                throw new InvalidOperationException("The selected Host image, owner or parent no longer matches");
+        }
+
+        private static void EnsureNoLocalWindowCohort(string root)
+        {
+            string stable = StableHostImage(root);
+            foreach (Process process in Process.GetProcessesByName("AgentHub.RuntimeHost"))
+            {
+                using (process)
+                {
+                    if (process.HasExited || !String.Equals(ProcessImage(process.Handle), stable, StringComparison.OrdinalIgnoreCase)) continue;
+                    IntPtr job = OpenJobObject(4, false, PackageCohortJobName(root, process.Id));
+                    if (job == IntPtr.Zero)
+                    {
+                        if (Marshal.GetLastWin32Error() == 2) continue;
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot inspect an installed Hub Job");
+                    }
+                    try { if (!PackageJobIsEmpty(job)) throw new InvalidOperationException("Another installed Hub cohort is still live"); }
+                    finally { CloseHandle(job); }
+                }
+            }
+        }
+
+        private static int DispatchLocalWindowWorker(string root, string[] args, string[] workerArguments)
+        {
+            bool inherited;
+            if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inherited))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!inherited) return RunLocalWindowWorker(root, workerArguments);
+            uint parent;
+            ProcessInformation child = CreateIndependentProcess(Assembly.GetExecutingAssembly().Location,
+                " " + String.Join(" ", Array.ConvertAll(args, QuoteArgument)), root, out parent);
+            try
+            {
+                uint exit;
+                if (WaitForSingleObject(child.Process, 50000) != 0 || !GetExitCodeProcess(child.Process, out exit))
+                    throw new InvalidOperationException("Independent emergency worker outcome is unconfirmed");
+                return unchecked((int)exit);
+            }
+            finally { CloseHandle(child.Thread); CloseHandle(child.Process); }
         }
 
         private static string ProcessImage(IntPtr handle)
@@ -1468,7 +1591,14 @@ namespace AgentHub.RuntimeHost
         private static int RunLocalWindowWorker(string root, string[] args)
         {
             if (args.Length == 5 && args[0] == "--local-window-retire") return RetireFromLocalWindow(root, args);
+            if (args.Length == 5 && args[0] == "--local-window-retire-launch") return RetireFromLocalWindow(root, args, true);
             if (args.Length == 3 && args[0] == "--local-window-launch") return LaunchFromLocalWindow(root, args[1], args[2]);
+            if ((args.Length == 3 || (args.Length == 4 && args[3] == "resume"))
+                && (args[0] == "--local-window-retirement-status" || args[0] == "--local-window-launch-retirement-status"))
+                return LocalWindowRetirementStatus(root, args[1], args[2],
+                    args[0] == "--local-window-retirement-status" ? ".retire" : ".launch-retire", args.Length == 4);
+            if (args.Length == 5 && args[0] == "--local-window-superseded")
+                return LocalWindowSuperseded(root, args[1], args[2], args[3], args[4]);
             if (args.Length == 3 && args[0] == "--local-window-cancel-unstarted")
             {
                 CheckLocalWindowIdentity(args[1], args[2]);
@@ -1500,6 +1630,104 @@ namespace AgentHub.RuntimeHost
             throw new InvalidOperationException("Unsupported local window worker action");
         }
 
+        private static int LocalWindowRetirementStatus(string root, string id, string release, string retirement, bool resume)
+        {
+            CheckLocalWindowIdentity(id, release);
+            Mutex gate = EnterPackageGate(root);
+            try
+            {
+                string completed = LocalWindowReceipt(root, id, retirement + "d");
+                if (File.Exists(completed))
+                {
+                    var evidence = ReadJsonObject(completed);
+                    return RequiredString(evidence, "original") == id && RequiredString(evidence, "release") == release ? 0 : 1;
+                }
+                string file = LocalWindowReceipt(root, id, retirement);
+                if (!File.Exists(file))
+                {
+                    string cancel = LocalWindowReceipt(root, id, retirement + "-canceled");
+                    if (!File.Exists(cancel)) WriteLocalWindowReceipt(root, id, ".retire-canceled",
+                        new JavaScriptSerializer().Serialize(new { original = id, release }));
+                    return 2;
+                }
+                var intent = ReadSharedInstance(file);
+                if (RequiredString(intent, "original") != id || RequiredString(intent, "release") != release) return 1;
+                int nodePid = Convert.ToInt32(intent["nodePid"], CultureInfo.InvariantCulture);
+                int hostPid = Convert.ToInt32(intent["hostPid"], CultureInfo.InvariantCulture);
+                bool nodeAlive = LocalWindowProcessIsLive(nodePid), hostAlive = LocalWindowProcessIsLive(hostPid);
+                if (nodeAlive || hostAlive)
+                {
+                    if (!resume || !nodeAlive || !hostAlive) return 1;
+                    using (Process node = Process.GetProcessById(nodePid))
+                    using (Process host = Process.GetProcessById(hostPid))
+                    {
+                        if (RequiredString(intent, "nodeStarted") != node.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture)
+                            || RequiredString(intent, "hostStarted") != host.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture)) return 1;
+                        string lockFile = Path.Combine(root, "data", "bot.lock");
+                        var instance = ReadSharedInstance(lockFile);
+                        string token = RequiredString(intent, "instanceToken");
+                        if (RequiredString(instance, "instanceToken") != token || RequiredString(instance, "releaseId") != release
+                            || Convert.ToInt32(instance["pid"], CultureInfo.InvariantCulture) != nodePid
+                            || RequiredString(ReadJsonObject(Path.Combine(root, "current.json")), "current") != release) return 1;
+                        IntPtr currentJob = OpenJobObject(4 | 8, false, PackageCohortJobName(root, hostPid));
+                        try
+                        {
+                            VerifyLocalWindowCohort(root, node, host, currentJob);
+                            if (retirement == ".launch-retire" && !OwnsLocalWindowLaunch(root, id, release, instance, host)) return 1;
+                            if (RequiredString(ReadSharedInstance(lockFile), "instanceToken") != token) return 1;
+                            Environment.SetEnvironmentVariable("AGENT_HUB_LOCAL_START_OPERATION_ID", id);
+                            WriteLifetime(root, "local-window-retire-resume", nodePid, null, false);
+                            RetirePackageCohort(currentJob, node, host, delegate { }, 0, 45000);
+                        }
+                        finally { if (currentJob != IntPtr.Zero) CloseHandle(currentJob); }
+                    }
+                }
+                IntPtr job = OpenJobObject(4, false, PackageCohortJobName(root, hostPid));
+                if (job == IntPtr.Zero && Marshal.GetLastWin32Error() != 2) return 1;
+                try { if (job != IntPtr.Zero && !PackageJobIsEmpty(job)) return 1; }
+                finally { if (job != IntPtr.Zero) CloseHandle(job); }
+                WriteLocalWindowReceipt(root, id, retirement + "d", new JavaScriptSerializer().Serialize(new { original = id, release }));
+                return 0;
+            }
+            finally { LeaveAcceptanceGate(ref gate); }
+        }
+
+        private static int LocalWindowSuperseded(string root, string id, string release, string node, string token)
+        {
+            CheckLocalWindowIdentity(id, release);
+            int nodePid, oldHost;
+            if (!Int32.TryParse(node, NumberStyles.None, CultureInfo.InvariantCulture, out nodePid) || nodePid <= 0
+                || !Int32.TryParse(File.ReadAllText(LocalWindowReceipt(root, id, ".launched")), out oldHost) || oldHost <= 0)
+                return 1;
+            Mutex gate = EnterPackageGate(root);
+            try
+            {
+                var admitted = ReadJsonObject(LocalWindowReceipt(root, id, ".launching"));
+                if (RequiredString(admitted, "original") != id || RequiredString(admitted, "release") != release
+                    || admitted["error"] != null || LocalWindowProcessIsLive(oldHost)) return 1;
+                IntPtr oldJob = OpenJobObject(4, false, PackageCohortJobName(root, oldHost));
+                if (oldJob == IntPtr.Zero && Marshal.GetLastWin32Error() != 2) return 1;
+                try { if (oldJob != IntPtr.Zero && !PackageJobIsEmpty(oldJob)) return 1; }
+                finally { if (oldJob != IntPtr.Zero) CloseHandle(oldJob); }
+                string lockFile = Path.Combine(root, "data", "bot.lock");
+                var instance = ReadSharedInstance(lockFile);
+                var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
+                if (RequiredString(instance, "instanceToken") != token || !Object.Equals(instance["ready"], true)
+                    || RequiredString(instance, "releaseId") != RequiredString(pointer, "current")
+                    || Convert.ToInt32(instance["pid"], CultureInfo.InvariantCulture) != nodePid) return 1;
+                using (Process current = Process.GetProcessById(nodePid))
+                using (Process host = Process.GetProcessById(ProcessParentId(nodePid)))
+                {
+                    IntPtr job = OpenJobObject(4, false, PackageCohortJobName(root, host.Id));
+                    try { VerifyLocalWindowCohort(root, current, host, job); }
+                    finally { if (job != IntPtr.Zero) CloseHandle(job); }
+                    if (RequiredString(ReadSharedInstance(lockFile), "instanceToken") != token) return 1;
+                }
+                return 0;
+            }
+            finally { LeaveAcceptanceGate(ref gate); }
+        }
+
         private static string LocalWindowReceipt(string root, string original, string suffix)
         {
             return Path.Combine(root, "data", "local-window", original + suffix);
@@ -1521,26 +1749,20 @@ namespace AgentHub.RuntimeHost
         private static int LaunchFromLocalWindow(string root, string original, string release)
         {
             CheckLocalWindowIdentity(original, release);
+            // This worker creates its own local launch. A Hub that opened the
+            // panel can still carry the identity of an earlier replacement.
+            Environment.SetEnvironmentVariable("AGENT_HUB_RESTART_OPERATION_ID", null);
+            Environment.SetEnvironmentVariable("AGENT_HUB_PACKAGE_LAUNCH_TOKEN", null);
             Mutex gate = null;
             try
             {
                 gate = EnterPackageGate(root);
                 if (RequiredString(ReadJsonObject(Path.Combine(root, "current.json")), "current") != release)
                     throw new InvalidOperationException("The selected release changed");
-                string stable = StableHostImage(root);
-                foreach (Process process in Process.GetProcessesByName("AgentHub.RuntimeHost"))
-                {
-                    using (process)
-                    {
-                        if (process.HasExited || !String.Equals(ProcessImage(process.Handle), stable, StringComparison.OrdinalIgnoreCase)) continue;
-                        IntPtr job = OpenJobObject(4, false, PackageCohortJobName(root, process.Id));
-                        if (job == IntPtr.Zero) continue;
-                        try { if (!PackageJobIsEmpty(job)) throw new InvalidOperationException("Another installed Hub cohort is still live"); }
-                        finally { CloseHandle(job); }
-                    }
-                }
-                bool supportsIdentity = ManifestDeclares(Path.Combine(root, "releases", release),
-                    "src/composition/local-window-control-stdio.mjs");
+                EnsureNoLocalWindowCohort(root);
+                string releaseDirectory = Path.Combine(root, "releases", release);
+                bool supportsIdentity = ManifestDeclares(releaseDirectory, "src/composition/local-window-web/panel-server.mjs")
+                    || ManifestDeclares(releaseDirectory, "src/composition/local-window-control-stdio.mjs");
                 string pointerFile = Path.Combine(root, "current.json");
                 using (FileStream pointerGuard = supportsIdentity ? null :
                     new FileStream(pointerFile, FileMode.Open, FileAccess.Read, FileShare.Read))

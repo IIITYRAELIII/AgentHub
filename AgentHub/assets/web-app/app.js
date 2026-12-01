@@ -289,19 +289,35 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
   const button = localWindowAction.querySelector("button");
   const status = localWindowAction.querySelector("[role=status]");
   button.addEventListener("click", async () => {
-    button.disabled = true;
     status.textContent = "";
+    const panel = window.open("", "agent-hub-emergency-panel");
+    if (!panel) {
+      status.textContent = "Allow pop-ups to open the emergency panel.";
+      return;
+    }
+    panel.focus();
+    const awaitingPanel = () => {
+      try { return !panel.closed && panel.location.href === "about:blank"; }
+      catch { return false; }
+    };
+    if (!awaitingPanel()) return;
+    button.disabled = true;
     try {
       await protectedLocalSessionReady;
       const response = await fetch("/api/local-window", {
         method: "POST",
         credentials: "same-origin",
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(10000),
       });
-      if (!response.ok) throw new Error("Emergency panel launch refused");
-      status.textContent = "Emergency panel launch requested.";
+      if (!response.ok) throw new Error("The emergency panel could not start.");
+      if (awaitingPanel()) {
+        panel.location.replace("http://127.0.0.1:47831/");
+      }
     } catch {
-      status.textContent = "Could not open the panel from this session. Open AgentHub.Control.exe from the installation folder.";
+      // Keep the named tab at the same origin so the next click can retry.
+      if (awaitingPanel() && panel.document.body) {
+        panel.document.body.textContent = "The emergency panel could not start. Click Emergency Panel again to retry.";
+      }
     } finally {
       button.disabled = false;
     }
@@ -11751,8 +11767,14 @@ function renderServerStatus(payload = {}) {
       ? "Локальный процесс Agent Hub отвечает."
       : "Состояние процесса пока недоступно.";
   serverStateDot?.toggleAttribute("data-online", active);
+  const runtimeVersion = payload.runtimeVersion ?? processInfo.runtimeVersion;
+  const versionLabel = runtimeVersion?.version
+    ? [runtimeVersion.version, runtimeVersion.launchBranch,
+      Number.isSafeInteger(runtimeVersion.buildNumber) ? `сборка ${runtimeVersion.buildNumber}` : null]
+      .filter(Boolean).join(" · ")
+    : processInfo.versionLabel || (processInfo.version ? `v${processInfo.version}` : "—");
   serverFacts.replaceChildren(
-    serverFact("Версия", processInfo.versionLabel || (processInfo.version ? `v${processInfo.version}` : "—")),
+    serverFact("Версия", versionLabel),
     serverFact("PID", processInfo.pid ? String(processInfo.pid) : "—"),
     serverFact("Запущен", formatServerStartedAt(processInfo.startedAt)),
     serverFact("Работает", formatRunningDuration(processInfo.startedAt)),
@@ -11870,6 +11892,9 @@ let serverAutostartState = {};
 
 function renderAutostartEntry(autostart = {}) {
   const supported = autostart.supported !== false;
+  const label = localWindowAction && !localWindowAction.hidden
+    ? "Start Agent Hub and Emergency Panel at sign-in"
+    : "Автозапуск Agent Hub";
   const hint = supported
     ? ""
     : "Управление автозапуском доступно только в Windows.";
@@ -11883,11 +11908,11 @@ function renderAutostartEntry(autostart = {}) {
   const switchControl = el("label", { class: "server-config-switch-control" }, [
     input,
     el("span", { class: "switch-track", "aria-hidden": true }),
-    el("span", { class: "switch-text", text: "Автозапуск Agent Hub" }),
+    el("span", { class: "switch-text", text: label }),
   ]);
   return el("div", {
     class: `server-config-row server-config-toggle${supported ? "" : " is-disabled"}`,
-    title: hint || "Автозапуск Agent Hub",
+    title: hint || label,
     "aria-disabled": supported ? null : "true",
   }, [
     switchControl,

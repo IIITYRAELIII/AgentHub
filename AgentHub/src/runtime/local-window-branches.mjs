@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
+import { taskRepositoryKey } from "../domain/task-git-reference.mjs";
+import { assertReleaseCloneForPublication } from "../infrastructure/filesystem/task-integration-git.mjs";
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { readRuntimeManifest } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
@@ -11,6 +14,8 @@ import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-mani
 const execute = promisify(execFile);
 const exactCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const allowedRef = /^refs\/(?:heads|remotes)\/[^ \x00-\x20]+$/u;
+const upstreamMain = "refs/remotes/origin/main";
+const preReleaseRef = "refs/heads/PreRelease";
 const gitEnvironment = () => Object.fromEntries(Object.entries(process.env)
   .filter(([key]) => !/^GIT_/iu.test(key) || key === "GIT_EXEC_PATH"));
 
@@ -46,22 +51,73 @@ async function localSources(runtimeRoot) {
 }
 
 export async function listLocalBranches(runtimeRoot) {
-  const { candidates } = await localSources(runtimeRoot);
+  const { config, candidates } = await localSources(runtimeRoot);
   const repositories = new Set();
   for (const candidate of candidates) {
     const root = await git(candidate, "rev-parse", "--show-toplevel").then(realpath, () => null);
     if (root) repositories.add(root);
   }
-  const branches = [];
-  for (const repository of repositories) {
-    const contents = await git(repository, "for-each-ref",
-      "--format=%(objectname)%09%(refname)%09%(symref)", "refs/heads", "refs/remotes");
+  const branches = (await Promise.all([...repositories].map(async repository => {
+    const [contents, upstream] = await Promise.all([
+      git(repository, "for-each-ref", "--format=%(objectname)%09%(refname)%09%(symref)", "refs/heads", "refs/remotes"),
+      git(repository, "ls-remote", "--exit-code", "origin", "refs/heads/main").catch(() => ""),
+    ]);
+    const choices = [];
+    const [oid, remoteRef] = upstream.split("\t");
+    if (exactCommit.test(oid) && remoteRef === "refs/heads/main") {
+      choices.push({ repository, ref: upstreamMain, commit: oid });
+    }
     for (const row of contents.split(/\r?\n/u)) {
       const [commit, ref, symbolic] = row.split("\t");
-      if (!symbolic && allowedRef.test(ref) && exactCommit.test(commit)) branches.push({ repository, ref, commit });
+      if (!symbolic && ref !== upstreamMain && allowedRef.test(ref) && exactCommit.test(commit)) {
+        choices.push({ repository, ref, commit });
+      }
+    }
+    return choices;
+  }))).flat();
+  const primary = config.localWindow?.repository ?? config.projectRoot;
+  if (typeof primary === "string" && path.isAbsolute(primary)) {
+    const root = await git(primary, "rev-parse", "--show-toplevel").then(realpath, () => null);
+    if (root) {
+      const releaseSlot = path.join(runtimeLayout(runtimeRoot).dataDir, "release-repositories", taskRepositoryKey(root));
+      const managed = path.join(releaseSlot, "repository");
+      const marker = await assertReleaseCloneForPublication({ repositoryRoot: managed }).catch(() => null);
+      if (marker && samePath(marker.primaryRoot, root) && samePath(marker.releaseRoot, managed)) {
+        const commit = await git(managed, "--no-replace-objects", "rev-parse", "--verify", preReleaseRef + "^{commit}").catch(() => "");
+        if (exactCommit.test(commit)) {
+          // Checkpoint status is explanatory. The selected Git ref still owns
+          // the local build and does not inherit prepared release authority.
+          const checkpoint = await readFile(path.join(releaseSlot, "checkpoint.json"), "utf8")
+            .then(JSON.parse).catch(() => null);
+          const preparedCommit = ["prepared", "frozen"].includes(checkpoint?.phase)
+            && exactCommit.test(checkpoint?.preReleaseHead) ? checkpoint.preReleaseHead : null;
+          return sortBranches([...branches.filter(branch => branch.ref !== preReleaseRef),
+            { repository: managed, ref: preReleaseRef, commit, kind: "manual-pre-release", preparedCommit }]);
+        }
+      }
     }
   }
-  return branches;
+  return sortBranches(branches);
+}
+
+const samePath = (left, right) => path.relative(left, right) === "";
+const names = ["origin/main", "main", "PreRelease", "dev"];
+const collator = new Intl.Collator("en", { numeric: true });
+export const branchName = branch => branch.ref.replace(/^refs\/(?:heads|remotes)\//u, "");
+function launchBranchFor(subject) {
+  const name = branchName(subject);
+  if (name === "main" || name === "origin/main") return "Main";
+  if (name === "dev") return "Dev";
+  return name;
+}
+
+const launchSourceFile = "assets/local-window/launch-source.json";
+function sortBranches(branches) {
+  const rank = name => names.includes(name) ? names.indexOf(name) : names.length + (/^HUB-\d+$/u.test(name) ? 0 : 1);
+  return branches.sort((left, right) => {
+    const a = branchName(left), b = branchName(right);
+    return rank(a) - rank(b) || collator.compare(a, b);
+  });
 }
 
 export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
@@ -69,7 +125,8 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     throw new Error("Выбери точную ветку подключённого репозитория");
   }
   const choices = await listLocalBranches(runtimeRoot);
-  if (!choices.some(item => item.repository === subject.repository && item.ref === subject.ref && item.commit === subject.commit)) {
+  if (!choices.some(item => item.repository === subject.repository && item.ref === subject.ref
+      && item.commit === subject.commit && item.kind === subject.kind)) {
     throw new Error("Ветка изменилась. Обнови список и проверь коммит.");
   }
   const { config } = await localSources(runtimeRoot);
@@ -78,7 +135,10 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     expectedSha256: config.localWindow?.releaseToolsSha256,
   });
   const { prepareRuntime } = await tool.module("src/runtime-build.mjs");
-  const releaseId = "local-branch-" + subject.commit;
+  const launchBranch = launchBranchFor(subject);
+  const sourceProof = { schema: 1, commit: subject.commit, launchBranch };
+  const branchKey = createHash("sha256").update(launchBranch).digest("hex").slice(0, 16);
+  const releaseId = "local-branch-" + subject.commit + "-" + branchKey;
   const releaseRoot = runtimeReleaseDirectory(runtimeRoot, releaseId);
   const previous = await readRuntimeManifest(releaseRoot).catch(error => {
     if (error.code === "ENOENT") return null;
@@ -86,14 +146,30 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   });
   if (previous?.manifest.publicationRevision === subject.commit) {
     await verifyRuntimeManifest(releaseRoot, releaseId);
+    await assertLaunchSource(releaseRoot);
     return { releaseId, commit: subject.commit };
   }
   if (previous) throw new Error("Существующая сборка не соответствует выбранному коммиту");
   const scratch = path.join(runtimeRoot, "local-window-builds", operationId);
   await mkdir(path.dirname(scratch), { recursive: true });
-  // This owner uses a detached checkout of the immutable OID. It never checks
-  // out a named ref, runs the selected branch's CLI, or alters the primary index.
-  await git(subject.repository, "-c", "core.hooksPath=NUL", "worktree", "add", "--detach", scratch, subject.commit);
+  // Remote main can be ahead of all local refs. Fetch it into the build
+  // checkout. Local branches use the objects in their existing repository.
+  if (subject.ref === upstreamMain) {
+    const configured = await git(subject.repository, "remote", "get-url", "origin");
+    const remote = path.isAbsolute(configured) || /^[^:/\\]+:/u.test(configured)
+      ? configured : path.resolve(subject.repository, configured);
+    await mkdir(scratch);
+    await git(scratch, "init", "--quiet", "--object-format=" + (subject.commit.length === 64 ? "sha256" : "sha1"));
+    await git(scratch, "-c", "protocol.file.allow=always", "fetch", "--depth=1", "--no-tags",
+      "--no-auto-gc", "--", remote, "refs/heads/main");
+    if (await git(scratch, "rev-parse", "FETCH_HEAD^{commit}") !== subject.commit) {
+      throw new Error("Ветка изменилась. Обнови список и проверь коммит.");
+    }
+    await git(scratch, "-c", "core.hooksPath=NUL", "checkout", "--detach", subject.commit);
+  } else {
+    await git(subject.repository, "--no-replace-objects", "-c", "core.hooksPath=NUL",
+      "worktree", "add", "--detach", scratch, subject.commit);
+  }
   const assertSource = async () => {
     if (await git(scratch, "rev-parse", "HEAD") !== subject.commit
         || await git(scratch, "status", "--porcelain=v1", "--untracked-files=all")) {
@@ -106,11 +182,27 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     throw error;
   });
   const sourceRoot = nested ? path.join(scratch, "AgentHub") : scratch;
-  await prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit });
+  await prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit,
+    beforeManifest: async ({ stagingRoot }) => {
+      const target = path.join(stagingRoot, launchSourceFile);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, JSON.stringify(sourceProof) + "\n", { encoding: "utf8", flag: "wx" });
+    },
+  });
   await tool.assertUnchanged();
   await assertSource();
   const actual = await readRuntimeManifest(releaseRoot);
   if (actual.manifest.publicationRevision !== subject.commit) throw new Error("Сборка относится к другому коммиту");
   await verifyRuntimeManifest(releaseRoot, releaseId);
+  await assertLaunchSource(releaseRoot);
   return { releaseId, commit: subject.commit };
+
+  async function assertLaunchSource(directory) {
+    const expected = JSON.stringify(sourceProof) + "\n";
+    const manifest = (await readRuntimeManifest(directory)).manifest;
+    if (manifest.files.find(file => file.path === launchSourceFile)?.sha256 !== createHash("sha256").update(expected).digest("hex")
+        || await readFile(path.join(directory, launchSourceFile), "utf8") !== expected) {
+      throw new Error("The runtime manifest does not prove the selected branch.");
+    }
+  }
 }
