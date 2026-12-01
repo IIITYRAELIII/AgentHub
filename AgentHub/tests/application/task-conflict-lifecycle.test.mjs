@@ -105,21 +105,34 @@ test("Test prepares the Task once before snapshot and merge", async (t) => {
   }
 });
 
-test("a separate Task Test history refusal is durably failed before dev mutation", async (t) => {
+test("ordinary Integrate leaves an agreed main conflict with its original owner", async (t) => {
   const f = await fixture(t);
-  const task = await f.create("Separate Task");
+  const first = await f.create("First unrelated Task"), second = await f.create("Second unrelated Task");
+  const previousMainCommit = await git(f.primary, "rev-parse", "main");
   const dev = await f.taskGitWorkspaces.prepareDev(f.primary);
-  const devBefore = dev.headCommit;
-  await writeFile(path.join(f.primary, "reviewed-main.txt"), "reviewed main\n");
-  await git(f.primary, "add", "reviewed-main.txt");
+  await writeFile(path.join(dev.projectRoot, "app.txt"), "dev contribution\n");
+  await git(dev.projectRoot, "add", "app.txt");
+  await git(dev.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "dev contribution");
+  const expectedDevCommit = await git(f.primary, "rev-parse", "dev");
+  await writeFile(path.join(f.primary, "app.txt"), "reviewed main\n");
+  await git(f.primary, "add", "app.txt");
   await git(f.primary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
     "commit", "-m", "reviewed main advance");
-  await writeFile(path.join(task.root, "task.txt"), "separate result\n");
-  await assert.rejects(f.status(task.task.id, "testing", "separate-task-history-refusal"),
-    (error) => /does not contain accepted local main.*explicit adoption required/u.test(error.message));
-  assert.equal(f.taskBoard.lifecycleTransition("separate-task-history-refusal").phase, "failed");
-  assert.equal(f.taskBoard.task(task.task.id).workflowStatus, "new");
-  assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
+  const expectedMainCommit = await git(f.primary, "rev-parse", "main");
+  const original = { projectRoot: f.primary, agreedMainSync: { operationId: "original-main-advance",
+    workspaceId: f.workspace.id, previousMainCommit, expectedMainCommit, expectedDevCommit } };
+  const conflict = await f.taskGitWorkspaces.synchronizeMainIntoDev(original);
+  assert.equal(conflict.status, "review_required");
+  for (const [task, operationId] of [[first, "first-task-integrate"], [second, "second-task-integrate"]]) {
+    await writeFile(path.join(task.root, "task.txt"), "separate result\n");
+    await assert.rejects(f.status(task.task.id, "testing", operationId), error =>
+      error instanceof TaskIntegrationRejectedError && /continue its original main synchronization/u.test(error.message));
+    assert.equal(f.taskBoard.lifecycleTransition(operationId).phase, "failed");
+    assert.equal(f.taskBoard.task(task.task.id).workflowStatus, "new");
+    assert.equal(f.timings.some(event => event.operationId === operationId && event.stage === "test-detached-stage"), false);
+  }
+  assert.equal((await f.taskGitWorkspaces.synchronizeMainIntoDev(original)).nativeConflictRoot, conflict.nativeConflictRoot);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), expectedDevCommit);
   assert.equal(await git(dev.projectRoot, "status", "--porcelain"), "");
 });
 

@@ -1714,12 +1714,17 @@ export class TaskGitWorkspaceService {
       const proof = {};
       const record = await measureTaskOperation("test-dev-inputs", async () => {
         params.validateOrdinaryTask?.();
-        await this.#importCustodySnapshotOwned(snapshot, reader);
         const devRoot = await worktreeForBranch(root, this.devBranch);
         const headCommit = await gitMaybe(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`], { cwd: root });
         const dev = devRoot && pathInside(this.devWorktreesRoot, devRoot) && headCommit
           ? { projectRoot: devRoot, headCommit, mainCommit: await localMainCommit(root) }
           : await this.prepareDev(root, { lease });
+        if (await gitMaybe(["merge-base", "--is-ancestor", dev.mainCommit, dev.headCommit], { cwd: root }) === null) {
+          throw new TaskGitHistoryRejectedError(
+            `managed dev ${dev.headCommit} does not contain accepted local main ${dev.mainCommit}; continue its original main synchronization`,
+          );
+        }
+        await this.#importCustodySnapshotOwned(snapshot, reader);
         const captured = await this.#prepareNativeIntegrationRecord(snapshot, dev, { operationId, lease: reader, proof });
         // Stop or restart before cutover keeps the original bound to its private stage.
         await lease.assertOwned();
@@ -3049,12 +3054,32 @@ export class TaskGitWorkspaceService {
   }
 
   async synchronizeMainIntoDev({ projectRoot, publishedRevision = null,
-    publishedSync = null, validatePublishedSync = null, manualSync = null, nativeResolutionReview = null } = {}) {
-    const expectedMainCommit = exactCommitId(publishedRevision, "published revision");
+    publishedSync = null, validatePublishedSync = null, manualSync = null, agreedMainSync = null,
+    nativeResolutionReview = null } = {}) {
+    const expectedMainCommit = agreedMainSync
+      ? exactCommitId(agreedMainSync.expectedMainCommit, "agreed local main revision")
+      : exactCommitId(publishedRevision, "published revision");
+    if (agreedMainSync && (publishedRevision || publishedSync || validatePublishedSync || manualSync || nativeResolutionReview)) {
+      throw new Error("Agreed local main synchronization cannot use delivery authority");
+    }
     const repoRoot = await repositoryRoot(projectRoot);
     if (nativeResolutionReview && !manualSync) throw Error("Native compatibility review requires its original manual sync");
     const synchronize = releaseLease => this.#withClearDevLock(repoRoot, null, async (lease) => {
       const currentLocalMain = await localMainCommit(repoRoot);
+      if (agreedMainSync) {
+        const { operationId, workspaceId } = agreedMainSync;
+        const previousMainCommit = exactCommitId(agreedMainSync.previousMainCommit, "previous local main revision");
+        if (typeof operationId !== "string" || !operationId || operationId !== operationId.trim()
+            || operationId.length > 200 || operationId.includes("\0") || typeof workspaceId !== "string" || !workspaceId.trim()) {
+          throw new Error("Agreed local main synchronization requires an exact original operation and workspace");
+        }
+        if (previousMainCommit === expectedMainCommit) {
+          throw new Error("Agreed local main synchronization requires the exact new main");
+        }
+        await this.#runOwned(["merge-base", "--is-ancestor", previousMainCommit, expectedMainCommit], { cwd: repoRoot, lease });
+        return this.#synchronizePublishedMainOwned({ repoRoot, expectedMainCommit, currentLocalMain: expectedMainCommit,
+          publishedSync: agreedMainSync, previousMainCommit, lease });
+      }
       if (manualSync) {
         if (publishedSync || validatePublishedSync) throw Error("Manual sync authority differs");
         await releaseLease.assertOwned();
@@ -3106,17 +3131,19 @@ export class TaskGitWorkspaceService {
         verifySynchronization,
         lease,
       });
-    }, { publishedSyncRecovery: !!(publishedSync || manualSync) });
-    return manualSync ? withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(repoRoot)}`)],
+    }, { publishedSyncRecovery: !!(publishedSync || manualSync || agreedMainSync) });
+    return manualSync || agreedMainSync ? withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(repoRoot)}`)],
       synchronize, { signal: taskOperationExecution()?.signal }) : synchronize(null);
   }
 
   async #synchronizePublishedMainOwned({ repoRoot, mathRoot = repoRoot, expectedMainCommit, currentLocalMain,
-    publishedSync, validatePublishedSync, verifySynchronization, manualDelivery = null, lease, nativeResolutionReview = null }) {
-    if (typeof validatePublishedSync !== "function" || !publishedSync.operationId
+    publishedSync, validatePublishedSync, verifySynchronization, manualDelivery = null, previousMainCommit = null,
+    lease, nativeResolutionReview = null }) {
+    const published = !manualDelivery && !previousMainCommit;
+    if (!previousMainCommit && (typeof validatePublishedSync !== "function" || !publishedSync.operationId
         || !publishedSync.workspaceId || !manualDelivery && (!Number.isSafeInteger(publishedSync.generation)
         || publishedSync.generation < 1 || !/^[a-f0-9]{64}$/u.test(publishedSync.candidateIdentity)
-        || !Array.isArray(publishedSync.tasks) || !publishedSync.tasks.length)) {
+        || !Array.isArray(publishedSync.tasks) || !publishedSync.tasks.length))) {
       throw new Error("Published native synchronization requires current original finalization authority");
     }
     const devCommit = exactCommitId(publishedSync.expectedDevCommit, "expected dev revision");
@@ -3131,20 +3158,26 @@ export class TaskGitWorkspaceService {
     const devDirectory = await directoryIdentity(devRoot);
     const commonDir = path.resolve(repoRoot, await this.#runOwned(["rev-parse", "--git-common-dir"], { cwd: repoRoot, lease }));
     const commonDirectory = await directoryIdentity(commonDir);
-    const publication = manualDelivery ? null : await this.readPublication();
+    const publication = published ? await this.readPublication() : null;
     const entry = publicationStateRepositories(publication ?? {}).find(item => samePath(item.root, repoRoot));
-    if (!manualDelivery && (!publication?.generation || entry?.revision !== expectedMainCommit)) throw new Error("Published sync publication changed");
-    const publicationIdentity = manualDelivery ? JSON.stringify(manualDelivery) : JSON.stringify({ generation: publication.generation, entry });
+    if (published && (!publication?.generation || entry?.revision !== expectedMainCommit)) throw new Error("Published sync publication changed");
+    const publicationIdentity = previousMainCommit ? null : manualDelivery ? JSON.stringify(manualDelivery)
+      : JSON.stringify({ generation: publication.generation, entry });
     const mergeBases = nativeMergeBaseFields(await this.#runOwned(
       ["merge-base", "--all", devCommit, expectedMainCommit], { cwd: mathRoot, lease, guardRepositoryRoot: repoRoot }));
-    const identity = { policy: manualDelivery ? "manual-main-dev-sync-v1" : "published-main-dev-sync-v1", operationId: publishedSync.operationId,
-      workspaceId: publishedSync.workspaceId, ...(manualDelivery ? { manualDelivery } : {
+    const policy = previousMainCommit ? "agreed-main-dev-sync-v1" : manualDelivery ? "manual-main-dev-sync-v1" : "published-main-dev-sync-v1";
+    const identity = { policy, operationId: publishedSync.operationId,
+      workspaceId: publishedSync.workspaceId, ...(previousMainCommit ? { previousMainCommit } : manualDelivery ? { manualDelivery } : {
         generation: publishedSync.generation, candidateIdentity: publishedSync.candidateIdentity, tasks: publishedSync.tasks }),
       repositoryRoot: repoRoot, devRoot, devBranch: this.devBranch, devDirectory, commonDirectory,
       devCommit, localMainCommit: currentLocalMain, publishedRevision: expectedMainCommit,
       ...mergeBases, publicationIdentity };
     const identityHash = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-    const root = path.join(this.dataDir, "task-native-merges", identityHash.slice(0, 24));
+    // Locate the original journal even if a retry supplies a different dev or main.
+    const journalKey = previousMainCommit
+      ? createHash("sha256").update(JSON.stringify([policy, taskRepositoryKey(repoRoot), identity.operationId])).digest("hex")
+      : identityHash;
+    const root = path.join(this.dataDir, "task-native-merges", journalKey.slice(0, 24));
     const readJson = file => readFile(file, "utf8").then(JSON.parse, error => {
       if (error.code === "ENOENT") return null;
       throw error;
@@ -3155,12 +3188,15 @@ export class TaskGitWorkspaceService {
     };
     const blockFile = await this.#integrationBlockFile(repoRoot);
     const priorBlock = await readJson(blockFile);
-    if (priorBlock && priorBlock.publishedDevSync !== identityHash) throw new Error("Published sync preserves another recovery owner");
+    if (priorBlock && (priorBlock.publishedDevSync !== identityHash
+        || previousMainCommit && !samePath(priorBlock.nativeRoot, root))) {
+      throw new Error("Published sync preserves another recovery owner");
+    }
     if (!boundDevRoot && !priorBlock?.publishedDevSync) throw new Error("Published sync detached dev lacks its original recovery intent");
     if (!priorBlock) await this.#assertRecoverableDev(repoRoot, devRoot, { lease });
-    const fence = async () => {
+    const fence = async ({ allowAdvancedMain = false } = {}) => {
       await lease.assertOwned();
-      if (!manualDelivery) await validatePublishedSync();
+      if (published) await validatePublishedSync();
       const retainedReview = manualDelivery && (await readJson(path.join(root, "merge.json")))?.manualCompatibilityReview;
       if (retainedReview) {
         if (!manualDelivery || retainedReview.binding?.identityHash !== taskGitIdentityHash(identity)
@@ -3169,13 +3205,14 @@ export class TaskGitWorkspaceService {
           review: retainedReview.review, binding: retainedReview.binding }));
       }
       await verifySynchronization?.();
-      const current = manualDelivery ? null : await this.readPublication();
+      const current = published ? await this.readPublication() : null;
       const currentEntry = publicationStateRepositories(current ?? {}).find(item => samePath(item.root, repoRoot));
-      if ((!manualDelivery && JSON.stringify({ generation: current?.generation, entry: currentEntry }) !== publicationIdentity)
-          || await localMainCommit(repoRoot) !== currentLocalMain
+      if ((published && JSON.stringify({ generation: current?.generation, entry: currentEntry }) !== publicationIdentity)
+          || !allowAdvancedMain && await localMainCommit(repoRoot) !== currentLocalMain
           || await directoryIdentity(devRoot) !== devDirectory || await directoryIdentity(commonDir) !== commonDirectory) {
         throw new Error("Published sync publication, main or directory identity changed");
       }
+      if (previousMainCommit) return;
       if (!manualDelivery?.publishedRepository || samePath(manualDelivery.publishedRepository.root, repoRoot)) {
         const remote = await this.#runOwned(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], { cwd: repoRoot, lease });
         await this.#runOwned(["merge-base", "--is-ancestor", expectedMainCommit, remote], { cwd: repoRoot, lease });
@@ -3183,8 +3220,12 @@ export class TaskGitWorkspaceService {
       await this.#runOwned(["merge-base", "--is-ancestor", currentLocalMain, expectedMainCommit], { cwd: mathRoot, lease, guardRepositoryRoot: repoRoot });
     };
     return this.withOperationTrace({ operationId: publishedSync.operationId }, () =>
-      measureTaskOperation("published-dev-sync", () => synchronizePublishedDev({
+      measureTaskOperation(previousMainCommit ? "agreed-main-dev-sync" : "published-dev-sync", () => synchronizePublishedDev({
         root, sourceRoot: mathRoot, devRoot, devBranch: this.devBranch, identity, readJson, writeJson,
+        agreedMainRecovery: previousMainCommit ? {
+          blockOwned: !!priorBlock,
+          readMain: () => localMainCommit(repoRoot),
+        } : null,
         nativeResolutionReview,
         verifyManualReview: (review, binding) => this.measureOperation("native:review-receipt", () =>
           verifyManualDevResolutionReview({ dataDir: this.dataDir, review, binding })),
@@ -3204,8 +3245,8 @@ export class TaskGitWorkspaceService {
             await writeSelectedRecord(blockFile, { publishedDevSync: identityHash, nativeRoot: root });
           }
         },
-        afterDelivery: async () => {
-          if (!manualDelivery) await fence();
+        afterDelivery: async (options) => {
+          if (!manualDelivery) await fence(options);
           const block = await readJson(blockFile);
           if (block?.publishedDevSync !== identityHash) throw new Error("Published sync recovery owner changed");
           await unlink(blockFile);
