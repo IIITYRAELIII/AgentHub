@@ -272,6 +272,69 @@ async function testedPublication({ git, task, taskBase, projectRoot, authority, 
   return null;
 }
 
+// A migrated common PreRelease can carry a historical composition base even
+// after Integrate used the migration's approved main for this exact result.
+export async function readReviewedIntegrateMain({ git, task, projectRoot, dataDir, workspaceId,
+  reviewedMain, compositionBase, prefixHead, expected = null }) {
+  if (!reviewedMain || !task?.baseCommit || !task.integrations?.length
+      || task.baseCommit === reviewedMain || reviewedMain === compositionBase
+      || await maybe(git, ["merge-base", "--is-ancestor", compositionBase, reviewedMain]) === null
+      || await maybe(git, ["merge-base", "--is-ancestor", reviewedMain, prefixHead]) === null
+      || await maybe(git, ["merge-base", "--is-ancestor", reviewedMain, task.resultCommit]) === null) return null;
+  const databaseFile = path.join(dataDir, "journal.sqlite");
+  if (!await access(databaseFile).then(() => true, error => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  })) return null;
+  const query = callback => {
+    const store = new TaskBoardStore({ databaseFile, readOnly: true });
+    try { return callback(store); }
+    finally { store.close(); }
+  };
+  const tests = query(store => store.committedNativeTestsForResult({ ...task, projectRoot,
+    operationId: expected?.operationId }));
+  for (const test of tests) {
+    const integration = task.integrations.find(step => step.commit === test.devCommit);
+    if (!integration) continue;
+    const file = nativeIntegrationRecordFile(dataDir, task.taskId, projectRoot, test.operationId);
+    const bytes = await readFile(file).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!bytes) continue;
+    const record = JSON.parse(bytes);
+    const { snapshot, nativeHistoryAuthority: authority } = record;
+    if (record.version !== 1 || record.kind !== "native-task-integration-v1" || record.phase !== "prepared"
+        || record.operationId !== test.operationId || record.before !== integration.parent
+        || record.target !== test.devCommit || !/^[a-f0-9]{40}$/u.test(record.targetTree ?? "")
+        || record.mainCommit !== reviewedMain || authority?.agreedMainBase !== reviewedMain
+        || authority.claimBase !== task.baseCommit || authority.baseline !== null
+        || authority.sourcePublication || authority.publishedMetadata || authority.publishedHistoryMetadata
+        || !Array.isArray(authority.adoptions) || authority.adoptions.length
+        || snapshot?.taskId !== task.taskId || snapshot.baseCommit !== task.baseCommit
+        || snapshot.headCommit !== task.resultCommit || !snapshot.branch
+        || canonicalPath(snapshot.repositoryRoot ?? "") !== canonicalPath(projectRoot)) continue;
+    const readReceipt = () => query(store => store.integrateReceiptForRelease({
+      taskId: task.taskId, workspaceId, projectRoot, branch: snapshot.branch,
+      resultCommit: task.resultCommit, operationId: test.operationId,
+    }));
+    const receipt = readReceipt();
+    if (receipt?.devCommit !== test.devCommit || receipt.baseCommit !== task.baseCommit
+        || String(await git(["show", "-s", "--format=%P%n%T", test.devCommit])).replace(/\r\n/gu, "\n")
+          !== `${record.before} ${task.resultCommit}\n${record.targetTree}`) continue;
+    const binding = { operationId: test.operationId, receiptHash: receipt.recordHash,
+      journalHash: createHash("sha256").update(bytes).digest("hex") };
+    if (expected && Object.keys(binding).some(key => binding[key] !== expected[key])) return null;
+    return { binding, verify: async () => {
+      const current = await readFile(file);
+      if (!current.equals(bytes) || readReceipt()?.recordHash !== binding.receiptHash) {
+        throw failure("Original Integrate agreed main evidence changed");
+      }
+    } };
+  }
+  return null;
+}
+
 export async function assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority = null,
   testRepositoryRoot = null, onVerified = null }) {
   const evidence = onVerified ? [] : null;
@@ -295,19 +358,24 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
     // merges use regular Git parents and carry no separate workflow receipt.
     const adopted = (historyAuthority?.adoptions ?? []).filter(a => a.taskId === task.taskId
       && a.resultCommit === task.resultCommit);
+    const agreedMain = historyAuthority?.agreedMainMetadataBase;
+    if (agreedMain && ((agreedMain !== baseCommit && !await contains(agreedMain, baseCommit))
+        || !await contains(agreedMain, task.resultCommit))) {
+      throw failure("Agreed main is outside the Task metadata history");
+    }
     const changedMetadata = String(await git([
-      "diff", "--name-only", "--no-renames", "-z", taskBase, task.resultCommit,
+      "diff", "--name-only", "--no-renames", "-z", agreedMain ?? taskBase, task.resultCommit,
       "--", "CHANGELOG.md", ":(glob)**/CHANGELOG.md", "package.json", "package-lock.json",
       ":(glob)**/package.json", ":(glob)**/package-lock.json",
     ], { rawOutput: true })).split("\0").filter(Boolean);
     const notes = changedMetadata.filter(file => file !== ROOT_CHANGELOG && matchesMetadata(file, ["CHANGELOG.md"]));
     const packages = changedMetadata.filter(file => matchesMetadata(file, ["package.json", "package-lock.json"]));
-    const legacyBases = notes.length || packages.length
+    const legacyBases = !agreedMain && (notes.length || packages.length)
       ? await legacyPublishedMetadataBases({ git, task, taskBase, baseCommit, authority: historyAuthority, contains, evidence })
       : [];
-    const metadataBases = [...new Set([taskBase, ...(historyAuthority?.metadataBases ?? []),
+    const metadataBases = agreedMain ? [agreedMain] : [...new Set([taskBase, ...(historyAuthority?.metadataBases ?? []),
       ...adopted.map(a => a.adoptedCommit), ...legacyBases])];
-    const priorPublication = packages.length
+    const priorPublication = !agreedMain && packages.length
       ? await testedPublication({ git, task, taskBase, projectRoot: testRepositoryRoot,
         authority: historyAuthority, contains, evidence })
       : null;

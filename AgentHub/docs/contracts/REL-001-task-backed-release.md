@@ -423,6 +423,14 @@ origin/publication checks. Legacy and multi-repository preparations still use
 the fresh acceptance plan pair from
 [ADR-HUB-461](../decisions/ADR-HUB-461-fresh-acceptance-plan-pair.md).
 
+For a historical Claim in an approved common Git migration, Accept can use
+the reviewed main to check the selected Task's inherited release metadata.
+The original successful Integrate receipt, native journal, selected result,
+Claim, repository and exact dev merge must bind that same approved main. Keep
+the composition and published bases from the confirmed PreRelease. Reread the
+original evidence at promotion and on resume. This compatibility applies to
+retained versioned Tasks from before source-only projection.
+
 ## Native content and conflict preservation
 
 Task composition includes the exact selected result commits. A source branch
