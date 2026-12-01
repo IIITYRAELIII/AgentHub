@@ -707,6 +707,27 @@ async function publishedTaskReplayBase({ git, baseCommit, tasks, identity }) {
   return { publishedBase: publication.commit, publication, commonBases };
 }
 
+async function agreedMainTaskReplayBase({ git, baseCommit, tasks, identity }) {
+  const authority = identity.policy === "native-dev-merge-v1" ? identity.nativeHistoryAuthority : null;
+  if (!authority || !Object.hasOwn(authority, "agreedMainBase")) return null;
+  const { claimBase, agreedMainBase } = authority;
+  const [task] = tasks;
+  if (tasks.length !== 1 || identity.taskId !== task.taskId || identity.resultCommit !== task.resultCommit
+      || identity.before !== baseCommit || identity.mainCommit !== agreedMainBase || task.baseCommit !== claimBase
+      || !/^[a-f0-9]{40}$/u.test(agreedMainBase) || !/^[a-f0-9]{40}$/u.test(claimBase) || claimBase === agreedMainBase
+      || authority.baseline !== null || !Array.isArray(authority.adoptions) || authority.adoptions.length
+      || authority.sourcePublication || authority.publishedMetadata || authority.publishedHistoryMetadata
+      || await maybe(git, ["merge-base", "--is-ancestor", claimBase, agreedMainBase]) === null) {
+    throw failure("Native Test agreed main content authority changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+  }
+  // A repeated Test can share an earlier own result. Such a common commit
+  // proves ancestry but must not replace the sealed replay base.
+  const commonBase = await git(["merge-base", "--all", baseCommit, task.resultCommit], { acceptableExitCodes: [1] });
+  if (commonBase === agreedMainBase) return agreedMainBase;
+  return /^[a-f0-9]{40}$/u.test(commonBase)
+    && await maybe(git, ["merge-base", "--is-ancestor", agreedMainBase, commonBase]) !== null ? agreedMainBase : null;
+}
+
 // A replay can reinsert a complete block already present in the composition.
 // Treat only byte-identical additions as idempotent; deletion, replacement,
 // binary and mode changes still need their actual native merge evidence.
@@ -812,6 +833,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
   const virtualReplay = await publishedVirtualReplay({ git, identity, baseCommit, tasks });
   // Read the same immutable base set once within this fresh content proof.
   const { publishedBase, publication, commonBases } = await publishedTaskReplayBase({ git, baseCommit, tasks, identity });
+  const agreedMainBase = publishedBase ? null : await agreedMainTaskReplayBase({ git, baseCommit, tasks, identity });
   let inheritedPublication = commonBases.includes(publication?.commit);
   if (publication && !inheritedPublication && commonBases.length) {
     // Dependency tips can replace the publication itself as the real common
@@ -852,7 +874,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
   }
   for (const [index, task] of tasks.entries()) {
     const projection = await taskSourceProjection(git, task);
-    let replayBase = publishedBase || task.baseCommit || baseCommit;
+    let replayBase = publishedBase || agreedMainBase || task.baseCommit || baseCommit;
     // Descendants of the same published tree can have inherited content even
     // after the publication advances on a separate branch. Use the common
     // history of the captured base and result, never the later candidate,
