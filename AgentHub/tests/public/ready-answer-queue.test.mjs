@@ -95,6 +95,104 @@ for (const mode of ["auto", "manual"]) for (const order of ["history-first", "sn
   assert.equal((await bridgeCalls(page, "mark-task-read")).length, 0);
 });
 
+async function exposeAnswerEnd(end) {
+  await end.evaluate(node => new Promise(resolve => {
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.intersectionRatio === 1)) return;
+      observer.disconnect();
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    }, { threshold: 1 });
+    observer.observe(node);
+    node.scrollIntoView({ block: "center" });
+  }));
+}
+
+test("single-chat navigation cancels reads for the previous stream before the next answer loads", { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const initial = snapshot();
+  const [a, b] = initial.tasks;
+  const finalFor = (task, turnId) => ({ provider: task.provider, threadId: task.threadId,
+    turnId, revision: 1, completedAt: task.lastAnswerAt });
+  const final = finalFor(a, "old-stream-final");
+  const history = { provider: a.provider, threadId: a.threadId, streamId: a.streamId,
+    start: 0, end: 1, total: 1, messageTotal: 1, version: "first", items: [{ id: final.turnId,
+      completed: true, terminalRevision: 1, status: "completed", completedAt: final.completedAt,
+      answer: "Long answer. ".repeat(1800) }] };
+  await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history });
+  const end = page.locator('[data-chat-log] [data-turn-id="old-stream-final"] > [data-answer-end]');
+  await end.waitFor({ state: "attached" });
+  const scroll = page.locator("[data-chat-scroll]");
+  await scroll.hover();
+  await page.mouse.wheel(0, -16000);
+  await page.waitForFunction(() => document.querySelector("[data-chat-scroll]").scrollTop < 5);
+  Object.assign(a, { unread: true, readyAnswers: [final], latestFinal: final, lastAnswerTurnId: final.turnId });
+  const queue = [finalFor(b, "first"), finalFor(b, "last")];
+  Object.assign(b, { unread: true, readyAnswers: queue, latestFinal: queue[1], lastAnswerTurnId: "last" });
+  await applyFixtureSnapshot(page, { ...initial, version: "ready" });
+  assert.deepEqual(await bridgeCalls(page, "mark-task-read"), [], "queue arrived above the answer end");
+  await page.evaluate(() => {
+    const bridge = window.__agentHubVscode;
+    const send = bridge.postMessage;
+    bridge.postMessage = m => {
+      if (m.action === "open-turn" && m.params.streamId === "stream-b") window.__heldOpen = true;
+      else send(m);
+    };
+  });
+  await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+  await page.waitForFunction(() => window.__heldOpen);
+  assert.equal(await page.locator("[data-active-stream]").getAttribute("data-stream-chat-task-id"), "stream-a");
+  assert.equal(await page.evaluate(() => document.hasFocus()), true);
+  await exposeAnswerEnd(end);
+  assert.deepEqual(await bridgeCalls(page, "mark-task-read"), []);
+});
+
+test("a visible unfocused single chat cannot read a different stream's ready answer", { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 2800, height: 900 } });
+  const initial = snapshot();
+  const task = initial.tasks[1];
+  const final = { provider: task.provider, threadId: task.threadId, turnId: "queued", revision: 1,
+    completedAt: task.lastAnswerAt };
+  const history = { provider: task.provider, threadId: task.threadId, streamId: task.streamId,
+    start: 0, end: 1, total: 1, messageTotal: 1, version: "queued", items: [{ id: final.turnId,
+      completed: true, terminalRevision: 1, status: "completed", completedAt: final.completedAt,
+      answer: "Long answer. ".repeat(1800) }] };
+  await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history });
+  Object.assign(task, { unread: true, readyAnswers: [final], latestFinal: final, lastAnswerTurnId: final.turnId });
+  await applyFixtureSnapshot(page, { ...initial, version: "other-stream-ready" });
+  const reads = doc => doc.evaluate(() => window.__agentHubFixture.log.filter(m => m.action === "mark-task-read"));
+  const selected = doc => doc.locator("[data-active-stream]").getAttribute("data-stream-chat-task-id");
+  assert.equal(await selected(page), "stream-a");
+  assert.deepEqual(await reads(page), []);
+
+  // Two single-chat documents can both be visible. Moving real DOM focus
+  // between them lets Chromium supply hasFocus and intersection independently.
+  await page.evaluate(() => {
+    const frame = document.createElement("iframe");
+    frame.name = "other-chat";
+    frame.src = location.origin;
+    frame.style.cssText = "position:fixed;right:0;top:0;width:1400px;height:850px;z-index:99999";
+    document.body.append(frame);
+  });
+  const other = page.frameLocator('[name="other-chat"]');
+  await other.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+  const frame = page.frame({ name: "other-chat" });
+  const end = frame.locator('[data-chat-log] [data-turn-id="queued"] > [data-answer-end]');
+  await end.waitFor({ state: "attached" });
+  await page.locator('.stream-tabs-track [data-stream-tab-id="stream-a"]').click();
+  assert.equal(await selected(page), "stream-a");
+  assert.equal(await selected(frame), "stream-b");
+  assert.equal(await frame.evaluate(() => document.hasFocus()), false);
+  await exposeAnswerEnd(end);
+  assert.deepEqual(await reads(frame), []);
+  await frame.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').focus();
+  await frame.waitForFunction(() => window.__agentHubFixture.log.some(m => m.action === "mark-task-read"));
+  assert.deepEqual((await reads(frame)).map(m => [m.params.streamId, m.params.final.turnId]), [["stream-b", "queued"]]);
+});
+
 for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer queue in ${mode} mode`, async t => {
   const running = mode === "manual-running";
   const dataDir = await mkdtemp(path.join(tmpdir(), "hub-ready-queue-"));
