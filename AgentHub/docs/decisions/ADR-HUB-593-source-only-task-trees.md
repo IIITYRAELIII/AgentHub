@@ -6,6 +6,10 @@ parent and the Claim base remain the agreed main. Its tree omits only the root
 CHANGELOG, the application package version and the two application version
 entries in the npm lock. Other version references are dependency data.
 
+Claim, Integrate and Accept generate the same projection commit bytes even
+when the Git transport discards author and date environment variables.
+The commit encoding preserves the original projection OID.
+
 The native merge reads the common ancestor's metadata when building Git's
 source input so removal of release fields in the Task does not delete release
 fields in its destination. The resulting merge has the actual Task commit as
