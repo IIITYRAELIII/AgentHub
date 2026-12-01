@@ -96,7 +96,7 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
-test("cached navigation paints before selection; a new final clears only after exact painted SQLite read ACK", { timeout: 30000 }, async (t) => {
+test("cached navigation paints before selection; only an explicit queue click clears the painted SQLite revision", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });
   let revision = 1;
@@ -179,6 +179,9 @@ test("cached navigation paints before selection; a new final clears only after e
     const click = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`).click();
     await click("b");
     await page.getByText("Loaded answer b/11", { exact: false }).first().waitFor();
+    const answerButton = page.locator('[data-chat-answer-list] [data-ready-turn="turn-b-11"]');
+    assert.equal(await page.evaluate(() => window.__critical.acknowledgements.length), 0);
+    await answerButton.click();
     await page.waitForFunction(() => window.__critical.acknowledgements.length === 1);
     await page.waitForFunction(() => !document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"));
     await click("a");
@@ -209,6 +212,9 @@ test("cached navigation paints before selection; a new final clears only after e
       p.respond(p.held.find(m => m.action === "task-history"), body);
     }, history("b", 2));
     await page.getByText("Loaded answer b/11 revision 2", { exact: false }).first().waitFor();
+    assert.equal(await page.evaluate(() => window.__critical.acknowledgements.length), 1);
+    await drainTrace();
+    await answerButton.click();
     await page.waitForFunction(() => window.__critical.acknowledgements.length === 2);
     const painted = await page.evaluate(start => ({ elapsedMs: performance.now() - start,
       badge: document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"),
@@ -232,7 +238,7 @@ test("cached navigation paints before selection; a new final clears only after e
     const events = traceBatches.flatMap(batch => batch.events ?? []);
     const ackId = serverReads[1].params.clientTraceId;
     const ackEvents = events.filter(event => event.commandId === ackId);
-    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "viewed"));
+    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "explicit"));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-receipt" && event.metadata?.render === "confirmed"));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-clear" && event.outcome === "succeeded"));
     assert.ok(events.some(event => event.metadata?.action === "history-page-paint"
@@ -295,9 +301,16 @@ test("recent canonical windows stay bounded and explicit close fences its late r
       };
     }, Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`stream-${i}`, history(String(i))])));
     const click = (id, options) => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${id}"]`).click(options);
+    let firstPosition;
+    const viewport = page.locator("[data-chat-scroll]");
     for (let i = 1; i < 8; i += 1) {
       await click(i);
       await page.getByText(`Loaded answer ${i}/11`, { exact: false }).first().waitFor();
+      if (i === 1) firstPosition = await viewport.evaluate(node => {
+        node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+        node.scrollTop = Math.floor(node.scrollHeight / 3);
+        return node.scrollTop;
+      });
     }
     assert.deepEqual(await page.evaluate(() => [...new Set(window.__bounds.released)].sort()),
       ["stream-0", "stream-1", "stream-2", "stream-3"], "only the existing four-page recent working set survives replacement");
@@ -320,6 +333,14 @@ test("recent canonical windows stay bounded and explicit close fences its late r
     assert.equal(await page.evaluate(() => window.__bounds.held.some(m => m.params.streamId === "stream-4"
       && (m.action === "open-task" || (m.action === "task-history" && m.params.includeActive == null)))), true,
     "an explicitly closed page needs a fresh canonical read before it can reappear");
+    await page.evaluate(() => { window.__bounds.hold = false; });
+    await click(1);
+    await page.getByText("Loaded answer 1/11", { exact: false }).first().waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    assert.ok(firstPosition > 0);
+    assert.ok(Math.abs(await viewport.evaluate(node => node.scrollTop) - firstPosition) <= 2,
+      "pending tail layout must yield to the restored anchor after page eviction");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -397,7 +418,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         JSON.stringify({ url: page.url(), title: await page.title(), viewport: page.viewportSize(), coldRequests, evidence, expectedScrollB, errors }, null, 2));
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
-    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "returning to a loaded page preserves its scroll position");
+    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

@@ -2,6 +2,9 @@
 
 ## Permanent installer modes (18 November 2026)
 
+ADR-HUB-464-wait-admission supersedes the admission timing below for wait
+admission protocol 2. This section still describes protocol 1 originals.
+
 The user replaces unconditional force with two explicit choices in the common
 recipient source: "Дождаться текущих ходов" / `--mode wait`, and
 "Завершить все ходы" / `--mode force`. All future package assets consume this

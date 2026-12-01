@@ -169,6 +169,68 @@ test("manual account event defines an exact activity boundary between snapshots"
   }
 });
 
+test("account history preserves boundary ties, unknown gaps, and the newest metadata", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-limit-account-ties-"));
+  const store = new RateLimitHistoryStore({
+    databaseFile: path.join(directory, "journal.sqlite"),
+    rawFile: path.join(directory, "rate-limits-raw.jsonl"),
+    csvFile: path.join(directory, "rate-limits.csv"),
+  });
+  const cutoff = Date.parse("2026-07-07T10:00:00.000Z");
+  const nowMs = cutoff + 24 * 3_600_000;
+  const iso = (minutes) => new Date(cutoff + minutes * 60_000).toISOString();
+  const account = (email, planType = "plus") => ({
+    account: { type: "chatgpt", email, planType },
+  });
+  const a = account("a@example.test");
+  const b = account("b@example.test");
+  const c = account("c@example.test");
+  const key = (value) => codexAccountDimension(value).key;
+  const response = { rateLimits: { limitId: "codex", primary: { usedPercent: 20 } } };
+  const record = (value, minutes, provider = "codex") => (
+    store.record(response, iso(minutes), provider, value)
+  );
+  try {
+    await record(a, -30);
+    await record(b, 0);
+    await record(c, 0);
+    await store.recordAccountEvent(a, iso(0), "user-backfill");
+    await record(c, 10, "claude");
+    await record(null, 20);
+    await record(b, 30);
+    await record(c, 30);
+    await record(b, 40);
+    await store.recordAccountEvent(account("b@example.test", "pro"), iso(40), "user-backfill");
+    await record(account("b@example.test", "future-plan"), 24 * 60 + 1);
+
+    const history = await store.read({ range: "24h", nowMs });
+    assert.deepEqual(history.accountActivity, [
+      { accountKey: key(a), intervals: [{ from: iso(0), to: iso(20) }] },
+      { accountKey: key(c), intervals: [{ from: iso(30), to: iso(40) }] },
+      { accountKey: key(b), intervals: [{ from: iso(40), to: iso(24 * 60) }] },
+    ]);
+    assert.deepEqual(history.accounts, [
+      codexAccountDimension(a),
+      codexAccountDimension(account("b@example.test", "pro")),
+      codexAccountDimension(c),
+    ]);
+    assert.deepEqual(history.currentAccount, codexAccountDimension(b));
+
+    const all = await store.read({ range: "all", nowMs });
+    assert.deepEqual(all.accounts, history.accounts);
+    assert.deepEqual(all.accountActivity, [
+      { accountKey: key(a), intervals: [
+        { from: iso(-30), to: iso(0) },
+        { from: iso(0), to: iso(20) },
+      ] },
+      ...history.accountActivity.slice(1),
+    ]);
+  } finally {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("SQLite rate-limit history migrates the pre-account snapshot table", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-limit-account-migration-"));
   const databaseFile = path.join(directory, "journal.sqlite");
@@ -242,28 +304,31 @@ test("all-time SQLite history samples before JSON parsing and preserves first an
       }, new Date(startedAt + index * 60_000).toISOString());
     }
 
-    const originalParse = JSON.parse;
-    let parsedSnapshots = 0;
-    JSON.parse = (...args) => {
-      parsedSnapshots += 1;
-      return originalParse(...args);
-    };
-    let history;
+    const database = new DatabaseSync(databaseFile);
     try {
-      history = await store.read({
-        range: "all",
-        nowMs: startedAt + 180 * 60_000,
-        maxPointsPerSeries: 50,
-      });
+      // This row belongs to the first bucket but its earlier neighbor is selected.
+      // A read that parses payloads before sampling would fail on it.
+      database.prepare("UPDATE rate_limit_snapshots SET response_json = ? WHERE observed_ms = ?")
+        .run("unselected invalid JSON", startedAt + 60_000);
     } finally {
-      JSON.parse = originalParse;
+      database.close();
     }
+    const read = store.read({
+      range: "all",
+      nowMs: startedAt + 180 * 60_000,
+      maxPointsPerSeries: 50,
+    });
+    const first = await Promise.race([
+      read.then(() => "history"),
+      new Promise((resolve) => setImmediate(resolve, "event loop")),
+    ]);
+    assert.equal(first, "event loop");
+    const history = await read;
 
     const primary = history.series.find((series) => series.id === "codex:primary");
     assert.equal(primary.points.length, 50);
     assert.equal(primary.points[0].usedPercent, 0);
     assert.equal(primary.points.at(-1).usedPercent, 179);
-    assert.ok(parsedSnapshots <= 51, `parsed ${parsedSnapshots} snapshots for a 50-point query`);
     assert.deepEqual(history.resetCredits, {
       availableCount: 1,
       nearestExpiresAt: new Date(startedAt + 180 * 3_600_000).toISOString(),

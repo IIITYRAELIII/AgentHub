@@ -48,7 +48,6 @@ internal static class AcceptanceEnvironmentProbe
         start.EnvironmentVariables["SENTRY_DSN"] = "synthetic-dsn";
         start.EnvironmentVariables["NODE_OPTIONS"] = "--require=unsafe.js";
         start.EnvironmentVariables["AGENT_HUB_RESTART_OPERATION_ID"] = "owned-isolated-restart";
-        start.EnvironmentVariables["AGENT_HUB_RECORDING_PROVIDER_ROOT"] = "unsafe-recording-root";
         start.EnvironmentVariables["PATH"] = "unsafe-inherited-tool-directory";
         start.EnvironmentVariables["USERNAME"] = "synthetic-wrong-owner";
         start.EnvironmentVariables["USERDOMAIN"] = "synthetic-wrong-domain";
@@ -82,9 +81,7 @@ internal static class AcceptanceEnvironmentProbe
         result["restartOperationId"] = start.EnvironmentVariables["AGENT_HUB_RESTART_OPERATION_ID"];
         result["home"] = start.EnvironmentVariables["USERPROFILE"];
         result["codexHome"] = start.EnvironmentVariables["CODEX_HOME"];
-        result["profile"] = start.EnvironmentVariables["AGENT_HUB_TEST_CONTOUR_PROFILE"];
-        result["recordingRoot"] = start.EnvironmentVariables["AGENT_HUB_RECORDING_PROVIDER_ROOT"];
-        result["testContour"] = start.EnvironmentVariables["AGENT_HUB_TEST_CONTOUR"];
+        result["isolatedAcceptance"] = start.EnvironmentVariables["AGENT_HUB_ISOLATED_ACCEPTANCE"];
         result["appData"] = start.EnvironmentVariables["APPDATA"];
         result["localAppData"] = start.EnvironmentVariables["LOCALAPPDATA"];
         result["claudeHome"] = start.EnvironmentVariables["CLAUDE_CONFIG_DIR"];

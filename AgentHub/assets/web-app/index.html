@@ -10,7 +10,6 @@
   <link rel="icon" type="image/png" href="/agent-hub-mark.png">
   <link rel="stylesheet" href="/work-log.css">
   <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/test-contour-watermark.css">
   <link rel="stylesheet" href="/backgrounds.css">
   <link rel="stylesheet" href="/stream-status.css">
   <link rel="stylesheet" href="/startup-screen.css">
@@ -486,6 +485,8 @@
           </article>
           <div class="queue" data-queue hidden aria-label="Очередь сообщений"></div>
         </div>
+        <div class="chat-navigation-stack" data-chat-navigation-stack>
+          <div class="chat-answer-list" data-chat-answer-list></div>
         <button type="button" class="chat-scroll-down" data-chat-scroll-down hidden
           title="Прокрутить чат вниз" aria-label="Прокрутить чат вниз">
           <svg data-phosphor-icon="caret-down" viewBox="0 0 256 256" aria-hidden="true">
@@ -496,6 +497,7 @@
           <span class="chat-scroll-label">Вниз</span>
           <span class="chat-scroll-count" hidden>0</span>
         </button>
+        </div>
         <dialog class="dialog-settings stream-card-modal" data-dialog-settings hidden
           aria-label="Карточка потока">
           <header class="dialog-settings-head">
@@ -1775,6 +1777,10 @@
               <span class="server-state-dot" data-server-state-dot aria-hidden="true"></span>
             </header>
             <dl class="server-facts" data-server-facts></dl>
+            <div class="server-config-actions" data-local-window-action hidden>
+              <button type="button" class="chip-button ghost">Emergency Panel</button>
+              <span role="status" aria-live="polite"></span>
+            </div>
           </section>
 
           <section class="server-card" aria-labelledby="server-config-title">

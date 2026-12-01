@@ -311,12 +311,28 @@ export class MiniAppPublisher {
   }
 
   #scheduleRetry() {
-    if (this.#closed || this.#retryTimer) return;
+    if (this.#closed || this.#retryTimer) return false;
     this.#retryTimer = setTimeout(() => {
       this.#retryTimer = null;
       void Promise.allSettled([this.sync(), this.syncSnapshots()]);
     }, this.#retryMs);
     this.#retryTimer.unref?.();
+    return true;
+  }
+
+  #journalTrace(phase, attempt) {
+    const operationSpanId = randomUUID();
+    const startedAtMs = Date.now();
+    const startedAt = performance.now();
+    return (outcome, metadata = {}) => {
+      try {
+        this.#recordCommandTrace?.({
+          commandId: attempt.commandId, stage: `journal-publication-${phase}`, outcome,
+          transport: "server-runtime", monotonicDurationMs: performance.now() - startedAt,
+          metadata: { operationSpanId, startedAtMs, publicationAttemptId: attempt.id, ...metadata },
+        })?.catch?.(() => {});
+      } catch { /* Diagnostics cannot change publication or retry outcomes. */ }
+    };
   }
 
   #scheduleChange() {
@@ -793,6 +809,15 @@ export class MiniAppPublisher {
     }
     const abortController = new AbortController();
     this.#syncAbortController = abortController;
+    let attempt;
+    let delivery;
+    let chunksAttempted = 0;
+    let chunksAcknowledged = 0;
+    let chunkCount = 0;
+    let httpStatus;
+    const deliveryMetrics = () => ({
+      chunkCount, chunksAttempted, chunksAcknowledged, ...(httpStatus === undefined ? {} : { httpStatus }),
+    });
     this.#syncing = (async () => {
       const index = typeof this.#journalDatabase?.payload === "function"
         ? await this.#journalDatabase.payload()
@@ -805,19 +830,8 @@ export class MiniAppPublisher {
       let prepared = null;
       if (this.#journalPublication) {
         const commandId = `journal-publication:${createHash("sha256").update(indexIdentity).digest("hex")}`;
-        const operationSpanId = randomUUID();
-        const startedAtMs = Date.now();
-        const startedAt = performance.now();
-        const record = (outcome, measurements = {}) => {
-          try {
-            const pending = this.#recordCommandTrace?.({
-              commandId, stage: "journal-publication-prepare", outcome, transport: "server-runtime",
-              monotonicDurationMs: performance.now() - startedAt,
-              metadata: { operationSpanId, startedAtMs, ...measurements },
-            });
-            pending?.catch?.(() => {});
-          } catch { /* Diagnostics cannot change publication or retry outcomes. */ }
-        };
+        attempt = { commandId, id: randomUUID() };
+        const record = this.#journalTrace("prepare", attempt);
         record("started");
         try {
           prepared = await this.#journalPublication.prepare();
@@ -831,8 +845,13 @@ export class MiniAppPublisher {
       const payloadIdentity = journalPayloadIdentity(payload);
       if (payloadIdentity && payloadIdentity === this.#publishedJournalIdentity) return true;
       if (this.#closed) return false;
+      if (attempt) {
+        delivery = this.#journalTrace("delivery", attempt);
+        delivery("started");
+      }
       const secret = await this.#secret();
       const { syncId, chunks } = prepared ?? await compressedJournalChunks(payload);
+      chunkCount = chunks.length;
       for (const [index, body] of chunks.entries()) {
         const count = chunks.length;
         const encoding = "gzip";
@@ -846,6 +865,8 @@ export class MiniAppPublisher {
           version: payload.version,
           updatedAt: payload.updatedAt,
         });
+        chunksAttempted++;
+        httpStatus = undefined;
         const response = await this.#fetch(`${this.#publicUrl}/api/sync/chunk`, {
           method: "POST",
           headers: {
@@ -865,21 +886,34 @@ export class MiniAppPublisher {
             AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
           ]),
         });
+        if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) httpStatus = response.status;
         if (!response.ok) {
           throw new Error(`Mini App Worker sync failed at chunk ${index + 1}/${count} with HTTP ${response.status}`);
         }
+        chunksAcknowledged++;
       }
       if (!this.#published) {
         await this.#onPublished?.(this.#publicUrl);
         this.#published = true;
       }
       this.#publishedJournalIdentity = payloadIdentity;
+      delivery?.("succeeded", deliveryMetrics());
       return true;
     })();
     try {
       return await this.#syncing;
     } catch (error) {
-      this.#scheduleRetry();
+      delivery?.("failed", {
+        ...deliveryMetrics(),
+        ...(error?.name === "TimeoutError" ? { failureKind: "timeout" }
+          : error?.name === "AbortError" ? { failureKind: "aborted" } : {}),
+      });
+      const retryScheduled = this.#scheduleRetry();
+      if (attempt) {
+        this.#journalTrace("retry", attempt)(retryScheduled ? "queued" : "skipped", {
+          retryScheduled, ...(retryScheduled ? { retryDelayMs: this.#retryMs } : {}),
+        });
+      }
       throw error;
     } finally {
       if (this.#syncAbortController === abortController) this.#syncAbortController = null;

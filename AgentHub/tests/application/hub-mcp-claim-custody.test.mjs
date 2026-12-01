@@ -4,7 +4,6 @@ import path from "node:path";
 import test from "node:test";
 import { TaskClaimCustodyRejectedError } from "../../src/domain/claim-forward-custody.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { cloneJournalToTestContour } from "../../src/infrastructure/persistence/test-contour-data-clone.mjs";
 import { claimCustodyFixture as fixture } from "../fixtures/claim-custody-public-fixture.mjs";
 
 test("forward custody preserves legacy UNKNOWN and source while assigning through one ordinary claim", { timeout: 60000 }, async t => {
@@ -75,7 +74,7 @@ test("two exact recovery intents have one durable winner and one assignment", as
   assert.equal(claimed.revision, f.prior.revision + 1); assert.equal(f.prepares(), 0);
 });
 
-for (const field of ["taskRevision", "caller", "hash", "source", "wip", "foreignRM"]) {
+for (const field of ["taskRevision", "caller", "hash", "source", "wip"]) {
   test(`custody refuses stale ${field} pins without assignment`, async t => {
     const f = await fixture(t); const input = structuredClone(f.prepare);
     if (field === "taskRevision") input.claim_custody.expected_task_revision += 1;
@@ -83,7 +82,6 @@ for (const field of ["taskRevision", "caller", "hash", "source", "wip", "foreign
     if (field === "hash") input.claim_custody.expected_original.argumentsHash = "f".repeat(64);
     if (field === "source") input.claim_custody.source.headCommit = "f".repeat(40);
     if (field === "wip") await writeFile(path.join(f.source.projectRoot, "WIP/useful.txt"), "new evidence");
-    if (field === "foreignRM") input.context_token = f.successorToken;
     await assert.rejects(f.hub.call("hub_task_operation_reconcile", input));
     assert.deepEqual(f.tasks.task(f.prior.id), f.prior);
     assert.deepEqual(f.catalog.mcpOperation(f.original.requestId), f.original);
@@ -194,14 +192,20 @@ test("stale Task after fencing cannot be silently rebound to a new CAS", async t
   assert.deepEqual(f.tasks.task(f.prior.id), current); assert.equal(f.prepares(), 0);
 });
 
-test("same recovery ID with changed business args and foreign successor cannot consume authority", async t => {
-  const f = await fixture(t); await fenced(f);
-  await assert.rejects(f.hub.call("hub_task_claim", { ...f.consume, context_token: f.managerToken }), /Successor claim differs/);
+test("custody uses exact successor arguments and the actual current claimant", async t => {
+  const f = await fixture(t);
+  const plan = await f.hub.call("hub_task_operation_reconcile", { ...f.prepare, context_token: f.successorToken });
+  f.retire();
+  await f.hub.call("hub_task_operation_reconcile", f.fence(plan));
   const originalSuccessor = f.catalog.mcpOperation(f.consume.request_id);
   await assert.rejects(f.hub.call("hub_task_claim", { ...f.consume, dependency_mode: "skip" }),
     { code: "TASK_CLAIM_CUSTODY_REJECTED" });
   assert.deepEqual(f.catalog.mcpOperation(f.consume.request_id), originalSuccessor);
   assert.deepEqual(f.tasks.task(f.prior.id), f.prior); assert.equal(f.prepares(), 0);
+  const claimed = await f.hub.call("hub_task_claim", { ...f.consume, context_token: f.managerToken });
+  assert.equal(claimed.streamId, f.manager.id);
+  assert.equal(f.catalog.mcpOperation(f.consume.request_id).streamId, f.manager.id);
+  assert.deepEqual(f.catalog.mcpOperation(f.original.requestId), f.original);
 });
 
 
@@ -231,19 +235,6 @@ test("retirement committed with the fence remains valid after collector exit and
   assert.equal(result.claimCustody.dependencyPreparation,"not-replayed");
 });
 
-
-test("isolated contour clone preserves withdrawn UNKNOWN and custody without triggering a historical receipt mutation", async t => {
-  const f = await fixture(t); await fenced(f);
-  const destination = path.join(f.root,"isolated-contour","journal.sqlite");
-  await cloneJournalToTestContour({ sourceDatabaseFile:path.join(f.root,"hub.sqlite"), destinationDatabaseFile:destination,
-    projectRoot:path.join(f.root,"contour-project"), detachedGitRoot:path.join(f.root,"contour-detached"), model:"fixture" });
-  const db = new DatabaseSync(destination,{readOnly:true});
-  try {
-    const row = db.prepare("SELECT receipt_state,result_json,error_text FROM hub_mcp_operations WHERE request_id = ?").get(f.original.requestId);
-    assert.equal(row.receipt_state,"unknown");assert.equal(row.result_json,null);assert.equal(row.error_text,f.original.error);
-    assert.deepEqual(f.catalog.mcpOperation(f.original.requestId),f.original);
-  } finally {db.close();}
-});
 
 
 test("a typed custody error after assignment cannot receive a pre-effect FAILED result", async t => {

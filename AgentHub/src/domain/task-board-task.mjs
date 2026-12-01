@@ -20,10 +20,19 @@ export class ReleaseCandidateFrozenError extends Error {
   }
 }
 
-// Raised only after a rejected lifecycle begin has rolled back its transaction.
+// The database owner observed a native refusal at BEGIN, before any SQL effects.
+export class TaskLifecycleBeginContentionError extends Error {
+  constructor(cause) {
+    super(cause.message, { cause });
+    this.code = cause.code;
+    this.errcode = cause.errcode;
+  }
+}
+
+// Raised only after a rolled-back begin or a positively unentered workflow.
 export class TaskLifecycleBeginRejectedError extends Error {
-  constructor(message) {
-    super(message);
+  constructor(message, options) {
+    super(message, options);
     this.code = "TASK_LIFECYCLE_BEGIN_REJECTED";
   }
 }
@@ -59,14 +68,18 @@ export class TaskClaimLockAdmissionError extends Error {
 }
 
 export class TaskClaimSourceAdmissionError extends Error {
-  constructor(cause) {
-    super("Task claim source discovery failed before repository preparation; correct the project root before a new claim", { cause });
+  constructor(cause, reason) {
+    super(reason === "main-behind-publication"
+      ? "Synchronize local main with the verified publication before creating a new Task base"
+      : "Task claim source discovery failed before repository preparation; correct the project root before a new claim", { cause });
     this.code = "TASK_CLAIM_SOURCE_ADMISSION_FAILED";
   }
 }
 
 export function claimAdmissionRefusalError(proof) {
-  if (proof?.kind === "task-claim-source-admission-v1") return new TaskClaimSourceAdmissionError();
+  if (proof?.kind === "task-claim-source-admission-v1") {
+    return new TaskClaimSourceAdmissionError(undefined, proof.sourceAdmission?.reason);
+  }
   return proof?.kind === "task-claim-lock-admission-v1"
     ? new TaskClaimLockAdmissionError() : new TaskClaimExecutorBusyError();
 }
@@ -99,7 +112,8 @@ export function claimAdmissionNoEffectEvidence(receipt, taskId = null) {
         || admission.kind !== "task-git-source-admission-v1" || admission.phase !== "before-prepare"
         || admission.operationId !== receipt.requestId || admission.taskId !== proof.taskId
         || typeof admission.projectRoot !== "string" || !admission.projectRoot
-        || admission.projectRoot.includes("\0")) return null;
+        || admission.projectRoot.includes("\0")
+        || (admission.reason !== undefined && admission.reason !== "main-behind-publication")) return null;
   } else return null;
   for (const key of ["requestId", "workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]) {
     if (proof[key] !== receipt[key]) return null;

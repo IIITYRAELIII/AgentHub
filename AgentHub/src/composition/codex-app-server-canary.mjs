@@ -638,6 +638,7 @@ export async function runCodexAppServerCompatibilityCanary(candidate, {
       await transport.request("thread/resume", {
         threadId: createdThreadId,
         ...codexThreadSandboxSettings("workspace-write"),
+        excludeTurns: true,
       }, { timeoutMs: rpcTimeoutMs });
       const afterResume = await startTurn(createdThreadId, "Reply exactly CANARY_AFTER_RESUME_OK. Do not use tools.", "after-resume");
       await expectSuccessfulTurn(afterResume);

@@ -579,7 +579,7 @@ test("VS Code bridge handles usage sync POST through desktop control without loc
 test("VS Code bridge keeps desktop IPC isolated to its runtime profile", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-vscode-profile-ipc-"));
   const productionRoot = path.join(root, "production");
-  const contourRoot = path.join(root, "test-contour");
+  const secondaryRoot = path.join(root, "test-secondary");
   const moduleRoot = path.resolve(__dirname, "..");
   const previousRuntimeRoot = process.env.AGENT_HUB_RUNTIME_ROOT;
   const { DesktopControlServer } = await import(pathToFileURL(path.join(moduleRoot, "desktop-control.mjs")).href);
@@ -588,34 +588,34 @@ test("VS Code bridge keeps desktop IPC isolated to its runtime profile", async (
     protectSecret: async () => {},
     handler: async ({ action }) => ({ action, profile: "production" }),
   });
-  const contourServer = new DesktopControlServer({
-    runtimeRoot: contourRoot,
+  const secondaryServer = new DesktopControlServer({
+    runtimeRoot: secondaryRoot,
     protectSecret: async () => {},
-    handler: async ({ action }) => ({ action, profile: "test-contour" }),
+    handler: async ({ action }) => ({ action, profile: "test-secondary" }),
   });
   try {
     process.env.AGENT_HUB_RUNTIME_ROOT = productionRoot;
     await productionServer.start();
-    await contourServer.start();
+    await secondaryServer.start();
     const production = new AgentHubBridge({ moduleRoot });
-    const contour = new AgentHubBridge({ moduleRoot, runtimeRoot: contourRoot });
+    const secondary = new AgentHubBridge({ moduleRoot, runtimeRoot: secondaryRoot });
 
     assert.deepEqual(await production.control("runtime-health"), {
       action: "runtime-health",
       profile: "production",
     });
-    assert.deepEqual(await contour.control("runtime-health"), {
+    assert.deepEqual(await secondary.control("runtime-health"), {
       action: "runtime-health",
-      profile: "test-contour",
+      profile: "test-secondary",
     });
-    assert.deepEqual(await contour.http({ method: "GET", path: "/api/attachment-upload" }), {
+    assert.deepEqual(await secondary.http({ method: "GET", path: "/api/attachment-upload" }), {
       action: "attachment-upload",
-      profile: "test-contour",
+      profile: "test-secondary",
     });
   } finally {
     if (previousRuntimeRoot == null) delete process.env.AGENT_HUB_RUNTIME_ROOT;
     else process.env.AGENT_HUB_RUNTIME_ROOT = previousRuntimeRoot;
-    await Promise.all([productionServer.close(), contourServer.close()]);
+    await Promise.all([productionServer.close(), secondaryServer.close()]);
     await rm(root, { recursive: true, force: true });
   }
 });

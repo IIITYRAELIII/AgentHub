@@ -159,7 +159,7 @@ export class RestartRequestService {
   async #performAttempt(operationId) {
     let result;
     try {
-      result = await this.performRestart();
+      result = await this.performRestart(operationId);
     } catch (error) {
       await this.fail(operationId, error);
       return { status: "aborted", error };
@@ -256,7 +256,7 @@ export class RestartRequestService {
       metadata: { error: String(error?.message ?? error ?? "").slice(0, 1_000) || null,
         ...(proof ? { packagePreStopFailure: proof } : {}) },
     }); }, operationId);
-    this.setRequest(null);
+    if (this.getRequest()?.operationId === operationId) this.setRequest(null);
     await this.saveState();
     return operation;
   }

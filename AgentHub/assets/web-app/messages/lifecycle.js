@@ -202,10 +202,10 @@ function activeRunSubmissionTiming(run) {
   };
 }
 
-function activeRunMessageReceipts(tasks) {
+function runMessageReceipts(tasks, selectRun) {
   const receipts = [];
   for (const task of Array.isArray(tasks) ? tasks : []) {
-    const run = activeTaskRun(task);
+    const run = selectRun(task);
     const clientUserMessageId = String(run?.clientUserMessageId ?? "").trim();
     const provider = String(task?.provider ?? run?.provider ?? "").trim();
     const threadId = String(task?.threadId ?? run?.threadId ?? "").trim();
@@ -223,12 +223,16 @@ function activeRunMessageReceipts(tasks) {
       startedAt,
       deliveredAt: startedAt,
       started: true,
-      unknown: run.activityUnknown === true,
+      unknown: task.activityUnknown === true || run.activityUnknown === true,
       providerConnection: run.providerConnection ?? null,
       attachments: Array.isArray(rootMessage?.attachments) ? rootMessage.attachments : [],
     });
   }
   return receipts;
+}
+
+function activeRunMessageReceipts(tasks) {
+  return runMessageReceipts(tasks, activeTaskRun);
 }
 
 function runHasAuthoritativeProviderAcceptance(run) {
@@ -243,15 +247,21 @@ function runHasAuthoritativeProviderAcceptance(run) {
   );
 }
 
-function authoritativeActiveRunMessageReceipts(tasks) {
-  return activeRunMessageReceipts(
-    (Array.isArray(tasks) ? tasks : []).filter((task) => (
-      runHasAuthoritativeProviderAcceptance(activeTaskRun(task))
-    )),
-  ).map((receipt) => ({
+function authoritativeRunMessageReceipts(tasks) {
+  return runMessageReceipts(tasks, (task) => {
+    // Desktop can retain the accepted run while current activity is unknown.
+    const run = task?.activityUnknown === true ? task.run : activeTaskRun(task);
+    return runHasAuthoritativeProviderAcceptance(run) ? run : null;
+  }).map((receipt) => ({
     ...receipt,
     providerAccepted: true,
   }));
+}
+
+function supersededActiveTurnId(previous, current) {
+  const previousTurnId = previous?.running ? String(previous.run?.turnId ?? "").trim() : "";
+  const currentTurnId = current?.running ? String(current.run?.turnId ?? "").trim() : "";
+  return previousTurnId && currentTurnId && previousTurnId !== currentTurnId ? previousTurnId : "";
 }
 
 function latestAnswerTransition(previous, current) {
@@ -260,6 +270,7 @@ function latestAnswerTransition(previous, current) {
     || String(previous.threadId ?? "") !== String(current.threadId ?? "")) return false;
   if (Number(current.lastAnswerRevision) > Number(previous.lastAnswerRevision)) return true;
   return Boolean(previous.running && !current.running)
+    || Boolean(supersededActiveTurnId(previous, current))
     || String(previous.lastAnswerAt ?? "") !== String(current.lastAnswerAt ?? "")
     || String(previous.lastAnswerTurnId ?? "") !== String(current.lastAnswerTurnId ?? "")
     || String(previous.lastAnswer ?? "") !== String(current.lastAnswer ?? "");
@@ -482,7 +493,9 @@ function completionCatchUpTurnId(previous, current) {
   if (previous.running && !current.running) {
     return String(previous.run?.turnId ?? previous.turnId ?? "").trim();
   }
-  return String(current.lastAnswerTurnId ?? "").trim();
+  const latestTurn = String(current.lastAnswerTurnId ?? "").trim();
+  if (latestTurn && latestTurn !== String(previous.lastAnswerTurnId ?? "").trim()) return latestTurn;
+  return supersededActiveTurnId(previous, current) || latestTurn;
 }
 
 function nextHistoryCatchUpDeadline({
@@ -1595,7 +1608,9 @@ function historicalAgentResponseVisible(turn) {
 
 function historicalMessagesForDisplay(item) {
   const messages = Array.isArray(item?.messages) ? item.messages : [];
-  const parentAgents = messages.filter((message) => message?.role === "agent" && message?.kind !== "subagent");
+  const phaseGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
+  const parentAgents = messages.filter((message) => message?.role === "agent" && message?.kind !== "subagent"
+    && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId));
   const visibleAgent = historicalAgentResponseVisible(item)
     ? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(message.phase))
       ?? parentAgents.at(-1)
@@ -1615,8 +1630,16 @@ function historicalMessagesForDisplay(item) {
       responseAnnotationRequest: item.promptRequest,
     });
   }
-  if (!visibleAgent && historicalAgentResponseVisible(item) && String(item?.answer ?? "").trim()) {
-    visible.push({ itemId: `${item.id}:answer`, role: "agent", text: item.answer });
+  if (!visibleAgent && historicalAgentResponseVisible(item) && (String(item?.answer ?? "").trim()
+    || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) {
+    visible.push({
+      itemId: `${item.id}:answer`,
+      role: "agent",
+      text: String(item.answer ?? ""),
+      traceOnly: !String(item.answer ?? "").trim(),
+      ...(item.transportOriginalAnswerSha256
+        ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}),
+    });
   }
   let userIndex = 0;
   return visible.map((message) => {
@@ -1829,11 +1852,14 @@ function createHistoryMessageProjection({
         ? { terminalRevisionMigrationGuard: "legacy-terminal-revision" }
         : {}),
       ...(message.kind ? { kind: message.kind } : {}),
+      ...(message.traceOnly ? { traceOnly: true } : {}),
       ...(message.origin ? { origin: message.origin } : {}),
       ...(message.agentThreadId ? { agentThreadId: message.agentThreadId } : {}),
       ...(message.model ? { model: message.model } : {}),
       author: conversationMessageAuthor(message, itemProvider),
       text: message.text,
+      ...(message.transportOriginalTextSha256
+        ? { transportOriginalTextSha256: message.transportOriginalTextSha256 } : {}),
       ...(message.role === "user" ? {
         responseAnnotations: message.responseAnnotations,
         responseAnnotationRequest: message.responseAnnotationRequest,
@@ -1961,6 +1987,11 @@ function createHistoryMessageProjection({
       role: "agent",
       author: focusedTurn.provider === "claude" ? "Claude" : "Codex",
       text: focusedTurn.answer || focusedTurn.title || "Ход завершён",
+      ...(focusedTurn.answer && focusedTurn.terminalRevision > 0 ? {
+        terminalRevision: focusedTurn.terminalRevision, semanticSlot: "final", phase: "final",
+        projectionState: canonicalProjectionState({ status: focusedTurn.status,
+          terminalRevision: focusedTurn.terminalRevision, running: false, operationKind: "user-turn" }),
+      } : {}),
       responseAnnotationReferences: normalizedResponseAnnotationReferences(
         focusedTurn.responseAnnotationReferences,
       ),
@@ -1978,7 +2009,7 @@ function createHistoryMessageProjection({
 globalThis.AgentHubMessageLifecycle = Object.freeze({
   createHistoryMessageProjection,
   activeRunSubmissionTiming,
-  authoritativeActiveRunMessageReceipts,
+  authoritativeRunMessageReceipts,
   activeRunMessageReceipts,
   activeStageLabel,
   activeTaskRun,

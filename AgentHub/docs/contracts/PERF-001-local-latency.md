@@ -1,5 +1,9 @@
 # PERF-001 — Local command latency
 
+Emergency restart reports retirement, launch and Ready under the same local
+operation ID. It starts the installed files without a Git or build phase.
+Branch launch reports its build separately, before replacing the active Hub.
+
 Deferred Codex admission reads the existing rollout activity evidence on a
 bounded path independent of history backfill and trace pages. A missing source
 can be rediscovered through the normal Thread read. An absent .jsonl can use
@@ -85,6 +89,14 @@ This is not a claim that any historical BITS/Edge holder has been identified.
 
 ## Bounded background storage work
 
+The explicit legacy rollback-loss owner operates only on the signed, finite
+snapshot list. It records content-free guard and native-plus-join durations on
+each existing maintenance original, including unknown outcomes. Hashing and
+SQLite integrity checks are real I/O; no fixed latency or production rollback
+claim follows from a fixture. A destructive native child is joined without
+abandonment. No periodic discovery, full-data copy or automatic migration is
+introduced by this addressed maintenance operation (ADR-HUB-421).
+
 Policy v1 admits at most three artifact units per pass and checks a cooperative
 20-second budget between units, with bounded metadata/head lists/file size and
 persisted discovery progress. It does not discard a completed eligible preview merely because admission's pass budget
@@ -149,6 +161,26 @@ effect error or changes authority. Nested durations are inclusive, not additive;
 reduced starts/proof counts alone do not establish a production wall-time gain.
 See ADR-HUB-385-native-capture-executor.
 
+An explicit completed selected technical clone may use one finite SAME-original
+series under the existing uninterrupted archive lease. Full immutable archive
+proof runs on entry. Task/original/publication/journal/source/borrower/root and
+lease authority remains fresh for every native batch, whose native limits and
+remaining-tree walk are unchanged. Positive native progress is durable before
+another call. Scope exit joins the producer and releases the archive lease.
+Its private resource scope requires a joined enclosing producer and shares that
+scope's source protocol proofs and failed binding fence. Default nested reuse is
+unchanged.
+This is no cache across admissions and supplies no production speedup or savings
+claim. See ADR-HUB-425-selected-technical-repository-retirement.
+
+The explicit completed-Task private Git artifact owner uses the same finite
+archive/native lifetime and fresh per-batch mutable custody checks. It reuses
+verified object identity in the existing pool rather than copying each pack or
+history independently. All distinct raw/index/working variants still require
+custody. Object deduplication and fixture timings alone establish neither net
+physical reclaim nor production wall-time gain. See
+ADR-HUB-425-task-git-artifact-retirement.
+
 Repeated journal projection may reuse a verified rendering only within the
 existing usage worker lifetime. Its bounded scalar receipt is not source
 authority: the current SQLite journal revision/index, clean dirty set, exact
@@ -171,6 +203,29 @@ payloads and do not widen its retention limit.
 Content-free reuse-check/window and render measurements distinguish eliminated
 render work from preserved ledger reads, callbacks and queue waits. A no-dirty
 result alone never establishes unchanged projection inputs.
+
+## Codex App Server output
+
+The owned App Server generation delegates stdout framing, UTF-8 accounting and
+JSON decoding to one worker. Pipe backpressure bounds chunks in transit to a
+512 KiB threshold plus the crossing chunk. This threshold is separate from
+the decoded frame and process RSS. Explicit metadata-only resume requests omit
+turns. A legacy server that ignores the option can still send an intact frame;
+its original wire size is counted and the unused turns are removed in the
+worker before handoff. Full reads and addressed turn pages retain their existing
+results. The worker-side fallback can be removed when the supported Codex
+channel proves that all accepted versions honor the option. One ordered
+output channel feeds the existing RPC and notification
+owners. Stop discards the old output and naturally exiting processes drain
+complete frames. A replacement starts after the retiring worker joins and its
+exit is reported. Pending RPC timeouts still distinguish dispatched unknown
+effects from requests that did not reach the pipe.
+
+Existing latest-response diagnostics retain only bounded RPC identities and
+numeric queue, assembly, byte count, parsing and delivery observations.
+Delivery includes worker serialization, main-process scheduling and decoding
+the worker message. Response duration includes provider work and transport
+wait. Protocol data and parser error excerpts stay out of the measurements.
 
 ## Bounded Codex trace and fact projections
 
@@ -217,6 +272,14 @@ budget for agent evidence or change automatic preview reads
   rehashing the same bytes from the opened file. Any appended bytes in the
   requested snapshot still pass through the parser. The response carries the
   complete prefix hash and the same group and ambiguity checks (ADR-HUB-546).
+  If a turn exceeds the shared projection budget, the worker can retain the
+  exact requested group for reuse on the same group only. Reuse still requires
+  rehashing the bytes and rejects a duplicate in any newly scanned suffix.
+  Filesystem reads are batched independently of the bounded parser chunks.
+  Creating a quote renders the complete selection on the first click while
+  this exact read runs. The original client trace ID links provisional
+  quote paint, source read, verified draft binding and confirmed paint.
+  Provisional paint alone does not indicate that the quote can be submitted.
 Pages return at most 50 groups and 512 KiB. An oversized block fails visibly,
 without truncation. Exact provider/Thread/turn/item and duplicate-source checks
 remain mandatory.
@@ -225,6 +288,13 @@ pages; append does not shift that snapshot, and changed prefixes fail closed.
 The browser retains only the displayed page. This is an explicit detail-read
 exception to the automatic 16 MiB tail policy: each page scans its fixed prefix,
 so time is proportional to source size, not promised constant time (ADR-0077).
+
+Desktop chat snapshots project the latest observed Server Control settings.
+Autostart and GitHub-account reads are independent background operations with one
+outstanding read per source. Their results participate in the snapshot revision
+and a read started before an acknowledged settings change cannot replace that
+change. The request that starts a read records its wall time and event-loop
+window separately from the chat snapshot build.
 The 4 MiB bound describes retained record representations, not total process
 heap or RSS; input chunks, ordinary parsed records and the bounded page coexist.
 
@@ -336,18 +406,31 @@ active/idle deltas over an asynchronous span describe the shared window, not
 exclusive CPU attribution to that request. Synchronous encode deltas cover that
 specific operation. No pre-callback network queue duration is invented.
 
-The existing runtime health sampling tick may take one internal CPU sample per
-process when its measured event-loop p95 reaches two seconds. It opens no TCP
-debugger endpoint and executes no debugger evaluation. Sampling targets fifteen
-seconds at a ten-millisecond interval; a delayed stop callback is reported as
+The existing runtime health sampling tick may take its first internal CPU sample
+when its measured event-loop p95 reaches two seconds or that tick runs at least
+two seconds late. Afterward, only a new tick at least two seconds late can
+start another sample, once sixty monotonic seconds have passed since the prior
+sample settled. There is at most one active sample. The tick records its wall
+window and monotonic overrun. A profile started by a late tick covers the following interval and
+cannot identify what ran during the preceding stall. It opens no TCP debugger
+endpoint and executes no debugger evaluation. Sampling targets fifteen seconds
+at a ten-millisecond interval. A delayed stop callback is reported as
 timer overrun rather than a hard deadline. Shutdown stops and drains that sample
 before closing the existing trace worker. Only twenty bounded code-location
 stacks and counters are retained through that worker; raw profiles, source text,
 values, absolute paths and unknown external function names are discarded.
-Failure is diagnostic-only and does not retry or change application outcomes.
+Sample spans share the runtime instance and use a distinct operation span ID
+per sample. Correlate its window with existing HTTP trace IDs and Test receipts
+for that runtime. Failure is diagnostic-only. A later qualifying tick may take
+a new sample after cooldown. See ADR-HUB-583-repeat-runtime-cpu-sample.
 This temporary owning-operator diagnostic is removable once the common runtime
 stall is localized and its corrected production path has verified AFTER evidence;
 it is not itself a latency fix or a new event-loop monitor.
+The read-only command report pairs an exact command timeline with retained CPU
+sample windows that overlap it in the same instance and release. Reported stack
+locations describe sampled work across the process. Timing spans separately
+describe the command and its elapsed waits. Overlap alone gives no attribution
+and missing coverage remains explicit.
 
 Restart readiness checkpoints use the original restart operation ID and bounded
 content-free blocker run IDs/counts, pending-admission state and request time.
@@ -689,6 +772,13 @@ order, so permanent failures cannot starve a later page and a full page never
 creates a zero-delay loop. Transient contention uses one runtime-scoped
 single-flight retry with capped exponential backoff; a bounded low-frequency
 pass retains eventual recovery after that fast budget or an enumeration failure.
+Startup terminal-recovery spans retain the original terminal command identity
+and include the startup trace ID so their queue and projection time can be joined
+to startup. The startup-notifications span identifies the pre-Ready action
+terminal-admission and the post-Ready actions terminal-projections and
+telegram-delivery. The legacy migration loop has one separate
+span under that startup ID. A current journal record with retained time or usage is
+not rewritten merely because an older terminal payload omitted those fields.
 Usage-history aggregation and pricing/image-estimate metadata scans also execute
 in that existing worker. After legacy-read readiness is established, statistics
 reads do not wait on the runtime mutation FIFO or materialize its ledger. They
@@ -776,6 +866,9 @@ It retains the same per-payload and aggregate byte bounds. Primary-key terminal
 lookups and indexed exact-turn read-model queries never hydrate the rest of a
 Thread. Recovery commits only the addressed turn positions and their history
 search documents through the existing asynchronous SQLite mutation owner.
+After repairing multiple positions in a Thread, that same transaction rebuilds
+its history order and totals once. A missing summary still triggers a full
+order reconstruction before commit.
 Already repaired pages remain read-only; stale cached or delayed history cannot
 replace the durable `terminal-ledger` authority.
 The persisted user-recovery version includes attachment recovery. Version-1
@@ -784,6 +877,11 @@ not repeat terminal payload reads or enter the mutation lane solely for recovery
 This attachment upgrade does not invalidate the completed global Journal
 terminal-history backfill. Recent startup recovery and old-page repair retain
 their own bounded recovery version instead of rewriting unopened Threads.
+The history trace records one SQLite repair outcome under the original request
+ID for each page mutation. It separates time before
+dequeue, execution, persistence attempts and SQLite contention. The enclosing
+history repair span still measures the user-visible wait; these intervals are
+nested and must not be added to it.
 
 Runtime durability saves coalesce pending requests before snapshot capture while
 preserving each caller's persistence fence. After the durable command ledger has
@@ -792,8 +890,7 @@ receipts are omitted from raw `runtime_state` JSON and overlaid from the ledger
 on read; non-ledger records remain in the snapshot. A failed writer revision
 rejects only its covered waiters and must not poison a later save.
 
-Periodic Test Contour journal comparison and full Mini App journal publication
-must remain separate from card-list reads. Board snapshots carry only card
+Full Mini App journal publication must remain separate from card-list reads. Board snapshots carry only card
 metadata/checklist state and per-Task detail revision counters, not work logs or
 Git details. The existing journal/binding write transactions maintain the derived
 Task-turn SQL projection once per addressed identity; one atomic migration covers
@@ -801,75 +898,40 @@ retained history. Opening a card performs one exact details read, fenced against
 another opening and newer revisions; closing releases the full history. See
 ADR-HUB-350-card-history-projection.
 
-Periodic Test Contour journal comparison and full Mini App journal publication
-use their existing ingestion/publication owners. Test Contour ingestion shares
-the existing usage worker and journal mutation lane; it adds no worker, timer,
-store or independent writer. Each read inspects at most 128 indexed metadata
-rows ordered by `(changed_revision, provider, thread_id, turn_id)`, hydrates at
-most 8 MiB of exact-row JSON and probes only eligible exact target identities.
-The original model/status/provisional/valid-JSON eligibility is classified by
-an exact primary-key SQLite lookup before the payload policy. Excluded rows
-advance the metadata cursor without JSON hydration or target lookup even when
-their payload exceeds 8 MiB; they cannot starve following eligible rows.
-SQLite may inspect that one addressed JSON to classify it, on the usage worker,
-not the Hub event loop; the policy bounds hydrated bytes, not arbitrary source
-JSON parsing cost. No complete-journal JSON predicate scan is introduced.
-The payload size check precedes JS materialization; an individual eligible
-record over 8 MiB fails visibly without advancing the checkpoint.
-It is neither truncated nor silently dropped. The owning data must be repaired
-or the explicit import policy revised before that page can continue.
-
-The durable checkpoint is one bounded (4 KiB) value in existing
-`journal_store_meta`, promoted with expected-value CAS only after successful
-canonical batch import and projection. A retry after imported rows but failed
-projection compares those exact target rows with the existing projection
-revision and repairs through the ordinary projection owner before ACK. Lost
-ACK is idempotent. No SQL transaction spans import, projection or worker RPC.
-Read/ACK worker spans and the import span retain the original cycle identity
-across retries and contain only counts, bytes, queue and elapsed measurements.
-
-A window is `(acknowledgedRevision, snapshotUpperRevision]`, with a tuple cursor
-inside it; initial paging includes revision zero. Completion timestamps are
-eligibility/clone-boundary data, never cursor authority. Late timestamps,
-updates that become eligible, and rows moving beyond a page's fixed upper bound
-are observed in the next window. Existing target identities remain authoritative
-and are not overwritten by a richer source. Unchanged cycles read only metadata
-and perform zero record/target-row hydration and no checkpoint mutation.
-Source file identity, clone timestamp, target file identity/reset revision,
-model policy and observed revision rollback fence checkpoint reuse. Canonical
-target ledger replacement/deletion invalidates the checkpoint in the same
-transaction. Reclone/replacement restarts bounded paging, not a full payload
-scan. An active worker observing target-file replacement fails explicitly and requires
-the ordinary worker reopen; it cannot acknowledge via a stale open SQLite handle.
-The canonical source must have its existing `changed_revision` migration
-and index; a legacy schema fails explicitly, with no permanent full-scan fallback.
-Unversioned direct SQL edits are not a supported source mutation protocol.
-The 3-second initial and 10-second idle-after-completion cadence and both-PID
-guard remain; backlog pages yield via the same timer after at most one second.
-Stopping prevents subsequent import/ACK dispatch; an already authorized import
-cannot be recalled, and an unacknowledged page is recovered idempotently.
-
-Owning validation: `node --test tests/infrastructure/persistence/test-contour-journal-source.test.mjs
-tests/application/test-contour-journal-sync-service.test.mjs
-tests/runtime/test-contour-journal-import.test.mjs
-tests/runtime/work-log-usage-sync-worker.test.mjs` (one command).
-The isolated scale helper is `node --expose-gc
-tests/perf/test-contour-journal-import.bench.mjs <exact-base-reader.mjs>`;
-`AGENT_HUB_TEST_TEMP_ROOT` selects disposable storage. It generates only synthetic
-100/20,000-row journals, measures original reader versus existing worker, asserts
-empty-import parity, reports materialized rows/bytes, elapsed request and timer
-gap, main heap and process RSS deltas, and removes its fixtures in `finally`.
-RSS/heap deltas are not peak allocation or physical disk usage. Cold worker
-startup, host timer floor and queue wait must not be attributed to SQL execution.
-It accepts a reader module, not paths to live databases, and supplies no evidence
-of the installed runtime's historical freezes or UI delivery latency.
-
-Periodic comparison and full Mini App journal publication
-must not scan, materialize, stringify or compress the journal on the Hub event
-loop. Test Contour comparison runs in an isolated worker. Production journal
-publication reads one SQLite snapshot and performs JSON encoding plus gzip in an
+Full Mini App journal publication reads one SQLite snapshot and performs JSON encoding plus gzip in an
 isolated worker; compression favors bounded CPU over the smallest possible
-artifact. Synchronous SQLite stores on the Hub loop reuse initialized handles,
+artifact. Under the existing publication command ID, separate attempt timing
+records preparation, HTTP delivery and retry scheduling. A bounded delivery
+result reports attempted chunks, HTTP acknowledgements and the last observed
+HTTP status without logging response bodies or changing publication authority.
+For HTTP control requests with a recognized command ID, send, runtime health
+and snapshot keep origin dispatch, authorization, body read and JSON parsing,
+and actual response write timing under that identity. Snapshot build reports
+bounded existing phase timings even without a selected conversation. A
+controller result and an HTTP write are separate from browser acknowledgement.
+A send records admission return, in-memory message receipt projection, and
+durable desktop receipt return under the same original message ID as the
+existing deferred wake due time and timer lag. These return timestamps are
+distinct from the intake writer's commit. The echoed per-request wire ID ties
+the attempt-specific controller and receipt spans to its HTTP finish.
+The browser creates a fresh diagnostic wire ID for each HTTP retry while the
+durable command ID and ACK remain tied to the original command. A legacy
+client without a distinct wire identity uses its existing command ID.
+The ordinary GET snapshot uses the same monotonic HTTP entry and retains
+origin dispatch and authorization before measuring snapshot construction.
+The direct browser pairs completed Resource Timing entries only through an
+echoed HTTP request identity on the observed same-origin response. Resource
+queue, time to headers, body delivery and JSON read remain diagnostic evidence
+under the original command ID. Missing or aborted entries supply no fabricated
+timing and never affect recovery or acknowledgement.
+Queue controls and Stream moves use the same browser and HTTP timing. A queue
+control keeps the interaction ID separate from the addressed message ID and
+records its bounded subaction. The captured queue click ID follows deferred
+controls, composer transfer and its readback across asynchronous boundaries.
+Separate started and terminal spans distinguish
+per-item action waiting from execution and the awaited persistence, provider,
+composer, cleanup and presentation phases. Trace writes are best effort.
+Synchronous SQLite stores on the Hub loop reuse initialized handles,
 batch hierarchy metadata reads and use immediate `SQLITE_BUSY` failure with
 asynchronous retry rather than blocking busy waits. Mutation retries are
 deadline-bounded, yield through timers between attempts and retain the original
@@ -896,7 +958,9 @@ retry, total duration, depth and oldest pending age using a monotonic clock.
 The contention budget starts at dequeue. A drain fence is not a success receipt:
 the caller must observe its individual write result. These queues live in memory;
 accepted-message and terminal recovery continue to rely on their existing
-durable ledgers/outboxes. A bounded SQL retry does not establish durability by
+durable ledgers/outboxes. Derived task-title synchronization checks the journal
+revision on each committed batch and releases the writer between batches.
+Its existing trace reports transaction count, total and longest lock interval. A bounded SQL retry does not establish durability by
 itself and cannot justify replaying an unknown external effect.
 
 Unchanged journal HTTP/WebView reads resolve their ETag from content-free SQLite
@@ -978,7 +1042,11 @@ selection response or conditional background history response. The existing
 history-page-paint and control measurements share that selection's client trace
 identity and fixed loaded-asset marker. The read ACK retains its own original
 identity and existing paint/receipt/marker-clear spans; exact final identity
-correlates it with displayed history without turning a click into read evidence.
+correlates it with displayed history. A queue click on a locally rendered answer
+uses its existing DOM card without a history read. Queue entries contain scalar metadata.
+The terminal transaction maintains a chronological index, allowing the account cursor
+to seek directly to pending entries. The browser creates the first group of buttons
+on open and adds further groups as the reader approaches the end.
 An unchanged repeated selection uses the existing select-task mutation plus
 known-version task-history read instead of another full open-task history page.
 Layout notification yields to the synchronous selection intent before starting
@@ -1042,6 +1110,11 @@ arguments, content, tokens or paths. Client admission and final-result projectio
 join that original. Existing TaskGit traces retain queue/lease, composition,
 Git/I/O and persistence timings; do not count nested spans as additional wall
 time. Fast receipt delivery does not claim that composition became faster.
+Release planning seeks durable selected Test outcomes by Task in the existing
+journal. The partial index limits reads to outcomes that claim selected Test
+evidence. Exact result and repository validation, ordering and the existing
+proof limit still apply. The writable Task store creates the index for existing
+journals. A read-only Task store can read the same outcomes before migration.
 Transport deadlines remain distinct from real operation outcomes. Only read
 reconnection uses the existing transport cadence; valid work receives no new
 total deadline, arbitrary size cap or global execution lane.
@@ -1087,6 +1160,18 @@ at preview/admission, not rehashed before every deleted entry. A large copy may
 require multiple cooperative batches; observed pending excess is not a claim that
 five copies already remain. No production speed or disk saving is inferred from
 private fixture timings, and no periodic whole-disk scan is introduced.
+Consecutive verified backup entries of the same canonical child reuse one native
+PowerShell producer under the existing retention lease. Every entry still has
+its own persisted intent, fresh ancestry checks and final handle-bound delete.
+A fault keeps the original uncertain and cannot restart its producer in that
+scope.
+Backup original and installer evidence pages use their exact partial indexes in
+operation-ID order. Legacy read-only databases retain the same page query until
+the owning writable schema initialization creates the indexes. The background
+inventory reads the indexed pages in smaller batches and yields to the Node
+event loop between reads. It keeps the original page size on the legacy scan
+so it does not multiply scans before migration. Candidate eligibility and the
+artifact owner's deletion validation stay unchanged.
 
 
 The existing directory-security owner may avoid a repeated icacls invocation
@@ -1110,6 +1195,70 @@ identities without hydrating retained Git/WIP/dependency/payload trees, opening
 SQLite or acquiring writer reservations on the live runtime. The existing
 original-ID `package-backup-preflight` restart span measures that work. It is not
 queue wait or proof of snapshot completion; actual backup and ready remain distinct.
+## Worker memory observations
+
+The composition root forwards its existing commandTraceService to the client
+runtime. Journal preparation's existing started/terminal pair therefore reaches
+the same bounded best-effort worker/SQLite sink, under the original publication
+command and operation span with instance/release identity. Diagnostic failure or
+backpressure cannot change preparation, upload or retry results. Existing gzip
+encoding counts the actual buffers already produced: encodedInputBytes,
+encodingBufferCount and maxEncodingBufferBytes are fixed numeric terminal
+measurements, not another serialization, retained payload or process-memory
+bound. Failed preparation leaves unavailable input volume unknown. Missing older
+spans do not prove no operation and cannot be retrospectively reconstructed.
+
+Journal publication retains its canonical JSON serialization and complete gzip
+payload, but feeds UTF8 encoding blocks into gzip with stream backpressure rather
+than allocating another full uncompressed UTF8 Buffer. Block boundaries preserve
+surrogate pairs. This is an internal encoding granularity, not a history/content
+limit. Compression level, exact compressed bytes and sync ID, chunk protocol,
+read-snapshot generation, worker ownership and failure-before-publication remain
+unchanged. Full JSON strings, SQLite materialization and compressed output still
+consume memory; eliminating this copy is not an exclusive process-RSS bound or a
+claim that all retained-memory causes have been fixed.
+
+Usage-sync snapshot export removes message bodies, prompts, diffs and auxiliary
+file/tool lists from its SQLite record projection before materializing journal
+rows in JavaScript. These fields are not inputs to the canonical usage-fact
+projector. Full journal reads and stored records retain their original content;
+all usage fields, cursor selection, ordering and legacy handling are unchanged.
+This avoids copying unused content, not a new history limit or cache policy.
+
+The existing usage snapshot result and original worker-request trace report
+selectedJournalRecords and materializedRecordJsonBytes from the already returned
+SQLite JSON strings, before parsing. Invalid selected JSON still contributes to
+input volume; these counts are not output fact count or retained heap. A non-text
+legacy value leaves byte volume unknown. journalSelectionMode is numeric:0 full
+(including revision0),1 positive revision cursor,2 legacy observed-time cursor,
+3 no journal table. The existing revision-backed query takes precedence over
+the legacy timestamp argument. No raw cursor/identity/content is logged, no
+additional query/export/stringification is performed, and metrics do not change
+selection, fact normalization, original errors or operation identity. Existing
+health exposes only the latest bounded snapshot scalars through the same owner.
+
+The existing health sampler may read getHeapStatistics from already-owned Node
+workers, without spawning/refing/stopping them or posting business requests.
+Seven fixed owner classes retain weak references to at most 16 diagnostic
+records each; additional active workers remain explicitly unobserved. This is
+an observation bound, not worker admission or a limit on history/work. Exit
+removes the exact observation. Samples carry numeric thread/generation and
+request/completion times; missing/failed values are unknown, not zero. At most
+one observation per tracked worker is pending, with no added timer or wait on
+the business path. Automatic ticks join only observations started by that
+tick; an already pending observation retains no additional completion chain.
+Other workers can still be observed while one request stays pending. An
+explicit awaited sample may join existing pending observations. Native
+sampling failure cannot change an owner's result.
+
+Existing runtime-health trace frames retain the original metric selection and
+cap; separate small frames persist each worker owner's numeric summary through
+the same trace. Heap/physical/external values belong to worker isolates, may be
+stale and overlap native allocator accounting; they are not per-worker RSS.
+Summed latest samples are not a simultaneous exclusive decomposition of process
+RSS. Payload, paths, arbitrary names, stacks and provider data are not sampled.
+These observations do not authorize GC, heap dumps, inspector operations, cache
+clearing, retries, provider calls, restarts or a claim that a memory cause is fixed.
 
 ## Worker memory observations
 
@@ -1193,6 +1342,15 @@ measures these producer effects, not reclaimed production GB or provider latency
 Existing repository/pool and exact dependency-key locks serialize only their own
 resources; an unknown process tree retains its original lifetime fence.
 
+Fresh durable Test and Await consumers link the immutable pool files that
+cover exactly the selected object set. Preparation reads pack indexes and file
+identities without packing or copying the full closure to each consumer. A
+legacy or repacked mixed pool materializes only the still-uncovered selection
+once in the pool. The native object inventory, aliases and pool projection
+spans measure these separate costs. Each consumer retains its own Git metadata
+and connectivity checks. Existing receipts continue to identify their original
+consumer. See ADR-HUB-581.
+
 ## Cold history selection dependency
 
 The existing `history-page-paint` measurement joins cold selection intent,
@@ -1200,6 +1358,20 @@ canonical history and a confirmed paint opportunity under the selection trace ID
 Report selection-response waiting separately from SQLite lock waiting. A held
 selection reply in an isolated fixture establishes the dependency cost, while
 actual database contention needs its own writer/queue evidence.
+
+Cold selection updates the route and starts its history loader independently
+of both replies. A superseded cold HTTP read is aborted and its result cannot
+change the selected chat. Direct Web selection with retained history defers
+the global snapshot to the existing background refresh. The cold shell paint uses
+`stream-shell-paint` under the same original ID as the history read.
+
+Selection and Stop join the browser request timing to the Hub receive span
+by the HTTP attempt ID and preserve the original command ID. Report the local
+session wait, available browser resource phases and server handler separately.
+Stop further measures target resolution, provider cancellation, maintenance
+cancellation and observer finalization. The UI reports the control result
+after applying the requested queue pauses. The subsequent snapshot refresh
+does not gate that feedback.
 
 Measure the full latest request/final DOM and exact read-clear receipt with the
 ordinary and heavy canonical pages. Record request/body sizes, renderer task and
@@ -1215,8 +1387,55 @@ phases. The browser measures request-to-headers, body transfer and JSON
 parsing separately when its resource timing includes the matching HTTP
 request. Node response finish describes handoff to the OS, and a gzip callback
 interval can include native-worker queue and event-loop scheduling. Neither
-is exclusive network time. A cold chat page requests up to 30 turns. The
+is exclusive network time. When a fitted history page can carry the complete
+requested or newest final, trimming optional activity detail and older turns
+takes precedence over shortening that final. A cold chat page requests up to 30 turns. The
 first page on loopback uses identity encoding when accepted. Remote first pages
-up to 128 KiB can also bypass the shared gzip pool. Larger remote responses,
-ordinary background reads and trace pages retain negotiated compression.
-See ADR-HUB-517 and ADR-HUB-536.
+up to 128 KiB can also bypass the shared gzip pool. Older pages and trace
+archive pages retain negotiated compression. An exact trace group uses
+identity on loopback when accepted. A forwarded exact trace group uses the
+regular compression path and has no 250 ms fallback once gzip is submitted.
+A latest history read, including a background refresh, a bounded chat or
+focused-turn open, an interactive compact snapshot, and the authenticated
+runtime health response send their JSON directly on loopback when identity is accepted. These requests prefer
+gzip remotely and can send the same identity body if the compression
+callback is still pending after 250 ms. The compression slot remains held
+until its callback returns, and a late callback cannot write a second
+response. If identity is refused, the response continues to require an
+acceptable encoding. The terminal read and paint record the actual history
+request ID alongside the original user command ID. The queued history read
+records the triggering snapshot request ID when available.
+
+If consecutive snapshots of the same binding show different exact active
+turn IDs, the browser starts a local history read for the preceding turn even
+while the last-answer metadata still points to an older turn. The snapshot
+transition triggers a read. Only canonical history can supply the final.
+
+A background Web refresh of the newest history page can return an available
+SQLite page before the provider refresh finishes. The existing provider refresh
+owner coalesces work for the same provider and Thread. The response identifies
+the pending refresh and marks the source as not fresh. The existing visible
+catch-up reads carry that identity and acknowledge completion only from a local
+page read after that refresh or a later successful refresh of the same Thread.
+An empty local page and explicit repairs
+retain the provider-first path. The provider work keeps the initiating history
+trace ID and its duration is reported separately from the local response.
+See ADR-HUB-517, ADR-HUB-536 and ADR-HUB-583-latest-history-delivery.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.

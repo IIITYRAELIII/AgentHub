@@ -10,6 +10,24 @@ receipts also outlive Git clean status and must not be discarded to close a card
 
 ## Decision
 
+On 27 November 2026 the 2.1.28 Done attempt spent 66.3 seconds verifying the
+same installation after manual main-to-dev synchronization. It then refused
+the Await transition because the project root was resolved only on ordinary
+release admission. The full runtime, manifest, authenticated Ready and remote
+checks belong to manual release synchronization. The existing native
+synchronization journal preserves their proof. Done accepts its exact matching
+Workspace, repository, revision, release ID and manifest hash. The sync owner
+seals the same journal after verifying dev HEAD, ref, index and checkout, then
+releases the guard. This also seals a completed sync that leaves dev unchanged.
+A journal from before this change requires continuation by its original sync
+owner when the original inputs and dev state still match. Historical release
+receipts can establish what happened in that release. Done requires a readback
+in the journal before accepting it. Done checks the Task's exact Git
+containment, binds the configured project root when leaving Await, and commits
+the proof under the original Task CAS and request ID. The ordinary Close and
+explicit manual cleanup retain their separate owners and behavior. Existing
+original receipts keep their meaning.
+
 The existing native checklist release-reference relation also supports a real
 manual Done without Test refs. Its alternative input names the original Done
 request ID and argument hash with the fresh member revision. The existing Task
@@ -189,6 +207,36 @@ resolved and reviewed. Dev remains unchanged. After review, the owner repeats
 the exact same inputs; changed main/origin/runtime, expected dev or directory
 identity refuses. UNKNOWN uses the same journal and effect readback. This
 service input does not create a release tool or a public synchronization API.
+
+## Current published-main/dev compatibility
+
+The normal isolated main-to-dev merge can meet later Task-only maintenance
+work that was originally wired through the deleted release classes. Preserve
+that maintenance without restoring an execution state machine or release API:
+
+- `task-publication-history.mjs` reads an exact abandoned FAILED original and
+  completed/superseded retention generation from the historical SQLite tables,
+  in read-only transactions. It keeps authorization, generation hashes, selected
+  checklist, receipt and predecessor-chain checks. A stored execution owner
+  refuses archive; the existing Workspace Await lease and repeated Task guard
+  surround the existing preview/token/confirmation lifecycle. There is no local
+  release worker in this application composition.
+- `TaskIntegrationGitService` supplies the existing historical generation bundle
+  and selected-repository retention factories under their original Task,
+  generation, repository and installation leases. The typed transport owner is
+  `TaskGenerationTransportRetention`; its original maintenance kind/owner ID
+  and retained namespace remain unchanged for pending original readback.
+- The existing storage composition wires those historical readers and the
+  existing Task Git artifact owner. An exact three-owner post-removal registry
+  may append the retained owners, preserving pending original identities. A
+  foreground subset must preserve the canonical relative owner order. Foreign
+  reorder, unknown policy, stale bindings and missing proof still refuse.
+
+Historical rows are never migrated, fabricated, settled or rewritten by these
+readers. Only disposable tests seed archived records directly. Deleted compose,
+executor-amendment and publication workers remain deleted; their worker-only
+checks are retired with them. Retained Task, native content, timing, historical
+archive and cleanup behaviors are checked through the real remaining owners.
 
 ## Published standalone authority after a later manual installation
 

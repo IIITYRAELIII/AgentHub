@@ -13,10 +13,12 @@ export function createRuntimeLifecycleComposition({
   startRuntimeCommand,
   startHubMcp,
   startMiniApp,
+  startMiniAppTransports,
   sanitizeRollouts,
   initializeProvider,
   providerIsRunning,
   backfillProviderMetadata,
+  prepareStartupCommandAdmission,
   retryTerminalProjections,
   retryNotifications,
   restoreBackgroundJobs,
@@ -59,10 +61,12 @@ export function createRuntimeLifecycleComposition({
     startRuntimeCommand,
     startHubMcp,
     startMiniApp,
+    startMiniAppTransports,
     sanitizeRollouts,
     initializeProvider,
     providerIsRunning,
     backfillProviderMetadata,
+    prepareStartupCommandAdmission,
     retryTerminalProjections,
     retryNotifications,
     restoreBackgroundJobs,
@@ -86,6 +90,10 @@ export function createRuntimeLifecycleComposition({
   runtimeResources.register("drain", {
     name: "optional provider metadata backfill",
     run: () => startupCoordinator.waitForBackgroundWork(),
+  });
+  runtimeResources.register("recover", {
+    name: "ready answer titles",
+    run: () => startupCoordinator.resumeTitleRecovery(),
   });
   let startPromise = null;
   return {

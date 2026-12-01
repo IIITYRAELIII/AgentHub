@@ -103,6 +103,25 @@ test("ordinary selected replay refuses unbound publication ancestry", async t =>
   assert.equal(await gitAt(f.sourceRoot, ["rev-parse", "HEAD"]), f.moved);
 });
 
+test("a newer publication does not make an earlier release's content belong to a Task", async t => {
+  const f = await publishedReplayFixture(t);
+  await gitAt(f.sourceRoot, ["checkout", "--detach", f.published]);
+  await writeFile(path.join(f.sourceRoot, "new-release.txt"), "another publication\n");
+  const currentPublication = await commit(f.sourceRoot, "next publication on the release branch");
+  const value = await f.compose(currentPublication, f.tasks);
+  const expected = f.body({ published: true, moved: true, selected: true, mode: "current" });
+  assert.equal(await readFile(path.join(value.root, "selection.txt"), "utf8"), expected);
+  assert.match(await readFile(path.join(value.root, "new-release.txt"), "utf8"), /another publication/u);
+  const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: currentPublication, tasks: f.tasks };
+  await assertNativeMergedResults({ git: (args, options) => gitAt(value.root, args, options),
+    baseCommit: currentPublication, tasks: f.tasks, merges: value.merges, head: value.head, tree: value.tree, identity });
+  const lostGuardResult = await f.create("later Task drops the selected guard",
+    expected.replace("guard selected\n", "guard baseline\n"), f.selected);
+  const losingTasks = [f.tasks[0], { ...f.tasks[1], resultCommit: lostGuardResult }];
+  await assert.rejects(f.compose(currentPublication, losingTasks, {}, "lost-guard"),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+});
+
 test("published Test replay validates metadata and retains exact automatic selected content", async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.sourceRoot, "inherited.txt"), "header\n\nmiddle\n\nfooter\n");
@@ -148,6 +167,40 @@ test("published Test replay validates metadata and retains exact automatic selec
   await assert.rejects(f.compose(regressed, tasks, { identity: { ...identity, before: regressed } }, "lost-own"),
     error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("own.txt"));
   assert.equal(await gitAt(f.sourceRoot, ["rev-parse", "main"]), dev);
+});
+
+test("a repeated published Test retains its full own delta when the common parent is an earlier own result", async t => {
+  const f = await fixture(t), main = f.base;
+  await writeFile(path.join(f.sourceRoot, "inherited.txt"), "published artifact\n");
+  const published = await commit(f.sourceRoot, "publication after the agreed Task base");
+  await writeFile(path.join(f.sourceRoot, "own.txt"), "first own result\n");
+  const first = await commit(f.sourceRoot, "first Task result already integrated into dev");
+  await rm(path.join(f.sourceRoot, "inherited.txt"));
+  await writeFile(path.join(f.sourceRoot, "other.txt"), "independent dev context\n");
+  const dev = await commit(f.sourceRoot, "retire inherited publication artifact in dev");
+  await gitAt(f.sourceRoot, ["checkout", "--detach", first]);
+  await writeFile(path.join(f.sourceRoot, "correction.txt"), "second own correction\n");
+  const result = await commit(f.sourceRoot, "later correction in the same Task");
+  const tasks = [{ taskId: "selected", baseCommit: main, resultCommit: result }];
+  const publication = { generation: "sealed-publication", repositoryRoot: f.sourceRoot,
+    recordHash: taskGitIdentityHash({ root: f.sourceRoot, revision: published }), commit: published,
+    tree: await gitAt(f.sourceRoot, ["rev-parse", `${published}^{tree}`]) };
+  const identity = { policy: "native-dev-merge-v1", taskId: "selected", resultCommit: result, before: dev, mainCommit: main,
+    nativeHistoryAuthority: { baseline: null, adoptions: [], publishedMetadata: publication } };
+  assert.equal(await gitAt(f.sourceRoot, ["merge-base", "--all", dev, result]), first);
+  const value = await f.compose(dev, tasks, { identity }, "repeated-Test");
+  await assert.rejects(gitAt(value.root, ["cat-file", "-e", "HEAD:inherited.txt"]));
+  assert.equal(await gitAt(value.root, ["show", "HEAD:own.txt"]), "first own result");
+  assert.equal(await gitAt(value.root, ["show", "HEAD:correction.txt"]), "second own correction");
+  assert.equal(await gitAt(value.root, ["show", "HEAD:other.txt"]), "independent dev context");
+  await gitAt(f.sourceRoot, ["checkout", "--detach", dev]);
+  await rm(path.join(f.sourceRoot, "own.txt"));
+  const lost = await commit(f.sourceRoot, "lose an earlier own Task addition");
+  await assert.rejects(f.compose(lost, tasks, { identity: { ...identity, before: lost } }, "lost-prior-own"),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("own.txt"));
+  const unbound = { ...identity, nativeHistoryAuthority: { baseline: null, adoptions: [] } };
+  await assert.rejects(f.compose(dev, tasks, { identity: unbound }, "missing-publication"),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("inherited.txt"));
 });
 
 test("an ancestor result cannot silently lose its selected content", async t => {

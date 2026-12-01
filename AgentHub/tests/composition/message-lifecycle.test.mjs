@@ -1334,7 +1334,7 @@ test("an item id alone never collapses an unacknowledged optimistic steer", () =
       clientUserMessageId: "client-steer",
       role: "user",
       text: "Аннотации к ответу: 1",
-      responseAnnotations: [{ text: "Скрин, похоже, из Test Contour", annotation: "нет" }],
+      responseAnnotations: [{ text: "Скрин, похоже, из другого окна", annotation: "нет" }],
       time: "2026-08-25T08:10:59.000Z",
       deliveryState: "sending",
     },
@@ -1344,7 +1344,7 @@ test("an item id alone never collapses an unacknowledged optimistic steer", () =
   assert.equal(values[1].clientUserMessageId, "client-steer");
   assert.equal(values[0].time, "2026-08-25T08:11:00.000Z");
   assert.deepEqual(JSON.parse(JSON.stringify(values[1].responseAnnotations)), [
-    { text: "Скрин, похоже, из Test Contour", annotation: "нет" },
+    { text: "Скрин, похоже, из другого окна", annotation: "нет" },
   ]);
 });
 
@@ -2434,7 +2434,7 @@ test("authoritative provider acceptance moves one exact command into conversatio
   assert.equal(visible[0].turnId, "turn-1");
 });
 
-test("active run projection requires exact provider acceptance identity", () => {
+test("active or activity-unknown run requires exact provider acceptance identity", () => {
   const task = {
     running: true,
     provider: "codex",
@@ -2453,16 +2453,27 @@ test("active run projection requires exact provider acceptance identity", () => 
     },
   };
   assert.equal(lifecycle.runHasAuthoritativeProviderAcceptance(task.run), false);
-  assert.equal(lifecycle.authoritativeActiveRunMessageReceipts([task]).length, 0);
+  assert.equal(lifecycle.authoritativeRunMessageReceipts([task]).length, 0);
 
   task.run.providerStart = {
     state: "accepted-awaiting-first-event",
     turnId: "turn-1",
   };
-  const receipts = lifecycle.authoritativeActiveRunMessageReceipts([task]);
+  const receipts = lifecycle.authoritativeRunMessageReceipts([task]);
   assert.equal(receipts.length, 1);
   assert.equal(receipts[0].clientUserMessageId, "client-1");
   assert.equal(receipts[0].providerAccepted, true);
+
+  const idle = { ...task, running: false };
+  assert.equal(lifecycle.authoritativeRunMessageReceipts([idle]).length, 0);
+
+  const unknown = { ...idle, activityUnknown: true };
+  const unknownReceipts = lifecycle.authoritativeRunMessageReceipts([unknown]);
+  assert.equal(unknownReceipts.length, 1);
+  assert.deepEqual({ ...unknownReceipts[0] }, { ...receipts[0], unknown: true });
+
+  const mismatch = { ...unknown, run: { ...unknown.run, turnId: "other-turn" } };
+  assert.equal(lifecycle.authoritativeRunMessageReceipts([mismatch]).length, 0);
 });
 
 test("terminal history reload replaces an idle optimistic projection without a duplicate", () => {
@@ -3077,6 +3088,18 @@ test("run completion starts history catch-up even when answer metadata has not c
   const current = { ...previous, running: false };
   assert.equal(lifecycle.latestAnswerTransition(previous, current), true);
   assert.equal(lifecycle.latestAnswerTransition(current, current), false);
+});
+
+test("the next active turn triggers local history before the last-answer projection changes", () => {
+  const previous = { provider: "codex", threadId: "thread-1", running: true,
+    run: { turnId: "turn-a" }, lastAnswerTurnId: "older" };
+  const current = { ...previous, run: { turnId: "turn-b" } };
+  assert.equal(lifecycle.latestAnswerTransition(previous, current), true);
+  assert.equal(lifecycle.completionCatchUpTurnId(previous, current), "turn-a");
+  assert.equal(lifecycle.latestAnswerTransition(current, current), false);
+  assert.equal(lifecycle.latestAnswerTransition(previous, { ...current, run: {} }), false);
+  assert.equal(lifecycle.latestAnswerTransition(previous, { ...current, threadId: "thread-2" }), false);
+  assert.equal(lifecycle.completionCatchUpTurnId(previous, { ...current, threadId: "thread-2" }), "");
 });
 
 test("snapshot before history cannot acknowledge a final before render", () => {

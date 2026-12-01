@@ -1,5 +1,26 @@
 # REL-001 — Task Git integration
 
+## Exact retained insertion (ADR-HUB-460)
+
+The existing literal replay proof may also verify one pure insertion independently
+of Git's ambiguous hunk alignment. For unchanged regular-file mode and nonbinary
+UTF-8 bytes, the exact inserted block must already occur in the candidate and its
+reinsertion must reproduce the entire replay byte for byte. No removal,
+replacement, semantic or cyclic equivalence gains this credit. Native graph,
+selection, identity, replay boundaries and the other content proofs remain intact.
+
+## Task card archive (ADR-HUB-466)
+
+Ordinary card archive does not attest delivery. It can clean exact, clean,
+Task-owned branches and worktrees using the existing published-result proof
+independently of which runtime is currently installed. Unverified repositories,
+later or foreign branches, and dirty or ignored data are preserved. Confirmation
+binds current Task revision, the exact cleanup preview and any retained
+artifacts. Partial cleanup leaves its originally admitted plan for readback,
+and an addressed continuation observes the remaining artifacts without
+repeating the deletion. Closure with unapproved leftovers requires a fresh
+explicit confirmation.
+
 ## Connected GitHub account (ADR-HUB-254)
 
 The Hub owns one optional GitHub connection for its managed Git work. Protected
@@ -64,7 +85,14 @@ selection, identity, replay boundaries and the other content proofs remain intac
 
 ## Task card archive (ADR-HUB-466)
 
-Ordinary card archive does not attest delivery. It can clean exact, clean,
+Ordinary Close archives the card and removes its managed working directories and
+local Task branches immediately, including dirty or unpublished work. It
+preserves the Task record and workflow history. Desktop, Web and a bare
+hub_task_complete call use this command. It needs no publication evidence,
+runtime verification, network access or cleanup preview. The durable close
+intent lets the original operation resume if deletion was interrupted.
+
+The explicit legacy archive mode does not attest delivery. It can clean exact, clean,
 Task-owned branches and worktrees using the existing published-result proof
 independently of which runtime is currently installed. Unverified repositories,
 later or foreign branches, and dirty or ignored data are preserved. Confirmation
@@ -76,11 +104,33 @@ explicit confirmation.
 
 ## Verified manual delivery (ADR-HUB-466)
 
-RM Task Complete may explicitly verify a real manual installation instead of
-consulting an old publication generation. Exact runtime/manifest/source,
-main/origin and Task-result containment are mandatory. Workflow Done precedes
-closing. Ready requires the existing authenticated live desktop control owner,
-matching PID/release and a stable endpoint, not a retained Ready lock alone.
+Manual release verification checks the exact runtime, manifest, source and
+main/origin once for the release. Ready requires the authenticated live desktop
+control owner, matching PID/release and a stable endpoint. Manual Done reads the
+same Workspace/repository/revision/release/manifest from the completed manual
+main-to-dev synchronization journal, sealed after the final dev readback.
+An older journal without confirmation requires readback through its original
+sync owner. Done verifies local Task-result containment and records the journal
+binding in its own durable outcome. The original Done request ID is replayable
+from that outcome. An Await-to-Done transition binds
+the configured project root and exact Task revision/status. Close is a separate
+operation; neither install verification nor origin access is part of Done.
+Manual Complete checks the published Git revision and exact Task-result
+containment, independently of the current installation. It checks remote main
+once per invocation for a standalone publication clone. Later checks in that
+invocation recheck local repository and artifact identity.
+Manual main-to-dev synchronization verifies the installed bytes in one proof
+per invocation. Before checkout, ref promotion and terminal readback it checks the
+same manifest, installation, runtime endpoint, published authority and verified
+files' identities and change metadata. A change invalidates the invocation's proof.
+Immediately before each effect and terminal settlement it checks current dev state
+and physical ownership. Partial effects keep the original recovery identity.
+See ADR-HUB-569 for the one-proof boundary.
+For Test against the exact publication, an independent update of the installed
+pointer's retired-runtime list can coexist with the baseline proof when both
+retirement records are valid. The active and rollback selections and bindings,
+other pointer fields, and exact active manifest bytes still bind the proof.
+Retained-source history continues to require its original retirement evidence.
 Preview/confirmation uses existing Task CAS. Complete removes only the listed
 clean managed branches/worktrees after exact published result/current HEAD
 verification, then archives the card. Every present worktree must independently
@@ -96,9 +146,9 @@ A partial cleanup retains its admitted original intent;
 addressed reconciliation checks the remaining subset and finishes that original.
 An already closed archive can receive a fresh read-only cleanup preview and
 confirmation without rewriting its status, workflow or completion time. An old
-canonical manual Complete can pin its source via completed_operation_request_id;
-missing receipts require the full fresh delivery proof, never archive status or
-ancestry alone. Preserve-only old confirmations retain their original meaning.
+canonical manual Complete can pin its source via completed_operation_request_id.
+Missing receipts require fresh publication and Task-source proof. Preserve-only
+old confirmations and already admitted legacy cleanup keep their original meaning.
 If physical cleanup already removed the exact owned Task/repository-key path,
 its still-registered Git worktree can be listed separately in the same preview.
 Positive path absence, unchanged branch/head and the exact non-reparse managed
@@ -106,9 +156,9 @@ Task parent are checked again before targeted native worktree removal and branch
 CAS. Existing/replaced/foreign paths refuse. No global worktree prune is used.
 When the registered primary remains behind an already published main, the
 configured Hub-owned standalone clone is the read-only delivery authority.
-Its existing marker must bind this primary/common directory and managed layout;
-its clean main/HEAD/origin and actual origin main must match the installed
-revision. A foreign remote/root, stale tracking, or changing identity refuses.
+Its existing marker must bind this primary/common directory and managed layout.
+Its clean main/HEAD/origin and actual origin main must match the requested
+published revision. A foreign remote/root, stale tracking, or changing identity refuses.
 Proof and confirmation retain that binding while primary HEAD/index/tree stay
 unchanged. Without an existing clone, the retained primary-only proof remains.
 The explicit main-to-dev service may bind the same proof to its existing
@@ -121,9 +171,10 @@ altering its refs. The normal isolated journal still owns resolution and dev CAS
 When the issued manual merge needs additional Task compatibility beyond its
 automatic/conflict composition, the same service can receive a separate exact
 `nativeResolutionReview` (`requestId`, original `text`). Its existing
-`native-merge-review-v1` envelope must be a successful authenticated independent
-inter-Stream receipt to the current RM; author text or an imported artifact is
-not authority. No review is required for ordinary conflict-only merges.
+`native-merge-review-v1` envelope must be backed by a successful authenticated
+inter-Stream receipt bound to the Task Workspace and exact review context.
+Agent rules govern reviewer selection. Ordinary conflict-only merges do not
+require a compatibility review receipt.
 The bound operation/delivery/identity, all bases, original journal and issued
 stages, canonical automatic inventory, exact candidate/tree and complete
 before/after changes are recomputed. The full selected-content consumer accepts
@@ -137,8 +188,8 @@ The native sync math binds every best merge base for both retained publication
 and verified manual policies, including criss-cross histories. It rejects a
 changed set rather than selecting one convenient base.
 Delivered managed source may prove manual workflow Done without a Test ref;
-the existing RM status owner requires exact Task/status CAS and records the
-actual installation/managed-head evidence without manufacturing a Test result.
+the existing status owner requires exact Task/status CAS and records the
+confirmed release/managed-head evidence without manufacturing a Test result.
 An unrepresented historical repository may only be explicitly retained with
 its exact managed path/head pin. Its contents are preserved, not certified
 published. Canonical referenced repositories and managed source still require
@@ -160,6 +211,13 @@ cleanup and absorption. User-authored rules, persisted receipts and historical
 SQLite data are not rewritten or deleted by this change.
 
 ## Authority and original identity
+
+Ordinary Test and Await may recover the source locator for an installed
+portable variant from an operator-configured, hash-bound retained prepared
+manifest. The installer, public baseline, both manifests, exact checkout and
+physical source/runtime bytes are validated by the installed-source owner.
+Only the published or exact OWN base grants composition and metadata authority
+(ADR-HUB-403). The source operator route does not replace the running runtime.
 
 Task mutations require their genuine authenticated Workspace/Stream/Thread
 actor, original request ID, complete arguments and exact argument hash. Card
@@ -207,9 +265,45 @@ next Test requires ordinary ownership and admission. See ADR-HUB-524.
 ## Managed claim, Test and Await
 
 Claim returns the canonical managed checkout with its claim/custody binding.
+An ordinary Claim owns its Task worktree and refs. Its first base ref is created
+in a Git transaction that compares the accepted main commit. Ordinary Await
+reads committed dev history and builds in the standalone release repository
+under the Workspace Await and accepting Task owners.
+An ordinary Test for a Task outside Await admits under its Task owner. Its
+repository dev owner protects the Git effect through exact terminal readback and
+the durable Task result. A Test whose Task joined Await while it was queued
+releases the Task owner before entering the Workspace Await lock order. Await
+membership changes, absorption and the specialized recovery paths retain their
+existing admission and authority fences.
+
+A fresh ordinary native Test records the original Task snapshot and committed dev
+input. It prepares an automatic merge in the existing Git object database under
+its Task owner without a separate repository, fetch, index or checkout. Await
+uses the same automatic merge in its existing release repository when its
+inputs and the accepted prefix are available. A conflict or protected changelog
+difference uses the existing owned materialization. At Test cutover the dev
+owner compares current main and dev with the prepared inputs. It binds the
+prepared commit, tree and content proof to the original operation through its
+terminal result. A changed input restarts preparation. Recovery reads the
+original journal and Git objects. It may prepare against newer dev only before
+a target is admitted. Historical captures and issued conflict checkouts retain
+their original format and owner. See ADR-HUB-584.
+
 Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt
 rolling dev, another checkout or a broader operational aggregate as Task source.
+A new Task base uses accepted local main. If a verified publication for the
+same repository is known, local main must already contain its commit. A refusal
+creates no Task base and preserves the original claim receipt. An existing
+Task keeps its recorded base when it is claimed again.
+The publication lock covers the freshness read and first base ref transaction.
+Git verifies local main in that transaction, which also consumes an explicitly
+overridden dependency wait when present.
+Fresh ordinary Test uses Git authority from the registered base and exact
+publication. It does not inspect the installed runtime or import its retained
+source history. An explicitly adopted result and a resumed original with an
+installed-source binding keep the corresponding verification. See
+[ADR-HUB-584-ordinary-test-git-authority](../decisions/ADR-HUB-584-ordinary-test-git-authority.md).
 Dependency ensure, explicit reviewed custody recovery, empty-WIP fencing and
 committed claim readback retain their existing checks and receipts. A historical
 forward fence does not reserve the working copy against ordinary claims. Task
@@ -229,13 +323,26 @@ owns its own bytes so an update of main cannot change a running Task's
 packages. Replaced per-file attachments retain their local files and cache. A
 project with task-local install inputs keeps its local npm path.
 
+A retained shared input with an npm success marker and no published proof can
+be recovered explicitly after the addressed Claim has durably stopped. Under
+the Task, dependency and shared input leases, recovery confirms the project,
+runtime compatibility, intent, pinned marker, installed lock, package graph
+and bounded inventory. The intent and marker must originate within the
+original Claim's lifetime. The final graph reads must match the lock and
+package metadata identities and hashes in the inventory before publication.
+After graph validation and the ownership fence, the no-replace publication
+checks exact directory membership, file identity and link targets against
+the bounded inventory, along with the retained evidence and staged proof.
+A successful recovery atomically publishes the proof
+without starting npm or attaching to the Task. The usual subsequent ensure
+can use that proof. A different input, incompatible install or unresolved
+process guard refuses and preserves the retained slot.
+
 Test integrates the addressed Task result into dev through the existing native
 Git owner. A conflict issues a bound native checkout; a normal resolution commit
 must match the captured parents/stages, preserve automatic clean context and
 retain all earlier and new owned content. Test failure/unknown does not imply
-acceptance. Required Task test-contour operation remains separate and binds the
-exact dev runtime/readiness identity. The removed release-candidate contour
-mode is not a Task dev contour.
+acceptance.
 
 Await uses `TaskIntegrationService`, `TaskCompositionPlanService` and
 `TaskIntegrationGitService`. It reads the current selected Task set, canonical
@@ -262,22 +369,40 @@ original operation ID. This compatibility read is needed only while a v1
 preparation admitted by an earlier version remains unresolved. See
 [ADR-HUB-530](../decisions/ADR-HUB-530-interrupted-await.md).
 
-The planner baseline/prospective reads, ordered history and selected-content
-proof are preserved. No cross-boundary evidence cache, scan-skipping or broader
-multiple-base/publication policy from canceled work is included.
+The planner computes the baseline and prospective plans from one fresh live Git
+pass per acceptance boundary. After Git evidence it rereads canonical Task rows
+and durable selected composition authority on that invocation. Each boundary
+still checks its original revisions, current Git evidence and existing native
+base, history and content proofs before promotion or final CAS. Ordinary Await
+may reuse the immutable changed-file projection within the same invocation
+after reading the same live Git authorities again. The broader multiple-base and
+publication policy from canceled work remains outside this mechanism. See
+[ADR-HUB-461](../decisions/ADR-HUB-461-fresh-acceptance-plan-pair.md).
+
+For a fresh ordinary Await in one repository, a local main behind the
+publication does not require inspecting the installed runtime. An exact selected
+adoption or a retained partial Git publication for the selected Tasks can still
+require the installed-source proof. The native Git candidate owns the current
+main, selected adoption refs and publication checks at promotion.
+The application checks the current Task plan first. The Git owner reads
+publication once after the mutable adoption and historical checks, using the
+same record for the publish base and metadata. Each effect boundary reads the
+live inputs again.
 
 ## Native content and conflict preservation
 
-Task composition includes only the exact selected results and their supported
-dependency/absorption authority. Foreign/unselected merge sides remain refused.
-Native absorption may retain a two-parent source merge when it is the exact
-returned source Test and its second parent is the published commit captured
-by that original Test. This commit must still be an ancestor of the currently
-verified publication. When the exact handoff binds a preserved
-source HEAD, the same Git owner verifies the selected source on that HEAD's
-first-parent history at Test and combined closure. Late commits remain in
-the source branch and worktree. See ADR-HUB-448 on the published parent of a
-returned Test.
+Task composition includes the exact selected result commits. A source branch
+may contain ordinary merges from one or more Task branches. The final commit
+is the input to both Test and Await. Neither operation requires a separate
+handoff, per-parent approval, return receipt or intermediate Test.
+An ordinary Task merge into dev or PreRelease keeps the destination tree's
+root `CHANGELOG.md`. The selected source commit and its parents stay intact;
+the root changelog contributes no Task content or conflict. Release preparation
+and synchronization from published main keep their existing authority over it.
+See [ADR-HUB-562](../decisions/ADR-HUB-562-release-changelog-ownership.md).
+Existing lifecycle receipts remain available to recover the exact older
+operations they originally recorded. New Task-to-Task merges are normal Git
+history. See [ADR-HUB-573](../decisions/ADR-HUB-573-task-commit-with-merges.md).
 Every actual ordered merge parent, automatic tree, resolution binding and
 selected result is checked. Normal issued resolution continuation stays within
 the original native owner namespace and finite lock ownership; unresolved
@@ -307,7 +432,7 @@ worker or new publication authority. Missing, ambiguous, foreign or tampered
 facts refuse; reads never create a database or settle historical outcomes.
 Legacy database tables, archived artifacts and retained runtime records remain.
 
-A Release Manager may preview and confirm an archive-only Complete for the
+The existing Complete command can preview and confirm an archive-only closure for the
 service card of an explicitly abandoned attempt. The historical owner checks
 the exact original revision, idle FAILED state, immutable generation, actor and
 original selection against the service checklist. The confirmation binds the
@@ -340,3 +465,31 @@ behavior, application import/startup wiring and independent package/maintenance
 checks. No old release full suite or old live release original is run to deliver
 the removal. Exact checks and any unsupported environment checks accompany the
 reviewed Git result. Historical failed/unknown runs keep their attribution.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.
+
+## Retained Task maintenance after main-to-dev compatibility
+
+Exact abandoned FAILED service archive and completed/superseded generation
+retention are historical Task capabilities, not release continuation. Their
+read-only facts live in `task-publication-history.mjs`; Task integration owns
+existing transport/selected retention leases and the Task lifecycle keeps its
+preview/token/CAS and repeated inactivity/custody checks. Missing, active,
+foreign, changed or incomplete historical evidence refuses. No release worker,
+writer or automatic execution is restored. See ADR-HUB-466.

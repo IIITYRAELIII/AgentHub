@@ -7,14 +7,14 @@ export function codexTurnAnswerItems(turn) {
   return items
     .filter((item) => ["agentMessage", "plan"].includes(item?.type) && String(item.text ?? "").trim())
     .filter((item) => !(Array.isArray(item.questions) && item.questions.length))
-    .filter((item) => !["analysis", "commentary", "reasoning"].includes(String(item.phase ?? "").trim()));
+    .filter((item) => !["analysis", "commentary", "reasoning", "partial_answer"].includes(String(item.phase ?? "").trim()));
 }
 
 export function codexTurnAnswer(turn) {
   const finalAnswer = codexExplicitFinalTurnAnswer(turn);
   if (finalAnswer) return finalAnswer;
-  // Commentary already belongs to the turn's activity groups. It cannot also
-  // become the answer body when an observation refreshes the live projection.
+  // Commentary and partial answers already belong to the turn's activity
+  // groups. Keep them out of the single answer body on observation.
   // Unphased legacy messages retain their existing recovery representation.
   return codexTurnAnswerItems(turn)
     .map((item) => String(item.text).trim())

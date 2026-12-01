@@ -48,11 +48,12 @@ export function createDesktopMessageController({
     if (!clientUserMessageId) throw new Error("Сообщение не содержит идентификатор доставки");
     const transport = String(context?.source ?? "desktop-control").trim().toLowerCase()
       || "desktop-control";
-    const preparation = commandTrace?.startBestEffortSpan?.({
+    const traceInput = {
       commandId: clientUserMessageId,
-      stage: "attachment-preparation",
       transport,
-    });
+      metadata: context?.traceWireId ? { wireRequestId: context.traceWireId } : {},
+    };
+    const preparation = commandTrace?.startBestEffortSpan?.({ ...traceInput, stage: "attachment-preparation" });
     let target;
     try {
       target = await resolveTarget(params, context);
@@ -94,7 +95,6 @@ export function createDesktopMessageController({
     }
     const descriptors = attachments.length ? describeAttachments(attachments) : [];
     const messageAttachments = [...descriptors, ...taskReferences];
-    const displayText = String(params.displayText ?? params.text ?? "").trim();
     const responseAnnotations = normalizedResponseAnnotations(params.responseAnnotations, {
       annotationLimit: 20_000,
     });
@@ -109,6 +109,10 @@ export function createDesktopMessageController({
     )) {
       throw new Error("Идентификатор mcp: зарезервирован для подтверждённых межпоточных сообщений");
     }
+    const interstreamBody = params.displayText == null && transport === "mcp" && messageOrigin
+      ? trustedInterstreamMessageDetails(text, { origin: messageOrigin, clientUserMessageId })
+      : null;
+    const displayText = interstreamBody?.text ?? String(params.displayText ?? text).trim();
     const taskReferencedInput = messageWithTaskReferences(text, taskReferences);
     const referencedInput = messageOrigin && !trustedInterstreamMessageDetails(taskReferencedInput, {
       origin: messageOrigin,
@@ -213,6 +217,7 @@ export function createDesktopMessageController({
         clientUserMessageId,
         ...(clientProjectionIntent ? { clientProjectionIntent } : {}),
         displayText,
+        ...(interstreamBody ? { displayTextKind: "interstream-body" } : {}),
         responseAnnotations,
         responseAnnotationRequest,
         attachments: messageAttachments,
@@ -225,6 +230,10 @@ export function createDesktopMessageController({
       const submit = usesDurableIntake
         ? runCoordinator.acceptClientInput.bind(runCoordinator)
         : runCoordinator.submitClientInput.bind(runCoordinator);
+      const submission = commandTrace?.startBestEffortSpan?.({
+        ...traceInput, stage: "message-submit-return", recordStarted: true,
+        metadata: { ...traceInput.metadata, durableIntake: usesDurableIntake },
+      });
       let result;
       try {
         result = await submit({
@@ -234,8 +243,11 @@ export function createDesktopMessageController({
           clientUserMessageId,
           clientProjectionIntent,
           followUpMode,
+          ...(usesDurableIntake ? { messageFingerprint: fingerprint } : {}),
         });
+        submission?.finish({ outcome: "succeeded" });
       } catch (error) {
+        submission?.finish({ outcome: "failed" });
         receipts.updateResult(receiptIdentity, {
           accepted: false,
           pending: false,
@@ -245,7 +257,7 @@ export function createDesktopMessageController({
         await persistReceipts();
         throw error;
       }
-      const { snapshot: _snapshot, ...admissionResult } = result;
+      const { snapshot: _snapshot, queueAdmission, ...admissionResult } = result;
       const storedResult = {
         ...admissionResult,
         streamId: target.streamId,
@@ -257,6 +269,7 @@ export function createDesktopMessageController({
       if (clientProjectionIntent) storedResult.clientProjectionIntent = clientProjectionIntent;
       if (messageAttachments.length) storedResult.attachments = messageAttachments;
       receipts.updateResult(receiptIdentity, storedResult);
+      commandTrace?.recordBestEffort?.({ ...traceInput, stage: "message-receipt-projection", outcome: "succeeded" });
       if (composerTransfer) {
         const consumed = await composerTransfers.consume(composerTransfer, { clientUserMessageId });
         if (!consumed) {
@@ -272,7 +285,7 @@ export function createDesktopMessageController({
         }
       }
       if (!usesDurableIntake) await persistReceipts();
-      return storedResult;
+      return queueAdmission ? { ...storedResult, queueAdmission } : storedResult;
     })();
     inflightReceipts.set(receiptKey, { fingerprint, promise, attachments: [...attachments] });
     try {

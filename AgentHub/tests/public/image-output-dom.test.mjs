@@ -43,6 +43,13 @@ const ONE_PIXEL_PNG = Buffer.from(
   "base64",
 );
 
+async function expectViewerTrace(found) {
+  for (let attempt = 0; attempt < 60 && !found(); attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(found(), "Viewer telemetry did not reach the server");
+}
+
 function contentType(pathname) {
   if (/\.css$/u.test(pathname)) return "text/css; charset=utf-8";
   if (/\.(?:js|mjs)$/u.test(pathname)) return "text/javascript; charset=utf-8";
@@ -55,6 +62,7 @@ async function openProductionAssets(page, {
   waitForClient = true,
   control = null,
   resource = null,
+  traceBatch = null,
 } = {}) {
   await page.route("**/*", async (route) => {
     const requestUrl = new URL(route.request().url());
@@ -89,6 +97,11 @@ async function openProductionAssets(page, {
     }
     if (["/api/control/ack", "/api/command-trace/client-ack"].includes(requestUrl.pathname)) {
       await route.fulfill({ status: 200, contentType: "application/json", body: "{\"ok\":true}" });
+      return;
+    }
+    if (traceBatch && requestUrl.pathname === "/api/command-trace/client-events") {
+      const status = traceBatch(route.request().postDataJSON().events);
+      await route.fulfill({ status, contentType: "application/json", body: "{}" });
       return;
     }
     if (await resource?.(requestUrl, route)) return;
@@ -215,7 +228,10 @@ test("shipped remote viewer opens a production-sized image from its durable reso
   ));
   assert.ok(fullBody.length > 2_784_684);
   const requests = [];
+  const traceEvents = [];
+  let openTraceId;
   let openAttachmentCalls = 0;
+  let rejectedFailureId;
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => { window.__agentHubAttachmentViewerLoadTimeoutMs = 2_000; });
@@ -224,6 +240,7 @@ test("shipped remote viewer opens a production-sized image from its durable reso
       control: async ({ action, params }) => {
         if (action !== "open-attachment") return TEST_SNAPSHOT;
         openAttachmentCalls += 1;
+        openTraceId = params.clientTraceId;
         assert.equal(params.id, "codex-generated-dragon.png");
         return {
           id: params.id,
@@ -231,6 +248,17 @@ test("shipped remote viewer opens a production-sized image from its durable reso
           type: "image/png",
           url: "/api/message-attachment/codex-generated-dragon.png",
         };
+      },
+      traceBatch(events) {
+        const failure = events.find(event => event.metadata?.action === "attachment-viewer-load"
+          && event.outcome === "failed");
+        if (!rejectedFailureId && failure) {
+          assert.ok(failure.traceEventId, "Failed load must have a retained event ID");
+          rejectedFailureId = failure.traceEventId;
+          return 503;
+        }
+        traceEvents.push(...events);
+        return 200;
       },
       resource: async (url, route) => {
         if (url.pathname.endsWith("codex-generated-dragon.png") && url.searchParams.get("preview") === "1") {
@@ -306,6 +334,31 @@ test("shipped remote viewer opens a production-sized image from its durable reso
     assert.equal(result.loadingText, "Загрузка…");
     assert.equal(openAttachmentCalls, 1);
     assert.deepEqual(requests, ["/api/message-attachment/codex-generated-dragon.png"]);
+
+    await expectViewerTrace(() => traceEvents.some(event => event.commandId === openTraceId
+      && event.metadata?.action === "attachment-viewer-paint" && event.outcome === "succeeded"));
+    const clickEvents = traceEvents.filter(event => event.stage === "ui-interaction"
+      && event.metadata?.trigger === "click");
+    assert.deepEqual(clickEvents.map(event => event.commandId), [openTraceId]);
+    const viewerEvents = traceEvents.filter(event => event.commandId === openTraceId
+      && event.outcome === "succeeded");
+    for (const action of ["open-attachment", "attachment-viewer-load", "attachment-viewer-paint"]) {
+      assert.equal(viewerEvents.filter(event => event.metadata?.action === action).length, 1);
+    }
+    assert.ok(viewerEvents.find(event => event.metadata?.action === "attachment-viewer-source")
+      .monotonicDurationMs >= 100);
+
+    await page.evaluate(() => window.AgentHub.openAttachmentViewer({ dataUrl: "/missing.png" }));
+    await expectViewerTrace(() => traceEvents.some(event => event.metadata?.action === "attachment-viewer-load"
+      && event.outcome === "failed"));
+    const failure = traceEvents.find(event => event.metadata?.action === "attachment-viewer-load"
+      && event.outcome === "failed");
+    assert.equal(failure.traceEventId, rejectedFailureId);
+    assert.equal(failure.metadata.failureKind, "error");
+    assert.notEqual(failure.commandId, openTraceId);
+    assert.equal(traceEvents.some(event => event.commandId === failure.commandId
+      && event.stage === "ui-interaction" && event.metadata?.trigger === "click"), false);
+    assert.doesNotMatch(JSON.stringify(failure), /missing\.png|data:image/u);
   } finally {
     await browser.close();
   }
@@ -354,8 +407,11 @@ test("shipped Telegram viewer opens a user-upload through the production publish
     ? await chromium.launch({ channel: "msedge", headless: true })
     : await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage();
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     const browserErrors = [];
+    const traceEvents = [];
+    let openedTraceId;
+    let nextTraceId;
     page.on("pageerror", (error) => browserErrors.push(error.message));
     await page.addInitScript(() => {
       window.__agentHubAttachmentViewerLoadTimeoutMs = 2_000;
@@ -387,6 +443,7 @@ test("shipped Telegram viewer opens a user-upload through the production publish
         control: async ({ action, params }) => {
           if (action !== "open-attachment") return TEST_SNAPSHOT;
           if (params.id === "missing-telegram.png") {
+            nextTraceId = params.clientTraceId;
             return {
               id: missingViewId,
               name: "Недоступное изображение",
@@ -395,10 +452,15 @@ test("shipped Telegram viewer opens a user-upload through the production publish
             };
           }
           assert.equal(params.id, attachmentId);
+          openedTraceId ??= params.clientTraceId;
           publishedAccess = await service.open(params, { source: "telegram-mini-app" });
           assert.equal(publishedAccess.url, undefined);
           assert.equal(publishedAccess.name, "image.png");
           return publishedAccess;
+        },
+        traceBatch(events) {
+          traceEvents.push(...events);
+          return 200;
         },
         resource: async (url, route) => {
           if (url.pathname !== "/api/attachment/view") return false;
@@ -461,6 +523,7 @@ test("shipped Telegram viewer opens a user-upload through the production publish
       }]);
     });
 
+    await page.locator("[data-mobile-stream-switch]").click();
     await page.locator('[data-mobile-stream-id="stream-1"]').first().click();
     await page.locator('.msg-user[data-turn-id="turn-telegram-image"] .attachment-image')
       .first()
@@ -484,6 +547,19 @@ test("shipped Telegram viewer opens a user-upload through the production publish
     assert.deepEqual(publishedBody, fullBody);
     assert.equal(viewRequests, 1);
     assert.equal(authorization, "tma query_id=test&auth_date=1&hash=test");
+    await expectViewerTrace(() => traceEvents.some(event => event.commandId === openedTraceId
+      && event.metadata?.action === "attachment-viewer-paint" && event.outcome === "succeeded"));
+    const clickIds = traceEvents.filter(event => event.stage === "ui-interaction"
+      && event.metadata?.trigger === "click").map(event => event.commandId);
+    assert.equal(clickIds.length, 3, "Switcher, Stream selection, and attachment clicks are captured");
+    assert.equal(new Set(clickIds).size, 3);
+    assert.equal(clickIds.at(-1), openedTraceId);
+    const tracedActions = traceEvents.filter(event => event.commandId === openedTraceId
+      && event.outcome === "succeeded").map(event => event.metadata?.action);
+    for (const action of ["attachment-viewer-headers", "attachment-viewer-body", "attachment-viewer-source"]) {
+      assert.equal(tracedActions.filter(value => value === action).length, 1);
+    }
+    assert.doesNotMatch(JSON.stringify(traceEvents), /query_id=test|hash=test|blob:https/u);
 
     await page.locator("[data-attachment-viewer-next]").click();
     await page.waitForFunction(() => window.__viewerObjectUrls.revoked === 1);
@@ -493,6 +569,11 @@ test("shipped Telegram viewer opens a user-upload through the production publish
     });
     assert.equal(viewRequests, 2);
     assert.equal(pushes, 1);
+    await expectViewerTrace(() => traceEvents.some(event => event.commandId === nextTraceId
+      && event.metadata?.action === "attachment-viewer-load" && event.outcome === "failed"));
+    const nextClick = traceEvents.filter(event => event.stage === "ui-interaction"
+      && event.metadata?.trigger === "click" && !clickIds.includes(event.commandId));
+    assert.deepEqual(nextClick.map(event => event.commandId), [nextTraceId]);
 
     await page.locator("[data-attachment-viewer-previous]").click();
     await page.waitForFunction(() => {
@@ -569,7 +650,7 @@ test("a delayed Telegram open cannot displace the current viewer generation", as
     ? await chromium.launch({ channel: "msedge", headless: true })
     : await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage();
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.addInitScript(() => {
       window.__agentHubAttachmentViewerLoadTimeoutMs = 2_000;
       window.Telegram = {
@@ -657,10 +738,11 @@ test("a delayed Telegram open cannot displace the current viewer generation", as
         })),
       }]);
     });
+    await page.locator("[data-mobile-stream-switch]").click();
     await page.locator('[data-mobile-stream-id="stream-1"]').first().click();
     const images = page.locator('.msg-agent[data-turn-id="turn-telegram-race"] .attachment-image');
     const aControlResponse = page.waitForResponse((response) => {
-      if (!response.url().endsWith("/api/control")) return false;
+      if (new URL(response.url()).pathname !== "/api/control") return false;
       const request = response.request();
       if (request.method() !== "POST") return false;
       try {
@@ -741,7 +823,7 @@ test("Telegram fetch and image settlement share the viewer absolute deadline", a
     ? await chromium.launch({ channel: "msedge", headless: true })
     : await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage();
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.addInitScript(() => {
       window.__agentHubAttachmentViewerLoadTimeoutMs = 300;
       window.Telegram = {
@@ -825,6 +907,7 @@ test("Telegram fetch and image settlement share the viewer absolute deadline", a
         }],
       }]);
     });
+    await page.locator("[data-mobile-stream-switch]").click();
     await page.locator('[data-mobile-stream-id="stream-1"]').first().click();
     await page.locator('.msg-agent[data-turn-id="turn-telegram-deadline"] .attachment-image').click();
     const openedAuthority = await page.evaluate(() => window.AgentHub.attachmentViewerLoadAuthority());

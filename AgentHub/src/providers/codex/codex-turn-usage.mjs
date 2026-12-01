@@ -1,4 +1,3 @@
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { createReadStream } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -153,7 +152,6 @@ export async function readCodexRolloutSession(transcriptPath, {
   maxLineBytes = DEFAULT_ROLLOUT_SESSION_LINE_BYTES,
   maxDurationMs = DEFAULT_ROLLOUT_SESSION_SCAN_MS,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexRolloutSession");
   const byteLimit = Math.max(1, Number(maxBytes) || DEFAULT_ROLLOUT_SESSION_SCAN_BYTES);
   const lineLimit = Math.max(1, Number(maxLines) || DEFAULT_ROLLOUT_SESSION_SCAN_LINES);
   const lineByteLimit = Math.max(1, Number(maxLineBytes) || DEFAULT_ROLLOUT_SESSION_LINE_BYTES);
@@ -829,12 +827,13 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const DEFAULT_ROLLOUT_TAIL_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TERMINAL_TAIL_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TURN_START_SEARCH_BYTES = 1024 * 1024;
+const TURN_START_MARKER = Buffer.from("task_started");
+const JSON_UNICODE_ESCAPE = Buffer.from("\\u");
 
 export async function readCodexRolloutTail(transcriptPath, {
   openImpl = open,
   maxBytes = DEFAULT_ROLLOUT_TAIL_BYTES,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexRolloutTail");
   const handle = await openImpl(transcriptPath, "r");
   try {
     const info = await handle.stat();
@@ -857,7 +856,6 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
   openImpl = open,
   chunkBytes = DEFAULT_TURN_START_SEARCH_BYTES,
 } = {}) {
-  assertCodexRolloutReadAllowed("findCodexTurnStartOffsetFromTail");
   const requestedTurnId = String(turnId ?? "").trim();
   if (!requestedTurnId) throw new Error("Codex turn id is required");
   const handle = await openImpl(transcriptPath, "r");
@@ -865,7 +863,8 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
     const info = await handle.stat();
     const requestedChunkBytes = Math.max(1, Number(chunkBytes) || DEFAULT_TURN_START_SEARCH_BYTES);
     let cursor = info.size;
-    let rightPartial = Buffer.alloc(0);
+    const rightParts = [];
+    let rightBytes = 0;
 
     while (cursor > 0) {
       const start = Math.max(0, cursor - requestedChunkBytes);
@@ -882,37 +881,57 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
         bytesRead += current.bytesRead;
       }
       const chunk = buffer.subarray(0, bytesRead);
-      const combined = rightPartial.length ? Buffer.concat([chunk, rightPartial]) : chunk;
-      const firstNewline = combined.indexOf(0x0a);
-      const completeStart = start > 0 ? firstNewline + 1 : 0;
-
-      if (start === 0 || firstNewline >= 0) {
-        let lineEnd = combined.length;
-        while (lineEnd > completeStart) {
-          const newline = combined.lastIndexOf(0x0a, lineEnd - 1);
-          const lineStart = Math.max(completeStart, newline + 1);
-          const line = combined.subarray(lineStart, lineEnd).toString("utf8").replace(/\r$/u, "");
-          if (line) {
-            try {
-              const entry = JSON.parse(line);
-              if (entry?.type === "event_msg"
-                && entry.payload?.type === "task_started"
-                && String(entry.payload?.turn_id ?? "").trim() === requestedTurnId) {
-                return start + lineStart;
-              }
-            } catch {
-              // Continue toward the beginning; only complete JSONL records are candidates.
-            }
-          }
-          if (newline < completeStart) break;
-          lineEnd = newline;
+      const firstNewline = chunk.indexOf(0x0a);
+      cursor = start;
+      if (start > 0 && firstNewline < 0) {
+        // A long record can span many chunks. Keep views until the left
+        // boundary is known so each byte is copied at most once.
+        if (chunk.length) {
+          rightParts.push(chunk);
+          rightBytes += chunk.length;
         }
+        continue;
       }
 
-      rightPartial = start > 0 && firstNewline >= 0
-        ? combined.subarray(0, firstNewline)
-        : combined;
-      cursor = start;
+      const completeStart = start > 0 ? firstNewline + 1 : 0;
+      // Skip complete lines with no possible marker. A line crossing the right
+      // boundary still needs inspection because the marker itself can be split.
+      const mayContainStart = chunk.includes(TURN_START_MARKER, completeStart)
+        || chunk.includes(JSON_UNICODE_ESCAPE, completeStart);
+      let lineEnd = chunk.length;
+      while (rightBytes > 0 || (mayContainStart && lineEnd > completeStart)) {
+        const newline = lineEnd > 0 ? chunk.lastIndexOf(0x0a, lineEnd - 1) : -1;
+        const lineStart = Math.max(completeStart, newline + 1);
+        const fragment = chunk.subarray(lineStart, lineEnd);
+        let line = fragment;
+        if (rightBytes) {
+          rightParts.push(fragment);
+          line = Buffer.concat(rightParts.reverse(), fragment.length + rightBytes);
+          rightParts.length = 0;
+          rightBytes = 0;
+        }
+        // An escaped JSON key or value can still contain the lifecycle
+        // marker after decoding, so those records always use JSON.parse.
+        if (line.includes(TURN_START_MARKER) || line.includes(JSON_UNICODE_ESCAPE)) {
+          try {
+            const entry = JSON.parse(line.toString("utf8"));
+            if (entry?.type === "event_msg"
+              && entry.payload?.type === "task_started"
+              && String(entry.payload?.turn_id ?? "").trim() === requestedTurnId) {
+              return start + lineStart;
+            }
+          } catch {
+            // Continue toward the beginning; only complete JSONL records are candidates.
+          }
+        }
+        if (newline < completeStart) break;
+        lineEnd = newline;
+      }
+
+      if (start > 0 && firstNewline > 0) {
+        rightParts.push(chunk.subarray(0, firstNewline));
+        rightBytes = firstNewline;
+      }
     }
     return 0;
   } finally {
@@ -940,7 +959,6 @@ export async function readCodexRecentTerminalTurns(transcriptPath, {
   readTailImpl = readCodexRolloutTail,
   maxBytes = DEFAULT_TERMINAL_TAIL_BYTES,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexRecentTerminalTurns");
   return codexRecentTerminalTurnsFromJsonl(
     await readTailImpl(transcriptPath, { maxBytes }),
   );
@@ -951,13 +969,10 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
   let pendingLength = 0;
   let bytesRead = 0;
 
-  const acceptLine = (parts, length) => {
-    if (!length) return;
-    const buffer = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
-    const line = buffer.toString("utf8").replace(/\r$/u, "");
-    if (!line) return;
+  const acceptLine = (buffer, start, end) => {
+    if (end === start || (end === start + 1 && buffer[start] === 0x0d)) return;
     try {
-      acceptEntry(JSON.parse(line));
+      acceptEntry(JSON.parse(buffer.toString("utf8", start, end)));
     } catch {
       // Ignore one malformed complete line without losing later JSONL records.
     }
@@ -970,15 +985,14 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
     let start = 0;
     let newline = buffer.indexOf(0x0a, start);
     while (newline >= 0) {
-      const part = buffer.subarray(start, newline);
       if (pendingLength) {
-        pendingParts.push(part);
-        pendingLength += part.length;
-        acceptLine(pendingParts, pendingLength);
+        pendingParts.push(buffer.subarray(start, newline));
+        pendingLength += newline - start;
+        acceptLine(Buffer.concat(pendingParts, pendingLength), 0, pendingLength);
         pendingParts = [];
         pendingLength = 0;
       } else {
-        acceptLine([part], part.length);
+        acceptLine(buffer, start, newline);
       }
       start = newline + 1;
       newline = buffer.indexOf(0x0a, start);
@@ -1006,7 +1020,6 @@ export async function scanCodexTerminalEventsFromOffset(transcriptPath, {
   initialActiveTurns = [],
   createReadStreamImpl = createReadStream,
 } = {}) {
-  assertCodexRolloutReadAllowed("scanCodexTerminalEventsFromOffset");
   const terminals = new Map();
   const activeTurns = new Map((initialActiveTurns ?? []).flatMap((turn) => {
     const turnId = String(turn?.turnId ?? "").trim();
@@ -1089,7 +1102,6 @@ export async function scanCodexTerminalEventsFromOffset(transcriptPath, {
 export async function scanCodexTurnJsonl(transcriptPath, turnId, {
   createReadStreamImpl = createReadStream,
 } = {}) {
-  assertCodexRolloutReadAllowed("scanCodexTurnJsonl");
   const accumulator = createTurnAccumulator(turnId);
   const input = createReadStreamImpl(transcriptPath, { encoding: "utf8" });
   const lines = createInterface({ input, crlfDelay: Infinity });
@@ -1223,7 +1235,6 @@ export async function scanCodexHistoricalRollout(transcriptPath, {
   resumeState = null,
   createReadStreamImpl = createReadStream,
 } = {}) {
-  assertCodexRolloutReadAllowed("scanCodexHistoricalRollout");
   const restoredTurns = (resumeState?.turns ?? [])
     .map(restoreHistoricalTurn)
     .filter(Boolean);
@@ -1527,7 +1538,6 @@ export async function readCodexSubagentSpawn(transcriptPath, childThreadId, {
   readTailImpl = readCodexRolloutTail,
   maxBytes = DEFAULT_ROLLOUT_TAIL_BYTES,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexSubagentSpawn");
   return codexSubagentSpawnFromJsonl(
     await readTailImpl(transcriptPath, { maxBytes }),
     childThreadId,
@@ -1536,14 +1546,17 @@ export async function readCodexSubagentSpawn(transcriptPath, childThreadId, {
 
 export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
   createReadStreamImpl = createReadStream,
+  threadId = "",
+  recoverUsageIds = [],
   signal,
 } = {}) {
-  assertCodexRolloutReadAllowed("scanCodexTurnPricingMetadata");
   const requested = new Set(
     [...(turnIds ?? [])].map((value) => String(value ?? "").trim()).filter(Boolean),
   );
   const result = new Map();
   if (!requested.size) return result;
+  const recover = new Set(recoverUsageIds);
+  const exactUsage = new Map();
   let latestModel = "";
   let latestServiceTier = "default";
   signal?.throwIfAborted();
@@ -1554,11 +1567,31 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
     for await (const line of lines) {
       signal?.throwIfAborted();
       if (++processedLines % 256 === 0) await setImmediate(undefined, { signal });
-      if (!line) continue;
+      // Chat bodies and tool outputs can dwarf the pricing records in a rollout.
+      if (!line || (recover.size && !line.includes('"token_usage_record"')
+        && !line.includes('"turn_context"') && !line.includes('"thread_settings_applied"')
+        && !line.includes('"task_started"'))) continue;
       let entry;
       try {
         entry = JSON.parse(line);
       } catch {
+        continue;
+      }
+      if (recover.size && entry?.type === "token_usage_record" && entry.payload?.thread_id === threadId) {
+        const id = entry.payload.turn_id;
+        const metadata = entry.payload.internal_chat_message_metadata_passthrough;
+        if ((metadata?.turn_id !== undefined && metadata.turn_id !== id)
+          || (metadata?.thread_id !== undefined && metadata.thread_id !== threadId)) continue;
+        if (recover.has(id)) {
+          const values = entry.payload.turn_token_usage;
+          const fields = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"];
+          if (fields.every(field => Number.isSafeInteger(values?.[field]) && values[field] >= 0)
+            && (values.cache_write_input_tokens === undefined || (Number.isSafeInteger(values.cache_write_input_tokens) && values.cache_write_input_tokens >= 0))) {
+            exactUsage.set(id, normalizedRolloutUsage(values));
+          } else {
+            exactUsage.delete(id);
+          }
+        }
         continue;
       }
       if (entry?.type === "event_msg" && entry.payload?.type === "thread_settings_applied") {
@@ -1576,7 +1609,7 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
             serviceTier: latestServiceTier,
           });
         }
-        if (result.size === requested.size) break;
+        if (!recover.size && result.size === requested.size) break;
         continue;
       }
       if (entry?.type !== "turn_context") continue;
@@ -1588,11 +1621,12 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
           entry.payload?.service_tier ?? latestServiceTier,
         ).trim() || "default",
       });
-      if (result.size === requested.size) break;
+      if (!recover.size && result.size === requested.size) break;
     }
   } finally {
     lines.close();
   }
+  for (const [id, usage] of exactUsage) result.set(id, { ...result.get(id), exactUsage: usage });
   return result;
 }
 
@@ -1629,7 +1663,6 @@ export async function discoverCodexRollouts({
   sessionCache = readSession === readCodexRolloutSession ? rolloutSessionCache : null,
   sessionCacheLimit = DEFAULT_ROLLOUT_SESSION_CACHE_LIMIT,
 } = {}) {
-  assertCodexRolloutReadAllowed("discoverCodexRollouts");
   const files = [];
   const visit = async (directory) => {
     let entries;
@@ -1668,7 +1701,6 @@ export async function discoverCodexRollouts({
 }
 
 export async function discoverCodexSubagentRollouts(options = {}) {
-  assertCodexRolloutReadAllowed("discoverCodexSubagentRollouts");
   return (await discoverCodexRollouts(options))
     .filter((session) => session.parentThreadId);
 }
@@ -1686,7 +1718,6 @@ export async function findCodexRolloutPath(threadId, startedAt, {
   codexHome = process.env.CODEX_HOME || path.join(homedir(), ".codex"),
   readdirImpl = readdir,
 } = {}) {
-  assertCodexRolloutReadAllowed("findCodexRolloutPath");
   const normalizedThreadId = String(threadId ?? "").trim();
   const timestamp = Date.parse(String(startedAt ?? ""));
   if (!normalizedThreadId) return "";
@@ -1748,7 +1779,6 @@ export async function scanCodexTurnJsonlIncrementally(transcriptPath, turnId, {
   retryDelayMs = 40,
   signal,
 } = {}) {
-  assertCodexRolloutReadAllowed("scanCodexTurnJsonlIncrementally");
   signal?.throwIfAborted();
   const accumulator = createTurnAccumulator(turnId);
   let position;
@@ -1790,7 +1820,6 @@ export async function readCodexTurnUsage(transcriptPath, turnId, {
   retryDelayMs = 40,
   signal,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexTurnUsage");
   if (!readFileImpl && !readTailImpl && !scanImpl) {
     return scanIncrementalImpl(transcriptPath, turnId, { attempts, retryDelayMs, ...(signal ? { signal } : {}) });
   }

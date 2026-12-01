@@ -1,4 +1,4 @@
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import { TelegramForwardBundleController } from "../interfaces/telegram/telegram-forward-bundle.mjs";
 import { TelegramMessageController } from "../interfaces/telegram/telegram-message-controller.mjs";
 import { TelegramCallbackController } from "../interfaces/telegram/telegram-callback-controller.mjs";
@@ -102,7 +102,7 @@ export function createTelegramControllerComposition({
   performRestart,
   taskBoard,
 }) {
-  const removeRuntimeFile = createRuntimeFileRemoval(config);
+  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   const interactiveJobService = new InteractiveJobService({
     queue: interactiveJobs,
     stopping: isStopping,

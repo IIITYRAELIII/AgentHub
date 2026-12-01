@@ -129,7 +129,10 @@ export class DeferredInputService {
       ...(messageOrigin ? { messageOrigin } : {}),
       createdAt,
     };
-    const usesDurableIntake = (["message-intake", "message-steer"].includes(conflictKind)
+    const fingerprint = String(messageFingerprint ?? "").trim();
+    const addressedClientQueue = destination === "queued"
+      && Boolean(normalizedClientUserMessageId && fingerprint);
+    const usesDurableIntake = (addressedClientQueue || ["message-intake", "message-steer"].includes(conflictKind)
       || (conflictKind === "runtime-restart" && Boolean(normalizedClientUserMessageId)))
       && typeof d.persistIntake === "function";
     if (usesDurableIntake) {
@@ -140,7 +143,6 @@ export class DeferredInputService {
         transport: String(target.clientSource ?? "desktop-control").trim().toLowerCase() || "desktop-control",
         metadata: { destination, itemId: item.id },
       });
-      const fingerprint = String(messageFingerprint ?? "").trim();
       const fallbackReceipt = fingerprint ? {
         provider: item.provider,
         threadId: item.threadId,

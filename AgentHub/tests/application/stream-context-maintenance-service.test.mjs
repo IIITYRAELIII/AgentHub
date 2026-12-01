@@ -157,6 +157,16 @@ function fixture({
   return { clientSelections, deferredInputs, events, registry, service, source, tracker };
 }
 
+test("a newer context reading below threshold skips the post-turn rollout check", async t => {
+  const state = fixture();
+  t.after(() => state.tracker.dispose());
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  state.service.latestContextUsage = () => ({ usedTokens: 74, modelContextWindow: 100 });
+  assert.deepEqual(await state.service.maintainAfterTurn(state.source), { compacted: false, beforePercent: 74 });
+  assert.equal(state.registry.isActive(state.source), false);
+  assert.equal(state.events.some(([event]) => ["turn-idle", "compact"].includes(event)), false);
+});
+
 test("provider-internal compaction is active without becoming a Hub-owned reservation", () => {
   const { service, source } = fixture({ externalCompacting: true });
   assert.equal(service.isActive(source), true);
@@ -312,6 +322,14 @@ test("provider start owns maintenance before awaiting acceptance and cannot be c
 test("provider compaction failure releases its reservation and wakes the original input", async () => {
   const state = fixture();
   state.service.logger = { error() {} };
+  state.source.clientUserMessageId = "original-command";
+  const stages = [];
+  state.service.commandTrace = {
+    measureBestEffort: (input, operation) => {
+      stages.push([input.commandId, input.stage]);
+      return operation();
+    },
+  };
   state.service.provider.compactions.waitForSettlement = async () => ({ status: "failed" });
   state.deferredInputs.put({ id: "queued-failure", streamId: state.source.streamId,
     provider: state.source.provider, threadId: state.source.threadId, prompt: "next" }, "queued");
@@ -320,6 +338,11 @@ test("provider compaction failure releases its reservation and wakes the origina
   assert.equal(result.compacted, false);
   assert.equal(state.registry.isActive(state.source), false);
   assert.deepEqual(state.events.filter(([name]) => name === "wake"), [["wake", "queued-failure"]]);
+  assert.deepEqual(stages, [
+    ["original-command", "context-compaction-idle-wait"],
+    ["original-command", "context-compaction-start-request"],
+    ["original-command", "context-compaction-settlement-wait"],
+  ]);
   assert.equal(state.events.some(([name]) => name === "rotate"), false);
 });
 

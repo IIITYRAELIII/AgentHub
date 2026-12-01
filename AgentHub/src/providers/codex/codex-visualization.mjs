@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { codexVisualizationIdentity, codexVisualizationThreadId } from "../../domain/codex-visualization-reference.mjs";
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
 
 const MAX_HTML_BYTES = 1_000_000;
@@ -210,7 +209,6 @@ export async function readCodexVisualization(rolloutPath, options) {
   const identity = codexVisualizationIdentity(options);
   if (!rolloutPath || !identity || !options.attachmentDirectory) return null;
   try {
-    assertCodexRolloutReadAllowed("readCodexVisualization");
     const artifact = await findTurnArtifact(rolloutPath, options, identity);
     return artifact ? await readArtifact(artifact, options.attachmentDirectory, identity.threadId) : null;
   } catch {

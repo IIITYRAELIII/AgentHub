@@ -146,6 +146,15 @@ still a verifier for guessing it, so hashing is not a sanitizer here.
 
 Re-observing an unchanged fact is idempotent. Merge of two records with one id
 keeps the earlier `observedAt` and never widens attribution.
+A Codex completion with no verified finish time remains in the local ledger.
+Its accounted usage is shown separately in all-time usage as undated and does
+not enter a dated bucket, duration or the dated sync format. Addressable finish
+time repair keeps the turn and fact identity and preserves observed usage and
+account fields. When a later verified finish replaces the prior finish for
+that exact turn, the independently verified HUB-417 start still applies if the
+effective finish is at or after that start. The original start proof remains
+intact.
+
 Terminal projection recovery may recreate a missing deterministic `turn` fact
 from the exact durable journal record under the configured local device and
 runtime-home identities. It does not copy account fields into that fact and
@@ -405,6 +414,19 @@ an unbounded retention backlog. Bounded content-free backup, commit and prune
 timings and failure kinds go to the existing command trace worker; they carry
 no journal records or account secrets.
 
+An explicit addressed legacy rollback-loss disposition is a separate operator
+action (ADR-HUB-421). It names every old snapshot and three retained, readable
+SQLite anchors; it never infers supersession from age, filenames or a larger
+live journal revision. The existing backup owner records the genuine decision
+and per-file intent on the existing maintenance originals. It does not invent
+historical migration receipts, run backfill, change the automatic keep-three
+policy, or start from scheduled sync. A selected snapshot that acquires a
+canonical backup receipt is refused by this legacy-only path. A lost destructive reply remains unknown
+on the same original and stops the selected sequence. Native deletion pins all
+retained anchor hashes and verified ancestor/file handles until the exact target
+handle is deleted. Snapshot integrity/ledger-schema readability does not certify
+a production rollback or inclusion of current live data.
+
 Scheduled sync reports paired started/terminal child measurements for config,
 state, worker snapshot, push, push cursor, pull, import/projection, summary,
 reconcile and pull cursor under one original sync operation identity. Concurrent
@@ -447,3 +469,9 @@ before cutover; unrelated native sources are not runtime assets.
   cursor is not advanced for that migration attempt, so updating the sync server
   later causes the next sync to resend history again instead of leaving it
   stranded behind an old cursor.
+- After a full-history push returns HTTP 404, the next scheduled attempt for
+  that endpoint checks the same signed push route with an empty event list
+  before materializing the history again. The check publishes no facts and
+  cannot advance any cursor or resend marker. Once that route acknowledges
+  the check, the ordinary full-history push uses the unchanged cursor rules.
+  The route check and any HTTP failure status use the existing sync trace ID.

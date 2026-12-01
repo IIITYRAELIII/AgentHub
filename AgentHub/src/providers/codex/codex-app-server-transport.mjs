@@ -1,4 +1,4 @@
-import { createInterface } from "node:readline";
+import { createCodexAppServerOutput } from "./codex-app-server-output.mjs";
 
 const DEFAULT_RPC_TIMEOUT_MS = 60_000;
 const DEFAULT_THREAD_READ_CACHE_MS = 250;
@@ -131,6 +131,8 @@ function coalesceHydrationMessages(messages) {
 }
 
 export class CodexAppServerTransport {
+  #childRetirement = null;
+
   constructor({
     spawnProcess,
     stopProcessTree,
@@ -148,7 +150,7 @@ export class CodexAppServerTransport {
     maxCriticalRequests = DEFAULT_MAX_CRITICAL_REQUESTS,
     maxThreadResumeRequests = DEFAULT_MAX_THREAD_RESUME_REQUESTS,
     threadResumeTimeoutMs = Math.min(DEFAULT_THREAD_RESUME_TIMEOUT_MS, rpcTimeoutMs),
-    createInterfaceImpl = createInterface,
+    createInterfaceImpl = null,
   }) {
     if (typeof spawnProcess !== "function") throw new TypeError("spawnProcess is required");
     this.spawnProcess = spawnProcess;
@@ -177,6 +179,8 @@ export class CodexAppServerTransport {
     this.child = null;
     this.startPromise = null;
     this.lines = null;
+    this.endingChild = null;
+    this.stopOperation = null;
     this.requestSequence = 1;
     this.pending = new Map();
     this.requestQueues = Object.fromEntries(REQUEST_PRIORITIES.map((priority) => [priority, []]));
@@ -219,7 +223,7 @@ export class CodexAppServerTransport {
   }
 
   async start() {
-    if (this.child) return this.child;
+    if (this.child && this.child !== this.endingChild) return this.child;
     if (this.startPromise) return this.startPromise;
     this.startPromise = this.#start();
     try {
@@ -230,6 +234,8 @@ export class CodexAppServerTransport {
   }
 
   async #start() {
+    const retirement = this.#childRetirement;
+    if (retirement) await retirement.promise;
     let child;
     try {
       child = await this.spawnProcess(["app-server", "--stdio"]);
@@ -249,24 +255,96 @@ export class CodexAppServerTransport {
     this.generation += 1;
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (data) => this.onStderr(String(data).trimEnd()));
-    child.on("error", (error) => void this.#handleExit(child, null, null, error));
-    child.stdin.on("error", (error) => void this.#handleExit(child, null, null, error));
-    child.on("exit", (code, signal) => void this.#handleExit(child, code, signal));
-
-    this.lines = this.createInterfaceImpl({ input: child.stdout });
-    this.lines.on("line", (line) => this.#handleLine(line));
+    const reportExit = (code, signal, error) => {
+      if (this.stopOperation?.child !== child) void this.#handleExit(child, code, signal, error);
+    };
+    child.on("error", (error) => reportExit(null, null, error));
+    child.stdin.on("error", (error) => reportExit(null, null, error));
+    if (this.createInterfaceImpl) {
+      // Explicit synchronous reader injection for scheduler tests.
+      child.on("exit", reportExit);
+      this.lines = this.createInterfaceImpl({ input: child.stdout });
+      this.lines.on("line", (line) => {
+        if (this.child !== child) return;
+        const wireBytes = Buffer.byteLength(line, "utf8");
+        let message;
+        try { message = JSON.parse(line); } catch { /* Handled by the normal invalid-frame path. */ }
+        this.#handleFrame({ message, wireBytes });
+      });
+    } else {
+      let processClosed = false;
+      let outputEnded = false;
+      let exitCode = null;
+      let exitSignal = null;
+      const finish = () => {
+        if (!processClosed || !outputEnded) return;
+        // Deliver the already framed notifications before reporting the exit.
+        setImmediate(() => reportExit(exitCode, exitSignal));
+      };
+      child.on("exit", () => {
+        if (this.child === child) this.#beginChildRetirement(child);
+      });
+      child.on("close", (code, signal) => {
+        if (this.child !== child) return;
+        this.#beginChildRetirement(child);
+        processClosed = true;
+        exitCode = code;
+        exitSignal = signal;
+        this.lines?.end?.();
+        finish();
+      });
+      try {
+        this.lines = createCodexAppServerOutput(child.stdout, {
+          onFrame: (frame, deliveryMs) => {
+            if (this.child === child) this.#handleFrame(frame, deliveryMs);
+          },
+          onEnd: () => {
+            outputEnded = true;
+            finish();
+          },
+          onFailure: (error) => void this.#stopChild(child, "output-failure", error),
+        });
+      } catch (error) {
+        await this.#stopChild(child, "output-failure", error);
+        throw error;
+      }
+    }
     return child;
   }
 
-  async stop() {
+  stop() {
     const child = this.child;
-    if (!child) return;
-    if (!child.pid || typeof this.stopProcessTree !== "function") {
-      child.kill();
-    } else {
-      await this.stopProcessTree(child.pid).catch(() => child.kill());
-    }
-    await this.#handleExit(child, null, "owner-stop", new Error("stopped by Hub owner"));
+    if (child) return this.#stopChild(child, "owner-stop", new Error("stopped by Hub owner"));
+    return this.#childRetirement?.promise ?? Promise.resolve();
+  }
+
+  #beginChildRetirement(child) {
+    this.endingChild = child;
+    return this.#childRetirement ??= Promise.withResolvers();
+  }
+
+  #stopChild(child, signal, cause) {
+    if (this.child !== child) return Promise.resolve();
+    if (this.stopOperation?.child === child) return this.stopOperation.promise;
+    this.#beginChildRetirement(child);
+    const stopping = async () => {
+      const outputClosed = this.lines?.close?.();
+      try {
+        if (!child.pid || typeof this.stopProcessTree !== "function") {
+          child.kill();
+        } else {
+          try { await this.stopProcessTree(child.pid); } catch { child.kill(); }
+        }
+      } finally {
+        await this.#handleExit(child, null, signal, cause, outputClosed);
+      }
+    };
+    const operation = { child, promise: null };
+    operation.promise = Promise.resolve().then(stopping).finally(() => {
+      if (this.stopOperation === operation) this.stopOperation = null;
+    });
+    this.stopOperation = operation;
+    return operation.promise;
   }
 
   request(method, params = {}, options = {}) {
@@ -274,7 +352,12 @@ export class CodexAppServerTransport {
   }
 
   #request(method, params, { timeoutMs = null, priority = null } = {}, wireObservation = null) {
-    if (!this.child) return Promise.reject(new Error("Codex App Server is not running"));
+    if (!this.child || this.child === this.endingChild) {
+      const error = new Error("Codex App Server is not running");
+      error.deliveryOutcome = "not-sent";
+      error.uncertain = false;
+      return Promise.reject(error);
+    }
     const id = this.requestSequence++;
     const normalizedPriority = requestPriority(method, priority);
     return new Promise((resolve, reject) => {
@@ -290,6 +373,7 @@ export class CodexAppServerTransport {
         resolve,
         reject,
         timer: null,
+        queuedAt: performance.now(),
         wireObservation,
       };
       request.timer = setTimeout(() => this.#expireRequest(request), request.timeoutMs);
@@ -336,7 +420,7 @@ export class CodexAppServerTransport {
   }
 
   #drainRequestQueue() {
-    if (!this.child) return;
+    if (!this.child || this.child === this.endingChild) return;
     while (true) {
       const request = this.#nextQueuedRequest();
       if (!request) return;
@@ -387,9 +471,13 @@ export class CodexAppServerTransport {
   #dispatchRequest(request) {
     this.pending.set(request.id, request);
     this.activeRequests[request.priority] += 1;
+    request.sentAt = performance.now();
+    const metadataResume = request.method === "thread/resume" && request.params?.excludeTurns === true;
     try {
+      if (metadataResume) this.lines?.recordMetadataResume?.(request.id);
       this.#write({ method: request.method, id: request.id, params: request.params });
     } catch (error) {
+      if (metadataResume) this.lines?.forgetMetadataResume?.(request.id);
       this.pending.delete(request.id);
       this.#releaseRequest(request);
       error.deliveryOutcome = "not-sent";
@@ -431,7 +519,11 @@ export class CodexAppServerTransport {
 
   respond(id, result, { expectedGeneration = null } = {}) {
     const child = this.child;
-    if (!child) return Promise.reject(new Error("Codex App Server is not running"));
+    if (!child || child === this.endingChild) {
+      const error = new Error("Codex App Server is not running");
+      error.deliveryOutcome = "not-sent";
+      return Promise.reject(error);
+    }
     if (Number.isSafeInteger(expectedGeneration) && expectedGeneration !== this.generation) {
       const error = new Error(
         `Codex App Server generation changed (expected=${expectedGeneration}, current=${this.generation})`,
@@ -628,6 +720,7 @@ export class CodexAppServerTransport {
     if (this.threadHydrations.has(threadId)) {
       throw new Error(`Codex thread ${threadId} is already being hydrated`);
     }
+    const child = this.child;
     const hydration = { messages: [], wireBytes: 0 };
     this.threadHydrations.set(threadId, hydration);
     try {
@@ -638,10 +731,12 @@ export class CodexAppServerTransport {
       if (this.threadHydrations.get(threadId) === hydration) this.threadHydrations.delete(threadId);
       const stats = this.memoryDiagnostics.hydration;
       try {
-        const replay = coalesceHydrationMessages(hydration.messages);
-        stats.replayedMessages += replay.length;
-        stats.coalescedMessages += hydration.messages.length - replay.length;
-        for (const message of replay) this.#dispatchMessage(message);
+        if (this.child === child && this.stopOperation?.child !== child) {
+          const replay = coalesceHydrationMessages(hydration.messages);
+          stats.replayedMessages += replay.length;
+          stats.coalescedMessages += hydration.messages.length - replay.length;
+          for (const message of replay) this.#dispatchMessage(message);
+        }
       } finally {
         stats.currentWireBytes -= hydration.wireBytes;
         stats.currentMessages -= hydration.messages.length;
@@ -650,7 +745,7 @@ export class CodexAppServerTransport {
   }
 
   #write(message) {
-    if (!this.child) throw new Error("Codex App Server is not running");
+    if (!this.child || this.child === this.endingChild) throw new Error("Codex App Server is not running");
     if (typeof this.child.send === "function") {
       this.child.send(message);
       return;
@@ -658,18 +753,12 @@ export class CodexAppServerTransport {
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
-  #handleLine(line) {
-    // Count UTF-8 bytes of the existing line, excluding its framing delimiter;
-    // never serialize or clone a provider payload for diagnostics.
-    const wireBytes = Buffer.byteLength(line, "utf8");
+  #handleFrame({ message, wireBytes, assemblyMs, measureBytesMs, parseMs }, deliveryMs = null) {
     this.memoryDiagnostics.wireBytes += wireBytes;
     this.memoryDiagnostics.wireMessages += 1;
-    let message;
-    try {
-      message = JSON.parse(line);
-    } catch (error) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
       this.memoryDiagnostics.invalidWireBytes += wireBytes;
-      this.onInvalidMessage(error);
+      this.onInvalidMessage(new SyntaxError("Invalid Codex JSON line"));
       return;
     }
     if (message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
@@ -685,6 +774,12 @@ export class CodexAppServerTransport {
         generation: pending?.generation ?? expired?.generation ?? null,
         observedGeneration: this.generation, wireBytes,
         disposition: pending ? (message.error ? "rejected" : "succeeded") : expired ? "late" : "unclassified",
+        ...(deliveryMs === null ? {} : {
+          assemblyMs, measureBytesMs, parseMs, deliveryMs,
+          pendingChunkBytesPeak: this.lines?.peakOutstandingBytes?.(),
+          queueMs: pending ? pending.sentAt - pending.queuedAt : null,
+          responseMs: pending ? performance.now() - pending.sentAt : null,
+        }),
       };
       if (!pending) {
         this.memoryDiagnostics.ignoredResponses += 1;
@@ -732,20 +827,26 @@ export class CodexAppServerTransport {
   #scheduleMessageDrain() {
     if (this.messageDrainScheduled) return;
     this.messageDrainScheduled = true;
+    const child = this.child;
     setImmediate(() => {
+      if (this.child !== child) return;
       this.messageDrainScheduled = false;
+      if (this.stopOperation?.child === child) return;
       const messages = coalesceHydrationMessages(this.messageQueue.splice(0));
       for (const queued of messages) {
         Promise.resolve()
-          .then(() => this.onMessage?.(queued))
+          .then(() => {
+            if (this.child === child && this.stopOperation?.child !== child) return this.onMessage?.(queued);
+          })
           .catch(this.onMessageError);
       }
       if (this.messageQueue.length) this.#scheduleMessageDrain();
     });
   }
 
-  async #handleExit(instance, code, signal, cause = null) {
+  async #handleExit(instance, code, signal, cause = null, outputClosed = null) {
     if (this.child !== instance) return;
+    const retirement = this.#beginChildRetirement(instance);
     const detail = cause?.message ?? `code=${code}, signal=${signal}`;
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
@@ -772,13 +873,26 @@ export class CodexAppServerTransport {
     this.messageQueue.length = 0;
     this.messageDrainScheduled = false;
     this.initialization = null;
-    this.lines?.close?.();
+    const output = this.lines;
     this.lines = null;
+    this.endingChild = null;
     this.child = null;
     try {
-      await this.onExit?.({ code, signal, cause, detail });
-    } catch (error) {
-      this.onMessageError(error);
+      try {
+        await (outputClosed ?? output?.close?.());
+      } catch (error) {
+        this.onMessageError(error);
+      }
+      try {
+        await this.onExit?.({ code, signal, cause, detail });
+      } catch (error) {
+        this.onMessageError(error);
+      }
+    } finally {
+      // The exit owner still sees this generation while the old worker joins
+      // and its exit is reported. Only then may start publish a replacement.
+      this.#childRetirement = null;
+      retirement.resolve();
     }
   }
 }

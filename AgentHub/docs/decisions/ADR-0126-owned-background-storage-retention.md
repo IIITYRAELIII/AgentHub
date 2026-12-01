@@ -16,7 +16,7 @@ ignored WIP without requiring force.
 Schedule versioned storage maintenance from normal installed runtime timers after
 readiness, on every start (including the first explicit start after an update),
 then every six hours. Installation itself does not start/restart the Hub. Dev,
-Test Contour, recording and acceptance-isolation runtimes construct no production
+Acceptance-isolation runtimes construct no production
 cleanup owner. Active user work defers background admission.
 
 Reuse maintenance_operations for bounded cursors and original artifact intents;

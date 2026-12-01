@@ -112,6 +112,84 @@ async function holdTerminalPaint(page) {
   });
 }
 
+test("a continuous active handoff retrieves the previous exact final before last-answer metadata changes", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const { state, diagnostics, advance } = await setup(page);
+    const old = state.snapshot.tasks[0];
+    const running = turnId => ({ ...old, running: true, run: { turnId, executionOwner: "hub",
+      operationKind: "user-turn", projectionState: "active", prompt: turnId + " prompt" } });
+    await advance({ ...state.snapshot, version: "first-active", tasks: [running("first"), state.snapshot.tasks[1]] });
+    await page.getByText("first prompt", { exact: true }).waitFor();
+    state.turns.get("thread-a").push(turn("thread-a", "first", "Final before metadata catches up"));
+    const callsBeforeHandoff = state.calls.length;
+    await advance({ ...state.snapshot, version: "second-active", tasks: [running("second"), state.snapshot.tasks[1]] });
+    await page.getByText("Final before metadata catches up", { exact: true }).waitFor();
+    assert.ok(state.calls.slice(callsBeforeHandoff).some(call =>
+      call.kind === "history" && call.threadId === "thread-a" && call.refreshSource === false));
+    assert.deepEqual(diagnostics, []);
+  } finally { await page.close(); await browser.close(); }
+});
+
+test("a final keeps its snapshot trace when it joins an already queued history refresh", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  const held = Promise.withResolvers();
+  try {
+    const { state, advance } = await setup(page);
+    await page.evaluate(() => {
+      const now = Date.now.bind(Date);
+      window.__historyClockOffset = 0;
+      Date.now = () => now() + window.__historyClockOffset;
+      const send = window.__agentHubVscode.postMessage;
+      window.__historySnapshotTraceIds = {};
+      window.__agentHubVscode.postMessage = (message) => {
+        if (message.action === "snapshot") {
+          const version = window.__agentHubFixture.snapshot.version;
+          window.__historySnapshotTraceIds[version] ??= message.params.clientTraceId;
+        }
+        return send(message);
+      };
+    });
+    const original = state.snapshot.tasks[0];
+    const run = { turnId: "coalesced-turn", clientUserMessageId: "coalesced-turn-client",
+      executionOwner: "external", operationKind: "user-turn", projectionState: "active",
+      startedAt: "2026-10-09T22:00:00.000Z", prompt: "coalesced-turn prompt" };
+    const running = { ...original, running: true, run };
+    const started = Promise.withResolvers();
+    state.turns.set("thread-a", [turn("thread-a", "coalesced-turn", "", false)]);
+    state.held = { started: started.resolve, promise: held.promise };
+    const change = (version, head) => advance({ ...state.snapshot, version, tasks: [head, state.snapshot.tasks[1]] });
+    await change("coalesced-in-flight", running);
+    await started.promise;
+    await page.evaluate(() => { window.__historyClockOffset += 3_000; });
+    await change("coalesced-background", running);
+    await page.evaluate(() => { window.__historyClockOffset += 3_000; });
+    const completedAt = "2026-10-09T22:01:00.000Z";
+    state.turns.set("thread-a", [turn("thread-a", "coalesced-turn", "Final after coalescing")]);
+    await change("coalesced-terminal", { ...original, running: false, run: null, unread: true,
+      lastAnswerTurnId: "coalesced-turn", lastAnswerAt: completedAt, lastAnswerRevision: 1,
+      latestFinal: { provider: "codex", threadId: "thread-a", turnId: "coalesced-turn", revision: 1, completedAt } });
+    const cause = await page.evaluate(() => window.__historySnapshotTraceIds["coalesced-terminal"]);
+    const background = await page.evaluate(() => window.__historySnapshotTraceIds["coalesced-background"]);
+    assert.ok(cause && background && cause !== background);
+    const reported = page.waitForResponse(response => response.url().endsWith("/api/command-trace/client-events")
+      && response.request().postDataJSON()?.events?.some(event => event.commandId === "coalesced-turn-client"
+        && event.metadata?.action === "history-terminal-paint" && event.outcome === "succeeded"));
+    held.resolve();
+    await page.getByText("Final after coalescing", { exact: true }).waitFor();
+    await reported;
+    const paint = state.traces.find(span => span.commandId === "coalesced-turn-client"
+      && span.metadata.action === "history-terminal-paint" && span.outcome === "succeeded");
+    const queue = state.traces.find(span => span.commandId === paint.metadata.requestTraceId
+      && span.metadata.action === "history-queue");
+    assert.equal(queue?.metadata.requestTraceId, cause);
+    assert.equal(state.calls.filter(call => call.kind === "task-history"
+      && call.clientTraceId === paint.metadata.requestTraceId).length, 1);
+  } finally { held.resolve(); await page.close(); await browser.close(); }
+});
+
 for (const destination of ["unchanged", "stream", "dashboard", "historical", "revision"]) {
   test(`terminal paint completion revalidates owner: ${destination}`, { timeout: 30_000 }, async () => {
     const browser = await launchBrowser(); const page = await browser.newPage();
@@ -216,6 +294,10 @@ for (const oldFirst of [true, false]) test(`production Desktop → representativ
     const paint = correlated.find((span) => span.metadata.action === "history-terminal-paint" && span.outcome === "succeeded");
     assert.ok(retrieval, "history retrieval must join the original durable client identity");
     assert.ok(paint, "selected terminal DOM must reach a separate paint opportunity");
+    assert.ok(retrieval.metadata.requestTraceId);
+    assert.equal(paint.metadata.requestTraceId, retrieval.metadata.requestTraceId);
+    assert.ok(state.traces.some((span) => span.commandId === retrieval.metadata.requestTraceId
+      && span.metadata.action === "task-history" && span.outcome === "succeeded"));
     assert.equal(paint.metadata.threadId, "thread-new");
     assert.equal(paint.metadata.turnId, "new-turn");
     assert.equal(paint.metadata.terminalRevision, 1);

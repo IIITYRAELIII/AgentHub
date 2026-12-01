@@ -1,5 +1,4 @@
 import path from "node:path";
-import { contourReadModelOptions } from "../runtime/test-contour-read-model.mjs";
 import {
   deferredEditableText,
   deferredResponseAnnotations,
@@ -20,9 +19,7 @@ export function createDesktopReadSystemWiring({
   maxSpeechJobs,
   state,
   services,
-  contourCommandMapping = null,
 }) {
-  ({ projects, services } = contourReadModelOptions({ projects, services }, contourCommandMapping));
   const system = createDesktopSystemComposition({
     config,
     dependencies: {
@@ -160,7 +157,9 @@ export function createDesktopReadSystemWiring({
       exchangeRates: services.exchangeRates,
       server: {
         snapshot: services.serverSnapshot,
+        refreshSettings: services.refreshServerSnapshotSettings,
       },
+      commandTrace: services.commandTrace,
       warn: services.warn,
     },
     readModel: {
@@ -185,6 +184,8 @@ export function createDesktopReadSystemWiring({
       historyReader: {
         read: services.readCachedHistory,
         readTurn: services.readExactHistoryTurn,
+        committedAnswer: services.committedAnswer,
+        supersededAnswer: services.supersededAnswer,
         readVisualization: services.readVisualization,
         readPage: services.readHistoryPage,
         refresh: services.refreshHistory,

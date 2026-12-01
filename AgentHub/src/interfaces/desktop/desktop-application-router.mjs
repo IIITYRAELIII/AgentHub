@@ -90,6 +90,14 @@ export function createDesktopApplicationRouter({
       snapshot: handlers.snapshot,
       "refresh-model-catalog": handlers.refreshModelCatalog,
       "runtime-health": handlers.runtimeHealth,
+      "installer-wait-cutover": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Installer wait requires authenticated Desktop IPC");
+        return handlers.claimInstallerWaitCutover(params);
+      },
+      "installer-wait-wake": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Installer wait requires authenticated Desktop IPC");
+        return handlers.wakeRefusedInstallerWait(params);
+      },
       "retry-startup": (params) => {
         if (!handlers.retryStartup) throw new Error("Повтор запуска недоступен в этой версии");
         return handlers.retryStartup(params);

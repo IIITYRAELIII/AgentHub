@@ -64,6 +64,104 @@ test("image signature is checked before a completed upload becomes visible", asy
   } finally { await service.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("status recovers a durable ready upload while another upload of the same owner is held", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-upload-"));
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const hashGate = Promise.withResolvers(), hashEntered = Promise.withResolvers();
+  let heldPart, readyPath, hashing = 0;
+  const service = new AttachmentUploadService({ attachmentDirectory: root,
+    async *readStream(file, options) {
+      if (file === heldPart) {
+        entered.resolve();
+        await release.promise;
+      }
+      if (file === readyPath) {
+        hashing += 1;
+        hashEntered.resolve();
+        await hashGate.promise;
+      }
+      yield* createReadStream(file, options);
+    },
+  });
+  const bytes = Buffer.from("abcd");
+  const ready = { uploadId: randomUUID(), name: "a.txt", size: bytes.length };
+  const uploading = { ...ready, uploadId: randomUUID(), name: "b.txt" };
+  let completion, timeout;
+  try {
+    const committed = await service.uploadSingle("alice", { ...ready, attemptedAtMs: Date.now() }, bytes, sha(bytes));
+    readyPath = committed.path;
+    await service.begin("alice", uploading);
+    await service.putChunk("alice", uploading.uploadId, 0, bytes, sha(bytes));
+    const [ownerDirectory] = await readdir(path.join(root, ".uploads"));
+    heldPart = path.join(root, ".uploads", ownerDirectory, uploading.uploadId, "0.part");
+    completion = service.complete("alice", uploading.uploadId);
+    await entered.promise;
+
+    const statuses = Array.from({ length: 12 }, () => service.status("alice", ready.uploadId));
+    await Promise.race([
+      hashEntered.promise,
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("Ready status waited for another upload")), 1000); }),
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(hashing, 1);
+    hashGate.resolve();
+    for (const recovered of await Promise.all(statuses)) {
+      assert.equal(recovered.status, "ready");
+      assert.equal(recovered.path, committed.path);
+      assert.equal(recovered.sha256, sha(bytes));
+    }
+    await writeFile(committed.path, Buffer.from("same"));
+    await assert.rejects(service.status("alice", ready.uploadId), { statusCode: 409 });
+
+    await writeFile(committed.path, bytes);
+    const cancellation = service.cancel("alice", ready.uploadId);
+    const afterCancellation = service.status("alice", ready.uploadId);
+    release.resolve();
+    assert.equal((await cancellation).status, "cancelled");
+    assert.equal((await afterCancellation).status, "cancelled");
+  } finally {
+    clearTimeout(timeout);
+    hashGate.resolve();
+    release.resolve();
+    await completion;
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an admitted pending status drains through the upload owner during shutdown", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-upload-"));
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const service = new AttachmentUploadService({ attachmentDirectory: root,
+    async *readStream(file, options) {
+      entered.resolve();
+      await release.promise;
+      yield* createReadStream(file, options);
+    },
+  });
+  const bytes = Buffer.from("abcd");
+  const busy = { uploadId: randomUUID(), name: "a.txt", size: bytes.length };
+  const pending = { ...busy, uploadId: randomUUID() };
+  let completion, closing;
+  try {
+    await service.begin("alice", busy);
+    await service.begin("alice", pending);
+    await service.putChunk("alice", busy.uploadId, 0, bytes, sha(bytes));
+    completion = service.complete("alice", busy.uploadId);
+    await entered.promise;
+    const admitted = service.status("alice", pending.uploadId);
+    closing = service.close();
+    await assert.rejects(service.status("alice", pending.uploadId), { statusCode: 503 });
+    release.resolve();
+    assert.equal((await admitted).status, "uploading");
+  } finally {
+    release.resolve();
+    await completion;
+    await (closing ?? service.close());
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("ready receipts fail closed after their file disappears or changes without resubmitting", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-upload-"));
   const service = new AttachmentUploadService({ attachmentDirectory: root });

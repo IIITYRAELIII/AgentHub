@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -43,6 +44,44 @@ test("an oversized complete annotation reports a typed budget failure without al
   assert.deepEqual(payload, original);
 });
 
+test("page fitting preserves a short complete final before trimming activity detail", () => {
+  const answer = "А".repeat(658);
+  assert.equal(utf8ByteLength(answer), 1316);
+  for (const field of ["answer", "messages"]) {
+    const text = field === "answer" ? { answer } : {
+      messages: [{ itemId: "final", role: "agent", phase: "final", text: answer }],
+    };
+    const item = { provider: "codex", threadId: "thread", id: "turn", terminalRevision: 2,
+      completed: true, activities: [{ detail: "x".repeat(70_000) }], ...text };
+    const page = { start: 4, end: 5, total: 5, nextBefore: 4, items: [item] };
+    const options = { maxBytes: 65_536, includeTruncationProof: true };
+    const fitted = fitTaskHistoryPayload(page, options);
+    assert.equal(fitted.transportTruncated, true);
+    assert.deepEqual(fitted.items[0], { ...item, activities: [] });
+    assert.deepEqual([fitted.start, fitted.end, fitted.nextBefore], [4, 5, 4]);
+    assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= options.maxBytes);
+  }
+});
+
+test("page fitting shrinks the unused answer field before the displayed exact final", () => {
+  const answer = "А".repeat(20_000);
+  const knownFinal = { provider: "codex", threadId: "thread", turnId: "turn", revision: 2 };
+  const item = { provider: "codex", threadId: "thread", id: "turn", terminalRevision: 2,
+    completed: true, answer, activities: [{ detail: "x".repeat(40_000) }],
+    messages: [{ itemId: "final", role: "agent", phase: "final", text: answer }] };
+  const page = { start: 4, end: 5, total: 5, nextBefore: 4, items: [item] };
+  for (const options of [{}, { preferCompleteTail: true, knownFinal }]) {
+    const fitted = fitTaskHistoryPayload(page, { ...options, maxBytes: 65_536,
+      includeTruncationProof: true });
+    const [final] = fitted.items;
+    assert.equal(final.messages[0].text === answer, true);
+    assert.equal(final.messages[0].transportOriginalTextSha256, undefined);
+    assert.ok(utf8ByteLength(final.answer) < utf8ByteLength(answer));
+    assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= 65_536);
+    assert.deepEqual([fitted.start, fitted.end, fitted.nextBefore], [4, 5, 4]);
+  }
+});
+
 test("task history is fitted by bytes and keeps the newest identity", () => {
   const payload = {
     provider: "codex",
@@ -79,4 +118,75 @@ test("task history is fitted by bytes and keeps the newest identity", () => {
   assert.equal(result.items.at(-1).id, "turn-9");
   assert.equal(result.transportTruncated, true);
   assert.ok(result.items.at(-1).activityGroups.length > 0);
+});
+
+test("fitting an owned history page leaves shared activity and reasoning intact", () => {
+  const reasoning = "Рассуждение 🌧".repeat(3_000);
+  const activities = Object.freeze(Array.from({ length: 24 }, (_, id) => Object.freeze({
+    id, detail: 'Ответ "\\"\n'.repeat(450),
+  })));
+  const group = Object.freeze({ reasoning, activities });
+  const page = { start: 9, end: 10, nextBefore: 9, items: [{
+    id: "turn", activityGroups: [group], activities,
+    messages: [{ role: "agent", text: "Ответ".repeat(8_000) }],
+  }] };
+  const options = { maxBytes: 65_536, reservedBytes: 35 };
+  const copied = fitTaskHistoryPayload(page, options);
+  const owned = fitTaskHistoryPayload(page, { ...options, ownedProjection: true });
+  assert.equal(owned, page);
+  assert.deepEqual(owned, copied);
+  assert.ok(utf8ByteLength(JSON.stringify(owned)) <= options.maxBytes - options.reservedBytes);
+  assert.ok(owned.items[0].activityGroups[0].activities.length < activities.length);
+  assert.equal(group.reasoning, reasoning);
+  assert.equal(group.activities, activities);
+  assert.equal(activities.length, 24);
+});
+
+test("dropping a turn budgets the new pagination cursor and JSON escaping exactly", () => {
+  const latest = { id: "latest", metadata: '\\"🌧\n\u0001'.repeat(31) };
+  const page = { start: 9, end: 11, nextBefore: 9, items: [
+    { id: "older", metadata: "🧭".repeat(30_000) }, latest,
+  ] };
+  const expected = { ...page, start: 10, nextBefore: 10, items: [latest], transportTruncated: true };
+  const fittedBytes = utf8ByteLength(JSON.stringify(expected));
+  const options = { maxBytes: 65_536, reservedBytes: 65_536 - fittedBytes };
+  assert.deepEqual(fitTaskHistoryPayload(page, options), expected);
+  assert.throws(() => fitTaskHistoryPayload(page, { ...options, reservedBytes: options.reservedBytes + 1 }),
+    TaskHistoryResponseBudgetError);
+  assert.equal(page.items.length, 2);
+});
+
+test("copy mode accounts for every JSON occurrence of the same activity group", () => {
+  const shared = { id: "shared", activities: [{ detail: "x".repeat(100_000) }] };
+  const page = { start: 0, end: 1, nextBefore: null, items: [
+    { id: "turn", activityGroups: [shared, shared] },
+  ] };
+  const fitted = fitTaskHistoryPayload(page, { maxBytes: 65_536 });
+  const [first, second] = fitted.items[0].activityGroups;
+  assert.equal(first, second);
+  assert.deepEqual(first.activities, []);
+  assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= 65_536);
+  assert.equal(shared.activities[0].detail.length, 100_000);
+});
+
+test("transport proof identifies only text that the fitter actually clipped", () => {
+  const long = 'Полный текст "\\"🌧\n'.repeat(8_000);
+  const literal = "Короткий ответ\n…[усечено по лимиту транспорта]";
+  const page = { items: [
+    { id: "literal", completed: true, messages: [{ role: "agent", text: literal }] },
+    { id: "message", completed: true, messages: [{ role: "agent", text: long }] },
+    { id: "fallback", completed: true, answer: long },
+  ] };
+  const options = { maxBytes: 65_536, includeTruncationProof: true };
+  const fitted = fitTaskHistoryPayload(page, options);
+  const digest = createHash("sha256").update(JSON.stringify(long)).digest("hex");
+  assert.deepEqual(fitted.items[0].messages[0], { role: "agent", text: literal });
+  assert.equal(fitted.items[1].messages[0].transportOriginalTextSha256, digest);
+  assert.equal(fitted.items[2].transportOriginalAnswerSha256, digest);
+  assert.notEqual(fitted.items[1].messages[0].text, long);
+  assert.notEqual(fitted.items[2].answer, long);
+  assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= options.maxBytes);
+  const withoutProof = fitTaskHistoryPayload(page, { maxBytes: options.maxBytes });
+  const reservedBytes = options.maxBytes - utf8ByteLength(JSON.stringify(withoutProof));
+  assert.deepEqual(fitTaskHistoryPayload(page, { ...options, reservedBytes }), withoutProof);
 });

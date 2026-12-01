@@ -64,7 +64,7 @@ async function fixture(t, { releaseManager = false } = {}) {
   const preflight = new TaskIntegrationService({
     releasePlanner: new TaskCompositionPlanService({ taskBoard: board, taskGitWorkspaces: taskGit }),
     taskGitWorkspaces: taskGit, releaseGitWorkspaces: releaseGit, readPublicationState: async () => publication,
-    resolveReleaseValidationSource: () => assert.fail("Cutover never refreshes a shared Contour"),
+    resolveReleaseValidationSource: () => assert.fail("Cutover never resolves a validation runtime"),
     validateProductionCandidate: () => assert.fail("Cutover never publishes"),
   });
   await taskGit.prepareDev(primary);

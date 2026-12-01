@@ -41,7 +41,8 @@ async function commit(root, message) {
   return git(root, ["rev-parse", "HEAD"]);
 }
 async function fixture(t, owningTaskId = "11111111-1111-4111-8111-111111111111", owningTaskRevision = 2, agreedOrigin = false, ownPublishedOrigin = false, versionedRuntime = false, { joinOwnedWork = null } = {}) {
-  const root = await mkdtemp(path.join(os.tmpdir(), "hub-native-adoption-"));
+  // Keep the runtime fixture and native Job proof within the Windows path limit.
+  const root = await mkdtemp(path.join(os.tmpdir(), "na-"));
   t.after(async () => {
     await joinOwnedWork?.();
     await rm(root, { recursive: true, force: true });
@@ -120,7 +121,7 @@ async function fixture(t, owningTaskId = "11111111-1111-4111-8111-111111111111",
     task, tasks, result, receipt, service, candidate, port, adoptions, p, request, release, ownPublication };
 }
 
-test("own partial Git publication permits ordinary Test and candidate reuse without claiming runtime success", { timeout: 90000 }, async t => {
+test("own partial Git publication permits ordinary Test and candidate reuse without claiming runtime success", async t => {
   let ownedWork;
   ownedWork = withTaskOperationTiming({ operationId: "own-partial-next-test",
     record: createTaskOperationTimingBatchRecorder(events => console.info(JSON.stringify(events))) }, async () => {
@@ -188,8 +189,15 @@ async function terminalAuthority(t, ownPublishedOrigin = false) {
       } });
     };
     const publication = { generation: "own-publication", repositories: [{ root: f.primary, revision: f.published }] };
+    const plan = { revision: "exact", ready: tasks, blocked: [], conflicts: [] };
     const preflight = new TaskIntegrationService({
-      releasePlanner: { plan: async () => ({ revision: "exact", ready: tasks, blocked: [], conflicts: [] }) },
+      releasePlanner: {
+        plan: async () => plan,
+        planAcceptance: async (_workspaceId, { checkBaseline }) => {
+          checkBaseline?.(plan);
+          return { baseline: plan, prospective: plan };
+        },
+      },
       taskGitWorkspaces: f.service, releaseGitWorkspaces: f.candidate,
       resolveReleaseValidationSource: async () => ({}), readPublicationState: async () => publication,
     });
@@ -249,12 +257,12 @@ async function terminalAuthority(t, ownPublishedOrigin = false) {
         f.candidate.prepareCandidate = prepare;
         const rows = f.ownPublication.rows();
         const acceptedManifest = JSON.parse(await readFile(prepared.manifestFile, "utf8"));
-        const frozen = await f.candidate.prepareGeneration({ ...f.request, workspaceId: acceptedManifest.workspaceId,
+        const validated = await f.candidate.validateCandidate({ ...f.request, workspaceId: acceptedManifest.workspaceId,
           planRevision: acceptedManifest.planRevision, frozenTasks: acceptedManifest.tasks,
-          approvedBaseCommit: acceptedManifest.baseCommit, baseProvenance: acceptedManifest.baseProvenance,
-          operationId: "corrective-release", generation: 1 });
-        assert.equal(frozen.manifest.baseProvenance.ownGitPublication.commit, f.adopted);
-        assert.equal(frozen.manifest.preparedCandidate.commit, prepared.preReleaseHead);
+          approvedBaseCommit: acceptedManifest.baseCommit, baseProvenance: acceptedManifest.baseProvenance });
+        assert.equal(acceptedManifest.baseProvenance.ownGitPublication.commit, f.adopted);
+        assert.equal(validated.tree, await git(prepared.releaseRoot, ["rev-parse", prepared.preReleaseHead + "^{tree}"]));
+        assert.equal((await f.candidate.frozenCandidate(f.primary)).preReleaseHead, prepared.preReleaseHead);
         assert.equal(f.ownPublication.rows(), rows);
         assert.equal(await git(f.primary, ["rev-parse", "refs/heads/main"]), f.main);
       }
@@ -266,9 +274,9 @@ test("ordinary Await checks native authority inside actual Task persistence and 
   t => terminalAuthority(t));
 
 test("own partial Git publication reaches actual Await CAS and preserves origin fencing",
-  { timeout: 300000 }, t => terminalAuthority(t, true));
+  t => terminalAuthority(t, true));
 
-test("already agreed main origin survives Test and candidate reuse but refuses drift and malformed authority", async t => {
+test("already agreed main origin survives Test and requires a published base for Await", async t => {
   const f = await fixture(t, undefined, undefined, true);
   assert.deepEqual(f.adoptions, []);
   assert.equal(f.p.approvedOriginMainCommit, f.main);
@@ -289,17 +297,10 @@ test("already agreed main origin survives Test and candidate reuse but refuses d
   const derived = await f.candidate.deriveInstalledLocalSourceBaselineForSelection({ projectRoot: f.primary,
     planRevision: "exact", tasks: f.tasks, publishedRevision: f.published, adoptions: [] });
   assert.deepEqual(derived, { ...f.p, compositionBaseCommit: f.published });
-  const first = await f.candidate.prepareCandidate(f.request);
-  assert.equal((await f.candidate.prepareCandidate(f.request)).manifestHash, first.manifestHash);
-  assert.equal(await git(first.releaseRoot, ["show", "HEAD:AgentHub/server.mjs"]), "export const repair = 1;");
-  assert.equal(await git(first.releaseRoot, ["show", "HEAD:AgentHub/selected.mjs"]), "export const selected = true;");
-  const checkpointFile = (await f.candidate.frozenCandidate(f.primary)).checkpointFile;
-  const checkpoint = await readFile(checkpointFile);
-  await assert.rejects(f.candidate.prepareCandidate({ ...f.request, validateBeforeCommit: async () => {
-    await git(f.external, ["push", "origin", "HEAD:main"]);
-  } }), /agreed main origin changed/);
-  assert.deepEqual(await readFile(checkpointFile), checkpoint);
-  assert.equal((await f.candidate.frozenCandidate(f.primary)).preReleaseHead, first.preReleaseHead);
+  assert.equal(await git(f.task.projectRoot, ["show", "HEAD:AgentHub/server.mjs"]), "export const repair = 1;");
+  assert.equal(await git(f.task.projectRoot, ["show", "HEAD:AgentHub/selected.mjs"]), "export const selected = true;");
+  await assert.rejects(f.candidate.prepareCandidate(f.request), { code: "RELEASE_NATIVE_HISTORY_REQUIRED" });
+  await git(f.external, ["push", "origin", "HEAD:main"]);
   await assert.rejects(verify(), /agreed main origin changed/);
   assert.equal(await git(f.primary, ["rev-parse", "main"]), f.main);
   assert.equal(await git(f.primary, ["status", "--porcelain=v1"]), "");
@@ -354,8 +355,8 @@ test("native composition rejects substituted receipts, changed snapshot and post
   await assertNativeTaskHistories({ git: f.port, baseCommit: f.source, tasks: f.tasks, historyAuthority: authority });
   await save(f.task.projectRoot, "CHANGELOG.md", "Task invented notes\n");
   const notes = await commit(f.task.projectRoot, "invalid task notes");
-  await assert.rejects(assertNativeTaskHistories({ git: f.port, baseCommit: f.source,
-    tasks: [{ ...f.tasks[0], resultCommit: notes }], historyAuthority: authority }), /release-owned/);
+  await assertNativeTaskHistories({ git: f.port, baseCommit: f.source,
+    tasks: [{ ...f.tasks[0], resultCommit: notes }], historyAuthority: authority });
   await assert.rejects(verify(), /identity changed/);
   // New ordinary adoption belongs to the new exact snapshot, never the old receipt.
   await git(f.task.projectRoot, ["checkout", f.result, "--", "CHANGELOG.md"]);
@@ -378,7 +379,7 @@ test("native composition rejects substituted receipts, changed snapshot and post
   assert.equal(await git(f.primary, ["rev-parse", "main"]), f.main);
 });
 
-test("an exact adoption never waives Task notes, modes, version changes or a foreign merge side", async t => {
+test("an exact adoption ignores root notes, accepts Task merges and refuses version changes", async t => {
   const f = await fixture(t);
   const verify = async label => {
     const resultCommit = await git(f.task.projectRoot, ["rev-parse", "HEAD"]);
@@ -393,11 +394,11 @@ test("an exact adoption never waives Task notes, modes, version changes or a for
   };
   await save(f.task.projectRoot, "CHANGELOG.md", "Invented Task release notes\n");
   await commit(f.task.projectRoot, "invalid notes");
-  await assert.rejects((await verify("notes"))(), /release-owned CHANGELOG/);
+  await (await verify("notes"))();
   await git(f.task.projectRoot, ["checkout", f.adopted, "--", "CHANGELOG.md"]);
   await git(f.task.projectRoot, ["update-index", "--chmod=+x", "CHANGELOG.md"]);
   await git(f.task.projectRoot, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "invalid notes mode"]);
-  await assert.rejects((await verify("mode"))(), /release-owned CHANGELOG/);
+  await (await verify("mode"))();
   await git(f.task.projectRoot, ["checkout", f.adopted, "--", "CHANGELOG.md"]);
   await save(f.task.projectRoot, "AgentHub/package.json", JSON.stringify({ name: "fixture", version: "9.9.9" }) + "\n");
   await commit(f.task.projectRoot, "invalid version");
@@ -409,6 +410,37 @@ test("an exact adoption never waives Task notes, modes, version changes or a for
   await save(other, "AgentHub/unselected.mjs", "export const unselected = true;\n");
   const foreign = await commit(other, "unselected Task result");
   await git(f.task.projectRoot, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge", "--no-ff", "--no-edit", foreign]);
-  await assert.rejects((await verify("foreign"))(), /unselected merge side/);
+  await (await verify("foreign"))();
   assert.equal(await git(f.primary, ["rev-parse", "main"]), f.main);
+});
+
+test("ordinary Await has a single full installed-source proof", async t => {
+  const f = await fixture(t);
+  const events = [];
+  const plan = { revision: "exact", ready: f.tasks.map(task => ({
+    ...task, taskRevision: 4, projectRoot: f.primary,
+  })), blocked: [], conflicts: [] };
+  const integration = new TaskIntegrationService({
+    releasePlanner: { plan: async () => plan, planAcceptance: async (_workspace, { checkBaseline }) => {
+      checkBaseline?.(plan);
+      return { baseline: plan, prospective: plan };
+    } },
+    taskGitWorkspaces: {
+      assertExplicitUpstreamAdoption: async () => assert.fail("unexpected explicit adoption"),
+      releaseBaseEvidence: async () => ({ baseCommit: f.main, publishedBaseCommit: f.published, adoptions: f.adoptions.map(({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit }) => ({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit })) }),
+      releaseIntegrationEvidence: async () => ({ tasks: f.tasks }),
+    },
+    releaseGitWorkspaces: f.candidate,
+    readPublicationState: async () => ({ generation: "fixture", repositories: [{ root: f.primary, revision: f.published }] }),
+  });
+  let upperProofs = 0;
+  const full = f.candidate.validateLocalSourceBaseline.bind(f.candidate);
+  f.candidate.validateLocalSourceBaseline = async args => { upperProofs++; return full(args); };
+  let committed = false;
+  await withTaskOperationTiming({ operationId: "review-count", record: e => events.push(e) }, () =>
+    integration.prepareAwaitAcceptance({ workspaceId: "fixture", acceptingTask: { id: f.tasks[0].taskId },
+      projectRoot: f.primary, operationId: "review-count", commitPrepared: async () => { committed = true; } }));
+  assert.equal(committed, true);
+  const innerProofs = events.filter(e => e?.stage === "native:installed-source-proof" && e?.phase === "end").length;
+  assert.equal(upperProofs + innerProofs, 1, "exactly one installed-source proof");
 });

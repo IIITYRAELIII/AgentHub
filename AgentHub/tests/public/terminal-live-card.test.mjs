@@ -52,6 +52,8 @@ test("durable exact history absorbs a late active snapshot, while the next real 
     await afterPaint(page);
     assert.equal(await page.locator("[data-chat-live]").evaluate((node) => node.hidden), true,
       "canonical active-to-final history clears the live projection immediately");
+    assert.equal(await page.locator("[data-chat-scroll-down]").getAttribute("data-working"), null,
+      "the tail button consumes terminal history on the same paint as the live card");
     await applyFixtureSnapshot(page, activeSnapshot("terminal-live-v2"));
     await afterPaint(page);
     assert.equal(await page.locator("[data-chat-live]").evaluate((node) => node.hidden), true,

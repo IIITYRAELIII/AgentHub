@@ -13,7 +13,7 @@ final status and final content.
 The minimal `provider_run_terminals` lifecycle ledger is not a second final or
 delivery owner. The managed-run completion boundary records only the immutable
 normalized outcome (`completed`, `failed` or `aborted`) needed by external
-ownership recovery such as a surviving manual Test Contour helper. It contains
+ownership recovery. It contains
 no final content, message command identity or outbox and cannot satisfy or alter
 the terminal projection invariants below. Codex's ordinary terminal record
 remains authoritative for its final status/content and is also valid lifecycle
@@ -47,7 +47,10 @@ terminal.
 - Post-turn context idle checks bound awaited rollout discovery and observation
   by one deadline. If the check cannot establish inactivity before that deadline,
   no compaction is started; its reservation is released and the original queued
-  input is woken through normal admission checks. Late read completion cannot
+  input is woken through normal admission checks. The context threshold is
+  rechecked before idle observation. Only observations of the same unchanged
+  file snapshot may reuse parsed activity during one check
+  (ADR-HUB-583-chat-source-and-queue). Late read completion cannot
   resume the abandoned check or start provider work. A read timeout is not
   evidence that an already-started provider operation has finished.
 - A Codex `task_complete` event carrying an error is a failed terminal, not a
@@ -104,6 +107,8 @@ terminal.
 - Optional rollout usage, pricing and tool-metadata reconstruction never delays
   terminal commit or admission release. The terminal audit resumes from its
   durable append-only byte checkpoint and reconciles that metadata afterward.
+  A cold exact-turn lookup assembles a record spanning multiple chunks once
+  and decodes possible lifecycle records, including escaped event names.
   A cold exact-turn lookup locates the matching turn start by scanning backward
   from the rollout tail, then reads forward only from that boundary.
 - Turn-start hooks, managed-run admission, observers and terminal audit never
@@ -161,6 +166,13 @@ terminal.
   missing chronology cannot authorize a new numeric-parent descendant.
 - Terminal is absorbing: late running, progress, snapshot or reconnect events
   cannot revive it.
+  The catalog excludes retained Codex `inProgress` only with an exact
+  provider/Thread/turn terminal from the native rollout or durable terminal
+  store, and with no contrary native active identity for that turn. A cold
+  rollout cache does not erase durable evidence. Different live turns and
+  missing or foreign proof retain their own activity. This projection leaves
+  admission, terminals and the read cursor with their existing owners.
+  See ADR-HUB-342-catalog-terminal-absorption.
 - A bounded restart or opened-history-page reprojection may replace a corrupted terminal user
   projection only when the retained terminal payload and command ledger prove
   the same non-empty `provider + threadId + turnId + runId` for every distinct
@@ -201,9 +213,12 @@ terminal.
   Shared journal input keeps the original page order. After the flush, individual
   persistence fences are admitted together through the existing state owner so
   it can coalesce snapshots; each ACK still waits for its covered durable save.
-  The next batch starts only after every admitted delivery has settled. Startup
-  awaits that same recovery drain before readiness; it neither skips pending
-  projections nor increases the replacement readiness deadline.
+  The next batch starts only after every admitted delivery has settled.
+  Startup reconciles outstanding command intents before Ready. History, journal,
+  usage and Telegram recovery start after Ready. Writing repaired history leaves
+  the outbox pending until its durable readback and ACK. A verified
+  terminal completion date retains its revision in chat history across restart
+  while the journal catches up.
 - The durable terminal outbox is the sole retry owner for terminal projection.
   A projection revision is acknowledged only after canonical readback confirms
   its exact journal record, matching immutable accounting fields in the
@@ -213,6 +228,40 @@ terminal.
   An already-complete projection is acknowledged without rewriting richer
   display metadata or account attribution. Projection-only recovery never
   repeats the provider turn, command trace or Telegram delivery.
+  An older terminal payload can omit the completion time or carry no reported
+  usage. If exact terminal evidence establishes a valid completion time for that
+  identity, recovery uses it to correct the journal, turn index and usage fact before ACK. Otherwise it
+  can retain the valid time already stored for the exact journal turn. Both
+  paths preserve independently reported journal usage. The managed history and
+  completed answer list use the same proven time without changing retained raw
+  terminal evidence. The index and usage fact
+  must match the journal record. Explicit image counts and accounting
+  estimates must also be covered according to the same normalization and merge
+  rules used for a journal write. Recovery persists the exact terminal
+  history and checks its current revision before saving and acknowledging the
+  outbox. Terminal payloads retain their original time and usage evidence.
+- Ordinary Codex terminal revisions retain the completion time of the same
+  exact provider, thread and turn, including when the in-memory completion is
+  gone. Recovery of an older outbox revision with a missing time reads the
+  latest valid prior revision of that identity, then exact provider terminal
+  telemetry. A verified later status correction still owns its own time.
+  Observation, retry and commit clocks are separate from completion time.
+  If recovery resolves a time from terminal evidence, the exact-revision
+  outbox acknowledgement also updates the ready-answer index in the same
+  SQLite transaction. Raw terminal timestamps and read cursors stay intact.
+- The configured `TurnEndDeliveryService.recoverJournalCompletion` supports a
+  read-only preview and an explicit addressable apply for a legacy Codex
+  terminal revision with missing time. The caller pins the current terminal
+  revision and the exact erroneous journal timestamp. The standalone
+  `turn-completion-recovery.mjs` command supports only read-only preview.
+  Apply uses the configured owner through `recoverCompletionFromDatabase`.
+  A turn-local interprocess lock protects the pinned revision through mutation
+  and readback. Writers changing a legacy revision with a missing timestamp
+  share the lock, and ordinary valid first or repeat commits keep their existing
+  SQLite path. The journal owner preserves the original timestamp and updates the same
+  local usage fact and rebuilds the affected day indexes. Retries can finish
+  the projection after an interrupted apply. The operation does not reopen
+  the outbox or replay provider, history, command or Telegram effects.
 - Transient SQLite busy/locked and journal-revision conflicts receive one
   runtime-scoped, bounded single-flight retry with capped backoff. Conflict
   recovery re-reads the exact projection before another write. A retry of an

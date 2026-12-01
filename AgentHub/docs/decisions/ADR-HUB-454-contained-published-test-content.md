@@ -33,4 +33,4 @@ reopened contained journal, own early/new/deletion/mode/type/binary loss, exact
 identity and canonical publication drift, with a real TaskGit repeated-Test
 consumer. The exact retained failing graph is checked separately in a private
 object database; it is not a replay or settlement of a live original operation.
-Normal product Test, Contour, acceptance and publication remain separate owners.
+Normal product Test, acceptance and publication remain separate owners.

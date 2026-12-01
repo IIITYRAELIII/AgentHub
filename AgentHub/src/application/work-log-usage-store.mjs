@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { planTurnDurationRecovery } from "../domain/turn-duration-recovery.mjs";
+import { planTurnCompletionRecovery } from "../domain/turn-completion-time.mjs";
 
 import {
   IMAGE_GENERATION_ESTIMATE_CREDITS,
   looksLikeImageGenerationPrompt,
 } from "../domain/codex-usage-estimate.mjs";
-import { normalizeServiceTier, normalizeTokenUsage } from "../domain/token-usage.mjs";
+import { needsMeasuredPricingUsage, normalizeServiceTier, normalizeTokenUsage, restoreMeasuredPricingUsage } from "../domain/token-usage.mjs";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
 import { journalProjectionVersion, replaceJournalProjectionFromMarkdown } from "./journal-projection-service.mjs";
 import { buildLazyJournalPayload } from "./journal-projection-data.mjs";
@@ -126,6 +128,7 @@ export class WorkLogUsageStore {
   #logger;
   #journalProjections = new Map();
   #accountResolutions = new Map();
+  #traceService = null;
 
   constructor({
     repository,
@@ -195,6 +198,46 @@ export class WorkLogUsageStore {
     this.#usageSyncDeviceLabel = String(value ?? "").trim();
   }
 
+  setTraceService(traceService) {
+    this.#traceService = traceService;
+  }
+
+  #startJournalSpan(commandId, stage, metadata) {
+    if (!commandId) return null;
+    try {
+      return this.#traceService?.startBestEffortSpan?.({
+        commandId, stage, transport: "server-runtime", metadata,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  #finishJournalSpan(span, result) {
+    try { span?.finish(result)?.catch?.(() => {}); }
+    catch { /* Diagnostics are independent of repository results. */ }
+  }
+
+  async #repositoryBarrier(commandId, action, independent = false) {
+    const span = this.#startJournalSpan(commandId, "journal-repository-barrier", { action });
+    const timing = span ? {} : null;
+    let outcome = "failed";
+    try {
+      if (independent && typeof this.#repository.prepareIndependentRead === "function") {
+        await this.#repository.prepareIndependentRead(timing);
+      } else {
+        await this.#repository.enqueue(() => undefined, { load: false, pointRead: true, timing });
+      }
+      outcome = "succeeded";
+    } finally {
+      if (timing?.repositoryFinishedAt !== undefined) {
+        timing.callerResumeMs = performance.now() - timing.repositoryFinishedAt;
+        delete timing.repositoryFinishedAt;
+      }
+      this.#finishJournalSpan(span, { outcome, metadata: timing });
+    }
+  }
+
   #save(options) {
     return this.#repository.save(options);
   }
@@ -237,6 +280,19 @@ export class WorkLogUsageStore {
       const updated = { ...record, durationRecovery: recovery };
       await this.#repository.upsertRecords([updated]);
       return { eligible: true, applied: true, projectionPending: true, recovery };
+    }, { load: false, pointRead: true });
+  }
+
+  recoverTurnCompletion(evidence, { expectedCompletedAt, apply = false } = {}) {
+    return this.#repository.enqueue(async () => {
+      const expectedRevision = apply ? await this.#repository.currentRevision() : null;
+      const record = await this.#repository.getRecord(evidence);
+      const result = planTurnCompletionRecovery(record, evidence, expectedCompletedAt);
+      if (!apply || !result.eligible || result.unchanged) return result;
+      await this.#repository.upsertRecords([{
+        ...record, completedAt: evidence.completedAt, completionRecovery: result.recovery,
+      }], { expectedRevision });
+      return { ...result, applied: true, projectionPending: true };
     }, { load: false, pointRead: true });
   }
 
@@ -375,16 +431,29 @@ export class WorkLogUsageStore {
     return operation;
   }
 
-  getTurn({ provider = "codex", threadId, turnId }) {
+  getTurn({ provider = "codex", threadId, turnId }, { timing = null } = {}) {
     return this.#repository.enqueue(
       async () => structuredClone(await this.#repository.getRecord({ provider, threadId, turnId })),
-      { load: false, pointRead: true },
+      { load: false, pointRead: true, timing },
     );
   }
 
-  async ensureTurnUsageFact(identity) {
+  async ensureTurnUsageFact(identity, { traceCommandId = "" } = {}) {
     if (!this.#usageSyncStore?.importSnapshot) return { supported: false, added: 0, updated: 0 };
-    const record = await this.getTurn(identity);
+    const span = this.#startJournalSpan(traceCommandId, "journal-usage-fact-record-read", {});
+    const timing = span ? {} : null;
+    let record;
+    let outcome = "failed";
+    try {
+      record = await this.getTurn(identity, { timing });
+      outcome = "succeeded";
+    } finally {
+      if (timing?.repositoryFinishedAt !== undefined) {
+        timing.callerResumeMs = performance.now() - timing.repositoryFinishedAt;
+        delete timing.repositoryFinishedAt;
+      }
+      this.#finishJournalSpan(span, { outcome, metadata: timing });
+    }
     if (!record) return { supported: true, missing: true, added: 0, updated: 0 };
     const fact = usageSyncEventFromLedgerRecord(record, {
       deviceId: this.#usageSyncDeviceId,
@@ -392,7 +461,7 @@ export class WorkLogUsageStore {
     });
     if (!fact) return { supported: true, missing: true, added: 0, updated: 0 };
     if (typeof this.#usageSyncStore.ensureTurnFact === "function") {
-      const result = await this.#usageSyncStore.ensureTurnFact(fact);
+      const result = await this.#usageSyncStore.ensureTurnFact(fact, { traceCommandId });
       return { supported: true, missing: false, ...result };
     }
     const snapshot = usageSyncSnapshotFromLedger({ [workLogTurnKey(record)]: record }, {
@@ -420,7 +489,8 @@ export class WorkLogUsageStore {
       defaultRuntimeHomeIds: this.#usageSyncRuntimeHomeIds,
     }) : null;
     const recordCompletedAtMs = Date.parse(status?.record?.completedAt ?? "");
-    const exactIndex = status?.indexed === true
+    const undated = status?.record?.provider === "codex" && status.record.completedAt === "";
+    const exactIndex = undated ? status?.indexed === false : status?.indexed === true
       && Number.isFinite(recordCompletedAtMs)
       && status?.index?.completedAtMs === recordCompletedAtMs;
     return {
@@ -497,7 +567,7 @@ export class WorkLogUsageStore {
       return Object.values(this.#ledger.turns)
         .filter((record) => (
           record.provider === normalizedProvider
-          && (!record.model || !record.pricingMetadataResolved)
+          && (!record.model || !record.pricingMetadataResolved || needsMeasuredPricingUsage(record))
         ))
         .map((record) => ({
           provider: record.provider,
@@ -505,6 +575,7 @@ export class WorkLogUsageStore {
           turnId: record.turnId,
           projectRoot: record.projectRoot,
           startedAt: record.startedAt,
+          ...(needsMeasuredPricingUsage(record) ? { recoverUsage: true } : {}),
         }));
     });
   }
@@ -593,9 +664,15 @@ export class WorkLogUsageStore {
         const threadId = String(item?.threadId ?? "").trim();
         const turnId = String(item?.turnId ?? "").trim();
         const model = String(item?.model ?? "").trim().toLowerCase();
-        if (!provider || !threadId || !turnId || !model) continue;
+        if (!provider || !threadId || !turnId) continue;
         const record = this.#ledger.turns[workLogTurnKey({ provider, threadId, turnId })];
         if (!record || !sameProjectRoot(record.projectRoot, projectRoot)) continue;
+        const usage = restoreMeasuredPricingUsage(record, item.exactUsage);
+        if (usage) {
+          record.usage = usage;
+          updated += 1;
+        }
+        if (!model || (item.recoverUsage && record.pricingMetadataResolved)) continue;
         const serviceTier = normalizeServiceTier(item?.serviceTier);
         if (
           record.model === model
@@ -605,7 +682,7 @@ export class WorkLogUsageStore {
         record.model = model;
         record.serviceTier = serviceTier;
         record.pricingMetadataResolved = true;
-        updated += 1;
+        if (!usage) updated += 1;
       }
       if (!updated) return { updated: 0, projected: false, reason: "unchanged" };
       await this.#save();
@@ -884,23 +961,6 @@ export class WorkLogUsageStore {
     return this.#usageSyncStore.usageSyncState();
   }
 
-  async readTestContourJournalPage(options) {
-    if (typeof this.#usageSyncStore?.readTestContourJournalPage !== "function") {
-      throw new Error("Test Contour import requires the existing usage worker");
-    }
-    // Release the repository barrier before requesting its worker.
-    await this.#repository.enqueue(() => {}, { load: false, pointRead: true });
-    return this.#usageSyncStore.readTestContourJournalPage(options);
-  }
-
-  acknowledgeTestContourJournalPage(options) {
-    return this.#usageSyncStore.acknowledgeTestContourJournalPage(options, {
-      mutationLock: (mutate) => this.#repository.enqueue(
-        () => this.#repository.applyExternalMutation(mutate), { load: false, pointRead: true },
-      ),
-    });
-  }
-
   async ensureAccountUsageProjectionCurrent({
     required = false,
     reason = "shipped-version-check",
@@ -1036,7 +1096,11 @@ export class WorkLogUsageStore {
     if (!lane.trailing) {
       let settle;
       const promise = new Promise((resolve, reject) => { settle = { resolve, reject }; });
-      lane.trailing = { promise, settle, scope };
+      lane.trailing = { promise, settle, scope, start: Promise.withResolvers() };
+    }
+    const span = this.#startJournalSpan(scope.traceCommandId, "journal-projection-coalesce", {});
+    if (span) {
+      void lane.trailing.start.promise.then(() => this.#finishJournalSpan(span, { outcome: "succeeded" }));
     }
     return lane.trailing.promise;
   }
@@ -1051,6 +1115,7 @@ export class WorkLogUsageStore {
         this.#journalProjections.delete(key);
         return;
       }
+      trailing.start.resolve();
       this.#startWorkerProjection(key, trailing.scope).then(trailing.settle.resolve, trailing.settle.reject);
     };
     run.then(advance, advance);
@@ -1058,7 +1123,7 @@ export class WorkLogUsageStore {
   }
 
   #workerProjection({ includeClaudeUsage, projectRoots, imageBackfillVersion, traceCommandId }) {
-    return this.#repository.enqueue(() => undefined, { load: false, pointRead: true }).then(async () => {
+    return this.#repositoryBarrier(traceCommandId, "project-journal").then(async () => {
       let projection;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         projection = await this.#usageSyncStore.projectJournal({

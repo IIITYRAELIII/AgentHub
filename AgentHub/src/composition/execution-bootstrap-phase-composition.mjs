@@ -1,4 +1,6 @@
 import path from "node:path";
+import { settlePreApplyInstallerRecovery } from "../application/installer-cutover.mjs";
+import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 
 import { DurableApplicationCommandDispatcher } from "../application/durable-application-command-dispatcher.mjs";
 import { findMessageBinding } from "../infrastructure/persistence/message-bindings.mjs";
@@ -42,7 +44,6 @@ export function createExecutionBootstrapPhase({
       botMenu: settings.botMenu,
       globalWorkLogProjectRoots: settings.globalWorkLogProjectRoots,
       journalDatabaseFile: settings.journalDatabaseFile,
-      testContourJournalDatabaseFile: settings.testContourJournalDatabaseFile,
     },
     state: {
       hostState: selection.hostState,
@@ -350,9 +351,10 @@ export function createExecutionBootstrapPhase({
       const health = await api.handleDesktopControl({
         action: "runtime-health", params: {}, context: request.context,
       });
-      if (selection.hostState.stopping || !health.live || !health.ready || health.degraded
-          || health.installerCutover?.admissionClosed) return { retry: true };
-      const { contextToken, requestId, streamId, text } = request.params ?? {};
+      const { contextToken, requestId, streamId, text, expectedReleaseId } = request.params ?? {};
+      if (selection.hostState.stopping || !health.live || !health.ready
+          || health.installerCutover?.admissionClosed
+          || (expectedReleaseId && health.process?.releaseId !== expectedReleaseId)) return { retry: true };
       return infrastructure.hubMcpService.call("hub_stream_message_send", {
         context_token: contextToken, request_id: requestId, stream_id: streamId, text,
         mode: "steer", confirm_send: true,
@@ -380,13 +382,27 @@ export function createExecutionBootstrapPhase({
       signal?.throwIfAborted();
       return measure("startup-pricing-backfill", () => api.backfillWorkLogPricingMetadata(threads, { signal, propagateErrors: true }));
     },
-    retryTerminalProjections: () => api.retryPendingTurnEndProjections({ recoverProjecting: true }),
+    prepareStartupCommandAdmission: (options) => api.prepareStartupCommandAdmission(options),
+    retryTerminalProjections: (options = {}) =>
+      api.retryPendingTurnEndProjections({ ...options, recoverProjecting: true }),
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
-    startRuntimeTimers: runtime.startRuntimeTimers,
-    registerTelegramCommands: () => clients.telegram("setMyCommands", {
+    startRuntimeTimers: async () => {
+      try {
+        const health = await api.handleDesktopControl({ action: "runtime-health", params: {} });
+        await settlePreApplyInstallerRecovery({
+          store: provider.maintenanceOperations, dataDir: config.dataDir, runtimeRoot: runtimeCommandRoot, health,
+          observe: () => ({ ...agentHubRuntimeHealth.snapshot(), process: health.process,
+            live: health.live && !selection.hostState.stopping }),
+        });
+      } catch (error) {
+        console.error("Cannot settle installer recovery:", error.message);
+      }
+      return runtime.startRuntimeTimers();
+    },
+    registerTelegramCommands: ({ signal } = {}) => clients.telegram("setMyCommands", {
       commands: settings.botCommands,
-    }),
+    }, { signal, timeoutMs: 5_000 }),
     hasPendingRestart: () => Boolean(selection.hostState.restartRequest),
     finalizeRestart: api.finalizeRestartMessage,
     markReady: () => infrastructure.instanceGuard.markReady(),

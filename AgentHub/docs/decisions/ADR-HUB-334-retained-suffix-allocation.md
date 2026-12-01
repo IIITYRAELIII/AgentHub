@@ -33,4 +33,4 @@ canonical new output, other public versions, Android hash/floor and overflow,
 foreign/partial/unknown metadata refusal, and actual frozen runtime preparation
 followed by a competing attempt refused before copying/building. Separately,
 the two retained original manifests are exercised read-only from copied audit
-inputs, without opening or changing the live Test Contour.
+inputs.

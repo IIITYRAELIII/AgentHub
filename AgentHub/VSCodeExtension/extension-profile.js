@@ -11,14 +11,6 @@ const PROFILES = Object.freeze({
     panelType: "agentHub.editor",
     themeKey: "agentHub.theme",
   }),
-  "test-contour": Object.freeze({
-    name: "test-contour",
-    title: "Agent Hub Test",
-    viewId: "agentHubTestContour.view",
-    commandPrefix: "agentHubTestContour",
-    panelType: "agentHubTestContour.editor",
-    themeKey: "agentHubTestContour.theme",
-  }),
 });
 
 function profileRuntimeRoot(profile, {
@@ -26,20 +18,17 @@ function profileRuntimeRoot(profile, {
   platform = process.platform,
   home = homedir(),
 } = {}) {
-  const testContour = profile.name === "test-contour";
-  const configured = environment[
-    testContour ? "AGENT_HUB_TEST_CONTOUR_ROOT" : "AGENT_HUB_RUNTIME_ROOT"
-  ];
+  const configured = environment.AGENT_HUB_RUNTIME_ROOT;
   if (configured) return path.resolve(configured);
   if (platform === "win32") {
     return path.resolve(
       environment.LOCALAPPDATA ?? path.join(home, "AppData", "Local"),
-      testContour ? "AgentHub-TestContour" : "AgentHub",
+      "AgentHub",
     );
   }
   return path.resolve(
     environment.XDG_STATE_HOME ?? path.join(home, ".local", "state"),
-    testContour ? "agent-hub-test-contour" : "agent-hub",
+    "agent-hub",
   );
 }
 

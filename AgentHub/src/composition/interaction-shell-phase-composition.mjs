@@ -219,6 +219,7 @@ export function createInteractionShellPhase({
       updateDeferredDesktopReceipt: api.updateDeferredDesktopReceipt,
       updateDeferredMessage: api.updateDeferredMessage,
       scheduleNextDeferredInput: api.scheduleNextDeferredInput,
+      wakeDeferredInputs: api.wakeDeferredInputs,
       startTurn: api.startTurn,
       launchTurn: api.launchTurn,
       runTaskTitle: api.runTaskTitle,

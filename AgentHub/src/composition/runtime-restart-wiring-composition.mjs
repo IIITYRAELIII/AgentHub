@@ -56,11 +56,11 @@ export function createRuntimeRestartWiring({
     return count;
   }
 
-  async function performRestart() {
-    if (!restartRequestService.canPerform(getRestartRequest()?.operationId)) {
+  async function performRestart(operationId = getRestartRequest()?.operationId) {
+    if (!restartRequestService.canPerform(operationId)) {
       return { status: "reconciling" };
     }
-    const result = await runtimeRestartController.perform();
+    const result = await runtimeRestartController.perform(operationId);
     if (result.status === "failed") process.exitCode = 1;
     return result;
   }

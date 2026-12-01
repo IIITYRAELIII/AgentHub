@@ -136,7 +136,7 @@ chain must restore the verified same current, retain config/cursor/UNKNOWN data,
 and preserve failed-original readback with one replacement. Local transport and
 fake external providers remain explicit; historical run13 keeps its own pins.
 
-`distribution/whole_update.mjs` uses complete verified runtime artifacts and the
+The installed-artifact validation used complete verified runtime artifacts and the
 actual Hub composition, authenticated per-root Desktop IPC, existing restart
 admission/drain, SQLite, stopped backup, native RuntimeHost, installer and startup.
 Only external metadata/assets and provider/Telegram peers are controlled. Local

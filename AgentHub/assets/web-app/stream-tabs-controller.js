@@ -583,7 +583,7 @@
       ? observedFinalIdentityByTaskId
       : new Map();
     const finalIdentity = (task) => {
-      const final = task?.latestFinal;
+      const final = task?.readyFinal ?? task?.latestFinal;
       const provider = String(final?.provider ?? "").trim().toLowerCase();
       const threadId = String(final?.threadId ?? "").trim();
       const turnId = String(final?.turnId ?? "").trim();

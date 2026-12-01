@@ -15,14 +15,16 @@ const row = (index, text = `block-${index}`) => ({ type: "response_item", payloa
 } });
 const jsonl = rows => `${rows.map(value => JSON.stringify(value)).join("\n")}\n`;
 
-test("large non-trace tool results cannot hide a later exact streaming quote source", async () => {
+test("large tool results and item completion events cannot hide a later exact streaming quote source", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub469-tool-result-"));
   const file = path.join(directory, "rollout.jsonl");
   try {
     const output = "image or tool result ".repeat(230_000);
     const ignored = ["custom_tool_call_output", "customToolCallOutput", "function_call_output", "functionCallOutput"]
       .map(type => ({ type: "response_item", payload: { type, call_id: "old-tool", output } }));
-    const source = jsonl([meta, ...ignored, row(7, "Exact currently visible source")]);
+    const fileChange = { type: "event_msg", payload: { type: "item_completed", turn_id: "old-turn",
+      item: { type: "FileChange", id: "old-edit", stdout: output } } };
+    const source = jsonl([meta, ...ignored, fileChange, row(7, "Exact currently visible source")]);
     await writeFile(file, source);
     const page = await readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-7" });
     assert.equal(page.groups[0].reasoning, "Exact currently visible source");
@@ -65,6 +67,7 @@ test("compaction projection cannot admit oversized trace data or malformed recor
     for (const record of [
       JSON.stringify(row(1, huge)),
       JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: turnId, text: huge } }),
+      `{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","stdout":"${huge}\\q"}}}`,
       JSON.stringify({ type: "compacted", payload: { text: huge } }).slice(0, -1),
       `{"type":"compacted","payload":{"text":"${huge}\\q"}}`,
       `{"type":"compacted","payload":{"text":"${huge}"},"type":"response_item"}`,
@@ -108,6 +111,44 @@ test("worker preview stays bounded; explicit pages recover every exact block wit
     await writeFile(file, source.replace("block-1", "other-1") + jsonl([row(600)]));
     await assert.rejects(readCodexTracePageInWorker(file, { ...first, groups: undefined, offset: 50 }), /prefix changed/);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("large-turn exact reuse verifies bytes and rejects a duplicate in the appended suffix", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub583-exact-large-turn-"));
+  const file = path.join(directory, "rollout.jsonl");
+  const groupId = "commentary:analysis-300";
+  const request = { turnId, groupId };
+  const source = jsonl([meta, ...Array.from({ length: 600 }, (_, index) => row(index))]);
+  try {
+    await writeFile(file, source);
+    const exact = await readCodexTracePageInWorker(file, request);
+    assert.equal(exact.groups[0].reasoning, "block-300");
+    assert.deepEqual(await readCodexTracePageInWorker(file, request), exact);
+    const other = await readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-599" });
+    assert.equal(other.groups[0].reasoning, "block-599");
+    await appendFile(file, jsonl([row(300)]));
+    await assert.rejects(readCodexTracePageInWorker(file, request), /missing or ambiguous/);
+    await writeFile(file, source.replace("block-300", "other-300"));
+    assert.equal((await readCodexTracePageInWorker(file, request)).groups[0].reasoning, "other-300");
+    await assert.rejects(readCodexTracePageInWorker(file, { ...request, sourceHash: exact.sourceHash }), /prefix changed/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("exact trace resolves a complete first session record beyond the ordinary provenance window", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "agent-hub-long-trace-provenance-"));
+  const file = path.join(folder, "rollout.jsonl");
+  try {
+    const wideMeta = { ...meta, payload: { ...meta.payload, instructions: "Ж".repeat(150_000) } };
+    await writeFile(file, jsonl([wideMeta, row(1, "exact after long session metadata")]));
+    assert.equal((await readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-1" })).groups[0].reasoning,
+      "exact after long session metadata");
+    await writeFile(file, jsonl([wideMeta, row(1), { ...meta, payload: { id: "different-session" } }]));
+    await assert.rejects(readCodexTracePageInWorker(file, { turnId, groupId: "commentary:analysis-1" }), /identity unavailable/u);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
 });
 
 test("trace lookup rejects duplicate identities, foreign turns and oversized blocks explicitly", async () => {

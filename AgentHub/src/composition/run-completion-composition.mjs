@@ -16,6 +16,7 @@ function setBoundedMapValue(map, key, value, limit) {
 
 export function createRunCompletionComposition({
   config,
+  lookupInterstreamOrigin,
   taskRuns,
   currentTarget,
   findProject,
@@ -43,6 +44,7 @@ export function createRunCompletionComposition({
   revokeRunAdmission,
   turnEndNotifications,
   runJournal,
+  providerTurnTelemetryStore,
   lastSeenTaskTurnIds,
   codexTurnStarts,
   discardContextCompactionRun,
@@ -104,10 +106,11 @@ export function createRunCompletionComposition({
     afterLocalRetirement: () => wakeDeferredInputs(),
   });
 
-  const terminalStore = new ProviderTurnTerminalStore({ dataDir: config.dataDir });
+  const terminalStore = new ProviderTurnTerminalStore({ dataDir: config.dataDir, lookupInterstreamOrigin });
   const terminalCommits = new TerminalTurnCommitService({
     store: terminalStore,
     messageCommands: runtimeStateStore,
+    readTerminalTelemetry: (identity) => providerTurnTelemetryStore?.terminalEvidence(identity),
     commandTrace,
   });
 
@@ -121,6 +124,7 @@ export function createRunCompletionComposition({
     flushTurnProjections: (...args) => runJournal.flushTurnProjections(...args),
     ensureTurnUsageFact: (...args) => runJournal.ensureTurnUsageFact(...args),
     readTurnProjection: (...args) => runJournal.turnProjectionStatus(...args),
+    recoverTurnCompletion: (...args) => runJournal.recoverTurnCompletion(...args),
     finalizeRunDelivery,
     rememberLastMessage: (...args) => runJournal.rememberLastMessage(...args),
     rememberSeenTurn: (task, turnId) => {

@@ -103,6 +103,41 @@
     return TERMINAL_STATES.has(projectionState(value));
   }
 
+  function historyFinalKey(message, legacyFinal) {
+    if (message.role !== "agent" || message.kind === "subagent" || !text(message.itemId)
+      || message.projectionAuthority !== "canonical" || message.projectionState !== "completed") return "";
+    const identity = providerEntityIdentity(message);
+    const revision = terminalRevision(message);
+    if (message.terminalRevisionMigrationGuard && (!legacyFinal || revision !== Number(legacyFinal.revision)
+      || providerTurnIdentity(message) !== providerTurnIdentity(legacyFinal))) return "";
+    return identity && revision ? `${identity}\0${revision}` : "";
+  }
+
+  async function retainCompleteHistoryFinals(previous, incoming, legacyFinal) {
+    if (!global.crypto?.subtle || !previous.length) return incoming;
+    let previousByKey;
+    return Promise.all(incoming.map(async message => {
+      const originalHash = message.transportOriginalTextSha256;
+      if (typeof originalHash !== "string" || !/^[a-f0-9]{64}$/u.test(originalHash)) return message;
+      const key = historyFinalKey(message, legacyFinal);
+      if (!key) return message;
+      previousByKey ??= new Map(previous.map(final => [historyFinalKey(final, legacyFinal), final]));
+      const retained = previousByKey.get(key);
+      if (typeof retained?.text !== "string" || retained.transportOriginalTextSha256) return message;
+      try {
+        // Hash the JSON string on both sides, including escape sequences.
+        const encoded = new TextEncoder().encode(JSON.stringify(retained.text));
+        const digest = new Uint8Array(await global.crypto.subtle.digest("SHA-256", encoded));
+        const actualHash = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+        if (actualHash !== originalHash) return message;
+        const { transportOriginalTextSha256: _proof, ...projected } = message;
+        return { ...projected, text: retained.text };
+      } catch {
+        return message;
+      }
+    }));
+  }
+
   function authorityRank(value) {
     const authority = text(value?.projectionAuthority).toLowerCase();
     return authority === "canonical" ? 3 : authority === "terminal" ? 2 : authority === "live" ? 1 : 0;
@@ -259,6 +294,7 @@
     projectionState,
     providerTurnIdentity,
     reduceProjectionEntity,
+    retainCompleteHistoryFinals,
     submissionAliases,
   });
 })(globalThis);
