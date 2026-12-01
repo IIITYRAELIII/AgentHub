@@ -9,6 +9,7 @@ import { readCodexTracePageInWorker } from "../../src/providers/codex/codex-roll
 import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSourceText } from "../../src/providers/codex/codex-agent-message-reducer.mjs";
 import { upsertRunReasoningBlock } from "../../src/domain/run-activity.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
+import { withDurableMessageMetadata } from "../../src/domain/stream-message-pin.mjs";
 import { codexAssistantResponseProjection, bindResponseAnnotationTarget } from "../../src/domain/codex-response-annotation.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
@@ -39,6 +40,197 @@ function liveSnapshot(run, version) {
 const historyFor = activity => ({ provider: "codex", threadId: "thread-a", streamId: "stream-a",
   start: 0, end: 1, total: 1, messageTotal: 1, version: "citation-context",
   items: codexRolloutHistory(activity) });
+
+test("a live final and its retained alias quote the same canonical body across handoff", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5_000);
+    const text = "First exact fragment, then the second fragment.";
+    const identity = { provider: binding.provider, threadId: binding.threadId, turnId,
+      itemId: "ordinary-final", role: "agent" };
+    const history = { ...binding, start: 0, end: 1, total: 1, version: "final-body-handoff", items: [{
+      id: turnId, status: "completed", completed: true, messages: [
+        { role: "user", itemId: "ordinary-prompt", text: "Summarize." },
+        { ...identity, phase: "final_answer", text },
+      ],
+    }] };
+    const errors = await openFixture(page, { fixtureHistory: history, surface: "browser", localWeb: true });
+    await page.evaluate(() => {
+      window.AgentHub.showSelectedTask();
+      window.__quoteSourceTrace = [];
+      window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__quoteSourceTrace.push(...events));
+    });
+    const retained = page.locator('[data-chat-log] article[data-item-id="ordinary-final"] .msg-body');
+    await retained.waitFor();
+    const live = page.locator("[data-chat-live] [data-live-body]");
+    const addLive = (owner, body) => page.evaluate(({ owner, body }) => window.AgentHub.setLive("stream-a", {
+      ...owner, text: body, responsePhase: "final_answer",
+    }), { owner, body });
+    const menu = page.locator('[data-action="annotate-selection"]');
+    const quote = async (surface, start, end, beforeAccept) => {
+      await surface.scrollIntoViewIfNeeded();
+      await surface.evaluate((node, { start, end }) => {
+        const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, start, end);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }, { start, end });
+      await surface.click({ button: "right", position: { x: 8, y: 8 } });
+      await menu.waitFor();
+      if (beforeAccept) await beforeAccept();
+      await menu.click();
+    };
+    const draft = () => page.evaluate(() => composerDraftState("stream-a").annotations);
+    const cards = page.locator("[data-annotations] .annotation-quote");
+    const first = "First exact fragment";
+    await addLive(identity, text);
+    assert.notEqual(await live.evaluate(node => node.closest("[data-message-key]").dataset.messageKey),
+      await retained.evaluate(node => node.closest("[data-message-key]:not([data-message-key=''])").dataset.messageKey));
+    await quote(live, 0, first.length);
+    await cards.filter({ hasText: first }).waitFor();
+    const firstSource = (await draft())[0].source;
+    assert.deepEqual([firstSource.threadId, firstSource.turnId, firstSource.itemId, firstSource.start, firstSource.end],
+      [identity.threadId, identity.turnId, identity.itemId, 0, first.length]);
+
+    const refused = page.getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true });
+    await quote(live, 0, first.length, () => addLive({ ...identity, itemId: "next-final" }, text + " A different ending."));
+    await refused.waitFor();
+    assert.equal((await draft()).length, 1, "a reused live DOM node cannot supply another item's surface hash");
+
+    await addLive(identity, text.replace("second", "stale"));
+    await quote(live, 0, first.length);
+    await refused.waitFor();
+    assert.equal((await draft()).length, 1);
+
+    await page.evaluate(() => window.AgentHub.setLive("stream-a", null));
+    const second = "the second fragment";
+    const start = text.indexOf(second);
+    await quote(retained, start, start + second.length, () => page.evaluate(message => {
+      window.AgentHub.setMessages("stream-a", [message]);
+    }, { id: "history-repaint", ...identity, text }));
+    await cards.filter({ hasText: second }).waitFor();
+    const secondSource = (await draft())[1].source;
+    assert.deepEqual([secondSource.messageKey, secondSource.contentHash, secondSource.surfaceHash],
+      [firstSource.messageKey, firstSource.contentHash, firstSource.surfaceHash]);
+    assert.notEqual(secondSource.selectionHash, firstSource.selectionHash);
+
+    await quote(retained, 0, first.length, () => page.evaluate(message => {
+      window.AgentHub.setMessages("stream-a", [message]);
+    }, { id: "unrelated-repaint", ...identity, itemId: "unrelated-final", text }));
+    await refused.waitFor();
+    assert.equal((await draft()).length, 2, "identical text from another native item cannot take over the selection");
+    const decisions = await page.evaluate(async () => {
+      for (let batch = 0; batch < 12; batch += 1) await window.AgentHubCommandTrace.flush();
+      return window.__quoteSourceTrace.filter(event => event.metadata?.action === "annotation-source")
+        .map(event => event.metadata.decision).filter(Boolean);
+    });
+    assert.deepEqual(decisions, ["source-replaced", "source-body-changed", "source-projection-missing"]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+for (const role of ["user", "agent"]) {
+  test(`retained pinnable ${role} body preserves quote identity across history replacement`, { timeout: 30_000 }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      page.setDefaultTimeout(5_000);
+      const { provider, threadId } = binding;
+      const text = "The exact fragment is visible in saved history.";
+      const fragment = "The exact fragment";
+      const turn = withDurableMessageMetadata({
+        id: turnId, status: "completed", completed: true, messages: [
+          { role: "user", itemId: "saved-user", clientUserMessageId: "saved-user-command", text },
+          { role: "agent", itemId: "saved-agent", phase: "final_answer", text },
+        ],
+      }, binding);
+      const pinnedHistory = { ...binding, start: 0, end: 1, total: 1, version: "pinnable-bodies", items: [turn] };
+      const original = turn.messages.find(message => message.role === role);
+      assert.equal(original.pinEligible, true);
+      const errors = await openFixture(page, { fixtureHistory: pinnedHistory, surface: "browser", localWeb: true });
+      await page.evaluate(() => {
+        window.AgentHub.showSelectedTask();
+        window.__quoteSourceTrace = [];
+        window.__quotePinIntents = [];
+        window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__quoteSourceTrace.push(...events));
+        document.addEventListener("agenthub:intent", event => {
+          if (event.detail.type === "message-pin:set") window.__quotePinIntents.push(event.detail.messageKey);
+        });
+      });
+      const stack = page.locator(`[data-chat-log] .msg-stack-${role}`).filter({
+        has: page.locator(`article[data-item-id="${original.itemId}"]`),
+      });
+      const article = stack.locator(`article[data-item-id="${original.itemId}"]`);
+      const body = article.locator(".msg-body");
+      await body.waitFor();
+      assert.equal(await article.getAttribute("data-message-key"), original.messageKey);
+      assert.notEqual(await stack.getAttribute("data-message-key"), original.messageKey);
+      await stack.locator("[data-message-pin]").press("Enter");
+      assert.deepEqual(await page.evaluate(() => window.__quotePinIntents), [original.messageKey]);
+      const messages = turn.messages.map(message => ({ ...message, provider, threadId, turnId,
+        id: `reloaded:${message.itemId}`, projectionState: "completed" }));
+      const menu = page.locator('[data-action="annotate-selection"]');
+      const openMenu = async (end = fragment.length) => {
+        await body.scrollIntoViewIfNeeded();
+        await body.evaluate((node, offset) => {
+          const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, 0, offset);
+          getSelection().removeAllRanges();
+          getSelection().addRange(range);
+        }, end);
+        await body.click({ button: "right", position: { x: 8, y: 8 } });
+        await menu.waitFor();
+      };
+      const cards = page.locator("[data-annotations] .annotation-quote");
+      const firstText = "The exact";
+      await openMenu(firstText.length);
+      await menu.click();
+      await cards.getByText(firstText, { exact: true }).waitFor();
+      const [cold] = await page.evaluate(() => composerDraftState("stream-a").annotations);
+      await openMenu();
+      await page.evaluate(next => window.AgentHub.setMessages("stream-a", next), messages);
+      await menu.click();
+      await cards.getByText(fragment, { exact: true }).waitFor();
+      const [, annotation] = await page.evaluate(() => composerDraftState("stream-a").annotations);
+      assert.equal(annotation.source.role, role);
+      assert.equal(annotation.source.version, role === "user" ? 1 : 2);
+      assert.equal(annotation.source.threadId, threadId);
+      if (role === "user") assert.equal(annotation.source.clientUserMessageId, original.clientUserMessageId);
+      else assert.deepEqual([annotation.source.turnId, annotation.source.itemId], [turnId, original.itemId]);
+      assert.deepEqual([annotation.source.messageKey, annotation.source.contentHash, annotation.source.surfaceHash],
+        [cold.source.messageKey, cold.source.contentHash, cold.source.surfaceHash]);
+
+      await page.evaluate(({ next, annotation }) => {
+        window.AgentHub.setMessages("stream-a", [...next, {
+          id: "quoting-message", role: "user", text: "Open the saved citation.",
+          responseAnnotations: [{ text: annotation.quote, source: annotation.source }],
+        }]);
+      }, { next: messages, annotation });
+      await page.locator('[data-message-id="quoting-message"] [data-response-annotation-source]').click();
+      const highlight = body.locator(".msg-source-citation-highlight");
+      await highlight.waitFor();
+      assert.equal(await highlight.innerText(), fragment);
+
+      await page.evaluate(next => window.AgentHub.setMessages("stream-a", next), messages);
+      await openMenu();
+      await page.evaluate(({ next, role }) => {
+        window.AgentHub.setMessages("stream-a", next.map(message => message.role === role ? {
+          ...message, id: "unrelated-body", itemId: "unrelated-item",
+          ...(role === "user" ? { clientUserMessageId: "unrelated-command" } : {}),
+        } : message));
+      }, { next: messages, role });
+      await menu.click();
+      await page.getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true }).waitFor();
+      assert.equal((await page.evaluate(() => composerDraftState("stream-a").annotations)).length, 2);
+      const decisions = await page.evaluate(async () => {
+        for (let batch = 0; batch < 12; batch += 1) await window.AgentHubCommandTrace.flush();
+        return window.__quoteSourceTrace.filter(event => event.metadata?.action === "annotation-source")
+          .map(event => event.metadata.decision).filter(Boolean);
+      });
+      assert.deepEqual(decisions, ["source-projection-missing"]);
+      assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+}
 
 test("a retained exact body opens beyond the current page and a wrong hash shows a result", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-source-"));
