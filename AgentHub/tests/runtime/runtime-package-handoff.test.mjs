@@ -23,6 +23,7 @@ import { packageBackupRecoveryRequest, recoverPackageBackup, assertPackageBackup
   settlePackageBackupRecoveryStage } from "../../src/runtime/runtime-package-backup-recovery.mjs";
 import { readInterprocessLockStatus } from "../../src/infrastructure/process/interprocess-lock.mjs";
 import { relativeModuleSpecifiers } from "../../src/infrastructure/filesystem/module-import-specifiers.mjs";
+import { prepareWindowsLockDirectoryPublisher } from "../../src/infrastructure/process/windows-lock-directory-publication.mjs";
 import { buildWindowsRuntimeHost, runtimeHostSourceHash, RUNTIME_HOST_SOURCE_INPUTS } from "../helpers/external-runtime-builder.fixture.mjs";
 
 const noop = async () => {};
@@ -287,7 +288,7 @@ async function fixture(t, phase = "package-writers-closed") {
   return { root, dataDir, scratchRoot, store, binding, envelope };
 }
 
-test("real package preparation keeps backup outside runtime-local TEMP and binds its physical scratch", async t => {
+test("new package preparation keeps only manifest scratch and reuses the admitted Host", async t => {
   const f = await versionedFixture(t);
   const manifest = JSON.parse(await readFile(f.binding.target.runtimeManifest.file, "utf8"));
   manifest.releaseVersion = "2.1.4+build.29900000";
@@ -297,6 +298,7 @@ test("real package preparation keeps backup outside runtime-local TEMP and binds
   f.binding.target.version = manifest.releaseVersion;
   f.binding.target.packageManifestSha256 = "b".repeat(64);
   const temp = path.join(f.root, "temp"); await mkdir(temp);
+  await writeFile(path.join(f.root, "releases", "old", "AgentHub.RuntimeHost.exe"), await readFile(f.binding.hostCopy));
   const priorTemp = process.env.TEMP, priorTmp = process.env.TMP;
   t.after(() => {
     if (priorTemp === undefined) delete process.env.TEMP; else process.env.TEMP = priorTemp;
@@ -318,14 +320,13 @@ test("real package preparation keeps backup outside runtime-local TEMP and binds
   assert.deepEqual(envelope.binding.scratch, await packageDirectory(envelope.binding.scratchRoot));
   f.store.transition(f.binding.operationId, { metadata: { packageHandoff: envelope } });
   await preflightPackageRestart(f.store.getReadonly(f.binding.operationId));
-  let backedUp = false;
+  const originalDatabase = await readFile(path.join(f.dataDir, "runtime.sqlite"));
   await continuePackageRestart({ store: f.store, operationId: f.binding.operationId, assertRetired: noop,
-    backup: async args => { const saved = await backupStoppedRuntime(args); backedUp = true; return saved; },
+    backup: async () => assert.fail("fresh admissions cannot produce a backup"),
     install: async () => {
-      assert.equal(backedUp, true);
-      const db = new DatabaseSync(path.join(envelope.binding.scratchRoot, "backup/data/runtime.sqlite"), { readOnly: true });
-      try { assert.ok(db.prepare("SELECT count(*) AS n FROM maintenance_operations").get().n > 0); }
-      finally { db.close(); }
+      assert.equal(envelope.binding.hostCopy, path.join(f.root, "releases", "old", "AgentHub.RuntimeHost.exe"));
+      await assert.rejects(readFile(path.join(envelope.binding.scratchRoot, "backup", "data", "runtime.sqlite")), { code: "ENOENT" });
+      assert.ok(originalDatabase.length > 0);
     }, verifyInstalled: noop, launch: async () => ({ pid: 900 }),
     ready: async () => { f.store.settle(f.binding.operationId, { succeeded: true, phase: "completed" }); },
   });
@@ -360,7 +361,8 @@ async function recoveryHelper(t) {
   const base = path.join(source, "WIP"); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, "package-backup-recovery-test-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const pending = ["src/runtime/runtime-package-handoff.mjs"], included = new Set();
+  const pending = ["src/runtime/runtime-package-handoff.mjs",
+    "src/infrastructure/process/release-lock-publisher.cs"], included = new Set();
   while (pending.length) {
     const file = pending.shift();
     if (included.has(file)) continue;
@@ -382,6 +384,10 @@ async function recoveryHelper(t) {
   await writeFile(path.join(root, "AgentHub.RuntimeHost.source.sha256"), await runtimeHostSourceHash(source));
   await writeFile(path.join(root, "AgentHub.RuntimeHost.exe.sha256"), (await packageFile(path.join(root, "AgentHub.RuntimeHost.exe"))).sha256);
   included.add("AgentHub.RuntimeHost.source.sha256"); included.add("AgentHub.RuntimeHost.exe.sha256");
+  const lockPublisher = await prepareWindowsLockDirectoryPublisher();
+  await cp(await lockPublisher.ownedTaskProcessExecutable(), path.join(root, "ReleaseLockPublisher.exe"));
+  await writeFile(path.join(root, "ReleaseLockPublisher.source.sha256"), lockPublisher.provenance.sourceHash);
+  included.add("ReleaseLockPublisher.exe"); included.add("ReleaseLockPublisher.source.sha256");
   await writeFile(path.join(root, "package.json"), '{"name":"agent-hub","version":"2.1.5"}');
   included.add("AgentHub.RuntimeHost.exe"); included.add("package.json");
   const files = [];

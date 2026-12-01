@@ -1,6 +1,5 @@
 import { spawn, execFile } from "node:child_process";
-import { constants } from "node:fs";
-import { copyFile, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
@@ -23,70 +22,89 @@ import { assertOldPackageCurrent } from "../infrastructure/filesystem/runtime-pa
 import { manifestVersionIdentity } from "../domain/agent-hub-version.mjs";
 import { callDesktopControl } from "../infrastructure/process/desktop-control.mjs";
 import { runtimeStatus } from "./runtime-manager.mjs";
+import { assertReadyPackageVolume } from "./ready-package-installation.mjs";
 
 const execute = promisify(execFile);
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const terminal = (operation) => ["succeeded", "failed"].includes(operation?.status);
 
-// Reuse the SHA-pinned recipient's verified ZIP reader. The current Node
-// owner alone installs, and Python joins it before removing its extraction.
-const extractAndInstallPackage = String.raw`
-import base64
-import hashlib
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-import types
+const inspectArchiveManifests = String.raw`
+import base64, hashlib, json, sys, zipfile
+archive, expected_sha = sys.argv[1:]
+with open(archive, "rb") as stream:
+    digest = hashlib.sha256()
+    while chunk := stream.read(1024 * 1024):
+        digest.update(chunk)
+    if digest.hexdigest() != expected_sha:
+        raise ValueError("Selected archive SHA-256 differs")
+    stream.seek(0)
+    with zipfile.ZipFile(stream) as package:
+        def exact(name):
+            entries = [entry for entry in package.infolist() if entry.filename.casefold() == name]
+            if len(entries) != 1 or entries[0].filename != name or entries[0].file_size > 8 * 1024 * 1024:
+                raise ValueError("Package manifest identity differs")
+            return package.read(entries[0])
+        descriptor = exact("package-manifest.json")
+        manifest = exact("runtime/runtime-manifest.json")
+        print(json.dumps({"schema":1,"kind":"verified-package-input","releaseId":json.loads(descriptor)["releaseId"],
+                          "packageManifestSha256":hashlib.sha256(descriptor).hexdigest(),
+                          "runtimeManifestSha256":hashlib.sha256(manifest).hexdigest(),
+                          "runtimeManifestBase64":base64.b64encode(manifest).decode("ascii")}))
+`;
 
-installer, installer_sha, archive, archive_sha, scratch, *installation = sys.argv[1:]
-installer_path = Path(installer)
-code = installer_path.read_bytes()
+const extractAndInstallPackage = String.raw`
+import hashlib, json, os, subprocess, sys, tempfile, types, zipfile
+from pathlib import Path
+installer, installer_sha, archive, archive_sha, parent, node, source, binding, runtime_root = sys.argv[1:]
+code = Path(installer).read_bytes()
 if hashlib.sha256(code).hexdigest() != installer_sha:
     raise ValueError("Admitted package reader changed")
 reader = types.ModuleType("agent_hub_verified_archive_reader")
 reader.__file__ = installer
 sys.modules[reader.__name__] = reader
 exec(compile(code, installer, "exec"), reader.__dict__)
-with tempfile.TemporaryDirectory(prefix="verified-package-", dir=scratch) as temporary:
-    package = Path(temporary)/"verified"
-    descriptor = reader.extract_verified(Path(archive), archive_sha, package)
-    if not installation:
-        manifest = (package/"runtime/runtime-manifest.json").read_bytes()
-        print(json.dumps({"schema": 1, "kind": "verified-package-input", "releaseId": descriptor["releaseId"],
-                          "packageManifestSha256": hashlib.sha256((package/"package-manifest.json").read_bytes()).hexdigest(),
-                          "runtimeManifestSha256": hashlib.sha256(manifest).hexdigest(),
-                          "runtimeManifestBase64": base64.b64encode(manifest).decode("ascii")}))
+with tempfile.TemporaryDirectory(prefix=".agenthub-payload-", dir=parent) as staging:
+    package = Path(staging)/"verified"
+    target = json.loads(binding)["target"]
+    installed = Path(runtime_root)/"releases"/target["releaseId"]/"runtime-manifest.json"
+    admitted = Path(target["runtimeManifest"]["file"]).read_bytes()
+    if hashlib.sha256(admitted).hexdigest() != target["runtimeManifest"]["sha256"]:
+        raise ValueError("Admitted runtime manifest changed")
+    prepared_sha = json.loads(admitted).get("distributionSource", {}).get("preparedManifestSha256")
+    if installed.is_file() and reader.file_hash(installed) in (target["runtimeManifest"]["sha256"], prepared_sha):
+        if reader.file_hash(Path(archive)) != archive_sha:
+            raise ValueError("Selected archive SHA-256 differs")
+        with zipfile.ZipFile(archive) as source_zip:
+            descriptor = source_zip.read("package-manifest.json")
+        if hashlib.sha256(descriptor).hexdigest() != target["packageManifestSha256"]:
+            raise ValueError("Admitted package inventory changed")
+        package.mkdir()
+        (package/"package-manifest.json").write_bytes(descriptor)
     else:
-        node, source, binding = installation
-        environment = {key: value for key, value in os.environ.items()
-                       if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
-        installed = subprocess.run([node, "--input-type=module", "--eval", source, str(package), binding],
-                                   env=environment, check=False)
-        sys.exit(installed.returncode)
+        reader.extract_verified(Path(archive), archive_sha, package)
+    environment = {key: value for key, value in os.environ.items()
+                   if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
+    installed = subprocess.run([node, "--input-type=module", "--eval", source, str(package), binding],
+                               env=environment, check=False)
+sys.exit(installed.returncode)
 `;
 
-function readVerifiedPackageArgs({ archive, installer }, scratchRoot) {
-  return ["-I", "-B", "-c", extractAndInstallPackage, installer.file, installer.sha256,
-    archive.file, archive.sha256, scratchRoot];
-}
-
 async function installStoppedPackage(binding) {
-  const installSource = `
+  const { archive, installer } = binding.target;
+  const source = `
     import { installReadyPackage } from ${JSON.stringify(new URL("./ready-package-installation.mjs", import.meta.url).href)};
     import { assertOldPackageCurrent } from ${JSON.stringify(new URL("../infrastructure/filesystem/runtime-package-current.mjs", import.meta.url).href)};
     const [packageRoot, serialized] = process.argv.slice(1);
     const binding = JSON.parse(serialized);
     await installReadyPackage({ packageRoot, runtimeRoot: binding.runtimeRoot, command: "install" }, {
-      expectedPackage: binding.target,
-      assertCurrent: () => assertOldPackageCurrent(binding),
+      expectedPackage: binding.target, assertCurrent: () => assertOldPackageCurrent(binding),
     });
   `;
   try {
-    await execute("python", [...readVerifiedPackageArgs(binding.target, binding.scratchRoot),
-      process.execPath, installSource, JSON.stringify(binding)],
+    await execute("python", ["-I", "-B", "-c", extractAndInstallPackage, installer.file, installer.sha256,
+      archive.file, archive.sha256, binding.payloadParent?.directory ?? path.dirname(binding.runtimeRoot),
+      process.execPath, source, JSON.stringify(binding),
+      binding.runtimeRoot],
     { cwd: binding.scratchRoot, windowsHide: true, maxBuffer: 1024 * 1024 });
   } catch (error) {
     if (typeof error.stderr === "string" && error.stderr.trim()) error.message = error.stderr.trim();
@@ -133,7 +151,6 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
   const current = await captureCurrent(environment.AGENT_HUB_RUNTIME_ROOT, dataDir,
     { hostPid: Number(environment.AGENT_HUB_HOST_PID), verifyReady: waitForRuntimeReplacement });
   if (current.old.releaseId === target.releaseId) throw new Error("Target is already the running release");
-  await preflightRuntimeBackupScope({ runtimeRoot: current.runtimeRoot });
   // The verified public installer already belongs to the retained external
   // package. Ambient TEMP can be inside the installed runtime (acceptance too).
   const packageParent = await packageDirectory(path.dirname(target.installer.file));
@@ -141,9 +158,9 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
   const scratchRoot = await mkdtemp(path.join(packageParent.directory, "agent-hub-package-"));
   await protectRuntimeDirectory(scratchRoot);
   const scratch = await packageDirectory(scratchRoot);
-  await preflightRuntimeBackupDestination({ runtimeRoot: current.runtimeRoot,
-    destination: path.join(scratchRoot, "backup") });
-  const inspection = await inspect("python", readVerifiedPackageArgs(target, scratchRoot), {
+  const payloadParent = await packageDirectory(path.dirname(current.runtimeRoot));
+  await assertReadyPackageVolume({ packageRoot: payloadParent.directory, runtimeRoot: path.join(current.runtimeRoot, "releases") });
+  const inspection = await inspect("python", ["-I", "-B", "-c", inspectArchiveManifests, target.archive.file, target.archive.sha256], {
     windowsHide: true, encoding: "utf8", maxBuffer: 12 * 1024 * 1024,
   });
   const inspected = JSON.parse(inspection.stdout);
@@ -154,13 +171,12 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
   const manifestFile = path.join(scratchRoot, "runtime-manifest.public.json");
   await writeFile(manifestFile, publicManifest, { flag: "wx" });
   target.runtimeManifest = await packageFile(manifestFile);
-  await assertPackagePreflight({ ...current, target });
-  const hostCopy = path.join(scratchRoot, "AgentHub.RuntimeHost.exe");
-  await copyFile(current.old.launcher.file, hostCopy, constants.COPYFILE_EXCL);
+  await assertPackagePreflight({ ...current, target, payloadParent });
+  const hostCopy = path.join(current.runtimeRoot, "releases", current.old.releaseId, "AgentHub.RuntimeHost.exe");
   if ((await packageFile(hostCopy)).sha256 !== current.old.launcher.sha256) {
-    throw new Error("Copied handoff Host differs from the admitted current Host");
+    throw new Error("Manifested handoff Host differs from the admitted current Host");
   }
-  const binding = { operationId: input.operationId, ...current, target, scratchRoot, hostCopy, scratch,
+  const binding = { operationId: input.operationId, ...current, target, scratchRoot, hostCopy, scratch, payloadParent,
     stopPolicy: { schema: 1, gracefulMs: 120_000, forcedMs: 45_000 } };
   return { schema: 1, binding, sha256: packageBindingDigest(binding) };
 }
@@ -193,7 +209,7 @@ export async function preflightPackageRestart(request) {
   const binding = packageHandoffBinding(request);
   await assertPackageFiles(binding.target);
   await assertPackagePreflight(binding);
-  await preflightRuntimeBackupScope({ runtimeRoot: binding.runtimeRoot });
+  if (!binding.payloadParent) await preflightRuntimeBackupScope({ runtimeRoot: binding.runtimeRoot });
   await assertPackageScratch(binding);
 }
 
@@ -201,6 +217,13 @@ export async function assertPackageScratch(binding) {
   const actual = await packageDirectory(binding.scratchRoot);
   if (binding.scratch && packageBindingDigest(actual) !== packageBindingDigest(binding.scratch)) {
     throw new Error("Admitted package scratch physical identity changed");
+  }
+  if (binding.payloadParent) {
+    const parent = await packageDirectory(binding.payloadParent.directory);
+    if (packageBindingDigest(parent) !== packageBindingDigest(binding.payloadParent)) {
+      throw new Error("Admitted runtime volume staging parent changed");
+    }
+    return assertReadyPackageVolume({ packageRoot: parent.directory, runtimeRoot: path.join(binding.runtimeRoot, "releases") });
   }
   await preflightRuntimeBackupDestination({ runtimeRoot: binding.runtimeRoot,
     destination: path.join(binding.scratchRoot, "backup") });
@@ -700,16 +723,20 @@ export async function continuePackageRestart({ store, operationId, assertRetired
   await validateOld(binding);
   await validateFiles(binding.target);
   await assertPackageScratch(binding);
-  await packageCheckpoint(store, operationId, "package-backup");
-  const backupTiming = [];
-  const packageBackup = await withBackupProgressProbe({
-    runtimeRoot: binding.runtimeRoot, operationId, createdAt: current.createdAt, onTiming: timing => backupTiming.push(timing),
-  }, async onProgress => {
-    const snapshot = await backup({ runtimeRoot: binding.runtimeRoot, onProgress,
-      destination: path.join(binding.scratchRoot, "backup"), assertStopped: assertRetired });
-    return sealRuntimeUpdateBackup(snapshot);
-  });
-  await packageCheckpoint(store, operationId, "package-installing", { packageBackup, backupTiming });
+  if (binding.payloadParent) {
+    await packageCheckpoint(store, operationId, "package-installing");
+  } else {
+    await packageCheckpoint(store, operationId, "package-backup");
+    const backupTiming = [];
+    const packageBackup = await withBackupProgressProbe({
+      runtimeRoot: binding.runtimeRoot, operationId, createdAt: current.createdAt, onTiming: timing => backupTiming.push(timing),
+    }, async onProgress => {
+      const snapshot = await backup({ runtimeRoot: binding.runtimeRoot, onProgress,
+        destination: path.join(binding.scratchRoot, "backup"), assertStopped: assertRetired });
+      return sealRuntimeUpdateBackup(snapshot);
+    });
+    await packageCheckpoint(store, operationId, "package-installing", { packageBackup, backupTiming });
+  }
   await assertRetired();
   await validateOld(binding);
   await validateFiles(binding.target);
@@ -788,8 +815,9 @@ export async function packageHostMain(args, environment = process.env) {
     const owner = await import("./runtime-package-backup-recovery.mjs");
     return owner.recoverPackageBackup(args[1]);
   }
-  if (args.length === 2 && args[0] === "bootstrap-start") return startPackageBootstrap(args[1]);
-  if (args.length === 2 && args[0] === "bootstrap-reconcile") return startPackageBootstrap(args[1], { reconcileOnly: true });
+  if (args.length === 2 && ["bootstrap-start", "bootstrap-reconcile"].includes(args[0])) {
+    return startPackageBootstrap(args[1], { reconcileOnly: true });
+  }
   if (args.length === 4 && args[0] === "resume-input") return packageContinuationRequest(args[1], args[2], args[3]);
   if (args.length === 3 && args[0] === "resume") return resumePackageBootstrap(args[1], args[2]);
   if (args.length === 3 && args[0] === "read") {
