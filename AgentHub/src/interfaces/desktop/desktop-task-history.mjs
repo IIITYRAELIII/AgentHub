@@ -46,6 +46,10 @@ const MAX_CACHED_HISTORIES = 12;
 const HISTORY_VERSION_LENGTH = 22;
 const MAX_CACHED_TURNS_PER_HISTORY = 40;
 
+function annotationRequest(message, receipt) {
+  return receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest;
+}
+
 function coalesceInterstreamRootAlias(messages, turn) {
   const values = Array.isArray(messages) ? messages : [];
   const turnOrigin = normalizeInterstreamOrigin(turn?.promptOrigin);
@@ -402,6 +406,11 @@ export function createDesktopTaskHistoryFactory({
   const refreshIntervalMs = 15_000;
   let catalogRefresh = null;
 
+  function receiptForUserMessage(provider, threadId, message) {
+    const { clientUserMessageId } = message;
+    return clientUserMessageId ? receipts.forMessage?.({ provider, threadId, clientUserMessageId }) : null;
+  }
+
   async function noteLegacyProbe(binding, turn) {
     const turnId = String(turn?.id ?? "").trim();
     if (!turnId) return;
@@ -630,9 +639,17 @@ export function createDesktopTaskHistoryFactory({
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))
           .filter(user => user.role === "user" && user.responseAnnotations?.length)
-          .map(user => ({ provider, threadId: selectedThreadId, turnId: source.turnId, role: "user",
-            itemId: user.itemId, clientUserMessageId: user.clientUserMessageId,
-            sourceOccurrenceId: user.sourceOccurrenceId, responseAnnotations: user.responseAnnotations }))
+          .map(user => {
+            const text = user.responseAnnotations.some(annotation => !String(annotation?.annotation ?? "").trim())
+              ? displayUserPrompt(annotationRequest(user, receiptForUserMessage(provider, selectedThreadId, user))
+                ?? responseAnnotationDetails(user.text)?.request)
+              : "";
+            return { provider, threadId: selectedThreadId, turnId: source.turnId, role: "user",
+              itemId: user.itemId, clientUserMessageId: user.clientUserMessageId,
+              sourceOccurrenceId: user.sourceOccurrenceId, responseAnnotations: user.responseAnnotations,
+              ...(text ? { text } : {}),
+            };
+          })
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
@@ -645,8 +662,13 @@ export function createDesktopTaskHistoryFactory({
         precedingAnnotations,
       };
       const loaded = { ...result, annotationSource };
-      return Buffer.byteLength(JSON.stringify(loaded)) <= (params.maxResponseBytes ?? 3_500_000)
-        ? loaded : result;
+      const maxBytes = params.maxResponseBytes ?? 3_500_000;
+      if (Buffer.byteLength(JSON.stringify(loaded)) <= maxBytes) return loaded;
+      // Older source proofs never depended on the preceding user bodies.
+      if (!precedingAnnotations.some(user => user.text)) return result;
+      const legacy = { ...result, annotationSource: { ...annotationSource,
+        precedingAnnotations: precedingAnnotations.map(({ text, ...user }) => user) } };
+      return Buffer.byteLength(JSON.stringify(legacy)) <= maxBytes ? legacy : result;
     }
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });
@@ -1126,14 +1148,7 @@ export function createDesktopTaskHistoryFactory({
               const role = String(message?.role ?? "");
               const turnReceipt = turnReceiptBindings.get(messageIndex) ?? null;
               const receipt = role === "user"
-                ? (message.clientUserMessageId
-                  ? receipts.forMessage?.({
-                    provider: itemProvider,
-                    threadId: itemThreadId,
-                    clientUserMessageId: message.clientUserMessageId,
-                  })
-                  : null)
-                  ?? turnReceipt
+                ? receiptForUserMessage(itemProvider, itemThreadId, message) ?? turnReceipt
                 : null;
               const clientUserMessageId = String(
                 message.clientUserMessageId
@@ -1241,10 +1256,8 @@ export function createDesktopTaskHistoryFactory({
                 ...(role === "user" && projectedAnnotations.length
                   ? {
                     responseAnnotations: normalizedResponseAnnotations(projectedAnnotations),
-                    responseAnnotationRequest: displayUserPrompt(
-                      receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest
-                        ?? embeddedAnnotations?.request,
-                    ),
+                    responseAnnotationRequest: displayUserPrompt(annotationRequest(message, receipt)
+                      ?? embeddedAnnotations?.request),
                   }
                   : {}),
                 ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)

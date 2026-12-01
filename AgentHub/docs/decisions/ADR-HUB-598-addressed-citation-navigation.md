@@ -25,6 +25,10 @@ annotation batches in one turn, each with its own item 1.
   prompts. A provider marker may include that exact address with its local
   index. Resolve explicit addresses against the exact annotated commands in
   that turn. Older ambiguous markers remain readable and non-interactive.
+- The response card shows that command's per-annotation comment or its message
+  body. Keep the selected fragment in the user's annotation card. An older
+  locator may be verified against the earlier rendering of a response card
+  using the same hashes and native identity.
 
 ## Consequences
 
