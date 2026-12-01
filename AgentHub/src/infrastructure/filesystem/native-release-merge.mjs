@@ -787,6 +787,89 @@ export async function historicalSelectedBase(git, historicalBase, task) {
     ? commonBase : taskBase;
 }
 
+async function retainedReplayBatch(git, replays) {
+  // A row carries the same exact base and sides as each individual replay.
+  // Suppress messages so each record ends after its NUL-delimited conflict paths.
+  const input = replays.map(({ replayBase, replayBefore, replayInput }) => {
+    if (![replayBase, replayBefore, replayInput].every(value => /^[a-f0-9]{40}$/u.test(value))) {
+      throw failure("Selected Task content replay is unavailable");
+    }
+    return `${replayBase} -- ${replayBefore} ${replayInput}\n`;
+  }).join("");
+  const raw = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--stdin"],
+    { input, rawOutput: true });
+  const records = String(raw).split("\0");
+  let offset = 0;
+  const results = [];
+  for (const replay of replays) {
+    const status = records[offset++];
+    const replayTree = records[offset++];
+    const end = records.indexOf("", offset);
+    if (!["0", "1"].includes(status) || !/^[a-f0-9]{40}$/u.test(replayTree ?? "")
+        || end < 0 || status === "1" && end !== offset) {
+      throw failure("Selected Task content replay is unavailable");
+    }
+    results.push({ ...replay, replayTree, conflicts: new Set(records.slice(offset, end)) });
+    offset = end + 1;
+  }
+  if (offset !== records.length - 1) throw failure("Selected Task content replay is unavailable");
+  return results;
+}
+
+async function retainedReplayDifferences(git, tree, replays, paths) {
+  const compared = [...new Set(replays.map(replay => replay.replayTree))].filter(replayTree => replayTree !== tree);
+  const changes = new Map();
+  if (!compared.length) return changes;
+  const input = compared.map(replayTree => `${tree} ${replayTree}\n`).join("");
+  const raw = await git(["--literal-pathspecs", "diff-tree", "--stdin", "-r", "--raw", "--no-abbrev", "--no-renames",
+    "--no-relative", "--ignore-submodules=none", "-z", "--", ...paths], { input, rawOutput: true });
+  const output = String(raw);
+  let offset = 0;
+  for (const replayTree of compared) {
+    const header = `${tree} ${replayTree}\n`;
+    if (!output.startsWith(header, offset)) throw failure("Selected Task content difference is unavailable");
+    offset += header.length;
+    const files = new Set();
+    while (output[offset] === ":") {
+      const separator = output.indexOf("\0", offset);
+      const end = output.indexOf("\0", separator + 1);
+      if (separator <= offset || end <= separator + 1
+          || !/^:[0-7]{6} [0-7]{6} [a-f0-9]{40} [a-f0-9]{40} [ADMT]$/u.test(output.slice(offset, separator))) {
+        throw failure("Selected Task content difference is unavailable");
+      }
+      files.add(output.slice(separator + 1, end));
+      offset = end + 1;
+    }
+    changes.set(replayTree, files);
+  }
+  if (offset !== output.length) throw failure("Selected Task content difference is unavailable");
+  return changes;
+}
+
+async function* selectedContentReplays(git, tasks, prepareReplay, { batched, virtualReplay, tree, scopedPaths }) {
+  // Bound the amount of prepared replay output held before checking its paths.
+  const batchSize = batched ? 32 : 1;
+  for (let offset = 0; offset < tasks.length; offset += batchSize) {
+    const replays = [];
+    for (const task of tasks.slice(offset, offset + batchSize)) replays.push(await prepareReplay(task));
+    if (replays.length > 1) {
+      const merged = await retainedReplayBatch(git, replays);
+      const changes = scopedPaths && await retainedReplayDifferences(git, tree, merged, scopedPaths);
+      for (const replay of merged) yield { ...replay, changedPaths: changes?.get(replay.replayTree) };
+      continue;
+    }
+    const [{ replayBase, replayBefore, replayInput }] = replays;
+    const output = String(await git(["merge-tree", "--write-tree", "--name-only", "-z",
+      ...(virtualReplay ? [] : [`--merge-base=${replayBase}`]),
+      replayBefore, replayInput], { acceptableExitCodes: [1] })).split("\0");
+    const replayTree = output.shift();
+    if (!/^[a-f0-9]{40}$/u.test(replayTree)) throw failure("Selected Task content replay is unavailable");
+    const conflicts = new Set();
+    for (const file of output) { if (!file) break; conflicts.add(file); }
+    yield { ...replays[0], replayTree, conflicts };
+  }
+}
+
 // Reachability alone does not prove content. Reproduce each selected delta, but
 // retain the actual automatic context and verified conflict resolutions instead
 // of requiring a message to authorize that same Git evidence.
@@ -845,7 +928,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       if (target.get(file) === resolved.get(file)) resolvedPaths.add(file);
     }
   }
-  for (const [index, task] of tasks.entries()) {
+  const prepareReplay = async task => {
     let replayBase = publishedBase || task.baseCommit || baseCommit;
     // Descendants of the same published tree can have inherited content even
     // after the publication advances on a separate branch. Use the common
@@ -856,11 +939,13 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       replayBase = await historicalSelectedBase(git, historicalBase, { ...task, baseCommit: replayBase });
     }
     const replayBefore = virtualReplay ? baseCommit : head;
-    const replay = String(await git(["merge-tree", "--write-tree", "--name-only", "-z",
-      ...(virtualReplay ? [] : [`--merge-base=${replayBase}`]),
-      replayBefore, task.resultCommit], { acceptableExitCodes: [1] })).split("\0");
-    const replayTree = replay.shift();
-    if (!/^[a-f0-9]{40}$/u.test(replayTree)) throw failure("Selected Task content replay is unavailable");
+    const replayInput = task.resultCommit;
+    return { task, replayBase, replayBefore, replayInput };
+  };
+  let index = -1;
+  for await (const { task, replayBefore, replayTree, conflicts, changedPaths } of
+    selectedContentReplays(git, tasks, prepareReplay, { batched: retainedTasksContained, virtualReplay, tree, scopedPaths })) {
+    index++;
     // An exact complete tree proves the whole replay directly. The automatic
     // inventories and conflict context are needed only to explain differences.
     if (replayTree === tree) continue;
@@ -877,13 +962,12 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     const actual = actualTree === null ? new Map() : await inventory(actualTree);
     const source = inherited.size
       ? new Map(await entries(git, ["ls-tree", "-r", "-z", task.resultCommit])) : new Map();
-    const conflicts = new Set();
-    for (const file of replay) { if (!file) break; conflicts.add(file); }
-    const expected = await inventory(replayTree);
+    const expected = changedPaths ? null : await inventory(replayTree);
     let missing = [];
     for (const file of contentPaths ?? new Set([...expected.keys(), ...target.keys()])) {
       if (file === ROOT_CHANGELOG && ownsTaskMerge(identity)) continue;
-      if (expected.get(file) === target.get(file) || resolvedPaths.has(file)
+      const unchanged = changedPaths ? !changedPaths.has(file) : expected.get(file) === target.get(file);
+      if (unchanged || resolvedPaths.has(file)
           || actual.get(file) === target.get(file) && actual.has(file)) continue;
       // Only the complete independently authenticated candidate can account for
       // its exact reviewed before/after delta. No path-name exemption survives a
