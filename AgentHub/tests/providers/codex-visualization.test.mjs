@@ -94,33 +94,49 @@ test("a retained visualization seeks the recent turn and reuses only an unchange
   assert.equal(await read(), html);
   assert.equal(await read(), html);
   assert.equal(samples[0].offsetSource, "tail");
-  assert.ok(samples[0].scanBytes < 12 * 1024 * 1024);
+  assert.ok(samples[0].scanBytes > 16 * 1024 * 1024, "cold lookup verifies the entire preceding range");
   assert.equal(samples[1].offsetSource, "verified");
   assert.equal(samples[1].seekBytes, 0);
+  assert.ok(samples[1].scanBytes < 8192, "verified lookup reads the header and original turn only");
   await writeFile(rollout, [...prefix, start, completion.replace("task_complete", "turn_aborted "), ""].join("\n"));
   assert.equal(await read(), null, "same-size rewrite never reuses prior terminal authority");
   assert.notEqual(samples[2].offsetSource, "verified");
 });
 
-test("a repeated start cannot substitute the newer terminal for an older exact turn", async (t) => {
+test("the first terminal owns the visualization even with a distant repeated start", async (t) => {
   const { directory, attachmentDirectory, ownDirectory } = await fixture(t);
-  const rollout = path.join(directory, "duplicate.jsonl");
   const file = path.join(ownDirectory, "duplicate.html");
   const marker = markerFor(file);
   const row = payload => JSON.stringify({ type: "event_msg", payload, timestamp: at });
   const start = row({ type: "task_started", turn_id: turnId });
+  const terminal = content => [
+    row({ type: "item_completed", turn_id: turnId, item: {
+      type: "AgentMessage", phase: "final_answer", id: itemId, content,
+    } }),
+    row({ type: "task_complete", turn_id: turnId, last_agent_message: content }),
+  ];
+  const padding = row({ type: "tool_event", turn_id: "unrelated", value: "x".repeat(256 * 1024) });
   await writeFile(file, html);
-  await writeFile(rollout, [
-    JSON.stringify({ type: "session_meta", payload: { id: threadId } }),
-    start, row({ type: "task_complete", turn_id: turnId, last_agent_message: "Original terminal" }),
-    start, row({ type: "task_complete", turn_id: turnId, last_agent_message: marker }), "",
-  ].join("\n"));
-  let sample;
-  assert.equal(await readCodexVisualizationInWorker(rollout, {
-    attachmentDirectory, threadId, turnId, itemId: turnId + ":rollout-agent:final",
-    markerHash: createHash("sha256").update(marker).digest("hex"),
-  }, timing => { sample = timing; }), null);
-  assert.equal(sample.offsetSource, "ordered");
+  for (const [first, second, expected] of [[marker, "No marker", html], ["No marker", marker, null]]) {
+    const ids = [itemId, turnId + ":agent:final", turnId + ":rollout-agent:final"];
+    for (const [index, id] of ids.entries()) {
+      const rollout = path.join(directory, `duplicate-${Boolean(expected)}-${index}.jsonl`);
+      await writeFile(rollout, [
+        JSON.stringify({ type: "session_meta", payload: { id: threadId } }),
+        start, ...terminal(first), ...Array(40).fill(padding), start, ...terminal(second), "",
+      ].join("\n"));
+      const samples = [];
+      const read = () => readCodexVisualizationInWorker(rollout, {
+        attachmentDirectory, threadId, turnId, itemId: id,
+        markerHash: createHash("sha256").update(marker).digest("hex"),
+      }, timing => samples.push(timing));
+      assert.equal(await read(), expected);
+      assert.equal(await read(), expected);
+      assert.equal(samples[0].offsetSource, "ordered");
+      assert.equal(samples[1].offsetSource, "verified");
+      assert.ok(samples[1].scanBytes < 8192, "repeat stops at the proven first terminal");
+    }
+  }
 });
 
 test("direct legacy attachment needs exact creation and unchanged turn-local bytes", async (t) => {

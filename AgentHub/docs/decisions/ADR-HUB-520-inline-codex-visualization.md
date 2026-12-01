@@ -12,12 +12,14 @@ The existing task-history control always resolves the source Thread from the
 Stream catalog, then reads the exact terminal item and matching marker digest
 from the Codex rollout in a dedicated lane of the rollout worker. General
 history and accounting reads use their own lane. The addressed reader verifies
-the session header, seeks backwards to the exact turn start or reuses its
-offset for the same unchanged rollout, then checks the exact turn through its
-terminal event. Ambiguous nearby starts use the ordered reader. A changed
-rollout during lookup cannot authorize an artifact. Saved final aliases are
-resolved against the terminal event for that turn. The browser supplies no file path. The rollout and available
-artifact remain the sources on reopen.
+the session header and may seek backwards to locate a candidate turn start.
+The first lookup checks the full preceding range for records of the requested
+turn. An earlier occurrence goes through the ordered reader. A completed
+lookup remembers the verified start and terminal offsets for the same unchanged
+rollout. Reopen checks just that range and the session header. A changed rollout
+during lookup cannot authorize an artifact. Saved final aliases are resolved
+against the first authoritative terminal of the turn. The browser supplies no
+file path. The rollout and available artifact remain the sources on reopen.
 
 New files may live in the Hub-owned attachments directory under
 `visualizations/<Codex Thread ID>/<title>.html`. A direct child of the old

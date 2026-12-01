@@ -8,9 +8,8 @@ import { findCodexTurnStartOffsetFromTail } from "./codex-turn-usage.mjs";
 const MAX_HTML_BYTES = 1_000_000;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const SCAN_CHUNK_BYTES = 1024 * 1024;
-const START_PROOF_BYTES = 8 * SCAN_CHUNK_BYTES;
 const MAX_KNOWN_TURNS = 64;
-const knownStarts = new Map();
+const knownTurns = new Map();
 const FILE_NAME = /^[a-z0-9][a-z0-9._-]{0,180}\.html$/iu;
 const RESERVED_NAME = /^(?:aux|con|nul|prn|com[1-9]|lpt[1-9])\./iu;
 const MARKER = /^\uE200visualize\uE202(\{.*\})\uE201$/u;
@@ -45,6 +44,7 @@ async function* rolloutRecords(handle, size, turnId, scan, start = 0, chunkBytes
   const unicodeEscape = Buffer.from("\\u");
   const eventType = Buffer.from('"event_msg"');
   let first = true;
+  let recordOffset = start;
   let parts = [];
   let bytes = 0;
   let ignored = null;
@@ -53,6 +53,7 @@ async function* rolloutRecords(handle, size, turnId, scan, start = 0, chunkBytes
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
     if (!bytesRead) break;
     const chunk = buffer.subarray(0, bytesRead);
+    const chunkOffset = offset;
     offset += bytesRead;
     scan.scanBytes += bytesRead;
     for (let start = 0; start < chunk.length;) {
@@ -73,10 +74,11 @@ async function* rolloutRecords(handle, size, turnId, scan, start = 0, chunkBytes
         if (first || !ordinaryId || line.includes(eventType) && line.includes(ordinaryId)
           || line.includes(unicodeEscape)) {
           scan.decodedRecords++;
-          yield JSON.parse(line.toString("utf8"));
+          yield { entry: JSON.parse(line.toString("utf8")), recordOffset, endOffset: chunkOffset + start };
         }
         first = false;
       }
+      recordOffset = chunkOffset + start;
       parts = [];
       bytes = 0;
       ignored = null;
@@ -150,9 +152,10 @@ async function turnArtifactInRange(transcript, size, options, identity, scan, of
   const { attachmentDirectory } = options;
   const created = new Set();
   let startedAt = NaN;
+  let startOffset;
   let exactFinal = null;
   let first = true;
-  for await (const entry of rolloutRecords(transcript, size, identity.turnId, scan, offset)) {
+  for await (const { entry, recordOffset, endOffset } of rolloutRecords(transcript, size, identity.turnId, scan, offset)) {
     const { type, payload, timestamp } = entry;
     if (first) {
       first = false;
@@ -167,6 +170,7 @@ async function turnArtifactInRange(transcript, size, options, identity, scan, of
     if (payload.type === "task_started") {
       if (Number.isFinite(startedAt)) return null;
       startedAt = Date.parse(timestamp);
+      startOffset = recordOffset;
     }
     if (!Number.isFinite(startedAt)) continue;
     const item = payload.item;
@@ -183,17 +187,27 @@ async function turnArtifactInRange(transcript, size, options, identity, scan, of
     if (payload.type !== "task_complete") continue;
     const completedAt = Date.parse(timestamp);
     if (!Number.isFinite(completedAt) || completedAt < startedAt) return null;
-    if (payload.error || payload.aborted) return { artifact: null };
+    const proof = { startOffset, endOffset, artifact: null };
+    if (payload.error || payload.aborted) return proof;
     const finalPath = findReference(assistantText(payload.last_agent_message), identity.markerHash);
     const terminalAlias = identity.itemId === identity.turnId + ":agent:final"
       || identity.itemId === identity.turnId + ":rollout-agent:final";
     const ownedPath = terminalAlias ? finalPath : findReference(exactFinal, identity.markerHash);
-    if (!ownedPath || ownedPath !== finalPath) return { artifact: null };
+    if (!ownedPath || ownedPath !== finalPath) return proof;
     const artifact = artifactScope(ownedPath, attachmentDirectory, identity.threadId);
-    if (!artifact || (artifact.legacy && !created.has(pathKey(artifact.source)))) return { artifact: null };
-    return { artifact: { ...artifact, startedAt, completedAt } };
+    if (artifact && (!artifact.legacy || created.has(pathKey(artifact.source)))) {
+      proof.artifact = { ...artifact, startedAt, completedAt };
+    }
+    return proof;
   }
   return null;
+}
+
+async function prefixExcludesTurn(transcript, start, identity, scan) {
+  for await (const { entry } of rolloutRecords(transcript, start, identity.turnId, scan)) {
+    if (entry?.type === "event_msg" && entry.payload?.turn_id === identity.turnId) return false;
+  }
+  return true;
 }
 
 async function findTurnArtifact(rolloutPath, options, identity, scan) {
@@ -204,48 +218,41 @@ async function findTurnArtifact(rolloutPath, options, identity, scan) {
     const prefix = rolloutRecords(transcript, before.size, identity.turnId, scan, 0, 4096);
     let first;
     try {
-      first = (await prefix.next()).value;
+      first = (await prefix.next()).value?.entry;
     } finally {
       await prefix.return();
     }
     if (!sessionMatches(first, identity.threadId)) return null;
 
     const key = JSON.stringify([rolloutPath, identity.threadId, identity.turnId]);
-    const known = knownStarts.get(key);
-    knownStarts.delete(key);
-    const address = {
-      handle: transcript,
-      maxRecordBytes: MAX_LINE_BYTES,
-      onRead(bytes) { scan.scanBytes += bytes; scan.seekBytes += bytes; },
-    };
-    let start;
+    const known = knownTurns.get(key);
+    knownTurns.delete(key);
+    let result;
     if (known && sameRollout(known.generation, before)) {
-      start = known.offset;
       scan.offsetSource = "verified";
+      result = await turnArtifactInRange(transcript, known.endOffset, options, identity, scan, known.startOffset);
+      if (!result || result.startOffset !== known.startOffset || result.endOffset !== known.endOffset) result = null;
     } else {
-      start = await findCodexTurnStartOffsetFromTail(rolloutPath, identity.turnId, {
-        ...address, endOffset: before.size,
+      const start = await findCodexTurnStartOffsetFromTail(rolloutPath, identity.turnId, {
+        handle: transcript, endOffset: before.size, maxRecordBytes: MAX_LINE_BYTES,
+        onRead(bytes) { scan.scanBytes += bytes; scan.seekBytes += bytes; },
       });
-      if (start) {
-        // Check the adjacent prefix for a repeated start before trusting the
-        // latest occurrence. A contradiction returns to the ordered reader.
-        const earlier = await findCodexTurnStartOffsetFromTail(rolloutPath, identity.turnId, {
-          ...address, endOffset: start, minOffset: Math.max(0, start - START_PROOF_BYTES),
-        });
-        if (earlier) start = 0;
+      // The tail lookup finds a candidate, even when an earlier occurrence
+      // supplied the authoritative terminal. Certify the complete prefix.
+      if (start && await prefixExcludesTurn(transcript, start, identity, scan)) {
+        scan.offsetSource = "tail";
+        result = await turnArtifactInRange(transcript, before.size, options, identity, scan, start);
       }
-      scan.offsetSource = start ? "tail" : "ordered";
     }
 
-    let result = start && await turnArtifactInRange(transcript, before.size, options, identity, scan, start);
     if (!result) {
       scan.offsetSource = "ordered";
       result = await turnArtifactInRange(transcript, before.size, options, identity, scan);
     }
     if (!sameRollout(before, await transcript.stat()) || !sameRollout(before, await stat(rolloutPath))) return null;
-    if (start && scan.offsetSource !== "ordered" && result) {
-      if (knownStarts.size >= MAX_KNOWN_TURNS) knownStarts.delete(knownStarts.keys().next().value);
-      knownStarts.set(key, { generation: before, offset: start });
+    if (result) {
+      if (knownTurns.size >= MAX_KNOWN_TURNS) knownTurns.delete(knownTurns.keys().next().value);
+      knownTurns.set(key, { generation: before, startOffset: result.startOffset, endOffset: result.endOffset });
     }
     return result?.artifact ?? null;
   } finally {
