@@ -141,6 +141,7 @@ export function createProviderOperationComposition({
     saveState,
   });
   const codexCompletionService = new CodexCompletionService({
+    commandTrace,
     runForTask: (run) => taskRuns.forTask(run),
     consumeTracker: consumeTurnTokenTracker,
     waitForCompletion: waitForTurnEndCompletion,
@@ -243,6 +244,7 @@ export function createProviderOperationComposition({
     logger: console,
   });
   const codexEventService = new CodexEventService({
+    commandTrace,
     invalidateThreadRead: invalidateCodexThreadRead,
     forEvent: (reference) => taskRuns.forEvent(reference),
     reindexRun: (run, previous) => taskRuns.reindex(run, previous),
@@ -270,9 +272,13 @@ export function createProviderOperationComposition({
       metadata: { threadId, turnId, accepted },
     }),
     completeUnregisteredTurn: (identity) => streamContextMaintenance.completeUnregisteredTurn(identity),
-    settleCompactionTurn: (threadId, details) => contextCompactions.mutate(threadId, () => contextCompactions.settleProviderTurn(threadId, details)),
+    settleCompactionTurn: (threadId, details, onTiming) => contextCompactions.mutate(
+      threadId, () => contextCompactions.settleProviderTurn(threadId, details), { onTiming },
+    ),
     rememberRawCompactionItem: (...args) => contextCompactions.rememberRawItem(...args),
-    beginCompactionCleanup: (threadId, details) => contextCompactions.mutate(threadId, () => codexContextMaintenance.beginCompactionCleanup(threadId, details)),
+    beginCompactionCleanup: (threadId, details, onTiming) => contextCompactions.mutate(
+      threadId, () => codexContextMaintenance.beginCompactionCleanup(threadId, details), { onTiming },
+    ),
     setStage: (...args) => taskProgress().setStage(...args),
     describeItem: describeCodexItem,
     itemActivity: codexItemActivity,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { CodexRunFinalizer } from "../../../src/providers/codex/codex-run-finalizer.mjs";
 import { turnEndKey } from "../../../src/application/turn-end-notifications.mjs";
 import { ManagedRunLifecycleService } from "../../../src/application/managed-run-lifecycle-service.mjs";
@@ -129,7 +130,9 @@ test("CodexRunFinalizer measures terminal admission release on the original comm
   const stages = [];
   state.finalizer.commandTrace = {
     measureBestEffort: (input, operation) => {
-      stages.push([input.commandId, input.stage, state.events.at(-1)[0]]);
+      if (input.stage.endsWith("admission-release")) {
+        stages.push([input.commandId, input.stage, state.events.at(-1)[0]]);
+      }
       return operation();
     },
   };
@@ -254,6 +257,27 @@ test("CodexRunFinalizer captures a Git diff when rollout tracking is unavailable
   const recorded = state.events.find(([name]) => name === "record")[1];
   assert.deepEqual(recorded.changedFiles, []);
   assert.equal(state.events.filter(([name]) => name === "commit").length, 1);
+});
+
+test("admission release traces retain the original command and durable terminal revision", async () => {
+  const traces = [];
+  const state = fixture();
+  state.finalizer.commandTrace = new CommandTraceService({
+    store: { appendBestEffort: (record) => traces.push(record) > 0 },
+  });
+  const value = { ...run(), clientUserMessageId: "original-final-command" };
+  await state.finalizer.finalize(value, { answer: "Final" });
+  const release = traces.filter(({ stage }) => stage.endsWith("admission-release"));
+  assert.deepEqual(release.map(({ stage, outcome }) => [stage, outcome]), [
+    ["terminal-prepare-admission-release", "started"],
+    ["terminal-prepare-admission-release", "succeeded"],
+    ["terminal-admission-release", "started"],
+    ["terminal-admission-release", "succeeded"],
+  ]);
+  assert.ok(release.every(({ commandId, metadata }) =>
+    commandId === value.clientUserMessageId && metadata.turnId === value.turnId
+      && metadata.threadId === value.threadId && metadata.terminalRevision === 1));
+  assert.deepEqual(state.events.map(([name]) => name), ["record", "commit", "terminal", "complete", "outbox"]);
 });
 
 test("CodexRunFinalizer releases admission when durable channel materialization fails", async () => {

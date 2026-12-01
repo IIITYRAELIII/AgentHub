@@ -30,6 +30,7 @@ import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
   readCodexRolloutActivityInWorker,
+  readCodexTerminalRolloutInWorker,
   readCodexAdmissionActivityInWorker,
 } from "./codex-rollout-activity-worker-client.mjs";
 
@@ -2036,6 +2037,10 @@ function codexActivityReadKey(rolloutPath, {
 
 export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineAt) {
   return readCodexAdmissionActivityInWorker(rolloutPath, `${codexActivityReadPathKey(rolloutPath)}\0${threadId}`, threadId, deadlineAt);
+}
+
+export function readCodexTerminalAttachmentActivity(rolloutPath, options, onTiming) {
+  return readCodexTerminalRolloutInWorker(rolloutPath, options, onTiming);
 }
 
 export function readCodexRolloutActivity(rolloutPath, options = {}) {

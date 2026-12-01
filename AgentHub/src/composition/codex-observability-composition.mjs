@@ -29,6 +29,7 @@ import { CodexUsageTracker } from "../providers/codex/codex-usage-tracker.mjs";
 import { ContextCompactionTracker } from "../providers/codex/context-compaction-tracker.mjs";
 import {
   readCodexRolloutActivity,
+  readCodexTerminalAttachmentActivity,
 } from "../providers/codex/codex-rollout-activity.mjs";
 import {
   normalizeTaskExecutionOwner,
@@ -146,6 +147,7 @@ export function createCodexObservabilityComposition({
   const resolveTerminalAttachments = createCodexTerminalAttachmentResolver({
     knownRolloutPath,
     readRolloutActivity: readCodexRolloutActivity,
+    readTerminalRolloutActivity: readCodexTerminalAttachmentActivity,
     importAttachments: importCodexAssistantAttachments,
   });
   const accountingPorts = createCodexAccountingResolutionPorts(accounting);

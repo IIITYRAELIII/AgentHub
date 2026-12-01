@@ -116,7 +116,7 @@ export class ContextCompactionTracker {
     this.mutations = new Map();
   }
 
-  async mutate(threadId, operation) {
+  async mutate(threadId, operation, { onTiming = null } = {}) {
     const key = normalizedThreadId(threadId);
     let queue = this.mutations.get(key);
     if (!queue) {
@@ -124,7 +124,7 @@ export class ContextCompactionTracker {
       this.mutations.set(key, queue);
     }
     try {
-      return await queue.run(operation, { requestId: this.get(key)?.operationId ?? key });
+      return await queue.run(operation, { requestId: this.get(key)?.operationId ?? key, onTiming });
     } finally {
       if (!queue.diagnostics().queued && this.mutations.get(key) === queue) this.mutations.delete(key);
     }

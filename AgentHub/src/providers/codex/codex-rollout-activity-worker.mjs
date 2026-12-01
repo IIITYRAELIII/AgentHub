@@ -49,7 +49,8 @@ async function respond(message) {
     return {
       queueWaitMs: Math.max(0, startedAt - message.sentAt),
       readMs: finishedAt - startedAt,
-      ...(message.operation === "trace-page" && message.options?.groupId ? { finishedAt } : {}),
+      ...(message.operation === "read" && !workerData?.admission
+        || message.operation === "trace-page" && message.options?.groupId ? { finishedAt } : {}),
     };
   };
   try {

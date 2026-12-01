@@ -77,6 +77,26 @@ test("terminal resolver imports all ideate outputs from a production-shaped roll
   ]);
 });
 
+test("live finalization uses its foreground rollout reader without enabling diagnostics", async () => {
+  const calls = [];
+  const completed = { finalMessages: { "turn-1": "Text" } };
+  const resolver = createCodexTerminalAttachmentResolver({
+    readRolloutActivity: async (_rolloutPath, options) => {
+      calls.push(["background", options.reparseTail]);
+      return completed;
+    },
+    readTerminalRolloutActivity: async (_rolloutPath, options, onTiming) => {
+      calls.push(["foreground", options.reparseTail, onTiming]);
+      return completed;
+    },
+    retryDelaysMs: [0],
+  });
+  const run = { threadId: "thread-1", rolloutPath: "C:/rollout.jsonl" };
+  assert.deepEqual(await resolver(run, "turn-1", { foreground: true }), []);
+  assert.deepEqual(await resolver({ ...run, historicalRecovery: true }, "turn-1"), []);
+  assert.deepEqual(calls, [["foreground", true, undefined], ["background", true]]);
+});
+
 test("terminal repair recovers six outputs across the cold tail and preserves them after reopen", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-six-images-"));
   context.after(() => rm(root, { recursive: true, force: true }));
