@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ManagedRunHistoryService } from "../../../src/application/managed-run-history-service.mjs";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import { fitTaskHistoryPayload } from "../../../src/domain/response-budget.mjs";
+import { readCodexTracePage } from "../../../src/providers/codex/codex-trace-page.mjs";
 import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -2225,6 +2226,52 @@ test("activity detail loads only by exact Stream and turn and paginates without 
   await assert.rejects(() => desktopTaskHistory({ ...request, threadId: "foreign-thread", activityPage }), /Некорректный источник/u);
   await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...activityPage, scope: "group", groupId: "foreign-group" } }), /Группа действий недоступна/u);
   await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...activityPage, offset: 1, generation: "stale" } }), /Список действий изменился/u);
+});
+
+test("archived activity reads allow append and reject rewritten bytes under the same action IDs", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-archive-activities-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-archive" };
+  const turnId = "turn-archive";
+  const line = row => JSON.stringify(row) + "\n";
+  const action = (callId, name) => line({ type: "response_item",
+    payload: { type: "function_call", call_id: callId, name, arguments: "{}" } });
+  const prefix = line({ type: "session_meta", payload: { id: identity.threadId } })
+    + line({ type: "event_msg", payload: { type: "task_started", turn_id: turnId } });
+  const original = prefix + action("action-1", "fixture_before");
+  const appended = action("action-2", "fixture_append");
+  await writeFile(rollout, original);
+  const { desktopTaskHistory, state } = fixture({ run: null,
+    refresh: (owner, { tracePage }) => {
+      assert.equal(owner.threadId, identity.threadId);
+      return readCodexTracePage(rollout, tracePage);
+    },
+  });
+  state.entries = [{ ...state.entries[0], streamId: identity.streamId }];
+  const { tracePage } = await desktopTaskHistory({ ...identity, tracePage: { turnId, offset: 0 } });
+  const { generation, sourceSize, sourceHash } = tracePage;
+  const group = tracePage.groups.find(value => value.activityCount === 1);
+  assert.ok(group);
+  assert.equal(group.activities, undefined);
+  const activityPage = { turnId, scope: "archive", groupId: group.id, offset: 0,
+    archiveSource: { generation, sourceSize, sourceHash } };
+  const read = page => desktopTaskHistory({ ...identity, activityPage: page });
+  const first = (await read(activityPage)).activityPage;
+  assert.equal(first.entries.length, 1);
+  await appendFile(rollout, appended);
+  assert.deepEqual((await read(activityPage)).activityPage, first);
+  const continued = { ...activityPage, offset: 1, generation: first.generation };
+  assert.deepEqual((await read(continued)).activityPage.entries, []);
+
+  await writeFile(rollout, prefix + action("action-1", "fixture_after_") + appended);
+  const rewritten = (await desktopTaskHistory({ ...identity, tracePage: { turnId, offset: 0 } })).tracePage;
+  assert.equal(rewritten.groups[0].id, group.id);
+  assert.notEqual(rewritten.sourceHash, sourceHash);
+  for (const request of [activityPage, continued]) {
+    await assert.rejects(() => read(request), /Trace source (?:prefix )?changed/u);
+  }
+  await assert.rejects(() => read({ ...activityPage, archiveSource: undefined }), /Некорректный источник архива/u);
 });
 
 test("desktop task history can await provider hydration for a completed image response", async () => {

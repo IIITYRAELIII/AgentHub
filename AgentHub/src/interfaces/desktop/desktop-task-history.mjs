@@ -725,9 +725,17 @@ export function createDesktopTaskHistoryFactory({
       const readActivities = async () => {
         if (scope === "archive") {
           if (provider !== "codex") throw new Error("Архив действий недоступен");
-          const page = await historyReader.refresh(source, { tracePage: { turnId, groupId } });
+          const { generation, sourceSize, sourceHash } = request.archiveSource ?? {};
+          if (typeof generation !== "string" || !generation || !Number.isSafeInteger(sourceSize) || sourceSize <= 0
+            || typeof sourceHash !== "string" || !/^[a-f0-9]{64}$/u.test(sourceHash)) {
+            throw new Error("Некорректный источник архива действий");
+          }
+          const page = await historyReader.refresh(source, {
+            tracePage: { turnId, groupId, generation, sourceSize, sourceHash },
+          });
           const groups = page?.groups?.filter(group => group.id === groupId) ?? [];
-          if (page?.turnId !== turnId || groups.length !== 1) throw new Error("Группа действий недоступна");
+          if (page?.turnId !== turnId || page.generation !== generation || page.sourceSize !== sourceSize
+            || page.sourceHash !== sourceHash || groups.length !== 1) throw new Error("Группа действий недоступна");
           return groups[0].activities ?? [];
         }
         const run = runs.forTask(source);

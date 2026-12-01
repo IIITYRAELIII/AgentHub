@@ -199,6 +199,9 @@ actions. The action bodies come from an addressed read for the same Stream,
 provider, Thread and turn when "Выполненные действия" opens. Per-phase action
 disclosures keep their original group. Reasoning renders independently of any
 pending action page, and the action disclosure displays dots until its reply.
+An archived disclosure and its action continuations use the displayed trace
+page's verified source prefix. Appending to the source keeps that prefix
+readable. Rewriting the prefix makes those detail requests fail.
 
 A shortened rollout preview exposes “All stages” only on explicit expansion.
 Detail pages do not replace canonical messages or turn identity. For new trace

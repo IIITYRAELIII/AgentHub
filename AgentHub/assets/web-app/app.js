@@ -8167,10 +8167,10 @@ function clearActionDisclosure(details) {
   actionDisclosureLoads.delete(details);
 }
 
-function configureActionDisclosure(details, content, identity, scope, groupId) {
+function configureActionDisclosure(details, content, identity, scope, groupId, archiveSource) {
   const { provider, threadId, turnId } = identity;
   const streamId = identity.streamId ?? "";
-  const key = JSON.stringify([streamId, provider, threadId, turnId, scope, groupId]);
+  const key = JSON.stringify([streamId, provider, threadId, turnId, scope, groupId, archiveSource]);
   const previous = actionDisclosureLoads.get(details);
   if (previous?.key === key) return details;
   clearActionDisclosure(details);
@@ -8198,7 +8198,8 @@ function configureActionDisclosure(details, content, identity, scope, groupId) {
     try {
       const read = new Promise((resolve, reject) => emit("history:activity-page", {
         identity: { provider, threadId, turnId, streamId },
-        activityPage: { turnId, scope, ...(groupId ? { groupId } : {}), offset, ...(generation ? { generation } : {}) },
+        activityPage: { turnId, scope, ...(groupId ? { groupId } : {}), offset,
+          ...(generation ? { generation } : {}), ...(archiveSource ? { archiveSource } : {}) },
         resolve, reject,
       }));
       const page = await read;
@@ -8225,15 +8226,16 @@ function configureActionDisclosure(details, content, identity, scope, groupId) {
 }
 
 function activityFeedNode(activities, {
-  groupId = "", open = false, identity = null, scope = "turn", count, existing,
+  groupId = "", open = false, identity = null, scope = "turn", count, existing, archiveSource,
 } = {}) {
   const values = Array.isArray(activities) ? activities : [];
   const lazy = count != null && identity?.provider && identity?.threadId && identity?.turnId;
   if (!(lazy ? count : values.length)) return null;
+  const requestedGroup = scope === "group" || scope === "archive" ? groupId : "";
   if (lazy && existing) {
     renderActivityDisclosureSummary(existing.querySelector("summary"), { count });
     return configureActionDisclosure(existing, existing.querySelector(".activity-list"), identity, scope,
-      scope === "group" || scope === "archive" ? groupId : "");
+      requestedGroup, archiveSource);
   }
   const content = el("div", { class: "activity-list", "data-deferred-disclosure-content": "" });
   const details = el("details", {
@@ -8243,8 +8245,7 @@ function activityFeedNode(activities, {
     activityDisclosureSummary({ count: count ?? values.length }),
     content,
   ]);
-  if (lazy) return configureActionDisclosure(details, content, identity, scope,
-    scope === "group" || scope === "archive" ? groupId : "");
+  if (lazy) return configureActionDisclosure(details, content, identity, scope, requestedGroup, archiveSource);
   return configureDeferredDisclosure(details, content, (target) => {
     target.replaceChildren(...values.map(activityItemNode));
   });
@@ -8317,6 +8318,7 @@ function traceArchiveNode(identity) {
     el("summary", { text: "Все этапы" }), content, previous, next, status,
   ]);
   let page = null;
+  let source = null;
   let pending = false;
   const trace = window.AgentHubCommandTrace;
   const offsets = [];
@@ -8329,8 +8331,7 @@ function traceArchiveNode(identity) {
     status.textContent = "Загрузка…";
     try {
       const result = await requestTracePage(identity, {
-        turnId: identity.turnId, offset,
-        ...(page ? { generation: page.generation, sourceSize: page.sourceSize, sourceHash: page.sourceHash } : {}),
+        turnId: identity.turnId, offset, ...source,
       }, commandId);
       if (!details.isConnected) {
         trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "cancelled");
@@ -8339,9 +8340,11 @@ function traceArchiveNode(identity) {
       if (direction === "next") offsets.push(page.offset);
       if (direction === "previous") offsets.pop();
       page = result;
+      const { generation, sourceSize, sourceHash } = result;
+      source = { generation, sourceSize, sourceHash };
       content.replaceChildren(...page.groups.map(group => {
         const actions = activityFeedNode(group.activities, { count: group.activityCount, identity,
-          groupId: group.id, scope: "archive" });
+          groupId: group.id, scope: "archive", archiveSource: source });
         return el("section", {}, [
           ...(group.reasoning ? traceOutputNodes(group, identity) : []),
           ...(actions ? [actions] : []),
