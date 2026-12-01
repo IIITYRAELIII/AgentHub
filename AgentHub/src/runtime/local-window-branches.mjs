@@ -9,6 +9,7 @@ import { assertReleaseCloneForPublication } from "../infrastructure/filesystem/t
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { readRuntimeManifest } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
+import { materializeTaskPackageVersions, taskSourceVersionOwner } from "../infrastructure/filesystem/task-source-projection.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 
 const execute = promisify(execFile);
@@ -19,12 +20,19 @@ const preReleaseRef = "refs/heads/PreRelease";
 const gitEnvironment = () => Object.fromEntries(Object.entries(process.env)
   .filter(([key]) => !/^GIT_/iu.test(key) || key === "GIT_EXEC_PATH"));
 
-async function git(root, ...arguments_) {
-  const { stdout } = await execute("git", ["-C", root, ...arguments_], {
-    env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+function git(root, ...args) {
+  return gitCommand(root, args);
+}
+
+async function gitCommand(root, args, { input, rawOutput = false, env = {} } = {}) {
+  const invocation = execute("git", ["-C", root, "--no-replace-objects", ...args], {
+    env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", ...env },
+    encoding: rawOutput ? "buffer" : "utf8",
     timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
   });
-  return stdout.trim();
+  if (input != null) invocation.child.stdin.end(input);
+  const { stdout } = await invocation;
+  return rawOutput ? stdout : stdout.trim();
 }
 
 async function localSources(runtimeRoot) {
@@ -129,6 +137,17 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
       && item.commit === subject.commit && item.kind === subject.kind)) {
     throw new Error("Ветка изменилась. Обнови список и проверь коммит.");
   }
+  const sourceGit = (args, options) => gitCommand(subject.repository, args, options);
+  // The upstream publisher selects a versioned main. Its advertised commit
+  // can be absent locally until the remote build checkout fetches it.
+  const base = subject.ref === "refs/remotes/origin/main"
+    ? null : await taskSourceVersionOwner(sourceGit, subject.commit);
+  const ownerPackage = base ? JSON.parse(await sourceGit(["show", base + ":AgentHub/package.json"])) : null;
+  const assertVersionOwner = manifest => {
+    if (ownerPackage && manifest.version !== ownerPackage.version) {
+      throw new Error("Prepared source-only runtime version differs from its agreed main");
+    }
+  };
   const { config } = await localSources(runtimeRoot);
   const tool = await readReleaseToolPackage({
     root: config.localWindow?.releaseToolsRoot,
@@ -145,6 +164,7 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     throw error;
   });
   if (previous?.manifest.publicationRevision === subject.commit) {
+    assertVersionOwner(previous.manifest);
     await verifyRuntimeManifest(releaseRoot, releaseId);
     await assertLaunchSource(releaseRoot);
     return { releaseId, commit: subject.commit };
@@ -182,17 +202,36 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     throw error;
   });
   const sourceRoot = nested ? path.join(scratch, "AgentHub") : scratch;
-  await prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit,
+  const build = () => prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit,
     beforeManifest: async ({ stagingRoot }) => {
       const target = path.join(stagingRoot, launchSourceFile);
       await mkdir(path.dirname(target), { recursive: true });
       await writeFile(target, JSON.stringify(sourceProof) + "\n", { encoding: "utf8", flag: "wx" });
     },
   });
+  if (base) {
+    // Materialize the exact agreed-main version in the existing private build
+    // checkout. The selected Task and its recorded publicationRevision remain
+    // source-only, and the checkout is restored before the source recheck.
+    const lockPath = path.join(sourceRoot, "package-lock.json"), packagePath = path.join(sourceRoot, "package.json");
+    const lock = await readFile(lockPath, "utf8");
+    const mainLock = JSON.parse(await sourceGit(["show", base + ":AgentHub/package-lock.json"]));
+    const overlay = materializeTaskPackageVersions(JSON.parse(nested), JSON.parse(lock), ownerPackage, mainLock);
+    try {
+      await writeFile(packagePath, JSON.stringify(overlay.manifest, null, 2) + "\n", "utf8");
+      await writeFile(lockPath, JSON.stringify(overlay.lock, null, 2) + "\n", "utf8");
+      await build();
+    } finally {
+      await Promise.all([writeFile(packagePath, nested, "utf8"), writeFile(lockPath, lock, "utf8")]);
+    }
+  } else {
+    await build();
+  }
   await tool.assertUnchanged();
   await assertSource();
   const actual = await readRuntimeManifest(releaseRoot);
   if (actual.manifest.publicationRevision !== subject.commit) throw new Error("Сборка относится к другому коммиту");
+  assertVersionOwner(actual.manifest);
   await verifyRuntimeManifest(releaseRoot, releaseId);
   await assertLaunchSource(releaseRoot);
   return { releaseId, commit: subject.commit };
