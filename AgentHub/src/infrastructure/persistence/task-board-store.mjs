@@ -3231,6 +3231,48 @@ export class TaskBoardStore {
     });
   }
 
+  integrateReceiptForRelease({ taskId, workspaceId, projectRoot, branch, resultCommit, operationId = null } = {}) {
+    return this.#withDatabase(database => {
+      const outcomes = operationId ? database.prepare(`
+        SELECT operation_id, result_json, completed_at_ms FROM hub_task_lifecycle_outcomes
+        WHERE operation_id = ? AND task_id = ? AND kind = 'workflow'
+      `).iterate(operationId, taskId) : database.prepare(`
+        SELECT operation_id, result_json, completed_at_ms FROM hub_task_lifecycle_outcomes
+        WHERE task_id = ? AND kind = 'workflow'
+          AND json_extract(result_json, '$.task.workflowStatus') = 'testing'
+          AND (json_extract(result_json, '$.evidence.outcome') = 'integrated'
+            OR json_type(result_json, '$.evidence.resultCommit') = 'text'
+            OR json_extract(result_json, '$.evidence.response.gitIntegration.integrated') = 1)
+          AND (json_extract(result_json, '$.evidence.resultCommit') = ?
+            OR json_extract(result_json, '$.evidence.response.gitWorkspace.headCommit') = ?
+            OR EXISTS (SELECT 1 FROM json_each(result_json, '$.task.gitReferences')
+              WHERE json_extract(value, '$.resultCommit') = ?))
+        ORDER BY completed_at_ms DESC, operation_id DESC
+      `).iterate(taskId, resultCommit, resultCommit, resultCommit);
+      for (const row of outcomes) {
+        const { task, evidence } = JSON.parse(row.result_json);
+        const reference = task.gitReferences?.find(ref => sameResolvedPath(ref.projectRoot, projectRoot));
+        const source = evidence?.response?.gitWorkspace;
+        if (!reference && evidence?.resultCommit !== resultCommit && source?.headCommit !== resultCommit) continue;
+        const integration = evidence?.response?.gitIntegration;
+        const selected = this.#selectedCompositionForRelease(database, { taskId, projectRoot, resultCommit });
+        const baseCommit = source?.baseCommit ?? selected?.selectedComposition?.taskBaseCommit;
+        if (task.id !== taskId || task.workspaceId !== workspaceId || task.workflowStatus !== "testing"
+            || evidence?.outcome !== "integrated" || evidence.resultCommit !== resultCommit || reference?.resultCommit !== resultCommit
+            || reference.branch !== branch || source?.branch !== branch || source.headCommit !== resultCommit
+            || integration?.integrated !== true || integration.devHeadCommit !== evidence.devHeadCommit
+            || ![baseCommit, evidence.devHeadCommit].every(value => /^[a-f0-9]{40}$/u.test(value ?? ""))) {
+          throw new Error("Committed Integrate receipt differs from the accepted Task result");
+        }
+        return { operationId: row.operation_id, projectRoot: reference.projectRoot, resultCommit, baseCommit,
+          devCommit: evidence.devHeadCommit, alreadyIntegrated: integration.alreadyIntegrated === true,
+          order: Number(row.completed_at_ms), recordHash: createHash("sha256").update(row.result_json).digest("hex"),
+          ...selected };
+      }
+      return null;
+    });
+  }
+
   committedNativeTestForDev({ workspaceId, devCommit } = {}) {
     return this.#withDatabase(database => {
       const rows = database.prepare(`SELECT operation_id FROM hub_task_lifecycle_outcomes
@@ -4069,15 +4111,46 @@ export class TaskBoardStore {
     return this.list({ includeDone: true }).filter((task) => task.workspaceId === String(workspaceId));
   }
 
-  releaseTasksSnapshot(workspaceId) {
+  acceptedReleaseResults(workspaceId, projectRoot) {
+    return this.#withDatabase(database => {
+      database.exec("BEGIN");
+      try {
+        const rows = database.prepare(`
+          SELECT id, release_revision FROM hub_board_tasks
+          WHERE workspace_id = ? AND status <> 'done' AND workflow_status = 'awaiting_implementation'
+          ORDER BY id
+        `).all(String(workspaceId));
+        const results = [];
+        for (const row of rows) {
+          const task = this.#releaseIdentityDetails(database, row.id);
+          if (!task.gitReferences.length) throw new Error(`Await Task ${row.id} has no accepted Git result`);
+          const reference = task.gitReferences.find(value => sameResolvedPath(value.projectRoot, projectRoot));
+          if (!reference) continue;
+          const identity = { taskId: row.id, projectRoot: reference.projectRoot, resultCommit: reference.resultCommit };
+          results.push({ ...identity, taskRevision: Number(row.release_revision) || 1,
+            ...this.#selectedCompositionForRelease(database, identity),
+            ...(task.resultReleaseRevision ? { resultReleaseRevision: task.resultReleaseRevision } : {}),
+            ...(task.squashTransfer ? { squashTransfer: task.squashTransfer } : {}) });
+        }
+        database.exec("COMMIT");
+        return results;
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  releaseTasksSnapshot(workspaceId, { acceptingTaskId = null } = {}) {
     return this.#withDatabase((database) => {
       database.exec("BEGIN");
       try {
         const rows = database.prepare(`
           SELECT * FROM hub_board_tasks WHERE workspace_id = ?
+            AND (? IS NULL OR id = ? OR (status <> 'done' AND workflow_status = 'awaiting_implementation'))
           ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'started' THEN 1 ELSE 2 END,
             bucket, workspace_id, board_order, created_at_ms, id
-        `).all(String(workspaceId));
+        `).all(String(workspaceId), acceptingTaskId, acceptingTaskId);
         const tasks = rows.map((row) => ({
           ...taskFromRow(row),
           ...this.#releaseIdentityDetails(database, row.id),
