@@ -5,11 +5,160 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { createTaskOperationTimingBatchRecorder, measureTaskOperation, measureTaskOperationAwait,
-  withTaskOperationTiming } from "../../src/infrastructure/process/task-operation-timing.mjs";
+  withTaskOperationTiming, recordTaskOperationTiming } from "../../src/infrastructure/process/task-operation-timing.mjs";
 import { TaskGitWorkspaceService, runTaskGitCommand } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { createTaskOperationTimingLogRecorder } from "../../src/infrastructure/persistence/task-operation-timing-log.mjs";
+import * as timing from "../../src/infrastructure/process/task-operation-timing.mjs";
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+
+test("release Git command aggregates retain classes and errors beyond the detail cap", async () => {
+  const events = [], failure = new Error("PRIVATE command failure");
+  await assert.rejects(withTaskOperationTiming({ operationId: "release-classes", generation: 7,
+    record: event => events.push(event) }, async () => {
+    for (let index = 0; index < 512; index += 1) {
+      await measureTaskOperation("release:git-command", () => index, { detail: true, command: "status" });
+    }
+    await measureTaskOperation("release:local-source-validate", async () => {
+      await measureTaskOperation("release:git-command", () => 1, { detail: true, command: "ls-remote" });
+      await measureTaskOperation("release:git-command", () => 2, { detail: true, command: "rev-list" });
+      await measureTaskOperation("release:git-command", () => { throw failure; },
+        { detail: true, command: "ls-remote" });
+    });
+  }), error => error === failure);
+  const summary = events.find(event => event.stage === "trace-summary");
+  const groups = summary.stageAggregates.filter(group => group.stage === "release:git-command");
+  assert.equal(summary.suppressedDetailSpans, 3);
+  assert.equal(events.filter(event => event.stage === "release:git-command" && event.phase === "start").length, 512);
+  assert.deepEqual(groups.map(({ command, count, errorCount, suppressedCount }) =>
+    ({ command, count, errorCount, suppressedCount })), [
+    { command: "status", count: 512, errorCount: 0, suppressedCount: 0 },
+    { command: "ls-remote", count: 2, errorCount: 1, suppressedCount: 2 },
+    { command: "rev-list", count: 1, errorCount: 0, suppressedCount: 1 },
+  ]);
+  assert.ok(groups.every(group => group.inclusiveMs >= 0 && group.maxMs >= 0));
+  const baseline = events.find(event => event.stage === "release:local-source-validate" && event.phase === "end");
+  assert.equal(baseline.outcome, "error");
+  assert.equal(summary.stageAggregates.find(group => group.stage === baseline.stage).errorCount, 1);
+  assert.ok(events.every(event => event.generation === 7));
+  assert.ok(!JSON.stringify(events).includes(failure.message));
+});
+
+test("release Git command classification skips known global options without logging private operands", () => {
+  const classify = timing.taskOperationGitCommandClass;
+  const cases = [
+    [["ls-remote", "https://PRIVATE.invalid/repository", "refs/heads/PRIVATE"], "ls-remote"],
+    [["-C", "status", "-c", "private.value=diff", "rev-list", "PRIVATE"], "rev-list"],
+    [["--no-optional-locks", "--literal-pathspecs", "--no-lazy-fetch", "status"], "status"],
+    [["--git-dir=PRIVATE", "--work-tree", "PRIVATE", "diff", "PRIVATE"], "diff"],
+    [["-cprivate.value=PRIVATE", "cat-file", "--batch"], "cat-file"],
+    [["merge", "--abort"], "merge-abort"],
+    [["PRIVATE", "status"], "other"],
+    [["--PRIVATE", "status"], "other"],
+    [["-C"], "other"],
+    [["-c", "PRIVATE"], "other"],
+    [[42, "status"], "other"],
+    [null, "other"],
+  ];
+  for (const [args, expected] of cases) {
+    const before = structuredClone(args);
+    assert.equal(classify(args), expected);
+    assert.deepEqual(args, before);
+  }
+});
+
+test("detail checkpoints share the bound while terminal and binding remain visible", async () => {
+  const events = [];
+  await withTaskOperationTiming({ operationId: "bounded-claim", taskId: "task", record: event => events.push(event) }, async () => {
+    for (let index = 0; index < 600; index += 1) {
+      recordTaskOperationTiming("dependency-inventory-result", { entries: index }, { detail: true });
+    }
+    for (let index = 0; index < 20; index += 1) {
+      recordTaskOperationTiming("lock-native-holder", { processId: index }, { critical: true });
+    }
+    await measureTaskOperation("task-binding", () => true);
+  });
+  assert.equal(events.filter(event => event.stage === "dependency-inventory-result").length, 512);
+  assert.equal(events.find(event => event.stage === "trace-summary").suppressedDetailSpans, 92);
+  assert.equal(events.filter(event => event.stage === "lock-native-holder").length, 16);
+  assert.ok(events.some(event => event.stage === "task-binding" && event.phase === "end"));
+  assert.ok(events.some(event => event.stage === "workflow" && event.phase === "end"));
+});
+
+test("operation progress projects the existing timing log and remains non-authoritative after reopen", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-claim-progress-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "timing.log");
+  const options = { logFile, maxBytes: 1024 * 1024, maxFiles: 1, maxEvents: 1 };
+  const record = createTaskOperationTimingLogRecorder(options);
+  const identity = { operationId: "progress-original", taskId: "task" };
+  const entered = deferred(), release = deferred();
+  const pending = withTaskOperationTiming({ ...identity, record }, () => measureTaskOperation("dependency-project", async () => {
+    entered.resolve(); await release.promise;
+  }));
+  await entered.promise;
+  assert.equal(record.readProgress(identity).stage, "dependency-project");
+  assert.equal(record.readProgress(identity).live, true);
+  assert.equal(record.readProgress({ ...identity, taskId: "foreign" }), null);
+  const restored = createTaskOperationTimingLogRecorder(options);
+  await restored.restore();
+  assert.equal(restored.readProgress(identity).stage, "dependency-project");
+  assert.equal(restored.readProgress(identity).live, false);
+  assert.equal(restored.readProgress(identity).canonicalOutcome, null);
+  release.resolve();
+  await pending;
+  assert.equal(record.readProgress(identity).phase, "end");
+  assert.equal(record.readProgress(identity).canonicalOutcome, null);
+});
+
+test("Await progress reports acquisition only until the repository lock is held", async t => {
+  const { withInterprocessLocks } = await import("../../src/infrastructure/process/interprocess-lock.mjs");
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-await-progress-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const record = createTaskOperationTimingLogRecorder({
+    logFile: path.join(root, "timing.log"), maxBytes: 1024 * 1024, maxFiles: 1, maxEvents: 1,
+  });
+  const identity = { operationId: "await-progress", taskId: "task" };
+  const stages = new Set();
+  await withTaskOperationTiming({ ...identity, record(event) {
+    record(event);
+    const { stage } = record.readProgress(identity) ?? {};
+    if (stage) stages.add(stage);
+  } }, () => measureTaskOperation("release:await-owned", () =>
+    measureTaskOperation("lock", () => withInterprocessLocks([path.join(root, "repository")], () => {
+      assert.equal(record.readProgress(identity).stage, "release:await-owned");
+      return measureTaskOperation("native:promotion-authority", () => {
+        assert.equal(record.readProgress(identity).stage, "native:promotion-authority");
+        assert.equal(record.readProgress(identity).canonicalOutcome, null);
+      });
+    }))));
+  assert.ok(stages.has("lock-native-acquire"));
+  assert.ok(!stages.has("lock"));
+  assert.equal(record.readProgress(identity).phase, "end");
+});
+
+test("a Task lock waiter names the active in-process original without changing ownership", async context => {
+  const { withInterprocessLocks } = await import("../../src/infrastructure/process/interprocess-lock.mjs");
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-claim-holder-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const events = [], entered = deferred(), release = deferred();
+  const first = withTaskOperationTiming({ operationId: "holder", taskId: "first", record: event => events.push(event) },
+    () => withInterprocessLocks([path.join(root, "resource")], async () => { entered.resolve(); await release.promise; }));
+  await entered.promise;
+  const second = withTaskOperationTiming({ operationId: "waiter", taskId: "second", record: event => events.push(event) },
+    () => withInterprocessLocks([path.join(root, "resource")], async () => true));
+  for (let index = 0; index < 100 && !events.some(event => event.stage === "lock-local-wait" && event.operationId === "waiter"); index += 1) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  const observation = events.find(event => event.stage === "lock-local-wait" && event.operationId === "waiter");
+  release.resolve();
+  await Promise.all([first, second]);
+  assert.equal(observation?.holder?.operationId, "holder");
+  assert.equal(observation.holder.taskId, "first");
+  assert.equal(observation.processId, process.pid);
+  assert.ok(/^[a-f0-9]{64}$/u.test(observation.resourceKey));
+  assert.ok(events.some(event => event.stage === "lock-local-acquire" && event.operationId === "waiter" && event.phase === "end"));
+});
 
 test("concurrent operations retain identity, original errors and bounded diagnostics", async () => {
   const events = [], gate = deferred(), started = deferred();

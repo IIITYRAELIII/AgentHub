@@ -5,6 +5,7 @@ import {
   normalizedTaskChecklistOperation,
   normalizedTaskChecklistText,
   normalizedReleaseReference,
+  manualDeliveryReferenceSourceBinding,
 } from "../../domain/task-checklist.mjs";
 import { normalizedTaskGitReferences } from "../../domain/task-git-reference.mjs";
 import { taskPresentation } from "../../domain/task-board-task.mjs";
@@ -13,6 +14,9 @@ const TASK_CHECKLIST_REQUEST_ID_MAX_LENGTH = 200;
 const LEGACY_TASK_CHECKLIST_EVENT_ID_PREFIX = "task-checklist:";
 const TASK_CHECKLIST_EVENT_ID_PREFIX = "task-checklist-v2:";
 const TASK_CHECKLIST_PROJECTION_BATCH_SIZE = 250;
+// SQLite trim needs the same characters as String.trim() for legacy titles.
+export const TASK_TITLE_WHITESPACE = "\t\n\v\f\r \u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+  + "\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
 const TASK_CHECKLIST_LINKED_ACTIONS = Object.freeze([
   "none", "awaiting_implementation", "done", "done_and_close",
 ]);
@@ -280,8 +284,9 @@ export function taskChecklistProjectionMap(database, taskIds) {
     const placeholders = batch.map(() => "?").join(", ");
     rows.push(...database.prepare(`
       SELECT item.*, linked.id AS linked_id, linked.task_number AS linked_task_number,
-        linked.raw_text AS linked_raw_text, linked.title AS linked_title,
-        linked.corrected_text AS linked_corrected_text, linked.status AS linked_status,
+        CASE WHEN COALESCE(trim(linked.title, ?), '') = ''
+          THEN COALESCE(linked.corrected_text, linked.raw_text) END AS linked_raw_text,
+        linked.title AS linked_title, linked.status AS linked_status,
         linked.workflow_status AS linked_workflow_status,
         linked.workspace_id AS linked_workspace_id, linked.stream_id AS linked_stream_id,
         CAST(linked.row_revision AS TEXT) AS linked_exact_row_revision
@@ -289,17 +294,18 @@ export function taskChecklistProjectionMap(database, taskIds) {
       LEFT JOIN hub_board_tasks AS linked ON linked.id = COALESCE(item.linked_task_id, item.release_task_id)
       WHERE item.task_id IN (${placeholders})
       ORDER BY item.task_id, item.position, item.created_at_ms, item.id
-    `).all(...batch));
+    `).all(TASK_TITLE_WHITESPACE, ...batch));
     parents.push(...database.prepare(`
       SELECT item.linked_task_id AS child_id, item.id AS item_id, item.text AS item_text,
-        parent.id, parent.task_number, parent.raw_text, parent.title,
-        parent.corrected_text, parent.status, parent.workflow_status,
+        parent.id, parent.task_number, parent.title, parent.status, parent.workflow_status,
+        CASE WHEN COALESCE(trim(parent.title, ?), '') = ''
+          THEN COALESCE(parent.corrected_text, parent.raw_text) END AS raw_text,
         parent.workspace_id, parent.stream_id
       FROM hub_task_checklist_items AS item
       JOIN hub_board_tasks AS parent ON parent.id = item.task_id
       WHERE item.linked_task_id IN (${placeholders})
       ORDER BY item.linked_task_id, item.created_at_ms, item.id
-    `).all(...batch));
+    `).all(TASK_TITLE_WHITESPACE, ...batch));
   }
   for (const row of rows) {
     const linkedTask = row.linked_id ? taskSummary({
@@ -307,7 +313,6 @@ export function taskChecklistProjectionMap(database, taskIds) {
       task_number: row.linked_task_number,
       raw_text: row.linked_raw_text,
       title: row.linked_title,
-      corrected_text: row.linked_corrected_text,
       status: row.linked_status,
       workflow_status: row.linked_workflow_status,
       workspace_id: row.linked_workspace_id,
@@ -345,6 +350,54 @@ function checklistItem(database, taskId, itemId) {
   return row;
 }
 
+export function manualDeliveryReleaseReferenceEvidence(database, { taskId, reference }) {
+  const ref = normalizedReleaseReference(reference), original = ref.manualDelivery;
+  const task = database.prepare(`SELECT id, workspace_id, status, workflow_status, CAST(row_revision AS TEXT) revision
+    FROM hub_board_tasks WHERE id = ?`).get(taskId);
+  if (!original || !task || task.workflow_status !== "done" || task.revision !== ref.taskRevision) {
+    throw Error("Manual release reference Task/status/revision changed");
+  }
+  const refs = database.prepare("SELECT 1 FROM hub_task_git_references WHERE task_id = ? LIMIT 1").get(taskId);
+  const row = database.prepare(`SELECT * FROM hub_task_lifecycle_outcomes
+    WHERE operation_id = ? AND task_id = ? AND kind = 'workflow'`).get(original.requestId, taskId);
+  const receipt = database.prepare("SELECT * FROM hub_mcp_operations WHERE request_id = ?").get(original.requestId);
+  let outcome, result;
+  try { outcome = JSON.parse(row?.result_json ?? "null"); result = JSON.parse(receipt?.result_json ?? "null"); }
+  catch { throw Error("Manual release reference canonical receipt is corrupt"); }
+  const accepted = outcome?.task, receiptTask = result?.task ?? result;
+  const proof = outcome?.evidence?.manualDelivery;
+  if (refs || !row || receipt?.status !== "succeeded" || receipt.receipt_state !== "succeeded"
+      || receipt.tool_name !== "hub_task_status_update" || receipt.arguments_hash !== original.argumentsHash
+      || receipt.workspace_id !== task.workspace_id || accepted?.id !== taskId
+      || accepted.workspaceId !== task.workspace_id || accepted.workflowStatus !== "done"
+      || !Number.isSafeInteger(accepted.revision) || accepted.revision > Number(task.revision)
+      || !Array.isArray(accepted.gitReferences) || accepted.gitReferences.length
+      || receiptTask?.id !== taskId || receiptTask.workflowStatus !== "done" || receiptTask.revision !== accepted.revision
+      || outcome?.evidence?.outcome !== "verified_manual_delivery" || proof?.taskId !== taskId) {
+    throw Error("Manual release reference requires its successful canonical manual Done receipt");
+  }
+  manualDeliveryReferenceSourceBinding(proof);
+  if (task.status === "done") {
+    const rows = database.prepare(`SELECT o.result_json FROM hub_task_lifecycle_outcomes o
+      JOIN hub_mcp_operations m ON m.request_id = o.operation_id
+      WHERE o.task_id = ? AND o.kind = 'complete' AND m.tool_name = 'hub_task_complete'
+        AND m.workspace_id = ? AND m.status = 'succeeded' AND m.receipt_state = 'succeeded'
+        AND json_extract(o.result_json, '$.evidence.cleanup.manualCleanup.kind') = 'verified-manual-task-cleanup-v1'
+      ORDER BY o.completed_at_ms DESC, o.operation_id LIMIT 1`).all(taskId, task.workspace_id);
+    if (rows.length) {
+      const completed = JSON.parse(rows[0].result_json), cleanup = completed.evidence.cleanup.manualCleanup;
+      const acceptedPins = manualDeliveryReferenceSourceBinding(proof).workspaces;
+      const cleanupPins = manualDeliveryReferenceSourceBinding(cleanup.source, { allowPublicationOnly: true }).workspaces;
+      if (cleanup.taskId !== taskId || completed.result?.id !== taskId || completed.result.status !== "done"
+          || JSON.stringify(cleanupPins) !== JSON.stringify(acceptedPins)) {
+        throw Error("Manual release reference completed cleanup differs from the accepted source");
+      }
+      return { ...proof, completedCleanup: cleanup };
+    }
+  }
+  return proof;
+}
+
 function assertLinkAllowed(database, taskId, linkedTaskId, itemId, releaseReference = null) {
   if (taskId === linkedTaskId) throw new Error("Task нельзя связать с самой собой");
   const parent = database.prepare("SELECT workspace_id, status, workflow_status FROM hub_board_tasks WHERE id = ?").get(taskId);
@@ -376,6 +429,10 @@ function assertLinkAllowed(database, taskId, linkedTaskId, itemId, releaseRefere
   if (cycle) throw new Error("Связь создаёт цикл Task");
   if (releaseReference) {
     if (parent.status === "done" || parent.workflow_status === "done") throw new Error("Archived release Task cannot be changed");
+    if (releaseReference.manualDelivery) {
+      manualDeliveryReleaseReferenceEvidence(database, { taskId: linkedTaskId, reference: releaseReference });
+      return;
+    }
     const target = database.prepare(`SELECT workflow_status, CAST(row_revision AS TEXT) AS revision
       FROM hub_board_tasks WHERE id = ?`).get(linkedTaskId);
     if (!["awaiting_implementation", "done"].includes(target.workflow_status)

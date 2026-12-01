@@ -22,7 +22,7 @@ completion. Android preparation precedes Worker/runtime packaging. Preparation
 does not change the current runtime pointer, stable launchers or extension.
 
 Runtime manager exposes prepare/install operations; `deployRuntime` composes
-them for existing installers, contours and standalone `publish:all`. The prepared
+them for existing installers and standalone `publish:all`. The prepared
 manifest records its frozen publication revision. Installation verifies and
 consumes the exact prepared bytes without rebuilding from the source checkout.
 The existing stable-file/pointer rollback remains its owner.

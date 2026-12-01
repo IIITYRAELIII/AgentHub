@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
+import { githubAgentEnvironment } from "../../infrastructure/filesystem/github-git-profile.mjs";
 
 import {
   buildClaudeArgs,
@@ -8,7 +9,6 @@ import {
   resolveClaudeSessionCwd,
 } from "./claude.mjs";
 import { markProviderTurnRequested } from "../../domain/task-runs.mjs";
-import { prepareClaudeRecordingLaunch } from "../prepare-claude-recording-launch.mjs";
 
 export class ClaudeTurnLauncher {
   #d;
@@ -22,23 +22,6 @@ export class ClaudeTurnLauncher {
     const namedTitle = await d.ensureThreadNamed?.({ provider: "claude", threadId: run.threadId });
     if (namedTitle) run.taskTitle = namedTitle;
     const turnId = randomUUID();
-    if (d.recordingContourRoot) {
-      // The command and Stream/Thread remain canonical. Only execution paths
-      // cross to the isolated view; no original temporary file is registered
-      // for deletion by this run's completion path.
-      run.turnId = turnId;
-      const launch = await prepareClaudeRecordingLaunch({ root: d.recordingContourRoot, run, input, temporaryFiles });
-      d.taskRuns.reindex(run, { turnId: null });
-      if (launch.temporaryFiles.length) d.turnTemporaryFiles.set(turnId, launch.temporaryFiles);
-      run.claudeTemporaryFiles = [...launch.temporaryFiles];
-      run.claudeForceSpeechButton = forceSpeechButton === true;
-      run.sessionCwd = launch.cwd;
-      markProviderTurnRequested(run, { provider: "claude" });
-      await d.persistHistory(run);
-      const { temporaryFiles: ignored, ...invocation } = launch;
-      await d.runController.start(run, invocation);
-      return;
-    }
     const additionalDirectories = (Array.isArray(input) ? input : [])
       .filter((item) => ["localImage", "localFile"].includes(item?.type) && item.path)
       .map((item) => path.dirname(item.path));
@@ -86,7 +69,7 @@ export class ClaudeTurnLauncher {
       command: invocation.command,
       args: [...invocation.prefixArgs, ...args],
       cwd: sessionCwd,
-      env: { ...process.env },
+      env: githubAgentEnvironment(process.env),
       input: prompt,
     });
   }

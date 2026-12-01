@@ -614,6 +614,50 @@ test("desktop message receipt preserves the interstream source author", async ()
   assert.deepEqual(receipt.result.origin, messageOrigin);
 });
 
+test("desktop stores the interstream body while queueing and delivering the exact envelope", async () => {
+  const messageOrigin = {
+    kind: "interstream", workspaceId: "workspace-1", workspaceName: "Agent HUB",
+    streamId: "stream-source", streamName: "Source", provider: "codex", model: "gpt-6.2-sol",
+    sourceThreadId: "thread-source", requestId: "interstream-display",
+  };
+  const plain = "Keep this literal tag: <agent-hub-stream-message>";
+  const literal = createInterstreamMessage({ ...messageOrigin, text: "Literal body" });
+  const otherLiteral = createInterstreamMessage({ ...messageOrigin, requestId: "other-request", text: "Literal body" });
+  const clientUserMessageId = "mcp:interstream-display";
+  for (const [running, body] of [[true, plain], [false, plain], [true, literal], [true, otherLiteral]]) {
+    const envelope = createInterstreamMessage({ ...messageOrigin, text: body });
+    const receipts = new MessageReceiptRegistry();
+    const providerInputs = [];
+    const queuedInputs = [];
+    const auditedInputs = [];
+    const messages = controller({
+      receipts,
+      resolveTarget: async () => ({
+        provider: "codex", projectRoot: "C:/Project", threadId: "thread-1", streamId: "stream-1", messageOrigin,
+      }),
+      taskRuns: { forTask: () => running ? { id: "run-active", executionOwner: "vscode" } : null },
+      deferConflictingInput: async (input) => {
+        queuedInputs.push(input);
+        return { id: "queue-1", item: { id: "queue-1" } };
+      },
+      launchTurn: async (_run, input) => { providerInputs.push(input); },
+    });
+    const result = await messages.sendMessage({ text: envelope, followUpMode: "queue", clientUserMessageId }, {
+      source: "mcp",
+      bindInterstreamAuditContent: (value) => { auditedInputs.push(value); },
+    });
+    assert.equal(result.queued === true, running);
+    assert.deepEqual(auditedInputs, [envelope]);
+    assert.deepEqual(queuedInputs, running ? [envelope] : []);
+    assert.deepEqual(providerInputs, running ? [] : [envelope]);
+    const receipt = receipts.get({ provider: "codex", threadId: "thread-1", clientUserMessageId });
+    assert.equal(receipt.result.displayText, body);
+    assert.equal(receipt.result.displayTextKind, "interstream-body");
+    assert.equal(receipt.result.author, "Agent HUB - Source (Sol)");
+    assert.deepEqual(receipt.result.origin, messageOrigin);
+  }
+});
+
 test("desktop ordinary follow-up durably targets the Stream without a manual decision", async () => {
   const scheduled = [];
   let deferredOptions = null;

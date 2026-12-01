@@ -1,5 +1,5 @@
 import path from "node:path";
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import {
   pendingInputKeyboard,
 } from "../domain/deferred-input.mjs";
@@ -19,7 +19,7 @@ export function createDesktopRunRouterWiring({
   services,
   desktop,
 }) {
-  const removeRuntimeFile = createRuntimeFileRemoval(config);
+  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   const compactContext = async (params) => (
     services.startManualCompaction(await desktop.messageTarget(params))
   );
@@ -138,7 +138,6 @@ export function createDesktopRunRouterWiring({
       },
     },
     messageController: {
-      commandMapping: services.contourCommandMapping ?? null,
       attachmentPaths: services.attachmentPaths,
       describeAttachments: services.describeAttachments,
       resolveTaskReferences: async (values, target) => {
@@ -167,6 +166,7 @@ export function createDesktopRunRouterWiring({
       commandTrace: services.commandTrace,
     },
     desktopDeferredInput: {
+      commandTrace: services.commandTrace,
       pendingInputs: services.pendingInputs,
       queuedInputs: services.queuedInputs,
       findReceiptByResultId: services.findReceiptByResultId,
@@ -175,6 +175,7 @@ export function createDesktopRunRouterWiring({
       saveState: services.saveState,
       updateReceipt: services.updateDeferredReceipt,
       persistCancellation: services.persistDeferredCancellation,
+      reserveSteer: services.reserveDeferredSteer,
       findDurableInput: services.findDurableDeferredInput,
       cleanupFiles: services.cleanupDeferredFiles,
       updateMessage: services.updateDeferredMessage,
@@ -246,11 +247,12 @@ export function createDesktopRunRouterWiring({
     snapshot: desktop.snapshot,
   });
   const router = createDesktopRouterComposition({
-    canonicalizeRequest: services.contourCommandMapping?.request,
     handlers: {
       snapshot: desktop.snapshot,
       refreshModelCatalog: desktop.refreshModelCatalog,
       runtimeHealth: desktop.runtimeHealth,
+      claimInstallerWaitCutover: desktop.claimInstallerWaitCutover,
+      wakeRefusedInstallerWait: desktop.wakeRefusedInstallerWait,
       retryStartup: desktop.retryStartup,
       taskHistory: desktop.taskHistory,
       rateLimitHistory: desktop.rateLimitHistory,
@@ -272,6 +274,10 @@ export function createDesktopRunRouterWiring({
       setAutostart: services.setAutostart,
       updateServerConfiguration: services.updateServerConfiguration,
       startProviderLogin: services.startProviderLogin,
+      connectGitHub: services.connectGitHub,
+      pollGitHubLogin: services.pollGitHubLogin,
+      cancelGitHubLogin: services.cancelGitHubLogin,
+      disconnectGitHub: services.disconnectGitHub,
       submitProviderLoginCode: services.submitProviderLoginCode,
       cancelProviderLogin: services.cancelProviderLogin,
       readPreTurnInstructions: services.readPreTurnInstructions,
@@ -302,7 +308,6 @@ export function createDesktopRunRouterWiring({
       boardTaskMove: (params) => taskBoardController.move(params),
       boardTaskComplete: (params, context) => taskBoardController.complete(params, { ...context, taskOperationReceipt: true }),
       boardTaskRemove: (params, context) => taskBoardController.remove(params, { ...context, taskOperationReceipt: true }),
-      boardTaskRetryTriage: (params) => taskBoardController.retryTriage(params),
       boardTaskStart: (params, context) => taskBoardController.start(params, context),
       boardColumnMove: (params) => taskBoardController.moveColumn(params),
       boardColumnComment: (params) => taskBoardController.updateColumnComment(params),
@@ -319,9 +324,6 @@ export function createDesktopRunRouterWiring({
       ),
       commandTracePercentiles: (params) => services.commandTrace.readStagePercentiles(params),
       commandTraceStats: () => services.commandTrace.backpressureStats(),
-      releaseOperationRun: (params) => services.releaseOperationCommands.start(params),
-      releaseOperationGet: (params) => services.releaseOperationCommands.get(params),
-      releaseOperationContinue: (params) => services.releaseOperationCommands.continue(params),
     },
     commands: desktop.applicationCommands,
     receiptFile: path.join(config.dataDir, "desktop-control-receipts.sqlite"),

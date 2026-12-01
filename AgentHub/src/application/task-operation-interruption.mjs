@@ -2,6 +2,7 @@ import { taskOperationExecutionStorage as execution, taskOperationInterrupted } 
 export { taskOperationInterrupted } from "../ports/task-operation-execution-context.mjs";
 import { randomUUID } from "node:crypto";
 import { mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
+import { taskProjectRoot } from "../domain/task-project-root.mjs";
 
 export const INTERRUPTIBLE_TASK_TOOLS = new Set(["hub_task_claim", "hub_task_status_update"]);
 function publicCancellation(value) {
@@ -39,7 +40,7 @@ export class TaskOperationInterruption {
       throw new Error("Committed claim readback execution identity differs");
     }
     if (!committedClaimReadback) await this.catalog.bindTaskOperationExecution(receipt.requestId, this.binding(args));
-    const current = { signal: controller.signal, assertExecuting: () => {
+    const current = { operationId: receipt.requestId, taskId: args.task_id, signal: controller.signal, assertExecuting: () => {
       if (controller.signal.aborted || this.catalog.mcpOperation(receipt.requestId)?.taskExecution?.cancellation) {
         throw taskOperationInterrupted();
       }
@@ -95,14 +96,21 @@ export class TaskOperationInterruption {
       cancellation: row.taskExecution.cancellation ? publicCancellation(row.taskExecution.cancellation) : null,
     }));
   }
+  async reconcileRequested(options) {
+    const cancellation = this.catalog.mcpOperation(options.operationRequestId)?.taskExecution?.cancellation;
+    if (!cancellation || !["requested", "stopped"].includes(cancellation.phase)
+        || cancellation.cancellationRequestId !== options.cancellationRequestId) {
+      throw new Error("No exact requested cancellation to reconcile");
+    }
+    return this.cancel(options);
+  }
+
   async cancel({ actor, taskId, operationRequestId, originalArguments = null,
-    expectedArgumentsHash, expectedTaskRevision, cancellationRequestId, runtimeWitness = null }) {
+    expectedArgumentsHash, expectedTaskRevision, cancellationRequestId, runtimeWitness = null, guardRecovery = null }) {
     const original = this.catalog.mcpOperation(operationRequestId);
     const task = this.tasks.task(taskId);
     if (!original || !task || !INTERRUPTIBLE_TASK_TOOLS.has(original.toolName)
-      || (!actor.user && actor.workspaceId !== original.workspaceId)
-      || (!actor.user && !actor.releaseManager && actor.streamId !== original.streamId)
-      || original.argumentsHash !== expectedArgumentsHash) throw new Error("Task operation cancellation identity or authority differs");
+      || original.argumentsHash !== expectedArgumentsHash) throw new Error("Task operation cancellation identity differs");
     const old = original.taskExecution;
     if (old && old.taskId !== taskId) throw new Error("Task operation cancellation Task identity differs");
     if (typeof cancellationRequestId !== "string" || !cancellationRequestId.trim()) throw new Error("Cancellation request id is required");
@@ -144,11 +152,46 @@ export class TaskOperationInterruption {
     }
     const finalize = async lease => {
       await lease.assertOwned();
+      let jobRecoveries;
+      try {
+        if (guardRecovery) {
+          if (!old?.cancellation || old.cancellation.cancellationRequestId !== cancellationRequestId) {
+            throw new Error("Guard recovery requires the exact requested cancellation");
+          }
+          await this.taskGit.recoverProcessTreeGuard(taskId, { ...guardRecovery, operationId: operationRequestId, lease });
+        }
+        jobRecoveries = await this.taskGit.recoverCancelledProcessTreeGuardsOwned?.(taskId, {
+          operationId: operationRequestId, lease,
+        });
+      } catch (error) {
+        if (error?.code !== "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING") throw error;
+        return publicCancellation({ ...cancellation, waitingFor: "windows-owned-job-retirement" });
+      }
       await this.taskGit.assertNoProcessTreeGuardOwned(taskId, { lease });
+      const retiredJobs = jobRecoveries?.filter(item => item.proof.kind === "windows-owned-job-retired") ?? [];
+      const fencedJobs = jobRecoveries?.filter(item => item.proof.kind === "windows-owned-job-fenced-before-execution") ?? [];
+      for (const [outcome, jobs] of [["retired", retiredJobs], ["fenced-before-execution", fencedJobs]]) {
+        if (jobs.length) try { this.record({ commandId: operationRequestId, stage: "task-operation-cancel-job-proof",
+          outcome, count: jobs.length }); } catch {}
+      }
+      const root = args.status === "testing" ? guardRecovery?.repositoryRoot
+        ?? jobRecoveries?.find(item => item.guard.taskId === taskId)?.guard.repositoryRoot
+        ?? taskProjectRoot({
+          workspace: task.workspaceId ? this.catalog.workspace?.(task.workspaceId) : null,
+          stream: task.streamId ? this.catalog.stream?.(task.streamId) : null,
+        }) : null;
+      const gitReadback = root ? await this.taskGit.readCancelledNativeTestOwned?.(taskId, {
+        operationId: operationRequestId, projectRoot: root, lease,
+      }) : null;
       // Failure of this existing transition does not roll back Git or replace
       // a committed lifecycle outcome. Its original evidence stays retained.
       await this.tasks.failLifecycleTransition(operationRequestId, taskOperationInterrupted());
-      const result = await this.catalog.finishTaskOperationInterruption(operationRequestId, retirement);
+      const result = await this.catalog.finishTaskOperationInterruption(operationRequestId, {
+        ...retirement,
+        ...(retiredJobs.length ? { retiredWindowsGuardIds: retiredJobs.map(item => item.guard.guardId) } : {}),
+        ...(fencedJobs.length ? { fencedWindowsGuardIds: fencedJobs.map(item => item.guard.guardId) } : {}),
+        ...(gitReadback ? { gitReadback } : {}),
+      });
       try { this.record({ commandId: operationRequestId, stage: "task-operation-cancel-stopped", outcome: "stopped",
         durationMs: result.stoppedAtMs - result.requestedAtMs }); } catch {}
       return publicCancellation(result);

@@ -1,7 +1,6 @@
 import { normalizeUsageSyncServerUrl } from "../../domain/default-usage-sync-server.mjs";
+import { isRetiredCodexModel } from "../../domain/agent-runtime-settings.mjs";
 import { createLegacyTeamUsageAccountPolicy } from "../../domain/team-usage-accounts.mjs";
-import { assertRecordingContourConfiguration } from "./test-contour-recording-environment.mjs";
-import { recordingContourProfile } from "./test-contour-recording-profile.mjs";
 import { access, readFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { isIP } from "node:net";
@@ -129,43 +128,11 @@ function taskBoardSettings(value) {
     throw new Error("taskBoard.autoPlaceConfidence must be between 0 and 1");
   }
   return {
-    triageEnabled: source.triageEnabled !== false,
+    triageEnabled: source.triageEnabled !== false && !isRetiredCodexModel(source.triageModel ?? "gpt-5.3-codex-spark"),
     triageModel: String(source.triageModel ?? "gpt-5.3-codex-spark").trim()
       || "gpt-5.3-codex-spark",
     autoPlaceConfidence: confidence,
     bugReportWorkspaceName: String(source.bugReportWorkspaceName ?? "").replace(/\s+/gu, " ").trim(),
-  };
-}
-
-function releaseValidationSettings(value, { configDirectory = process.cwd() } = {}) {
-  const raw = value ?? {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("releaseValidation must be an object");
-  }
-  const repositories = raw.repositories == null ? [] : raw.repositories;
-  if (!Array.isArray(repositories)) throw new Error("releaseValidation.repositories must be an array");
-  return {
-    repositories: repositories.map((repository, index) => {
-      if (!repository || typeof repository !== "object" || Array.isArray(repository)) {
-        throw new Error(`releaseValidation.repositories[${index}] must be an object`);
-      }
-      const projectRoot = String(repository.projectRoot ?? repository.root ?? "").trim();
-      if (!projectRoot) throw new Error(`releaseValidation.repositories[${index}].projectRoot is required`);
-      const check = repository.check ?? {};
-      if (!check || typeof check !== "object" || Array.isArray(check)) {
-        throw new Error(`releaseValidation.repositories[${index}].check must be an object`);
-      }
-      return {
-        ...repository,
-        projectRoot: path.resolve(configDirectory, projectRoot),
-        enabled: repository.enabled === true,
-        check: {
-          ...check,
-          commands: Array.isArray(check.commands) ? check.commands : [],
-          artifacts: Array.isArray(check.artifacts) ? check.artifacts : [],
-        },
-      };
-    }),
   };
 }
 
@@ -624,7 +591,6 @@ function loadCodexModels(raw) {
     { value: "gpt-6-luna", label: "GPT-6 Luna" },
     legacyShippedModels[1],
     legacyShippedModels[3],
-    legacyShippedModels[6],
   ];
   const defaultModels = shippedModels;
   const source = raw.codexModels ?? defaultModels;
@@ -699,23 +665,16 @@ export async function loadConfig() {
       androidApp: migratedProfile === "full",
       sharedDashboardBot: false,
       codexContextCleanup: raw.codexRolloutContext?.enabled === true,
-      testContour: false,
     };
   } else {
     if (!raw.components || typeof raw.components !== "object" || Array.isArray(raw.components)) {
       throw new Error("components must be an object");
-    }
-    for (const name of Object.keys(raw.components)) {
-      if (!["telegram", "miniApp", "androidApp", "sharedDashboardBot", "codexContextCleanup", "testContour"].includes(name)) {
-        throw new Error(`unknown component: ${name}`);
-      }
     }
     components = {
       telegram: raw.components.telegram === true,
       miniApp: raw.components.miniApp === true,
       androidApp: raw.components.androidApp === true,
       sharedDashboardBot: raw.components.sharedDashboardBot === true,
-      testContour: raw.components.testContour === true,
       codexContextCleanup: raw.components.codexContextCleanup == null
         ? raw.codexRolloutContext?.enabled === true
         : raw.components.codexContextCleanup === true,
@@ -754,8 +713,6 @@ export async function loadConfig() {
       : requireIntegerArray(raw.allowedChatIds, "allowedChatIds")
     : new Set();
   const dataDir = path.resolve(configDirectory, raw.dataDir ?? "data");
-  const testContourRecording = await recordingContourProfile(raw.testContourRecording, { dataDir });
-  if (testContourRecording) assertRecordingContourConfiguration(raw, { telegramEnabled });
   const defaultTtsVenv = path.join(defaultRuntimeRoot(), "tts-venv");
   const provider = String(process.env.AI_PROVIDER ?? raw.provider ?? "codex").trim().toLowerCase();
   if (provider !== "codex" && provider !== "claude") {
@@ -803,7 +760,6 @@ export async function loadConfig() {
     configPath,
     usageSyncServerUrl: Object.hasOwn(raw, "usageSyncServerUrl")
       ? normalizeUsageSyncServerUrl(raw.usageSyncServerUrl) : undefined,
-    testContourRecording,
     components,
     telegramEnabled,
     token,
@@ -818,18 +774,16 @@ export async function loadConfig() {
       process.env.TELEGRAM_API_BASE_URL ?? raw.telegramApiBaseUrl ?? "https://api.telegram.org",
       "telegramApiBaseUrl",
     ),
-    codexExecutable: testContourRecording ? process.execPath : String(process.env.CODEX_EXECUTABLE ?? raw.codexExecutable ?? "").trim(),
-    codexExecutableAutoUpdate: testContourRecording ? false : booleanSetting(
+    codexExecutable: String(process.env.CODEX_EXECUTABLE ?? raw.codexExecutable ?? "").trim(),
+    codexExecutableAutoUpdate: booleanSetting(
       process.env.CODEX_EXECUTABLE_AUTO_UPDATE ?? raw.codexExecutableAutoUpdate,
       true,
       "codexExecutableAutoUpdate",
     ),
-    codexExecutableVersionPin: testContourRecording ? null : codexExecutableVersionPin(
+    codexExecutableVersionPin: codexExecutableVersionPin(
       process.env.CODEX_EXECUTABLE_VERSION_PIN ?? raw.codexExecutableVersionPin,
     ),
-    codexExecutableArgs: testContourRecording
-      ? [path.join(AGENT_HUB_ROOT, "src", "providers", "recording-contour-codex-cli.mjs"), "--recording-root", testContourRecording.root]
-      : stringArray(raw.codexExecutableArgs, "codexExecutableArgs"),
+    codexExecutableArgs: stringArray(raw.codexExecutableArgs, "codexExecutableArgs"),
     codexRpcTimeoutSeconds: positiveInteger(
       process.env.CODEX_RPC_TIMEOUT_SECONDS ?? raw.codexRpcTimeoutSeconds,
       30,
@@ -840,13 +794,12 @@ export async function loadConfig() {
     codexCollaborationMode,
     codexSandboxMode,
     codexModels: loadCodexModels(raw),
-    codexRateLimitPolling: testContourRecording ? false : raw.codexRateLimitPolling !== false,
+    codexRateLimitPolling: raw.codexRateLimitPolling !== false,
     codexRolloutContext: codexRolloutContextSettings(raw.codexRolloutContext, {
       enabled: false,
     }),
     contextAutomation: contextAutomationSettings(raw.contextAutomation),
     taskBoard: taskBoardSettings(raw.taskBoard),
-    releaseValidation: releaseValidationSettings(raw.releaseValidation, { configDirectory }),
     diagnostics: {
       sentry: sentrySettings(diagnosticsRaw.sentry, { projectRoot }),
     },
@@ -854,11 +807,9 @@ export async function loadConfig() {
       enabled: components.sharedDashboardBot,
       configDirectory,
     }),
-    claudeExecutable: testContourRecording ? process.execPath : String(process.env.CLAUDE_EXECUTABLE ?? raw.claudeExecutable ?? "claude").trim(),
-    claudeExecutableArgs: testContourRecording
-      ? [path.join(AGENT_HUB_ROOT, "src", "providers", "recording-contour-claude-cli.mjs"), "--recording-root", testContourRecording.root]
-      : stringArray(raw.claudeExecutableArgs, "claudeExecutableArgs"),
-    claudeRateLimitPolling: testContourRecording ? false : raw.claudeRateLimitPolling !== false,
+    claudeExecutable: String(process.env.CLAUDE_EXECUTABLE ?? raw.claudeExecutable ?? "claude").trim(),
+    claudeExecutableArgs: stringArray(raw.claudeExecutableArgs, "claudeExecutableArgs"),
+    claudeRateLimitPolling: raw.claudeRateLimitPolling !== false,
     claudeModel: String(process.env.CLAUDE_MODEL ?? raw.claudeModel ?? "").trim(),
     claudePermissionMode,
     claudeReasoningEffort: String(

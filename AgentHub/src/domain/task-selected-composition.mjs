@@ -15,7 +15,7 @@ export function selectedAbsorptionHandoff(value) {
     throw selectedCompositionRequiredError("absorption handoff is not a structured declaration");
   }
   const fields = ["version", "kind", "workspaceId", "sourceTaskId", "sourceTaskRevision", "survivorTaskId",
-    "baseCommit", "sourceCommit", "sourceTree", "survivorParentCommit", "absorptionCommit", "saved", "stopped"];
+    "baseCommit", "sourceCommit", "sourceTree", "preservedSourceHead", "survivorParentCommit", "absorptionCommit", "saved", "stopped"];
   if (!declaration || Array.isArray(declaration) || Object.keys(declaration).some((key) => !fields.includes(key))
       || declaration.version !== 1 || declaration.kind !== "task-absorption-handoff-v1"
       || declaration.saved !== true || declaration.stopped !== true
@@ -23,6 +23,9 @@ export function selectedAbsorptionHandoff(value) {
       || ["workspaceId", "sourceTaskId", "survivorTaskId"].some((key) => (
         typeof declaration[key] !== "string" || !declaration[key] || declaration[key].length > 300
       )) || declaration.sourceTaskId === declaration.survivorTaskId
+      || Object.hasOwn(declaration, "preservedSourceHead")
+        && (!/^[a-f0-9]{40}$/u.test(declaration.preservedSourceHead ?? "")
+          || declaration.preservedSourceHead === declaration.sourceCommit)
       || ["baseCommit", "sourceCommit", "sourceTree", "survivorParentCommit", "absorptionCommit"]
         .some((key) => !/^[0-9a-f]{40}$/u.test(declaration[key] ?? ""))) {
     throw selectedCompositionRequiredError("absorption handoff declaration changed");
@@ -66,6 +69,29 @@ export function normalizedSelectedAbsorption(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+// A correction repeats the latest handoff. A fresh absorption extends the
+// prior committed Test, so older handoffs remain independently addressable.
+export function originalNativeAbsorption(proof) {
+  const previous = proof?.absorptionHistory;
+  return previous && JSON.stringify(previous.absorptionInput) === JSON.stringify(proof.absorptionInput)
+    ? previous : proof;
+}
+
+export function nativeAbsorptionInputs(proof) {
+  const bySource = new Map();
+  for (let current = proof; current; current = current.absorptionHistory) {
+    const input = current.absorptionInput;
+    if (!input) continue;
+    const { declaration } = selectedAbsorptionHandoff({ requestId: input.requestId, text: input.text });
+    const existing = bySource.get(declaration.sourceTaskId);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(input)) {
+      throw selectedCompositionRequiredError("native absorption source has competing handoffs");
+    }
+    bySource.set(declaration.sourceTaskId, input);
+  }
+  return [...bySource.values()];
+}
+
 export function assertSelectedAbsorptionTasks(value, source, survivor) {
   const input = normalizedSelectedAbsorption(value);
   if (!input) throw selectedCompositionRequiredError("absorption binding missing");
@@ -77,6 +103,7 @@ export function assertSelectedAbsorptionTasks(value, source, survivor) {
       || survivor.workspaceId !== d.workspaceId || source.streamId !== input.origin.streamId
       || source.status !== "started" || survivor.status !== "started"
       || source.workflowStatus !== "in_progress" || survivor.workflowStatus !== "in_progress"
+      || d.preservedSourceHead && !input.priorResults?.some(prior => prior.taskId === d.sourceTaskId)
       || [source, survivor].some(task => {
         const refs = task.gitReferences ?? [], prior = input.priorResults?.find(entry => entry.taskId === task.id);
         return refs.length ? refs.length !== 1 || !prior || refs[0].resultCommit !== prior.resultCommit
@@ -123,15 +150,13 @@ export function normalizedSelectedComposition(value) {
       throw selectedCompositionRequiredError("native Test absorbed identity changed");
     }
     if (proof.absorptionHistory) {
-      if (proof.absorptionHistory.absorptionHistory || proof.absorptionHistory.kind !== "native-task-integration-v1") {
-        throw selectedCompositionRequiredError("native absorbed history must reference its original Test");
-      }
-      const original = normalizedSelectedComposition(proof.absorptionHistory);
-      if (original.taskId !== proof.taskId || original.repositoryRoot !== proof.repositoryRoot
-          || original.taskBaseCommit !== proof.taskBaseCommit
-          || JSON.stringify(original.absorptionInput) !== JSON.stringify(proof.absorptionInput)) {
+      const previous = normalizedSelectedComposition(proof.absorptionHistory);
+      if (previous.kind !== "native-task-integration-v1" || previous.taskId !== proof.taskId
+          || previous.repositoryRoot !== proof.repositoryRoot || previous.taskBaseCommit !== proof.taskBaseCommit
+          || previous.operationId === proof.operationId || originalNativeAbsorption(previous) !== previous) {
         throw selectedCompositionRequiredError("native absorbed history identity changed");
       }
+      nativeAbsorptionInputs(proof);
     }
     return proof;
   }

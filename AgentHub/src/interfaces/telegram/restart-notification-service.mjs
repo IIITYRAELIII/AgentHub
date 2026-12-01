@@ -53,8 +53,7 @@ export class RestartNotificationService {
     }
   }
 
-  async update(text, extra = {}) {
-    const request = this.getRequest();
+  async update(text, extra = {}, request = this.getRequest()) {
     if (!this.editable(request)) return false;
     await this.telegram("editMessageText", {
       chat_id: request.chatId,

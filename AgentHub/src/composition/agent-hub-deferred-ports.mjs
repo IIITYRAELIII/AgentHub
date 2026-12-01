@@ -14,7 +14,7 @@ export function createAgentHubDeferredPorts() {
   ]);
   const providerRuntime = createDeferredCompositionPort("provider runtime wiring", [
     "persistManagedRunHistory", "persistClaudeRunHistory", "startClaudeTurn", "steerClaudeTurn",
-    "stopClaudeRunProcess", "attachClaudeRunAfterRestart", "handleCodexMessage",
+    "stopClaudeRunProcess", "handleCodexMessage",
     "completedCodexAnswer", "applyCodexObservedSnapshot", "applyCodexActiveSnapshot",
     "readCodexTaskSnapshot", "scheduleCodexTerminalAudit", "importCodexAssistantAttachments",
   ]);
@@ -74,6 +74,7 @@ export function createAgentHubDeferredPorts() {
     "rememberCodexTaskSettings", "restoreCodexTaskSettings", "applyCodexThreadSettings",
     "backfillWorkLogPricingMetadata", "auditClaudeTranscriptSnapshots", "finalizeTaskCatalog",
     "refreshTaskCatalog",
+    "prepareStartupCommandAdmission",
     "retryPendingTurnEndProjections",
   ]);
   const statePersistence = createDeferredCompositionPort("state persistence", [

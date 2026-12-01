@@ -44,6 +44,7 @@ export function createRuntimeRestartComposition({
   failedUpdateStore,
   stopCodexAppServerTree,
   providerLogin = null,
+  githubAccount = null,
   miniAppLifecycle,
   desktopAttachments,
   desktopControlServer,
@@ -67,7 +68,6 @@ export function createRuntimeRestartComposition({
   taskRuns,
   startCodexAppServer,
   initializeCodex,
-  runRecovery,
   updateRestartMessage,
   startRuntimeTimers,
   delay,
@@ -93,9 +93,11 @@ export function createRuntimeRestartComposition({
   const runtimeResources = new RuntimeResourceRegistry({
     captureException: (error, context) => sentryDiagnostics.captureException(error, context),
     quiesce: [
+      { name: "GitHub account", run: () => githubAccount?.pause?.() },
       { name: "file transfer", run: () => fileTransferService?.quiesce() },
     ],
     drain: [
+      { name: "GitHub account", run: () => githubAccount?.drain?.() },
       { name: "storage retention", run: () => storageRetention?.close?.() },
       { name: "journal startup", run: () => journalStartupReady },
       { name: "state writes", run: () => runtimeStateCoordinator.flush() },
@@ -131,9 +133,11 @@ export function createRuntimeRestartComposition({
       { name: "instance lock", run: () => instanceGuard.release() },
     ],
     recover: [
+      { name: "GitHub account", run: () => githubAccount?.resume?.() },
       { name: "file transfer", run: () => fileTransferService?.resume() },
     ],
     finalize: [
+      { name: "GitHub account", run: () => githubAccount?.dispose?.() },
       { name: "provider sign-in", run: () => providerLogin?.dispose?.() },
       { name: "work log usage", run: () => workLogUsageStore.close() },
       { name: "rate limit history", run: () => rateLimitHistoryStore.close() },
@@ -165,6 +169,18 @@ export function createRuntimeRestartComposition({
     stopTimers: stopRuntimeTimers,
     stopMedia: () => mediaController.stop(),
     resumeAfterAbort: () => startRuntimeTimers(),
+    checkManualCutover: (operationId) => {
+      const activity = storageRetention?.restartActivity?.();
+      if (!activity) return;
+      const { elapsedMs, ...metadata } = activity;
+      try {
+        traceService?.recordBestEffort?.({
+          commandId: operationId, stage: "restart-storage-retention", transport: "runtime",
+          outcome: "blocked", monotonicDurationMs: elapsedMs, metadata,
+        });
+      } catch { /* Diagnostics cannot change restart admission. */ }
+      throw new Error("Фоновая уборка ещё не завершилась. Отправка доступна.");
+    },
     packageHandoff: maintenanceOperations ? {
       preflight: preflightPackageRestart,
       arm: (request) => armPackageRestart({ request, store: maintenanceOperations }),
@@ -190,7 +206,7 @@ export function createRuntimeRestartComposition({
           : action(),
       });
     },
-    recoverPrevious: (error, { lockReleased }) => restorePreviousBotAfterFailedReplacement({
+    recoverPrevious: (error, { lockReleased, request = getRestartRequest() }) => restorePreviousBotAfterFailedReplacement({
       replacementError: error,
       acquireLock: () => (lockReleased ? instanceGuard.acquire() : undefined),
       startCommandServer: async () => {
@@ -203,31 +219,26 @@ export function createRuntimeRestartComposition({
       restoreProvider: async () => {
         if (isCodex() || taskRuns.values().some((run) => run.provider === "codex")) {
           await startCodexAppServer();
-          await initializeCodex({ attachSelectedThread: isCodex() });
+          await initializeCodex({ attachSelectedThread: false });
         }
       },
-      recoverRuns: (...args) => runRecovery.recoverAll(...args),
-      updateMessage: (message) => updateRestartMessage(message).catch(() => {}),
-      failRestartOperation,
-      clearRestartRequest: () => setRestartRequest(null),
+      updateMessage: (message) => updateRestartMessage(message, {}, request).catch(() => {}),
+      failRestartOperation: (cause) => failRestartOperation(cause, undefined, request?.operationId),
+      clearRestartRequest: () => {
+        if (getRestartRequest()?.operationId === request?.operationId) setRestartRequest(null);
+      },
       saveState,
       startTimers: startRuntimeTimers,
       markReady: () => instanceGuard.markReady(),
     }),
-    abortRestart: async (error, evidence) => {
+    abortRestart: async (error, evidence, request) => {
       setStopping(false);
-      await failRestartOperation(error, evidence);
-      setRestartRequest(null);
-      let saveError = null;
-      try {
-        await saveState();
-      } catch (stateError) {
-        saveError = stateError;
-      }
-      await updateRestartMessage(
+      await failRestartOperation(error, evidence, request.operationId);
+      void restartNotifications.update(
         `⚠️ Перезапуск отменён: ${error.message}\n\nAgent Hub продолжает работу.`,
+        {},
+        request,
       ).catch(() => {});
-      if (saveError) throw saveError;
     },
     finishSuccessfulReplacement: async () => {
       await delay(500);

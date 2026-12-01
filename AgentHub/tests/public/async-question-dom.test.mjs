@@ -45,7 +45,20 @@ test("async question cards retain drafts, follow Stream selection and retry only
       state: "dispatching", answers: { "0": ["Сохранённый ответ"] },
     });
     await applyFixtureSnapshot(page, frozen);
-    await other.getByRole("button", { name: "Повторить отправку" }).waitFor();
+    try {
+      await other.getByRole("button", { name: "Повторить отправку" }).waitFor();
+    } catch (error) {
+      error.message += `; applied DOM ${JSON.stringify(await page.evaluate(() => ({
+        selectedTask: document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId,
+        cards: [...document.querySelectorAll("[data-approvals] [data-approval-id]")].map(node => ({
+          id: node.dataset.approvalId,
+          frozen: Boolean(node.querySelector("fieldset:disabled")),
+          submit: node.querySelector("[data-action='approval-submit']")?.textContent,
+        })),
+        suppliedVersion: window.__agentHubFixture.snapshot.version,
+      })))}`;
+      throw error;
+    }
     assert.equal(await other.locator("[data-approval-other]").inputValue(), "Сохранённый ответ");
     assert.equal(await other.locator("[data-approval-other]").isDisabled(), true);
     assert.equal(await other.locator('[data-decision="decline"]').count(), 0);
@@ -66,4 +79,78 @@ test("async question cards retain drafts, follow Stream selection and retry only
     await context.close();
     await browser.close();
   }
+});
+
+test("only a matching submitted receipt closes a question before slow snapshot readback", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  page.setDefaultTimeout(3_000);
+  try {
+    const digest = "a".repeat(64);
+    const key = "question:" + digest;
+    const initial = snapshot();
+    const previousThread = { ...initial.tasks[0], threadPosition: 1 };
+    const head = { ...previousThread, threadId: "thread-a-new", threadPosition: 2, selected: false };
+    initial.tasks = [previousThread, head, initial.tasks[1]];
+    initial.workspaces[0].streams[0].threads.push({ id: head.threadId });
+    initial.pendingApprovals = [
+      question(key, "stream-a", { threadId: previousThread.threadId }),
+      question("neighbor", "stream-a"),
+      { key: "blocking-neighbor", kind: "command", text: "Подтверждение команды", runId: null },
+    ];
+    await openFixture(page, { fixtureSnapshot: initial });
+    const card = page.locator('[data-approvals] .approval[data-approval-id="' + key + '"]');
+    const blockingNeighbor = page.locator('[data-approvals] .approval[data-approval-id="blocking-neighbor"]');
+    await card.waitFor({ state: "visible" });
+    await blockingNeighbor.waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      const vscode = window.__agentHubVscode;
+      const send = vscode.postMessage.bind(vscode);
+      window.questionReplies = [];
+      window.questionSnapshots = [];
+      vscode.postMessage = (message) => {
+        if (message.action === "resolve-approval") return window.questionReplies.push(message);
+        if (message.action === "snapshot") return window.questionSnapshots.push(message);
+        return send(message);
+      };
+      window.replyToQuestionRequest = (message, result) => window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "agenthub:control-result", id: message.id, ok: true, result },
+      }));
+    });
+    const input = card.locator("[data-approval-other]");
+    const submit = card.getByRole("button", { name: "Ответить" });
+    await input.fill("Мой ответ");
+    await submit.click();
+    await page.waitForFunction(() => window.questionReplies.length === 1);
+    await page.evaluate(() => window.replyToQuestionRequest(window.questionReplies[0], {
+      decision: "submitted", clientUserMessageId: "question-answer:" + "b".repeat(64),
+    }));
+    await page.waitForFunction(() => window.questionSnapshots.length > 0);
+    assert.equal(await input.inputValue(), "Мой ответ");
+    await page.evaluate(() => {
+      const stale = window.__agentHubFixture.snapshot;
+      window.questionSnapshots.splice(0).forEach(message => window.replyToQuestionRequest(message, stale));
+    });
+    await submit.click();
+    await page.waitForFunction(() => window.questionReplies.length === 2);
+    // While the response is unknown, a duplicate click cannot post again.
+    await submit.click();
+    assert.equal(await page.evaluate(() => window.questionReplies.length), 2);
+    await page.evaluate((clientUserMessageId) => window.replyToQuestionRequest(window.questionReplies[1], {
+      decision: "submitted", clientUserMessageId,
+    }), "question-answer:" + digest);
+    await card.waitFor({ state: "detached" });
+    await page.waitForFunction(() => window.questionSnapshots.length > 0);
+    const neighbor = page.locator('[data-approvals] .approval[data-approval-id="neighbor"]');
+    await neighbor.waitFor();
+    assert.equal(await blockingNeighbor.isVisible(), true);
+    await page.evaluate(() => {
+      const stale = { ...window.__agentHubFixture.snapshot, version: "late-question-snapshot" };
+      window.questionSnapshots.splice(0).forEach(message => window.replyToQuestionRequest(message, stale));
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await card.count(), 0);
+    await neighbor.waitFor();
+    assert.equal(await blockingNeighbor.isVisible(), true);
+  } finally { await browser.close(); }
 });

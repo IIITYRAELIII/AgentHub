@@ -14,7 +14,7 @@ import {
   withoutClaudeResumePreludes,
 } from "../domain/claude-transcript.mjs";
 import { taskReferencePromptDetails } from "../domain/task-board-task.mjs";
-import { codexAssistantResponseProjection } from "../domain/codex-response-annotation.mjs";
+import { codexAssistantResponseProjection, bindResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../domain/codex-response-annotation.mjs";
 import { normalizedResponseAnnotations, normalizedResponseAnnotationItemId } from "../domain/response-annotation-source.mjs";
 import {
   hasCanonicalUserMessages,
@@ -23,7 +23,8 @@ import {
   userMessageSnapshotAuthority,
 } from "../domain/canonical-user-messages.mjs";
 
-export const EMPTY_TURN_COMPLETION_TEXT = "Ход завершён без текстового ответа.";
+import { EMPTY_TURN_COMPLETION_TEXT } from "../domain/history-page-visibility.mjs";
+export { EMPTY_TURN_COMPLETION_TEXT };
 
 export function withoutMisclassifiedSubagentUsers(currentMessages, observedMessages) {
   const current = Array.isArray(currentMessages) ? currentMessages : [];
@@ -345,7 +346,7 @@ function codexVisibleReasoning(item) {
   }
   if (item?.type !== "agentMessage") return "";
   const phase = String(item.phase ?? "").trim();
-  if (!["analysis", "commentary", "reasoning"].includes(phase)) return "";
+  if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return "";
   return String(item.text ?? "").trim();
 }
 
@@ -361,13 +362,26 @@ function codexAnswerPhase(item) {
 export function codexTurnActivityGroups(turn) {
   const groups = [];
   let current = null;
+  const annotationMessages = [];
   for (const [index, item] of (Array.isArray(turn?.items) ? turn.items : []).entries()) {
+    if (item?.type === "userMessage") {
+      const annotations = responseAnnotationDetails(textContent(item.content))?.items;
+      if (annotations?.length) annotationMessages.push({
+        role: "user", itemId: messageItemId(turn?.id, "user", item, index),
+        clientUserMessageId: item.clientId, sourceOccurrenceId: codexAppServerOccurrenceId(turn?.id, item, index),
+        responseAnnotations: annotations,
+      });
+    }
     const reasoning = codexVisibleReasoning(item);
     if (reasoning) {
+      const target = responseAnnotationTargetForMessages(annotationMessages);
+      const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
       current = {
-        id: `${item?.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
+        id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
+        ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
         ...(normalizedResponseAnnotationItemId(item.id) ? { sourceItemId: normalizedResponseAnnotationItemId(item.id) } : {}),
         reasoning,
+        ...(target ? { responseAnnotationTarget: target } : {}),
         activities: [],
       };
       groups.push(current);
@@ -408,6 +422,7 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
       ))
       : []
   )).filter(([threadId]) => threadId));
+  const annotationMessages = [];
   const messages = items.flatMap((item, index) => {
     if (item?.type === "userMessage") {
       const rawText = textContent(item.content);
@@ -428,6 +443,11 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
       const taskReferences = userTaskReferencePromptDetails(rawText)?.references ?? [];
       const attachmentSources = codexAttachmentSources(item.content, envelope, rawText);
       const responseAnnotations = responseAnnotationDetails(rawText);
+      if (responseAnnotations?.items.length) annotationMessages.push({
+        role: "user", itemId: messageItemId(turnId, "user", item, index),
+        clientUserMessageId, sourceOccurrenceId: codexAppServerOccurrenceId(turnId, item, index),
+        responseAnnotations: responseAnnotations.items,
+      });
       const text = displayUserPrompt(rawText)
         || (attachmentSources.length ? (envelope ? "Вложение" : "Изображение") : "");
       const author = String(userAuthor).trim();
@@ -460,8 +480,9 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
           : {}),
       }] : [];
     }
-    if (isCodexAnswerItem(item) && String(item.text ?? "").trim()) {
-      const projection = codexAssistantResponseProjection(item.text);
+    if (isCodexAnswerItem(item) && codexAnswerPhase(item) !== "partial_answer" && String(item.text ?? "").trim()) {
+      const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(item.text),
+        responseAnnotationTargetForMessages(annotationMessages));
       return [{
         itemId: messageItemId(turnId, "agent", item, index),
         role: "agent",
@@ -594,7 +615,7 @@ export function codexThreadHistory(turns, options = {}) {
     const prompt = userMessage?.text ?? "";
     if (!userMessage) return [];
     const visibleAnswer = messages
-      .filter((item) => item.role === "agent")
+      .filter((item) => item.role === "agent" && !["analysis", "commentary", "reasoning"].includes(item.phase))
       .map((item) => item.text)
       .join("\n\n")
       .trim();

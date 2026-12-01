@@ -12,6 +12,7 @@ import { importCompositionWithPorts } from "../helpers/composition-ports.fixture
 // Execute the unchanged composition root to its client-runtime handoff. Only
 // direct startup/business ports are inert; no source parsing or Hub startup.
 async function runtimeRecorder(trace) {
+  trace.measureBestEffort ??= (_input, operation) => operation();
   const noop = () => {};
   const reached = new Error("client runtime captured");
   let options;
@@ -74,9 +75,11 @@ test("actual root routes journal preparation originals through the existing trac
   const [original] = originals;
   assert.match(original, /^journal-publication:[a-f0-9]{64}$/u);
   const rows = await trace.readCommandTimeline(original);
-  assert.equal(rows.length, 2);
-  assert.deepEqual(rows.map(row => row.outcome), ["started", "succeeded"]);
-  assert.ok(rows.every(row => row.stage === "journal-publication-prepare"));
+  assert.equal(rows.length, 4);
+  assert.deepEqual(rows.map(row => [row.stage, row.outcome]), [
+    ["journal-publication-prepare", "started"], ["journal-publication-prepare", "succeeded"],
+    ["journal-publication-delivery", "started"], ["journal-publication-delivery", "succeeded"],
+  ]);
   assert.equal(rows[0].metadata.operationSpanId, rows[1].metadata.operationSpanId);
   assert.ok(rows.every(row => row.metadata.instanceId === "fixture-instance" && row.metadata.releaseId === "fixture-release"));
   const end = rows[1].metadata;
@@ -84,10 +87,13 @@ test("actual root routes journal preparation originals through the existing trac
   assert.equal(end.encodingBufferCount, 1);
   assert.equal(end.maxEncodingBufferBytes, end.encodedInputBytes);
   assert.equal(end.compressedBytes, uploads.reduce((total, chunk) => total + chunk.length, 0));
+  assert.ok(rows.every(row => row.metadata.publicationAttemptId === end.publicationAttemptId));
+  assert.equal(rows[3].metadata.chunksAcknowledged, uploads.length);
+  assert.equal(rows[3].metadata.httpStatus, 200);
   const diagnostic = JSON.stringify(rows);
   for (const privateValue of ["private journal body", "final answer", "synthetic-test-secret", "fixture.invalid", root]) assert.equal(diagnostic.includes(privateValue), false);
   assert.equal(await publisher.sync(), true);
-  assert.equal(emitted.length, 2, "unchanged publication does not invent another preparation");
+  assert.equal(emitted.length, 4, "unchanged publication does not invent another preparation");
   await traceStore.close();
   const reopened = new CommandTraceWorkerStore({ databaseFile: traceFile });
   try { assert.deepEqual(await reopened.readCommandTimeline(original), rows); }
@@ -116,8 +122,40 @@ test("journal trace sink loss and preparation failure preserve owning outcomes w
     fetchImpl: async () => assert.fail("a failed preparation cannot upload") });
   publishers.push(publisher);
   await assert.rejects(publisher.sync(), /preparation failed/u);
-  assert.deepEqual(rows.map(row => row.outcome), ["started", "failed"]);
+  assert.deepEqual(rows.map(row => row.outcome), ["started", "failed", "queued"]);
   assert.equal(rows[0].commandId, rows[1].commandId);
   assert.equal(rows[0].metadata.operationSpanId, rows[1].metadata.operationSpanId);
   assert.equal(Object.hasOwn(rows[1].metadata, "encodedInputBytes"), false, "unknown failed-input volume is omitted");
+  assert.equal(rows[2].metadata.retryScheduled, true);
+});
+
+test("journal publication traces a delivery refusal and the next ACK under the same original", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-trace-delivery-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const secret = path.join(root, "secret");
+  await writeFile(secret, "synthetic-test-secret".repeat(4));
+  const rows = [];
+  let requests = 0;
+  const publisher = new MiniAppPublisher({ journalDatabase: journal, journalDatabaseFile: databaseFile,
+    dataDirectory: root, publicUrl: "https://fixture.invalid", syncSecretFile: secret,
+    recordCommandTrace: span => rows.push(span),
+    fetchImpl: async () => new Response(null, { status: ++requests === 1 ? 503 : 200 }),
+  });
+  t.after(async () => { await publisher.close(); await journal.close(); await rm(root, { recursive: true, force: true }); });
+  await journal.replaceProjection({ html: "private fixture journal", days: {}, turns: {} });
+  await assert.rejects(publisher.sync(), /HTTP 503/u);
+  assert.equal(await publisher.sync(), true);
+  const records = rows.filter(row => row.stage !== "journal-publication-prepare" && row.outcome !== "started");
+  assert.deepEqual(records.map(row => [
+    row.stage, row.outcome, row.metadata.httpStatus, row.metadata.chunksAcknowledged,
+  ]), [
+    ["journal-publication-delivery", "failed", 503, 0],
+    ["journal-publication-retry", "queued", undefined, undefined],
+    ["journal-publication-delivery", "succeeded", 200, 1],
+  ]);
+  assert.equal(records[0].metadata.publicationAttemptId, records[1].metadata.publicationAttemptId);
+  assert.notEqual(records[0].metadata.publicationAttemptId, records[2].metadata.publicationAttemptId);
+  assert.equal(new Set(rows.map(row => row.commandId)).size, 1);
+  assert.doesNotMatch(JSON.stringify(rows), /private fixture journal|fixture.invalid|synthetic-test-secret/u);
 });

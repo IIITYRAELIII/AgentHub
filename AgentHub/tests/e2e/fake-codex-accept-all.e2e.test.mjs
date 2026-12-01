@@ -17,7 +17,7 @@ function startFake(root, stateFile) {
     FAKE_CODEX,
     "--state",
     stateFile,
-    "--require-test-contour",
+    "--require-isolated-acceptance",
     "--accept-all",
     "app-server",
     "--stdio",
@@ -26,8 +26,7 @@ function startFake(root, stateFile) {
     env: {
       ...process.env,
       AGENT_HUB_RUNTIME_ROOT: root,
-      AGENT_HUB_TEST_CONTOUR: "1",
-      AGENT_HUB_TEST_CONTOUR_PROFILE: "fake-codex",
+      AGENT_HUB_ISOLATED_ACCEPTANCE: "1",
     },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,

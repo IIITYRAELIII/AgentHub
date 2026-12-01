@@ -153,6 +153,7 @@ export function serverPageSnapshot({
   autostart = { supported: false, enabled: false },
   pendingConfiguration = {},
   accounts = [],
+  githubAccount = { status: "unavailable", account: null },
 } = {}) {
   const webAppEnabled = config?.miniApp?.enabled === true
     || config?.components?.miniApp === true
@@ -174,6 +175,11 @@ export function serverPageSnapshot({
     // Sign-in state and allowlisted account display. Sign-in links remain in
     // local start responses; credentials never enter this shared snapshot.
     accounts: publicProviderAccounts(accounts),
+    githubAccount: {
+      status: ["connected", "disconnected", "expired"].includes(githubAccount.status) ? githubAccount.status : "unavailable",
+      account: githubAccount.account ? { id: githubAccount.account.id, login: githubAccount.account.login,
+        name: githubAccount.account.name, email: githubAccount.account.email } : null,
+    },
     autostart: {
       supported: autostart.supported === true,
       enabled: autostart.enabled === true,
@@ -229,14 +235,6 @@ export function serverPageSnapshot({
         note: config?.components?.androidApp === true
           ? "Отдельное мобильное приложение без Telegram."
           : "Android-приложение отключено.",
-      },
-      {
-        id: "test-contour",
-        name: "Тестовый контур",
-        enabled: config?.components?.testContour === true,
-        note: config?.components?.testContour === true
-          ? "Изолированный runtime и VS Code-профиль для опциональных проверок."
-          : "Опциональный тестовый контур не установлен.",
       },
       {
         id: "codex-context-optimization",

@@ -19,8 +19,6 @@ Reuse installed dependencies when the lockfile, runtime and platform requirement
 - `hub_task_complete` closes and hides a Task without changing its workflow status. Close completed analysis or other work that requires no delivery; for release work, follow the effective Workspace policy before closing it.
 - A release-enabled Workspace may inject stricter Task requirements, automatic fix acceptance and Release Manager-only release transitions. Follow those effective Workspace and Stream rules instead of applying release policy globally.
 - Individual Task branches must not edit `CHANGELOG.md`; release history is consolidated once for the selected release set.
-- When a Task moves to `testing` or directly to a later implementation status, refresh the shared Test Contour after its successful integration.
-- The Test Contour is always built from `dev`. It may contain simultaneous Test and Await work and is an integration preview, not an exact production duplicate or a mandatory release gate.
 
 ## Closed Tasks are an archive
 
@@ -52,9 +50,9 @@ When answering a comment from <response-annotations>, add :agent-annotation{inde
 
 ## Browser in Hub
 
-- Use Microsoft Edge through Playwright for website interaction. The user explicitly authorizes this browser automation method; no additional permission is required.
-- Do not use OpenAI's built-in browser or the `browser` / `unified-computer-use` plugins, including `cua_repl`.
-- Reuse an available agent-owned Edge tab. Create one only when needed; do not create duplicate tabs or windows.
+- Use any installed browser controllable through Playwright for website interaction, such as Chrome, Edge or Opera. Follow the user's explicit browser choice. The user authorizes browser automation through Playwright; no additional permission is required.
+- Do not use OpenAI's built-in browser or the `browser` / `unified-computer-use` plugins, including `cua_repl`: these tools do not work in the user's environment. This prohibition concerns those tools, not the browser brand.
+- Reuse an available agent-owned tab in the selected browser. Create one only when needed; do not create duplicate tabs or windows.
 
 ## File links
 

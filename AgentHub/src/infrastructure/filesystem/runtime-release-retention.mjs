@@ -4,7 +4,7 @@ import path from "node:path";
 import { runtimeLayout, runtimeReleaseDirectory } from "./runtime-layout.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, sameRuntimeBinding,
   withRuntimeInstallationLease, writeRuntimePointer } from "./runtime-installation-custody.mjs";
-import { runtimeRetirementCandidates } from "./runtime-release-retention-policy.mjs";
+import { MAX_RETIRED_RUNTIMES, runtimeRetirementCandidates } from "./runtime-release-retention-policy.mjs";
 import { retireSealedRuntimeRelease } from "./sealed-runtime-release.mjs";
 import { verifyRuntimeGeneratedCache } from "./runtime-generated-cache.mjs";
 
@@ -27,6 +27,10 @@ export class RuntimeReleaseRetention {
     Object.assign(this, { runtimeRoot, pythonExe, isStopping, retire });
   }
 
+  #withLease(callback) {
+    return withRuntimeInstallationLease(this.runtimeRoot, callback);
+  }
+
   async list({ after, limit, context }) {
     const pointer = await readRuntimePointer(this.runtimeRoot);
     const selected = runtimeRetirementCandidates({ pointer, runningReleaseId: context.releaseId });
@@ -39,7 +43,7 @@ export class RuntimeReleaseRetention {
     const entries = await readdir(runtimeLayout(this.runtimeRoot).releasesDir, { withFileTypes: true });
     if (entries.length > 256) return "runtime-pin-inventory-budget";
     const retired = new Set(pointer.runtimeRetention?.retired?.map(r => r.releaseId) ?? []);
-    const keep = new Set([pointer.current, pointer.previous, runningReleaseId].filter(Boolean));
+    const keep = new Set([pointer.current, pointer.previous, pointer.localWindowRelease, runningReleaseId].filter(Boolean));
     for (const entry of entries) {
       // Every unretired/prepared manifest remains a conservative source pin.
       if (retired.has(entry.name) && !keep.has(entry.name)) continue;
@@ -67,7 +71,7 @@ export class RuntimeReleaseRetention {
       let source;
       try { source = await realpath(manifest.sourceRoot); }
       catch (error) { if (absent(error)) continue; return "runtime-source-pin-unavailable"; }
-      if (inside(root, source)) return "runtime-source-pinned";
+      if ((Array.isArray(root) ? root : [root]).some(selected => inside(selected, source))) return "runtime-source-pinned";
     }
     return null;
   }
@@ -80,6 +84,7 @@ export class RuntimeReleaseRetention {
     if (!record || !selected.candidates.some(item => key(item) === candidate.id)) return { reason: "runtime-retirement-pinned-or-unproven" };
     if (binding && !sameRuntimeBinding(record, binding)) return { reason: "runtime-original-binding-changed" };
     if (record.operationId && record.operationId !== operationId) return { reason: "runtime-original-operation-required" };
+    if (record.dispositionOperationId) return { reason: "runtime-disposition-not-confirmed" };
     const root = await realpath(runtimeReleaseDirectory(this.runtimeRoot, record.releaseId)).catch(error => {
       if (absent(error)) return null;
       throw error;
@@ -104,7 +109,7 @@ export class RuntimeReleaseRetention {
 
   preview({ candidate, context }) {
     if (process.platform !== "win32") return Promise.resolve({ status: "retained", reason: "runtime-platform-unavailable" });
-    return withRuntimeInstallationLease(this.runtimeRoot, async lease => {
+    return this.#withLease(async lease => {
       const selected = await this.#select(candidate, context);
       await lease.assertOwned();
       if (selected.reason || !selected.root) return { status: "retained", reason: selected.reason ?? "runtime-root-absent" };
@@ -114,56 +119,61 @@ export class RuntimeReleaseRetention {
   }
 
   async #effect({ candidate, binding, context, operationId }, reconcile) {
-    return withRuntimeInstallationLease(this.runtimeRoot, async lease => {
-      const selected = await this.#select(candidate, context, binding, operationId);
-      if (selected.reason) return { status: reconcile ? "unknown" : "retained", reason: selected.reason };
-      const { pointer, record, root } = selected;
-      if (!root) {
-        if (!reconcile || record.operationId !== operationId || record.phase !== "pruning") {
-          return { status: "unknown", reason: "runtime-absence-without-original-effect" };
-        }
-      } else {
-        if (!record.operationId) {
-          record.operationId = operationId;
-          record.phase = "pruning";
-          await lease.assertOwned();
-          await writeRuntimePointer(this.runtimeRoot, pointer); // Original intent BEFORE first native effect.
-        }
-        if (record.phase !== "pruning") return { status: "unknown", reason: "runtime-original-phase-unknown" };
+    return this.#withLease(lease => this.#effectOwned({ candidate, binding, context, operationId }, reconcile, lease));
+  }
+
+  async #effectOwned({ candidate, binding, context, operationId }, reconcile, lease) {
+    const selected = await this.#select(candidate, context, binding, operationId);
+    if (selected.reason) return { status: reconcile ? "unknown" : "retained", reason: selected.reason };
+    const { pointer, record, root } = selected;
+    if (!root) {
+      if (!reconcile || record.operationId !== operationId || record.phase !== "pruning") {
+        return { status: "unknown", reason: "runtime-absence-without-original-effect" };
+      }
+    } else {
+      const wasPruning = record.operationId === operationId && record.phase === "pruning";
+      if (!record.operationId) {
+        record.operationId = operationId;
+        record.phase = "pruning";
         await lease.assertOwned();
-        const free = async () => { const info = await statfs(root, { bigint: true }); return info.bavail * info.bsize; };
-        const before = await free();
-        const verifiedCache = await verifyRuntimeGeneratedCache(root, binding, this.pythonExe, record.generatedCache ?? null);
-        if (verifiedCache && !record.generatedCache) {
-          record.generatedCache = { ...verifiedCache };
-          await lease.assertOwned();
-          await writeRuntimePointer(this.runtimeRoot, pointer); // Exact directory custody BEFORE cache unlink.
-        }
+        await writeRuntimePointer(this.runtimeRoot, pointer); // Original intent BEFORE first native effect.
+      }
+      if (record.phase !== "pruning") return { status: "unknown", reason: "runtime-original-phase-unknown" };
+      await lease.assertOwned();
+      const free = async () => { const info = await statfs(root, { bigint: true }); return info.bavail * info.bsize; };
+      const before = await free();
+      const verifiedCache = await verifyRuntimeGeneratedCache(root, binding, this.pythonExe, record.generatedCache ?? null);
+      if (verifiedCache && !record.generatedCache) {
+        record.generatedCache = { ...verifiedCache };
         await lease.assertOwned();
-        const result = await this.retire(root, binding, { allowPartial: reconcile, verifiedCache });
-        const info = await statfs(this.runtimeRoot, { bigint: true });
-        const after = info.bavail * info.bsize;
-        if (!["complete", "partial"].includes(result?.status) || !Number.isSafeInteger(result.files) || result.files < 0
-            || !Number.isSafeInteger(result.logicalBytes) || result.logicalBytes < 0) throw new Error("runtime-outcome-unknown");
-        if (result.status === "partial") return { status: "partial", logicalBytes: result.logicalBytes,
-          files: result.files, observedFreeBefore: String(before), observedFreeAfter: String(after), observedFreeDelta: String(after - before) };
-        if (await lstat(runtimeReleaseDirectory(this.runtimeRoot, record.releaseId)).then(() => true, error => {
-          if (absent(error)) return false;
-          throw error;
-        })) throw new Error("runtime-completion-not-absent");
-        selected.observation = { logicalBytes: result.logicalBytes, files: result.files,
-          observedFreeBefore: String(before), observedFreeAfter: String(after), observedFreeDelta: String(after - before) };
+        await writeRuntimePointer(this.runtimeRoot, pointer); // Exact directory custody BEFORE cache unlink.
       }
       await lease.assertOwned();
-      pointer.runtimeRetention.retired = pointer.runtimeRetention.retired.filter(item => key(item) !== candidate.id);
-      await writeRuntimePointer(this.runtimeRoot, pointer);
-      return { status: root ? "removed" : "already-removed", ...selected.observation };
-    });
+      const result = await this.retire(root, binding, { allowPartial: reconcile && wasPruning, verifiedCache });
+      const info = await statfs(this.runtimeRoot, { bigint: true });
+      const after = info.bavail * info.bsize;
+      if (!["complete", "partial"].includes(result?.status) || !Number.isSafeInteger(result.files) || result.files < 0
+          || !Number.isSafeInteger(result.logicalBytes) || result.logicalBytes < 0) throw new Error("runtime-outcome-unknown");
+      if (result.status === "partial") return { status: "partial", logicalBytes: result.logicalBytes,
+        files: result.files, observedFreeBefore: String(before), observedFreeAfter: String(after), observedFreeDelta: String(after - before) };
+      if (await lstat(runtimeReleaseDirectory(this.runtimeRoot, record.releaseId)).then(() => true, error => {
+        if (absent(error)) return false;
+        throw error;
+      })) throw new Error("runtime-completion-not-absent");
+      selected.observation = { logicalBytes: result.logicalBytes, files: result.files,
+        observedFreeBefore: String(before), observedFreeAfter: String(after), observedFreeDelta: String(after - before) };
+    }
+    await lease.assertOwned();
+    pointer.runtimeRetention.retired = pointer.runtimeRetention.retired.filter(item => key(item) !== candidate.id);
+    await writeRuntimePointer(this.runtimeRoot, pointer);
+    return { status: root ? "removed" : "already-removed", ...selected.observation };
   }
 
   prune(input) { return this.#effect(input, false); }
 
-  async reconcile(input) {
+  reconcile(input) { return this.#withLease(lease => this.#reconcileOwned(input, lease)); }
+
+  async #reconcileOwned(input, lease) {
     // A crash AFTER pointer completion may leave only the original maintenance
     // binding. Exact absence is a reconciliation observation, never a new effect.
     const pointer = await readRuntimePointer(this.runtimeRoot);
@@ -177,6 +187,6 @@ export class RuntimeReleaseRetention {
       }
       return { status: "unknown", reason: "runtime-original-custody-unavailable" };
     }
-    return this.#effect(input, true);
+    return this.#effectOwned(input, true, lease);
   }
 }

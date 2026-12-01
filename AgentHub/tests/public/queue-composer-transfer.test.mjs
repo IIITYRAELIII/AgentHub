@@ -110,12 +110,24 @@ test("shipped return protocol rolls back only when authoritative queue removal f
   const protocol = await returnProtocol();
   const events = [];
   const transfer = protocol.create({
-    prepare: async () => ({
-      token: "transfer-1", binding: { streamId: "task-1" }, draft: { text: "queued" },
-    }),
-    commit: async () => { throw new Error("disk full"); },
-    release: async () => { events.push("release"); },
-    readSnapshot: async () => ({ deferredInputs: [{ id: "queued-1" }] }),
+    prepare: async (id, traceId) => {
+      assert.deepEqual([id, traceId], ["queued-1", "edit-click"]);
+      return {
+        token: "transfer-1", binding: { streamId: "task-1" }, draft: { text: "queued" },
+      };
+    },
+    commit: async (id, token, traceId) => {
+      assert.deepEqual([id, token, traceId], ["queued-1", "transfer-1", "edit-click"]);
+      throw new Error("disk full");
+    },
+    release: async (id, token, traceId) => {
+      assert.deepEqual([id, token, traceId], ["queued-1", "transfer-1", "edit-click"]);
+      events.push("release");
+    },
+    readSnapshot: async (traceId) => {
+      assert.equal(traceId, "edit-click");
+      return { deferredInputs: [{ id: "queued-1" }] };
+    },
     itemPresent: (snapshot, id) => snapshot.deferredInputs.some((item) => item.id === id),
     bindingTaskId: (binding) => binding.streamId,
     materializeAttachment: async (value) => value,
@@ -125,7 +137,7 @@ test("shipped return protocol rolls back only when authoritative queue removal f
     notify: () => {},
   });
 
-  await assert.rejects(transfer.run({ id: "queued-1", taskId: "task-1", guard: {} }), /disk full/u);
+  await assert.rejects(transfer.run({ id: "queued-1", taskId: "task-1", guard: {}, clientTraceId: "edit-click" }), /disk full/u);
   assert.deepEqual(events, ["rollback", "release", "snapshot"]);
 });
 
@@ -202,6 +214,21 @@ test("production app returns the exact queued draft to the main composer and exp
 
     const first = page.locator("[data-queue-id='queued-1']");
     const second = page.locator("[data-queue-id='queued-2']");
+    for (const label of [
+      "В текущий ход", "Изменить", "Поднять сообщение в очереди",
+      "Опустить сообщение в очереди", "Пауза", "Отменить",
+    ]) {
+      const button = first.getByRole("button", { name: label, exact: true });
+      assert.equal(await button.getAttribute("title"), label);
+      const frame = await button.boundingBox();
+      const ink = await button.locator("svg path").boundingBox();
+      assert.ok(ink.width > 0 && ink.height > 0, label);
+      assert.ok(Math.abs(ink.x + ink.width / 2 - frame.x - frame.width / 2) <= .6, label);
+      assert.ok(Math.abs(ink.y + ink.height / 2 - frame.y - frame.height / 2) <= .6, label);
+    }
+    assert.equal(await first.getByRole("button", { name: "Отменить" }).isEnabled(), true);
+    assert.equal(await first.getByRole("button", { name: "В текущий ход" }).isDisabled(), true);
+    assert.equal(await second.getByRole("button", { name: "Продолжить" }).textContent(), "▶");
     assert.equal(await first.locator("[data-direction='up']").isDisabled(), true);
     assert.equal(await first.locator("[data-direction='down']").isDisabled(), false);
     assert.equal(await second.locator("[data-direction='up']").isDisabled(), false);

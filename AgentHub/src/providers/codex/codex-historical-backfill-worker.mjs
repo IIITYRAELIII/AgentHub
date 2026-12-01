@@ -1,10 +1,13 @@
 import { parentPort, workerData } from "node:worker_threads";
 
-import { scanCodexHistoricalRollout } from "./codex-turn-usage.mjs";
+import { scanCodexHistoricalRollout, scanCodexTurnPricingMetadata } from "./codex-turn-usage.mjs";
 import { uuidV7TimestampMs } from "./codex-subagent-accounting.mjs";
 
 try {
-  if (workerData.mode === "live") {
+  if (workerData.mode === "pricing") {
+    const result = await scanCodexTurnPricingMetadata(workerData.transcriptPath, workerData.turnIds, workerData);
+    parentPort.postMessage({ ok: true, result });
+  } else if (workerData.mode === "live") {
     const { startOffset, maxBytes, resumeState } = workerData;
     const result = await scanCodexHistoricalRollout(workerData.transcriptPath, { startOffset, maxBytes, resumeState });
     parentPort.postMessage({ ok: true, result });

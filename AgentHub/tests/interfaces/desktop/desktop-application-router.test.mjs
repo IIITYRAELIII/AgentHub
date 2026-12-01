@@ -14,7 +14,7 @@ function router(calls, { omit = [], overrides = {} } = {}) {
     "messagePinSet", "messagePinsClear",
     "renameWorkspace", "createWorkspaceFromStream", "mergeWorkspaces", "renameStream", "moveStream",
     "boardTaskCreate", "boardTaskIngest", "boardTaskUpdate", "boardTaskDiff", "boardTaskChecklist", "boardTaskChecklistLinkedAction", "boardTaskAttachmentAdd", "boardTaskStatus", "boardTaskMove", "boardTaskComplete", "boardTaskRemove",
-    "boardTaskRetryTriage", "boardTaskStart", "boardColumnMove", "boardColumnComment",
+    "boardTaskStart", "boardColumnMove", "boardColumnComment",
     "boardWorkspaceMove",
     "usageSync", "usageSyncStatus", "usageSyncNow", "usageSyncInvite", "usageSyncEnroll", "usageSyncDeviceLabel",
   ].map((name) => [name, handler]));
@@ -38,6 +38,18 @@ test("Desktop application router requires the Task workflow status handler", () 
     () => router([], { omit: ["boardTaskStatus"] }),
     /boardTaskStatus is required/u,
   );
+});
+
+test("Desktop startup needs no retired Spark handler and cannot dispatch the retired retry", async () => {
+  const calls = [];
+  const control = router(calls);
+  const result = await control.handleDesktopControl({ action: "snapshot", params: {},
+    context: { source: "desktop-control" } });
+  assert.equal(result.params.maxResponseBytes, 3_500_000);
+  await assert.rejects(control.handleDesktopControl({ action: "board-task-retry-triage",
+    params: { id: "retained-task" }, context: { source: "desktop-control" } }),
+  /Неизвестная desktop-команда/u);
+  assert.deepEqual(calls, []);
 });
 
 test("explicit Task operation cancellation reaches its owner beside a blocked Test", async () => {
@@ -75,6 +87,22 @@ test("Desktop application router forwards the exact startup generation for recov
     context: { source: "desktop-control", userId: "7" },
   });
   assert.equal(result.params.startedAtMs, 1234);
+});
+
+test("installer cutover and refusal wake can only reach their owner through Desktop IPC", async () => {
+  const calls = [];
+  const control = router([], { overrides: {
+    claimInstallerWaitCutover: async ({ operationId }) => calls.push(["claim", operationId]),
+    wakeRefusedInstallerWait: async ({ operationId }) => calls.push(["wake", operationId]),
+  } });
+  for (const action of ["installer-wait-cutover", "installer-wait-wake"]) {
+    const params = { operationId: "original-installer" };
+    for (const source of ["local-mini-app", "trusted-device", "telegram"]) {
+      await assert.rejects(control.handleDesktopControl({ action, params, context: { source } }), /Desktop IPC/u);
+    }
+    await control.handleDesktopControl({ action, params, context: { source: "desktop-control" } });
+  }
+  assert.deepEqual(calls, [["claim", "original-installer"], ["wake", "original-installer"]]);
 });
 
 test("Desktop model catalog refresh uses the local owner without changing Stream or Thread settings", async () => {
@@ -469,7 +497,7 @@ test("Desktop application router accepts a message beside a blocked mutation", a
     "trustedDevices", "createDevicePairing", "revokeDevice",
     "messagePinSet", "messagePinsClear",
     "boardTaskCreate", "boardTaskIngest", "boardTaskUpdate", "boardTaskDiff", "boardTaskChecklist", "boardTaskChecklistLinkedAction", "boardTaskAttachmentAdd", "boardTaskStatus", "boardTaskMove", "boardTaskComplete", "boardTaskRemove",
-    "boardTaskRetryTriage", "boardTaskStart", "boardColumnMove", "boardColumnComment",
+    "boardTaskStart", "boardColumnMove", "boardColumnComment",
     "boardWorkspaceMove",
     "usageSync", "usageSyncStatus", "usageSyncNow", "usageSyncInvite", "usageSyncEnroll", "usageSyncDeviceLabel",
   ].map((name) => [name, async () => ({ accepted: true, name })]));
@@ -502,7 +530,7 @@ test("Desktop application router accepts a restart beside a blocked mutation", a
     "trustedDevices", "createDevicePairing", "revokeDevice",
     "messagePinSet", "messagePinsClear",
     "boardTaskCreate", "boardTaskIngest", "boardTaskUpdate", "boardTaskDiff", "boardTaskChecklist", "boardTaskChecklistLinkedAction", "boardTaskAttachmentAdd", "boardTaskStatus", "boardTaskMove", "boardTaskComplete", "boardTaskRemove",
-    "boardTaskRetryTriage", "boardTaskStart", "boardColumnMove", "boardColumnComment",
+    "boardTaskStart", "boardColumnMove", "boardColumnComment",
     "boardWorkspaceMove",
     "usageSync", "usageSyncStatus", "usageSyncNow", "usageSyncInvite", "usageSyncEnroll", "usageSyncDeviceLabel",
   ].map((name) => [name, async () => ({ accepted: true, name })]));

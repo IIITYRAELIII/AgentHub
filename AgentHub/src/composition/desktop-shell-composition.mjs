@@ -1,17 +1,19 @@
 import { createDesktopReadSystemWiring } from "./desktop-read-system-wiring-composition.mjs";
-import { createContourCommandMapping } from "../infrastructure/filesystem/test-contour-command-mapping.mjs";
 import { createDesktopCommandWiring } from "./desktop-command-wiring-composition.mjs";
 import { createDesktopRunRouterWiring } from "./desktop-run-router-wiring-composition.mjs";
 import { createDesktopTaskCreationPreparation } from "./desktop-task-creation-composition.mjs";
 import { WorkspaceCatalogService } from "../application/workspace-catalog-service.mjs";
 import { ClientTaskSelectionService } from "../application/client-task-selection-service.mjs";
-import { recoverRejectedContourSelection } from "./contour-selection-recovery.mjs";
 import { createRecentRestartFailure } from "../application/restart-failure-notice.mjs";
 import { createDesktopSnapshotRevision } from "./desktop-snapshot-revision.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { retryAgentHubStartup } from "../application/agent-hub-startup-coordinator.mjs";
 import { StreamMessagePinService } from "../application/stream-message-pin-service.mjs";
 import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-directory-picker-service.mjs";
+import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
+  installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
+import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
+import { readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 
 export function createDesktopShellComposition({
   config, server = {}, diagnostics, limits, models, state, catalog,
@@ -61,8 +63,6 @@ export function createDesktopShellComposition({
     workLogUsageRemoteConfigStore,
     workspaceCatalogStore,
     taskReleasePlanner,
-    workspaceReleaseService,
-    releaseOperationCommands,
     streamHandoff,
     runtimeStateStore,
     commandTraceService,
@@ -85,6 +85,7 @@ export function createDesktopShellComposition({
     updateDeferredDesktopReceipt,
     updateDeferredMessage,
     scheduleNextDeferredInput,
+    wakeDeferredInputs,
     startTurn,
     launchTurn,
     runTaskTitle,
@@ -156,13 +157,7 @@ export function createDesktopShellComposition({
 
   const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
 
-  const contourCommandMapping = config.testContourRecording
-    ? createContourCommandMapping({ root: config.testContourRecording.root,
-      readCommand: (id) => runtimeStateStore.messageCommand(id) })
-    : null;
-
   const desktopReadSystem = createDesktopReadSystemWiring({
-    contourCommandMapping,
     config,
     models,
     projects,
@@ -260,7 +255,13 @@ export function createDesktopShellComposition({
       queuedValues: () => [...queuedInputs.values()],
       describeAttachments: desktopAttachmentDescriptors,
       receiptForMessage: (identity) => runtimeStateStore.projectMessageReceipt(desktopMessageReceipts.get(identity)),
-      receiptForCommand: (clientUserMessageId) => runtimeStateStore.projectMessageReceipt({ clientUserMessageId }),
+      receiptForCommand: (clientUserMessageId) => {
+        const identity = { clientUserMessageId };
+        // The ledger wins when it owns a command. A retained runtime receipt
+        // still represents a real result when no ledger row owns that ID.
+        const receipt = runtimeStateStore.projectMessageReceipt(desktopMessageReceipts.get(identity) ?? identity);
+        return receipt?.result ? receipt : null;
+      },
       recentReceipts: () => desktopMessageReceipts.snapshot().slice(-100)
         .map((receipt) => runtimeStateStore.projectMessageReceipt(receipt)),
       messagePinsSnapshot: () => streamMessagePins.snapshot(),
@@ -275,13 +276,20 @@ export function createDesktopShellComposition({
       mediaJobCount: () => backgroundJobs.mediaSize,
       speechJobCount: () => backgroundJobs.speechSize,
       exchangeRates: usdRubRateStore,
-      serverSnapshot: (...args) => serverControlController.snapshot(...args),
+      serverSnapshot: (...args) => serverControlController.projectSnapshot(...args),
+      refreshServerSnapshotSettings: (...args) => serverControlController.refreshSnapshotSettings(...args),
       readStateStore: taskReadStateStore,
       commandTrace: commandTraceService,
       hasAllowedUsers: () => Boolean(config.allowedUserIds.size),
       androidEnabled: () => Boolean(config.components.androidApp),
       readCachedHistory,
+      committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
+      supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
+      readVisualization: async (identity, startedAt) => {
+        const file = await findCodexRolloutPath(identity.threadId, startedAt);
+        return file ? readCodexVisualizationInWorker(file, { ...identity, attachmentDirectory }) : null;
+      },
       readHistoryPage: (...args) => taskSyncStore.readHistoryPage(...args),
       refreshHistory,
       attachmentImporter: importCodexDesktopAttachments,
@@ -303,8 +311,6 @@ export function createDesktopShellComposition({
   const workspaceCatalog = new WorkspaceCatalogService({
     store: workspaceCatalogStore,
     taskBoard,
-    releasePlanner: taskReleasePlanner,
-    releaseCompleter: workspaceReleaseService,
     blockingRunForWorkspace,
   });
   const workspaceMutation = async (run, { resultKey = "" } = {}) => {
@@ -325,19 +331,12 @@ export function createDesktopShellComposition({
     saveState,
   });
 
-  recoverRejectedContourSelection({
-    mapping: contourCommandMapping,
-    selectionStore,
-    selectedTask,
-    logger: console,
-  });
-  const canonicalSelection = (value) => contourCommandMapping ? contourCommandMapping.target(value) : value;
   const telegramSelection = new ClientTaskSelectionService({
     sessionState: hostState,
-    fallbackSelection: () => canonicalSelection(selectedTask()),
+    fallbackSelection: selectedTask,
     fallbackTitle: selectedTaskTitle,
     findProject,
-    catalogEntries: () => contourCommandMapping ? getTaskCatalog().map((entry) => contourCommandMapping.readReference(entry)) : getTaskCatalog(),
+    catalogEntries: getTaskCatalog,
     catalogEntryIsSelected,
     preferences: agentPreferences,
     samePath,
@@ -348,7 +347,7 @@ export function createDesktopShellComposition({
   const telegramSelectedTurnTarget = (...args) => telegramSelection.turnTarget(...args);
   const telegramCurrentUiContextToken = (...args) => telegramSelection.currentUiContextToken(...args);
   const telegramUiCallback = (...args) => telegramSelection.uiCallback(...args);
-  const selectTelegramTaskFromBinding = (binding, ...args) => telegramSelection.select(canonicalSelection(binding), ...args);
+  const selectTelegramTaskFromBinding = (binding, ...args) => telegramSelection.select(binding, ...args);
   const clearTelegramTaskSelection = (...args) => telegramSelection.clear(...args);
   const telegramSelectionNotificationOptions = (options = {}) => ({
     ...options,
@@ -389,6 +388,8 @@ export function createDesktopShellComposition({
       snapshot: desktopReadSystem.desktopSnapshot,
       taskHistory: desktopReadSystem.desktopTaskHistory,
       readTurn: (identity) => workLogUsageStore.getTurn(identity),
+      committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
+      supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       searchMessage: (identity) => taskSyncStore.searchMessage(identity),
       threadsForStream: (streamId) => workspaceCatalogStore.threadsForStream(streamId),
       currentThread: (streamId) => workspaceCatalogStore.activeThread(streamId),
@@ -422,6 +423,7 @@ export function createDesktopShellComposition({
         refresh: runtime.refreshTaskDiff,
       },
       providerCancel: (run) => agentProviders.call(run.provider, "cancelRun", run),
+      commandTrace: commandTraceService,
       progress: {
         setStage: (...args) => taskProgress.setStage(...args),
         finish: (...args) => taskProgress.finish(...args),
@@ -434,8 +436,7 @@ export function createDesktopShellComposition({
       streamHandoff,
       workspaceCatalog: workspaceCatalogStore,
       workspaceCatalogService: workspaceCatalog,
-      releaseOperationCommands,
-      workspaceMutation,
+        workspaceMutation,
       blockingWorkCount: runtime.restartBlockingWorkCount,
       maintenanceOperations,
       announceDesktopRestart,
@@ -516,6 +517,27 @@ export function createDesktopShellComposition({
   });
 
   const desktopActions = desktopCommands.desktopSnapshotActions;
+  const readInstallerOperation = () => installerCutoverOperation(maintenanceOperations, config.dataDir);
+  const runtimeHealth = () => {
+    const health = agentHubRuntimeHealth.snapshot();
+    return {
+      ...health,
+      installerCutover: installerCutoverSnapshot({
+        operation: readInstallerOperation(),
+        runtimeReady: health.ready && !hostState.stopping,
+        runs: taskRuns.values().filter(taskRunIsActive),
+        pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
+        maintenanceCount: streamMaintenance.activeCount(),
+      }),
+      ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
+        ? { packageHandoff: { protocol: 1 } } : {}),
+      process: {
+        pid: process.pid,
+        instanceId: String(server.instanceId ?? ""),
+        releaseId: String(server.releaseId ?? ""),
+      },
+    };
+  };
   const desktopRunRouter = createDesktopRunRouterWiring({
     config,
     constants: { maxDeferredInputs, taskExecutionOwners },
@@ -527,7 +549,6 @@ export function createDesktopShellComposition({
     },
     services: {
       startManualCompaction: (target) => streamContextMaintenance.compact(target),
-      contourCommandMapping,
       deferredInputs, composerTransfers,
       saveState,
       persistDeferredIntake: (item, destination, fallbackReceipt = null) => runtimeStateStore.saveDeferredIntake({
@@ -540,8 +561,7 @@ export function createDesktopShellComposition({
         }) ?? fallbackReceipt,
       }),
       commandTrace: commandTraceService,
-      releaseOperationCommands,
-      usageSyncAuto,
+        usageSyncAuto,
       usageSyncRemoteConfigStore: workLogUsageRemoteConfigStore,
       executionRuntimeLabel: taskExecutionRuntimeLabel,
       sendMessageTo,
@@ -570,13 +590,18 @@ export function createDesktopShellComposition({
       hasDeferredBacklog: (target) => deferredInputs.hasBacklog(target),
       isMaintenanceActive: (target) => streamContextMaintenance.isActive(target),
       isManagedMaintenanceActive: (target) => streamContextMaintenance.isManagedActive(target),
-      isRuntimeStopping: () => hostState.stopping,
+      isRuntimeStopping: () => {
+        if (hostState.stopping) return true;
+        const operation = readInstallerOperation();
+        return Boolean(operation && installerAdmissionClosed(operation, agentHubRuntimeHealth.snapshot().ready));
+      },
       scheduleDeferred: scheduleQueuedInput,
       setProgressStage: (...args) => taskProgress.setStage(...args),
       noteRunActivity: (...args) => taskProgress.noteActivity(...args),
       scheduleProgressUpdate: (...args) => taskProgress.schedule(...args),
       rekeyDeferredOccupancy: (binding) => runtimeStateStore.rekeyMessageCommandOccupancy(binding),
       persistDeferredCancellation: (item) => runtimeStateStore.cancelDeferredInput(item),
+      reserveDeferredSteer: (item) => runtimeStateStore.reserveDeferredSteer(item),
       findDurableDeferredInput: (identity) => runtimeStateStore.deferredInputForCancellation(identity),
       telegram,
       attachmentPaths: desktopAttachmentPaths,
@@ -596,6 +621,10 @@ export function createDesktopShellComposition({
       setAutostart: (params) => serverControlController.setAutostart(params),
       updateServerConfiguration: (params) => serverControlController.updateConfiguration(params),
       startProviderLogin: (params) => serverControlController.startProviderLogin(params),
+      connectGitHub: (params) => serverControlController.connectGitHub(params),
+      pollGitHubLogin: (params) => serverControlController.pollGitHubLogin(params),
+      cancelGitHubLogin: (params) => serverControlController.cancelGitHubLogin(params),
+      disconnectGitHub: () => serverControlController.disconnectGitHub(),
       submitProviderLoginCode: (params) => serverControlController.submitProviderLoginCode(params),
       cancelProviderLogin: (params) => serverControlController.cancelProviderLogin(params),
       readPreTurnInstructions: () => serverControlController.readPreTurnInstructions(),
@@ -618,16 +647,18 @@ export function createDesktopShellComposition({
         refreshed: await models.refreshCodexModels(),
         snapshot: await desktopReadSystem.desktopSnapshot(),
       }),
-      runtimeHealth: () => ({
-        ...agentHubRuntimeHealth.snapshot(),
-        ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
-          ? { packageHandoff: { protocol: 1 } } : {}),
-        process: {
-          pid: process.pid,
-          instanceId: String(server.instanceId ?? ""),
-          releaseId: String(server.releaseId ?? ""),
-        },
-      }),
+      runtimeHealth,
+      claimInstallerWaitCutover: params => claimInstallerWaitCutover({
+        store: maintenanceOperations, dataDir: config.dataDir, observe: runtimeHealth,
+        isStopping: () => hostState.stopping || !desktopRunCoordinator,
+      }, params),
+      wakeRefusedInstallerWait: async ({ operationId }) => {
+        const owner = { store: maintenanceOperations, dataDir: config.dataDir };
+        await settlePreApplyInstallerRecovery({
+          ...owner, health: runtimeHealth(), observe: runtimeHealth, operationId,
+        });
+        return wakeRefusedInstallerWait({ ...owner, wake: wakeDeferredInputs }, operationId);
+      },
       retryStartup: retryAgentHubStartup,
       taskHistory: desktopReadSystem.desktopTaskHistory,
       rateLimitHistory: desktopReadSystem.desktopRateLimitHistory,

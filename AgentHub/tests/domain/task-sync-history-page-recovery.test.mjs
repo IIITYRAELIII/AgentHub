@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
-import { mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
+import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
+import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
 
 const task = { provider: "codex", threadId: "old-page-thread", title: "Old history" };
 
@@ -70,6 +75,8 @@ async function fixture(t, histories, terminals) {
         history: {
           id: runId, provider: reference.provider, threadId: reference.threadId,
           turnId, promptPreview: "Канонический вопрос", userMessages: users,
+          ...(terminal.rootClientUserMessageId ? { clientUserMessageId: terminal.rootClientUserMessageId } : {}),
+          ...(terminal.rootAttachments ? { messageAttachments: terminal.rootAttachments } : {}),
         },
         padding,
       });
@@ -82,8 +89,10 @@ async function fixture(t, histories, terminals) {
           clientUserMessageId: user.clientUserMessageId,
         };
         const result = invalid === "conflict" ? { ...exact, runId: "another-run" } : exact;
+        const attachments = terminal.attachmentsByCommand?.[user.clientUserMessageId];
         insertLedger.run(user.clientUserMessageId, JSON.stringify(exact),
-          JSON.stringify({ ...exact, result }), JSON.stringify(result));
+          JSON.stringify({ ...exact, result: { ...result,
+            ...(attachments ? { attachments } : {}) } }), JSON.stringify(result));
       }
     }
     // The requested turn is older than the bounded startup recovery window.
@@ -180,9 +189,359 @@ for (const invalid of ["missing", "conflict", "oversized"]) {
     }]);
     const before = f.store.historyPage([task], { limit: 1 });
     assert.equal(before.items[0].turn.userMessageAuthority, undefined);
-    assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);
+    const stages = [];
+    const mutationTimings = [];
+    const timing = {
+      sync(stage, run) { stages.push(stage); return run(); },
+      measure(stage, run) { stages.push(stage); return run(); },
+      sqliteMutation: stage => metrics => mutationTimings.push({ stage, ...metrics }),
+    };
+    assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1, timing }), before);
+    assert.ok(stages.includes("history-terminal-identity-repair"));
+    assert.ok(!stages.includes("history-sqlite-reread"));
+    assert.equal(mutationTimings.length, 1);
+    assert.equal(mutationTimings[0].stage, "history-terminal-identity-repair-sqlite");
+    assert.equal(mutationTimings[0].outcome, "ok");
+    assert.equal(mutationTimings[0].attempts, 1);
+    assert.equal(mutationTimings[0].contentionWaitMs, 0);
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);
     await f.reopen();
     assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);
   });
 }
+
+test("page recovery skips an ambiguous turn without masking the same ID in another Thread", async (t) => {
+  const first = legacyTurn("shared");
+  const second = legacyTurn("different-position", "01");
+  const other = { ...task, threadId: "other-thread" };
+  const f = await fixture(t, [[task, [first, second]], [other, [first]]], [
+    { turnId: first.id, users: [{ role: "user", clientUserMessageId: "ambiguous", text: "Не заменять" }] },
+    { reference: other, turnId: first.id,
+      users: [{ role: "user", clientUserMessageId: "exact", text: "Заменить" }] },
+  ]);
+  const writer = new DatabaseSync(f.options.databaseFile);
+  try {
+    writer.prepare("UPDATE task_read_model_turns SET id = ? WHERE provider = ? AND thread_id = ? AND id = ?")
+      .run(first.id, task.provider, task.threadId, second.id);
+  } finally {
+    writer.close();
+  }
+  const ambiguous = f.store.historyPage([task], { limit: 2 });
+  assert.equal(ambiguous.items.length, 2);
+  assert.ok(ambiguous.items.every(({ turn }) => turn.id === first.id && !turn.userMessageAuthority));
+  const page = await f.store.readHistoryPage([task, other], { limit: 3 });
+  assert.deepEqual(page.items.filter(item => item.threadId === task.threadId), ambiguous.items);
+  const recovered = page.items.find(item => item.threadId === other.threadId)?.turn;
+  assert.equal(recovered?.userMessageAuthority, "terminal-ledger");
+  assert.deepEqual(recovered.messages.filter(message => message.role === "user")
+    .map(message => message.clientUserMessageId), ["exact"]);
+});
+
+test("repairing multiple positions in a page rebuilds the Thread summary once", async (t) => {
+  const turns = [legacyTurn("unopened", "00"), legacyTurn("repair-a", "01"),
+    legacyTurn("repair-b", "02"), legacyTurn("repair-no-proof", "03")];
+  const f = await fixture(t, [[task, turns]], turns.slice(0, 3).map(turn => ({
+    turnId: turn.id,
+    users: [{ role: "user", clientUserMessageId: `${turn.id}-command`, text: `Уникальный токен ${turn.id}` }],
+  })));
+  const unopened = f.store.history(task).find(turn => turn.id === "unopened");
+  const observer = new DatabaseSync(f.options.databaseFile);
+  try {
+    observer.exec(`
+      CREATE TABLE repair_summary_writes (thread_id TEXT NOT NULL);
+      CREATE TRIGGER observe_repair_totals AFTER INSERT ON chat_thread_totals
+      BEGIN INSERT INTO repair_summary_writes (thread_id) VALUES (NEW.thread_id); END;
+      CREATE TABLE repair_search_writes (thread_id TEXT NOT NULL);
+      CREATE TRIGGER observe_repair_search AFTER UPDATE ON task_message_search_inputs
+      BEGIN INSERT INTO repair_search_writes (thread_id) VALUES (NEW.thread_id); END;
+    `);
+    const phases = [];
+    const options = { ...CHAT_HISTORY_VISIBILITY, limit: 3 };
+    const page = await f.store.readHistoryPage([task], { ...options, timing: {
+      sync(stage, operation) { phases.push(stage); return operation(); },
+      measure(_stage, operation) { return operation(); },
+      start(stage) { phases.push(stage); return () => { throw new Error("unavailable trace sink"); }; },
+    } });
+    assert.deepEqual(page.items.map(({ turn }) => [turn.id, turn.userMessageAuthority ?? null]), [
+      ["repair-a", "terminal-ledger"], ["repair-b", "terminal-ledger"], ["repair-no-proof", null],
+    ]);
+    assert.equal(page.total, 4);
+    assert.deepEqual(f.store.history(task).find(turn => turn.id === "unopened"), unopened);
+    assert.deepEqual(f.store.historyPage([task], options), page);
+    assert.deepEqual(observer.prepare("SELECT thread_id AS threadId FROM repair_summary_writes").all()
+      .map(row => row.threadId), [task.threadId]);
+    assert.deepEqual(observer.prepare("SELECT thread_id AS threadId FROM repair_search_writes").all()
+      .map(row => row.threadId), [task.threadId]);
+    assert.deepEqual(f.store.searchMessages({ references: [task], query: "токен" }).results
+      .map(result => result.turnId).sort(), ["repair-a", "repair-b"]);
+    assert.deepEqual(phases.filter(stage => stage.startsWith("history-terminal-repair-")), [
+      "history-terminal-repair-rows", "history-terminal-repair-search", "history-terminal-repair-order",
+      "history-terminal-repair-commit",
+    ]);
+    await f.reopen();
+    assert.deepEqual(f.store.historyPage([task], options), page);
+  } finally {
+    observer.close();
+  }
+});
+
+test("history repair reports synchronous COMMIT on both failure and success", async (t) => {
+  const turn = legacyTurn("commit-timing");
+  const f = await fixture(t, [[task, [turn]]], [{
+    turnId: turn.id,
+    users: [{ role: "user", clientUserMessageId: "commit-command", text: "commitproof" }],
+  }]);
+  const observer = new DatabaseSync(f.options.databaseFile);
+  const options = { ...CHAT_HISTORY_VISIBILITY, limit: 1 };
+  const before = f.store.historyPage([task], options);
+  const spans = [];
+  const commitStage = "history-terminal-repair-commit";
+  const timingFor = (commandId, failTrace = false) => createHttpReadTiming({
+    commandId, route: "task-history",
+    response: Object.assign(new EventEmitter(), { setHeader() {} }),
+    record(span) {
+      spans.push(span);
+      if (failTrace && span.stage === commitStage) throw new Error("unavailable trace sink");
+    },
+  });
+
+  try {
+    observer.exec(`
+      CREATE TABLE repair_commit_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE repair_commit_child (
+        id INTEGER REFERENCES repair_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+      );
+      CREATE TRIGGER reject_repair_commit AFTER INSERT ON task_message_search_documents
+      WHEN NEW.message_text = 'commitproof'
+      BEGIN INSERT INTO repair_commit_child VALUES (1); END;
+    `);
+    await assert.rejects(
+      f.store.readHistoryPage([task], { ...options, timing: timingFor("commit-failure") }),
+      /FOREIGN KEY constraint failed/,
+    );
+    assert.deepEqual(f.store.historyPage([task], options), before);
+    assert.equal(f.store.searchMessages({ references: [task], query: "commitproof" }).total, 0);
+    assert.equal(observer.prepare("SELECT COUNT(*) AS count FROM repair_commit_child").get().count, 0);
+
+    observer.exec("DROP TRIGGER reject_repair_commit");
+    const after = await f.store.readHistoryPage([task], { ...options, timing: timingFor("commit-retry", true) });
+    assert.equal(after.items[0].turn.userMessageAuthority, "terminal-ledger");
+    await f.reopen();
+    assert.deepEqual(f.store.historyPage([task], options), after);
+
+    const commits = spans.filter(span => span.stage === commitStage && span.outcome !== "started");
+    assert.deepEqual(commits.map(span => [span.commandId, span.outcome, span.metadata.synchronous]), [
+      ["commit-failure", "failed", true],
+      ["commit-retry", "succeeded", true],
+    ]);
+    for (const commit of commits) {
+      const boundary = spans.find(span => span.stage === "http-read" && span.commandId === commit.commandId);
+      assert.equal(commit.metadata.operationSpanId, boundary.metadata.operationSpanId);
+    }
+  } finally {
+    observer.close();
+  }
+});
+
+test("history rereads after a concurrent connection writes during a no-op repair", async (t) => {
+  const original = legacyTurn("concurrent-legacy");
+  const f = await fixture(t, [[task, [original]]], []);
+  const stages = [];
+  const timing = {
+    sync(stage, run) { stages.push(stage); return run(); },
+    async measure(stage, run) {
+      const repaired = await run();
+      assert.equal(repaired, 0);
+      const writer = new DatabaseSync(f.options.databaseFile);
+      try {
+        writer.prepare("UPDATE task_read_model_turns SET answer = ? WHERE id = ?")
+          .run("Ответ обновлён другим соединением", original.id);
+      } finally { writer.close(); }
+      return repaired;
+    },
+  };
+  const page = await f.store.readHistoryPage([task], { limit: 1, timing });
+  assert.ok(stages.includes("history-sqlite-reread"));
+  assert.equal(page.items[0].turn.answer, "Ответ обновлён другим соединением");
+});
+
+test("history rereads after the same store writes during a no-op repair", async (t) => {
+  const original = legacyTurn("queued-write");
+  const f = await fixture(t, [[task, [original]]], []);
+  const stages = [];
+  const timing = {
+    sync(stage, run) { stages.push(stage); return run(); },
+    async measure(stage, run) {
+      const repaired = await run();
+      assert.equal(repaired, 0);
+      const newer = { ...legacyTurn("new-turn", "01"), answer: "Новый финал" };
+      await f.store.recordHistory(task, [original, newer]);
+      return repaired;
+    },
+  };
+  const page = await f.store.readHistoryPage([task], { limit: 1, timing });
+  assert.ok(stages.includes("history-sqlite-reread"));
+  assert.equal(page.items[0].turn.id, "new-turn");
+});
+
+test("history rereads after same-connection chat totals backfill during a no-op repair", async (t) => {
+  const original = legacyTurn("backfill");
+  const f = await fixture(t, [[task, [original]]], []);
+  const observer = new DatabaseSync(f.options.databaseFile);
+  try {
+    observer.prepare("DELETE FROM chat_thread_totals WHERE provider = ? AND thread_id = ?")
+      .run(task.provider, task.threadId);
+    const totals = observer.prepare("SELECT turns FROM chat_thread_totals WHERE provider = ? AND thread_id = ?");
+    const count = () => totals.get(task.provider, task.threadId)?.turns ?? null;
+    assert.equal(count(), null);
+    const stages = [];
+    const revision = f.store.revision;
+    const timing = {
+      sync(stage, run) { stages.push(stage); return run(); },
+      async measure(stage, run) {
+        assert.equal(await run(), 0);
+        for (let i = 0; i < 30 && count() == null; i += 1) await nextTurn();
+        assert.equal(count(), 1);
+        assert.equal(f.store.revision, revision);
+      },
+    };
+    const page = await f.store.readHistoryPage([task], { ...CHAT_HISTORY_VISIBILITY, limit: 1, timing });
+    assert.equal(page.items[0].turn.id, original.id);
+    assert.ok(stages.includes("history-fallback-query"));
+    assert.ok(stages.includes("history-sqlite-reread"));
+  } finally { observer.close(); }
+});
+
+test("terminal recovery preserves accepted attachments and repairs the prior recovery version once", async (t) => {
+  const image = { id: "original-screen.png", name: "image.png", type: "image/png" };
+  const turns = [legacyTurn("intact"), { ...legacyTurn("previously-recovered", "01"),
+    userMessageAuthority: "terminal-ledger" }];
+  turns[0].messages[0] = { role: "user", clientUserMessageId: "intact-command", text: "Screenshot", attachments: [image] };
+  const f = await fixture(t, [[task, turns]], turns.map((turn) => ({
+    turnId: turn.id,
+    users: [{ role: "user", clientUserMessageId: `${turn.id}-command`, text: "Screenshot" }],
+    attachmentsByCommand: { [`${turn.id}-command`]: [image] },
+  })));
+  const first = await f.store.readHistoryPage([task], { limit: 2 });
+  for (const { turn } of first.items) {
+    assert.equal(turn.userMessageAuthority, "terminal-ledger");
+    assert.equal(turn.userMessageRecoveryVersion, 2);
+    assert.deepEqual(turn.messages.find((message) => message.role === "user").attachments, [image]);
+  }
+  const observer = new DatabaseSync(f.options.databaseFile, { readOnly: true });
+  try {
+    const beforeVersion = observer.prepare("PRAGMA data_version").get();
+    assert.deepEqual(await f.store.readHistoryPage([task], { limit: 2 }), first);
+    assert.deepEqual(observer.prepare("PRAGMA data_version").get(), beforeVersion);
+  } finally { observer.close(); }
+  await f.reopen();
+  assert.deepEqual(await f.store.readHistoryPage([task], { limit: 2 }), first);
+  await f.store.recordHistory(task, turns);
+  assert.deepEqual(await f.store.readHistoryPage([task], { limit: 2 }), first);
+  // A fresh Desktop owner has no receipt/cache fallback after reopening.
+  const desktopHistory = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => null },
+    catalog: { entries: () => [{ ...task, streamId: "attachment-stream" }] },
+    historyReader: { readPage: (references, options) => f.store.readHistoryPage(references, options) },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+    receipts: { forMessage: () => null, forTurn: () => [] },
+    responseBudget: { fit: (payload) => payload },
+    attachmentImporter: async () => { assert.fail("accepted attachments need no provider reimport"); },
+  });
+  const projected = await desktopHistory({ ...task, streamId: "attachment-stream", includeActive: false, limit: 2 });
+  for (const turn of projected.items) {
+    assert.deepEqual(turn.messages.find((message) => message.role === "user").attachments, [image]);
+  }
+});
+
+test("exact command receipts keep root, steer and external attachments separate", async (t) => {
+  const rootImage = { id: "root.png", name: "same.png", type: "image/png" };
+  const steerImage = { id: "steer.png", name: "same.png", type: "image/png" };
+  const externalImage = { id: "external.png", name: "same.png", type: "image/png" };
+  const turn = legacyTurn("mixed-attachments");
+  const f = await fixture(t, [[task, [turn]]], [{
+    turnId: turn.id, rootClientUserMessageId: "root-command", rootAttachments: [rootImage],
+    users: [
+      { role: "user", clientUserMessageId: "root-command", text: "Same" },
+      { role: "user", clientUserMessageId: "steer-command", text: "Same" },
+      { role: "user", clientUserMessageId: "text-command", text: "Same" },
+      { role: "user", itemId: "external", text: "Same", attachments: [externalImage] },
+    ],
+    attachmentsByCommand: { "steer-command": [steerImage], "text-command": [] },
+  }]);
+  const page = await f.store.readHistoryPage([task], { limit: 1 });
+  const users = page.items[0].turn.messages.filter((message) => message.role === "user");
+  assert.deepEqual(users.map((message) => message.attachments), [[rootImage], [steerImage], [], [externalImage]]);
+});
+
+test("attachment recovery fails closed for a receipt bound to a different run", async (t) => {
+  const turn = { ...legacyTurn("foreign-attachment"), userMessageAuthority: "terminal-ledger" };
+  const image = { id: "foreign.png", name: "image.png", type: "image/png" };
+  const f = await fixture(t, [[task, [turn]]], [{ turnId: turn.id, invalid: "conflict",
+    users: [{ role: "user", clientUserMessageId: "foreign-command", text: "Screenshot" }],
+    attachmentsByCommand: { "foreign-command": [image] } }]);
+  const before = f.store.historyPage([task], { limit: 1 });
+  assert.deepEqual(await f.store.readHistoryPage([task], { limit: 1 }), before);
+});
+
+test("legacy root attachments require the exact root command identity", async (t) => {
+  const image = { id: "root-only.png", name: "image.png", type: "image/png" };
+  const turn = legacyTurn("unknown-root");
+  const f = await fixture(t, [[task, [turn]]], [{
+    turnId: turn.id, rootAttachments: [image],
+    users: [{ role: "user", clientUserMessageId: "known-command", text: "Screenshot" }],
+  }]);
+  const page = await f.store.readHistoryPage([task], { limit: 1 });
+  assert.deepEqual(page.items[0].turn.messages.find((message) => message.role === "user").attachments, []);
+});
+
+test("attachment upgrade repairs recent custody without repeating the completed global journal backfill", async (t) => {
+  const image = { id: "recent.png", name: "image.png", type: "image/png" };
+  const unrelated = { ...task, threadId: "unopened-journal-thread" };
+  const old = legacyTurn("unopened-journal-turn");
+  const target = { ...legacyTurn("recent-custody"), userMessageAuthority: "terminal-ledger" };
+  const f = await fixture(t, [[task, [target]], [unrelated, [old]]], [{
+    turnId: target.id,
+    users: [{ role: "user", clientUserMessageId: "recent-command", text: "Screenshot" }],
+    attachmentsByCommand: { "recent-command": [image] },
+  }]);
+  const before = f.store.history(unrelated);
+  f.store.close();
+  const terminal = new DatabaseSync(f.options.terminalDatabaseFile);
+  try { terminal.prepare("DELETE FROM provider_turn_terminals WHERE thread_id = ?").run("unrelated-new-thread"); }
+  finally { terminal.close(); }
+  const database = new DatabaseSync(f.options.databaseFile);
+  try {
+    database.exec(`
+      CREATE TABLE journal_records (provider TEXT, thread_id TEXT, task_thread_id TEXT,
+        turn_id TEXT, record_json TEXT, PRIMARY KEY(provider, thread_id, turn_id));
+      CREATE TABLE journal_store_meta (key TEXT PRIMARY KEY, value TEXT);
+      INSERT INTO journal_store_meta VALUES ('revision', '1');
+      CREATE TABLE unrelated_history_write_audit (event TEXT);
+      CREATE TRIGGER audit_unopened_history_delete BEFORE DELETE ON task_read_model_turns
+        WHEN old.thread_id = 'unopened-journal-thread'
+        BEGIN INSERT INTO unrelated_history_write_audit VALUES ('delete'); END;
+    `);
+    database.prepare("INSERT INTO journal_records VALUES (?, ?, ?, ?, ?)").run(
+      unrelated.provider, unrelated.threadId, unrelated.threadId, old.id,
+      JSON.stringify({ status: "completed", prompt: "Unrelated canonical journal prompt", body: "Answer" }),
+    );
+    const meta = database.prepare("INSERT OR REPLACE INTO task_read_model_meta VALUES (?, ?)");
+    meta.run("backfill_terminal_task_history_version", "4");
+    meta.run("backfill_models_from_journal_version", "1:revision:1");
+    meta.run("backfill_subagent_models_from_journal_version", "1:revision:1");
+    meta.run("backfill_journal_message_search_version", "5:revision:1");
+  } finally { database.close(); }
+  await f.reopen();
+  const observer = new DatabaseSync(f.options.databaseFile, { readOnly: true });
+  try {
+    assert.equal(observer.prepare("SELECT COUNT(*) AS count FROM unrelated_history_write_audit").get().count, 0);
+    assert.equal(observer.prepare("SELECT value FROM task_read_model_meta WHERE key = ?")
+      .get("backfill_terminal_task_history_version").value, "4");
+  } finally { observer.close(); }
+  assert.deepEqual(f.store.history(unrelated), before);
+  const recovered = f.store.history(task)[0];
+  assert.equal(recovered.userMessageRecoveryVersion, 2);
+  assert.deepEqual(recovered.messages.find((message) => message.clientUserMessageId === "recent-command").attachments, [image]);
+});

@@ -60,6 +60,25 @@ with bounded working memory, and atomically publishes the existing attachment
 descriptor. No partial file is command-readable. Duplicate completion returns
 the same final identity and hash.
 
+The authenticated HTTP owner can advertise `supportsSingleRequest` and a
+`singleRequestMaxBytes` of at most 4 MiB. Eligible files use one binary POST with
+the exact attempt ID, original time and whole-file SHA-256. The owner reserves
+the identity and digest before writing, commits through the same ready receipt,
+and reports exact 1 MiB receipt parts for compatibility. After a lost response
+the client reads status before transferring any bytes again. A partially staged
+file resumes through the indexed part protocol. Owners advertising only
+`supportsSingleRequest` allow one 1 MiB part. Other owners and files above the
+advertised limit use the indexed part protocol. A definite 413 on a larger
+single POST invalidates the cached capability for the next explicit retry,
+which reads status under the same attempt ID and deadline. See ADR-HUB-583.
+
+The local status read can verify a committed, unexpired ready receipt while
+other uploads of the same account hold the mutation queue. It reads the
+published index and checks the file against the receipt. Concurrent reads of the
+same published file share the verification until it settles. A previously queued
+cancellation of the same upload and any unresolved status use the existing
+serialized owner, including status calls admitted before shutdown.
+
 A successful begin response is that same authoritative upload receipt. A fresh
 upload uses it directly; only an existing or lost attempt needs a status request.
 HTTP success headers alone are not a received receipt. An aborted or malformed

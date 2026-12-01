@@ -1,5 +1,7 @@
 const MIB = 1024 * 1024;
 
+export const ATTACHMENT_SINGLE_REQUEST_MAX_BYTES = 4 * MIB;
+
 export function attachmentUploadLimits(env = process.env) {
   const bounded = (value, fallback, ceiling) => {
     const number = Number(value);

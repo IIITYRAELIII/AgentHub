@@ -2,10 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, opendir, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import { isDeepStrictEqual } from "node:util";
 
-import { reuseTaskDependencyInputs, retainSharedTaskDependencies } from "./task-dependency-inputs.mjs";
+import {
+  DIRECTORY_INPUT, reuseTaskDependencyInputs, retainSharedTaskDependencies, snapshotInstalledDependencies,
+} from "./task-dependency-inputs.mjs";
 
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
+import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 
 const MARKER_NAME = ".agent-hub-task-dependencies.json";
 const FAILURE_MARKER_NAME = ".agent-hub-task-dependencies-failure.json";
@@ -512,7 +516,7 @@ async function physicalPackageRoots({ projectRoot, packageRoot, expectedPackages
   return { roots, generatedArtifacts };
 }
 
-async function installedPackageMetadata({ projectRoot, packageDirectory, packagePath, expected, fileSystem }) {
+async function installedPackageMetadata({ projectRoot, packageDirectory, packagePath, expected, fileSystem, attestFile }) {
   try {
     const packageJsonPath = path.join(packageDirectory, "package.json");
     const resolvedPackageJson = await realpath(packageJsonPath);
@@ -527,6 +531,7 @@ async function installedPackageMetadata({ projectRoot, packageDirectory, package
       fileSystem,
       expectedEntry: packageJsonEntry,
     });
+    attestFile?.(resolvedPackageJson, packageJsonEntry, packageJsonContent);
     const packageJson = JSON.parse(packageJsonContent.toString("utf8"));
     const expectedName = resolvedPackageName(packagePath, expected);
     const expectedVersion = expected.expectedPackageVersion ?? expected.version;
@@ -549,6 +554,7 @@ async function installedStateFingerprint({
   rootOptionalPackages,
   limits,
   fileSystem,
+  attestFile,
 }) {
   let installedLock;
   try {
@@ -562,6 +568,7 @@ async function installedStateFingerprint({
       fileSystem,
       expectedEntry: installedLockEntry,
     });
+    attestFile?.(installedLockPath, installedLockEntry, installedLockContent);
     installedLock = JSON.parse(installedLockContent.toString("utf8"));
   } catch (error) {
     if (error?.code === "ENOENT" || error instanceof SyntaxError) return null;
@@ -596,6 +603,7 @@ async function installedStateFingerprint({
       packagePath,
       expected,
       fileSystem,
+      attestFile,
     });
     if (!physical.valid || !samePackageIdentity(expected, installed)) return null;
     evidence.push({
@@ -647,6 +655,10 @@ function invalidInstalledState() {
 }
 
 async function validateInstalledState(options) {
+  return measureTaskOperation("dependency-full-proof", () => validateInstalledStateTraced(options), { detail: true });
+}
+
+async function validateInstalledStateTraced(options) {
   try {
     const fingerprint = await installedStateFingerprint(options);
     return fingerprint
@@ -705,6 +717,38 @@ async function installedLockHash(packageRoot, limits, fileSystem) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+async function verifyRetainedInstallation(root, marker, { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease, content }) {
+  const modules = path.join(root, "node_modules");
+  const failurePath = path.join(modules, FAILURE_MARKER_NAME);
+  if (marker.sharedStorage || marker.policy !== INSTALL_POLICY || marker.lockfileSha256 !== fingerprint
+      || !/^[a-f0-9]{64}$/u.test(marker.installedLockSha256 ?? "")
+      || await optionalLstat(failurePath)
+      || marker.installedLockSha256 !== await installedLockHash(root, limits, fileSystem)) {
+    throw new Error("Retained npm installation evidence differs");
+  }
+  const files = content && new Map(content.files.map(file => [file.path, file]));
+  const attestedFiles = [[failurePath, null]];
+  const attestFile = files && ((file, entry, bytes) => {
+    const relative = path.relative(modules, file).split(path.sep).join("/");
+    const inventoried = files.get(relative);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    if (inventoried?.sha256 !== digest || inventoried.bytes !== entry.size
+        || inventoried.identity.dev !== String(entry.dev) || inventoried.identity.ino !== String(entry.ino)
+        || inventoried.identity.birthtimeMs !== entry.birthtimeMs
+        || (relative === ".package-lock.json" && digest !== marker.installedLockSha256)) {
+      throw new Error("Retained npm graph evidence differs from the dependency inventory");
+    }
+    attestedFiles.push([file, entry]);
+  });
+  const validation = await validateInstalledState({ projectRoot: root, packageRoot: root, resolvedPackageRoot: root,
+    expectedPackages, rootOptionalPackages, limits, fileSystem, attestFile });
+  await assertLeaseOwned(lease);
+  if (!validation.valid || marker.installedStateSha256 !== validation.fingerprint) {
+    throw new Error("Retained npm package graph differs from its success marker");
+  }
+  return attestedFiles;
+}
+
 async function hasProjectNpmConfiguration(packageRoot, projectRoot) {
   // Config bytes may contain credentials. Presence alone keeps the existing
   // source-local npm cwd; never copy/read project config into shared inputs.
@@ -715,7 +759,75 @@ async function hasProjectNpmConfiguration(packageRoot, projectRoot) {
   return false;
 }
 
+function withoutVersion({ version, ...value }) {
+  return value;
+}
+
+function dependencyLockInputs(lock) {
+  const { packages, ...fields } = withoutVersion(lock);
+  return { ...fields, packages: packages?.[""] ? { ...packages, "": withoutVersion(packages[""]) } : packages };
+}
+
+async function seedFromInstalledMain({ mainProjectRoot, relativeProject, manifest, lock, root, fingerprint, limits,
+  fileSystem, expectedPackages, rootOptionalPackages, lease }) {
+  const packageRoot = path.resolve(mainProjectRoot, relativeProject);
+  const modules = path.join(packageRoot, "node_modules");
+  const modulesEntry = await optionalLstat(modules);
+  if (!modulesEntry?.isDirectory() || modulesEntry.isSymbolicLink()) return false;
+  const resolvedProject = await realpath(mainProjectRoot);
+  const resolvedPackage = await realpath(packageRoot);
+  if (!pathInside(resolvedProject, resolvedPackage) || await hasProjectNpmConfiguration(packageRoot, mainProjectRoot)) return false;
+  const readMetadata = async (name, maxBytes) => {
+    const file = path.join(packageRoot, name);
+    const expectedEntry = await optionalLstat(file);
+    if (!expectedEntry?.isFile() || expectedEntry.isSymbolicLink()) return null;
+    try {
+      return JSON.parse((await readBoundedFile(file, {
+        maxBytes, expectedEntry, label: "Main dependency source", fileSystem,
+      })).toString("utf8"));
+    } catch (error) {
+      if (error instanceof SyntaxError || error.code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  const mainManifest = await readMetadata("package.json", MAX_PACKAGE_METADATA_BYTES);
+  const mainLock = await readMetadata("package-lock.json", limits.maxPackageLockBytes);
+  if (!mainManifest || !mainLock || !isDeepStrictEqual(withoutVersion(manifest), withoutVersion(mainManifest))
+      || !isDeepStrictEqual(dependencyLockInputs(lock), dependencyLockInputs(mainLock))) return false;
+  const originalLockHash = await installedLockHash(packageRoot, limits, fileSystem);
+  if (!originalLockHash || !(await validateInstalledState({
+    projectRoot: resolvedProject, packageRoot, resolvedPackageRoot: resolvedPackage,
+    expectedPackages, rootOptionalPackages, limits, fileSystem,
+  })).valid) return false;
+
+  await assertLeaseOwned(lease);
+  const destination = path.join(root, "node_modules");
+  await measureTaskOperation("dependency-reuse-installed-main", () => snapshotInstalledDependencies({
+    projectRoot: resolvedProject, source: path.join(resolvedPackage, "node_modules"),
+    destination, limits, signal: lease?.signal,
+  }), { detail: true });
+  const validation = await validateInstalledState({
+    projectRoot: root, packageRoot: root, resolvedPackageRoot: await realpath(root),
+    expectedPackages, rootOptionalPackages, limits, fileSystem,
+  });
+  const installedLockSha256 = await installedLockHash(root, limits, fileSystem);
+  if (!validation.valid || originalLockHash !== installedLockSha256
+      || originalLockHash !== await installedLockHash(packageRoot, limits, fileSystem)) {
+    throw new Error("Installed main dependencies changed during reuse");
+  }
+  await writeJsonAtomically(path.join(destination, MARKER_NAME), {
+    policy: INSTALL_POLICY, lockfileSha256: fingerprint, installedStateSha256: validation.fingerprint, installedLockSha256,
+  }, { maxBytes: MAX_MARKER_BYTES, fileSystem, lease });
+  return true;
+}
+
 async function prepareNpmProject({
+  ...options
+}) {
+  return measureTaskOperation("dependency-project", () => prepareNpmProjectTraced(options), { detail: true });
+}
+
+async function prepareNpmProjectTraced({
   projectRoot,
   resolvedProjectRoot,
   lockfile,
@@ -725,6 +837,9 @@ async function prepareNpmProject({
   lease,
   verify,
   sharedDependencies = null,
+  directoryReuse = false,
+  resolveMainProjectRoot = null,
+  recovery = null,
 }) {
   await assertLeaseOwned(lease);
   const packageRoot = path.dirname(lockfile);
@@ -787,23 +902,48 @@ async function prepareNpmProject({
     && !await hasProjectNpmConfiguration(packageRoot, projectRoot)
     && !manifest.workspaces && [...expectedPackages.values()].every(value => !value.link
       && !/^(?:file:|link:|workspace:)/u.test(String(value.resolved ?? "")));
+  const assertSourceContext = async () => {
+    if (await hasProjectNpmConfiguration(packageRoot, projectRoot)) throw new Error("Task npm configuration changed during shared input preparation");
+  };
+  if (recovery) {
+    if (!sharedDependencies || !reusable || fingerprint !== recovery.fingerprint) {
+      throw new Error("Exact recovery compatibility does not match the managed package");
+    }
+    return reuseTaskDependencyInputs({ packageRoot, fingerprint, manifestContent, lockfileContent,
+      withOwner: sharedDependencies, lease, limits, assertSourceContext, recovery: {
+        ...recovery, verifyInstallation: (root, marker, sharedLease, content) => verifyRetainedInstallation(root, marker,
+          { fingerprint, expectedPackages, rootOptionalPackages, limits, fileSystem, lease: sharedLease, content }),
+      } });
+  }
   let nodeModulesExists = await assertLocalNodeModules(packageRoot, resolvedPackageRoot);
-  const existingShared = await readMarker(packageRoot, MARKER_NAME, { fileSystem });
+  let existingShared = await readMarker(packageRoot, MARKER_NAME, { fileSystem });
   if (existingShared?.sharedStorage && !reusable) {
     await assertLeaseOwned(lease);
-    await retainSharedTaskDependencies(packageRoot, existingShared);
+    await retainSharedTaskDependencies(packageRoot, existingShared, () => assertLeaseOwned(lease));
     nodeModulesExists = false;
+    existingShared = null;
     await assertLeaseOwned(lease);
   }
   if (sharedDependencies && reusable && (!nodeModulesExists
       || existingShared?.sharedStorage)) {
     const result = await reuseTaskDependencyInputs({ packageRoot, fingerprint, manifestContent, lockfileContent,
-      withOwner: sharedDependencies, lease, limits,
-      assertSourceContext: async () => {
-        if (await hasProjectNpmConfiguration(packageRoot, projectRoot)) throw new Error("Task npm configuration changed during shared input preparation");
-      },
+      withOwner: sharedDependencies, lease, limits, verify,
+      directoryReuse: directoryReuse || existingShared?.sharedStorage?.kind === DIRECTORY_INPUT,
+      previousDependencyMarker: existingShared,
+      assertSourceContext,
+      prepareFromMain: resolveMainProjectRoot ? async (root, sharedLease) => {
+        const mainProjectRoot = await resolveMainProjectRoot();
+        return !!mainProjectRoot && seedFromInstalledMain({
+          mainProjectRoot, relativeProject, manifest, lock, root, fingerprint, limits, fileSystem,
+          expectedPackages, rootOptionalPackages, lease: sharedLease,
+        });
+      } : null,
       prepare: (root, sharedLease) => prepareNpmProject({ projectRoot: root, resolvedProjectRoot: root,
-        lockfile: path.join(root, "package-lock.json"), runNpm, limits, fileSystem, lease: sharedLease, verify: true }) });
+        lockfile: path.join(root, "package-lock.json"), runNpm, limits, fileSystem, lease: sharedLease, verify: true }),
+    });
+    if (result.sharedStorage.kind === DIRECTORY_INPUT) {
+      return { manager: "npm", project: relativeProject, lockfile: "package-lock.json", fingerprint, ...result };
+    }
     const validated = await prepareNpmProject({ projectRoot, resolvedProjectRoot, lockfile,
       runNpm: null, limits, fileSystem, lease, verify: true });
     return { ...validated, ...result };
@@ -816,12 +956,14 @@ async function prepareNpmProject({
       readMarker(packageRoot, MARKER_NAME, { fileSystem }),
       readMarker(packageRoot, FAILURE_MARKER_NAME, { fileSystem }),
     ]);
-    const installedLockSha256 = await installedLockHash(packageRoot, limits, fileSystem);
+    const installedLockSha256 = await measureTaskOperation("dependency-installed-lock-proof",
+      () => installedLockHash(packageRoot, limits, fileSystem), { detail: true });
     if (!verify && !failureMarker && installedLockSha256
       && successMarker?.installedLockSha256 === installedLockSha256
       && successMarker?.policy === INSTALL_POLICY
       && successMarker.lockfileSha256 === fingerprint && /^[a-f0-9]{64}$/u.test(successMarker.installedStateSha256 ?? "")) {
       await assertLeaseOwned(lease);
+      recordTaskOperationTiming("dependency-fast-proof", { reused: true }, { detail: true });
       return { manager: "npm", project: relativeProject, lockfile: "package-lock.json", prepared: false, fingerprint };
     }
     validation = await validateInstalledState({
@@ -868,7 +1010,8 @@ async function prepareNpmProject({
     throw new Error("Task dependency installation requires an owned external-process runner");
   }
   await assertLeaseOwned(lease);
-  await runNpm([...NPM_CI_ARGS], { cwd: packageRoot, lease, signal: lease?.signal ?? null });
+  await measureTaskOperation("dependency-npm", () => runNpm([...NPM_CI_ARGS],
+    { cwd: packageRoot, lease, signal: lease?.signal ?? null }), { detail: true });
   await assertLeaseOwned(lease);
   if (!await assertLocalNodeModules(packageRoot, resolvedPackageRoot)) {
     await assertLeaseOwned(lease);
@@ -915,6 +1058,9 @@ export async function prepareTaskWorktreeDependencies({
   fileSystem: fileSystemOverrides = {},
   verify = true,
   sharedDependencies = null,
+  directoryReuse = false,
+  resolveMainProjectRoot = null,
+  recovery = null,
 } = {}) {
   if (lockPath && lease) {
     throw new Error("Task dependency caller must combine its owner with the dependency lock lease");
@@ -931,6 +1077,9 @@ export async function prepareTaskWorktreeDependencies({
     const limits = resolvedTreeLimits(limitOverrides);
     const fileSystem = { ...DEFAULT_FILE_SYSTEM, ...fileSystemOverrides };
     const normalizedLockfiles = [...new Set(lockfiles.map((lockfile) => path.resolve(lockfile)))].sort();
+    if (recovery && (!activeLease || normalizedLockfiles.length !== 1)) {
+      throw new Error("Dependency input recovery requires one lockfile and its Task lease");
+    }
     const results = [];
     for (const lockfile of normalizedLockfiles) {
       await assertLeaseOwned(activeLease);
@@ -944,6 +1093,9 @@ export async function prepareTaskWorktreeDependencies({
         lease: activeLease,
         verify,
         sharedDependencies,
+        directoryReuse,
+        resolveMainProjectRoot,
+        recovery,
       }));
       await assertLeaseOwned(activeLease);
     }

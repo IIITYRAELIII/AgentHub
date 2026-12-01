@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { launchBrowser, openFixture, bridgeCalls, persistedRecovery } from "./composer-production.fixture.mjs";
+import { launchBrowser, openFixture, bridgeCalls, persistedRecovery, snapshot } from "./composer-production.fixture.mjs";
 
 const draftKey = "agent-hub:composer-drafts:v1:vscode";
 async function attach(page, size = 2 * 1024 * 1024 + 7) {
@@ -10,6 +10,179 @@ async function attach(page, size = 2 * 1024 * 1024 + 7) {
   await page.waitForFunction(() => document.querySelectorAll("[data-attachments] [data-attachment-index]").length === 1);
 }
 async function persisted(page) { return page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), draftKey); }
+
+async function openLiveQueueFixture(page, { steerAccepted } = {}) {
+  const current = snapshot();
+  Object.assign(current.tasks[0], { running: true, run: {
+    turnId: "running-turn", operationKind: "user-turn", projectionState: "active",
+  } });
+  await openFixture(page, { fixtureSnapshot: current });
+  await page.evaluate((steerAccepted) => {
+    const bridge = window.__agentHubVscode;
+    const post = bridge.postMessage;
+    const respond = (message, result, error) => queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
+      data: { type: "agenthub:control-result", id: message.id, ok: !error, result, error },
+    })));
+    let replyToSteer;
+    let steerReplied = false;
+    window.__queueControlCalls = [];
+    bridge.postMessage = (message) => {
+      if (message.action === "send-message") {
+        window.__queueControlCalls.push(message);
+        return;
+      }
+      if (message.action === "snapshot") {
+        if (steerReplied) respond(message, null, "Fixture snapshot read failed");
+        return;
+      }
+      if (message.action === "deferred-input") {
+        window.__queueControlCalls.push(message);
+        if (message.params.action === "steer") {
+          replyToSteer = () => {
+            steerReplied = true;
+            const { clientUserMessageId, threadId } = window.__queueControlCalls[0].params;
+            if (steerAccepted) {
+              respond(message, { accepted: true, steered: true, turnId: "running-turn", threadId, clientUserMessageId });
+            } else {
+              respond(message, null, "Fixture steer refused");
+            }
+          };
+        } else {
+          respond(message, { accepted: true });
+        }
+        return;
+      }
+      post(message);
+    };
+    window.__replyToSteer = () => replyToSteer();
+    window.__confirmQueueAdmission = () => {
+      const send = window.__queueControlCalls[0];
+      const { provider, threadId, streamId, clientUserMessageId } = send.params;
+      const id = "exact-admitted-item";
+      respond(send, { accepted: false, deferred: true, queued: true, reason: "task-running",
+        provider, threadId, streamId, clientUserMessageId, id,
+        queueAdmission: { id, createdAt: new Date().toISOString(), queueOrder: 17 } });
+    };
+  }, steerAccepted);
+  await page.locator("[data-composer-input]").fill("Queue this before any refresh");
+  await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
+  await page.waitForFunction(() => window.__queueControlCalls.length === 1);
+  assert.equal(await page.locator(".queue-item [data-action='queue-pause']").count(), 0);
+  await page.evaluate(() => window.__confirmQueueAdmission());
+  const row = page.locator(".queue-item[data-queue-id='exact-admitted-item']");
+  await row.locator("[data-action='queue-edit']").waitFor({ state: "visible", timeout: 5_000 });
+  return row;
+}
+
+test("an exact queue admission enables its controls before the next snapshot", { timeout: 20_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const row = await openLiveQueueFixture(page);
+    await row.locator("[data-action='queue-pause']").click();
+    await page.waitForFunction(() => window.__queueControlCalls.length === 2);
+    assert.deepEqual(await page.evaluate(() => {
+      const { id, action } = window.__queueControlCalls[1].params;
+      return { id, action };
+    }), { id: "exact-admitted-item", action: "pause" });
+  } finally {
+    await browser.close();
+  }
+});
+
+for (const steerAccepted of [true, false]) {
+  test(`exact queue admission stays ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} when snapshot fails`, { timeout: 20_000 }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage();
+      const row = await openLiveQueueFixture(page, { steerAccepted });
+      await row.locator("[data-action='queue-steer']").click();
+      await page.waitForFunction(() => window.__queueControlCalls.length === 2);
+      assert.equal(await page.locator(".queue-item").count(), 0);
+      await page.evaluate(() => window.__replyToSteer());
+      await page.waitForFunction(() => window.__toastHistory.some(message => message.includes("Fixture snapshot read failed")));
+      assert.equal(await page.locator(".queue-item").count(), steerAccepted ? 0 : 1);
+      if (!steerAccepted) assert.equal(await row.locator("[data-action='queue-steer']").isEnabled(), true);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
+test("upload hides header actions only while active and keeps the separate queue", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(6000);
+  const firstChunk = Promise.withResolvers();
+  let heldFirstChunk = false;
+  try {
+    const current = snapshot();
+    current.deferredInputs = [{
+      id: "other-queue-item", provider: "codex", threadId: "thread-a", streamId: "stream-a",
+      clientUserMessageId: "other-queue-client", state: "queued", text: "Separate queued message",
+    }];
+    const diagnostics = await openFixture(page, { fixtureSnapshot: current, chunkedUpload: true });
+    await page.route("**/api/attachment-upload?*", async (route) => {
+      if (route.request().method() === "PUT" && !heldFirstChunk) {
+        heldFirstChunk = true;
+        await firstChunk.promise;
+      }
+      await route.fallback();
+    });
+    await page.evaluate(() => {
+      localStorage.setItem("fixture:send-mode", "accept");
+      localStorage.setItem("fixture:upload-mode", "fail-once");
+    });
+    const messageText = "Check image upload controls";
+    await page.locator("[data-composer-input]").fill(messageText);
+    await page.locator("[data-file-input]").setInputFiles({
+      name: "image.png",
+      mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XuoAAAAASUVORK5CYII=", "base64"),
+    });
+    await page.waitForFunction(() => document.querySelectorAll("[data-attachments] [data-attachment-index]").length === 1);
+    const chunkStarted = page.waitForRequest((request) => request.method() === "PUT"
+      && new URL(request.url()).pathname === "/api/attachment-upload");
+    await page.locator("[data-composer]").evaluate((form) => form.requestSubmit());
+    await chunkStarted;
+
+    const message = page.locator("article.msg", { hasText: messageText });
+    const delivery = message.locator(".msg-delivery");
+    const headerActions = message.locator("[data-message-upload-actions]");
+    const queueCancel = page.locator(".queue-item[data-queue-id='other-queue-item'] [data-action='queue-remove']");
+    await delivery.filter({ hasText: "Загрузка image.png" }).waitFor({ state: "visible" });
+    await message.locator(".attachment-image").waitFor({ state: "visible" });
+    await queueCancel.waitFor({ state: "visible" });
+    assert.match(await page.title(), /Agent Hub/iu);
+    assert.equal(new URL(page.url()).hostname, "agent-hub.test");
+    assert.equal((await bridgeCalls(page, "send-message")).length, 0);
+    if (process.env.AGENT_HUB_UPLOAD_QA_DIR) {
+      await page.screenshot({ path: path.join(process.env.AGENT_HUB_UPLOAD_QA_DIR, "header-uploading.png") });
+    }
+    assert.equal(await headerActions.count(), 0, "active upload has no header controls");
+
+    firstChunk.resolve();
+    await delivery.filter({ hasText: "Загрузка приостановлена" }).waitFor({ state: "visible" });
+    await headerActions.locator("[data-upload-cancel]").waitFor({ state: "visible" });
+    await message.locator(".attachment-image").waitFor({ state: "visible" });
+    await queueCancel.waitFor({ state: "visible" });
+    if (process.env.AGENT_HUB_UPLOAD_QA_DIR) {
+      await page.screenshot({ path: path.join(process.env.AGENT_HUB_UPLOAD_QA_DIR, "header-paused.png") });
+    }
+    await headerActions.locator("[data-upload-resume]").click();
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("fixture:bridge-log") ?? "[]")
+      .some((entry) => entry.action === "send-message"));
+    await headerActions.waitFor({ state: "detached" });
+    await queueCancel.waitFor({ state: "visible" });
+    const sends = await bridgeCalls(page, "send-message");
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].params.attachments[0], /-image\.png$/u);
+    assert.deepEqual(diagnostics.filter((message) => !message.includes("503")), []);
+  } finally {
+    firstChunk.resolve();
+    await browser.close();
+  }
+});
 
 test("production Blob draft reload resumes explicit upload and retains the exact rejected message identity", { timeout: 25_000 }, async () => {
   const browser = await launchBrowser();
@@ -77,7 +250,9 @@ test("browser resumes an unreceived begin under one upload and message identity 
     await page.locator("[data-composer]").evaluate((form) => form.requestSubmit());
     await page.locator("[data-upload-resume]").waitFor({ state: "visible" });
     await firstTraceFailure.promise;
-    assert.ok((await page.evaluate(() => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]"))).length > 0,
+    const retainedUpload = (id) => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]")
+      .some((event) => event.stage === "attachment-upload" && event.metadata?.uploadId === id);
+    assert.ok(await page.evaluate(retainedUpload, original),
       "failed telemetry remains in bounded browser storage");
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);
     await page.locator("[data-upload-resume]").click();
@@ -88,7 +263,8 @@ test("browser resumes an unreceived begin under one upload and message identity 
     const uploads = await page.evaluate(() => JSON.parse(localStorage.getItem("fixture:upload-log") ?? "[]"));
     assert.equal(uploads.filter((entry) => entry.method === "POST" && !entry.id).length, 1);
     assert.ok(uploads.every((entry) => !entry.id || entry.id === original));
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]").length === 0);
+    await page.waitForFunction(id => !JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]")
+      .some((event) => event.stage === "attachment-upload" && event.metadata?.uploadId === id), original);
     const spans = batches.filter((event) => event.stage === "attachment-upload");
     assert.ok(spans.some((event) => event.metadata.action === "pause-wait"));
     assert.ok(spans.some((event) => event.metadata.action === "begin-recovery"));
@@ -186,14 +362,16 @@ test("production legacy upload completion after cancel cannot admit a message", 
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
   try {
-    await openFixture(page, { persistedDrafts: [persistedRecovery({
+    const current = snapshot();
+    current.tasks[0].running = true;
+    await openFixture(page, { fixtureSnapshot: current, persistedDrafts: [persistedRecovery({
       requestId: "legacy-original-id", text: "Legacy cancellation",
       attachments: [{ name: "legacy.png", type: "image/png", size: 3, dataUrl: "data:image/png;base64,AQID" }],
     })] });
     await page.evaluate(() => localStorage.setItem("fixture:upload-mode", "hold"));
-    await page.locator("[data-composer]").evaluate((form) => form.requestSubmit());
+    await page.locator("[data-composer-input]").press("Meta+Enter");
     await page.waitForFunction(() => Boolean(window.__agentHubFixture.heldUpload));
-    await page.locator("[data-upload-cancel]").click();
+    await page.locator("[data-queue] [data-upload-cancel]").click();
     await page.evaluate(() => window.__releaseHeldUpload());
     await page.waitForFunction(() => document.querySelector("[data-composer-input]")?.value === "Legacy cancellation");
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);

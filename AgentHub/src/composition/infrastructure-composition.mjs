@@ -1,7 +1,7 @@
-import { execFile } from "node:child_process";
-import { createContourExternalEffects } from "../infrastructure/filesystem/test-contour-external-effects.mjs";
-import { reconcileContourAwareStartupGit, refreshContourAwareExchangeRate } from "../application/contour-effect-operations.mjs";
-import { access, mkdir, readFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { isRetiredCodexModel } from "../domain/agent-runtime-settings.mjs";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { homedir } from "node:os";
@@ -16,16 +16,14 @@ import { McpAdmissionCoordinator } from "../application/mcp-admission-coordinato
 import { TurnEndNotificationRegistry } from "../application/turn-end-notifications.mjs";
 import { createWorkLogUsageStore } from "../application/work-log-usage-store.mjs";
 import { TaskBoardService } from "../application/task-board-service.mjs";
-import { TaskReleasePlanService } from "../application/task-release-plan-service.mjs";
-import { WorkspaceReleasePreflightService } from "../application/workspace-release-preflight-service.mjs";
-import { createReleaseOperationServices } from "./release-operation-composition.mjs";
-import { importLegacyReleaseOperations } from "../infrastructure/persistence/release-operation-legacy-import.mjs";
+import { TaskCompositionPlanService } from "../application/task-composition-plan-service.mjs";
+import { TaskIntegrationService } from "../application/task-integration-service.mjs";
 import { StreamHandoffService } from "../application/stream-handoff-service.mjs";
 import { AGENT_HUB_VERSION } from "../infrastructure/filesystem/agent-hub-package.mjs";
 import { samePath } from "../infrastructure/filesystem/config.mjs";
 import { FileTransferService } from "../infrastructure/filesystem/file-transfer-service.mjs";
 import { TaskGitWorkspaceService } from "../infrastructure/filesystem/task-git-workspace.mjs";
-import { ReleaseGitWorkspaceService } from "../infrastructure/filesystem/release-git-workspace.mjs";
+import { TaskIntegrationGitService } from "../infrastructure/filesystem/task-integration-git.mjs";
 import { AttachmentThumbnailService } from "../infrastructure/media/attachment-thumbnail-service.mjs";
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { UsdRubRateStore } from "../infrastructure/network/exchange-rate.mjs";
@@ -33,7 +31,6 @@ import { migrateMessageBindings } from "../infrastructure/persistence/message-bi
 import { RateLimitHistoryStore } from "../infrastructure/persistence/rate-limit-history.mjs";
 import { ProviderTurnTelemetryStore } from "../infrastructure/persistence/provider-turn-telemetry-store.mjs";
 import { FileTransferStore } from "../infrastructure/persistence/file-transfer-store.mjs";
-import { ReleaseOperationStore } from "../infrastructure/persistence/release-operation-store.mjs";
 import { PreTurnInstructionStore } from "../infrastructure/persistence/pre-turn-instruction-store.mjs";
 import { installRotatingConsole } from "../infrastructure/persistence/rotating-log.mjs";
 import { createTaskOperationTimingLogRecorder } from "../infrastructure/persistence/task-operation-timing-log.mjs";
@@ -51,30 +48,23 @@ import { defaultUsageSyncServerUrl } from "../domain/default-usage-sync-server.m
 import { SingleInstanceGuard } from "../infrastructure/process/instance-lock.mjs";
 import { captureProcess } from "../infrastructure/process/process-capture.mjs";
 import { RuntimeCommandServer } from "../infrastructure/process/runtime-command.mjs";
-import { createRepositoryProductionValidationAdapter } from "../infrastructure/process/repository-production-validation.mjs";
-import {
-  copyWindowsFileObject,
-  revealWindowsFile,
-} from "../infrastructure/process/windows-file-clipboard.mjs";
+import { copyWindowsFileObject, revealWindowsFile } from "../infrastructure/process/windows-file-clipboard.mjs";
 import { MiniAppServer } from "../interfaces/web/mini-app-server.mjs";
 import { HubMcpServer } from "../interfaces/mcp/hub-mcp-server.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { ensureLocalWebSecret } from "../interfaces/web/local-web-auth.mjs";
 import { TrustedDeviceRegistry } from "../interfaces/web/trusted-device-access.mjs";
 import { CodexRolloutContextSanitizer } from "../providers/codex/codex-rollout-context.mjs";
-import {
-  CodexSparkTaskClassifier,
-  ensureDashBotStream,
-} from "../providers/codex/codex-spark-task-classifier.mjs";
-import {
-  CodexTerraVoiceTranscriber,
-  ensureDashBotTerraStream,
-} from "../providers/codex/codex-terra-voice-transcriber.mjs";
+import { CodexSparkTaskClassifier, ensureDashBotStream } from "../providers/codex/codex-spark-task-classifier.mjs";
+import { CodexTerraVoiceTranscriber, ensureDashBotTerraStream } from "../providers/codex/codex-terra-voice-transcriber.mjs";
 import { RuntimeNotificationController } from "../runtime/runtime-notification-controller.mjs";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
 import { readPublicationState } from "../infrastructure/persistence/publication-state.mjs";
 import { createCommandTraceComposition, measureStartupBeforeTrace } from "./command-trace-composition.mjs";
 import { createPersistenceMutationCapabilities } from "./persistence-mutation-composition.mjs";
+import { GitHubAccountService } from "../application/github-account-service.mjs";
+import { prepareGitHubAgentTools } from "../infrastructure/process/github-agent-tools.mjs";
+import { withoutGithubAccountEnvironment } from "../infrastructure/filesystem/github-git-profile.mjs";
 
 const execFileAsync = promisify(execFile);
 const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u;
@@ -90,59 +80,6 @@ function runtimeAssetBundleProvider(runtimeRoot) {
       assetsDirectory: path.join(releaseRoot, "assets", "web-app"),
       workLogCssFile: path.join(releaseRoot, "work-log.css"),
     };
-  };
-}
-
-function testContourRuntimeIdentity(environment = process.env) {
-  if (environment.AGENT_HUB_TEST_CONTOUR !== "1") return null;
-  const expectedPort = Number(environment.AGENT_HUB_TEST_CONTOUR_PORT);
-  const identity = {
-    contourId: String(environment.AGENT_HUB_TEST_CONTOUR_ID ?? "").trim(),
-    operationId: String(environment.AGENT_HUB_TEST_CONTOUR_OPERATION_ID ?? "").trim() || null,
-    releaseId: String(environment.AGENT_HUB_RELEASE_ID ?? "").trim(),
-    model: String(environment.CODEX_MODEL ?? "").trim(),
-    expectedPort,
-    runtimeNonce: String(environment.AGENT_HUB_TEST_CONTOUR_RUNTIME_NONCE ?? "").trim(),
-  };
-  if (!identity.contourId || !identity.releaseId || !identity.model || !identity.runtimeNonce
-      || !Number.isInteger(expectedPort) || expectedPort <= 0) {
-    throw new Error("Test Contour runtime identity environment is incomplete");
-  }
-  return identity;
-}
-
-export function createReleaseCorrectionRequester({ taskBoard, taskLifecycle } = {}) {
-  if (typeof taskBoard?.task !== "function") throw new TypeError("taskBoard.task is required");
-  if (typeof taskLifecycle?.updateWorkflowStatus !== "function") {
-    throw new TypeError("taskLifecycle.updateWorkflowStatus is required");
-  }
-  return async ({ operation, error }) => {
-    const taskId = String(error?.taskId ?? "").trim();
-    if (!taskId || !operation.authorization.taskIds.includes(taskId)) {
-      throw new Error("release correction does not identify an authorized selected Task");
-    }
-    const operationId = `release-${operation.operationId}-correction-${taskId}-${String(error.resultCommit).slice(0, 12)}`;
-    const task = taskBoard.task(taskId);
-    if (!task) throw new Error("selected correction Task no longer exists");
-    if (task.workflowStatus === "in_progress") return { operationId, task };
-    if (task.workflowStatus !== "awaiting_implementation") {
-      throw new Error("selected correction Task is no longer awaiting its accepted result");
-    }
-    const result = await taskLifecycle.updateWorkflowStatus({
-      taskId,
-      status: "in_progress",
-      operationId,
-      expectedRevision: task.revision,
-      expectedWorkflowStatus: task.workflowStatus,
-      operationEvidence: {
-        releaseCorrection: {
-          releaseOperationId: operation.operationId,
-          priorResultCommit: error.priorResultCommit,
-          rejectedResultCommit: error.resultCommit,
-        },
-      },
-    });
-    return { operationId, task: result.task };
   };
 }
 
@@ -239,26 +176,11 @@ function usageSyncRuntimeHomeIds(identityStore) {
   };
 }
 
-export async function resolveReleaseValidationSource(repositories) {
-  for (const repository of repositories) {
-    const sourceRoot = path.join(repository.worktreeRoot, "AgentHub");
-    try {
-      await access(path.join(sourceRoot, "publish-changed.mjs"));
-      return { kind: "workspace-release-pipeline", ...repository, sourceRoot };
-    } catch {}
-  }
-  return {
-    kind: "external-validation-required",
-    repositories,
-    reason: "release preflight requires an explicit repository-owned production validation gate for non-AgentHub repositories",
-  };
-}
-
 export async function createHubInfrastructure({
   config,
   agentHubRoot,
   runtimeCommandRoot, localWebSecret,
-  serverInstanceId, serverReleaseId,
+  serverInstanceId, serverReleaseId, startupTraceId,
   journalDatabaseFile,
   legacyWorkLogLedgerFile,
   legacyWorkLogFile,
@@ -289,7 +211,7 @@ export async function createHubInfrastructure({
   });
   const startupRecords = [];
   const startupStep = async (stage, operation, options) => {
-    const measured = await measureStartupBeforeTrace(stage, operation, options);
+    const measured = await measureStartupBeforeTrace(stage, operation, { ...options, startupTraceId });
     startupRecords.push(measured.record);
     return measured.value;
   };
@@ -299,6 +221,7 @@ export async function createHubInfrastructure({
   });
   const instanceGuard = new SingleInstanceGuard({ dataDir: config.dataDir, lockFile: instanceLockFile });
   await startupStep("instance-lock", () => instanceGuard.acquire());
+  let githubAccount;
   const sqliteRecoveryCoordinator = new SharedSqliteRecoveryCoordinator({
     databaseFile: journalDatabaseFile,
     instanceId: instanceGuard.instanceToken,
@@ -309,10 +232,21 @@ export async function createHubInfrastructure({
   let miniAppServer = null;
   let publicMiniAppServer = null;
   try {
+    // A child Hub owns its configured data root, not its launching agent's
+    // account. Consume our public include only; other Git inputs retain guards.
+    const environment = withoutGithubAccountEnvironment(process.env);
+    for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
+    Object.assign(process.env, environment);
+    githubAccount = new GitHubAccountService({ directory: path.join(config.dataDir, "github-account") });
+    await githubAccount.initialize();
+    await prepareGitHubAgentTools(githubAccount.vault.directory);
+    // One Hub process owns one data root. This public process locator is consumed
+    // by internal Git and provider spawn; it contains no credential or identity.
+    process.env.AGENT_HUB_GITHUB_DIRECTORY = githubAccount.vault.directory;
     // The same HTTP owner serves its startup shell/health while infrastructure
     // safety is pending. It opens no journal and accepts no business intake.
     agentHubRuntimeHealth.begin({ operations: [
-      { id: "database", label: "Проверка базы данных" },
+      { id: "database", label: "Подготовка данных" },
       { id: "infrastructure", label: "Загрузка инфраструктуры" },
     ] });
     agentHubRuntimeHealth.startOperation("database");
@@ -321,8 +255,13 @@ export async function createHubInfrastructure({
         telegramRuntime: config.components.telegram === true,
         localAccessSecret: localWebSecret,
         localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
+        openLocalWindow: process.platform === "win32" ? async () => {
+          const child = spawn(runtimeLayout(runtimeCommandRoot).launcherFile, ["--local-window"],
+            { cwd: runtimeCommandRoot, windowsHide: true, stdio: "ignore" });
+          await once(child, "spawn");
+          child.unref();
+        } : null,
         assetBundleProvider: runtimeAssetBundleProvider(runtimeCommandRoot),
-        testContourRuntimeIdentity: testContourRuntimeIdentity(),
       });
       if (config.miniApp.quickTunnel.enabled) {
         publicMiniAppServer = new MiniAppServer({ host: config.miniApp.host,
@@ -363,13 +302,21 @@ export async function createHubInfrastructure({
     databaseFile: journalDatabaseFile,
   }));
   const rawTaskBoardStore = await startupStep("task-board-open", () => new TaskBoardStore({ databaseFile: journalDatabaseFile }));
-  await startupStep("workspace-catalog-load", () => rawWorkspaceCatalogStore.load());
+  await startupStep("workspace-catalog-load", recordPhase => rawWorkspaceCatalogStore.load({
+    onTiming: ({ executionMs, persistenceMs, queueWaitMs, contentionWaitMs, attempts, outcome }) => recordPhase({
+      phase: "catalog-sqlite-mutation",
+      outcome: outcome === "ok" ? "succeeded" : "failed",
+      durationMs: executionMs,
+      persistenceMs, queueWaitMs, contentionWaitMs, attempts,
+    }),
+  }), { providePhaseRecorder: true });
   const preTurnInstructions = new PreTurnInstructionStore({
     guideFile: path.join(agentHubRoot, "AGENT_HUB_GUIDE.md"),
     globalFile: path.join(config.dataDir, "global-pre-turn-instructions.md"),
   });
   await startupStep("pre-turn-guide", () => preTurnInstructions.loadGuide());
-  const dashBotStream = config.taskBoard.triageEnabled
+  const triageEnabled = config.taskBoard.triageEnabled && !isRetiredCodexModel(config.taskBoard.triageModel ?? "gpt-5.3-codex-spark");
+  const dashBotStream = triageEnabled
     ? await startupStep("dashbot-stream", () => rawWorkspaceCatalogStore.runMutation(() => ensureDashBotStream(rawWorkspaceCatalogStore, {
       model: config.taskBoard.triageModel,
       projectRoot: config.projectRoot,
@@ -399,7 +346,7 @@ export async function createHubInfrastructure({
     workspaceCatalog: workspaceCatalogStore,
     streamId: dashBotTerraStream.id,
   });
-  const taskClassifier = config.taskBoard.triageEnabled
+  const taskClassifier = triageEnabled
     ? new CodexSparkTaskClassifier({
       requestedExecutable: config.codexExecutable,
       executableArgs: config.codexExecutableArgs,
@@ -480,17 +427,16 @@ export async function createHubInfrastructure({
     await startupStep("file-transfer-initialize", () => fileTransferService.initialize());
     fileTransferService.startOperationalGc();
   }
-  const contourExternalEffects = config.testContourRecording
-    ? createContourExternalEffects({ root: config.testContourRecording.root })
-    : null;
   const recordTaskTiming = createTaskOperationTimingLogRecorder({
     logFile: path.join(logDirectory, "agent-hub.log"), maxBytes: config.logMaxBytes,
     maxFiles: config.logMaxFiles, mirror: process.stdout.isTTY || process.stderr.isTTY,
   });
+  await recordTaskTiming.restore();
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir: config.dataDir,
-    contourExternalEffects, recordTiming: recordTaskTiming,
+    runtimeRoot: runtimeCommandRoot,
+    recordTiming: recordTaskTiming,
     readClaimCustodyNamespace: taskId => workspaceCatalogStore.claimCustodyNamespaceForTask(taskId) });
-  const releaseGitWorkspaces = new ReleaseGitWorkspaceService({ dataDir: config.dataDir, contourExternalEffects,
+  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: config.dataDir,
     readPreparationAuthority: root => workspaceCatalogStore.preparationIsolationAuthority(root),
     readPreparationOriginal: id => workspaceCatalogStore.mcpOperation(id) });
   const registeredReleaseProjectRoots = workspaceCatalogStore.hierarchy()
@@ -503,30 +449,25 @@ export async function createHubInfrastructure({
         : "runtime_default",
     }))
     .filter((workspace) => workspace.projectRoot);
-  const { releaseReconciliation, taskGitReconciliation } = await reconcileContourAwareStartupGit({
-    policy: contourExternalEffects, releaseGitWorkspaces, taskGitWorkspaces,
-    projectRoots: registeredReleaseProjectRoots, startupStep,
-  });
+  const releaseReconciliation = await startupStep("release-git-reconciliation", () =>
+    releaseGitWorkspaces.reconcile({ projectRoots: registeredReleaseProjectRoots }));
+  const taskGitReconciliation = await startupStep("task-git-reconciliation", () =>
+    taskGitWorkspaces.reconcile({ projectRoots: registeredReleaseProjectRoots }));
   agentHubRuntimeHealth.setDiagnosticSource("taskGit", () => taskGitReconciliation);
-  agentHubRuntimeHealth.setDiagnosticSource("releaseGit", () => contourExternalEffects ? releaseReconciliation : releaseGitWorkspaces.diagnostics());
+  agentHubRuntimeHealth.setDiagnosticSource("releaseGit", () => releaseGitWorkspaces.diagnostics());
   for (const repository of releaseReconciliation.repositories.filter((item) => item.status !== "ready")) {
     console.warn(`Release repository requires manual reconciliation: ${repository.reason}`);
   }
   for (const repository of taskGitReconciliation.repositories.filter((item) => item.status === "blocked")) {
     console.warn(`Task Git repository requires manual reconciliation: ${repository.reason}`);
   }
-  const taskReleasePlanner = new TaskReleasePlanService({ taskBoard, taskGitWorkspaces });
-  const workspaceReleasePreflight = new WorkspaceReleasePreflightService({
+  const taskReleasePlanner = new TaskCompositionPlanService({ taskBoard, taskGitWorkspaces, measureOperation: measureTaskOperation });
+  const workspaceReleasePreflight = new TaskIntegrationService({
     measureOperation: measureTaskOperation,
     releasePlanner: taskReleasePlanner,
     taskGitWorkspaces,
     releaseGitWorkspaces,
-    resolveReleaseValidationSource,
     readPublicationState,
-    validateProductionCandidate: createRepositoryProductionValidationAdapter({
-      policies: config.releaseValidation?.repositories ?? [],
-      dataDir: path.join(config.dataDir, "release-validation"),
-    }),
   });
   const taskLifecycle = new TaskLifecycleService({
     taskBoard,
@@ -534,33 +475,6 @@ export async function createHubInfrastructure({
     taskGitWorkspaces,
     releasePreflight: workspaceReleasePreflight,
   });
-  const workspaceReleaseService = {
-    completeRelease() {
-      const error = new Error("legacy release completion was removed; use the durable ReleaseOperation owner");
-      error.code = "RELEASE_OPERATION_REQUIRED";
-      throw error;
-    },
-  };
-  const releaseOperationStore = new ReleaseOperationStore({ dataDir: config.dataDir });
-  await startupStep("release-operation-legacy-import", () => importLegacyReleaseOperations({
-    store: releaseOperationStore,
-    dataDir: config.dataDir,
-    runnerVersion: AGENT_HUB_VERSION,
-    reportDiagnostic: diagnostic => console.warn("Historical release entry unavailable", diagnostic),
-  }));
-  const { operations: releaseOperations, commands: releaseOperationCommands } = createReleaseOperationServices({
-    recordCommandTrace: span => commandTrace?.service?.recordBestEffort?.(span) ?? false,
-    store: releaseOperationStore,
-    dataDir: config.dataDir,
-    runtimeRoot: runtimeCommandRoot,
-    releasePreflight: workspaceReleasePreflight,
-    taskBoard, taskLifecycle,
-    workspaceCatalog: workspaceCatalogStore,
-    taskGitWorkspaces, releaseGitWorkspaces,
-    requestCorrection: createReleaseCorrectionRequester({ taskBoard, taskLifecycle }),
-    runnerVersion: AGENT_HUB_VERSION,
-  });
-  releaseOperations.recover();
   const hubMcpService = new HubMcpService({
     claimCustodyRuntime: createClaimCustodyRuntime({ dataDir: config.dataDir }),
     measureOperation: measureTaskOperation,
@@ -571,10 +485,7 @@ export async function createHubInfrastructure({
     workLog: workLogUsageStore,
     attachmentDirectory,
     secret: hubMcpSecret,
-    releasePlanner: taskReleasePlanner,
     releasePreflight: workspaceReleasePreflight,
-    releaseCompleter: workspaceReleaseService,
-    releaseOperations,
     taskGitWorkspaces,
     releaseGitWorkspaces,
   });
@@ -609,7 +520,6 @@ export async function createHubInfrastructure({
       ),
     },
     usageSyncRemoteConfigStore: workLogUsageRemoteConfigStore,
-    workspaceFileRoots: [config.projectRoot, ...config.projects.map((project) => project.path)],
     fileTransferPolicy,
     fileTransferService,
     recordCommandTrace: (span) => commandTrace?.service?.recordBestEffort?.(span) ?? false,
@@ -622,7 +532,6 @@ export async function createHubInfrastructure({
       localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
       copyWorkspaceFile: copyWindowsFileObject,
       revealWorkspaceFile: revealWindowsFile,
-      testContourRuntimeIdentity: testContourRuntimeIdentity(),
     });
   if (publicMiniAppServer) publicMiniAppServer.configureRuntime({
       ...serverOptions,
@@ -637,11 +546,12 @@ export async function createHubInfrastructure({
   await startupStep("command-trace-initialize", () => commandTrace.initialize());
   for (const record of startupRecords) record(commandTrace.service);
   workLogUsageSyncStore.setTraceService(commandTrace.service);
+  workLogUsageStore.setTraceService(commandTrace.service);
   const usdRubRateStore = new UsdRubRateStore({ cacheFile: exchangeRatesFile });
   await usdRubRateStore.load().catch((error) => {
     console.warn(`Cannot load cached exchange rate: ${error.message}`);
   });
-  void refreshContourAwareExchangeRate({ policy: contourExternalEffects, store: usdRubRateStore }).then((rate) => {
+  void usdRubRateStore.refresh().then((rate) => {
     if (rate.skipped) return;
     console.log(`USD/RUB rate refreshed from CBR: ${rate.usdRub}`);
   }).catch((error) => {
@@ -654,7 +564,8 @@ export async function createHubInfrastructure({
     legacyBackupFile: stateBackupFile,
     commandTrace: commandTrace.service,
   });
-  const taskReadStateStore = new TaskReadStateStore({ dataDir: config.dataDir });
+  const taskReadStateStore = new TaskReadStateStore({ dataDir: config.dataDir,
+    lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id) });
   await taskReadStateStore.initialize();
   const bindingsMigration = await migrateMessageBindings(config.dataDir);
   if (bindingsMigration.imported || bindingsMigration.archived.length) {
@@ -680,7 +591,7 @@ export async function createHubInfrastructure({
   });
   const runtimeCommandServer = new RuntimeCommandServer({
     runtimeRoot: runtimeCommandRoot,
-    temporaryRoot: path.join(config.projectRoot, ".agent-hub", "runtime"),
+    legacyTemporaryRoot: path.join(config.projectRoot, ".agent-hub", "runtime"),
     authorize: authorizeRuntimeCommand,
     reconcile: reconcileRuntimeCommand,
     handler: handleRuntimeCommand,
@@ -706,7 +617,7 @@ export async function createHubInfrastructure({
   agentHubRuntimeHealth.completeOperation("infrastructure");
   return {
     trustedDeviceStore,
-    contourExternalEffects,
+    githubAccount,
     codexRolloutContextSanitizer,
     workLogUsageStore,
     workLogUsageIdentityStore,
@@ -714,9 +625,6 @@ export async function createHubInfrastructure({
     workspaceCatalogStore,
     taskReleasePlanner,
     workspaceReleasePreflight,
-    workspaceReleaseService,
-    releaseOperations,
-    releaseOperationCommands,
     streamHandoff,
     preTurnInstructions,
     taskBoard,

@@ -81,6 +81,8 @@ function configure(database) {
       ON journal_turn_index(workspace_id, completed_at_ms DESC, turn_ref);
     CREATE INDEX IF NOT EXISTS journal_turn_index_provider_idx
       ON journal_turn_index(provider, completed_at_ms DESC, turn_ref);
+    CREATE INDEX IF NOT EXISTS journal_turn_index_identity_idx
+      ON journal_turn_index(provider, thread_id, turn_id, completed_at_ms DESC, turn_ref);
     CREATE TABLE IF NOT EXISTS journal_records (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -277,7 +279,8 @@ function normalizedRecord(record, key = "", options = {}) {
 function recordRow(record, key = "", options = {}) {
   const normalized = normalizedRecord(record, key, options);
   if (!normalized) return null;
-  const completedAtMs = Date.parse(normalized.completedAt || normalized.startedAt || "");
+  const undated = normalized.provider === "codex" && normalized.completedAt === "";
+  const completedAtMs = undated ? NaN : Date.parse(normalized.completedAt || normalized.startedAt || "");
   const observedAtMs = Date.parse(normalized.observedAt || normalized.completedAt || normalized.startedAt || "");
   return {
     record: normalized,
@@ -874,7 +877,8 @@ export class JournalDatabase {
       const indexRow = database.prepare(`
         SELECT turn_ref AS turnRef, completed_at_ms AS completedAtMs
         FROM journal_turn_index
-        WHERE provider = ? AND thread_id = ? AND turn_id = ? LIMIT 1
+        WHERE provider = ? AND thread_id = ? AND turn_id = ?
+        ORDER BY completed_at_ms DESC, turn_ref LIMIT 1
       `).get(identity.provider, identity.threadId, identity.turnId);
       const usageRow = tableExists(database, "usage_sync_events") ? database.prepare(`
         SELECT * FROM usage_sync_events WHERE event_id = ? LIMIT 1

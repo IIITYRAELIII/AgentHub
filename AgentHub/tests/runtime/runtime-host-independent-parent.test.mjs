@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
-import { runtimeHostCompilerCandidates } from "../../src/infrastructure/process/runtime-host-builder.mjs";
+import { runtimeHostCompilerCandidates } from "../helpers/external-runtime-builder.fixture.mjs";
 
 const execute = promisify(execFile);
 async function compileProbe(t) {
@@ -18,6 +18,15 @@ async function compileProbe(t) {
   { windowsHide: true, timeout: 10000 });
   return { temporary, executable };
 }
+test("legacy pointer release resumes on both sides of close without touching a reused handle", {
+  skip: process.platform !== "win32", timeout: 30_000,
+}, async (t) => {
+  const { temporary, executable } = await compileProbe(t);
+  const result = await execute(executable, ["legacy-pointer", temporary], { windowsHide: true, timeout: 10_000 });
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/u), ["before-close", "after-close", "reused-slot", "reused-event-slot"]);
+  assert.equal(result.stderr, "");
+});
+
 test("compiled Host child survives owned nested Job and submitting App tree retirement", {
   skip: process.platform !== "win32", timeout: 45000,
 }, async (t) => {

@@ -23,7 +23,6 @@ const tail = `              identity = { ...identity, preparedCandidate: prepare
           } else if (!existingPrepared) throw new Error("Frozen generation has no original prepared binding");
         const isolated = new ReleaseGitWorkspaceService({
           dataDir: generationDataDir,
-          contourExternalEffects: this.#contourExternalEffects,
           environment: this.#environment,
           readPreparationOriginal: this.#readPreparationOriginal,
         isolated.#publicationDataDir = this.#publicationDataDir;

@@ -7,7 +7,7 @@ const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
 const SNAPSHOT_INPUT_MEASUREMENTS = ["selectedJournalRecords", "materializedRecordJsonBytes", "journalSelectionMode"];
 const TRACE_MEASUREMENTS = [
   ...SNAPSHOT_INPUT_MEASUREMENTS,
-  "workerProcessId", "sqlWriteAttempts", "sqlRowPreparationMs", "sqlBeginMs", "sqlTransactionMs", "sqlTransactionCount",
+  "workerProcessId", "sqlWriteAttempts", "sqlRowPreparationMs", "sqlBeginMs", "sqlTransactionMs", "sqlMaxTransactionMs", "sqlTransactionCount",
   "sqlFirstLockAtMs", "sqlFirstReleaseAtMs", "sqlLastLockAtMs", "sqlLastReleaseAtMs", "sqlUnreleasedTransactions",
   "sqlQueueWaitMs", "sqlExecutionMs", "sqlRetries", "sqlExhausted",
   "sqlBeginRefused", "sqlRolledBack", "sqlCommitted", "sqlRollbackRefused",
@@ -19,6 +19,7 @@ const TRACE_MEASUREMENTS = [
   "expectedRevision", "revision",
   "revisionCheckMs", "workspaceBatchCount", "workspaceReferenceCount",
   "accountingPointReads",
+  "sourceRecords", "eligibleRecords", "targetLookups", "recordBytes",
 ];
 
 function workerError(value) {
@@ -113,7 +114,7 @@ export class WorkLogUsageSyncWorkerStore {
             .filter((key) => typeof value?.[key] === "boolean")
             .map((key) => [key, value[key]])),
         },
-      });
+      })?.catch?.(() => {});
     } catch { /* Diagnostics never change a worker operation's result. */ }
   }
 
@@ -135,8 +136,8 @@ export class WorkLogUsageSyncWorkerStore {
     return this.#request("import-snapshot", { snapshot });
   }
 
-  ensureTurnFact(fact) {
-    return this.#request("ensure-turn-fact", { fact });
+  ensureTurnFact(fact, { traceCommandId = "" } = {}) {
+    return this.#request("ensure-turn-fact", { fact }, { traceCommandId });
   }
 
   reconcileSnapshot(snapshot) {
@@ -331,7 +332,8 @@ export class WorkLogUsageSyncWorkerStore {
     this.#pending.delete(message.id);
     const failed = message.error || message.value?.conflict === true
       || message.value?.projectionDeferred === true;
-    this.#finishTrace(request, failed ? "failed" : "succeeded", message.error ?? message.value);
+    this.#finishTrace(request, failed ? "failed" : "succeeded",
+      message.error ?? (message.measurements ? { ...message.value, ...message.measurements } : message.value));
     if (message.error) request.reject(workerError(message.error));
     else request.resolve(message.value);
     if (!this.#pending.size) this.#worker?.unref?.();

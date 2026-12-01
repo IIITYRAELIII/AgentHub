@@ -7,7 +7,7 @@ const statePath = stateArgument >= 0 ? process.argv[stateArgument + 1] : "";
 const pidFileArgument = process.argv.indexOf("--pid-file");
 const pidFilePath = pidFileArgument >= 0 ? process.argv[pidFileArgument + 1] : "";
 const acceptAll = process.argv.includes("--accept-all");
-if (process.argv.includes("--require-test-contour")) {
+if (process.argv.includes("--require-isolated-acceptance")) {
   const physical = (value) => {
     const resolved = path.resolve(value);
     try { return realpathSync.native(resolved); } catch {}
@@ -17,13 +17,12 @@ if (process.argv.includes("--require-test-contour")) {
   const runtimeRoot = physical(String(process.env.AGENT_HUB_RUNTIME_ROOT ?? ""));
   const resolvedStatePath = physical(statePath || ".");
   const relativeStatePath = path.relative(runtimeRoot, resolvedStatePath);
-  if (process.env.AGENT_HUB_TEST_CONTOUR !== "1"
-    || process.env.AGENT_HUB_TEST_CONTOUR_PROFILE !== "fake-codex"
+  if (process.env.AGENT_HUB_ISOLATED_ACCEPTANCE !== "1"
     || !statePath
     || !runtimeRoot
     || relativeStatePath.startsWith("..")
     || path.isAbsolute(relativeStatePath)) {
-    throw new Error("Fake Codex is restricted to its owned Test Contour runtime");
+    throw new Error("Fake Codex is restricted to its owned release acceptance runtime");
   }
 }
 if (pidFilePath) writeFileSync(pidFilePath, `${process.pid}\n`, "utf8");
@@ -413,7 +412,7 @@ function startTurn(params) {
   if (prompt.includes("[hold]")) return turn;
   if (prompt.includes("[whole-update-managed]")) {
     const fixtureRoot = path.join(path.resolve(process.env.AGENT_HUB_RUNTIME_ROOT ?? "."), "fixtures");
-    if (!process.argv.includes("--require-test-contour")) throw new Error("Managed update requires isolated Test Contour");
+    if (!process.argv.includes("--require-isolated-acceptance")) throw new Error("Managed update requires isolated release acceptance");
     import("./fake-codex-package-update.mjs").then(({ updateFromManagedTurn }) => updateFromManagedTurn(path.join(fixtureRoot, "managed-update.json")))
       .then(answer => finishTurn(thread, turn, { answer }))
       .catch(error => finishTurn(thread, turn, { status: "failed", answer: error.stack }));
@@ -423,7 +422,7 @@ function startTurn(params) {
     const index = process.argv.indexOf("--whole-release-file");
     const file = index >= 0 ? path.resolve(process.argv[index + 1]) : "";
     const fixtureRoot = path.join(path.resolve(process.env.AGENT_HUB_RUNTIME_ROOT ?? "."), "fixtures") + path.sep;
-    if (!process.argv.includes("--require-test-contour") || !file.startsWith(fixtureRoot))
+    if (!process.argv.includes("--require-isolated-acceptance") || !file.startsWith(fixtureRoot))
       throw new Error("Whole-update work release must belong to the isolated fixture");
     const deadline = Date.now() + 120_000;
     const complete = () => {
@@ -596,6 +595,19 @@ function resumeInterruptedTurns() {
 function handleRequest(message) {
   const { id, method, params = {} } = message;
   state.requestCounts[method] = Number(state.requestCounts[method] ?? 0) + 1;
+  if (state.oldTurnProbe && (params.threadId === state.oldTurnProbe.threadId
+    || state.oldTurnProbe.threadIds?.includes(params.threadId))) {
+    state.oldTurnProbe.requests ??= [];
+    state.oldTurnProbe.requests.push({ method, threadId: params.threadId, includeTurns: params.includeTurns ?? null,
+      turnId: params.turnId ?? null, at: Date.now() });
+    save();
+    if (method === "thread/read" && !existsSync(state.oldTurnProbe.newInputReadyFile ?? "")) {
+      const mode = state.oldTurnProbe.modes?.[params.threadId] ?? state.oldTurnProbe.mode;
+      if (mode === "never") return;
+      return send({ id, error: { message: mode === "error"
+        ? "synthetic old provider read failed" : `thread not loaded: ${params.threadId}` } });
+    }
+  }
   if (method === "model/list") {
     reply(id, { data: params.cursor ? [] : [
       { model: "gpt-6-astra", displayName: "GPT-6 Astra" },
@@ -840,6 +852,13 @@ function handleRequest(message) {
   }
   if (method === "turn/start") {
     try {
+      if (state.oldTurnProbe) {
+        state.oldTurnProbe.newInput = { clientUserMessageId: params.clientUserMessageId,
+          attachmentTypes: (params.input ?? []).filter(item => item.type !== "text").map(item => item.type) };
+        state.oldTurnProbe.newInputs ??= [];
+        state.oldTurnProbe.newInputs.push({ ...state.oldTurnProbe.newInput, threadId: params.threadId });
+        save();
+      }
       const thread = threadById(params.threadId);
       if (thread?.turns.at(-1)?.status === "inProgress"
         && thread.turns.at(-1).prompt.startsWith("[orphan-approval]")) {

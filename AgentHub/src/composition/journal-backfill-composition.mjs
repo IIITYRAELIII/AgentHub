@@ -1,6 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
-import { scanCodexHistoricalRolloutInWorker } from "../providers/codex/codex-historical-backfill.mjs";
+import { scanCodexHistoricalRolloutInWorker, scanPricingUsageInWorker } from "../providers/codex/codex-historical-backfill.mjs";
 import { WORK_LOG_IMAGE_BACKFILL_VERSION } from "../domain/codex-usage-estimate.mjs";
 import {
   findCodexRolloutPath,
@@ -42,11 +42,15 @@ export function createJournalBackfillComposition({
         let rolloutPath = String(threadsById.get(threadId)?.path ?? "").trim();
         if (!rolloutPath) rolloutPath = await findCodexRolloutPath(threadId, turns[0]?.startedAt);
         if (!rolloutPath) continue;
+        const turnIds = turns.map(item => item.turnId);
+        const recoverUsageIds = turns.filter(item => item.recoverUsage).map(item => item.turnId);
         const metadata = await measure("pricing-rollout-scan", { threadId, turnCount: turns.length },
-          () => scanCodexTurnPricingMetadata(rolloutPath, turns.map((item) => item.turnId), { signal }));
+          () => recoverUsageIds.length
+            ? scanPricingUsageInWorker(rolloutPath, threadId, turnIds, recoverUsageIds, { signal })
+            : scanCodexTurnPricingMetadata(rolloutPath, turnIds, { signal }));
         for (const item of turns) {
           const pricing = metadata.get(item.turnId);
-          if (pricing?.model) resolved.push({ ...item, ...pricing });
+          if (pricing?.model || pricing?.exactUsage) resolved.push({ ...item, ...pricing });
         }
       }
       for (const project of projects) {

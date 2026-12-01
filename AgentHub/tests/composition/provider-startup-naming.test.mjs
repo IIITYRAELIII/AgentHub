@@ -17,7 +17,7 @@ function fixture(overrides = {}) {
     agentProviders: { call: async (...args) => calls.push(["create", ...args]) },
     codexProviderTasks: { discoverTasks: async () => [] },
     getProvider: () => "codex",
-    getProjectRoot: () => "D:/contour",
+    getProjectRoot: () => "D:/secondary",
     getThreadId: () => null,
     isCodex: () => true,
     startCodex: async () => calls.push(["start"]),
@@ -42,7 +42,7 @@ for (const stage of ["naming", "resume-timeout", "save"]) {
       selectionStore: { setThread: (...args) => selected.push(args), setTitle() {} },
       sendRpc: async () => {
         if (stage === "resume-timeout") throw new Error("RPC timed out");
-        return { thread: { id: "exact-thread", cwd: "D:/contour" } };
+        return { thread: { id: "exact-thread", cwd: "D:/secondary" } };
       },
       resolveResumedCodexThreadTitle: async () => { if (stage === "naming") throw failure; return "Workspace - S8 1"; },
       saveState: async () => { if (stage === "save") throw new Error("disk failure"); },
@@ -53,11 +53,11 @@ for (const stage of ["naming", "resume-timeout", "save"]) {
   });
 }
 
-test("startup still replaces a definitively missing provider Thread, but never from naming failure", async () => {
+test("startup preserves a definitively missing saved Thread without replacement or provider execution", async () => {
   const { service, calls } = fixture({
     getThreadId: () => "missing-thread",
     sendRpc: async () => { throw new Error("thread not found: missing-thread"); },
   });
-  assert.equal(await service.attachCodexThread(), true);
-  assert.equal(calls.filter(([event]) => event === "create").length, 1);
+  assert.equal(await service.attachCodexThread(), false);
+  assert.equal(calls.filter(([event]) => event === "create").length, 0);
 });

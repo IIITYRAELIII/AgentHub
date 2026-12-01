@@ -35,7 +35,7 @@ UNKNOWN can only reconcile its exact original binding, never an altered approval
 The user's cleanup consent applies only to proven obsolete technical artifacts.
 Every real effect needs an exact independently reviewed preview and the same
 artifact owner's fresh admission. Active generations, current/previous/running
-runtime and source, Contour, original receipts, useful WIP and unknown copies
+runtime and source, original receipts, useful WIP and unknown copies
 remain protected. Counts of bytes in a directory are not retirement evidence.
 
 The installed owner may differ from this Task source. Any operational consumer

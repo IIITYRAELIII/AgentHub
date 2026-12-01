@@ -61,7 +61,7 @@ only when the reader retained a full, otherwise lossless generation.
 
 A terminal read-model row that lost its command aliases is repaired only from
 the existing recovery owner at startup or when its bounded history page opens.
-Page recovery addresses at most 20 exact turns, without extending the startup
+Page recovery addresses at most 30 exact turns, without extending the startup
 window or reading other turns' payloads. The repair uses
 the exact retained terminal payload after every payload `clientUserMessageId`
 is verified against a terminal ledger record with the same
@@ -72,19 +72,37 @@ recovery evidence. Once that complete proof exists, the terminal payload is the
 authoritative complete user projection; independent external occurrences in it
 remain distinct, and stale read-model aliases are replaced rather than guessed.
 
+Terminal user recovery preserves attachments under that same exact command
+binding. An explicit accepted receipt attachment list, including an empty list,
+is authoritative for its own command. Legacy payload root attachments apply only
+to the payload's exact root client identity. Recovery version 2 repairs retained
+version-1 projections when their page opens, persists the attachment descriptors
+with the user message, and keeps completed pages read-only across reopen and
+receipt-cache eviction. Missing or conflicting evidence leaves the old row intact.
+
 The durable command ledger owns acceptance and dispatch state. UI cards,
 in-memory receipts and runtime snapshots are projections.
 
 A scheduled restart does not reserve admission or pause queued/steer delivery.
+An autonomous installation using wait admission protocol 2 leaves provider
+admission open while waiting. The selected runtime checks for idle and commits
+the stopping intent atomically with respect to in-flight admission. Forced
+installation closes admission when it enters the stopping phase.
+Inputs retained during actual stopping keep their original durable queue identity
+and attachments. Completion does not launch new post-turn automation. An
+uncertain current run never becomes proof of idle. See ADR-HUB-464-wait-admission.
 Only the runtime's actual stopping fence retains new commands for the replacement,
 durably and under their original IDs; storage acceptance is not provider start.
 The restart owner checks in-flight admission and active work synchronously before
 closing that fence, so it cannot shut down a newly admitted run (ADR-0127).
+Installer preparation and an installer that has ceased stopping Hub never
+reserve message admission. Wait without protocol 2 refuses before cutover.
+See ADR-HUB-582-installer-admission-recovery.
 
-Snapshot writes project only the command IDs referenced by that snapshot; they
-do not enumerate unrelated active lanes or hot terminal history. Compaction
-point-reads those exact IDs, including terminal tombstones, and leaves unowned
-legacy payloads intact. Recovery reads still enumerate the canonical ledger so
+Snapshot writes project only active command IDs referenced by that snapshot.
+The ledger filters by state before decoding a command payload. Compaction reads
+ownership by exact ID, including terminal tombstones, without decoding the
+payload, and leaves unowned legacy payloads intact. Recovery reads still enumerate the canonical ledger so
 an intake committed after an older snapshot is not lost. Existing state/revision
 CAS, exact occupancy binding and terminal absorption remain unchanged.
 
@@ -201,6 +219,16 @@ quick-send default to queue, as the user reaffirmed on 2026-10-31; a separate
 steer action or saved shortcut chooses current-or-queue delivery. Queue actions
 remain after-turn intake when active and launch normally when idle. Direct
 exact-target service operations retain their original guards.
+
+Release Tools continuation uses the authenticated local Desktop socket to call
+the existing Inter-Stream send owner with an explicit caller capability and
+`mode=steer`. The capability determines the sender. The original request ID
+determines the same `mcp:<request_id>` message across readback, retry and process
+replacement. Ready and installer cutover gate the socket route. A failure in
+an optional integration does not prevent a Ready runtime from receiving the
+report. If the installer names the expected release, the socket checks it
+against that runtime before admission. Ordinary Desktop and browser sends
+keep their existing authorization and queue behavior.
 
 Provider-internal compaction in an existing exact Hub-owned active turn is not
 an idle-launch reservation. Ordinary steer may reach that same turn without

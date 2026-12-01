@@ -34,8 +34,8 @@ function run(mode, input) {
     });
   });
 }
-export async function retireSealedNativeCapture(root, plan, sha256, { allowPartial = false, onProducerClose } = {}) {
-  if (!path.isAbsolute(root) || !path.isAbsolute(plan) || !/^[a-f0-9]{64}$/u.test(sha256) || typeof allowPartial !== "boolean") throw new TypeError("Exact native capture proof required");
+export async function retireSealedNativeCapture(root, plan, sha256, { allowPartial = false, onProducerClose, explicitDisposal = false } = {}) {
+  if (!path.isAbsolute(root) || !path.isAbsolute(plan) || !/^[a-f0-9]{64}$/u.test(sha256) || typeof allowPartial !== "boolean" || typeof explicitDisposal !== "boolean") throw new TypeError("Exact native capture proof required");
   const validate = raw => {
     const result = JSON.parse(raw);
     if (!["complete", "partial"].includes(result.status) || !Number.isSafeInteger(result.files) || result.files < 0 || result.files > 64
@@ -46,7 +46,7 @@ export async function retireSealedNativeCapture(root, plan, sha256, { allowParti
     try {
       const result = await executeScopedCaptureRetirement(source, trustedWindowsPowerShellPath(process.env), {
         SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
-        AGENT_HUB_CAPTURE_SOURCE: source, AGENT_HUB_CAPTURE_INPUT: JSON.stringify({ root, plan, sha256, allowPartial }),
+        AGENT_HUB_CAPTURE_SOURCE: source, AGENT_HUB_CAPTURE_INPUT: JSON.stringify({ root, plan, sha256, allowPartial, explicitDisposal }),
       }, validate, onProducerClose);
       recordTaskOperationTiming("native-retire:native-phases", { ...result.nativeTelemetry, owningBatch: Boolean(onProducerClose) });
       return result;

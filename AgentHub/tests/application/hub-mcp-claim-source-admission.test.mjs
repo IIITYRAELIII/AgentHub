@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { completionPersistenceFailure } from "../helpers/mcp-completion-persistence.fixture.mjs";
 import childProcess, { execFile } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
@@ -12,9 +13,12 @@ import { createPersistenceMutationCapabilities } from "../../src/composition/per
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { readPublicationState, writePublicationState } from "../../src/infrastructure/persistence/publication-state.mjs";
+import { publicationLockOwned, withPublicationLock } from "../../src/infrastructure/process/publication-lock.mjs";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 
 const execute = promisify(execFile);
-async function fixture(t) {
+async function fixture(t, { readPublication = async () => null } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "claim-source-"));
   const repo = path.join(root, "repo"), invalid = path.join(root, "installed-runtime");
   const dataDir = path.join(root, "data"), databaseFile = path.join(root, "hub.sqlite"), opened = [];
@@ -41,7 +45,7 @@ async function fixture(t) {
   const manager = await current.catalog.createStream({ workspaceId: workspace.id, name: "RM", settings: { releaseManager: true } });
   for (const s of [caller, manager]) await current.catalog.bindThread({ streamId: s.id, provider: "codex", threadId: s.id, projectRoot: repo });
   const task = await current.tasks.create({ text: "Preserved dirty source", bucket: "workspace", workspaceId: workspace.id });
-  const taskGit = new TaskGitWorkspaceService({ dataDir, recordTiming: () => {},
+  const taskGit = new TaskGitWorkspaceService({ dataDir, readPublication, recordTiming: () => {},
     prepareDependencies: () => assert.fail("Fixture has no lockfile and must not run dependency preparation") });
   const service = (stores = current) => {
     const hub = new HubMcpService({ workspaceCatalog: stores.catalog, taskBoard: stores.tasks, taskGitWorkspaces: taskGit,
@@ -73,6 +77,102 @@ async function fixture(t) {
   return { ...current, hub, service, open, args, taskGit, task, caller, workspace, repo, invalid, managed, dirty, git, route, unchanged, reconcile };
 }
 
+test("a stale local main refuses a new Task base without changing existing claims", async t => {
+  let publication = null;
+  const f = await fixture(t, { readPublication: async () => publication });
+  const localMain = await f.git(f.repo, "rev-parse", "main");
+  await f.git(f.repo, "switch", "-c", "published");
+  await f.git(f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "--allow-empty", "-m", "publication");
+  const published = await f.git(f.repo, "rev-parse", "HEAD");
+  await f.git(f.repo, "switch", "main");
+  publication = { generation: "fixture", repositories: [{ root: f.repo, revision: published }] };
+
+  const existing = await f.hub.call("hub_task_claim", { ...f.args, request_id: "existing-base" });
+  assert.equal(existing.gitWorkspace.baseCommit, localMain);
+  assert.deepEqual(await readFile(path.join(f.managed, "theme.css")), f.dirty);
+
+  const created = await f.tasks.create({ text: "New base", bucket: "workspace", workspaceId: f.workspace.id });
+  const task = f.tasks.task(created.id);
+  const input = { ...f.args, task_id: task.id, request_id: "stale-main-original" };
+  const refs = await f.git(f.repo, "show-ref");
+  const worktrees = await f.git(f.repo, "worktree", "list", "--porcelain");
+  const assertStale = () => assert.rejects(f.hub.call("hub_task_claim", input), {
+    code: "TASK_CLAIM_SOURCE_ADMISSION_FAILED", message: /Synchronize local main/,
+  });
+  await assertStale();
+  const refusal = f.catalog.mcpOperation(input.request_id);
+  assert.equal(refusal.status, "failed");
+  assert.equal(refusal.result.outcome, "NO_EFFECT");
+  assert.equal(refusal.result.evidence.sourceAdmission.reason, "main-behind-publication");
+  assert.deepEqual(f.tasks.task(task.id), task);
+  assert.equal(await f.git(f.repo, "show-ref"), refs);
+  assert.equal(await f.git(f.repo, "worktree", "list", "--porcelain"), worktrees);
+
+  await f.git(f.repo, "merge", "--ff-only", published);
+  await assertStale();
+  assert.deepEqual(f.catalog.mcpOperation(input.request_id), refusal);
+  const claimed = await f.hub.call("hub_task_claim", { ...input, request_id: "fresh-main-claim" });
+  assert.equal(claimed.gitWorkspace.baseCommit, published);
+});
+
+test("publication cannot advance between the freshness read and new Task base pin", async t => {
+  const stateRoot = await mkdtemp(path.join(os.tmpdir(), "claim-publication-"));
+  const priorAppData = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = stateRoot;
+  t.after(async () => {
+    if (priorAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = priorAppData;
+    await rm(stateRoot, { recursive: true, force: true });
+  });
+
+  const { promise: reading, resolve: markReading } = Promise.withResolvers();
+  const { promise: pinnedMayProceed, resolve: releaseRead } = Promise.withResolvers();
+  let pause = false;
+  const f = await fixture(t, { readPublication: async () => {
+    const state = await readPublicationState();
+    if (pause) {
+      pause = false;
+      markReading({ state, lockOwned: publicationLockOwned() });
+      await pinnedMayProceed;
+    }
+    return state;
+  } });
+  const main = await f.git(f.repo, "rev-parse", "main");
+  await f.git(f.repo, "switch", "-c", "published");
+  await f.git(f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "--allow-empty", "-m", "publication");
+  const published = await f.git(f.repo, "rev-parse", "HEAD");
+  await f.git(f.repo, "switch", "main");
+  await writePublicationState({ repositories: [{ root: f.repo, revision: main }] });
+
+  const create = async text => f.tasks.create({ text, bucket: "workspace", workspaceId: f.workspace.id });
+  const task = await create("Claim concurrent with publication");
+  pause = true;
+  const claim = f.hub.call("hub_task_claim", { ...f.args, task_id: task.id, request_id: "claim-during-publication" });
+  const observed = await Promise.race([reading, claim.then(() => assert.fail("claim did not read publication"))]);
+  const writer = withPublicationLock(async () => {
+    const baseRef = `refs/agent-hub/task-bases/${task.id}/${taskRepositoryKey(f.repo)}`;
+    assert.equal(await f.git(f.repo, "rev-parse", baseRef), main);
+    await writePublicationState({ repositories: [{ root: f.repo, revision: published }] });
+  });
+  try {
+    assert.equal(observed.lockOwned, true);
+    assert.equal(observed.state.repositories[0].revision, main);
+    assert.equal(await readPublicationState().then(state => state.repositories[0].revision), main);
+  } finally {
+    releaseRead();
+    await Promise.all([claim, writer]);
+  }
+  assert.equal((await claim).gitWorkspace.baseCommit, main);
+  assert.equal(await readPublicationState().then(state => state.repositories[0].revision), published);
+
+  const later = await create("Claim after publication");
+  const input = { ...f.args, task_id: later.id, request_id: "claim-after-publication" };
+  await assert.rejects(f.hub.call("hub_task_claim", input), /Synchronize local main/);
+  assert.equal(f.catalog.mcpOperation(input.request_id).result.outcome, "NO_EFFECT");
+});
+
 test("invalid claim source seals a terminal refusal and a fresh corrected admission preserves dirty managed bytes", async t => {
   const f = await fixture(t); await f.route(f.invalid);
   const input = { ...f.args, request_id: "invalid-original" };
@@ -94,11 +194,15 @@ test("invalid claim source seals a terminal refusal and a fresh corrected admiss
 
 test("source refusal seal survives terminal-write loss and reopens with its original invalid locator", async t => {
   const f = await fixture(t); await f.route(f.invalid);
-  f.rawCatalog.failMcpOperation = () => { throw Error("lost terminal reply"); };
+  const terminalFailure = new Error("lost terminal reply");
+  f.rawCatalog.failMcpOperation = () => { throw terminalFailure; };
   const input = { ...f.args, request_id: "lost-source-original" };
-  await assert.rejects(f.hub.call("hub_task_claim", input), /lost terminal reply/);
+  await assert.rejects(f.hub.call("hub_task_claim", input),
+    completionPersistenceFailure("TASK_CLAIM_SOURCE_ADMISSION_FAILED", terminalFailure));
   const original = f.catalog.mcpOperation(input.request_id);
-  assert.equal(original.status, "unknown"); assert.equal(original.result.evidence.kind, "task-claim-source-admission-v1");
+  assert.equal(original.status, "pending"); assert.equal(original.result.evidence.kind, "task-claim-source-admission-v1");
+  assert.equal(original.taskExecution.completionFailure.originalError.code, "TASK_CLAIM_SOURCE_ADMISSION_FAILED");
+  assert.equal(original.taskExecution.completionFailure.persistenceError.message, terminalFailure.message);
   await f.route(f.repo); const reopened = await f.open(), hub = f.service(reopened);
   await assert.rejects(f.reconcile(hub, "wrong-locator", input.request_id, f.repo), /locator/);
   const result = await f.reconcile(hub, "exact-source-reconcile", input.request_id);

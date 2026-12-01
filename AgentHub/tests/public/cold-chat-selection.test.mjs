@@ -7,6 +7,107 @@ import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructur
 import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("a cold Stream opens its shell while selection and history responses are held", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const released = Promise.withResolvers();
+  const dispatched = Promise.withResolvers();
+  const requests = new Map();
+  const historyRequests = [];
+  const traceEvents = [];
+  try {
+    page.on("request", request => {
+      if (request.url().endsWith("/api/command-trace/client-events")) traceEvents.push(...request.postDataJSON().events);
+    });
+    const assetOverrides = process.env.AGENT_HUB_TEST_CLIENT_ASSET
+      ? { "hub-client.js": await readFile(process.env.AGENT_HUB_TEST_CLIENT_ASSET, "utf8") } : {};
+    const errors = await openFixture(page, { surface: "web", assetOverrides });
+    await page.route(url => url.pathname === "/api/control", async route => {
+      const { action, params, clientHttpRequestId } = route.request().postDataJSON();
+      if (params.streamId !== "stream-b" || !["select-task", "task-history"].includes(action)) return route.fallback();
+      if (action === "task-history") historyRequests.push(params);
+      if (!requests.has(action)) requests.set(action, {
+        traceId: params.clientTraceId, clientHttpRequestId, url: route.request().url(),
+      });
+      if (requests.size === 2) dispatched.resolve();
+      await released.promise;
+      await route.fulfill({
+        headers: { "Server-Timing": `hub-${action === "select-task" ? "control" : "history"};desc="${clientHttpRequestId}"` },
+        json: { ok: true, result: action === "select-task" ? { snapshotDeferred: true } : {
+        provider: "codex", streamId: "stream-b", threadId: "thread-b",
+        start: 0, end: 1, total: 1, nextBefore: null, version: "late-b",
+        items: [{ id: "late-final-b", status: "completed", prompt: "Late B question", answer: "Late B answer" }],
+      } } }).catch(() => {});
+    });
+    await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+    await dispatched.promise;
+    const pane = page.locator("[data-chat-pane]");
+    await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-b",
+      null, { timeout: 2000 });
+    assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-b");
+    assert.equal(new URL(page.url()).hash, "#/chat/stream/stream-b");
+    assert.equal(await page.locator("[data-history-loader][data-loading]:visible").count(), 1);
+    assert.equal(await pane.getByText("Late B answer").count(), 0);
+    const selection = requests.get("select-task");
+    assert.ok(selection.traceId);
+    assert.equal(selection.traceId, requests.get("task-history").traceId);
+    assert.ok(selection.clientHttpRequestId);
+    assert.equal(new URL(selection.url).searchParams.get("controlTrace"), selection.clientHttpRequestId);
+    const refreshWhileCold = async (version, completed = false) => {
+      const snapshotReply = page.waitForResponse(response => new URL(response.url()).pathname === "/api/snapshot",
+        { timeout: 7000 });
+      await page.evaluate(({ version, completed }) => {
+        const fixture = window.__agentHubFixture;
+        const tasks = completed ? fixture.snapshot.tasks.map(task => task.streamId === "stream-b"
+          ? { ...task, lastAnswerTurnId: "late-final-b", lastAnswerAt: "2026-11-29T20:00:00.000Z" }
+          : task) : fixture.snapshot.tasks;
+        fixture.snapshot = { ...fixture.snapshot, version, tasks };
+        window.emit("connection:retry", {});
+      }, { version, completed });
+      assert.equal((await (await snapshotReply).json()).version, version);
+    };
+    await refreshWhileCold("snapshot-during-cold-selection");
+    await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const trace = window.AgentHubCommandTrace;
+      while (trace.diagnostics().pending || trace.diagnostics().flushing) {
+        await trace.flush();
+        if (trace.diagnostics().failedBatches) throw new Error("fixture trace reporter failed");
+        if (trace.diagnostics().flushing) await new Promise(requestAnimationFrame);
+      }
+    });
+    assert.ok(traceEvents.some(event => event.commandId === selection.traceId
+      && event.metadata?.action === "stream-shell-paint" && event.outcome === "succeeded"));
+    assert.equal(historyRequests.length, 1, "the unchanged snapshot must not dispatch a second cold page");
+    const notificationRead = page.waitForRequest(request => {
+      if (new URL(request.url()).pathname !== "/api/control") return false;
+      const body = request.postDataJSON();
+      return body?.action === "task-history" && body.params?.streamId === "stream-b"
+        && body.params.coldHistory !== true;
+    }, { timeout: 7000 });
+    await refreshWhileCold("answer-completed-during-cold-selection", true);
+    await notificationRead;
+    const abortedHistory = page.waitForEvent("requestfailed", {
+      predicate: request => request.url().includes("/api/control")
+        && request.postDataJSON()?.action === "task-history"
+        && request.postDataJSON()?.params.streamId === "stream-b"
+        && request.postDataJSON()?.params.coldHistory === true,
+      timeout: 3000,
+    });
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-a");
+    await abortedHistory;
+    released.resolve();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-a");
+    assert.equal(await pane.getByText("Late B answer").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    released.resolve();
+    await browser.close();
+  }
+});
+
 for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary", true]]) {
   test(`cold ${shape} ${mobile ? "mobile" : "desktop"} chat displays its full exchange and confirms read before selection reply`,
     { timeout: 30000 }, async () => {
@@ -38,12 +139,19 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
         const initial = await service.snapshot();
         page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 }
           : { width: 1440, height: 1000 } });
+        const traceBatches = [];
+        page.on("request", request => {
+          if (request.url().endsWith("/api/command-trace/client-events")) traceBatches.push(request.postDataJSON());
+        });
         page.setDefaultTimeout(5000);
         const assetOverrides = process.env.AGENT_HUB_TEST_CLIENT_ASSET
           ? { "hub-client.js": await readFile(process.env.AGENT_HUB_TEST_CLIENT_ASSET, "utf8") } : {};
         const errors = await openFixture(page, { fixtureSnapshot: initial, surface: "web", assetOverrides });
         stage = "open";
-        if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+        if (mobile) {
+          await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+          await page.locator("[data-mobile-stream-switch]").click();
+        }
         const performanceSession = await page.context().newCDPSession(page);
         await performanceSession.send("Performance.enable");
         const count = shape === "heavy" ? 20 : 2;
@@ -62,11 +170,12 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
         const reply = (route, result) => route.fulfill({ status: 200, contentType: "application/json",
           body: JSON.stringify({ ok: true, result }) });
         let historyRequests = 0;
-        await page.route("**/api/control", async route => {
+        await page.route(url => url.pathname === "/api/control", async route => {
           const { action, params } = route.request().postDataJSON();
           if (action === "select-task" && params?.streamId === "stream-a") return reply(route, initial);
           if (params?.streamId !== "stream-b") return route.fallback();
-          measurements.requests.push({ action, bytes: route.request().postDataBuffer().length });
+          measurements.requests.push({ action, bytes: route.request().postDataBuffer().length,
+            clientTraceId: params.clientTraceId ?? null, observedAtMs: performance.now() });
           if (action === "select-task" || action === "open-task") {
             await selection;
             measurements.selectionReleased = true;
@@ -117,9 +226,50 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
         assert.ok(finalText.includes("Full final beginning") && finalText.includes("Full final ending"));
         measurements.fullExchangeMs = performance.now() - started;
         stage = "read-clear";
+        assert.equal(measurements.read, null);
+        await page.locator('[data-chat-answer-list] [data-ready-turn="final-b"]').click();
         await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute("data-answer-ready"));
         measurements.clearMs = performance.now() - started;
+        await page.evaluate(async () => {
+          const trace = window.AgentHubCommandTrace;
+          while (trace.diagnostics().pending || trace.diagnostics().flushing) {
+            await trace.flush();
+            if (trace.diagnostics().failedBatches) throw new Error("fixture trace reporter failed");
+            if (trace.diagnostics().flushing) await new Promise(requestAnimationFrame);
+          }
+        });
+        const selectionRequest = measurements.requests.find(value => value.action === "select-task");
+        const historyRequest = measurements.requests.find(value => value.action === "task-history");
+        assert.ok(selectionRequest?.clientTraceId);
+        assert.equal(historyRequest.clientTraceId, selectionRequest.clientTraceId,
+          "independent history and ordered selection retain one navigation trace identity");
+        const joined = traceBatches.flatMap(batch => batch.events).filter(event => event.commandId === selectionRequest.clientTraceId);
+        const applied = joined.find(event => event.metadata?.action === "history-page-apply" && event.outcome === "succeeded");
+        assert.ok(applied, "the original navigation identity joins actual history application work");
+        assert.ok(applied.monotonicDurationMs >= 0);
+        const paint = joined.find(event => event.commandId === selectionRequest.clientTraceId
+          && event.metadata?.action === "history-page-paint" && event.outcome === "succeeded");
+        assert.ok(paint, `the exact navigation trace must join a confirmed visible page paint: ${JSON.stringify({
+          commandId: selectionRequest.clientTraceId,
+          paints: traceBatches.flatMap(batch => batch.events).filter(event => event.metadata?.action === "history-page-paint")
+            .map(event => ({ commandId: event.commandId, outcome: event.outcome, metadata: event.metadata })),
+          reporter: await page.evaluate(() => window.AgentHubCommandTrace.diagnostics()),
+        })}`);
+        assert.ok(paint.observedAtMs >= applied.observedAtMs);
+        assert.ok(joined.some(event => event.metadata?.action === "task-history" && event.outcome === "succeeded"));
+        assert.ok(joined.some(event => event.metadata?.action === "select-task" && event.outcome === "started"));
+        assert.equal(joined.some(event => event.metadata?.action === "select-task" && event.outcome === "succeeded"), false);
+        measurements.traceJoin = { commandId: selectionRequest.clientTraceId, paintMs: paint.monotonicDurationMs,
+          applyWorkMs: applied.monotonicDurationMs,
+          stages: joined.map(event => ({ stage: event.stage, action: event.metadata?.action, outcome: event.outcome,
+            observedAtMs: event.observedAtMs ?? event.timing?.clientAckAtMs, startedAtMs: event.metadata?.startedAtMs,
+            durationMs: event.monotonicDurationMs })),
+          snapshotApplication: "Cold history is applied with skipSnapshot; the independent selection reply remains held.",
+          loadedAssetMarker: paint.metadata.clientAssetRevision, paintedStream: paint.metadata.streamId,
+          selectionReplyStillHeld: !measurements.selectionReleased,
+          qualification: "Actual loaded fixture client/DOM; selection transport is deliberately held. Not production queue/SQLite latency." };
         measurements.historyResponseBytes = Buffer.byteLength(JSON.stringify(history));
+        measurements.driverTimingQualification = "fullExchangeMs/clearMs include Playwright driver waits; traceJoin uses the executing browser clock. Spans overlap and are not additive.";
         const afterUsage = process.resourceUsage();
         const afterMetrics = await performanceSession.send("Performance.getMetrics");
         const metric = (value, name) => value.metrics.find(item => item.name === name)?.value ?? null;
@@ -160,7 +310,7 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
           await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
           await page.waitForFunction(() => document.querySelector('[data-chat-pane]')?.dataset.streamChatTaskId === "stream-a");
           const replyReceived = page.waitForResponse(response => {
-            if (!response.url().endsWith("/api/control")) return false;
+            if (new URL(response.url()).pathname !== "/api/control") return false;
             const body = response.request().postDataJSON();
             return body.action === "select-task" && body.params.streamId === "stream-b";
           });

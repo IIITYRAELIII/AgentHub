@@ -123,6 +123,23 @@ test("CodexRunFinalizer adopts audited start data and completes one durable deli
   assert.equal(terminalIntent.message, "Final\n\nUsage");
 });
 
+test("CodexRunFinalizer measures terminal admission release on the original command", async () => {
+  const state = fixture();
+  const value = { ...run(), clientUserMessageId: "original-command" };
+  const stages = [];
+  state.finalizer.commandTrace = {
+    measureBestEffort: (input, operation) => {
+      stages.push([input.commandId, input.stage, state.events.at(-1)[0]]);
+      return operation();
+    },
+  };
+  assert.equal(await state.finalizer.finalize(value, { answer: "Final" }), "sent");
+  assert.deepEqual(stages, [
+    ["original-command", "terminal-prepare-admission-release", "commit"],
+    ["original-command", "terminal-admission-release", "terminal"],
+  ]);
+});
+
 test("CodexRunFinalizer prices the live summary at the durable completion time", async () => {
   let formattedTracker = null;
   const state = fixture({

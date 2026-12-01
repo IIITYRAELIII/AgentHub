@@ -13,6 +13,8 @@ import { updateServerConfiguration } from "./server-configuration.mjs";
 
 export class ServerControlController {
   #pendingConfiguration = {};
+  #settings = {};
+  #settingsReads = new Map();
 
   constructor({
     config,
@@ -34,6 +36,7 @@ export class ServerControlController {
     persistConfiguration = updateServerConfiguration,
     createPageSnapshot = serverPageSnapshot,
     providerLogin = null,
+    githubAccount = null,
   } = {}) {
     if (!config) throw new TypeError("config is required");
     if (typeof desktopSnapshot !== "function") throw new TypeError("desktopSnapshot is required");
@@ -59,9 +62,43 @@ export class ServerControlController {
     this.persistConfiguration = persistConfiguration;
     this.createPageSnapshot = createPageSnapshot;
     this.providerLogin = providerLogin;
+    this.githubAccount = githubAccount;
   }
 
   async snapshot({ activeCount = this.activeCount(), restart = null } = {}) {
+    await this.refreshSnapshotSettings();
+    return this.projectSnapshot({ activeCount, restart });
+  }
+
+  refreshSnapshotSettings(observe) {
+    return Promise.all([
+      this.#refreshSetting("autostart", () => this.readAutostart({ shortcutPath: this.shortcutPath }), observe),
+      this.#refreshSetting("githubAccount", () => this.githubAccount?.snapshot(), observe),
+    ]);
+  }
+
+  #refreshSetting(key, read, observe) {
+    const existing = this.#settingsReads.get(key);
+    if (existing) return existing;
+    const previous = this.#settings[key];
+    const started = performance.now();
+    const loop = performance.eventLoopUtilization();
+    const report = outcome => {
+      if (!observe) return;
+      const { active, idle } = performance.eventLoopUtilization(loop);
+      observe(key, outcome, performance.now() - started, { loopActiveMs: active, loopIdleMs: idle });
+    };
+    const pending = Promise.resolve().then(read).then(value => {
+      if (this.#settings[key] === previous && value) this.#settings[key] = value;
+      report("succeeded");
+    }, () => report("failed")).finally(() => {
+      this.#settingsReads.delete(key);
+    });
+    this.#settingsReads.set(key, pending);
+    return pending;
+  }
+
+  projectSnapshot({ activeCount = this.activeCount(), restart = null } = {}) {
     return this.createPageSnapshot({
       config: this.config,
       pendingConfiguration: this.#pendingConfiguration,
@@ -71,14 +108,43 @@ export class ServerControlController {
       releaseId: this.releaseId,
       activeCount,
       restart: restart ?? this.restartState(),
-      autostart: await this.readAutostart({ shortcutPath: this.shortcutPath }),
+      autostart: this.#settings.autostart,
       accounts: this.providerLogin?.snapshot() ?? [],
+      githubAccount: this.#settings.githubAccount,
     });
   }
 
   #requireProviderLogin() {
     if (!this.providerLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
     return this.providerLogin;
+  }
+
+  async connectGitHub(params) {
+    if (!this.githubAccount) throw new Error("Подключение GitHub недоступно");
+    const result = await this.githubAccount.startLogin();
+    this.#settings.githubAccount = result.githubAccount;
+    return { accepted: true, ...result };
+  }
+
+  async pollGitHubLogin(params) {
+    if (!this.githubAccount) throw new Error("Подключение GitHub недоступно");
+    const result = await this.githubAccount.pollLogin(params?.attemptId);
+    this.#settings.githubAccount = result.githubAccount;
+    return { accepted: true, ...result };
+  }
+
+  async cancelGitHubLogin(params) {
+    if (!this.githubAccount) throw new Error("Подключение GitHub недоступно");
+    const result = await this.githubAccount.cancelLogin(params?.attemptId);
+    this.#settings.githubAccount = result.githubAccount;
+    return { accepted: true, ...result };
+  }
+
+  async disconnectGitHub() {
+    if (!this.githubAccount) throw new Error("Подключение GitHub недоступно");
+    const githubAccount = await this.githubAccount.disconnect();
+    this.#settings.githubAccount = githubAccount;
+    return { accepted: true, githubAccount };
   }
 
   /** Starts the official provider sign-in; the page opens the returned link. */
@@ -136,6 +202,7 @@ export class ServerControlController {
       shortcutPath: this.shortcutPath,
       installAutostart: () => this.installAutostart(),
     });
+    this.#settings.autostart = autostart;
     return {
       accepted: true,
       message: autostart.enabled ? "Автозапуск Agent Hub включён" : "Автозапуск Agent Hub выключен",

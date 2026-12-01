@@ -108,7 +108,9 @@ function fixture({
           events.push(["push", snapshot]);
           if (failPush) throw new Error("offline");
           if (delayPush) return delayedPush;
-          return pushResult ?? { ok: true, added: localEvents.length, updated: 0, rejected: 0 };
+          return typeof pushResult === "function"
+            ? pushResult(snapshot)
+            : pushResult ?? { ok: true, added: localEvents.length, updated: 0, rejected: 0 };
         },
         pull: async (options) => {
           events.push(["pull", options]);
@@ -474,6 +476,56 @@ test("UsageSyncAutoService does not advance pull cursor after failed repair conv
   assert.deepEqual(state.events.find(([name]) => name === "remember-pull")?.[2], {
     serverRevision: null,
   });
+});
+
+test("a known missing push route is rechecked before reading pending history", async () => {
+  const spans = [];
+  const trace = new CommandTraceService({ store: { appendBestEffort: row => { spans.push(row); return true; } } });
+  const history = [{ id: "earlier-fact", observedAt: "2026-08-10T04:00:00.000Z" }];
+  const unavailable = Object.assign(new Error("fixture route"), { status: 404 });
+  let recovered = false;
+  let acceptProbe = false;
+  let stateReads = 0;
+  const state = fixture({
+    trace, lastUsageHistoryResendVersion: 0, lastUsagePushJournalRevision: 4,
+    localEvents: history, remoteEvents: [],
+    pushResult(payload) {
+      if (!recovered) throw unavailable;
+      if (!payload.events.length && !acceptProbe) return { ok: false };
+      return { ok: true, usageFactSchemaVersion: 2, added: payload.events.length, rejected: 0 };
+    },
+  });
+  const readState = state.service.workLogUsageStore.usageSyncState;
+  state.service.workLogUsageStore.usageSyncState = () => {
+    stateReads++;
+    return readState();
+  };
+  const rows = name => state.events.filter(([entry]) => entry === name);
+
+  await assert.rejects(state.service.sync(), error => error === unavailable);
+  await assert.rejects(state.service.sync(), error => error === unavailable);
+  assert.equal(rows("snapshot").length, 1);
+  assert.equal(stateReads, 1);
+  assert.equal(rows("remember-push").length, 0);
+  assert.deepEqual(rows("push").map(([, payload]) => payload.events), [history, []]);
+  const failedProbe = spans.find(row => row.stage === "usage-sync-push-route" && row.outcome === "failed");
+  assert.equal(failedProbe.metadata.httpStatus, 404);
+  assert.ok(spans.some(row => row.commandId === failedProbe.commandId && row.stage === "usage-sync-total"));
+
+  recovered = true;
+  await assert.rejects(state.service.sync(), /did not acknowledge the empty request/u);
+  assert.equal(rows("snapshot").length, 1);
+  assert.equal(rows("remember-push").length, 0);
+  acceptProbe = true;
+
+  const result = await state.service.sync();
+  assert.equal(result.exportedEvents, 1);
+  assert.equal(result.usageHistoryResendVersion, 1);
+  assert.equal(rows("snapshot").length, 2);
+  assert.deepEqual(rows("snapshot").map(([, options]) => options.afterJournalRevision), [0, 0]);
+  assert.deepEqual(rows("push").map(([, payload]) => payload.events), [history, [], [], [], history]);
+  assert.equal(rows("remember-push").length, 1);
+  assert.equal(rows("remember-push")[0][2].usageHistoryResendVersion, 1);
 });
 
 test("UsageSyncAutoService resends full history once for USG-001 migration", async () => {

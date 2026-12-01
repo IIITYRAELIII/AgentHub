@@ -8,11 +8,31 @@ import { NativeCaptureRetirement, nativeCaptureCandidate } from "./native-captur
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const absent = error => { if (error?.code === "ENOENT") return null; throw error; };
 const retained = reason => ({ status: "retained", reason });
+const ambientHistory = () => ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE",
+  "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_COMMON_DIR", "GIT_DIR", "GIT_WORK_TREE",
+  "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].some(key => process.env[key]);
 
 async function plain(target, directory = true) {
   const info = await lstat(target, { bigint: true });
   if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) throw new Error("transport-plain-path-required");
   return info;
+}
+
+// Reachability through Git does not prove that its object files are stored
+// locally. Inspect directory metadata only, without opening pack or loose data.
+async function assertPlainObjectStorage(gitDir) {
+  const pending = [path.join(gitDir, "objects")];
+  while (pending.length) {
+    const directory = pending.pop();
+    await plain(directory);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        pending.push(path.join(directory, entry.name));
+      } else if (!entry.isFile() || entry.isSymbolicLink()) {
+        throw new Error("orphan-transport-object-storage-redirected");
+      }
+    }
+  }
 }
 
 async function stateAt(root) {
@@ -71,7 +91,7 @@ export class NativeMergeTransportRetention {
     return { items: items.slice(0, limit), done: items.length <= limit };
   }
 
-  async #owned(candidate, action) {
+  async #owned(candidate, action, { requireBundle = false } = {}) {
     if (!/^[a-f0-9]{24}$/u.test(candidate?.id)) return retained("unknown-capture");
     await plain(this.root);
     const root = path.join(this.root, candidate.id);
@@ -90,6 +110,16 @@ export class NativeMergeTransportRetention {
       const task = this.taskBoard.task(identity.taskId);
       if (task?.workflowStatus !== "done" || task.status !== "done" || !task.completedAt
           || !task.gitReferences?.length) return retained("task-not-completed");
+      const state = current.state;
+      if (state.next !== 1 || state.merges?.length !== 1 || state.conflict || state.merging
+          || state.merges[0].taskId !== identity.taskId || state.merges[0].resultCommit !== identity.resultCommit) {
+        return retained("merge-incomplete");
+      }
+      const repository = path.join(root, "repository");
+      if (requireBundle && !await lstat(path.join(root, "source.bundle")).catch(absent)) return retained("transport-absent");
+      if (!await lstat(repository).catch(absent)) {
+        return this.#orphan({ root, repository, state, stateHash: current.hash, task, lease }, action);
+      }
       const publication = await this.taskGitWorkspaces.cleanupPreview(identity.taskId, {
         gitReferences: task.gitReferences, squashAbsorbedBy: task.squashAbsorbedBy,
       });
@@ -97,12 +127,6 @@ export class NativeMergeTransportRetention {
           || !publication.gitReferences.length || publication.gitReferences.some(r => !r.publishedRevision || !r.publicationGeneration)) {
         return retained("publication-or-work-pinned");
       }
-      const state = current.state;
-      if (state.next !== 1 || state.merges?.length !== 1 || state.conflict || state.merging
-          || state.merges[0].taskId !== identity.taskId || state.merges[0].resultCommit !== identity.resultCommit) {
-        return retained("merge-incomplete");
-      }
-      const repository = path.join(root, "repository");
       await plain(repository); await plain(path.join(repository, ".git"));
       await plain(path.join(repository, ".git", "objects"));
       await plain(path.join(repository, ".git", "objects", "info"));
@@ -129,13 +153,48 @@ export class NativeMergeTransportRetention {
     }, { timeoutMs: 250 });
   }
 
+  async #orphan({ root, repository, state, stateHash, task, lease }, action) {
+    const inputs = [state.identity.before, state.identity.resultCommit, state.head];
+    if (this.platform !== "win32") return retained("sealed-delete-unavailable");
+    if (state.provisioningObjects || state.merges[0].commit !== state.head
+        || inputs.some(commit => !/^[a-f0-9]{40}$/u.test(commit ?? "")) || ambientHistory()) {
+      return retained("orphan-transport-capture-unproven");
+    }
+    const bundle = path.join(root, "source.bundle");
+    const file = await bundleAt(bundle);
+    return this.taskGitWorkspaces.withOrphanNativeTransportSource({ task, root, state, lease }, async source => {
+      const { git, authority } = source;
+      const assertCurrent = async () => {
+        await source.assertCurrent();
+        if (ambientHistory() || this.isStopping() || this.taskBoard.task(task.id)?.revision !== task.revision
+            || (await stateAt(root)).hash !== stateHash || await lstat(repository).catch(absent)) {
+          throw new Error("orphan-transport-custody-changed");
+        }
+        await assertPlainObjectStorage(authority.gitDir);
+        for (const relative of ["objects/info/alternates", "objects/info/http-alternates", "info/grafts", "shallow"]) {
+          if (await lstat(path.join(authority.gitDir, relative)).catch(absent)) throw new Error("orphan-transport-history-borrowed");
+        }
+        if (/^(extensions\.partialclone|remote\..*\.promisor)=/imu.test(await git(["config", "--local", "--list"]))) {
+          throw new Error("orphan-transport-history-borrowed");
+        }
+      };
+      await assertCurrent();
+      const commitRoots = [authority.publishedRevision, authority.dev].filter(Boolean);
+      return action({ root, bundle, file, stateHash, taskRevision: task.revision,
+        orphan: authority, commitRoots, captureInputs: inputs, git, lease: source.lease, assertCurrent });
+    });
+  }
+
   async #preview(owned) {
     if (!owned.file) return retained("transport-absent");
     if (this.platform !== "win32") return retained("sealed-delete-unavailable");
     const heads = String(await owned.git(["bundle", "list-heads", owned.bundle])).split(/\r?\n/u).filter(Boolean);
     const headBinding = bindBundleHeads(heads);
     if (!headBinding) return retained("bundle-head-budget");
-    if (headBinding.headsProof && !await this.#wideAnchored(owned, heads)) return retained("bundle-roots-unanchored");
+    if (owned.orphan && !await bundleHeadsAnchored(owned.git, heads, {
+      commitRoots: owned.commitRoots, additionalCommits: owned.captureInputs,
+    })) return retained("bundle-roots-unanchored");
+    if (!owned.orphan && headBinding.headsProof && !await this.#wideAnchored(owned, heads)) return retained("bundle-roots-unanchored");
     await owned.git(["bundle", "verify", owned.bundle]);
     const input = `${heads.map(h => h.split(" ")[0]).join("\n")}\n`;
     const objects = String(await owned.git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], { input })).split(/\r?\n/u);
@@ -149,12 +208,13 @@ export class NativeMergeTransportRetention {
     const checked = await bundleAt(owned.bundle);
     if (JSON.stringify(checked) !== JSON.stringify(owned.file)) return retained("transport-changed");
     return { status: "eligible", binding: { file: checked, stateHash: owned.stateHash,
-      taskRevision: owned.taskRevision, publication: owned.publication, ...headBinding } };
+      taskRevision: owned.taskRevision, ...(owned.orphan ? { orphan: owned.orphan } : { publication: owned.publication }),
+      ...headBinding } };
   }
 
   async preview({ candidate }) {
     if (candidate?.kind === "native-capture-retirement-v1") return this.captureRetirement.preview({ candidate });
-    try { return await this.#owned(candidate, owned => this.#preview(owned)); }
+    try { return await this.#owned(candidate, owned => this.#preview(owned), { requireBundle: true }); }
     catch { return retained("owner-verification-unavailable"); }
   }
 
@@ -175,21 +235,27 @@ export class NativeMergeTransportRetention {
       const current = await this.#preview(owned);
       if (current.status !== "eligible") return current;
       if (JSON.stringify(current.binding) !== JSON.stringify(binding)) return retained("preview-changed");
+      if (binding.orphan && !await bundleHeadsAnchored(owned.git, readBundleHeads(binding), {
+        commitRoots: owned.commitRoots, additionalCommits: owned.captureInputs,
+      })) return retained("bundle-roots-unanchored");
       await owned.assertCurrent();
-      if (binding.headsProof && !await this.#wideAnchored(owned, readBundleHeads(binding))) return retained("bundle-roots-unanchored");
+      if (!binding.orphan && binding.headsProof && !await this.#wideAnchored(owned, readBundleHeads(binding))) return retained("bundle-roots-unanchored");
       const before = await freeBytes(this.root);
       await this.deleteTransport(await realpath(owned.bundle), binding.file);
       const after = await freeBytes(this.root);
       return { status: "removed", logicalBytes: Number(binding.file.size),
         freeBeforeBytes: before, freeAfterBytes: after,
         observedFreeDeltaBytes: before !== null && after !== null ? String(BigInt(after) - BigInt(before)) : null };
-    });
+    }, { requireBundle: true });
   }
 
   async reconcile({ candidate, binding, operationId }) {
     if (candidate?.kind === "native-capture-retirement-v1") return this.captureRetirement.reconcile({ candidate, binding, operationId });
     const result = await this.#owned(candidate, async owned => {
-      if (owned.stateHash !== binding.stateHash) return { status: "unknown", reason: "original-capture-changed" };
+      if (owned.stateHash !== binding.stateHash || Boolean(owned.orphan) !== Boolean(binding.orphan)
+          || owned.orphan && JSON.stringify(owned.orphan.record) !== JSON.stringify(binding.orphan.record)) {
+        return { status: "unknown", reason: "original-capture-changed" };
+      }
       if (!owned.file) return { status: "already-removed", logicalBytes: 0 };
       // There is no evidence that an interrupted destructive child is dead just
       // because its caller lost the reply. Preserve the SAME original intent.

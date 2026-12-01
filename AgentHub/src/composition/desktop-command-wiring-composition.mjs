@@ -25,8 +25,6 @@ export function createWorkspaceActions(services) {
     updateWorkspaceDeveloperRules: (params) => services.workspaceMutation(
       () => services.workspaceCatalogService.updateWorkspaceDeveloperRules(params),
     ),
-    readWorkspaceReleasePlan: (params) => services.workspaceCatalogService.releasePlan(params),
-    completeWorkspaceRelease: (params) => services.workspaceCatalogService.completeRelease(params),
     createWorkspace: (params) => services.workspaceMutation(
       () => services.workspaceCatalogService.createWorkspace(params),
       { resultKey: "createdWorkspace" },
@@ -144,6 +142,8 @@ export function createDesktopCommandWiring({
       snapshot: services.snapshot,
       taskHistory: services.taskHistory,
       readTurn: services.readTurn,
+      committedAnswer: services.committedAnswer,
+      supersededAnswer: services.supersededAnswer,
       searchMessage: services.searchMessage,
       threadsForStream: services.threadsForStream,
       currentThread: services.currentThread,
@@ -181,6 +181,7 @@ export function createDesktopCommandWiring({
       restoreCodexSettings: services.restoreCodexSettings,
       diffs: services.diffs,
       providerCancel: services.providerCancel,
+      commandTrace: services.commandTrace,
       cancelContextMaintenance: (target) => services.streamContextMaintenance.cancelPreparing(target),
       progress: services.progress,
       dismissedExternalTasks: services.dismissedExternalTasks,

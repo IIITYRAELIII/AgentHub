@@ -3,17 +3,20 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
+import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
+import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
 import {
   interstreamOriginAuthor,
   normalizeInterstreamOrigin,
 } from "../../domain/interstream-message.mjs";
-import { normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
+import { normalizedCodexResponseAnnotationReferences, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, retainedResponseAnnotationTarget } from "../../domain/codex-response-annotation.mjs";
 import { normalizedResponseAnnotations, normalizedResponseAnnotationItemId } from "../../domain/response-annotation-source.mjs";
 import {
   durableUserCommandItemId,
@@ -23,11 +26,12 @@ import {
 } from "../../domain/stream-message-pin.mjs";
 
 const FORMAT_VERSION = 1;
-const TASK_SCHEMA_VERSION = 12;
+const TASK_SCHEMA_VERSION = 14;
 const MODEL_BACKFILL_VERSION = "1";
 const SUBAGENT_MODEL_BACKFILL_VERSION = "1";
 const SEARCH_BACKFILL_VERSION = "5";
 const TERMINAL_HISTORY_BACKFILL_VERSION = "4";
+const TERMINAL_USER_RECOVERY_VERSION = 2;
 const DEFAULT_HISTORY_LIMIT = 50;
 const DEFAULT_RUNNING_FRESHNESS_MS = 10 * 60 * 1000;
 const DEFAULT_TASK_LIMIT = 1_000;
@@ -83,6 +87,18 @@ function cleanResponseAnnotationReferences(references) {
   return normalizedCodexResponseAnnotationReferences(references);
 }
 
+function storedResponseAnnotationReferences(value) {
+  try {
+    const parsed = JSON.parse(String(value));
+    const explicit = parsed?.version === 1 && Array.isArray(parsed.references);
+    const references = cleanResponseAnnotationReferences(explicit ? parsed.references : parsed);
+    // Old rows wrote [] for both missing and empty metadata. Keep that legacy
+    // enrichment boundary; new explicit empty pairs use the existing column's
+    // versioned JSON form, without a startup rewrite or another state owner.
+    return explicit || references.length ? references : null;
+  } catch { return null; }
+}
+
 function cleanActivities(activities) {
   return (Array.isArray(activities) ? activities : [])
     .map((activity) => ({
@@ -103,9 +119,12 @@ function cleanActivityGroups(groups) {
     if (!reasoning && !activities.length) return [];
     return [{
       id: cleanText(group?.id, 300) || `group:${index}`,
+      ...(normalizedResponseAnnotationTarget(group?.responseAnnotationTarget)
+        ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
       ...(normalizedResponseAnnotationItemId(group?.sourceItemId) ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
       reasoning,
       activities,
+      ...(group?.phase === "commentary" || group?.phase === "partial_answer" ? { phase: group.phase } : {}),
       ...(Number(group?.omittedGroupsBefore) > 0
         ? { omittedGroupsBefore: Math.min(1_000_000, Math.floor(Number(group.omittedGroupsBefore))) } : {}),
       ...(Number(group?.omittedActivities) > 0
@@ -191,6 +210,10 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         ...(item?.userMessageAuthority === "terminal-ledger"
           ? { userMessageAuthority: "terminal-ledger" }
           : {}),
+        ...(item?.userMessageAuthority === "terminal-ledger"
+          && item?.userMessageRecoveryVersion === TERMINAL_USER_RECOVERY_VERSION
+          ? { userMessageRecoveryVersion: TERMINAL_USER_RECOVERY_VERSION }
+          : {}),
         ...(item?.userMessageSnapshotAuthority === "complete" && !messagesTruncated
           ? { userMessageSnapshotAuthority: "complete" }
           : {}),
@@ -200,6 +223,8 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
           : {}),
         ...(item?.startedAt ? { startedAt: cleanText(item.startedAt, 80) } : {}),
         ...(item?.completedAt ? { completedAt: cleanText(item.completedAt, 80) } : {}),
+        ...(Number.isSafeInteger(item?.completedAtRevision) && item.completedAtRevision > 0
+          ? { completedAtRevision: item.completedAtRevision } : {}),
         attachments: cleanAttachments(item?.attachments),
         activities: cleanActivities(item?.activities),
         ...(cleanActivityGroups(item?.activityGroups).length
@@ -257,7 +282,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
             ...(message?.phase ? { phase: cleanText(message.phase, 40) } : {}),
             ...(message?.time ? { time: cleanText(message.time, 80) } : {}),
             responseAnnotations: cleanResponseAnnotations(message?.responseAnnotations),
-            ...(cleanResponseAnnotationReferences(message?.responseAnnotationReferences).length
+            ...(Array.isArray(message?.responseAnnotationReferences)
               ? {
                 responseAnnotationReferences: cleanResponseAnnotationReferences(
                   message.responseAnnotationReferences,
@@ -322,6 +347,7 @@ function preserveTerminalHistory(terminals, history) {
         promptRequest: terminal.promptRequest,
         attachments: terminal.attachments,
         userMessageAuthority: "terminal-ledger",
+        userMessageRecoveryVersion: terminal.userMessageRecoveryVersion,
         messages: [
           ...(Array.isArray(terminal.messages) ? terminal.messages : [])
             .filter((message) => message?.role === "user")
@@ -372,6 +398,16 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       if (itemId) byItemId.set(itemId, message);
     }
     const next = { ...turn };
+    const groups = retainPartialAnswerGroups(existingTurn.activityGroups, turn.activityGroups ?? []);
+    if (groups.length) next.activityGroups = groups.map((group) => {
+      const nativeId = normalizedResponseAnnotationItemId(group?.sourceItemId);
+      const matches = nativeId ? (existingTurn.activityGroups ?? []).filter(previous => (
+        previous.id === group.id && previous.sourceItemId === nativeId
+      )) : [];
+      const target = preferredResponseAnnotationTarget(matches.length === 1 ? matches[0].responseAnnotationTarget : null,
+        group.responseAnnotationTarget);
+      return target ? { ...group, responseAnnotationTarget: target } : group;
+    });
     if (Array.isArray(turn?.messages)) {
       next.messages = turn.messages.map((message) => {
         const itemId = String(message?.itemId ?? "").trim();
@@ -381,14 +417,21 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
           String(turn?.id ?? "").trim(),
           message,
         );
-        const responseAnnotationReferences = cleanResponseAnnotationReferences(
-          message?.responseAnnotationReferences,
-        ).length
+        let responseAnnotationReferences = Array.isArray(message?.responseAnnotationReferences)
           ? message.responseAnnotationReferences
           : terminalSource?.responseAnnotationReferences;
+        if (existingMessage && (existingTurn.messages ?? []).filter(candidate => candidate.itemId === itemId
+          && candidate.role === message.role).length === 1 && Array.isArray(responseAnnotationReferences)) {
+          const previous = cleanResponseAnnotationReferences(existingMessage.responseAnnotationReferences);
+          responseAnnotationReferences = responseAnnotationReferences.map(reference => {
+            const target = preferredResponseAnnotationTarget(retainedResponseAnnotationTarget(previous, reference),
+              reference.target);
+            return target ? { ...reference, target } : reference;
+          });
+        }
         return {
           ...message,
-          ...(cleanResponseAnnotationReferences(responseAnnotationReferences).length
+          ...(Array.isArray(responseAnnotationReferences)
             ? { responseAnnotationReferences }
             : {}),
         };
@@ -451,7 +494,10 @@ function preserveDurableChronology(existingHistory, incomingHistory) {
       }));
     const next = { ...turn };
     if (!turn?.startedAt && existingTurn?.startedAt) next.startedAt = existingTurn.startedAt;
-    if (!turn?.completedAt && existingTurn?.completedAt) next.completedAt = existingTurn.completedAt;
+    if (existingTurn.completedAtRevision > (turn.completedAtRevision ?? 0)) {
+      next.completedAt = existingTurn.completedAt;
+      next.completedAtRevision = existingTurn.completedAtRevision;
+    } else if (!turn?.completedAt && existingTurn?.completedAt) next.completedAt = existingTurn.completedAt;
     if (Array.isArray(turn?.messages)) {
       next.messages = turn.messages.map((message) => {
         if (message?.time) return message;
@@ -587,19 +633,37 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
     .map((message) => String(message?.clientUserMessageId ?? "").trim())
     .filter(Boolean);
   if (!ids.length || new Set(ids).size !== ids.length) return turn;
+  const ledgerRows = new Map(ids.map((id) => [id, ledgerStatement.get(id)]));
   if (!ids.every((clientUserMessageId) => exactLedgerTerminalBinding(
-    ledgerStatement.get(clientUserMessageId),
+    ledgerRows.get(clientUserMessageId),
     { provider, threadId, turnId, runId, clientUserMessageId },
   ))) return turn;
 
   const currentMessages = Array.isArray(turn?.messages) ? turn.messages : [];
   const currentAgents = currentMessages.filter((message) => message?.role !== "user");
+  const recoveredUsers = authoritativeUsers.map((message) => {
+    const id = String(message?.clientUserMessageId ?? "").trim();
+    if (!id) return structuredClone(message);
+    const receipt = parseJsonObject(ledgerRows.get(id)?.receipt_json);
+    const receiptResult = parseJsonObject(receipt.result);
+    const current = currentMessages.find((item) => item.role === "user"
+      && String(item.clientUserMessageId ?? "").trim() === id);
+    const rootAttachments = id === String(history.clientUserMessageId ?? "").trim()
+      ? history.messageAttachments : [];
+    let attachments = receiptResult.attachments;
+    if (!Array.isArray(attachments)) {
+      attachments = [message.attachments, current?.attachments, rootAttachments]
+        .find((value) => Array.isArray(value) && value.length) ?? [];
+    }
+    return { ...structuredClone(message), attachments: cleanAttachments(attachments) };
+  });
   return {
     ...turn,
     userMessageAuthority: "terminal-ledger",
+    userMessageRecoveryVersion: TERMINAL_USER_RECOVERY_VERSION,
     ...(String(history.promptPreview ?? "").trim() ? { prompt: history.promptPreview } : {}),
     messages: [
-      ...authoritativeUsers.map((message) => structuredClone(message)),
+      ...recoveredUsers,
       ...currentAgents.map((message) => structuredClone(message)),
     ],
   };
@@ -703,6 +767,40 @@ function migrateReceiptBackedUserItemIds(database) {
   }
 }
 
+function journalRevision(identity) {
+  const revision = Number(/^revision:(0|[1-9]\d*)$/u.exec(identity)?.[1]);
+  return Number.isSafeInteger(revision) ? revision : null;
+}
+
+function compareJournalSearchOrder(left, right) {
+  const a = left.completed_at_ms;
+  const b = right.completed_at_ms;
+  if (a !== b) {
+    if (a === null) return -1;
+    if (b === null) return 1;
+    if (a < b) return -1;
+    if (a > b) return 1;
+  }
+  return Buffer.compare(left.provider_order, right.provider_order)
+    || Buffer.compare(left.thread_order, right.thread_order)
+    || Buffer.compare(left.turn_order, right.turn_order);
+}
+
+function measureStartupWork(startSpan, stage, operation, metadata = {}) {
+  if (!startSpan) return operation();
+  const span = startSpan(stage);
+  const cpuStart = process.cpuUsage();
+  let outcome = "failed";
+  try {
+    const result = operation();
+    outcome = "succeeded";
+    return result;
+  } finally {
+    const cpu = process.cpuUsage(cpuStart);
+    span.finish({ outcome, metadata: { ...metadata, processCpuMs: (cpu.user + cpu.system) / 1000 } });
+  }
+}
+
 function configure(database) {
   database.exec(`
     PRAGMA journal_mode = WAL;
@@ -755,6 +853,8 @@ function configure(database) {
       activities_json TEXT NOT NULL,
       activity_groups_json TEXT NOT NULL DEFAULT '[]',
       user_message_authority TEXT NOT NULL DEFAULT '',
+      user_message_recovery_version INTEGER NOT NULL DEFAULT 0,
+      completed_at_revision INTEGER NOT NULL DEFAULT 0,
       user_message_snapshot_authority TEXT NOT NULL DEFAULT '',
       PRIMARY KEY (provider, thread_id, position),
       FOREIGN KEY (provider, thread_id)
@@ -870,6 +970,12 @@ function configure(database) {
   }
   if (!turnColumns.has("user_message_authority")) {
     database.exec("ALTER TABLE task_read_model_turns ADD COLUMN user_message_authority TEXT NOT NULL DEFAULT ''");
+  }
+  if (!turnColumns.has("completed_at_revision")) {
+    database.exec("ALTER TABLE task_read_model_turns ADD COLUMN completed_at_revision INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!turnColumns.has("user_message_recovery_version")) {
+    database.exec("ALTER TABLE task_read_model_turns ADD COLUMN user_message_recovery_version INTEGER NOT NULL DEFAULT 0");
   }
   if (!turnColumns.has("user_message_snapshot_authority")) {
     database.exec("ALTER TABLE task_read_model_turns ADD COLUMN user_message_snapshot_authority TEXT NOT NULL DEFAULT ''");
@@ -1017,6 +1123,7 @@ function configure(database) {
     INSERT INTO task_read_model_meta (key, value) VALUES ('schema_version', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(String(TASK_SCHEMA_VERSION));
+  configureHistoryOrder(database);
 }
 
 function taskFromRow(row, history = []) {
@@ -1069,7 +1176,7 @@ function historyPageQuery(references, {
   hiddenMessageTexts = [],
   hiddenMessageTextPrefixes = [],
   emptyCompletionText = "",
-} = {}) {
+} = {}, positions = null) {
   const params = [];
   const referenceSql = references.map((reference) => {
     params.push(reference.provider, reference.threadId, reference.sourceOrder);
@@ -1172,9 +1279,9 @@ function historyPageQuery(references, {
           AND (trim(messages.text) <> '' OR messages.attachments_json <> '[]')
       ) THEN 1 ELSE 0 END
   `;
-  const cte = `WITH selected_threads(provider, thread_id, source_order) AS (
+  const base = `WITH selected_threads(provider, thread_id, source_order) AS (
     VALUES ${referenceSql}
-  ), base_turns AS (
+  ), base_turns AS MATERIALIZED (
     SELECT turns.provider, turns.thread_id, turns.position, selected_threads.source_order,
       COALESCE(
         julianday(turns.started_at),
@@ -1192,8 +1299,13 @@ function historyPageQuery(references, {
     FROM task_read_model_turns turns
     JOIN selected_threads ON selected_threads.provider = turns.provider
       AND selected_threads.thread_id = turns.thread_id
-    WHERE ${visibleSql}
-  ), turn_groups AS (
+    WHERE ${visibleSql}${positions ? ` AND turns.position IN (${positions.map(() => "?").join(",")})` : ""}
+  )`;
+  if (positions) params.push(...positions);
+  return { base, cte: base + HISTORY_CHRONOLOGY, params };
+}
+
+const HISTORY_CHRONOLOGY = `, turn_groups AS (
     SELECT base_turns.*,
       SUM(CASE WHEN sort_time IS NOT NULL THEN 1 ELSE 0 END) OVER (
         ORDER BY source_order, position ROWS UNBOUNDED PRECEDING
@@ -1211,7 +1323,123 @@ function historyPageQuery(references, {
       ) AS chronology_anchor
     FROM turn_groups
   )`;
-  return { cte, params };
+
+function hasHistoryTotals(database, { provider, threadId }) {
+  return Boolean(database.prepare("SELECT 1 FROM chat_thread_totals WHERE provider=? AND thread_id=?")
+    .get(provider, threadId));
+}
+
+function rebuildHistoryOrder(database, task, positions = null) {
+  const keys = [task.provider, task.threadId];
+  const { base, params } = historyPageQuery([{ ...task, sourceOrder: 0 }], CHAT_HISTORY_VISIBILITY, positions);
+  if (!positions) database.prepare("DELETE FROM chat_turn_order WHERE provider = ? AND thread_id = ?").run(...keys);
+  database.prepare(`INSERT OR REPLACE INTO chat_turn_order (provider, thread_id, position, sort_time, message_count)
+    ${base} SELECT provider, thread_id, position, sort_time, message_count FROM base_turns`).run(...params);
+  database.prepare(`INSERT OR REPLACE INTO chat_thread_totals
+    (provider, thread_id, turns, messages, earliest, latest, undated, first_time, last_time)
+    SELECT ?, ?, COUNT(*), COALESCE(SUM(message_count), 0), MIN(sort_time), MAX(sort_time),
+      COUNT(*) - COUNT(sort_time),
+      (SELECT sort_time FROM chat_turn_order WHERE provider = ? AND thread_id = ?
+        AND sort_time IS NOT NULL ORDER BY position LIMIT 1),
+      (SELECT sort_time FROM chat_turn_order WHERE provider = ? AND thread_id = ?
+        AND sort_time IS NOT NULL ORDER BY position DESC LIMIT 1)
+    FROM chat_turn_order WHERE provider = ? AND thread_id = ?`).run(...keys, ...keys, ...keys, ...keys);
+}
+
+function configureHistoryOrder(database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS chat_turn_order (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, position INTEGER NOT NULL,
+      sort_time REAL, message_count INTEGER NOT NULL,
+      PRIMARY KEY (provider, thread_id, position),
+      FOREIGN KEY (provider, thread_id, position)
+        REFERENCES task_read_model_turns (provider, thread_id, position) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS chat_turn_order_time ON chat_turn_order(provider, thread_id, sort_time, position);
+    CREATE TABLE IF NOT EXISTS chat_thread_totals (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, turns INTEGER NOT NULL, messages INTEGER NOT NULL,
+      earliest REAL, latest REAL, undated INTEGER NOT NULL, first_time REAL, last_time REAL,
+      PRIMARY KEY (provider, thread_id),
+      FOREIGN KEY (provider, thread_id) REFERENCES task_read_model_tasks(provider, thread_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+  `);
+  // An older writer or an offline import can change the same SQLite file. Invalidate
+  // its summary in that very transaction until the history owner rebuilds the links.
+  for (const [table, columns] of [
+    ["turns", "position, id, prompt, answer, started_at, completed_at, active, completed, attachments_json, provider, thread_id"],
+    ["messages", "turn_position, role, kind, text, time, attachments_json, provider, thread_id"],
+  ]) {
+    for (const event of ["INSERT", "DELETE", "UPDATE"]) {
+      const invalidate = scope => `DELETE FROM chat_thread_totals
+        WHERE provider = ${scope}.provider AND thread_id = ${scope}.thread_id;`;
+      database.exec(`CREATE TRIGGER IF NOT EXISTS chat_turn_order_${table}_${event}
+        AFTER ${event === "UPDATE" ? "UPDATE OF " + columns : event} ON task_read_model_${table}
+        BEGIN ${event !== "INSERT" ? invalidate("OLD") : ""} ${event !== "DELETE" ? invalidate("NEW") : ""} END`);
+    }
+  }
+}
+
+function indexedChatPage(database, references, before, limit, measure) {
+  const selected = refs => refs.map(() => "(?, ?, ?)").join(", ");
+  const bindings = refs => refs.flatMap(ref => [ref.provider, ref.threadId, ref.sourceOrder]);
+  const summaries = measure("history-thread-totals", () => database.prepare(`WITH refs(provider,thread_id,n) AS (VALUES ${selected(references)})
+    SELECT refs.provider,refs.thread_id AS threadId,n AS sourceOrder,s.turns,s.messages,
+      s.earliest,s.latest,s.undated,s.first_time,s.last_time,
+      s.turns IS NULL AND EXISTS (SELECT 1 FROM task_read_model_turns t WHERE t.provider=refs.provider
+        AND t.thread_id=refs.thread_id) AS dirty
+    FROM refs LEFT JOIN chat_thread_totals s USING(provider,thread_id) ORDER BY n`).all(...bindings(references)));
+  if (summaries.some(s => s.dirty)) return null;
+  const threads = summaries.filter(s => s.turns > 0);
+  const total = threads.reduce((sum, s) => sum + s.turns, 0);
+  const messageTotal = threads.reduce((sum, s) => sum + s.messages, 0);
+  const end = Math.min(before ?? total, total);
+  const start = Math.max(0, end - limit);
+  const result = { total, messageTotal, start, end, rows: [] };
+  if (start === end) return result;
+
+  let offset = 0;
+  const older = [];
+  const inside = [];
+  const newer = [];
+  for (const thread of threads) {
+    const next = offset + thread.turns;
+    if (next <= start) older.push(thread);
+    else if (offset >= end) newer.push(thread);
+    else inside.push(thread);
+    offset = next;
+  }
+  // Rotated Threads usually occupy disjoint time ranges. Legacy undated rows borrow
+  // the next dated row (or the previous at the end); include that possible boundary.
+  const latestOlder = older.reduce((time, s) => Math.max(time, s.latest ?? -Infinity), -Infinity);
+  const earliestNewer = newer.reduce((time, s) => Math.min(time, s.earliest ?? Infinity), Infinity);
+  const leftBound = older.some(s => s.undated) ? Math.max(latestOlder, inside[0].first_time) : latestOlder;
+  const rightBound = newer.some(s => s.undated) ? Math.min(earliestNewer, inside.at(-1).last_time) : earliestNewer;
+  const bounded = inside.every(s => !s.undated && s.earliest >= leftBound && s.latest <= rightBound);
+  const sources = bounded ? inside : threads;
+  let sql;
+  let args;
+  if (bounded && sources.length === 1) {
+    sql = `SELECT provider,thread_id,position,sort_time AS chronology_anchor,0 AS source_order
+      FROM chat_turn_order WHERE provider=? AND thread_id=?
+      ORDER BY sort_time DESC,position DESC LIMIT ? OFFSET ?`;
+    args = [sources[0].provider, sources[0].threadId];
+  } else {
+    const base = `WITH refs(provider,thread_id,source_order) AS (VALUES ${selected(sources)}),
+      base_turns AS (SELECT o.provider,o.thread_id,o.position,o.sort_time,refs.source_order
+        FROM refs JOIN chat_turn_order o USING(provider,thread_id))`;
+    sql = bounded
+      ? base + " SELECT *,sort_time AS chronology_anchor FROM base_turns ORDER BY sort_time DESC,source_order DESC,position DESC"
+      : base + HISTORY_CHRONOLOGY + " SELECT * FROM visible_turns ORDER BY chronology_anchor DESC,source_order DESC,position DESC";
+    sql += " LIMIT ? OFFSET ?";
+    args = bindings(sources);
+  }
+  const skippedNewer = bounded ? newer.reduce((sum, s) => sum + s.turns, 0) : 0;
+  const selectionStage = bounded ? "history-indexed-range" : "history-indexed-chronology";
+  result.rows = measure(selectionStage, () => database.prepare(`WITH picked AS MATERIALIZED (${sql})
+    SELECT t.* FROM picked LEFT JOIN task_read_model_turns t USING(provider,thread_id,position)
+    ORDER BY picked.chronology_anchor,picked.source_order,picked.position`)
+    .all(...args, end - start, total - end - skippedNewer));
+  return result;
 }
 
 export class LocalTaskSyncStore {
@@ -1220,6 +1448,7 @@ export class LocalTaskSyncStore {
   #terminalDatabaseFile;
   #messageCommandDatabaseFile;
   #database = null;
+  #orderBackfill = null;
   #historyLimit;
   #taskLimit;
   #canonicalizeProjectRoot;
@@ -1306,9 +1535,7 @@ export class LocalTaskSyncStore {
       const key = `${row.provider}\0${row.thread_id}\0${Number(row.turn_position)}`;
       const turnMessages = messagesByTurn.get(key) ?? [];
       const origin = parseInterstreamOrigin(row.origin_json);
-      const responseAnnotationReferences = cleanResponseAnnotationReferences(
-        parseJsonArray(row.response_annotation_references_json),
-      );
+      const responseAnnotationReferences = storedResponseAnnotationReferences(row.response_annotation_references_json);
       turnMessages.push({
         itemId: String(row.item_id ?? ""),
         ...(row.client_user_message_id
@@ -1330,7 +1557,7 @@ export class LocalTaskSyncStore {
         ...(row.phase ? { phase: String(row.phase) } : {}),
         ...(row.time ? { time: String(row.time) } : {}),
         responseAnnotations: cleanResponseAnnotations(parseJsonArray(row.response_annotations_json)),
-        ...(responseAnnotationReferences.length
+        ...(Array.isArray(responseAnnotationReferences)
           ? { responseAnnotationReferences }
           : {}),
         ...(row.response_annotation_request
@@ -1351,8 +1578,13 @@ export class LocalTaskSyncStore {
         status: String(row.status ?? ""),
         active: Number(row.active) === 1,
         completed: Number(row.completed) === 1,
+        ...(row.completed_at_revision > 0 ? { completedAtRevision: Number(row.completed_at_revision) } : {}),
         ...(row.user_message_authority === "terminal-ledger"
           ? { userMessageAuthority: "terminal-ledger" }
+          : {}),
+        ...(row.user_message_authority === "terminal-ledger"
+          && Number(row.user_message_recovery_version) === TERMINAL_USER_RECOVERY_VERSION
+          ? { userMessageRecoveryVersion: TERMINAL_USER_RECOVERY_VERSION }
           : {}),
         ...(row.user_message_snapshot_authority === "complete"
           ? { userMessageSnapshotAuthority: "complete" }
@@ -1441,15 +1673,34 @@ export class LocalTaskSyncStore {
     const turns = Array.isArray(history) ? history : [];
     const turnIds = [...new Set(turns.map((turn) => cleanText(turn?.id, 100)).filter(Boolean))];
     if (!provider || !threadId || !turnIds.length) return turns;
-    const placeholders = turnIds.map(() => "?").join(", ");
     let rows;
     try {
       rows = this.#database.prepare(`
-        SELECT turn_id, record_json FROM journal_records
-        WHERE provider = ?
-          AND (task_thread_id = ? OR thread_id = ?)
-          AND turn_id IN (${placeholders})
-      `).all(provider, threadId, threadId, ...turnIds);
+        -- Resolve identities through the two indexes before reading full JSON records.
+        WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?)),
+        matched AS MATERIALIZED (
+          SELECT provider, thread_id, turn_id FROM journal_records
+          WHERE provider = ? AND thread_id = ? AND turn_id IN (SELECT value FROM wanted)
+          UNION ALL
+          SELECT provider, thread_id, turn_id FROM journal_records
+          WHERE provider = ? AND task_thread_id = ?
+            AND thread_id IS NOT ? AND turn_id IN (SELECT value FROM wanted)
+        )
+        SELECT matched.turn_id, journal.record_json
+        FROM matched
+        CROSS JOIN journal_records AS journal ON journal.provider = matched.provider
+          AND journal.thread_id IS matched.thread_id AND journal.turn_id = matched.turn_id
+      `).all(JSON.stringify(turnIds), provider, threadId, provider, threadId, threadId);
+      // Only a second physical row for a turn makes the legacy query order observable.
+      if (new Set(rows.map((row) => row.turn_id)).size !== rows.length) {
+        const placeholders = turnIds.map(() => "?").join(", ");
+        rows = this.#database.prepare(`
+          SELECT turn_id, record_json FROM journal_records
+          WHERE provider = ?
+            AND (task_thread_id = ? OR thread_id = ?)
+            AND turn_id IN (${placeholders})
+        `).all(provider, threadId, threadId, ...turnIds);
+      }
     } catch (error) {
       if (missingJournalOkay && /no such table:\s*journal_records/iu.test(String(error?.message ?? ""))) {
         return turns;
@@ -1468,15 +1719,16 @@ export class LocalTaskSyncStore {
     return turns.map((turn) => {
       const record = terminals.get(String(turn?.id ?? "").trim());
       if (!record) return turn;
+      // A terminal revision can reach chat before the journal repairs its older date.
       return {
         ...turn,
         prompt: cleanText(record.prompt, 12_000) || turn.prompt,
         answer: turn.answer || cleanText(record.body ?? record.text, 40_000),
-        status: cleanText(record.status, 40),
+        status: (turn.terminalRevision || turn.completedAtRevision) && turn.completed ? turn.status : cleanText(record.status, 40),
         active: false,
         completed: true,
         ...(record.startedAt ? { startedAt: cleanText(record.startedAt, 80) } : {}),
-        ...(record.completedAt ? { completedAt: cleanText(record.completedAt, 80) } : {}),
+        ...(record.completedAt && !turn.completedAtRevision ? { completedAt: cleanText(record.completedAt, 80) } : {}),
       };
     });
   }
@@ -1522,7 +1774,7 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #recoverTerminalCommandIdentities(references = null) {
+  #recoverTerminalCommandIdentities(references = null, timing = null) {
     if (!existsSync(this.#terminalDatabaseFile) || !existsSync(this.#messageCommandDatabaseFile)) {
       return 0;
     }
@@ -1580,7 +1832,14 @@ export class LocalTaskSyncStore {
         SELECT client_user_message_id, state, item_json, receipt_json, result_json
         FROM message_commands WHERE client_user_message_id = ?
       `);
+      // The position primary key otherwise lets SQLite scan the Thread's large
+      // turn rows even though the lookup supplies the complete turn identity.
+      const pageTurnByIdentity = references ? this.#database.prepare(`
+        SELECT * FROM task_read_model_turns INDEXED BY task_read_model_turns_id
+        WHERE provider = ? AND thread_id = ? AND id = ?
+      `) : null;
       const histories = new Map();
+      const pageRepairs = new Map();
       let recovered = 0;
       let inspectedBytes = 0;
       let acceptedBytes = 0;
@@ -1615,23 +1874,31 @@ export class LocalTaskSyncStore {
         const turnId = String(candidate.turn_id);
         // Page recovery re-reads the exact durable turn inside the writer lane.
         // It must neither scan the Thread nor overwrite another page/position.
-        if (references) {
-          const rows = this.#database.prepare(`
-            SELECT * FROM task_read_model_turns
-            WHERE provider = ? AND thread_id = ? AND id = ?
-          `).all(provider, threadId, turnId);
+        if (pageTurnByIdentity) {
+          const rows = pageTurnByIdentity.all(provider, threadId, turnId);
           if (rows.length !== 1 || Number(rows[0].completed) !== 1
-            || Number(rows[0].active) === 1 || rows[0].user_message_authority === "terminal-ledger") continue;
+            || Number(rows[0].active) === 1
+            || Number(rows[0].user_message_recovery_version) === TERMINAL_USER_RECOVERY_VERSION) continue;
           const [turn] = this.#hydrateHistoryRows(rows);
           const nextTurn = recoverTerminalTurnMessages(
             turn, terminalPayload, ledger, { provider, threadId, turnId },
           );
           if (nextTurn === turn) continue;
-          const cleaned = cleanHistory([nextTurn], 1, { provider });
-          this.#writeHistory({ provider, threadId }, cleaned, [Number(rows[0].position)]);
-          // Invalidate the whole-Thread search fingerprint; update only this
-          // turn's history documents, leaving journal and other turns intact.
-          this.#writeSearchHistory({ provider, threadId }, cleaned, "");
+          const task = { provider, threadId };
+          const key = `${provider}\0${threadId}`;
+          let update = pageRepairs.get(key);
+          if (!update) {
+            update = { task, positions: [], turnPositions: [], turns: [],
+              hadTotals: hasHistoryTotals(this.#database, task) };
+            pageRepairs.set(key, update);
+          }
+          const position = Number(rows[0].position);
+          update.positions.push(position);
+          const [cleaned] = cleanHistory([nextTurn], 1, { provider });
+          if (cleaned) {
+            update.turnPositions.push(position);
+            update.turns.push(cleaned);
+          }
           recovered += 1;
           continue;
         }
@@ -1649,6 +1916,17 @@ export class LocalTaskSyncStore {
         if (JSON.stringify(nextTurn) === JSON.stringify(history[position])) continue;
         history[position] = nextTurn;
         recovered += 1;
+      }
+      const writePageRepairs = (stage, write) => timing ? timing.sync(stage, write) : write();
+      for (const { task, positions, turnPositions, turns, hadTotals } of pageRepairs.values()) {
+        writePageRepairs("history-terminal-repair-rows", () =>
+          this.#writeHistory(task, turns, turnPositions, { rebuildOrder: false, removePositions: positions }));
+        // Invalidate the whole-Thread fingerprint once, leaving documents for
+        // the Journal and other turns intact.
+        writePageRepairs("history-terminal-repair-search", () =>
+          this.#writeSearchHistory(task, turns, ""));
+        writePageRepairs("history-terminal-repair-order", () =>
+          rebuildHistoryOrder(this.#database, task, hadTotals ? positions : null));
       }
       for (const [key, history] of histories) {
         const [provider, threadId] = key.split("\0");
@@ -1726,14 +2004,15 @@ export class LocalTaskSyncStore {
     );
   }
 
-  #writeHistory(task, history, positions = null) {
+  #writeHistory(task, history, positions = null, { rebuildOrder = true, removePositions = positions } = {}) {
     const provider = task.provider;
     const threadId = task.threadId;
-    if (positions) {
+    const indexedPositions = rebuildOrder && positions && hasHistoryTotals(this.#database, task) ? positions : null;
+    if (removePositions) {
       const remove = this.#database.prepare(`
         DELETE FROM task_read_model_turns WHERE provider = ? AND thread_id = ? AND position = ?
       `);
-      for (const position of positions) remove.run(provider, threadId, position);
+      for (const position of removePositions) remove.run(provider, threadId, position);
     } else {
       this.#database.prepare(`
         DELETE FROM task_read_model_turns WHERE provider = ? AND thread_id = ?
@@ -1745,8 +2024,8 @@ export class LocalTaskSyncStore {
         completed, started_at, completed_at, prompt_author, prompt_origin_json,
         prompt_annotations_json, prompt_request,
         attachments_json, activities_json, activity_groups_json, user_message_authority,
-        user_message_snapshot_authority
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        user_message_snapshot_authority, user_message_recovery_version, completed_at_revision
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertMessage = this.#database.prepare(`
       INSERT INTO task_read_model_messages (
@@ -1781,6 +2060,8 @@ export class LocalTaskSyncStore {
         JSON.stringify(turn.activityGroups ?? []),
         turn.userMessageAuthority ?? "",
         turn.userMessageSnapshotAuthority ?? "",
+        turn.userMessageRecoveryVersion ?? 0,
+        turn.completedAtRevision ?? 0,
       );
       turn.messages.forEach((message, messagePosition) => {
         insertMessage.run(
@@ -1802,7 +2083,8 @@ export class LocalTaskSyncStore {
           JSON.stringify(message.origin ?? {}),
           JSON.stringify(message.responseAnnotations),
           message.responseAnnotationRequest ?? "",
-          JSON.stringify(message.responseAnnotationReferences ?? []),
+          JSON.stringify(Array.isArray(message.responseAnnotationReferences) && !message.responseAnnotationReferences.length
+            ? { version: 1, references: [] } : message.responseAnnotationReferences ?? []),
           JSON.stringify(message.attachments),
           message.role === "user" ? userDisplayText(message.userDisplay, {
             provider, threadId, clientUserMessageId: message.clientUserMessageId,
@@ -1810,38 +2092,14 @@ export class LocalTaskSyncStore {
         );
       });
     });
+    if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions);
   }
 
-  #writeSearchDocument(document, { replace = true } = {}) {
-    const durableMetadata = indexedDurableMessageMetadata(document);
-    const occurredAt = String(document.occurredAt ?? "").trim() || null;
-    const occurredAtMs = occurredAt ? Date.parse(occurredAt) : 0;
-    const source = document.source ?? "history";
-    this.#database.prepare(`
+  #searchDocumentWriter({ replace = true } = {}) {
+    const removeLegacy = this.#database.prepare(`
       DELETE FROM task_message_search_documents
       WHERE document_key = ? AND source = ?
-    `).run(legacySearchDocumentKey(document), source);
-    const values = [
-      searchDocumentKey(document),
-      document.provider,
-      document.threadId,
-      document.turnThreadId ?? document.threadId,
-      document.turnId,
-      document.itemId,
-      document.role,
-      String(document.clientUserMessageId ?? "").trim(),
-      durableMetadata.messageKey,
-      durableMetadata.sourceAlias,
-      durableMetadata.semanticSlot,
-      durableMetadata.pinEligible === true ? 1 : 0,
-      String(document.text ?? "").trim(),
-      String(document.author ?? "").trim(),
-      String(document.annotationText ?? "").trim(),
-      String(document.attachmentNames ?? "").trim(),
-      occurredAt,
-      Number.isFinite(occurredAtMs) ? occurredAtMs : 0,
-      source,
-    ];
+    `);
     const conflict = replace ? `DO UPDATE SET
       turn_thread_id = excluded.turn_thread_id,
       client_user_message_id = excluded.client_user_message_id,
@@ -1856,14 +2114,42 @@ export class LocalTaskSyncStore {
       occurred_at = excluded.occurred_at,
       occurred_at_ms = excluded.occurred_at_ms,
       source = excluded.source` : "DO NOTHING";
-    this.#database.prepare(`
+    const write = this.#database.prepare(`
       INSERT INTO task_message_search_documents (
         document_key, provider, thread_id, turn_thread_id, turn_id, item_id,
         role, client_user_message_id, message_key, source_alias, semantic_slot, pin_eligible,
         message_text, author, annotation_text, attachment_names, occurred_at, occurred_at_ms, source
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(document_key) ${conflict}
-    `).run(...values);
+    `);
+    return (document) => {
+      const durableMetadata = indexedDurableMessageMetadata(document);
+      const occurredAt = String(document.occurredAt ?? "").trim() || null;
+      const occurredAtMs = occurredAt ? Date.parse(occurredAt) : 0;
+      const source = document.source ?? "history";
+      removeLegacy.run(legacySearchDocumentKey(document), source);
+      write.run(
+        searchDocumentKey(document),
+        document.provider,
+        document.threadId,
+        document.turnThreadId ?? document.threadId,
+        document.turnId,
+        document.itemId,
+        document.role,
+        String(document.clientUserMessageId ?? "").trim(),
+        durableMetadata.messageKey,
+        durableMetadata.sourceAlias,
+        durableMetadata.semanticSlot,
+        durableMetadata.pinEligible === true ? 1 : 0,
+        String(document.text ?? "").trim(),
+        String(document.author ?? "").trim(),
+        String(document.annotationText ?? "").trim(),
+        String(document.attachmentNames ?? "").trim(),
+        occurredAt,
+        Number.isFinite(occurredAtMs) ? occurredAtMs : 0,
+        source,
+      );
+    };
   }
 
   #searchHistoryFingerprint(task) {
@@ -1907,6 +2193,7 @@ export class LocalTaskSyncStore {
       DELETE FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND source = 'history'
     `);
+    const writeDocument = this.#searchDocumentWriter();
     for (const turn of turns) {
       if (!turn.id) continue;
       removeTurn.run(provider, threadId, turn.id);
@@ -1951,7 +2238,7 @@ export class LocalTaskSyncStore {
         const attachmentNames = (Array.isArray(message?.attachments) ? message.attachments : [])
           .map((attachment) => String(attachment?.name ?? "").trim()).filter(Boolean).join(" \n");
         if (!text && !annotationText && !attachmentNames) continue;
-        this.#writeSearchDocument({
+        writeDocument({
           provider,
           threadId,
           turnThreadId: threadId,
@@ -1991,35 +2278,82 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #backfillJournalSearchIndex() {
-    const rows = this.#database.prepare(`
-      SELECT provider, thread_id, task_thread_id, turn_id, record_json
-      FROM journal_records ORDER BY completed_at_ms
-    `).all();
-    for (const row of rows) {
-      let record;
-      try { record = JSON.parse(String(row.record_json ?? "{}")); } catch { continue; }
-      if (record?.aggregateOnly === true || String(record?.parentThreadId ?? "").trim()) continue;
-      const provider = String(row.provider ?? record?.provider ?? "").trim().toLowerCase();
-      const threadId = String(row.task_thread_id ?? record?.taskThreadId ?? row.thread_id ?? "").trim();
-      const turnThreadId = String(row.thread_id ?? record?.threadId ?? threadId).trim();
-      const turnId = String(row.turn_id ?? record?.turnId ?? "").trim();
-      if (!provider || !threadId || !turnId) continue;
-      for (const candidate of [
-        { role: "user", itemId: `${turnId}:prompt`, text: record?.prompt, occurredAt: record?.startedAt },
-        { role: "agent", itemId: `${turnId}:answer`, text: record?.body ?? record?.text, occurredAt: record?.completedAt },
-      ]) {
-        if (!String(candidate.text ?? "").trim()) continue;
-        this.#writeSearchDocument({
-          provider,
-          threadId,
-          turnThreadId,
-          turnId,
-          ...candidate,
-          source: "journal",
-        }, { replace: false });
-      }
+  #journalSearchRange(previous, identity) {
+    const prefix = `${SEARCH_BACKFILL_VERSION}:`;
+    const after = previous.startsWith(prefix) ? journalRevision(previous.slice(prefix.length)) : null;
+    const through = journalRevision(identity);
+    if (after === null || through === null || after >= through) return null;
+    const index = this.#database.prepare("PRAGMA index_info(journal_records_changed_idx)").get();
+    if (index?.name !== "changed_revision") return null;
+    const reset = this.#database.prepare(`
+      SELECT value FROM journal_store_meta WHERE key = 'journal_ingest_reset_revision'
+    `).get();
+    if (reset) {
+      const resetRevision = journalRevision(`revision:${reset.value}`);
+      if (resetRevision === null || resetRevision > after) return null;
     }
+    return [after, through];
+  }
+
+  #backfillJournalSearchIndex(previous, identity, startStartupSpan) {
+    // The existing version is committed with the documents in this same
+    // transaction. Only the owning journal's monotonic cursor can narrow it.
+    const range = this.#journalSearchRange(previous, identity);
+    const incremental = range !== null;
+    const rows = measureStartupWork(startStartupSpan, "pre-web-journal-search-read", () => {
+      const columns = "provider, thread_id, task_thread_id, turn_id, record_json";
+      const filter = incremental ? "WHERE changed_revision > ? AND changed_revision <= ?" : "";
+      // Pick the legacy sorter without reading any record_json into JavaScript.
+      const legacyOrder = incremental && this.#database.prepare(`
+        SELECT 1 FROM journal_records ${filter}
+          AND (typeof(completed_at_ms) NOT IN ('null', 'integer', 'real')
+            OR typeof(provider) <> 'text' OR typeof(thread_id) <> 'text' OR typeof(turn_id) <> 'text')
+        LIMIT 1
+      `).get(...range);
+      if (incremental && !legacyOrder) {
+        // Sort references to the records instead of copying record_json through
+        // SQLite's temporary sorter. Keep BINARY ties and exact SQLite integers.
+        const read = this.#database.prepare(`
+          SELECT ${columns}, completed_at_ms,
+            CAST(provider AS BLOB) AS provider_order, CAST(thread_id AS BLOB) AS thread_order,
+            CAST(turn_id AS BLOB) AS turn_order
+          FROM journal_records ${filter}
+        `);
+        read.setReadBigInts(true);
+        return read.all(...range).sort(compareJournalSearchOrder);
+      }
+      return this.#database.prepare(`
+        SELECT ${columns} FROM journal_records ${filter}
+        ORDER BY completed_at_ms${incremental ? ", provider, thread_id, turn_id" : ""}
+      `).all(...(range ?? []));
+    }, { incremental });
+    measureStartupWork(startStartupSpan, "pre-web-journal-search-apply", () => {
+      const writeDocument = this.#searchDocumentWriter({ replace: false });
+      for (const row of rows) {
+        let record;
+        try { record = JSON.parse(String(row.record_json ?? "{}")); } catch { continue; }
+        if (record?.aggregateOnly === true || String(record?.parentThreadId ?? "").trim()) continue;
+        const provider = String(row.provider ?? record?.provider ?? "").trim().toLowerCase();
+        const threadId = String(row.task_thread_id ?? record?.taskThreadId ?? row.thread_id ?? "").trim();
+        const turnThreadId = String(row.thread_id ?? record?.threadId ?? threadId).trim();
+        const turnId = String(row.turn_id ?? record?.turnId ?? "").trim();
+        if (!provider || !threadId || !turnId) continue;
+        for (const candidate of [
+          { role: "user", itemId: `${turnId}:prompt`, text: record?.prompt, occurredAt: record?.startedAt },
+          { role: "agent", itemId: `${turnId}:answer`, text: record?.body ?? record?.text, occurredAt: record?.completedAt },
+        ]) {
+          if (!String(candidate.text ?? "").trim()) continue;
+          writeDocument({
+            provider,
+            threadId,
+            turnThreadId,
+            turnId,
+            ...candidate,
+            source: "journal",
+          });
+        }
+      }
+    }, { incremental, rows: rows.length });
   }
 
   #journalBackfillIdentity() {
@@ -2052,8 +2386,9 @@ export class LocalTaskSyncStore {
     const current = this.#database.prepare(
       "SELECT value FROM task_read_model_meta WHERE key = ?",
     ).get(key);
-    if (String(current?.value ?? "") === version) return false;
-    backfill();
+    const previous = String(current?.value ?? "");
+    if (previous === version) return false;
+    backfill(previous);
     this.#database.prepare(`
       INSERT INTO task_read_model_meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -2061,13 +2396,22 @@ export class LocalTaskSyncStore {
     return true;
   }
 
-  #transaction(run) {
+  #transaction(run, commitTiming = null) {
     this.#database.exec("BEGIN IMMEDIATE");
     try {
       const changesBefore = this.#database.prepare("SELECT total_changes() AS count").get().count;
       const result = run();
       const changed = this.#database.prepare("SELECT total_changes() AS count").get().count !== changesBefore;
-      this.#database.exec("COMMIT");
+      let finishCommit;
+      try { finishCommit = commitTiming?.start?.("history-terminal-repair-commit", { synchronous: true }); }
+      catch { /* Tracing must not interrupt a commit. */ }
+      let outcome = "failed";
+      try {
+        this.#database.exec("COMMIT");
+        outcome = "succeeded";
+      } finally {
+        try { finishCommit?.(outcome); } catch { /* Preserve the SQLite outcome. */ }
+      }
       if (changed) this.#revision += 1;
       return result;
     } catch (error) {
@@ -2153,9 +2497,40 @@ export class LocalTaskSyncStore {
     console.log(`Migrated ${tasks.length} task(s) from ${path.basename(this.#filePath)} to SQLite and removed the verified source (${sourceInfo.size} bytes).`);
   }
 
-  async load() {
+  #scheduleOrderBackfill() {
+    if (this.#orderBackfill) return;
+    const db = this.#database;
+    const migrate = async () => {
+      const missing = db.prepare(`SELECT provider, thread_id AS threadId FROM task_read_model_tasks t
+        WHERE NOT EXISTS (SELECT 1 FROM chat_thread_totals s WHERE s.provider=t.provider AND s.thread_id=t.thread_id)
+        AND EXISTS (SELECT 1 FROM task_read_model_turns r WHERE r.provider=t.provider AND r.thread_id=t.thread_id)
+        ORDER BY t.updated_at_ms DESC LIMIT 1`);
+      for (;;) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (this.#database !== db || !missing.get()) return;
+        await this.#mutations.run(() => {
+          if (this.#database !== db) return;
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            const thread = missing.get();
+            if (thread) rebuildHistoryOrder(db, thread);
+            db.exec("COMMIT");
+          } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+          }
+        }, { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:history-order-backfill" });
+      }
+    };
+    this.#orderBackfill = migrate().catch(error => {
+      console.warn("Cannot backfill chat history order:", error.message);
+    }).finally(() => { this.#orderBackfill = null; });
+  }
+
+  async load({ startStartupSpan = null } = {}) {
     await this.#open();
     await this.#migrateLegacyFile();
+    const startupSqlite = startStartupSpan?.("pre-web-task-sync-sqlite");
     await this.#mutations.run(() => this.#transaction(() => {
       this.#recoverTerminalCommandIdentities();
       this.#runVersionedBackfill(
@@ -2183,9 +2558,16 @@ export class LocalTaskSyncStore {
       this.#runVersionedBackfill(
         "backfill_journal_message_search_version",
         `${SEARCH_BACKFILL_VERSION}:${journalIdentity}`,
-        () => this.#backfillJournalSearchIndex(),
+        previous => this.#backfillJournalSearchIndex(previous, journalIdentity, startStartupSpan),
       );
-    }), { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:load" });
+    }), {
+      timeoutMs: this.#mutationTimeoutMs,
+      requestId: "task-sync:load",
+      ...(startupSqlite ? { onTiming: ({ outcome, queueWaitMs, persistenceMs, contentionWaitMs, attempts }) =>
+        startupSqlite.finish({ outcome: outcome === "ok" ? "succeeded" : "failed",
+          sqliteBusyWaitMs: contentionWaitMs, metadata: { queueWaitMs, persistenceMs, attempts } }) } : {}),
+    });
+    this.#scheduleOrderBackfill();
     return this;
   }
 
@@ -2288,17 +2670,24 @@ export class LocalTaskSyncStore {
     return true;
   }
 
-  recordHistory(task, history, snapshot = null, nowMs = Date.now()) {
+  recordHistory(task, history, snapshot = null, nowMs = Date.now(), { onTiming = null } = {}) {
+    const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
     const capturedHistory = structuredClone(history);
-    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs), {
+    const timing = onTiming ? {
+      captureMs: performance.now() - captureStartedAt,
+      transactionMs: 0,
+      committedAt: null,
+    } : null;
+    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
+      ...(timing ? { onTiming: (queueTiming) => onTiming({ ...queueTiming, ...timing }) } : {}),
     });
   }
 
-  #recordHistory(task, history, snapshot, nowMs) {
+  #recordHistory(task, history, snapshot, nowMs, timing) {
     const existing = this.#readTask(task, true) ?? {};
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
@@ -2331,12 +2720,18 @@ export class LocalTaskSyncStore {
     const searchChanged = this.#searchHistoryFingerprint(next) !== searchFingerprint;
     if (!next) return false;
     if (!metadataChanged && !historyChanged && !searchChanged) return false;
-    this.#transaction(() => {
-      if (metadataChanged || historyChanged) this.#writeTask(next);
-      if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
-      if (historyChanged) this.#writeHistory(next, cleanedHistory);
-      this.#prune();
-    });
+    const transactionStartedAt = timing ? performance.now() : null;
+    try {
+      this.#transaction(() => {
+        if (metadataChanged || historyChanged) this.#writeTask(next);
+        if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
+        if (historyChanged) this.#writeHistory(next, cleanedHistory);
+        this.#prune();
+      });
+      if (timing) timing.committedAt = performance.now();
+    } finally {
+      if (timing) timing.transactionMs += (timing.committedAt ?? performance.now()) - transactionStartedAt;
+    }
     return Boolean(metadataChanged || historyChanged);
   }
 
@@ -2547,72 +2942,101 @@ export class LocalTaskSyncStore {
   }
 
   async readHistoryPage(references, options = {}) {
-    const page = this.historyPage(references, options);
+    const { timing } = options;
+    const database = this.#database;
+    const readChanges = database?.prepare(
+      "SELECT total_changes() AS local_changes, data_version AS external_version FROM pragma_data_version",
+    );
+    const before = readChanges?.get();
+    const read = () => this.historyPage(references, options);
+    const page = timing ? timing.sync("history-sqlite-page", read) : read();
     const candidates = page.items.filter(({ turn }) => (
       turn.completed === true && turn.active !== true
-      && turn.userMessageAuthority !== "terminal-ledger"
+      && turn.userMessageRecoveryVersion !== TERMINAL_USER_RECOVERY_VERSION
     )).map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
     if (!candidates.length) return page;
-    await this.#mutations.run(() => this.#transaction(() => (
-      this.#recoverTerminalCommandIdentities(candidates)
-    )), { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:page-terminal-recovery" });
-    return this.historyPage(references, options);
+    const repair = () => this.#mutations.run(() => this.#transaction(() => (
+      this.#recoverTerminalCommandIdentities(candidates, timing)
+    ), timing), {
+      timeoutMs: this.#mutationTimeoutMs,
+      requestId: "task-sync:page-terminal-recovery",
+      onTiming: timing?.sqliteMutation?.("history-terminal-identity-repair-sqlite"),
+    });
+    if (timing) await timing.measure("history-terminal-identity-repair", repair);
+    else await repair();
+    // SQLite counts writes on this connection even outside #transaction.
+    // data_version covers commits by other connections while recovery waits.
+    if (this.#database === database) {
+      const after = readChanges.get();
+      if (after.local_changes === before.local_changes && after.external_version === before.external_version) return page;
+    }
+    return timing ? timing.sync("history-sqlite-reread", read) : read();
   }
 
   historyPage(references, {
     before,
     limit = 10,
+    timing,
     ...visibility
   } = {}) {
+    const measure = (stage, operation) => timing ? timing.sync(stage, operation) : operation();
+    const pageItems = rows => measure("history-hydrate-rows", () => this.#pageItems(rows));
     const normalizedReferences = normalizedHistoryReferences(references);
     if (!normalizedReferences.length) {
       return { total: 0, messageTotal: 0, start: 0, end: 0, items: [] };
     }
-    const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 10), 20));
-    const query = historyPageQuery(normalizedReferences, visibility);
-    const aggregate = this.#database.prepare(`${query.cte}
-      SELECT COUNT(*) AS total, COALESCE(SUM(message_count), 0) AS message_total
-      FROM base_turns
-    `).get(...query.params);
-    const total = Number(aggregate?.total) || 0;
+    const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 10), 30));
     const requestedEnd = Number(before);
-    const end = Number.isSafeInteger(requestedEnd)
-      ? Math.max(0, Math.min(requestedEnd, total))
-      : total;
-    const start = Math.max(0, end - safeLimit);
-    if (start === end) {
-      return {
-        total,
-        messageTotal: Number(aggregate?.message_total) || 0,
-        start,
-        end,
-        items: [],
-      };
+    const beforePosition = Number.isSafeInteger(requestedEnd) ? Math.max(0, requestedEnd) : null;
+    if (visibility.hiddenTurnIdPrefixes?.length === 1
+      && visibility.hiddenTurnIdPrefixes[0] === CHAT_HISTORY_VISIBILITY.hiddenTurnIdPrefixes[0]
+      && visibility.hiddenProvider === CHAT_HISTORY_VISIBILITY.hiddenProvider
+      && visibility.emptyCompletionText === CHAT_HISTORY_VISIBILITY.emptyCompletionText
+      && Object.keys(visibility).length === 3) {
+      this.#database.exec("SAVEPOINT chat_history_page");
+      try {
+        const page = indexedChatPage(this.#database, normalizedReferences, beforePosition, safeLimit, measure);
+        if (page) {
+          const { rows, ...bounds } = page;
+          return { ...bounds, items: pageItems(rows) };
+        }
+        this.#scheduleOrderBackfill();
+      } finally {
+        this.#database.exec("RELEASE chat_history_page");
+      }
     }
-    const rows = this.#database.prepare(`${query.cte}, selected_page AS (
+    const query = historyPageQuery(normalizedReferences, visibility);
+    // Share the narrow per-turn counts and chronology between totals and page selection.
+    const rows = measure("history-fallback-query", () => this.#database.prepare(`${query.cte}, totals AS (
+      SELECT COUNT(*) AS total, COALESCE(SUM(message_count), 0) AS message_total FROM base_turns
+    ), bounds AS (
+      SELECT total, message_total, MIN(COALESCE(?, total), total) AS page_end FROM totals
+    ), selected_page AS (
       SELECT provider, thread_id, position, chronology_anchor, source_order
       FROM visible_turns
       ORDER BY chronology_anchor, source_order, position
-      LIMIT ? OFFSET ?
+      LIMIT (SELECT MIN(page_end, ?) FROM bounds)
+      OFFSET (SELECT MAX(0, page_end - ?) FROM bounds)
     )
-      SELECT turns.* FROM selected_page
-      JOIN task_read_model_turns turns
+      SELECT bounds.*, turns.* FROM bounds
+      LEFT JOIN selected_page ON 1
+      LEFT JOIN task_read_model_turns turns
         ON turns.provider = selected_page.provider AND turns.thread_id = selected_page.thread_id
         AND turns.position = selected_page.position
       ORDER BY selected_page.chronology_anchor, selected_page.source_order, selected_page.position
-    `).all(...query.params, end - start, start);
-    const history = this.#hydrateHistoryRows(rows);
-    return {
-      total,
-      messageTotal: Number(aggregate?.message_total) || 0,
-      start,
-      end,
-      items: history.map((turn, index) => ({
-        provider: String(rows[index].provider),
-        threadId: String(rows[index].thread_id),
-        turn,
-      })),
-    };
+    `).all(...query.params, beforePosition, safeLimit, safeLimit));
+    const { total, message_total: messageTotal, page_end: end } = rows[0];
+    const start = Math.max(0, end - safeLimit);
+    if (start === end) return { total, messageTotal, start, end, items: [] };
+    return { total, messageTotal, start, end, items: pageItems(rows) };
+  }
+
+  #pageItems(rows) {
+    return this.#hydrateHistoryRows(rows).map((turn, index) => ({
+      provider: String(rows[index].provider),
+      threadId: String(rows[index].thread_id),
+      turn,
+    }));
   }
 
   snapshot(task, {

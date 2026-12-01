@@ -97,6 +97,147 @@ const tasks = [
   task("7", { status: "done", workflowStatus: "done" }),
 ];
 
+test("Dashboard renders current cards on first reveal and updates only addressed rows", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    for (const width of [1280, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 840 } });
+      try {
+        await openFixture(page, { grouping: "on" });
+        const evidence = await page.evaluate(async ({ tasks, workspaces }) => {
+          const root = document.documentElement;
+          const board = document.querySelector("[data-task-board-columns]");
+          const rail = document.querySelector("[data-workspace-task-list]");
+          const card = (id) => board.querySelector(`[data-board-task-id="${id}"]`);
+          const title = (id) => card(id)?.querySelector(".board-task-title")?.textContent;
+          const view = (name) => document.querySelector(`[data-view-button="${name}"]`).click();
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+          const boardApi = window.AgentHubTaskBoard;
+          const payload = { tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream" };
+          boardApi.setSnapshot(payload);
+          const initial = { view: root.dataset.view, surface: root.dataset.surface,
+            boardCards: board.querySelectorAll("[data-board-task-id]").length,
+            railCards: rail.querySelectorAll("[data-board-task-id]").length };
+          const patchTask = (updates) => {
+            payload.tasks = payload.tasks.map(task => task.id === "1"
+              ? { ...task, ...updates, revision: task.revision + 1 } : task);
+            boardApi.setSnapshot(payload);
+          };
+          patchTask({ title: "Latest before reveal" });
+          view("dashboard");
+          await frame();
+          const first = { view: root.dataset.view, title: title("1"),
+            cards: board.querySelectorAll("[data-board-task-id]").length };
+          const railBefore = rail.querySelector('[data-board-task-id="1"]');
+          const other = card("2");
+          const column = other.closest("[data-board-column-id]");
+          other.focus();
+          patchTask({ title: "Visible update" });
+          const update = { title: title("1"), keepsOther: card("2") === other,
+            keepsColumn: card("2").closest("[data-board-column-id]") === column,
+            keepsFocus: document.activeElement === other,
+            hiddenRailChanged: rail.querySelector('[data-board-task-id="1"]') !== railBefore };
+          view("chat");
+          patchTask({ title: "First hidden update" });
+          patchTask({ title: "Second hidden update" });
+          const boardTitleWhileHidden = title("1");
+          view("dashboard");
+          await frame();
+          const afterHidden = { title: title("1"), keepsOther: card("2") === other };
+          patchTask({ workflowStatus: "testing" });
+          const afterMove = { status: card("1").querySelector("[data-workflow-status]").dataset.workflowStatus,
+            cards: board.querySelectorAll("[data-board-task-id]").length };
+          return { initial, first, update, boardTitleWhileHidden, afterHidden, afterMove };
+        }, { tasks, workspaces });
+        assert.equal(evidence.initial.view, "chat");
+        assert.equal(evidence.initial.boardCards, 0);
+        assert.equal(evidence.initial.railCards, evidence.initial.surface === "mobile" ? 0 : 3);
+        assert.deepEqual(evidence.first, { view: "dashboard", title: "Latest before reveal", cards: 6 });
+        assert.deepEqual(evidence.update, { title: "Visible update", keepsOther: true, keepsColumn: true,
+          keepsFocus: true, hiddenRailChanged: false });
+        assert.equal(evidence.boardTitleWhileHidden, "Visible update");
+        assert.deepEqual(evidence.afterHidden, { title: "Second hidden update", keepsOther: true });
+        assert.deepEqual(evidence.afterMove, { status: "testing", cards: 6 });
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Collapsed separate task column defers card updates but keeps its count current", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true"));
+    await openFixture(page);
+    const evidence = await page.evaluate(async ({ tasks, workspaces }) => {
+      const panel = document.querySelector("[data-workspace-task-panel]");
+      const toggle = document.querySelector("[data-activity-task-toggle]");
+      const heading = toggle.querySelector("[data-activity-task-heading]");
+      const card = (id) => panel.querySelector(`[data-board-task-id="${id}"]`);
+      const title = (id) => card(id)?.querySelector(".board-task-title")?.textContent;
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const snapshot = { tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream" };
+      const update = (id, values) => {
+        snapshot.tasks = snapshot.tasks.map(task => task.id === id
+          ? { ...task, ...values, revision: task.revision + 1 } : task);
+        window.AgentHubTaskBoard.setSnapshot(snapshot);
+      };
+      window.AgentHubTaskBoard.setSnapshot(snapshot);
+      await frame();
+      const target = card("1");
+      const neighbor = card("2");
+      const initial = { ready: !!target && !!neighbor, count: heading.textContent, toggleVisible: !toggle.hidden };
+      const records = [];
+      const observer = new MutationObserver(batch => records.push(...batch));
+      observer.observe(panel, { childList: true, subtree: true });
+      const readHidden = () => ({
+        display: getComputedStyle(panel).display, count: heading.textContent,
+        replaces: records.splice(0).length, keepsTarget: card("1") === target,
+      });
+      toggle.click();
+      await frame();
+      update("1", { title: "First hidden update" });
+      await frame();
+      const first = readHidden();
+      update("1", { title: "Second hidden update" });
+      await frame();
+      const second = readHidden();
+      toggle.click();
+      await frame();
+      const reopened = { display: getComputedStyle(panel).display,
+        title: title("1"), keepsNeighbor: card("2") === neighbor };
+      toggle.click();
+      await frame();
+      records.length = 0;
+      update("2", { status: "done" });
+      await frame();
+      const changedCount = { writes: records.length, count: heading.textContent, keepsNeighbor: card("2") === neighbor };
+      toggle.click();
+      await frame();
+      const afterCount = { title: title("1"), neighborRemoved: !card("2") };
+      observer.disconnect();
+      return { initial, first, second, reopened, changedCount, afterCount };
+    }, { tasks: [task("1"), task("2")], workspaces });
+    assert.deepEqual(evidence.initial, { ready: true, count: "Задачи (2)", toggleVisible: true });
+    for (const hidden of [evidence.first, evidence.second]) {
+      assert.deepEqual(hidden, { display: "none", count: "Задачи (2)", replaces: 0, keepsTarget: true });
+    }
+    assert.notEqual(evidence.reopened.display, "none");
+    assert.equal(evidence.reopened.title, "Second hidden update");
+    assert.equal(evidence.reopened.keepsNeighbor, true);
+    assert.deepEqual(evidence.changedCount, { writes: 0, count: "Задачи (1)", keepsNeighbor: true });
+    assert.deepEqual(evidence.afterCount, { title: "Second hidden update", neighborRemoved: true });
+  } finally {
+    await browser.close();
+  }
+});
+
 async function setBoard(page, boardWorkspaces = workspaces) {
   await page.evaluate(({ tasks, workspaces }) => {
     document.documentElement.dataset.view = "dashboard";
@@ -959,7 +1100,7 @@ test("activity rail keeps running effects and drags compact Tasks into the compo
     await openFixture(page);
     await page.evaluate(({ tasks, workspaces }) => {
       document.documentElement.dataset.view = "chat";
-      document.documentElement.dataset.streamStatusEffect = "energy";
+      document.documentElement.dataset.streamStatusEffect = "dynamic";
       window.AgentHub.setTasks([{
         id: "conversation", workspaceId: "one", workspaceName: "Hub",
         streamId: "stream", streamName: "Sirius", title: "Hub", provider: "codex",
@@ -972,10 +1113,10 @@ test("activity rail keeps running effects and drags compact Tasks into the compo
     }, { tasks, workspaces });
     const effect = await page.locator(".activity-stream-item[data-running]")
       .evaluate((element) => {
-        const layer = element.querySelector(".stream-tab-status-layer");
-        return layer && getComputedStyle(layer, "::before").animationName;
+        const layer = element.querySelector(".stream-effect-layer");
+        return layer && getComputedStyle(layer.querySelector(".stream-run-track")).animationName;
       });
-    assert.equal(effect, "stream-energy-charge");
+    assert.equal(effect, "stream-track-clockwise");
     const source = await page.locator(".board-task-card.is-compact").first().boundingBox();
     const target = await page.locator(".chat-pane").boundingBox();
     await page.mouse.move(source.x + 30, source.y + 25);
@@ -988,6 +1129,14 @@ test("activity rail keeps running effects and drags compact Tasks into the compo
     await reference.waitFor({ state: "visible" });
     assert.equal(await reference.count(), 1);
     assert.match(await reference.innerText(), /HUB-1/u);
+    assert.equal(await page.locator("[data-toast].visible").count(), 0);
+    if (process.env.AGENT_HUB_TEST_SCREENSHOT) await page.screenshot({ path: process.env.AGENT_HUB_TEST_SCREENSHOT });
+    await page.evaluate(({ tasks, workspaces }) => {
+      document.documentElement.dataset.view = "dashboard";
+      window.AgentHubTaskBoard.setSnapshot({ tasks: [{ ...tasks[0], triageStatus: "failed", triageError: "Historical failure" }], workspaces });
+    }, { tasks, workspaces });
+    await page.locator("[data-board-task-id]:visible").first().dblclick();
+    assert.equal(await page.getByRole("button", { name: "Повторить Spark", exact: true }).count(), 0);
     assert.deepEqual(await page.evaluate(() => window.__boardActions), []);
     assert.deepEqual(errors, []);
   } finally {
@@ -1004,7 +1153,7 @@ test("activity rail clips running effects to each card without horizontal overfl
     await openFixture(page);
     await page.evaluate(() => {
       document.documentElement.dataset.view = "chat";
-      document.documentElement.dataset.streamStatusStyle = "fill";
+      document.documentElement.dataset.streamStatusStyle = "edge";
       window.AgentHub.setTasks(["Sirius", "S3"].map((name, index) => ({
         id: `conversation-${index}`, workspaceId: "one", workspaceName: "Agent HUB",
         streamId: `stream-${index}`, streamName: name, title: "Agent HUB", provider: "codex",
@@ -1013,7 +1162,7 @@ test("activity rail clips running effects to each card without horizontal overfl
           providerStart: { turnId: `turn-${index}`, state: "observed" } },
       })));
     });
-    const checks = await page.evaluate(() => ["scanner", "energy", "impulse", "breath"].flatMap((effect) => {
+    const checks = await page.evaluate(() => ["static", "dynamic"].flatMap((effect) => {
       document.documentElement.dataset.streamStatusEffect = effect;
       return [0, 500, 1200].map((time) => {
         for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = time; }
@@ -1021,7 +1170,7 @@ test("activity rail clips running effects to each card without horizontal overfl
           effect, time,
           cards: [...document.querySelectorAll(".activity-stream-item[data-running]")].map((card) => {
             const outer = card.getBoundingClientRect();
-            const layer = card.querySelector(".stream-tab-status-layer").getBoundingClientRect();
+            const layer = card.querySelector(".stream-effect-layer").getBoundingClientRect();
             return { clipped: getComputedStyle(card).overflow === "hidden",
               inside: layer.left >= outer.left && layer.top >= outer.top
                 && layer.right <= outer.right && layer.bottom <= outer.bottom };

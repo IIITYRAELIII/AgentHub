@@ -56,6 +56,28 @@ function token(input, cache, output, reasoning, cacheWrite = 0) {
   };
 }
 
+test("GPT-6.2 rollout distinguishes a measured cache zero from a missing counter", () => {
+  const turnId = "gpt62-usage";
+  const model = "gpt-6.2-sol";
+  for (const measured of [false, true]) {
+    const raw = {
+      input_tokens: 100_000, output_tokens: 10_000, total_tokens: 110_000,
+      ...(measured ? { cached_input_tokens: 0 } : {}),
+    };
+    const records = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+      { type: "turn_context", payload: { turn_id: turnId, model } },
+      response(turnId),
+      { type: "event_msg", payload: { type: "token_count", info: { last_token_usage: raw } } },
+    ];
+    if (measured) records.push({ type: "token_usage_record", payload: { turn_id: turnId, turn_token_usage: raw } });
+    const observed = codexTurnUsageFromJsonl(records.map(line).join("\n"), turnId);
+    assert.equal(observed.reported, true);
+    assert.equal(observed.usage.cachedInputTokens, 0);
+    assert.equal(observed.usage.measuredTokenFields.split(",").includes("cachedInputTokens"), measured);
+  }
+});
+
 test("exact Codex totals retain cache writes and only long individual requests", async () => {
   const turnId = "pricing-turn";
   const records = [
@@ -1793,6 +1815,27 @@ test("incremental retries scan only bytes appended after the first large pass", 
   assert.equal(result.usage.inputTokens, 50);
 });
 
+test("incremental rollout decoding keeps UTF-8 split across chunks and skips malformed CRLF lines", async () => {
+  const final = line(response("turn-1", "message", {
+    role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Готово 🦊" }],
+  }));
+  const source = Buffer.from([
+    "", line({ type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } }),
+    "{malformed", final, line(token(50, 40, 5, 1)),
+    line({ timestamp: "2026-07-27T01:00:00.000Z", type: "event_msg",
+      payload: { type: "task_complete", turn_id: "turn-1" } }),
+  ].join("\r\n"));
+  const split = source.indexOf(Buffer.from("🦊")) + 2;
+  const result = await scanCodexTurnJsonlIncrementally("chunked-rollout.jsonl", "turn-1", {
+    attempts: 1,
+    findTurnStartImpl: async () => 0,
+    createReadStreamImpl: () => Readable.from([source.subarray(0, split), source.subarray(split)]),
+  });
+  assert.equal(result.finalAnswer, "Готово 🦊");
+  assert.equal(result.usage.inputTokens, 50);
+  assert.equal(result.status, "completed");
+});
+
 test("cold exact-turn lookup searches backward and scans forward from task start", async () => {
   const oldPrefix = Array.from({ length: 64 }, (_, index) => `${line({
     type: "event_msg",
@@ -1840,6 +1883,50 @@ test("cold exact-turn lookup searches backward and scans forward from task start
   assert.deepEqual(starts, [start]);
   assert.equal(result.status, "completed");
   assert.equal(result.usage.inputTokens, 70);
+});
+
+test("backward lookup crosses a long record and respects escaped starts and byte boundaries", async () => {
+  const prefix = Buffer.from('{"padding":"🦊"}\r\n\r\n');
+  const started = Buffer.from(String.raw`{"type":"event_msg","payload":{"type":"task_\u0073tarted","turn_id":"turn-1"}}`);
+  const source = Buffer.concat([
+    prefix, started, Buffer.from('\r\n' + JSON.stringify({ payload: "x".repeat(16384) }) + '\n{"bad"'),
+  ]);
+  const openImpl = async () => ({
+    stat: async () => ({ size: source.length }),
+    read: async (buffer, offset, length, position) => {
+      const chunk = source.subarray(position, position + length);
+      chunk.copy(buffer, offset);
+      return { bytesRead: chunk.length };
+    },
+    close: async () => {},
+  });
+  for (const chunkBytes of [17, started.length, 1024, source.length]) {
+    assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "turn-1", {
+      openImpl, chunkBytes,
+    }), prefix.length);
+  }
+});
+
+test("backward lookup keeps split lifecycle markers and skips blocks of unrelated lines", async () => {
+  const prefix = Buffer.from('{"padding":"🦊"}\r\n');
+  const tail = Buffer.from('\r\n' + '{"type":"unrelated"}\n'.repeat(100));
+  for (const marker of ["task_started", String.raw`task_\u0073tarted`]) {
+    const start = Buffer.from(`{"type":"event_msg","payload":{"turn_id":"exact","type":"${marker}"}}`);
+    const source = Buffer.concat([prefix, start, tail]);
+    const openImpl = async () => ({
+      stat: async () => ({ size: source.length }),
+      read: async (buffer, offset, length, position) => ({
+        bytesRead: source.copy(buffer, offset, position, position + length),
+      }),
+      close: async () => {},
+    });
+    for (let split = 1; split < marker.length; split += 1) {
+      const boundary = prefix.length + start.indexOf(marker) + split;
+      const options = { openImpl, chunkBytes: source.length - boundary };
+      assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "exact", options), prefix.length);
+      assert.equal(await findCodexTurnStartOffsetFromTail("fixture.jsonl", "missing", options), 0);
+    }
+  }
 });
 
 test("incremental scanner handles a large JSONL record split into tiny chunks", async () => {

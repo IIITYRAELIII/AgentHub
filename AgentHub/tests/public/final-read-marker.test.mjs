@@ -70,6 +70,51 @@ async function readFixture(page, next = readySnapshot()) {
   return diagnostics;
 }
 
+test('mixed unread opens at the direct final outside the tail and leaves the later service reply unread', async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const next = readySnapshot();
+    const task = next.tasks.find(entry => entry.streamId === 'stream-b');
+    task.latestFinal.interstreamOnly = true;
+    task.priorityFinal = { ...task.latestFinal, interstreamOnly: false, turnId: 'mine',
+      completedAt: '2026-10-06T06:00:00.000Z' };
+    const diagnostics = await readFixture(page, next);
+    await page.evaluate(() => {
+      const original = window.__agentHubVscode.postMessage;
+      window.__agentHubVscode.postMessage = message => {
+        if (message.action !== 'open-turn') return original(message);
+        const task = window.__agentHubFixture.snapshot.tasks.find(entry => entry.streamId === 'stream-b');
+        window.__openedPriority = message.params;
+        const result = { snapshot: window.__agentHubFixture.snapshot,
+          focusedTurn: { provider: 'codex', taskThreadId: 'thread-b', turnThreadId: 'thread-b', turnId: 'mine',
+            answer: 'Direct answer', completedAt: task.priorityFinal.completedAt, terminalRevision: 1, status: 'completed' },
+          history: { provider: 'codex', threadId: 'thread-b', streamId: 'stream-b', start: 1, end: 3, total: 3,
+            nextBefore: 1, items: [{ id: 'between', completed: true, status: 'completed',
+              answer: Array(100).fill('A later reply').join('\n\n'), completedAt: '2026-10-06T06:30:00Z' },
+              { id: 'final-turn', completed: true, terminalRevision: 1, status: 'completed',
+                answer: 'Service answer', completedAt: task.latestFinal.completedAt }] } };
+        queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+          data: { type: 'agenthub:control-result', id: message.id, ok: true, result } })));
+      };
+    });
+    const card = page.locator('[data-activity-task-id="stream-b"]');
+    assert.equal(await card.getAttribute('data-interstream-ready'), null);
+    await selectReady(page);
+    assert.equal(await page.evaluate(() => window.__openedPriority.turnId), 'mine');
+    assert.deepEqual(await page.evaluate(() => window.__readRequests.map(r => r.params.final.turnId)), ['mine']);
+    await page.waitForFunction(() => document.querySelector('[data-activity-task-id="stream-b"]')?.hasAttribute('data-interstream-ready'));
+    const visible = await page.evaluate(() => {
+      const scroll = document.querySelector('[data-chat-scroll]');
+      const target = scroll.querySelector('[data-role="agent"][data-turn-id="mine"]');
+      const rect = target.getBoundingClientRect(), viewport = scroll.getBoundingClientRect();
+      return rect.bottom > viewport.top && rect.top < viewport.bottom && scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight - 10;
+    });
+    assert.equal(visible, true);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
 async function selectReady(page) {
   await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
   await page.waitForFunction(() => document.querySelector('[data-chat-pane]')?.dataset.streamChatTaskId === 'stream-b');
@@ -103,7 +148,7 @@ test('confirmed exact read cannot be resurrected by a late unread snapshot on ei
     assert.ok(viewed && cleared);
     assert.equal(viewed.commandId, cleared.commandId);
     assert.equal(cleared.metadata.terminalRevision, 1);
-    assert.equal(cleared.metadata.codeMarker, 'hub291.read-marker.3');
+    assert.equal(cleared.metadata.codeMarker, 'hub500.read-marker.1');
     assert.equal(cleared.metadata.tabReady, false);
     assert.equal(cleared.metadata.cardReady, false);
     assert.ok(cleared.monotonicDurationMs < 1000, 'isolated ack-to-paint should finish without polling delay');
@@ -249,13 +294,16 @@ test('persisted cursor learned from a snapshot settles a lost reply and survives
   } finally { await page.close(); await browser.close(); }
 });
 
-test('late prior-revision acknowledgement cannot clear a new unread revision or active run', { timeout: 20000 }, async () => {
+test('view clears both markers before the receipt; a new unread revision and active run survive the late reply', { timeout: 20000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();
   try {
     await readFixture(page);
     await page.evaluate(() => { window.__readMode = 'hold'; });
     await selectReady(page);
+    await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]')?.hasAttribute('data-answer-ready')
+      && !document.querySelector('[data-activity-task-id="stream-b"]')?.hasAttribute('data-answer-ready'));
+    assert.equal(await page.evaluate(() => window.__readRequests.length), 1);
     await page.evaluate(() => { window.__historyMode = 'hold'; });
     const next = readySnapshot(2);
     await applyFixtureSnapshot(page, next);
@@ -452,3 +500,27 @@ for (const pending of [false, true]) {
     } finally { await page.close(); await browser.close(); }
   });
 }
+
+test('activity eyes clear only the requested exact ready finals', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1680, height: 1000 } });
+    const next = readySnapshot();
+    await readFixture(page, next);
+    const service = page.getByRole('button', { name: 'Снять отметки с межпоточных ответов' });
+    const all = page.getByRole('button', { name: 'Снять отметки со всех готовых ответов' });
+    await service.click();
+    assert.equal(await page.evaluate(() => window.__readRequests.length), 0);
+    await all.click();
+    await page.waitForFunction(() => window.__readRequests.length === 1);
+    const newer = readySnapshot(2);
+    newer.tasks.find(task => task.streamId === 'stream-b').latestFinal.interstreamOnly = true;
+    await applyFixtureSnapshot(page, newer);
+    await service.click();
+    await page.waitForFunction(() => window.__readRequests.length === 2);
+    assert.deepEqual(await page.evaluate(() => window.__readRequests.map(message =>
+      [message.params.streamId, message.params.final.revision])), [['stream-b', 1], ['stream-b', 2]]);
+  } finally {
+    await browser.close();
+  }
+});

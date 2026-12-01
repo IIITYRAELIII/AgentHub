@@ -18,9 +18,11 @@ export class AsyncSqliteMutationQueue {
     lastQueueWaitMs: 0, maxQueueWaitMs: 0, lastExecutionMs: 0, lastTotalMs: 0,
   };
 
-  async run(operation, { timeoutMs = 2_000, requestId = null, onTiming = null, recordMutationTiming = null } = {}) {
+  async run(operation, { timeoutMs = 2_000, requestId = null, retryContention = true, onTiming = null, recordMutationTiming = null } = {}) {
     if (typeof operation !== "function") throw new TypeError("SQLite mutation operation is required");
     const entry = { enqueuedAt: performance.now(), queueWaitMs: 0, executionMs: 0, retries: 0, exhausted: false };
+    // Count the pending writes ahead of this one at admission.
+    const queueDepth = this.#pending.size;
     let failure = null;
     this.#pending.add(entry);
     this.#diagnostics.queued += 1;
@@ -43,7 +45,7 @@ export class AsyncSqliteMutationQueue {
             try { return await operation(); }
             finally { persistenceMs += performance.now() - attemptAt; }
           } catch (error) {
-            if (!sqliteContention(error)) throw error;
+            if (!retryContention || !sqliteContention(error)) throw error;
             if (performance.now() >= deadline) {
               entry.exhausted = true;
               this.#diagnostics.exhausted += 1;
@@ -67,7 +69,7 @@ export class AsyncSqliteMutationQueue {
         entry.executionMs = performance.now() - startedAt;
         this.#diagnostics.lastExecutionMs = performance.now() - startedAt;
         try {
-          const recorded = onTiming?.({ queueWaitMs: startedAt - entry.enqueuedAt,
+          const recorded = onTiming?.({ queueDepth, queueWaitMs: startedAt - entry.enqueuedAt,
             executionMs: performance.now() - startedAt, persistenceMs, contentionWaitMs, attempts, outcome });
           recorded?.catch?.(() => {});
         } catch { /* Timing never owns persistence or its outcome. */ }

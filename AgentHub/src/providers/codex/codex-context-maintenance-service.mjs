@@ -201,6 +201,7 @@ export class CodexContextMaintenanceService {
     const duration = Math.max(1, Number(timeoutMs) || 5_000);
     const deadline = this.now() + duration;
     let idleSince = null;
+    const observation = {};
     let stage = "rollout-path";
     let timeout;
     // Bound each awaited read with the same deadline. Racing the whole polling
@@ -220,7 +221,7 @@ export class CodexContextMaintenanceService {
         ]);
         stage = "rollout-activity";
         const nativeIdle = rolloutPath
-          ? await Promise.race([this.readTurnIdle(rolloutPath, expectedTurnId), expired])
+          ? await Promise.race([this.readTurnIdle(rolloutPath, expectedTurnId, { observation }), expired])
           : false;
         // Recheck the managed run after the asynchronous observation.
         const run = this.runForTask(target);

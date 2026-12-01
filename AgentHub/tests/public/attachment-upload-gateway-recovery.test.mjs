@@ -39,6 +39,11 @@ for (const lostStage of ["begin", "chunk", "complete"]) test(`actual HTTP lost $
       }
       assert.ok(response.headers.get("Access-Control-Expose-Headers").includes("X-Agent-Hub-Upload-Request-Id"));
       assert.equal(response.headers.get("X-Agent-Hub-Upload-Request-Id"), init.headers["X-Agent-Hub-Upload-Request-Id"]);
+      if (init.method === "GET" && !url.searchParams.has("id")) {
+        const capabilities = await response.json();
+        delete capabilities.supportsSingleRequest;
+        return Response.json(capabilities);
+      }
       return response;
     },
   });

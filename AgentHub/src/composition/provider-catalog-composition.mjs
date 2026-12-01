@@ -18,6 +18,7 @@ import {
 import {
   catalogEntriesWithoutLiveActivity,
   codexCatalogEntry,
+  readCodexAdmissionActivity,
   readCodexRolloutActivity,
   selectExactActiveCodexTurnId,
 } from "../providers/codex/codex-rollout-activity.mjs";
@@ -82,8 +83,6 @@ export function createProviderCatalogComposition({
   claudeProviderTasks,
   codexCompletionService,
   claudeCompletionService,
-  codexRecoveryService,
-  claudeRecoveryService,
   codexTurnService,
   providerCancellationService,
   readCodexTaskSnapshot,
@@ -116,6 +115,7 @@ export function createProviderCatalogComposition({
   resolveCodexTaskActivity,
   providerTurnTelemetryStore = null,
   terminalCommits = null,
+  readCodexTerminalStatuses,
   commandTrace = null,
   receiptForMessage = () => null,
   persistNow = () => new Date().toISOString(),
@@ -127,6 +127,7 @@ export function createProviderCatalogComposition({
     rememberRolloutPath: rememberCodexRolloutPath,
     readActivity: readCodexRolloutActivity,
     runForTask: (reference) => taskRuns.forTask(reference),
+    readTerminalStatuses: readCodexTerminalStatuses,
     selectActiveTurnId: selectExactActiveCodexTurnId,
     capturedOwner: capturedCodexExecutionOwner,
     runtimeActive: codexObservedRuntimeActive,
@@ -183,6 +184,7 @@ export function createProviderCatalogComposition({
     claudeTaskSnapshots,
     claudeRuntimeState: (snapshot, options) => claudeRuntimeOwner.state(snapshot, options),
     readRolloutActivity: readCodexRolloutActivity,
+    readAdmissionRolloutActivity: readCodexAdmissionActivity,
     selectActiveTurnId: selectExactActiveCodexTurnId,
     resolveActivity: resolveCodexTaskActivity,
   });
@@ -200,9 +202,6 @@ export function createProviderCatalogComposition({
       readCodexTaskSnapshot,
       completeObservedCodexRun: (...args) => codexCompletionService.completeObserved(...args),
       completeManagedCodexRun: (...args) => codexCompletionService.completeManaged(...args),
-      recoverCodexRun: (...args) => codexRecoveryService.recover(...args),
-      readCodexRecoverySnapshot: (...args) => codexRecoveryService.readSnapshot(...args),
-      prepareCodexRecovery: (...args) => codexRecoveryService.prepare(...args),
       applyCodexObservedSnapshot,
       applyCodexActiveSnapshot,
     },
@@ -221,7 +220,6 @@ export function createProviderCatalogComposition({
       readClaudeTaskSnapshot: (...args) => claudeTaskSnapshots.read(...args),
       completeObservedClaudeRun: (...args) => claudeCompletionService.completeObserved(...args),
       completeManagedClaudeRun: (...args) => claudeCompletionService.completeManaged(...args),
-      recoverClaudeRun: (...args) => claudeRecoveryService.recover(...args),
     },
   });
   const currentWorkspaceEntries = currentWorkspaceThreadEntries(workspaceCatalogStore);
