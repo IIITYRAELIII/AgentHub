@@ -190,8 +190,10 @@ to truncate or infer an annotation source.
 
 - Inter-Stream user messages start collapsed in the chat and in the active or
   retained turn timeline. The collapsed card shows its service heading and one
-  line of literal preview next to "Показать ещё". The full body, Task links and
-  attachments render on disclosure, while copy uses the original full text.
+  preview line next to "Показать ещё". Complete Task links on that line render
+  with their labels and open the exact Task. Other preview text stays literal,
+  including link-shaped code and truncated tokens. The full body and attachments
+  render on disclosure, while copy uses the original full text.
   Ordinary user messages keep the existing height-based disclosure and
   authorship still comes from the canonical projection (ADR-HUB-535).
 

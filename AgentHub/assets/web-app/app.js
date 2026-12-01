@@ -7623,6 +7623,27 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
   target.append(document.createTextNode(text.slice(cursor)));
 }
 
+function appendReportPreviewLine(target, line) {
+  let cursor = 0;
+  for (const { index, token } of MessageView.inlineMarkdownTokens(line)) {
+    const before = line.slice(0, index);
+    if ((before.match(/\\+$/u)?.[0].length ?? 0) % 2) continue;
+    if (token.startsWith("*")) {
+      const width = token.startsWith("**") ? 2 : 1;
+      target.append(line.slice(cursor, index + width));
+      appendReportPreviewLine(target, token.slice(width, -width));
+      target.append(token.slice(-width));
+    } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
+      target.append(line.slice(cursor, index));
+      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+    } else {
+      continue;
+    }
+    cursor = index + token.length;
+  }
+  target.append(line.slice(cursor));
+}
+
 function markdownTableCells(line) {
   const source = String(line ?? "").trim();
   if (!source.includes("|")) return null;
@@ -8418,7 +8439,16 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     body.dataset.deferredMessageBody = "";
     configureDeferredUserMessageBody(body, {
       expanded: Boolean(message.id && expandedUserMessageIds.has(message.id)),
-      renderPreview: (target) => target.append(el("p", { class: "msg-deferred-preview", text: deferredPreview })),
+      renderPreview: (target) => {
+        const preview = el("p", { class: "msg-deferred-preview" });
+        if (interstream && /agent-hub:\/\/task\//iu.test(deferredPreview)
+          && !MessageView.markdownFenceStart(deferredPreview)) {
+          appendReportPreviewLine(preview, deferredPreview);
+        } else {
+          preview.textContent = deferredPreview;
+        }
+        target.append(preview);
+      },
       renderFull: renderBody,
     });
   } else renderBody(body);

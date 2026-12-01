@@ -20,7 +20,8 @@ responsible for their respective state.
 
 Inter-Stream input uses the same compact disclosure in the active timeline,
 retained timeline and standalone chat card. Before expansion it shows the
-service heading and one literal line of message text beside "Показать ещё".
-Expansion materializes the full message and restores its links, attachments
-and actions. Input from the user keeps the previous height and disclosure
-behavior.
+service heading and one line of message text beside "Показать ещё". A complete
+Task link within that line uses its short label and opens the exact Task.
+Other text stays literal. Expansion materializes the full message with its
+links, attachments and actions. Input from the user keeps the previous height
+and disclosure behavior.
