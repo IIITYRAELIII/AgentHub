@@ -167,7 +167,7 @@ class RuntimeStateWriter {
       const request = this.pending.get(message?.id);
       if (!request) return;
       this.pending.delete(message.id);
-      request.finishReply?.();
+      request.finishReply?.(message.timing);
       if (message.error) {
         const error = new Error(message.error.message);
         error.code = message.error.code;
@@ -191,7 +191,8 @@ class RuntimeStateWriter {
       const request = { resolve, reject };
       this.pending.set(id, request);
       try {
-        const post = () => this.worker.postMessage({ id, type, payload });
+        const requestPayload = timing ? { ...payload, traceTiming: true } : payload;
+        const post = () => this.worker.postMessage({ id, type, payload: requestPayload });
         if (timing) {
           timing.sync("writerDispatch", post);
           request.finishReply = timing.writerPosted();

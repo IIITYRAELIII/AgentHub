@@ -51,6 +51,29 @@ const USER_ANNOTATION_SOURCE = {
   surfaceIndex: 0,
 };
 
+test("queued history writes let the hub handle I/O between commits", async (t) => {
+  const filePath = await storeFile();
+  const store = new LocalTaskSyncStore({ filePath });
+  await store.load();
+  t.after(async () => {
+    store.close();
+    await rm(path.dirname(filePath), { recursive: true, force: true });
+  });
+  const other = { ...task, threadId: `${task.threadId}-next` };
+  const turn = (id) => [{ id, status: "completed", completed: true, answer: id }];
+  const observed = Promise.withResolvers();
+  const first = store.recordHistory(task, turn("first"), null, undefined, {
+    onTiming: () => setImmediate(() => observed.resolve([
+      store.history(task).map((entry) => entry.id),
+      store.history(other).map((entry) => entry.id),
+    ])),
+  });
+  const second = store.recordHistory(other, turn("second"));
+  const [during] = await Promise.all([observed.promise, first, second]);
+  assert.deepEqual(during, [["first"], []]);
+  assert.deepEqual(store.history(other).map((entry) => entry.id), ["second"]);
+});
+
 test("task read model resolves exact durable pin candidates", async (t) => {
   const filePath = await storeFile();
   const store = new LocalTaskSyncStore({ filePath });
