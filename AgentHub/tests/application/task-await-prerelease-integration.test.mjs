@@ -476,7 +476,8 @@ test("ordinary Accept refuses to remove a previously accepted result from a conf
   const warmup = await f.testedTask("Warmup", "warmup.txt", "also accepted\n");
   await f.lifecycle.updateWorkflowStatus({ taskId: warmup.id, status: "awaiting_implementation", operationId: "keep-warmup" });
   const retained = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
-  assert.ok(retained.manifest.retainedReleasePaths.includes("first.txt"));
+  const manifest = JSON.parse(await readFile(retained.manifestFile, "utf8"));
+  assert.ok(manifest.retainedReleasePaths?.includes("first.txt"));
   const firstResult = f.taskBoard.task(first.id).gitReferences[0].resultCommit;
   const second = await f.testedTask("Second", "second.txt", "second\n", async root => {
     await git(root, "merge", "--ff-only", firstResult);
