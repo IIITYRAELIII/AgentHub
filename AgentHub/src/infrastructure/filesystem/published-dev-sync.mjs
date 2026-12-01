@@ -133,8 +133,7 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
     if (!commitPattern.test(target?.commit ?? "") || !commitPattern.test(target?.tree ?? "")
         || journal.version !== 1 || journal.next !== 1 || journal.head !== target.commit || journal.merging || journal.conflict
         || journal.merges?.length !== 1 || merge.commit !== target.commit
-        || merge.resultCommit !== identity.publishedRevision || merge.taskId !== `published:${identity.operationId}`
-        || await git(["rev-parse", `${target.commit}^{tree}`]) !== target.tree) {
+        || merge.resultCommit !== identity.publishedRevision || merge.taskId !== `published:${identity.operationId}`) {
       throw unknown("Agreed main synchronization recovery target changed");
     }
     for (const name of ["rebase-apply", "rebase-merge", "sequencer", "index.lock"]) {
@@ -142,6 +141,12 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
       if (await lstat(statePath).catch(optional)) throw unknown("Agreed main synchronization preserves an unfinished Git operation");
     }
     let state = await inspect(target.commit, { allowDetachedOld: true });
+    // The intent is saved before fetch. A clean checkpoint at old dev does
+    // not depend on target objects that may never have reached this checkout.
+    if ((state.ref === target.commit || state.head === target.commit)
+        && await git(["rev-parse", `${target.commit}^{tree}`]) !== target.tree) {
+      throw unknown("Agreed main synchronization recovery target tree changed");
+    }
     const applied = state.ref === target.commit && (target.commit !== identity.devCommit || readbackMatches(target, devBranch));
     const selected = applied ? target.commit : identity.devCommit;
     if ((!applied && target.readback) || (applied && target.supersededByMain)) {

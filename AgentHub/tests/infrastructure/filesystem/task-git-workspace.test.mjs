@@ -2291,8 +2291,8 @@ for (const conflicts of [false, true]) {
   });
 }
 
-for (const timing of ["before CAS", "after CAS", "interrupted restoration"]) {
-  test(`agreed main change at the dev CAS: ${timing}`, { timeout: 120_000 }, async t => {
+for (const timing of ["before fetch", "before CAS", "after CAS", "interrupted restoration"]) {
+  test(`agreed main change during dev delivery: ${timing}`, { timeout: 120_000 }, async t => {
     const root = await repository(t);
     const dataDir = path.join(root, "..", `${path.basename(root)}-main-at-cas`);
     t.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -2313,6 +2313,14 @@ for (const timing of ["before CAS", "after CAS", "interrupted restoration"]) {
     let injected = false, restorationInterrupted = false;
     const moveMain = () => git(root, "update-ref", "refs/heads/main", laterMain, expectedMainCommit);
     service.runCommand = async (args, opts) => {
+      if (!injected && timing === "before fetch" && args[0] === "fetch" && path.resolve(opts.cwd) === path.resolve(dev.projectRoot)) {
+        injected = true;
+        const target = args.at(-1);
+        assert.match(target, /^[a-f0-9]{40}$/u);
+        await assert.rejects(git(dev.projectRoot, "cat-file", "-e", `${target}^{commit}`), { code: 128 });
+        await moveMain();
+        throw Object.assign(new Error("joined stop before importing the sealed target"), { processTreeStopped: true });
+      }
       if (!injected && args[0] === "update-ref"
           && (args[1] === "refs/heads/dev" || opts.input?.includes("update refs/heads/dev "))) {
         injected = true;
