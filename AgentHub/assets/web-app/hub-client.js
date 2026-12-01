@@ -1372,6 +1372,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       time: replacement.time,
       activities: Array.isArray(existingAgent?.activities) ? existingAgent.activities : [],
       activityCount: existingAgent?.activityCount,
+      activityTimeline: existingAgent?.activityTimeline,
       activityGroups: Array.isArray(existingAgent?.activityGroups) ? existingAgent.activityGroups : [],
       turnStartedAt: existingAgent?.turnStartedAt ?? null,
       turnCompletedAt: replacement.time,
@@ -1639,6 +1640,7 @@ function updateLiveMessage(taskIdValue, selected) {
     attachments: attachmentViews(run.responseAttachments),
     activities: run.activities ?? [],
     activityCount: run.activityCount,
+    activityTimeline: run.activityTimeline,
     activityGroups: run.activityGroups ?? [],
     responsePhase: run.responsePhase ?? "",
     responseAnnotationReferences: Array.isArray(run.responseAnnotationReferences)

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { normalizedResponseAnnotationItemId } from "./response-annotation-source.mjs";
 import { boundedTraceId } from "./codex-trace-budget.mjs";
 import { assistantTraceAnnotationPresentation, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
@@ -378,11 +379,79 @@ export function codexItemActivity(item, completed) {
   return null;
 }
 
-/** Details stay on the run/turn. Chat projections carry only their disclosure counts. */
+/** Comparable native start positions refine the retained sequence. Legacy records keep their slots. */
+export function turnActivitySeries({ activities, activityGroups }) {
+  const groups = Array.isArray(activityGroups) ? activityGroups : [];
+  const grouped = groups.some(group => group.activities?.length);
+  const timeline = [];
+  const series = new Map();
+  if (!grouped && !activities?.length) return { timeline, series };
+  const events = groups.flatMap((group, groupIndex) => [
+    ...(String(group.reasoning ?? "").trim() ? [{ groupIndex, order: group.nativeOrder }] : []),
+    ...(grouped ? (group.activities ?? []).map((activity, index) => ({
+      activity, order: activity.nativeOrder, groupId: group.id ?? groupIndex, activityIndex: index,
+    })) : []),
+  ]);
+  if (!grouped) events.push(...activities.map((activity, index) => ({
+    activity, order: activity.nativeOrder, groupId: null, activityIndex: index,
+  })));
+  const sequences = new Map();
+  for (const [slot, event] of events.entries()) {
+    const { sequence, index } = event.order ?? {};
+    if (!sequence || !Number.isSafeInteger(index)) continue;
+    if (!sequences.has(sequence)) sequences.set(sequence, { entries: [], ordered: true });
+    const position = sequences.get(sequence);
+    if (position.entries.at(-1)?.index > index) position.ordered = false;
+    position.entries.push({ slot, event, index });
+  }
+  for (const { entries, ordered } of sequences.values()) {
+    if (ordered) continue;
+    const sorted = entries.toSorted((a, b) => a.index - b.index);
+    for (const [i, { slot }] of entries.entries()) events[slot] = sorted[i].event;
+  }
+  let pending = [];
+  let anchor = null;
+  let anchorKey = "";
+  const firstCallOccurrences = new Map();
+  function flush() {
+    if (!pending.length) return;
+    // The address follows the first call. Growth of the series is checked by the separate page generation.
+    const first = pending[0];
+    const firstCall = JSON.stringify([first.groupId, first.activity.id ?? first.activityIndex]);
+    const occurrence = firstCallOccurrences.get(firstCall) ?? 0;
+    firstCallOccurrences.set(firstCall, occurrence + 1);
+    const seriesId = createHash("sha256")
+      .update(firstCall).update(":").update(String(occurrence))
+      .digest("base64url");
+    timeline.push({ seriesId, count: pending.length, ...(anchor ? { exchangeAfterUser: anchor } : {}) });
+    series.set(seriesId, pending.map(event => event.activity));
+    pending = [];
+  }
+  for (const event of events) {
+    if (!event.activity) {
+      flush();
+      timeline.push({ groupIndex: event.groupIndex });
+      continue;
+    }
+    const nextAnchor = event.activity.exchangeAfterUser
+      ? normalizedResponseAnnotationTarget(event.activity.exchangeAfterUser) : null;
+    const nextKey = nextAnchor ? JSON.stringify(nextAnchor) : "";
+    if (pending.length && nextKey !== anchorKey) flush();
+    anchor = nextAnchor;
+    anchorKey = nextKey;
+    pending.push(event);
+  }
+  flush();
+  return { timeline, series };
+}
+
+/** Details stay on the run/turn. Chat projections carry descriptors, never action bodies. */
 export function turnActivityPreview({ activities, activityGroups } = {}) {
   const activityCount = Array.isArray(activities) ? activities.length : 0;
+  const { timeline, series } = turnActivitySeries({ activities, activityGroups });
   return {
     ...(activityCount ? { activityCount } : {}),
+    ...(series.size ? { activityTimeline: timeline } : {}),
     ...(Array.isArray(activityGroups) && activityGroups.length ? {
       activityGroups: activityGroups.map(({ activities: entries, ...group }) => assistantTraceAnnotationPresentation({
         ...structuredClone(group),
