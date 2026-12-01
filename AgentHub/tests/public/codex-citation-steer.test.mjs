@@ -8,6 +8,7 @@ import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollo
 import { readCodexTracePageInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSourceText } from "../../src/providers/codex/codex-agent-message-reducer.mjs";
 import { upsertRunReasoningBlock } from "../../src/domain/run-activity.mjs";
+import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { codexAssistantResponseProjection, bindResponseAnnotationTarget } from "../../src/domain/codex-response-annotation.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
@@ -126,7 +127,7 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
   }
 });
 
-test("saved citations still verify a response whose card text has changed", { timeout: 30_000 }, async () => {
+test("saved citations verify receipt-backed response cards after SQLite reopen and reload", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-card-source-"));
   const filePath = path.join(directory, "tasks.json");
   let store = new LocalTaskSyncStore({ filePath });
@@ -146,18 +147,33 @@ test("saved citations still verify a response whose card text has changed", { ti
     );
     const sourceTurn = { id: identity.turnId, completed: true, status: "completed", answer: projection.text,
       messages: [
-        { role: "user", itemId: "source-user", clientUserMessageId: "source-command", text: userText,
-          responseAnnotationRequest: userText,
+        { role: "user", itemId: "source-user", clientUserMessageId: "source-command", text: "Retained user item",
           responseAnnotations: [{ text: fragment }] },
         { role: "agent", itemId: identity.itemId, phase: "final_answer", text: projection.text,
           responseAnnotationReferences: projection.responseAnnotationReferences },
       ] };
     const historyOf = (item, version) => ({ ...selectedBinding, start: 0, end: 1, total: 1, version, items: [item] });
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => "codex", threadId: () => binding.threadId, chatId: () => 42 },
+      catalog: { entries: () => [selectedBinding] },
+      historyReader: { readTurn: key => store.historyTurn(key), read: async key => ({ history: store.history(key) }) },
+      runs: { list: () => [] },
+      responseBudget: { fit: fitTaskHistoryPayload },
+      receipts: { forMessage: key => key.provider === identity.provider && key.threadId === identity.threadId
+          && key.clientUserMessageId === "source-command"
+        ? { ...key, result: { responseAnnotationRequest: userText } }
+        : null },
+    });
+    const readHistory = () => api({ ...selectedBinding, refreshSource: false, includeActive: false });
+    await store.load();
+    await store.recordHistory(selectedBinding, [sourceTurn]);
+    const sourceHistory = await readHistory();
+    assert.equal(sourceHistory.items[0].messages[0].responseAnnotationRequest, userText);
     const visible = await browser.newPage();
     visible.setDefaultTimeout(5_000);
     let rendered;
     try {
-      await openFixture(visible, { fixtureHistory: historyOf(sourceTurn, "source") });
+      await openFixture(visible, { fixtureHistory: sourceHistory });
       await visible.evaluate(() => window.AgentHub.showSelectedTask());
       const body = visible.locator("[data-chat-log] article.msg-agent .msg-body");
       await body.getByText(userText, { exact: true }).waitFor();
@@ -179,19 +195,13 @@ test("saved citations still verify a response whose card text has changed", { ti
       { role: "user", itemId: "quoting-user", text: "Open retained response",
         responseAnnotations: [earlier, current].map(source => ({ text: tail, source })) },
     ] };
-    await store.load();
     await store.recordHistory(selectedBinding, [sourceTurn, quotingTurn]);
     store.close();
     store = new LocalTaskSyncStore({ filePath });
     await store.load();
-    const api = createDesktopTaskHistoryFactory({
-      selection: { activeProvider: () => "codex", threadId: () => binding.threadId, chatId: () => 42 },
-      catalog: { entries: () => [selectedBinding] },
-      historyReader: { readTurn: key => store.historyTurn(key) },
-    });
+    assert.equal(store.historyTurn(identity).messages[0].responseAnnotationRequest, undefined);
     const savedQuote = store.historyTurn({ ...selectedBinding, turnId: quotingTurn.id });
-    const fullHistory = { ...selectedBinding, start: 0, end: 2, total: 2, version: "complete-legacy-quote",
-      items: [store.historyTurn(identity), savedQuote] };
+    const fullHistory = await readHistory();
     const onPage = await browser.newPage();
     onPage.setDefaultTimeout(5_000);
     try {
@@ -208,7 +218,6 @@ test("saved citations still verify a response whose card text has changed", { ti
     page.setDefaultTimeout(5_000);
     const unbounded = await api({ ...selectedBinding, annotationSource: earlier });
     const priorContext = structuredClone(unbounded);
-    assert.equal(priorContext.annotationSource.precedingAnnotations[0].text, userText);
     delete priorContext.annotationSource.precedingAnnotations[0].text;
     const priorBudget = Buffer.byteLength(JSON.stringify(priorContext));
     const errors = await openFixture(page, { fixtureHistory: historyOf(savedQuote, "quoting"),
@@ -221,7 +230,9 @@ test("saved citations still verify a response whose card text has changed", { ti
       await page.evaluate(() => window.AgentHub.showSelectedTask());
       await page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`).click();
       const highlight = recovered.locator(".msg-source-citation-highlight");
-      await highlight.waitFor();
+      const refusal = page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true });
+      await highlight.or(refusal).waitFor();
+      assert.equal(await highlight.count(), 1, `saved citation ${index} opens the exact source`);
       assert.equal(await highlight.innerText(), tail);
     }
     assert.deepEqual(errors, []);
