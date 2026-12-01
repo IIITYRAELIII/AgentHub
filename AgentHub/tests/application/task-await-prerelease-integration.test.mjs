@@ -13,6 +13,7 @@ import { TaskCompositionPlanService } from "../../src/application/task-compositi
 import { TaskIntegrationService } from "../../src/application/task-integration-service.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { publicationStateFile } from "../../src/infrastructure/persistence/publication-state.mjs";
 import { runTaskGitCommand, TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { assertRetainedReleasePathDelta } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
@@ -29,7 +30,7 @@ async function commit(cwd, message) {
   await git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message);
 }
 
-async function fixture(t, { recordTiming = () => {}, maintenance = false } = {}) {
+async function fixture(t, { recordTiming = () => {}, maintenance = false, isolatePublication = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-await-integration-"));
   const primary = path.join(root, "primary");
   const origin = path.join(root, "origin.git");
@@ -71,7 +72,8 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false } = {})
   };
   const taskBoard = new TaskBoardService({ store, workspaceCatalog });
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, recordTiming });
-  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir });
+  const environment = isolatePublication ? { ...process.env, LOCALAPPDATA: path.join(root, "profile") } : undefined;
+  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir, environment });
   const releasePlanner = new TaskCompositionPlanService({ taskBoard, taskGitWorkspaces });
   const forbidden = () => assert.fail("Await must not start publication or production validation");
   const releasePreflight = new TaskIntegrationService({
@@ -89,7 +91,7 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false } = {})
     assert.equal(result.task.workflowStatus, "testing");
     return task;
   }
-  return { root, primary, origin, databaseFile, catalogStore, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePlanner, releasePreflight, lifecycle, testedTask, workspace, publication };
+  return { root, primary, origin, databaseFile, catalogStore, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePlanner, releasePreflight, lifecycle, testedTask, workspace, publication, environment };
 }
 
 // A successful Await already carries its prepared candidate: the accepted
@@ -500,7 +502,7 @@ test("ordinary Accept refuses to remove a previously accepted result from a conf
 
 test("ordinary Accept refuses to lose an accepted edit at a rename destination", async t => {
   const timings = [];
-  const f = await fixture(t, { maintenance: true, recordTiming: event => timings.push(event) });
+  const f = await fixture(t, { maintenance: true, isolatePublication: true, recordTiming: event => timings.push(event) });
   const original = Array.from({ length: 80 }, (_, i) => `original line ${i}\n`).join("");
   const edited = original.replace("original line 42\n", "previously accepted edit\n");
   const source = "rename-source.txt";
@@ -510,6 +512,9 @@ test("ordinary Accept refuses to lose an accepted edit at a rename destination",
   await commit(f.primary, "Agree on the original file");
   f.publication.repositories[0].revision = await git(f.primary, "rev-parse", "HEAD");
   await git(f.primary, "push", "origin", "main");
+  const stateFile = publicationStateFile(f.environment);
+  await mkdir(path.dirname(stateFile), { recursive: true });
+  await writeFile(stateFile, JSON.stringify({ repositories: [{ ...f.publication.repositories[0], status: "verified" }] }));
   await activateCommonPreRelease(f, "retained-rename-layout");
   const first = await f.testedTask("First", source, edited);
   await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "keep-rename-origin" });
@@ -571,6 +576,26 @@ test("retained delta requires the exact Git tree and still detects removal throu
   await assert.rejects(assertRetainedReleasePathDelta(input), {
     code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: ["already accepted.txt"],
   });
+});
+
+test("retained delta still refuses a selected path whose bytes cannot be passed as a literal argument", async t => {
+  const f = await fixture(t);
+  const check = (args, options) => runTaskGitCommand(args, { ...options, cwd: f.primary });
+  const baseCommit = await check(["rev-parse", "HEAD"]);
+  const baseTree = await check(["rev-parse", "HEAD^{tree}"]);
+  const blob = await check(["hash-object", "-w", "--stdin"], { input: "retained bytes\n" });
+  const entry = Buffer.concat([Buffer.from(`100644 blob ${blob}\told-`), Buffer.from([0xff]),
+    Buffer.from(".txt\0")]);
+  const selectedTree = await check(["mktree", "-z"], { input: entry });
+  const commitTree = (tree, parent) => check(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", tree, "-p", parent, "-m", "Exact path bytes"]);
+  const resultCommit = await commitTree(selectedTree, baseCommit);
+  const head = await commitTree(baseTree, resultCommit);
+  const paths = String(await check(["diff", "--name-only", "--no-renames", "-z", resultCommit, head],
+    { rawOutput: true })).split("\0").filter(Boolean);
+  assert.ok(paths.some(file => file.includes("\uFFFD")));
+  await assert.rejects(assertRetainedReleasePathDelta({ git: check,
+    tasks: [{ taskId: "retained", baseCommit, resultCommit }], head, tree: baseTree, contentBase: baseCommit, paths }));
 });
 
 test("ordinary Accept distinguishes a legacy result from a contradictory Integrate receipt", async t => {

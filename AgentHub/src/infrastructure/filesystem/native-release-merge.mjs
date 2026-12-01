@@ -909,7 +909,10 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
   const treeEntries = new Map();
   // Keep the whole merge-tree replay, including rename and directory conflict
   // resolution. Only limit the subsequent inventory of the paths being compared.
-  const scopedPaths = contentPaths?.length && Buffer.byteLength(JSON.stringify(contentPaths)) < 12_000
+  // A decoded Git path may contain a replacement character for a raw byte.
+  // Preserve the full inventory when the literal command argument cannot round-trip it.
+  const scopedPaths = contentPaths?.length && !contentPaths.some(file => file.includes("\uFFFD"))
+      && Buffer.byteLength(JSON.stringify(contentPaths)) < 12_000
     ? contentPaths : null;
   const inventory = async tree => {
     if (!treeEntries.has(tree)) {
