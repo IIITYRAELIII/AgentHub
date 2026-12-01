@@ -320,11 +320,11 @@ export function turnActivitySeries({ activities, activityGroups }) {
   const events = groups.flatMap((group, groupIndex) => [
     ...(String(group.reasoning ?? "").trim() ? [{ groupIndex, order: group.nativeOrder }] : []),
     ...(grouped ? (group.activities ?? []).map((activity, index) => ({
-      activity, order: activity.nativeOrder, key: [group.id, activity.id ?? index],
+      activity, order: activity.nativeOrder, groupId: group.id ?? groupIndex, activityIndex: index,
     })) : []),
   ]);
   if (!grouped) events.push(...activities.map((activity, index) => ({
-    activity, order: activity.nativeOrder, key: [null, activity.id ?? index],
+    activity, order: activity.nativeOrder, groupId: null, activityIndex: index,
   })));
   const sequences = new Map();
   for (const [slot, event] of events.entries()) {
@@ -343,10 +343,16 @@ export function turnActivitySeries({ activities, activityGroups }) {
   let pending = [];
   let anchor = null;
   let anchorKey = "";
+  const firstCallOccurrences = new Map();
   function flush() {
     if (!pending.length) return;
+    // The address follows the first call. Growth of the series is checked by the separate page generation.
+    const first = pending[0];
+    const firstCall = JSON.stringify([first.groupId, first.activity.id ?? first.activityIndex]);
+    const occurrence = firstCallOccurrences.get(firstCall) ?? 0;
+    firstCallOccurrences.set(firstCall, occurrence + 1);
     const seriesId = createHash("sha256")
-      .update(JSON.stringify([timeline.length, pending.map(event => event.key)]))
+      .update(firstCall).update(":").update(String(occurrence))
       .digest("base64url");
     timeline.push({ seriesId, count: pending.length, ...(anchor ? { exchangeAfterUser: anchor } : {}) });
     series.set(seriesId, pending.map(event => event.activity));

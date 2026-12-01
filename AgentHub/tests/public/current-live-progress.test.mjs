@@ -64,7 +64,8 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     const command = live.getByText("shell_command", { exact: true });
     // Activity bodies are lazy until their real disclosure opens.
     assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 0);
-    await live.locator("summary").filter({ hasText: "Вызовы инструментов" }).click();
+    const toolSummary = live.locator("summary").filter({ hasText: "Вызовы инструментов" });
+    await toolSummary.click();
     await command.waitFor({ state: "visible" });
     assert.equal(await command.isVisible(), true);
     assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 1);
@@ -73,7 +74,21 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     assert.equal(await page.getByText("Current request", { exact: true }).count(), 1);
     assert.equal(await page.getByText("Previous final", { exact: true }).count(), 1);
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);
+    await toolSummary.evaluate(summary => { window.__openToolSeries = summary.parentElement; });
+    f.run.activityGroups.find(group => group.activities.length).activities.push({
+      id: "another-live-call", type: "tool", label: "Another live call",
+    });
     await applyFixtureSnapshot(page, project());
+    assert.match(await toolSummary.innerText(), /\(2\)/u);
+    assert.ok(await toolSummary.evaluate(summary =>
+      summary.parentElement === window.__openToolSeries && summary.parentElement.open));
+    assert.equal(await command.isVisible(), true);
+    assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 1);
+    await toolSummary.click();
+    await command.waitFor({ state: "hidden" });
+    await toolSummary.click();
+    await live.getByText("Another live call", { exact: true }).waitFor();
+    assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 2);
     assert.equal(await live.count(), 1);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     for (let batch = 0; batch < 8 && !trace.some(event => event.metadata.action === "snapshot-live-dom"

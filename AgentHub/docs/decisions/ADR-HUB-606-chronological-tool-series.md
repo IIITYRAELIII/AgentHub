@@ -9,5 +9,8 @@ their original position.
 The chat projection sends reasoning and descriptors, without activity bodies.
 Opening a series requests its details through the existing byte-bounded
 activity page. Existing Stream, Thread, turn, pagination and archive source
-proofs still apply. The previous projection remains readable for older clients
-and data without a timeline.
+proofs still apply. The first call anchors the address across live appends.
+An open block keeps its loaded rows across snapshots. Reopening it after the
+count changes reads the current series. A continuation still requires the
+exact action-list generation. The previous projection remains readable for
+older clients and data without a timeline.
