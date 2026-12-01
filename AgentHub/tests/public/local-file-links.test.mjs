@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { execFile } from "node:child_process";
+import { webcrypto } from "node:crypto";
+import { createServer, request } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { pathToFileURL } from "node:url";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
+import { deviceSessionMessage, TrustedDeviceStore } from "../../src/infrastructure/persistence/trusted-device-store.mjs";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 
 const journal = () => ({ subscribe: () => () => {}, version: "local-files", html: () => "" });
@@ -41,9 +46,13 @@ test("local file APIs retain authentication and file errors without configured r
     await writeFile(image, '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6"/>');
     assert.equal((await fetch(direct(image), { headers: webviewHeaders })).status, 403);
     assert.equal((await fetch(`${direct(image)}&preview=image`)).status, 401);
-    assert.equal((await fetch(`${direct(image)}&preview=image`, {
+    const deviceImage = await fetch(`${direct(image)}&preview=image`, {
       headers: { Authorization: "device fixture" },
-    })).status, 403);
+    });
+    assert.equal(deviceImage.status, 200);
+    assert.match(deviceImage.headers.get("content-type"), /^image\/svg\+xml\b/u);
+    assert.equal(deviceImage.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal((await fetch(direct(image), { headers: { Authorization: "device fixture" } })).status, 403);
     const webviewImage = await fetch(`${direct(image)}&preview=image`, { headers: webviewHeaders });
     assert.equal(webviewImage.status, 200);
     assert.match(webviewImage.headers.get("content-type"), /^image\/svg\+xml\b/u);
@@ -228,9 +237,138 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   }
 });
 
+test("a trusted browser opens historical workspace images from the Hub domain with its HttpOnly cookie", { timeout: 45_000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-domain-image-ui-"));
+  const host = "hub-preview.test";
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=", "base64");
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6"><rect width="8" height="6" fill="red"/><script>document.documentElement.dataset.executed = "true"</script></svg>';
+  const imagePath = path.join(root, "phased-output-live.png");
+  const vectorPath = path.join(root, "Vector.SVG");
+  const deviceStore = new TrustedDeviceStore({ filePath: path.join(root, "devices.json") });
+  const initial = snapshot();
+  const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    items: [{ id: "image-link-turn", completed: true, status: "completed", terminalRevision: 1,
+      answer: `[Past PNG](<${imagePath.replaceAll("\\", "/")}>)\n\n[Past SVG](<${vectorPath.replaceAll("\\", "/")}>)` }],
+    start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "domain-image-link" };
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), deviceStore, localAccessSecret: "m".repeat(43),
+    controlHandler: async ({ action }) => {
+      if (action === "task-history") return history;
+      if (action === "open-task") return { history, snapshot: initial };
+      if (action === "runtime-health") return { ok: true, ready: true };
+      return initial;
+    } });
+  let browser, proxy;
+  const imageRequests = [];
+  try {
+    const config = path.join(root, "openssl.cnf");
+    const key = path.join(root, "key.pem"), cert = path.join(root, "cert.pem");
+    await Promise.all([writeFile(imagePath, png), writeFile(vectorPath, svg),
+      writeFile(config, "[req]\ndistinguished_name=dn\n[dn]\n"), deviceStore.load()]);
+    await promisify(execFile)("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", config,
+      "-keyout", key, "-out", cert, "-days", "1", "-subj", `/CN=${host}`,
+      "-addext", `subjectAltName=DNS:${host}`], { windowsHide: true });
+    const { url } = await server.start();
+    proxy = createHttpsServer({ key: await readFile(key), cert: await readFile(cert) }, (incoming, outgoing) => {
+      const target = new URL(incoming.url, url);
+      if (target.searchParams.get("preview") === "image") {
+        imageRequests.push({ authorization: incoming.headers.authorization ?? null, dest: incoming.headers["sec-fetch-dest"] });
+      }
+      const upstream = request(target, { method: incoming.method, headers: {
+        ...incoming.headers, "x-forwarded-for": "203.0.113.42", "x-forwarded-proto": "https",
+      } }, result => {
+        outgoing.writeHead(result.statusCode, result.headers);
+        result.pipe(outgoing);
+      });
+      outgoing.on("close", () => upstream.destroy());
+      upstream.on("error", () => outgoing.destroy());
+      incoming.pipe(upstream);
+    });
+    await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    const origin = `https://${host}:${proxy.address().port}`;
+    const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
+      ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
+    browser = await chromium.launch({ headless: true, ...(process.platform === "win32" && { channel: "msedge" }),
+      args: [`--host-resolver-rules=MAP ${host} 127.0.0.1`, "--no-proxy-server"] });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    const pairing = await deviceStore.createPairing("42");
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(origin);
+    await page.locator("[data-browser-auth-name]").fill("Fixture browser");
+    const signedIn = page.waitForResponse(response => new URL(response.url()).pathname === "/api/device/session");
+    await page.locator("[data-browser-auth-code]").fill(pairing.code);
+    assert.equal((await signedIn).status(), 200);
+    const cookie = (await context.cookies(origin)).find(entry => entry.name === "agent_hub_device");
+    assert.ok(cookie?.httpOnly && cookie.secure && cookie.sameSite === "Strict");
+    await page.waitForFunction(() => Boolean(document.querySelector('[data-stream-task-id="stream-a"]')));
+    await page.evaluate(() => window.AgentHub.selectTask("stream-a"));
+    assert.equal(new URL(page.url()).origin, origin);
+    assert.equal(await page.evaluate(() => document.cookie.includes("agent_hub_device")), false);
+
+    const viewer = page.locator("[data-attachment-viewer]");
+    const image = viewer.locator("img");
+    // The test fails at the old viewer error immediately, even when the
+    // client stops the action before it sends an image request.
+    const clickImage = (caption) => page.getByRole("link", { name: caption, exact: true }).click();
+    const openImage = async (caption, width) => {
+      await clickImage(caption);
+      await page.waitForFunction(() => {
+        const viewer = document.querySelector("[data-attachment-viewer]");
+        return viewer?.querySelector("img")?.naturalWidth > 0
+          || viewer?.querySelector("[data-attachment-viewer-loading].is-error");
+      }, null, { timeout: 5000 });
+      assert.equal(await image.evaluate(node => node.naturalWidth), width, await viewer.textContent());
+    };
+    await openImage("Past PNG", 1);
+    const previewUrl = await image.evaluate(node => node.src);
+    assert.equal(new URL(previewUrl).origin, origin);
+    assert.equal(await page.locator('[data-resource-action="save"]').isVisible(), false);
+    if (process.env.AGENT_HUB_DOMAIN_PREVIEW_SCREENSHOT) {
+      await page.screenshot({ path: process.env.AGENT_HUB_DOMAIN_PREVIEW_SCREENSHOT });
+    }
+    await page.keyboard.press("Escape");
+    await openImage("Past SVG", 8);
+    const vectorUrl = await image.evaluate(node => node.src);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.executed), undefined);
+    await page.keyboard.press("Escape");
+    const svgHeaders = await page.evaluate(async url => {
+      const response = await fetch(url, { method: "HEAD" });
+      return [response.status, response.headers.get("content-security-policy"), response.headers.get("content-disposition")];
+    }, vectorUrl);
+    assert.equal(svgHeaders[0], 200);
+    assert.match(svgHeaders[1], /^sandbox; default-src 'none'/u);
+    assert.match(svgHeaders[2], /^attachment;/u);
+    const navigationDownload = page.waitForEvent("download");
+    await assert.rejects(page.goto(vectorUrl), /download|ERR_ABORTED/iu);
+    assert.equal(await readFile(await (await navigationDownload).path(), "utf8"), svg);
+    assert.equal(new URL(page.url()).origin, origin);
+    const denied = async (status) => {
+      const requested = page.waitForResponse(response => response.url() === previewUrl);
+      await clickImage("Past PNG");
+      assert.equal((await requested).status(), status);
+      await viewer.locator("[data-attachment-viewer-loading].is-error").waitFor();
+      assert.equal(await image.isVisible(), false);
+      await page.keyboard.press("Escape");
+    };
+    const { devices: [device] } = await deviceStore.list("42");
+    await deviceStore.revoke("42", device.id);
+    await denied(403);
+    await context.clearCookies({ name: "agent_hub_device" });
+    await denied(401);
+    assert.deepEqual(imageRequests.filter(entry => entry.dest === "image").map(entry => entry.authorization), [null, null, null, null]);
+    assert.deepEqual(errors, []);
+    t.diagnostic("Edge rendered historical PNG and SVG over HTTPS with the real device-session cookie; revoked/missing cookie gave 403/401.");
+  } finally {
+    await browser?.close();
+    await server.close();
+    if (proxy?.listening) await new Promise(resolve => proxy.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Android file-link save uses the HttpOnly device session and delivers the exact PNG to the existing save port", { timeout: 40_000 }, async () => {
-  const { webcrypto } = await import("node:crypto");
-  const { deviceSessionMessage, TrustedDeviceStore } = await import("../../src/infrastructure/persistence/trusted-device-store.mjs");
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-android-file-ui-"));
   const target = path.join(root, "Камень вне проекта.png");
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=", "base64");

@@ -7,7 +7,7 @@ Workspace/project folder roots, including when no roots are configured. Location
 does not require a folder allowlist, per-file grant or confirmation. Local browser
 download/copy and local/trusted-device runtime reveal retain their current
 authentication modes. Trusted-device downloads retain their existing one-time
-File Bridge tickets; they do not gain the direct local-browser endpoint.
+File Bridge tickets. Direct Workspace file download remains local-browser only.
 Android WebView requests the same one-time ticket using its HttpOnly device
 session, fetches the bytes from the same origin, and passes them to the
 existing Android document picker within its 20 MiB save limit. The native
@@ -18,11 +18,13 @@ are not an access boundary for these actions. Creating a public external share
 is a separate action with its existing owner and publication policy.
 See [ADR-HUB-447](../decisions/ADR-HUB-447-local-file-location.md).
 
-Chat previews for image files share the direct local GET path resolver. Only
-the image preview response is available to a verified local VS Code webview
-session. Trusted-device download tickets, reveal, copy and ordinary download
-retain their own authentication rules. Image responses remain sandboxed on
-direct navigation, including when the source is SVG.
+Chat previews for image files share the existing GET path resolver.
+The image response is available to protected local browsers, verified local
+VS Code webviews and server-verified trusted-device sessions. Hub checks the
+session on each request. Domain and forwarding headers convey no proof.
+Image responses are non-cacheable and restricted to same-origin embedding.
+Direct navigation retains attachment disposition and CSP sandbox, including
+for SVG. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
 
 ## Runtime command transport
 
