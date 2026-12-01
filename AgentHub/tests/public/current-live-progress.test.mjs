@@ -148,7 +148,11 @@ test("history keeps chronological tool series compact and loads only the clicked
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
   const response = Promise.withResolvers();
   try {
-    const calls = Array.from({ length: 50 }, (_, index) => ({ id: `tool-${index}`, label: `Synthetic tool ${index}` }));
+    const calls = Array.from({ length: 50 }, (_, index) => ({ id: `tool-${index}`, label: `Synthetic tool ${index}`,
+      exchangeAfterUser: index < 49
+        ? { clientUserMessageId: "previous-client", itemId: "saved-user", sourceOccurrenceId: "retained-root" }
+        : { clientUserMessageId: "previous-client", itemId: "previous-user" },
+    }));
     const fixtureHistory = structuredClone(history);
     const projection = turnActivityPreview({ activityGroups: [
       { id: "before", reasoning: "Reasoning before the calls", activities: calls.slice(0, 25) },
