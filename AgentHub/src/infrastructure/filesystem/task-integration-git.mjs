@@ -2291,12 +2291,13 @@ export class TaskIntegrationGitService {
           releasePaths = [...new Set([...retained, ...changed, ...incomingPaths])].sort();
           // The previous terminal proof already verifies its exact tree. Only
           // changes to that selected path set can invalidate the saved proof.
-          if (!changed.some(file => retained.has(file))) return;
+          const overlapping = changed.filter(file => retained.has(file));
+          if (!overlapping.length) return;
           if (clone.shared && Array.isArray(prefix.manifest.retainedReleasePaths)
               && stableManifest(retainedTasks) === stableManifest(prefix.tasks)) {
             return measureTaskOperation("native:await-retained-delta",
               () => assertRetainedReleasePathDelta({ git: historyGit, tasks: retainedTasks, head, tree,
-                contentBase: prior.baseCommit, paths: changed }));
+                contentBase: prior.baseCommit, paths: overlapping }));
           }
         }
         await assertRetainedReleaseResults(historyGit, retainedTasks, head, tree, prior);

@@ -15,6 +15,7 @@ import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
+import { assertRetainedReleasePathDelta } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { readManualPublishedRepository } from "../../src/infrastructure/filesystem/manual-task-delivery.mjs";
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 
@@ -495,6 +496,33 @@ test("ordinary Accept refuses to remove a previously accepted result from a conf
   assert.equal(f.taskBoard.task(first.id).workflowStatus, "awaiting_implementation");
   assert.equal(f.taskBoard.task(second.id).workflowStatus, "testing");
   assert.equal(f.taskBoard.lifecycleOutcome("discard-retained"), null);
+});
+
+test("retained delta requires the exact Git tree and still detects removal through rename", async t => {
+  const f = await fixture(t);
+  const baseCommit = await git(f.primary, "rev-parse", "HEAD");
+  await writeFile(path.join(f.primary, "already accepted.txt"), "keep the accepted bytes\n");
+  await commit(f.primary, "Accepted result");
+  const resultCommit = await git(f.primary, "rev-parse", "HEAD");
+  const tasks = [{ taskId: "retained", baseCommit, resultCommit }];
+  await git(f.primary, "mv", "already accepted.txt", "moved.txt");
+  await commit(f.primary, "Move the accepted path");
+  const head = await git(f.primary, "rev-parse", "HEAD");
+  const tree = await git(f.primary, "rev-parse", "HEAD^{tree}");
+  const baseTree = await git(f.primary, "rev-parse", baseCommit + "^{tree}");
+  const check = (args, options = {}) => exec("git", args, { cwd: f.primary, windowsHide: true })
+    .then(({ stdout }) => stdout.trim(), error => {
+      if (options.acceptableExitCodes?.includes(error.code)) return error.stdout.trim();
+      throw error;
+    });
+  const input = { git: check, tasks, head, tree, contentBase: baseCommit,
+    paths: ["already accepted.txt", "moved.txt"] };
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, tree: baseTree }), /head or tree changed/u);
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: baseCommit, tree: baseTree }),
+    { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  await assert.rejects(assertRetainedReleasePathDelta(input), {
+    code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: ["already accepted.txt"],
+  });
 });
 
 test("ordinary Accept distinguishes a legacy result from a contradictory Integrate receipt", async t => {
