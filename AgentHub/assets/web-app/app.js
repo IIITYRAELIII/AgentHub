@@ -91,11 +91,15 @@ renderReadyReadMode();
 const observedReadyEnds = new Map();
 const readyEndsByQueue = new WeakMap();
 let readyEndFrame = null;
+function canObserveReadyEnds() {
+  return readyReadMode === "auto" && root.dataset.view === "chat" && !document.hidden && document.hasFocus();
+}
+
 const readyEndObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
+  if (!canObserveReadyEnds()) return;
   const visible = new Map();
   for (const { target, isIntersecting, intersectionRatio } of entries) {
-    if (!isIntersecting || intersectionRatio < 1 || !target.isConnected || document.hidden
-      || readyReadMode !== "auto" || root.dataset.view !== "chat") continue;
+    if (!isIntersecting || intersectionRatio < 1 || !target.isConnected) continue;
     const observed = observedReadyEnds.get(target);
     const card = target.parentElement;
     if (!observed || card.dataset.turnId !== observed.final.turnId
@@ -115,8 +119,8 @@ function syncReadyEnds() {
   readyEndFrame = requestAnimationFrame(() => {
     readyEndFrame = null;
     const next = new Set();
-    if (readyReadMode === "auto" && !document.hidden && root.dataset.view === "chat") {
-      for (const pane of document.querySelectorAll("[data-stream-chat-task-id]")) {
+    if (streamChatColumns && canObserveReadyEnds()) {
+      for (const pane of streamChatColumns.querySelectorAll("[data-stream-chat-task-id]")) {
         const id = pane.dataset.streamChatTaskId;
         const task = state.tasks.find(item => item.id === id);
         if (!task?.readyAnswers?.length) continue;
@@ -164,6 +168,8 @@ for (const button of readyReadButtons) {
   });
 }
 document.addEventListener("visibilitychange", resetReadyEnds);
+window.addEventListener("blur", resetReadyEnds);
+window.addEventListener("focus", resetReadyEnds);
 document.addEventListener("close", resetReadyEnds, true);
 const journalGroupingButtons = [...document.querySelectorAll("[data-journal-grouping]")];
 const journalStreamGroupToggle = document.querySelector("[data-journal-stream-group-toggle]");
