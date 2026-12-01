@@ -73,13 +73,17 @@ test('return from another stream restores the latest position inside a long live
   } finally { await browser.close(); }
 });
 const history=(suffix,count=4)=>({streamId:'stream-'+suffix,provider:'codex',threadId:'thread-'+suffix,start:0,end:count,total:count,messageTotal:count*2,nextBefore:null,version:suffix+'-'+count,items:Array.from({length:count},(_,i)=>({id:'turn-'+suffix+'-'+i,completed:true,terminalRevision:1,messages:[{role:'user',itemId:'u-'+suffix+'-'+i,text:'Question '+suffix+'/'+i},{role:'agent',itemId:'f-'+suffix+'-'+i,phase:'final',text:'Answer '+suffix+'/'+i+'\n\n'+'Retained existing visible paragraph. '.repeat(120)}]}))});
-test('a live reading position survives history eviction and follows the completed answer', async () => {
+for (const arrival of ['before return', 'after return', 'after scrolling', 'after exact navigation']) {
+  test('a live reading position after eviction with final delivery ' + arrival, () => checkFinalArrival(arrival));
+}
+
+async function checkFinalArrival(arrival) {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1060, height: 850 } });
     await openFixture(page, { surface: 'web', fixtureSnapshot: snapshot(), fixtureHistory: history('a'), assetOverrides });
     await page.getByText('Answer a/3', { exact: false }).first().waitFor();
-    const offsets = await page.evaluate(async () => {
+    const offsets = await page.evaluate(async arrival => {
       const app = window.AgentHub;
       const scroll = document.querySelector('[data-chat-scroll]');
       const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -99,19 +103,41 @@ test('a live reading position survives history eviction and follows the complete
       const before = offset(live);
       app.selectTask('stream-b');
       app.setLive('stream-a', null);
-      app.setMessages('stream-a', [
+      const previous = { ...answer, role: 'agent', id: 'previous', itemId: 'earlier-final',
+        turnId: 'earlier', terminalRevision: 1 };
+      const finalHistory = [previous,
         { ...answer, role: 'agent', id: 'durable', phase: 'final', terminalRevision: 1 },
         { ...answer, role: 'agent', id: 'foreign', threadId: 'other-thread', terminalRevision: 1 },
-      ]);
+      ];
+      app.setMessages('stream-a', arrival === 'before return' ? finalHistory : [previous]);
       app.selectTask('stream-a');
-      const final = document.querySelector('[data-message-id="durable"]');
-      const immediate = offset(final);
+      let expected = before;
+      let target = 'durable';
+      if (arrival !== 'before return') {
+        await settle();
+        if (arrival === 'after scrolling' || arrival === 'after exact navigation') {
+          target = 'previous';
+          if (arrival === 'after scrolling') {
+            scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -440, bubbles: true }));
+            scroll.scrollTop = 500;
+          } else if (!app.focusLoadedAnswer(previous, previous.itemId)) {
+            throw new Error('test must focus the explicitly addressed earlier answer');
+          }
+          await settle();
+          expected = offset(document.querySelector('[data-message-id="previous"]'));
+        }
+        app.setMessagesPreservingScroll('stream-a', finalHistory);
+      }
+      const article = document.querySelector('[data-message-id="' + target + '"]');
+      const immediate = offset(article);
       await settle();
-      return [before, immediate, offset(final)];
-    });
-    assert.ok(offsets.every(value => Math.abs(value - 100) <= 2), JSON.stringify(offsets));
+      return { before, expected, immediate, settled: offset(article) };
+    }, arrival);
+    assert.ok(Math.abs(offsets.before - 100) <= 2);
+    assert.ok([offsets.immediate, offsets.settled].every(value => Math.abs(value - offsets.expected) <= 2),
+      JSON.stringify(offsets));
   } finally { await browser.close(); }
-});
+}
 
 test('return preserves the same visible text when a retained inactive page receives a new final', {timeout:30000},async()=>{
  const browser=await launchBrowser();

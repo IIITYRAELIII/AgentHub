@@ -4631,6 +4631,7 @@ function publishVisibleStreamTasks(tasks) {
 
 const { ChatScrollController, shouldLoadOlderPage } = window.AgentHubChatScroll;
 const chatScrollControllers = new WeakMap();
+let pendingLiveReadingPosition = null;
 
 function scrollContainerIsNearBottom(scroll) {
   return chatScrollControllers.get(scroll)?.isNearBottom() ?? true;
@@ -4677,6 +4678,7 @@ function renderAnswerQueue(list, task) {
 function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
+    onUserIntent: scroll === chatScroll ? () => { pendingLiveReadingPosition = null; } : null,
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
     onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
@@ -6778,6 +6780,7 @@ function rememberChatPosition() {
     || chatLog.dataset.messageOwnerKey !== activeChatId) return;
   const pinned = scrollContainerIsNearBottom(chatScroll);
   const anchor = captureChatAnchor({ includeLive: true });
+  if (pendingLiveReadingPosition?.binding === activeChatHistoryBinding && anchor.liveOffset == null) return;
   if (!anchor.id && anchor.liveOffset == null) return;
   const message = state.messages.get(activeChatId)?.find(item => item.id === anchor.id);
   state.messageScrollStates.set(activeChatId, {
@@ -6853,6 +6856,10 @@ function restoreRetainedChatScroll(snapshot) {
   controller?.noteUserIntent();
   const owner = chatLog.dataset.messageOwnerKey;
   const generation = controller?.animationGeneration;
+  if (snapshot.anchor?.bodyOffset != null && !snapshot.pinned
+    && !retainedLiveFinal(state.messages.get(activeChatId), snapshot.anchor)) {
+    pendingLiveReadingPosition = snapshot;
+  }
   const apply = () => {
     if (chatLog.dataset.messageOwnerKey !== owner || activeChatHistoryBinding !== snapshot.binding
       || controller?.animationGeneration !== generation) return;
@@ -7195,9 +7202,16 @@ function renderMessagesContent({
   const taskId = String(task?.id ?? "");
   renderStreamChatHeader(task);
   const scrollController = chatScrollControllers.get(chatScroll);
+  if (exactNavigation) pendingLiveReadingPosition = null;
+  if (!restoredScroll && pendingLiveReadingPosition?.binding === activeChatHistoryBinding
+    && retainedLiveFinal(state.messages.get(taskId), pendingLiveReadingPosition.anchor)) {
+    restoredScroll = pendingLiveReadingPosition;
+    pendingLiveReadingPosition = null;
+    preserveTop = false;
+  }
   const scrollSnapshot = exactNavigation ? null : restoredScroll ?? scrollController?.capture();
   const stickToBottom = !exactNavigation
-    && (forceBottom || scrollSnapshot?.pinned || (!restoredScroll && chatIsNearBottom()));
+    && (scrollSnapshot?.pinned || (!restoredScroll && (forceBottom || chatIsNearBottom())));
   // Обновление истории после финального ответа использует preserveTop. У низа
   // якорь первого видимого сообщения оставлял зазор после новой карточки.
   // Якорь нужен только читателю, который уже ушёл выше по истории.
