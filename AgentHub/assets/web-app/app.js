@@ -7875,8 +7875,8 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     if (isVisualizationLine(line)) {
       const { provider, threadId, streamId, turnId, itemId } = visualizationOwner;
       const load = provider === "codex" && threadId && streamId && turnId && itemId
-        ? (markerHash) => new Promise((resolve, reject) => emit("history:visualization", {
-            provider, threadId, streamId, turnId, itemId, markerHash, resolve, reject,
+        ? (markerHash, clientTraceId) => new Promise((resolve, reject) => emit("history:visualization", {
+            provider, threadId, streamId, turnId, itemId, markerHash, clientTraceId, resolve, reject,
           }))
         : null;
       target.append(visualization.card(line, load));

@@ -550,7 +550,15 @@ export function createDesktopTaskHistoryFactory({
   }
 
   return async function desktopTaskHistory(params, context) {
-    const exactTraceStarted = params.tracePage?.groupId ? performance.now() : null;
+    const exactTraceStarted = params.tracePage?.groupId || params.visualization ? performance.now() : null;
+    const visualizationTraceId = params.visualization && (/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
+      ? params.clientTraceId : context?.commandId);
+    const visualizationTiming = visualizationTraceId && commandTrace
+      ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
+        commandId: visualizationTraceId, transport: context?.source ?? "desktop-control",
+        stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...metadata },
+      })
+      : undefined;
     const timing = context?.historyTiming;
     const sync = (stage, operation) => timing ? timing.sync(stage, operation) : operation();
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
@@ -607,15 +615,26 @@ export function createDesktopTaskHistoryFactory({
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });
       const source = threadBindings.find((thread) => thread.provider === provider && thread.threadId === selectedThreadId);
+      const bound = Boolean(identity && provider === "codex" && selectedStreamId && source
+        && typeof historyReader.readVisualization === "function");
+      visualizationTiming?.("visualization-history-binding", bound ? "succeeded" : "failed",
+        performance.now() - exactTraceStarted);
       if (!identity) return { html: null };
       const response = { ...identity, provider, streamId: binding.streamId };
-      if (provider !== "codex" || !selectedStreamId || !source
-        || typeof historyReader.readVisualization !== "function") return { ...response, html: null };
-      const turn = await historyReader.readTurn?.({ provider, threadId: selectedThreadId, turnId: identity.turnId });
-      const html = await historyReader.readVisualization(identity, turn?.startedAt);
-      const result = { ...response, html };
-      return Buffer.byteLength(JSON.stringify(result)) <= (params.maxResponseBytes ?? 3_500_000)
-        ? result : { ...response, html: null };
+      if (!bound) return { ...response, html: null };
+      try {
+        const turn = await historyReader.readTurn?.({ provider, threadId: selectedThreadId, turnId: identity.turnId });
+        const html = await historyReader.readVisualization(identity, turn?.startedAt, visualizationTiming);
+        const result = { ...response, html };
+        const available = Boolean(html) && Buffer.byteLength(JSON.stringify(result)) <= (params.maxResponseBytes ?? 3_500_000);
+        visualizationTiming?.("visualization-history-result", available ? "succeeded" : "failed",
+          performance.now() - exactTraceStarted, { decision: available ? "available" : "unavailable" });
+        return available ? result : { ...response, html: null };
+      } catch {
+        visualizationTiming?.("visualization-history-result", "failed", performance.now() - exactTraceStarted,
+          { decision: "read-failed" });
+        return { ...response, html: null };
+      }
     }
     const historySources = new Map();
     if (params.tracePage) {

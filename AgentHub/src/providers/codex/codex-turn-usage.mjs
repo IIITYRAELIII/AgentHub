@@ -854,20 +854,26 @@ export async function readCodexRolloutTail(transcriptPath, {
 
 export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
   openImpl = open,
+  handle: openHandle = null,
+  endOffset,
+  minOffset = 0,
+  maxRecordBytes = Infinity,
+  onRead,
   chunkBytes = DEFAULT_TURN_START_SEARCH_BYTES,
 } = {}) {
   const requestedTurnId = String(turnId ?? "").trim();
   if (!requestedTurnId) throw new Error("Codex turn id is required");
-  const handle = await openImpl(transcriptPath, "r");
+  const handle = openHandle ?? await openImpl(transcriptPath, "r");
   try {
     const info = await handle.stat();
     const requestedChunkBytes = Math.max(1, Number(chunkBytes) || DEFAULT_TURN_START_SEARCH_BYTES);
-    let cursor = info.size;
+    let cursor = Math.min(info.size, endOffset ?? info.size);
     const rightParts = [];
     let rightBytes = 0;
+    let discardedRight = false;
 
-    while (cursor > 0) {
-      const start = Math.max(0, cursor - requestedChunkBytes);
+    while (cursor > minOffset) {
+      const start = Math.max(minOffset, cursor - requestedChunkBytes);
       const buffer = Buffer.allocUnsafe(cursor - start);
       let bytesRead = 0;
       while (bytesRead < buffer.length) {
@@ -880,13 +886,18 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
         if (!current.bytesRead) break;
         bytesRead += current.bytesRead;
       }
+      onRead?.(bytesRead);
       const chunk = buffer.subarray(0, bytesRead);
       const firstNewline = chunk.indexOf(0x0a);
       cursor = start;
       if (start > 0 && firstNewline < 0) {
         // A long record can span many chunks. Keep views until the left
         // boundary is known so each byte is copied at most once.
-        if (chunk.length) {
+        if (rightBytes + chunk.length > maxRecordBytes) {
+          discardedRight = true;
+          rightParts.length = 0;
+          rightBytes = 0;
+        } else if (chunk.length && !discardedRight) {
           rightParts.push(chunk);
           rightBytes += chunk.length;
         }
@@ -899,20 +910,23 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
       const mayContainStart = chunk.includes(TURN_START_MARKER, completeStart)
         || chunk.includes(JSON_UNICODE_ESCAPE, completeStart);
       let lineEnd = chunk.length;
-      while (rightBytes > 0 || (mayContainStart && lineEnd > completeStart)) {
+      while (discardedRight || rightBytes > 0 || (mayContainStart && lineEnd > completeStart)) {
         const newline = lineEnd > 0 ? chunk.lastIndexOf(0x0a, lineEnd - 1) : -1;
         const lineStart = Math.max(completeStart, newline + 1);
         const fragment = chunk.subarray(lineStart, lineEnd);
         let line = fragment;
+        const oversized = discardedRight || fragment.length + rightBytes > maxRecordBytes;
+        discardedRight = false;
         if (rightBytes) {
-          rightParts.push(fragment);
-          line = Buffer.concat(rightParts.reverse(), fragment.length + rightBytes);
+          if (!oversized) {
+            rightParts.push(fragment);
+            line = Buffer.concat(rightParts.reverse(), fragment.length + rightBytes);
+          }
           rightParts.length = 0;
           rightBytes = 0;
         }
-        // An escaped JSON key or value can still contain the lifecycle
-        // marker after decoding, so those records always use JSON.parse.
-        if (line.includes(TURN_START_MARKER) || line.includes(JSON_UNICODE_ESCAPE)) {
+        // An escaped JSON key or value can still contain the lifecycle marker.
+        if (!oversized && (line.includes(TURN_START_MARKER) || line.includes(JSON_UNICODE_ESCAPE))) {
           try {
             const entry = JSON.parse(line.toString("utf8"));
             if (entry?.type === "event_msg"
@@ -935,7 +949,7 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
     }
     return 0;
   } finally {
-    await handle.close();
+    if (!openHandle) await handle.close();
   }
 }
 
