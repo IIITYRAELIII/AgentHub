@@ -26,6 +26,7 @@
       this.topThreshold = Number(options.topThresholdPx) || DEFAULT_TOP_THRESHOLD_PX;
       this.onNearTop = typeof options.onNearTop === "function" ? options.onNearTop : null;
       this.onReturnBottom = typeof options.onReturnBottom === "function" ? options.onReturnBottom : null;
+      this.onUserIntent = options.onUserIntent;
       this.requestFrame = options.requestAnimationFrame ?? window.requestAnimationFrame.bind(window);
       this.cancelFrame = options.cancelAnimationFrame ?? window.cancelAnimationFrame.bind(window);
       this.reducedMotion = options.reducedMotion ?? (() => (
@@ -128,6 +129,7 @@
     }
 
     noteUserIntent() {
+      this.onUserIntent?.();
       this.animationGeneration += 1;
       if (this.animationFrame) this.cancelFrame(this.animationFrame);
       this.animationFrame = 0;
@@ -217,13 +219,13 @@
     }
 
     scrollToBottom({ animate = true } = {}) {
+      this.noteUserIntent();
       const start = Number(this.scroll.scrollTop) || 0;
       const target = Math.max(0, this.scroll.scrollHeight - this.scroll.clientHeight);
       if (!animate || this.reducedMotion() || Math.abs(target - start) < 2) {
         this.pinNow();
         return;
       }
-      this.noteUserIntent();
       const generation = ++this.animationGeneration;
       let startedAt = null;
       const step = (timestamp) => {

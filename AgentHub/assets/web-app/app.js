@@ -4639,6 +4639,7 @@ function publishVisibleStreamTasks(tasks) {
 
 const { ChatScrollController, shouldLoadOlderPage } = window.AgentHubChatScroll;
 const chatScrollControllers = new WeakMap();
+let pendingLiveReadingPosition = null;
 
 function scrollContainerIsNearBottom(scroll) {
   return chatScrollControllers.get(scroll)?.isNearBottom() ?? true;
@@ -4685,6 +4686,7 @@ function renderAnswerQueue(list, task) {
 function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
+    onUserIntent: scroll === chatScroll ? () => { pendingLiveReadingPosition = null; } : null,
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
     onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
@@ -5913,7 +5915,8 @@ function selectTaskFromUi(id, {
   const selectionStarted = performance.now();
   const target = state.tasks.find(task => task.id === id);
   const saved = savedChatPosition(target);
-  const hasSavedMessage = saved?.pinned || (saved && state.messages.get(id)?.some(message => message.id === saved.anchor.id));
+  const hasSavedMessage = saved?.pinned || (saved && (!saved.anchor.id
+    || state.messages.get(id)?.some(message => message.id === saved.anchor.id)));
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
     emit("task:select", { id, selectionStarted });
@@ -6244,15 +6247,19 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   // нижний якорь рисуем уже после layout, поэтому открытый чат не остаётся выше.
   renderStreamChatDeck();
 
+  let restoredScroll = null;
   if (taskChanged) {
     activeChatId = task.id;
     activeChatHistoryBinding = historyBinding;
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
     const savedScroll = state.messageScrollStates.get(task.id);
-    const restoredScroll = savedScroll?.binding === historyBinding ? savedScroll : null;
+    restoredScroll = savedScroll?.binding === historyBinding ? savedScroll : null;
     renderMessages({ forceBottom: !restoredScroll, restoredScroll });
   }
   renderLive();
+  // Both streams share the viewport. The restored offset can be clamped
+  // until the destination's live turn has replaced the outgoing one.
+  if (restoredScroll && !restoredScroll.pinned) restoreRetainedChatScroll(restoredScroll);
   renderApprovals();
   renderQueue();
   renderComposerQuickMessages();
@@ -6800,22 +6807,29 @@ function savedChatPosition(task) {
 }
 
 function rememberChatPosition() {
-  if (!activeChatId || !state.messages.has(activeChatId) || chatScroll.clientHeight <= 0
+  if (!activeChatId || chatScroll.clientHeight <= 0
     || chatLog.dataset.messageOwnerKey !== activeChatId) return;
-  const anchor = captureChatAnchor();
-  if (!anchor.id) return;
-  const message = state.messages.get(activeChatId).find(item => item.id === anchor.id);
+  const pinned = scrollContainerIsNearBottom(chatScroll);
+  const anchor = captureChatAnchor({ includeLive: true });
+  if (pendingLiveReadingPosition?.binding === activeChatHistoryBinding && anchor.liveOffset == null) return;
+  if (!anchor.id && anchor.liveOffset == null) return;
+  const message = state.messages.get(activeChatId)?.find(item => item.id === anchor.id);
   state.messageScrollStates.set(activeChatId, {
     binding: activeChatHistoryBinding, anchor,
-    historyOrder: message?.historyOrder, turnId: message?.turnId, pinned: scrollContainerIsNearBottom(chatScroll),
+    historyOrder: message?.historyOrder, turnId: message?.turnId, pinned,
   });
 }
 
-function captureChatAnchor() {
+function captureChatAnchor({ includeLive = false } = {}) {
   const viewportTop = chatScroll.getBoundingClientRect().top;
-  const message = [...chatLog.querySelectorAll("[data-message-id]")].find(
-    (node) => node.getBoundingClientRect().bottom >= viewportTop,
-  );
+  const messages = [...chatLog.querySelectorAll("[data-message-id]")];
+  const firstVisible = messages.find(node => node.getBoundingClientRect().bottom >= viewportTop);
+  // The live turn follows the history. Its preceding message still locates
+  // the reader after a prepend, even when that message is above the viewport.
+  const readingLive = includeLive && !firstVisible && !chatLive.hidden;
+  const message = firstVisible ?? (readingLive ? messages.at(-1) : null);
+  const live = readingLive && state.live.get(activeChatId);
+  const body = live && chatLive.querySelector("[data-live-body]:not([hidden])");
   return {
     // Keep an absolute fallback too.  A history page may legitimately contain
     // only hidden/system items, in which case its former visual anchor is not
@@ -6823,6 +6837,14 @@ function captureChatAnchor() {
     // the reader to the beginning of the chat.
     scrollTop: chatScroll.scrollTop,
     scrollHeight: chatScroll.scrollHeight,
+    ...(readingLive ? {
+      liveOffset: chatLive.getBoundingClientRect().top - viewportTop,
+      liveTurnId: live?.turnId,
+      ...(body && live.provider && live.threadId && live.turnId ? {
+        liveProvider: live.provider, liveThreadId: live.threadId,
+        bodyOffset: body.getBoundingClientRect().top - viewportTop,
+      } : {}),
+    } : {}),
     ...(message ? {
       id: message.dataset.messageId,
       offset: message.getBoundingClientRect().top - viewportTop,
@@ -6865,13 +6887,26 @@ function restoreRetainedChatScroll(snapshot) {
   controller?.noteUserIntent();
   const owner = chatLog.dataset.messageOwnerKey;
   const generation = controller?.animationGeneration;
+  if (snapshot.anchor?.bodyOffset != null && !snapshot.pinned
+    && !retainedLiveFinal(state.messages.get(activeChatId), snapshot.anchor)) {
+    pendingLiveReadingPosition = snapshot;
+  }
   const apply = () => {
     if (chatLog.dataset.messageOwnerKey !== owner || activeChatHistoryBinding !== snapshot.binding
       || controller?.animationGeneration !== generation) return;
     const anchor = snapshot.anchor;
-    const message = [...chatLog.querySelectorAll("[data-message-id]")]
-      .find((node) => node.dataset.messageId === anchor?.id);
-    if (message) {
+    const messages = [...chatLog.querySelectorAll("[data-message-id]")];
+    const message = messages.find(node => node.dataset.messageId === anchor?.id);
+    const final = retainedLiveFinal(state.messages.get(activeChatId), anchor);
+    const finalBody = final && messages.find(node => node.dataset.messageId === final.id)?.querySelector(".msg-body");
+    if (anchor?.liveOffset != null && !chatLive.hidden
+      && anchor.liveTurnId === state.live.get(activeChatId)?.turnId) {
+      chatScroll.scrollTop += chatLive.getBoundingClientRect().top
+        - chatScroll.getBoundingClientRect().top - anchor.liveOffset;
+    } else if (finalBody) {
+      chatScroll.scrollTop += finalBody.getBoundingClientRect().top
+        - chatScroll.getBoundingClientRect().top - anchor.bodyOffset;
+    } else if (message) {
       chatScroll.scrollTop += message.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.offset;
     } else {
@@ -6882,6 +6917,14 @@ function restoreRetainedChatScroll(snapshot) {
   };
   apply();
   window.requestAnimationFrame(apply);
+}
+
+function retainedLiveFinal(messages, anchor) {
+  if (anchor?.bodyOffset == null) return null;
+  return messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
+    && Number(message.terminalRevision) > 0 && message.provider === anchor.liveProvider
+    && message.threadId === anchor.liveThreadId && message.turnId === anchor.liveTurnId
+    && (!message.phase || message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)));
 }
 
 function matchesMessageTarget(message, { turnId, itemId, provider, threadId, role } = {}) {
@@ -7190,9 +7233,16 @@ function renderMessagesContent({
   const taskId = String(task?.id ?? "");
   renderStreamChatHeader(task);
   const scrollController = chatScrollControllers.get(chatScroll);
+  if (exactNavigation) pendingLiveReadingPosition = null;
+  if (!restoredScroll && pendingLiveReadingPosition?.binding === activeChatHistoryBinding
+    && retainedLiveFinal(state.messages.get(taskId), pendingLiveReadingPosition.anchor)) {
+    restoredScroll = pendingLiveReadingPosition;
+    pendingLiveReadingPosition = null;
+    preserveTop = false;
+  }
   const scrollSnapshot = exactNavigation ? null : restoredScroll ?? scrollController?.capture();
   const stickToBottom = !exactNavigation
-    && (forceBottom || scrollSnapshot?.pinned || (!restoredScroll && chatIsNearBottom()));
+    && (scrollSnapshot?.pinned || (!restoredScroll && (forceBottom || chatIsNearBottom())));
   // Обновление истории после финального ответа использует preserveTop. У низа
   // якорь первого видимого сообщения оставлял зазор после новой карточки.
   // Якорь нужен только читателю, который уже ушёл выше по истории.
@@ -7214,8 +7264,9 @@ function renderMessagesContent({
     ? tailLimit
     : (state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT);
   const readingAnchor = anchor ?? (!stickToBottom && restoredScroll?.anchor);
-  if (readingAnchor?.id && allMessages.length > visibleLimit) {
-    const index = allMessages.findIndex(message => message.id === readingAnchor.id);
+  if (readingAnchor && allMessages.length > visibleLimit) {
+    const id = retainedLiveFinal(allMessages, readingAnchor)?.id ?? readingAnchor.id;
+    const index = id ? allMessages.findIndex(message => message.id === id) : -1;
     if (index >= 0 && index < allMessages.length - visibleLimit) {
       visibleLimit = allMessages.length - index;
       state.messageRenderLimits.set(taskId, visibleLimit);
@@ -12670,7 +12721,8 @@ const AgentHub = {
     if (snapshot.pinned) pinChatToBottom();
     else {
       const messages = state.messages.get(state.selectedId) ?? [];
-      const index = messages.findIndex(message => message.id === snapshot.anchor.id);
+      const id = retainedLiveFinal(messages, snapshot.anchor)?.id ?? snapshot.anchor.id;
+      const index = id ? messages.findIndex(message => message.id === id) : -1;
       if (index >= 0 && messages.length - index > (state.messageRenderLimits.get(state.selectedId) ?? INITIAL_MESSAGE_RENDER_LIMIT)) {
         state.messageRenderLimits.set(state.selectedId, messages.length - index);
         renderMessages({ restoredScroll: snapshot });
