@@ -2244,7 +2244,9 @@ test("a published live series address survives append while continuation remains
   const action = index => ({ id: `call-${index}`, type: "tool", label: `Call ${index}` });
   const first = { ...action(1), exchangeAfterUser: { clientUserMessageId: "client-live",
     itemId: "saved-root", sourceOccurrenceId: "retained-root" } };
+  const partial = { ...action(4), exchangeAfterUser: { itemId: "saved-root" } };
   const second = { ...action(2), exchangeAfterUser: { clientUserMessageId: "client-live", itemId: "native-root" } };
+  const afterSteer = { ...action(5), exchangeAfterUser: { clientUserMessageId: "client-steer", itemId: "native-root" } };
   const following = action(3);
   const group = { id: "first", reasoning: "First thought", activities: [first] };
   Object.assign(state.run, { ...identity, status: "running",
@@ -2257,11 +2259,15 @@ test("a published live series address survives append while continuation remains
   const original = (await desktopTaskHistory({ ...identity, activityPage })).activityPage;
   assert.deepEqual(original.entries, [first]);
   // The actual handler sees the appended action by the time the earlier click arrives.
-  group.activities.push(second);
+  group.activities.push(partial, second, afterSteer);
   const appended = (await desktopTaskHistory({ ...identity, activityPage })).activityPage;
-  assert.deepEqual(appended.entries, [first, second]);
+  assert.deepEqual(appended.entries, [first, partial, second]);
   assert.equal(series()[0].seriesId, published.seriesId);
-  assert.equal(series()[1].seriesId, other.seriesId);
+  const [, steerSeries, followingSeries] = series();
+  assert.equal(steerSeries.exchangeAfterUser.clientUserMessageId, "client-steer");
+  assert.equal(followingSeries.seriesId, other.seriesId);
+  assert.deepEqual((await desktopTaskHistory({ ...identity, activityPage: { ...activityPage,
+    groupId: steerSeries.seriesId } })).activityPage.entries, [afterSteer]);
   await assert.rejects(() => desktopTaskHistory({ ...identity, activityPage: { ...activityPage,
     offset: 1, generation: original.generation } }), /Список действий изменился/u);
   assert.deepEqual((await desktopTaskHistory({ ...identity, activityPage: { ...activityPage,

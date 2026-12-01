@@ -33,7 +33,8 @@ test("aliases and absent predecessors do not split consecutive tool calls", () =
   const saved = { clientUserMessageId: root.clientUserMessageId, itemId: "saved-root",
     sourceOccurrenceId: "rollout-root" };
   const live = { clientUserMessageId: root.clientUserMessageId, itemId: root.itemId };
-  const calls = [...Array.from({ length: 3 }, (_, i) => ({ id: `saved-${i}`, exchangeAfterUser: saved })),
+  const calls = [{ id: "saved-0", exchangeAfterUser: saved }, { id: "saved-1", exchangeAfterUser: saved },
+    { id: "partial", exchangeAfterUser: { itemId: saved.itemId } },
     { id: "live", exchangeAfterUser: live }, { id: "unbound" }];
   const turn = { messages: [root], activityGroups: [{ id: "thought", reasoning: "Reasoning", activities: calls.slice(0, 3) }] };
   const initial = turnActivitySeries(turn).timeline[1].seriesId;
@@ -44,6 +45,24 @@ test("aliases and absent predecessors do not split consecutive tool calls", () =
   assert.deepEqual(timeline.map(value => value.groupIndex ?? value.count), [0, 5]);
   assert.equal(timeline[1].seriesId, initial);
   assert.deepEqual(series.get(initial), calls);
+});
+
+test("a reused item ID cannot absorb a different confirmed follow-up", () => {
+  const root = { role: "user", clientUserMessageId: "root", itemId: "reused-item" };
+  const steer = { role: "user", clientUserMessageId: "steer", itemId: "reused-item" };
+  const calls = [{ id: "before", exchangeAfterUser: root },
+    { id: "partial", exchangeAfterUser: { itemId: root.itemId } },
+    { id: "after", exchangeAfterUser: steer }];
+  const group = { id: "tools", activities: calls.slice(0, 2) };
+  const turn = { userMessages: [root, steer], activityGroups: [group] };
+  const prior = turnActivitySeries(turn).timeline[0].seriesId;
+  group.activities = calls;
+  const { timeline, series } = turnActivitySeries(turn);
+  assert.deepEqual(timeline.map(row => [row.count, row.exchangeAfterUser]),
+    [[2, { clientUserMessageId: "root" }], [1, { clientUserMessageId: "steer" }]]);
+  assert.equal(timeline[0].seriesId, prior);
+  assert.deepEqual(series.get(prior), calls.slice(0, 2));
+  assert.deepEqual(series.get(timeline[1].seriesId), calls.slice(2));
 });
 
 test("a real follow-up still separates adjacent calls when a predecessor is missing", () => {

@@ -310,11 +310,11 @@ export function codexItemActivity(item, completed) {
   return null;
 }
 
-function sameExchangePredecessor(left, right) {
+function mergeMatchingExchangePredecessors(left, right) {
   for (const key of ["clientUserMessageId", "sourceOccurrenceId", "itemId"]) {
-    if (left[key] && right[key]) return left[key] === right[key];
+    if (left?.[key] && right[key]) return left[key] === right[key] ? { ...left, ...right } : null;
   }
-  return false;
+  return null;
 }
 
 /** Comparable native start positions refine the retained sequence. Legacy records keep their slots. */
@@ -363,7 +363,12 @@ export function turnActivitySeries({ activities, activityGroups, userMessages, m
     const seriesId = createHash("sha256")
       .update(firstCall).update(":").update(String(occurrence))
       .digest("base64url");
-    timeline.push({ seriesId, count: pending.length, ...(anchor ? { exchangeAfterUser: anchor } : {}) });
+    const clientId = anchor?.clientUserMessageId;
+    // A provider item ID may be reused by another user message in the same turn.
+    const placement = clientId && users.some(user =>
+      user?.role === "user" && user.providerAccepted !== false && user.clientUserMessageId === clientId)
+      ? { clientUserMessageId: clientId } : anchor;
+    timeline.push({ seriesId, count: pending.length, ...(placement ? { exchangeAfterUser: placement } : {}) });
     series.set(seriesId, pending.map(event => event.activity));
     pending = [];
     anchor = null;
@@ -373,15 +378,17 @@ export function turnActivitySeries({ activities, activityGroups, userMessages, m
       if (event.groupIndex == null) continue;
       flush();
       timeline.push({ groupIndex: event.groupIndex });
-      precedingUser = normalizedResponseAnnotationTarget(groups[event.groupIndex].exchangeAfterUser) ?? precedingUser;
+      const observedUser = normalizedResponseAnnotationTarget(groups[event.groupIndex].exchangeAfterUser);
+      if (observedUser) precedingUser = mergeMatchingExchangePredecessors(precedingUser, observedUser) ?? observedUser;
       continue;
     }
     const nextAnchor = normalizedResponseAnnotationTarget(event.activity.exchangeAfterUser);
     if (nextAnchor) {
-      // The rollout and live events can use different aliases for the same user message.
-      if (pending.length && precedingUser && !sameExchangePredecessor(precedingUser, nextAnchor)) flush();
-      anchor ??= nextAnchor;
-      precedingUser = nextAnchor;
+      // A matching partial observation adds aliases without discarding the known user identity.
+      const matching = mergeMatchingExchangePredecessors(precedingUser, nextAnchor);
+      if (pending.length && precedingUser && !matching) flush();
+      precedingUser = matching ?? nextAnchor;
+      anchor = precedingUser;
     }
     pending.push(event);
   }
