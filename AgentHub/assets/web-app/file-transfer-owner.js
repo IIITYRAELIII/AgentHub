@@ -161,7 +161,7 @@
     const existing = body.querySelector("[data-transfer-link-state]");
     const sameLink = existing && body.querySelector("[data-transfer-url]")?.value === share.url;
     if (!sameLink) {
-      body.innerHTML = `${fileSummary()}
+      body.innerHTML = `${fileSummary(share)}
         <section class="file-transfer-owner-state" data-transfer-link-state aria-labelledby="file-transfer-owner-state-title">
           <h3 id="file-transfer-owner-state-title" data-transfer-state-heading></h3>
           <p data-transfer-state-copy></p>
@@ -241,7 +241,7 @@
         <span style="--progress:${Math.min(100, share.bytesServed / share.size * 100)}%"></span>
       </div>` : "";
     const claimed = share.claimedAt ? `<p class="file-transfer-owner-helper">Начало: ${formatDate(share.claimedAt)}</p>` : "";
-    body.innerHTML = `${fileSummary()}
+    body.innerHTML = `${fileSummary(share)}
       <section class="file-transfer-owner-state" aria-labelledby="file-transfer-owner-state-title">
         <h3 id="file-transfer-owner-state-title">${escapeHtml(heading)}</h3>
         <p>${escapeHtml(copy)}</p>${progress}${claimed}
