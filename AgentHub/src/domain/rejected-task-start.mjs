@@ -1,5 +1,5 @@
 import { interstreamAuditContentHash } from "./interstream-message.mjs";
-import { mcpArgumentsHash } from "./mcp-arguments-hash.mjs";
+import { boundedMcpText, mcpArgumentsHash } from "./mcp-arguments-hash.mjs";
 import { messageWithTaskReferences } from "./task-board-task.mjs";
 
 const SHA256 = /^[a-f0-9]{64}$/u;
@@ -11,10 +11,11 @@ export function rejectedTaskStartDestination(original, task) {
       || !Number.isSafeInteger(original.createdAtMs) || !Number.isSafeInteger(original.completedAtMs)
       || !SHA256.test(original.interstreamContentHash ?? "") || execution?.version !== 1
       || execution.protocol !== "task-operation-interruption-v1" || !execution.ownerId || execution.cancellation
-      || execution.taskId !== task.id || execution.taskWorkspaceId !== task.workspaceId
-      || args?.task_id !== task.id || args.request_id !== original.requestId || args.new_stream_name
-      || mcpArgumentsHash(args) !== original.argumentsHash) return null;
-  return String(args.stream_id ?? "").trim() || original.streamId;
+      || boundedMcpText(execution.taskId, 300) !== task.id || execution.taskWorkspaceId !== task.workspaceId
+      || boundedMcpText(args?.task_id, 300) !== task.id || boundedMcpText(args?.request_id, 200) !== original.requestId
+      || String(args.new_stream_name ?? "").trim() || mcpArgumentsHash(args) !== original.argumentsHash) return null;
+  const streamId = String(args.stream_id ?? "").trim();
+  return streamId ? boundedMcpText(streamId, 300) : original.streamId;
 }
 
 function provesPreDispatchRefusal(result, original, task, commandId, threadId) {
@@ -65,8 +66,8 @@ export function rejectedTaskStartReplay(original, args) {
   const result = original?.result;
   const recovery = result?.recovery;
   return original?.toolName === "hub_task_start" && original.status === "failed"
-    && result?.cancelled === true && result.taskId === args.task_id
-    && result.cancellationRequestId === args.request_id && recovery?.requestId === original.requestId
+    && result?.cancelled === true && result.taskId === boundedMcpText(args.task_id, 300)
+    && result.cancellationRequestId === boundedMcpText(args.request_id, 200) && recovery?.requestId === original.requestId
     && recovery.deliveryRejected === true && recovery.argumentsHash === original.argumentsHash
     && recovery.taskRevision === Number(args.expected_task_revision) + 1 ? recovery : null;
 }

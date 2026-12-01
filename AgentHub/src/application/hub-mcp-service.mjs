@@ -7,7 +7,7 @@ import path from "node:path";
 
 import { MAX_ATTACHMENT_BYTES, attachmentContentType, attachmentMetadataFromId, taskAttachmentDescriptors, createAttachmentStorageName } from "../domain/attachment-files.mjs";
 import { createInterstreamOrigin, createInterstreamMessage, interstreamAuditContentHash, interstreamDisplayText } from "../domain/interstream-message.mjs";
-import { canonicalMcpValue, mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
+import { boundedMcpText, canonicalMcpValue, mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../domain/claim-forward-custody.mjs";
 import { rejectedTaskStartCommand, rejectedTaskStartDestination, rejectedTaskStartReplay, rejectedTaskStartResult } from "../domain/rejected-task-start.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
@@ -106,8 +106,8 @@ function requiredMethod(value, name) {
 }
 
 function requiredText(value, name, maximumLength = 10_000) {
-  const text = String(value ?? "").trim();
-  if (!text || text.length > maximumLength || text.includes("\0")) throw new Error(`invalid ${name}`);
+  const text = boundedMcpText(value, maximumLength);
+  if (!text) throw new Error(`invalid ${name}`);
   return text;
 }
 
@@ -1007,11 +1007,12 @@ export class HubMcpService {
   #taskOperationReadback(_actor, { operation_request_id: operationId, expected_arguments_hash: expectedHash,
     original_arguments: originalArguments, task_id: taskId } = {}) {
     const id = requiredText(operationId, "original operation id", 200);
+    const originalMatchesId = originalArguments == null || boundedMcpText(originalArguments.request_id, 200) === id;
     const row = this.workspaceCatalog.mcpOperation(id);
     if (!row) {
       // A fresh authenticated point-read is not historical admission/effect
       // authority. Never fabricate FAILED, UNKNOWN, NO_EFFECT or replay rights.
-      if (originalArguments != null && originalArguments.request_id !== id) {
+      if (!originalMatchesId) {
         throw new Error("Task operation original arguments differ");
       }
       return { taskOperation: null, result: null,
@@ -1019,7 +1020,7 @@ export class HubMcpService {
     }
     if (!this.taskOperationCanSubmit(row.toolName)) throw new Error("Original receipt is not a Task operation");
     if ((expectedHash != null && expectedHash !== row.argumentsHash)
-      || (originalArguments != null && (originalArguments.request_id !== id || argumentsHash(originalArguments) !== row.argumentsHash))) {
+      || !originalMatchesId || (originalArguments != null && argumentsHash(originalArguments) !== row.argumentsHash)) {
       throw new Error("Task operation original arguments differ");
     }
     const boundTask = row.taskExecution?.taskId ?? row.result?.task?.id ?? row.result?.id;
@@ -1091,7 +1092,8 @@ export class HubMcpService {
   #reconciliationContinuation(toolName, args, receipt) {
     if (receipt?.status !== "unknown") return false;
     if (toolName === "hub_task_launch_cancel") {
-      return Boolean(rejectedTaskStartReplay(this.workspaceCatalog.mcpOperation(args.launch_request_id), args));
+      const originalId = boundedMcpText(args.launch_request_id, 200);
+      return Boolean(originalId && rejectedTaskStartReplay(this.workspaceCatalog.mcpOperation(originalId), args));
     }
     return toolName === "hub_task_operation_reconcile" && args.request_id !== args.operation_request_id;
   }
@@ -1230,11 +1232,12 @@ export class HubMcpService {
     // Local API lifetime only: join an already admitted exact worker. This
     // neither invokes #mutate nor starts/resumes/reconciles any operation.
     const context = this.#authorize(originalArguments.context_token);
+    const requestId = requiredText(originalArguments.request_id, "original operation id", 200);
     const read = () => this.#taskOperationReadback(context, {
-      operation_request_id: originalArguments.request_id,
+      operation_request_id: requestId,
       original_arguments: originalArguments,
     });
-    const pending = this.#pendingMutations.get(originalArguments.request_id);
+    const pending = this.#pendingMutations.get(requestId);
     let readError;
     try { read(); } catch (error) {
       if (!pending) throw error;
@@ -3142,11 +3145,14 @@ export class HubMcpService {
         if (workflowReconciliationContinuation) {
           // An unresolved read is informative, but it cannot settle the older control receipt.
           if (result.resolved === false) return result;
+          const recoveredStart = toolName === "hub_task_launch_cancel" ? result.cancelledLaunch : null;
+          const originalRequestId = recoveredStart?.requestId ?? args.operation_request_id;
           const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
             workspaceId: context.workspaceId, toolName, result,
             reconciliation: { kind: "task-operation-reconciliation-control-v1",
-              originalRequestId: args.operation_request_id ?? args.launch_request_id,
-              originalArgumentsHash: this.workspaceCatalog.mcpOperation(args.operation_request_id ?? args.launch_request_id)?.argumentsHash ?? null,
+              originalRequestId,
+              originalArgumentsHash: recoveredStart?.argumentsHash
+                ?? this.workspaceCatalog.mcpOperation(originalRequestId)?.argumentsHash ?? null,
               previousReceipt: started },
           });
           return completed.result;

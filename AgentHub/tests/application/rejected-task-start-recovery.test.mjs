@@ -10,12 +10,13 @@ import { TaskBoardLaunchService } from "../../src/application/task-board-launch-
 import { TaskBoardService } from "../../src/application/task-board-service.mjs";
 import { createPersistenceMutationCapabilities } from "../../src/composition/persistence-mutation-composition.mjs";
 import { createInterstreamMessage } from "../../src/domain/interstream-message.mjs";
+import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
 import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
 import { MessageCommandLedgerStore, messageCommandLedgerPath } from "../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 
-async function rejectedLaunch(t, variant) {
+async function rejectedLaunch(t, variant, formatLaunch = args => args) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-start-refusal-"));
   const databaseFile = path.join(root, "journal.sqlite");
   const attachmentDirectory = path.join(root, "attachments");
@@ -89,7 +90,9 @@ async function rejectedLaunch(t, variant) {
   };
   let service = newHub();
   const token = () => service.contextToken({ provider: "codex", threadId: "thread-" + source.id });
-  const launch = { task_id: task.id, stream_id: destination.id, request_id: "original-start", message: "Take exact Task in an existing Stream." };
+  const launch = formatLaunch({
+    task_id: task.id, stream_id: destination.id, request_id: "original-start", message: "Take exact Task in an existing Stream.",
+  });
   await assert.rejects(service.call("hub_task_start", { ...launch, context_token: token() }), /capacity is exhausted/u);
   service = newHub();
   await service.call("hub_tasks_list", { context_token: token() });
@@ -98,10 +101,10 @@ async function rejectedLaunch(t, variant) {
   assert.equal(prepared.status, "starting");
   assert.equal(prepared.startEffectState, "admitted");
   assert.equal(prepared.startDestinationStreamId, destination.id);
-  const cancel = { request_id: "recover-original", launch_request_id: launch.request_id, task_id: task.id,
+  const cancel = { request_id: "recover-original", launch_request_id: launch.request_id.trim(), task_id: task.id,
     expected_task_revision: prepared.revision };
   const recover = (args = cancel) => service.call("hub_task_launch_cancel", { ...args, context_token: token() });
-  return { root, service, token, launch, recover, cancel, c, board, ledger, task, destination, deliveryIds,
+  return { root, get service() { return service; }, token, launch, recover, cancel, c, board, ledger, task, destination, deliveryIds,
     setBeforeProof: callback => { beforeProof = callback; },
     loseRecoveryAcknowledgment: () => { failRecoveryAcknowledgment = true; },
     reopenService: () => { service = newHub(); },
@@ -195,3 +198,47 @@ test("rejected Start recovery rolls back the original when reopening the Task fa
     assert.deepEqual(f.deliveryIds, ["mcp:" + f.launch.request_id]);
   } finally { database.close(); }
 });
+
+test("recovery accepts padded original Start identifiers and verifies the raw hash", async t => {
+  const format = args => ({ ...args, task_id: " " + args.task_id + " ", request_id: " " + args.request_id + " ",
+    stream_id: " " + args.stream_id + " ", new_stream_name: " " });
+  const f = await rejectedLaunch(t, "legacy", format);
+  const original = f.c.mcpOperation("original-start");
+  assert.deepEqual(original.taskExecution.arguments, f.launch);
+  assert.equal(original.argumentsHash, mcpArgumentsHash(f.launch));
+  assert.notEqual(original.argumentsHash, mcpArgumentsHash({ ...f.launch, task_id: f.task.id }));
+  const recovered = await f.recover();
+  assert.equal(recovered.task.status, "open");
+  assert.equal(recovered.cancelledLaunch.requestId, "original-start");
+  assert.equal(recovered.cancelledLaunch.argumentsHash, original.argumentsHash);
+  assert.deepEqual(f.deliveryIds, ["mcp:original-start"]);
+});
+
+for (const field of ["task_id", "request_id", "launch_request_id"]) {
+  test("recovery reads back after acknowledgment loss with padded " + field, async t => {
+    const f = await rejectedLaunch(t, "typed");
+    const args = { ...f.cancel, [field]: " " + f.cancel[field] + " " };
+    f.loseRecoveryAcknowledgment();
+    await assert.rejects(f.recover(args), error => error.cause?.message === "fixture lost recovery acknowledgment");
+    assert.equal(f.c.mcpOperation(f.launch.request_id).status, "failed");
+    const receipt = f.c.mcpOperation(f.cancel.request_id);
+    assert.equal(receipt.status, "unknown");
+    assert.equal(receipt.argumentsHash, mcpArgumentsHash(args));
+    f.reopenService();
+    const token = f.token();
+    const submit = input => f.service.submitTaskOperation("hub_task_launch_cancel", { ...input, context_token: token });
+    await assert.rejects(submit(f.cancel), /request_id was already used/u);
+    const foreignToken = f.service.contextToken({ provider: "codex", threadId: "thread-" + f.destination.id });
+    await assert.rejects(f.service.submitTaskOperation("hub_task_launch_cancel", {
+      ...args, context_token: foreignToken,
+    }), /request_id was already used/u);
+    assert.equal(f.c.mcpOperation(f.cancel.request_id).status, "unknown");
+    await submit(args);
+    const replay = await f.service.joinSubmittedTaskOperation({ ...args, context_token: token });
+    assert.equal(replay.taskOperation.status, "succeeded");
+    assert.equal(replay.taskOperation.argumentsHash, receipt.argumentsHash);
+    assert.equal(replay.result.task.status, "open");
+    assert.equal(replay.result.cancelledLaunch.requestId, f.launch.request_id);
+    assert.deepEqual(f.deliveryIds, ["mcp:original-start"]);
+  });
+}
