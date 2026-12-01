@@ -457,8 +457,10 @@ test("bounded trace archive loads only on demand and citations recover an evicte
     await seedMessages(page, [message]);
     await page.evaluate(() => {
       window.__traceRequests = [];
-      window.AgentHub.on("history:trace-page", ({ identity, tracePage, resolve }) => {
-        window.__traceRequests.push({ identity, tracePage });
+      window.__tracePaints = [];
+      window.AgentHubCommandTrace.bindReporter(({ events }) => window.__tracePaints.push(...events));
+      window.AgentHub.on("history:trace-page", ({ identity, tracePage, commandId, resolve }) => {
+        window.__traceRequests.push({ identity, tracePage, commandId });
         const first = !tracePage.offset;
         resolve({ turnId: tracePage.turnId, offset: tracePage.offset || 0,
           nextOffset: first ? 50 : null, sourceSize: 12345, generation: "generation", sourceHash: "hash",
@@ -477,6 +479,7 @@ test("bounded trace archive loads only on demand and citations recover an evicte
     assert.equal(await archive.getByText("Ранний точный фрагмент", { exact: true }).count(), 0);
     const requests = await page.evaluate(() => window.__traceRequests);
     assert.equal(requests[0].identity.streamId, "stream-1");
+    assert.equal(requests[0].tracePage.sourceProof, "turn-range-v1");
     assert.equal(requests[1].tracePage.sourceHash, "hash");
     assert.equal(requests[1].tracePage.sourceSize, 12345);
 
@@ -497,9 +500,29 @@ test("bounded trace archive loads only on demand and citations recover an evicte
     await page.locator('[data-message-id="trace-quote"] [data-response-annotation-source]').click();
     await article.locator(".msg-source-citation-highlight").waitFor();
     assert.equal(await article.locator(".msg-source-citation-highlight").textContent(), annotation.text);
-    assert.equal((await page.evaluate(() => window.__traceRequests)).at(-1).tracePage.groupId, "reasoning:first");
+    const citation = (await page.evaluate(() => window.__traceRequests)).at(-1);
+    assert.equal(citation.tracePage.groupId, "reasoning:first");
+    await page.waitForFunction(async ({ pageId, citationId }) => {
+      await window.AgentHubCommandTrace.flush();
+      const painted = (id, action) => window.__tracePaints.some(event => event.commandId === id
+        && event.outcome === "succeeded" && event.metadata?.action === action);
+      return painted(pageId, "trace-page-paint") && painted(citationId, "trace-citation-paint");
+    }, { pageId: requests[0].commandId, citationId: citation.commandId });
   } finally { await page.close(); }
 });
+
+async function expectRejectedTraceCitation(page, selector) {
+  await page.evaluate(() => {
+    window.__traceCitationEvents = [];
+    window.AgentHubCommandTrace.bindReporter(({ events }) => window.__traceCitationEvents.push(...events));
+  });
+  await page.locator(selector).click();
+  await page.waitForFunction(async () => {
+    await window.AgentHubCommandTrace.flush();
+    return window.__traceCitationEvents.some(event => event.outcome === "failed"
+      && event.metadata?.action === "trace-citation-paint");
+  });
+}
 
 test("long trace citations survive persistence reload, shortened preview and omission", { timeout: 40_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub239-citation-"));
@@ -569,9 +592,7 @@ test("long trace citations survive persistence reload, shortened preview and omi
     await page.locator('[data-message-id="long-source"]').evaluate(article => {
       article.querySelector("[data-citation-trace]")?.remove();
     });
-    const changedSourceAccepted = await page.locator('[data-message-id="long-quote"] [data-response-annotation-source]')
-      .evaluate(button => focusResponseCitationSource(button));
-    assert.equal(changedSourceAccepted, false);
+    await expectRejectedTraceCitation(page, '[data-message-id="long-quote"] [data-response-annotation-source]');
     assert.equal(await page.locator(".msg-source-citation-highlight").count(), 0);
     await seedMessages(page, [message]);
     await page.locator('[data-message-id="long-source"] details.turn-trace > summary').click();
@@ -1116,13 +1137,13 @@ test("active quote binds native reasoning before response item and survives draf
       const overlapHighlight=page.locator('[data-message-id="completed-source"] .msg-source-citation-highlight');
       await overlapHighlight.first().waitFor();
       assert.equal((await overlapHighlight.allTextContents()).join(''),annotation.quote);
-      assert.deepEqual(await page.evaluate(()=>window.__navigationReads),[{turnId:'quote-turn',groupId:group.id}]);
-      const ambiguous=await page.evaluate(({source,user,answer,group})=>{
+      assert.deepEqual(await page.evaluate(()=>window.__navigationReads),
+        [{turnId:'quote-turn',groupId:group.id,sourceProof:'turn-range-v1'}]);
+      await page.evaluate(({source,user,answer,group})=>{
         window.AgentHub.setMessages('task-1',[{...source,itemId:'final-answer-item',
           activityGroups:[{...group,reasoning:'Different rendered group'}]},user,answer]);
-        return focusResponseCitationSource(document.querySelector('[data-message-id="quoted-user"] [data-response-annotation-source]'));
       },{source,user,answer,group});
-      assert.equal(ambiguous,false);
+      await expectRejectedTraceCitation(page, '[data-message-id="quoted-user"] [data-response-annotation-source]');
       assert.equal(await page.evaluate(()=>window.__navigationReads.length),1);
       await page.reload();await page.waitForFunction(()=>window.AgentHub);
       await seedMessages(page,[source,user,answer]);if(width===390) await page.evaluate(()=>window.AgentHub.showSelectedTask());

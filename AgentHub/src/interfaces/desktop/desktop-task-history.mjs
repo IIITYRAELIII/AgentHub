@@ -563,7 +563,7 @@ export function createDesktopTaskHistoryFactory({
   }
 
   return async function desktopTaskHistory(params, context) {
-    const exactTraceStarted = params.tracePage?.groupId || params.visualization ? performance.now() : null;
+    const traceStarted = params.tracePage || params.visualization ? performance.now() : null;
     const visualizationTraceId = params.visualization && (/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
       ? params.clientTraceId : context?.commandId);
     const visualizationTiming = visualizationTraceId && commandTrace
@@ -684,7 +684,7 @@ export function createDesktopTaskHistoryFactory({
       const bound = Boolean(identity && provider === "codex" && selectedStreamId && source
         && typeof historyReader.readVisualization === "function");
       visualizationTiming?.("visualization-history-binding", bound ? "succeeded" : "failed",
-        performance.now() - exactTraceStarted);
+        performance.now() - traceStarted);
       if (!identity) return { html: null };
       const response = { ...identity, provider, streamId: binding.streamId };
       if (!bound) return { ...response, html: null };
@@ -694,10 +694,10 @@ export function createDesktopTaskHistoryFactory({
         const result = { ...response, html };
         const available = Boolean(html) && Buffer.byteLength(JSON.stringify(result)) <= (params.maxResponseBytes ?? 3_500_000);
         visualizationTiming?.("visualization-history-result", available ? "succeeded" : "failed",
-          performance.now() - exactTraceStarted, { decision: available ? "available" : "unavailable" });
+          performance.now() - traceStarted, { decision: available ? "available" : "unavailable" });
         return available ? result : { ...response, html: null };
       } catch {
-        visualizationTiming?.("visualization-history-result", "failed", performance.now() - exactTraceStarted,
+        visualizationTiming?.("visualization-history-result", "failed", performance.now() - traceStarted,
           { decision: "read-failed" });
         return { ...response, html: null };
       }
@@ -714,13 +714,13 @@ export function createDesktopTaskHistoryFactory({
       if (typeof traceTurnId === "string" && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,299}$/u.test(traceTurnId)) {
         traceSource.turnId = traceTurnId;
       }
-      const traceTiming = exactTraceStarted !== null && commandId && commandTrace
+      const traceTiming = traceStarted !== null && commandId && commandTrace
         ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
           commandId, transport: context?.source ?? "desktop-control",
           stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...traceSource, ...metadata },
         })
         : undefined;
-      traceTiming?.("trace-history-binding", "succeeded", performance.now() - exactTraceStarted);
+      traceTiming?.("trace-history-binding", "succeeded", performance.now() - traceStarted);
       let tracePage;
       try {
         tracePage = await historyReader.refresh(source, {
@@ -736,6 +736,7 @@ export function createDesktopTaskHistoryFactory({
             "Trace source changed during read": "source-changed-during-read",
             "Trace source changed": "source-changed",
             "Trace source prefix changed": "prefix-changed",
+            "Trace source range changed": "range-changed",
             "Trace source contains an invalid record": "invalid-record",
             "Trace source contains an incomplete record": "incomplete-record",
           };

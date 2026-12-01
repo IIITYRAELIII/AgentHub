@@ -8225,7 +8225,8 @@ function traceOutputNodes(group, identity) {
 
 function requestTracePage(identity, tracePage, commandId) {
   const boundIdentity = { ...identity, streamId: identity.streamId || currentTask()?.streamId };
-  return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity, tracePage, commandId, resolve, reject }));
+  return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity,
+    tracePage: { ...tracePage, sourceProof: "turn-range-v1" }, commandId, resolve, reject }));
 }
 
 function traceArchiveNode(identity) {
@@ -8238,18 +8239,24 @@ function traceArchiveNode(identity) {
   ]);
   let page = null;
   let pending = false;
+  const trace = window.AgentHubCommandTrace;
   const offsets = [];
-  async function load(offset, direction = "initial") {
+  async function load(offset, direction = "initial", interaction = null) {
     if (pending) return;
     pending = true;
+    const commandId = interaction?.commandId ?? trace.newId();
+    const started = interaction?.started ?? trace.now();
     previous.disabled = next.disabled = true;
     status.textContent = "Загрузка…";
     try {
       const result = await requestTracePage(identity, {
         turnId: identity.turnId, offset,
         ...(page ? { generation: page.generation, sourceSize: page.sourceSize, sourceHash: page.sourceHash } : {}),
-      });
-      if (!details.isConnected) return;
+      }, commandId);
+      if (!details.isConnected) {
+        trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "cancelled");
+        return;
+      }
       if (direction === "next") offsets.push(page.offset);
       if (direction === "previous") offsets.pop();
       page = result;
@@ -8258,17 +8265,25 @@ function traceArchiveNode(identity) {
         ...group.activities.map(activityItemNode),
       ])));
       status.textContent = "";
+      trace.afterPaint("ui-render", "trace-page-paint", started, commandId, { direction, groupCount: page.groups.length },
+        null, () => details.isConnected && details.open && page === result);
     } catch (error) {
       if (details.isConnected) status.textContent = error.message || "Не удалось прочитать этапы";
+      trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "failed");
     } finally {
       pending = false;
       previous.disabled = !offsets.length;
       next.disabled = page?.nextOffset == null;
     }
   }
-  details.addEventListener("toggle", () => { if (details.open && !page) void load(0); });
-  previous.addEventListener("click", () => void load(offsets.at(-1), "previous"));
-  next.addEventListener("click", () => void load(page.nextOffset, "next"));
+  let openInteraction = null;
+  details.querySelector("summary").addEventListener("click", event => { openInteraction = trace.interactionFor(event); });
+  details.addEventListener("toggle", () => {
+    if (details.open && !page) void load(0, "initial", openInteraction);
+    openInteraction = null;
+  });
+  previous.addEventListener("click", event => void load(offsets.at(-1), "previous", trace.interactionFor(event)));
+  next.addEventListener("click", event => void load(page.nextOffset, "next", trace.interactionFor(event)));
   return details;
 }
 
@@ -8607,9 +8622,10 @@ document.addEventListener("click", (event) => {
   const responseAnnotation = event.target.closest("button[data-response-annotation-source]");
   if (responseAnnotation) {
     event.preventDefault();
-    const commandId = window.AgentHubCommandTrace.interactionFor(event)?.commandId
-      ?? window.AgentHubCommandTrace.newId();
-    void openResponseCitationSource(responseAnnotation, commandId);
+    const trace = window.AgentHubCommandTrace;
+    const interaction = trace.interactionFor(event);
+    void openResponseCitationSource(responseAnnotation, interaction?.commandId ?? trace.newId(),
+      interaction?.started ?? trace.now());
     return;
   }
   const responseCitation = event.target.closest("button[data-response-citation-target]");
@@ -8915,7 +8931,9 @@ function materializeDeferredCitationSource(article, surfaceKind) {
   else syncDeferredUserMessageBody(body, true);
 }
 
-async function openResponseCitationSource(button, commandId) {
+async function openResponseCitationSource(button, commandId, started) {
+  const trace = window.AgentHubCommandTrace;
+  const traceCitation = Boolean(responseCitationSources.get(button)?.source?.traceGroupId);
   const taskId = state.selectedId;
   const streamId = currentTask()?.streamId;
   const threadId = currentTask()?.threadId;
@@ -8928,11 +8946,18 @@ async function openResponseCitationSource(button, commandId) {
   recoveredCitationSource = null;
   let decision = "source-unconfirmed";
   try {
-    if (await focusResponseCitationSource(button, { current, streamId, commandId })) return;
+    const surface = await focusResponseCitationSource(button, { current, streamId, commandId });
+    if (surface) {
+      if (traceCitation) trace.afterPaint("ui-render", "trace-citation-paint", started, commandId, {}, null,
+        () => current() && surface.isConnected && surface.hasAttribute("data-response-citation-source-focus"));
+      return;
+    }
   } catch {
     decision = "source-read-failed";
   }
   if (!current()) return;
+  if (traceCitation) trace.record("ui-render", "trace-citation-paint", trace.now() - started,
+    commandId, {}, Date.now(), "failed");
   responseAnnotationRefusal(decision, commandId);
   showToast(decision === "source-read-failed"
     ? "Не удалось загрузить источник цитаты. Попробуй ещё раз."
@@ -9061,7 +9086,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   };
   activeSourceCitationCleanup = cleanup;
   timeout = window.setTimeout(cleanup, 1_800);
-  return true;
+  return surface;
 }
 
 function focusResponseCitation(button) {

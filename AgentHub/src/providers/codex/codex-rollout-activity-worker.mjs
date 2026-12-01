@@ -10,8 +10,8 @@ import {
   readCodexRolloutActivityOnCurrentThread,
 } from "./codex-rollout-activity.mjs";
 
-async function execute(message, scan) {
-  if (message.operation === "trace-page") return readCodexTracePage(message.rolloutPath, message.options);
+async function execute(message, scan, traceMetrics) {
+  if (message.operation === "trace-page") return readCodexTracePage(message.rolloutPath, message.options, traceMetrics);
   if (message.operation === "visualization") return readCodexVisualization(message.rolloutPath, message.options, scan);
   if (message.operation === "recover-subagents") {
     return recoverCodexRolloutSubagentsOnCurrentThread(message.rolloutPath, message.candidates);
@@ -44,6 +44,7 @@ async function execute(message, scan) {
 async function respond(message) {
   const startedAt = performance.timeOrigin + performance.now();
   const scan = message.operation === "visualization" ? { scanBytes: 0, seekBytes: 0, decodedRecords: 0 } : undefined;
+  const traceMetrics = message.operation === "trace-page" ? {} : null;
   const timing = () => {
     if (!Number.isFinite(message.sentAt)) return null;
     const finishedAt = performance.timeOrigin + performance.now();
@@ -51,12 +52,13 @@ async function respond(message) {
       queueWaitMs: Math.max(0, startedAt - message.sentAt),
       readMs: finishedAt - startedAt,
       ...(scan || (message.operation === "read" && !workerData?.admission)
-        || (message.operation === "trace-page" && message.options?.groupId) ? { finishedAt } : {}),
+        || traceMetrics ? { finishedAt } : {}),
+      ...(traceMetrics ? { traceMetrics } : {}),
       ...scan,
     };
   };
   try {
-    const result = await execute(message, scan);
+    const result = await execute(message, scan, traceMetrics);
     parentPort.postMessage({
       requestId: message.requestId,
       ok: true,

@@ -454,6 +454,7 @@
         "src/domain/history-page-visibility.mjs",
         "tests/public/cold-history-http.test.mjs",
         "docs/decisions/ADR-HUB-546-exact-trace-prefix.md",
+        "docs/decisions/ADR-HUB-603-versioned-trace-range.md",
         "src/providers/codex/codex-trace-page.mjs",
         "tests/providers/codex/codex-trace-page.test.mjs",
         "tests/public/codex-citation-steer.test.mjs",

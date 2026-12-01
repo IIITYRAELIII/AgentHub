@@ -14,6 +14,109 @@ const row = (index, text = `block-${index}`) => ({ type: "response_item", payloa
   content: [{ type: "output_text", text }], internal_chat_message_metadata_passthrough: { turn_id: turnId },
 } });
 const jsonl = rows => `${rows.map(value => JSON.stringify(value)).join("\n")}\n`;
+const started = id => ({ type: "event_msg", payload: { type: "task_started", turn_id: id } });
+
+test("native trace range proves only its pinned bytes, preserves pagination and reuses a verified seek",
+  async () => {
+    const folder = await mkdtemp(path.join(os.tmpdir(), "hub603-trace-range-"));
+    const file = path.join(folder, "rollout.jsonl");
+    const legacy = { turnId, groupId: "commentary:analysis-1" };
+    const request = { ...legacy, sourceProof: "turn-range-v1", expectedSessionId: meta.payload.id };
+    const prefix = jsonl([meta, started("older-turn"), {
+      type: "response_item", payload: { type: "function_call_output", output: "p".repeat(12 * 1024 * 1024) },
+    }]);
+    const range = jsonl([started(turnId), ...Array.from({ length: 60 }, (_, i) => row(i))]);
+    const source = prefix + range;
+    const readMeasured = async params => {
+      let timing;
+      const page = await readCodexTracePageInWorker(file, params, value => { timing = value; });
+      return { page, timing };
+    };
+    try {
+      await writeFile(file, source);
+      const prior = await readCodexTracePageInWorker(file, legacy);
+      const { page: quote, timing: cold } = await readMeasured(request);
+      assert.equal(quote.sourceSize, Buffer.byteLength(source));
+      assert.equal(quote.sourceHash.split(":")[1], String(Buffer.byteLength(prefix)));
+      assert.deepEqual(quote.groups, prior.groups);
+      assert.equal(quote.generation, prior.generation);
+      assert.equal(cold.traceMetrics.scope, "turn-range");
+      assert.ok(cold.traceMetrics.seekReadBytes > 0);
+      assert.ok(cold.traceMetrics.seekReadBytes + cold.traceMetrics.sourceReadBytes
+        + cold.traceMetrics.provenanceReadBytes < Buffer.byteLength(prefix));
+      const { page: repeat, timing: warm } = await readMeasured(request);
+      assert.deepEqual(repeat, quote);
+      assert.equal(warm.traceMetrics.seekReadBytes, 0);
+      assert.ok(warm.traceMetrics.sourceReadBytes >= Buffer.byteLength(range));
+      assert.ok(warm.returnMs >= 0);
+
+      const first = await readCodexTracePageInWorker(file, { ...request, groupId: undefined });
+      assert.equal(first.nextOffset, 50);
+      const frozen = { ...request, generation: first.generation, sourceSize: first.sourceSize, sourceHash: first.sourceHash };
+      await appendFile(file, jsonl([started("later-turn"), row(99)]));
+      const next = await readCodexTracePageInWorker(file, { ...frozen, groupId: undefined, offset: first.nextOffset });
+      assert.deepEqual(next.groups.map(group => group.id),
+        Array.from({ length: 10 }, (_, index) => `commentary:analysis-${50 + index}`));
+      assert.equal(next.nextOffset, null);
+      assert.equal(next.sourceHash, first.sourceHash);
+
+      // Rewriting a foreign turn's same-length bytes is outside the new proof.
+      const changedPrefix = prefix.replace("pppp", "zzzz");
+      await writeFile(file, changedPrefix + range);
+      assert.deepEqual((await readCodexTracePageInWorker(file, frozen)).groups, quote.groups);
+      await assert.rejects(readCodexTracePageInWorker(file, { ...legacy, sourceHash: prior.sourceHash }), /prefix changed/);
+      await assert.rejects(readCodexTracePageInWorker(file, { ...request, expectedSessionId: "foreign-thread" }),
+        /identity unavailable/);
+
+      await writeFile(file, prefix + range.replace("block-1", "other-1"));
+      let failed;
+      await assert.rejects(readCodexTracePageInWorker(file, frozen, (timing, outcome) => {
+        failed = { timing, outcome };
+      }), /range changed/);
+      assert.equal(failed.outcome, "failed");
+      assert.ok(failed.timing.traceMetrics.sourceReadBytes > 0);
+      await writeFile(file, source.slice(0, -30));
+      await assert.rejects(readCodexTracePageInWorker(file, frozen), /source changed/);
+      await rename(file, path.join(folder, "former.jsonl"));
+      await writeFile(file, source);
+      await assert.rejects(readCodexTracePageInWorker(file, frozen), /range changed/);
+    } finally { await rm(folder, { recursive: true, force: true }); }
+  });
+
+test("range verification keeps partial rows and falls back on a repeated or missing lifecycle start", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "hub603-trace-boundary-"));
+  const file = path.join(folder, "rollout.jsonl");
+  const request = { turnId, groupId: "commentary:analysis-1", sourceProof: "turn-range-v1" };
+  try {
+    await writeFile(file, jsonl([meta, started(turnId), row(1)]) + JSON.stringify(row(1)));
+    const first = await readCodexTracePageInWorker(file, request);
+    assert.match(first.sourceHash, /^turn-range-v1:/);
+    await appendFile(file, "\n");
+    await assert.rejects(readCodexTracePageInWorker(file, request), /ambiguous/);
+    await writeFile(file, jsonl([meta, started(turnId), row(1), started(turnId), row(1)]));
+    await assert.rejects(readCodexTracePageInWorker(file, request), /ambiguous/);
+    await writeFile(file, jsonl([meta, row(1)]));
+    const legacy = await readCodexTracePageInWorker(file, request);
+    assert.match(legacy.sourceHash, /^[a-f0-9]{64}$/);
+    assert.deepEqual(legacy.groups, first.groups);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+test("a complete task start at the first byte of the seek overlap is included in duplicate detection", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "hub603-trace-overlap-"));
+  const file = path.join(folder, "rollout.jsonl");
+  const request = { turnId, groupId: "commentary:analysis-1", sourceProof: "turn-range-v1" };
+  try {
+    for (const shift of [0, 1]) {
+      const twoStarts = "\n".repeat(shift) + jsonl([started(turnId), row(1), started(turnId), row(1)]);
+      const padding = text => jsonl([{ type: "ignored", payload: { text } }]);
+      const tail = twoStarts + padding("x".repeat(1024 * 1024 - Buffer.byteLength(twoStarts + padding(""))));
+      assert.equal(Buffer.byteLength(tail), 1024 * 1024);
+      await writeFile(file, jsonl([meta]) + tail);
+      await assert.rejects(readCodexTracePageInWorker(file, request), /missing or ambiguous/);
+    }
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
 
 test("large tool results and item completion events cannot hide a later exact streaming quote source", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub469-tool-result-"));
