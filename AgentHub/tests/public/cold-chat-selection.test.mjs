@@ -429,6 +429,100 @@ test("opening and reloading a Stream URL paints its local page before the ordere
     }
   });
 
+test("a cold Stream paints its page and opens a missing priority answer by exact revision",
+  { timeout: 15000 }, async () => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const releaseSelection = Promise.withResolvers();
+    const releaseAddressed = Promise.withResolvers();
+    const initial = snapshot();
+    const task = initial.tasks.find(task => task.streamId === "stream-b");
+    const priority = { provider: task.provider, threadId: task.threadId, turnId: "priority-turn",
+      revision: 1, completedAt: "2026-11-09T10:00:00Z" };
+    Object.assign(task, { unread: true, priorityFinal: priority, latestFinal: priority });
+    const selected = structuredClone(initial);
+    selected.version = "selected-priority-stream";
+    for (const entry of selected.tasks) entry.selected = entry.streamId === task.streamId;
+    const history = {
+      provider: task.provider, streamId: task.streamId, threadId: task.threadId,
+      start: 0, end: 1, total: 1, version: "before-priority",
+      items: [{ id: "previous-turn", status: "completed", completedAt: "2026-11-09T09:00:00Z",
+        answer: "First page answer" }],
+    };
+    const focusedTurn = { provider: priority.provider, taskThreadId: priority.threadId, turnThreadId: priority.threadId,
+      turnId: priority.turnId, terminalRevision: priority.revision, completedAt: priority.completedAt,
+      status: "completed", answer: "Exact priority answer" };
+    const addressedHistory = { ...history, end: 2, total: 2, version: "exact-priority",
+      items: [...history.items, { id: priority.turnId, status: focusedTurn.status, answer: focusedTurn.answer,
+        completedAt: priority.completedAt, terminalRevision: priority.revision }] };
+    const reads = [];
+    let coldTraceId;
+    try {
+      const errors = await openFixture(page, {
+        surface: "web", initialHash: "#/chat/stream/stream-b", expectedTaskId: null,
+        holdRecoveryAuthority: true, fixtureSnapshot: initial,
+      });
+      await page.route(url => url.pathname === "/api/control", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (params?.streamId !== task.streamId) return route.fallback();
+        const reply = result => route.fulfill({ json: { ok: true, result } });
+        if (action === "select-task") {
+          await releaseSelection.promise;
+          return reply(selected);
+        }
+        if (action === "task-history") {
+          if (params.coldHistory) coldTraceId = params.clientTraceId;
+          return reply(history);
+        }
+        if (action === "open-turn") {
+          await releaseAddressed.promise;
+          return reply({ snapshot: selected, history: addressedHistory, focusedTurn });
+        }
+        if (action === "mark-task-read") {
+          reads.push(params.final);
+          return reply({ marked: true, final: priority, cursor: {
+            answerTurnId: priority.turnId, answerRevision: priority.revision,
+            answerAtMs: Date.parse(priority.completedAt),
+          } });
+        }
+        return route.fallback();
+      });
+      await page.waitForFunction(() => {
+        window.__releaseComposerRecoveryAuthority?.();
+        return window.AgentHub?.composerRecoveryDiagnostics()?.restored === true;
+      });
+      const log = page.locator("[data-chat-log]");
+      await log.getByText("First page answer", { exact: true }).waitFor({ state: "visible", timeout: 5000 });
+      const exact = log.getByText("Exact priority answer", { exact: true });
+      assert.equal(await exact.count(), 0);
+      assert.deepEqual(reads, []);
+      const request = page.waitForRequest(req => req.method() === "POST"
+        && req.postDataJSON()?.action === "open-turn", { timeout: 4500 });
+      releaseSelection.resolve();
+      const { params } = (await request).postDataJSON();
+      assert.equal(params.provider, priority.provider);
+      assert.equal(params.streamId, task.streamId);
+      assert.equal(params.taskThreadId, priority.threadId);
+      assert.equal(params.turnThreadId, priority.threadId);
+      assert.equal(params.turnId, priority.turnId);
+      assert.equal(params.answerRevision, priority.revision);
+      assert.ok(coldTraceId);
+      assert.equal(params.clientTraceId, coldTraceId);
+      assert.deepEqual(reads, []);
+      const ack = page.waitForResponse(response => response.request().method() === "POST"
+        && response.request().postDataJSON()?.action === "mark-task-read", { timeout: 5000 });
+      releaseAddressed.resolve();
+      await exact.waitFor({ state: "visible", timeout: 5000 });
+      await ack;
+      assert.deepEqual(reads.map(({ turnId, revision }) => [turnId, revision]), [[priority.turnId, priority.revision]]);
+      assert.deepEqual(errors, []);
+    } finally {
+      releaseSelection.resolve();
+      releaseAddressed.resolve();
+      await browser.close();
+    }
+  });
+
 test("a short live projection cannot shrink the first history window", { timeout: 15000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });

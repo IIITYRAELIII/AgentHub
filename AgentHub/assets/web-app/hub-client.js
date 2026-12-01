@@ -4091,6 +4091,16 @@ function selectChatTask({ id, selectionStarted }) {
       ]);
       if (history.status === "rejected") throw history.reason;
       if (selection.status === "rejected") throw selection.reason;
+      if (priority) {
+        const stillOpeningPriority = () => stillOpening() && selectedTaskId === id
+          && readMarker.finalIdentity(priorityOnOpen(snapshotTask(lastSnapshot, id))) === readMarker.finalIdentity(priority);
+        // The local page has already painted. Open the exact missing answer
+        // after the ordered selection, since open-turn also selects a Stream.
+        if (stillOpeningPriority() && !answerTarget(displayedHistory(id), priority)) {
+          const opened = await loadPriorityTurn({ ...identity, clientTraceId: traceId }, priority);
+          if (stillOpeningPriority()) return opened;
+        }
+      }
       return { retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value };
     },
     (result) => {
