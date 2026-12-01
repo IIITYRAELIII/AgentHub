@@ -73,6 +73,46 @@ test('return from another stream restores the latest position inside a long live
   } finally { await browser.close(); }
 });
 const history=(suffix,count=4)=>({streamId:'stream-'+suffix,provider:'codex',threadId:'thread-'+suffix,start:0,end:count,total:count,messageTotal:count*2,nextBefore:null,version:suffix+'-'+count,items:Array.from({length:count},(_,i)=>({id:'turn-'+suffix+'-'+i,completed:true,terminalRevision:1,messages:[{role:'user',itemId:'u-'+suffix+'-'+i,text:'Question '+suffix+'/'+i},{role:'agent',itemId:'f-'+suffix+'-'+i,phase:'final',text:'Answer '+suffix+'/'+i+'\n\n'+'Retained existing visible paragraph. '.repeat(120)}]}))});
+test('a live reading position survives history eviction and follows the completed answer', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1060, height: 850 } });
+    await openFixture(page, { surface: 'web', fixtureSnapshot: snapshot(), fixtureHistory: history('a'), assetOverrides });
+    await page.getByText('Answer a/3', { exact: false }).first().waitFor();
+    const offsets = await page.evaluate(async () => {
+      const app = window.AgentHub;
+      const scroll = document.querySelector('[data-chat-scroll]');
+      const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const rows = Array.from({ length: 155 }, (_, i) => 'Reading line ' + i);
+      const answer = { provider: 'codex', threadId: 'thread-a', turnId: 'reading-turn', text: rows.join('\n\n') };
+      const offset = surface => [...surface.querySelectorAll('p')].find(row => row.textContent === rows[80])
+        .getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      app.selectTask('stream-b');
+      if (!app.releaseTaskHistory('stream-a')) throw new Error('test must evict the inactive history');
+      app.setLive('stream-a', answer);
+      app.selectTask('stream-a');
+      await settle();
+      const live = document.querySelector('[data-chat-live]');
+      scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -440, bubbles: true }));
+      scroll.scrollTop += offset(live) - 100;
+      await settle();
+      const before = offset(live);
+      app.selectTask('stream-b');
+      app.setLive('stream-a', null);
+      app.setMessages('stream-a', [
+        { ...answer, role: 'agent', id: 'durable', phase: 'final', terminalRevision: 1 },
+        { ...answer, role: 'agent', id: 'foreign', threadId: 'other-thread', terminalRevision: 1 },
+      ]);
+      app.selectTask('stream-a');
+      const final = document.querySelector('[data-message-id="durable"]');
+      const immediate = offset(final);
+      await settle();
+      return [before, immediate, offset(final)];
+    });
+    assert.ok(offsets.every(value => Math.abs(value - 100) <= 2), JSON.stringify(offsets));
+  } finally { await browser.close(); }
+});
+
 test('return preserves the same visible text when a retained inactive page receives a new final', {timeout:30000},async()=>{
  const browser=await launchBrowser();
  try{
