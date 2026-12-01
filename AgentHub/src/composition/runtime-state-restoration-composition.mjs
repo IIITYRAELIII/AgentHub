@@ -89,6 +89,7 @@ export async function createRuntimeStateRestorationComposition({
   const lifecycleStore = new ProviderRunTerminalStore({ dataDir: config.dataDir });
   const runtimeStateCoordinator = new HubRuntimeStateCoordinator({
     store: runtimeStateStore,
+    commandTrace,
     canonicalize: (value) => canonicalizeProjectRoots(value, projects),
     restoreSnapshot: (saved) => restoreHubRuntimeSnapshot(saved, {
       ...restoreContext,
