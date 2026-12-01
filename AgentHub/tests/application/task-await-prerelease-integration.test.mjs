@@ -17,7 +17,7 @@ import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/tas
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { readManualPublishedRepository } from "../../src/infrastructure/filesystem/manual-task-delivery.mjs";
 import { nativeIntegrationRecordFile } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
-import { publicationStateFile, writePublicationState } from "../../src/infrastructure/persistence/publication-state.mjs";
+import * as reviewedPublicationState from "../../src/infrastructure/persistence/publication-state.mjs";
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 
 
@@ -434,7 +434,7 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   const f = await fixture(t, { maintenance: true });
   const dataDir = path.join(f.root, "data");
   const environment = { ...process.env, LOCALAPPDATA: path.join(f.root, "local-app-data") };
-  await writePublicationState(f.publication, publicationStateFile(environment));
+  await reviewedPublicationState.writePublicationState(f.publication, reviewedPublicationState.publicationStateFile(environment));
   const owner = new TaskIntegrationGitService({ dataDir, environment });
   f.releasePreflight.releaseGitWorkspaces = owner;
   const workspaceId = f.workspace.id;
