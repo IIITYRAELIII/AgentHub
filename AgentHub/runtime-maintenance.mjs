@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { runtimeStatus, verifyInstalledRuntime, installPreparedRuntime } from "./src/runtime/runtime-manager.mjs";
 import { MaintenanceOperationStore } from "./src/infrastructure/persistence/maintenance-operation-store.mjs";
-import { loadProjects, samePath } from "./src/infrastructure/filesystem/config.mjs";
+import { canonicalPath, loadProjects, samePath } from "./src/infrastructure/filesystem/config.mjs";
 import { installReadyPackage } from "./src/runtime/ready-package-installation.mjs";
 import { registerInstallerStorageEvidence, registerLegacyInstallerCustody } from "./src/infrastructure/persistence/autonomous-installer-storage.mjs";
 import { RuntimeUpdateBackupRetention } from "./src/infrastructure/persistence/runtime-update-backup-retention.mjs";
@@ -28,20 +28,24 @@ export async function runtimeMaintenance(action, input) {
     if (typeof input.projectRoot !== "string" || !path.isAbsolute(input.projectRoot)) {
       throw new Error("PreRelease maintenance requires an absolute registered project root");
     }
-    const raw = JSON.parse(await readFile(path.join(input.runtimeRoot, "config.json"), "utf8"));
-    const projects = loadProjects(raw, path.resolve(raw.projectRoot));
-    const projectRoot = projects.find(project => samePath(project.path, input.projectRoot))?.path;
-    if (!projectRoot) throw new Error("PreRelease maintenance requires a registered project root");
     const dataDir = path.join(input.runtimeRoot, "data");
     const databaseFile = path.join(dataDir, "journal.sqlite");
     const catalog = new WorkspaceCatalogStore({ databaseFile, readOnly: true });
     try {
       await catalog.load();
       const workspace = catalog.workspace(input.workspaceId);
-      if (workspace?.archivedAtMs != null || workspace?.settings?.releaseWorkflowEnabled !== true
-          || !samePath(workspace.settings.workingDirectory || raw.projectRoot, projectRoot)) {
+      if (workspace?.archivedAtMs != null || workspace?.settings?.releaseWorkflowEnabled !== true) {
         throw new Error("PreRelease maintenance requires the release-enabled Workspace for this project");
       }
+      let configuredRoot = String(workspace.settings.workingDirectory ?? "").trim();
+      if (!configuredRoot) {
+        const config = JSON.parse(await readFile(path.join(input.runtimeRoot, "config.json"), "utf8"));
+        configuredRoot = config.projectRoot;
+      }
+      if (!configuredRoot || !samePath(configuredRoot, input.projectRoot)) {
+        throw new Error("PreRelease maintenance requires the release-enabled Workspace for this project");
+      }
+      const projectRoot = canonicalPath(configuredRoot);
       const owner = new TaskIntegrationGitService({ dataDir,
         readPreparationAuthority: root => catalog.preparationIsolationAuthority(root) });
       if (action === "prerelease-build-pin") return await owner.pinPreReleaseBuild({ ...input, projectRoot });
