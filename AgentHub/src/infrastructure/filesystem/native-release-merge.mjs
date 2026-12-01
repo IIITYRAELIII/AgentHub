@@ -295,19 +295,24 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
     // merges use regular Git parents and carry no separate workflow receipt.
     const adopted = (historyAuthority?.adoptions ?? []).filter(a => a.taskId === task.taskId
       && a.resultCommit === task.resultCommit);
+    const agreedMain = historyAuthority?.agreedMainMetadataBase;
+    if (agreedMain && ((agreedMain !== baseCommit && !await contains(agreedMain, baseCommit))
+        || !await contains(agreedMain, task.resultCommit))) {
+      throw failure("Agreed main is outside the Task metadata history");
+    }
     const changedMetadata = String(await git([
-      "diff", "--name-only", "--no-renames", "-z", taskBase, task.resultCommit,
+      "diff", "--name-only", "--no-renames", "-z", agreedMain ?? taskBase, task.resultCommit,
       "--", "CHANGELOG.md", ":(glob)**/CHANGELOG.md", "package.json", "package-lock.json",
       ":(glob)**/package.json", ":(glob)**/package-lock.json",
     ], { rawOutput: true })).split("\0").filter(Boolean);
     const notes = changedMetadata.filter(file => file !== ROOT_CHANGELOG && matchesMetadata(file, ["CHANGELOG.md"]));
     const packages = changedMetadata.filter(file => matchesMetadata(file, ["package.json", "package-lock.json"]));
-    const legacyBases = notes.length || packages.length
+    const legacyBases = !agreedMain && (notes.length || packages.length)
       ? await legacyPublishedMetadataBases({ git, task, taskBase, baseCommit, authority: historyAuthority, contains, evidence })
       : [];
-    const metadataBases = [...new Set([taskBase, ...(historyAuthority?.metadataBases ?? []),
+    const metadataBases = agreedMain ? [agreedMain] : [...new Set([taskBase, ...(historyAuthority?.metadataBases ?? []),
       ...adopted.map(a => a.adoptedCommit), ...legacyBases])];
-    const priorPublication = packages.length
+    const priorPublication = !agreedMain && packages.length
       ? await testedPublication({ git, task, taskBase, projectRoot: testRepositoryRoot,
         authority: historyAuthority, contains, evidence })
       : null;
