@@ -848,11 +848,11 @@ test("desktop task history preserves existing messages with legacy context ident
   assert.deepEqual(result.items.map((item) => item.id), ["real-turn", "probe-turn"]);
 });
 
-test("cold history hides the retained copy of a Codex browser control by its exact item ID", async () => {
+test("cold history keeps standalone Codex browser commentary from an interrupted turn", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-browser-control-history-"));
   const filePath = path.join(directory, "tasks.json");
   const binding = { provider: "codex", threadId: "thread-1", projectRoot: directory };
-  const marker = '::browser-complete{title="Checked browser access"}';
+  const marker = '::browser-complete{title="Проверил доступ к браузеру"}';
   const control = {
     id: "browser-control", sourceItemId: "browser-control", phase: "commentary", reasoning: marker,
     activities: [{ id: "tool-1", type: "tool", label: "Browser" }],
@@ -906,23 +906,21 @@ test("cold history hides the retained copy of a Codex browser control by its exa
     const { desktopTaskHistory, calls } = fixture({ run: null, history: retained });
     const result = await desktopTaskHistory({ ...binding, includeActive: false, coldHistory: true, limit: 5 });
     const turns = new Map(result.items.map(item => [item.id, item]));
-    assert.equal(turns.get("aborted").answer, "");
-    assert.deepEqual(turns.get("aborted").messages.map(message => message.role), ["user"]);
-    assert.equal(turns.get("aborted").activityGroups[0].reasoning, "");
-    assert.equal(turns.get("aborted").activityGroups[0].activities[0].id, "tool-1");
-    for (const [turnId, itemId] of [
-      ["different-item", "another-item"], ["explicit-final", copy.itemId], ["another-turn", copy.itemId],
+    const interrupted = turns.get("aborted");
+    assert.equal(interrupted.status, "aborted");
+    assert.equal(interrupted.activityGroups[0].reasoning, marker);
+    assert.equal(interrupted.activityGroups[0].activities[0].id, "tool-1");
+    for (const [turnId, itemIds] of [
+      ["aborted", [copy.itemId]], ["different-item", [copy.itemId, "another-item"]],
+      ["explicit-final", [copy.itemId]], ["another-turn", [copy.itemId]], ["partial", [copy.itemId, "partial"]],
     ]) {
       const turn = turns.get(turnId);
       assert.equal(turn.answer, marker);
       assert.deepEqual(turn.messages.filter(message => message.role === "agent")
-        .map(message => [message.itemId, message.text]), [[itemId, marker]]);
+        .map(message => [message.itemId, message.text]), itemIds.map(id => [id, marker]));
     }
     assert.equal(turns.get("explicit-final").messages[0].phase, "final_answer");
-    const partial = turns.get("partial");
-    assert.equal(partial.answer, "");
-    assert.equal(partial.messages[0].itemId, "partial");
-    assert.equal(partial.activityGroups[1].reasoning, marker);
+    assert.equal(turns.get("partial").activityGroups[1].reasoning, marker);
     assert.deepEqual(store.history(binding), retained);
     assert.equal(retained.find(turn => turn.id === "aborted").answer, marker);
     assert.equal(calls.refreshes, 0);

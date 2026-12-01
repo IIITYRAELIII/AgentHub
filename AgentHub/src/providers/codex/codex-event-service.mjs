@@ -6,7 +6,6 @@ import {
   completeCodexAgentMessage,
   hydrateCodexAgentMessages,
   codexAgentMessageSourceText,
-  isCodexBrowserControlItem,
   startCodexAgentMessage,
 } from "./codex-agent-message-reducer.mjs";
 import {
@@ -23,14 +22,12 @@ const MAX_EXCHANGE_OCCURRENCES = 5000;
 function projectAgentTraceItem(dependencies, run, item, sourceItemId, exchangeAfterUser) {
   const phase = String(item?.phase ?? "");
   if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return;
-  const text = codexAgentMessageSourceText(item);
-  if (isCodexBrowserControlItem(item) || (phase === "commentary" && !text)) return;
   const block = {
     id: item.id,
     sourceItemId,
     kind: "commentary",
     phase,
-    text,
+    text: codexAgentMessageSourceText(item),
   };
   if (exchangeAfterUser) block.exchangeAfterUser = exchangeAfterUser;
   if (item.responseAnnotationTarget) block.responseAnnotationTarget = item.responseAnnotationTarget;
@@ -364,7 +361,7 @@ export class CodexEventService {
         hydrationReplay: params.agentHubHydrationReplay === true,
       });
       projectAgentTraceItem(d, run, item, params.itemId ?? "", exchangeAfterUser);
-      if (delta && params.agentHubHydrationReplay !== true && !isCodexBrowserControlItem(item)) {
+      if (delta && params.agentHubHydrationReplay !== true) {
         const reasoning = ["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""));
         markProviderTurnContent(run, {
           turnId: eventTurnId,

@@ -12,8 +12,7 @@ import {
 } from "../../application/task-history.mjs";
 import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
-import { normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
-import { presentAssistantTraceGroup, presentCodexHistoryMessages } from "../../domain/codex-browser-control.mjs";
+import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
   canonicalizeUserMessages,
   mergedUserMessageSnapshotAuthority,
@@ -606,7 +605,7 @@ export function createDesktopTaskHistoryFactory({
         tracePage: params.tracePage, ...(traceTiming ? { traceTiming } : {}),
       });
       const presentationStarted = performance.now();
-      const groups = tracePage.groups.map(group => presentAssistantTraceGroup(group, provider));
+      const groups = tracePage.groups.map(assistantTraceAnnotationPresentation);
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
       return { provider, threadId: selectedThreadId, tracePage: { ...tracePage, groups } };
     }
@@ -834,10 +833,6 @@ export function createDesktopTaskHistoryFactory({
         const source = pageSources[index];
         const itemProvider = source?.provider ?? provider;
         const itemThreadId = source?.threadId ?? selectedThreadId;
-        const messages = Array.isArray(item.messages) ? item.messages : [];
-        const presented = itemProvider === "codex"
-          ? presentCodexHistoryMessages(item, messages)
-          : { messages, answer: String(item.answer ?? "") };
         const auditedOrigins = new Map();
         const auditedOriginForClientMessage = (clientUserMessageId) => {
           const clientId = String(clientUserMessageId ?? "").trim();
@@ -898,7 +893,7 @@ export function createDesktopTaskHistoryFactory({
           ...(promptOrigin ? { promptOrigin } : {}),
           promptAnnotations: normalizedResponseAnnotations(item.promptAnnotations),
           promptRequest: String(item.promptRequest ?? ""),
-          answer: presented.answer.slice(0, maxAnswerChars),
+          answer: String(item.answer ?? "").slice(0, maxAnswerChars),
           status: String(item.status ?? ""),
           active: item.active === true,
           completed: item.completed === true,
@@ -909,11 +904,11 @@ export function createDesktopTaskHistoryFactory({
           completedAt: item.completedAt ?? null,
           activities: Array.isArray(item.activities) ? item.activities : [],
           ...(Array.isArray(item.activityGroups) && item.activityGroups.length
-            ? { activityGroups: item.activityGroups.map(group => presentAssistantTraceGroup(group, itemProvider)) }
+            ? { activityGroups: item.activityGroups.map(assistantTraceAnnotationPresentation) }
             : {}),
           messages: (() => {
             const sourceMessages = coalesceInterstreamRootAlias(
-              presented.messages.map((message) => {
+              (Array.isArray(item.messages) ? item.messages : []).map((message) => {
                 const identity = consistentInterstreamRecordIdentity({
                   clientUserMessageIds: [message?.clientUserMessageId],
                   origins: [message?.origin ?? message?.messageOrigin],

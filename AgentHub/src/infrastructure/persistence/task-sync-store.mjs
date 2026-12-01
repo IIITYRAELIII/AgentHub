@@ -10,7 +10,6 @@ import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
-import { codexCommentaryTraceText } from "../../domain/codex-browser-control.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
 import {
   interstreamOriginAuthor,
@@ -112,11 +111,9 @@ function cleanActivities(activities) {
     .filter((activity) => activity.id || activity.label);
 }
 
-function cleanActivityGroups(groups, provider) {
+function cleanActivityGroups(groups) {
   return (Array.isArray(groups) ? groups : []).flatMap((group, index) => {
-    const reasoning = provider === "codex" && group?.phase === "commentary"
-      ? codexCommentaryTraceText(group.reasoning).slice(0, 40_000)
-      : cleanText(group?.reasoning, 40_000);
+    const reasoning = cleanText(group?.reasoning, 40_000);
     const activities = cleanActivities(group?.activities);
     if (!reasoning && !activities.length) return [];
     return [{
@@ -229,16 +226,14 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         ...(item?.completedAt ? { completedAt: cleanText(item.completedAt, 80) } : {}),
         attachments: cleanAttachments(item?.attachments),
         activities: cleanActivities(item?.activities),
-        ...(cleanActivityGroups(item?.activityGroups, provider).length
-          ? { activityGroups: cleanActivityGroups(item.activityGroups, provider) }
+        ...(cleanActivityGroups(item?.activityGroups).length
+          ? { activityGroups: cleanActivityGroups(item.activityGroups) }
           : {}),
         messages: sourceMessages
         .slice(-100)
         .flatMap((message) => {
           const role = cleanText(message?.role, 20);
-          const text = provider === "codex" && role === "agent" && message?.phase === "commentary"
-            ? codexCommentaryTraceText(message.text).slice(0, 40_000)
-            : cleanText(message?.text, role === "agent" ? 40_000 : 12_000);
+          const text = cleanText(message?.text, role === "agent" ? 40_000 : 12_000);
           if (!["user", "agent"].includes(role) || !text) return [];
           const itemId = cleanText(message?.itemId, 200);
           const kind = cleanText(message?.kind, 40);

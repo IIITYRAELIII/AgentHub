@@ -4,7 +4,6 @@ import { createReadStream } from "node:fs";
 import path from "node:path";
 import { open, stat } from "node:fs/promises";
 import { normalizedResponseAnnotationItemId } from "../../domain/response-annotation-source.mjs";
-import { codexCommentaryTraceText, isCodexBrowserCompletion } from "../../domain/codex-browser-control.mjs";
 import {
   codexSubagentNotificationDetails,
   displayUserPrompt,
@@ -308,9 +307,6 @@ function codexResponseItemMessage(entry, role) {
   if (entry?.type !== "response_item"
     || entry.payload?.type !== "message"
     || entry.payload?.role !== role) return "";
-  if (role === "assistant" && entry.payload.phase === "commentary") {
-    return rolloutResponseText(entry.payload);
-  }
   return (entry.payload?.content ?? [])
     .filter((item) => ["input_text", "output_text", "text"].includes(item?.type))
     .map((item) => String(item?.text ?? "").trim())
@@ -765,14 +761,11 @@ function completePendingViewImageCall(metadata, turnId, entry) {
 }
 
 function rolloutResponseText(payload) {
-  const parts = (Array.isArray(payload?.content) ? payload.content : [])
+  return (Array.isArray(payload?.content) ? payload.content : [])
     .filter((item) => ["output_text", "text"].includes(String(item?.type ?? "")))
-    .map((item) => String(item?.text ?? ""));
-  if (payload.phase === "commentary") {
-    if (isCodexBrowserCompletion(parts.join("\n\n"), payload.phase)) return "";
-    return parts.map(codexCommentaryTraceText).filter(Boolean).join("\n\n");
-  }
-  return parts.map(text => text.trim()).filter(Boolean).join("\n\n");
+    .map((item) => String(item?.text ?? "").trim())
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 function rolloutReasoningSummary(payload) {
@@ -1180,9 +1173,7 @@ function observeCodexEntry(
   }
   if (entry?.type === "event_msg" && entry.payload?.type === "agent_message") {
     const messageTurnId = turnId || (activeTurnIds.size === 1 ? [...activeTurnIds][0] : "");
-    const phase = entry.payload?.phase;
-    const message = String(entry.payload?.message ?? "");
-    const providerMessage = phase === "partial_answer" || isCodexBrowserCompletion(message, phase) ? "" : message;
+    const providerMessage = entry.payload?.phase === "partial_answer" ? "" : String(entry.payload?.message ?? "");
     const visibleMessage = visibleCodexAssistantText(providerMessage).trim();
     if (messageTurnId && visibleMessage) {
       rememberCodexTurnMessage(metadata, messageTurnId, providerMessage);

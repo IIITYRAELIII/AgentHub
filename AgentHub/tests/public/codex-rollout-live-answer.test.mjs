@@ -327,7 +327,7 @@ test("linked commentary can be quoted again and its exact source reopened after 
 
 test("phased Codex output stays ordered through tools, final delivery and interrupted history", { timeout: 45_000 }, async () => {
   const shared = "Equal text in separate provider items.";
-  const browserControl = '::browser-complete{title="Checked browser access"}';
+  const browserControl = '::browser-complete{title="Проверил доступ к браузеру"}';
   const user = (id, text) => row("response_item", {
     type: "message", role: "user", id,
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
@@ -345,7 +345,8 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     + message("phase-part-one", "partial_answer", shared)
     + tool("phase-tool-b", "second_check") + user("steer-two", "Second follow-up.")
     + message("phase-part-two", "partial_answer", shared);
-  const exchangeOrder = ["phase-comment", "steer-one", "phase-part-one", "steer-two", "phase-part-two"];
+  const commentaryOrder = ["phase-comment", "phase-browser-control"];
+  const exchangeOrder = [...commentaryOrder, "steer-one", "phase-part-one", "steer-two", "phase-part-two"];
   const exchangeIds = (panel) => panel.locator("[data-turn-exchange-item]")
     .evaluateAll(nodes => nodes.map(node => node.dataset.turnExchangeItem));
   const final = partial + message("phase-final", "final_answer", "A separate final.");
@@ -403,7 +404,8 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     const card = page.locator("[data-chat-live]");
     const exchange = page.locator("[data-live-turn-layout] [data-turn-exchange]");
     await exchange.getByText(shared, { exact: true }).waitFor();
-    assert.equal(await page.getByText(browserControl, { exact: true }).count(), 0);
+    await exchange.getByText(browserControl, { exact: true }).waitFor();
+    assert.equal(await page.getByText(browserControl, { exact: true }).count(), 1);
     assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 0);
     assert.ok((await exchange.boundingBox()).x > (await card.boundingBox()).x);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
@@ -429,7 +431,10 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
     assert.equal(await page.locator("[data-chat-stop]").filter({ visible: true }).count(), 1);
     const groups = await exchange.locator(".turn-trace-reasoning").evaluateAll(nodes => nodes.map(node => node.dataset.traceGroupId));
-    assert.deepEqual(groups, ["commentary:phase-comment", "partial_answer:phase-part-one", "partial_answer:phase-part-two"]);
+    assert.deepEqual(groups, [
+      "commentary:phase-comment", "commentary:phase-browser-control",
+      "partial_answer:phase-part-one", "partial_answer:phase-part-two",
+    ]);
     const blocks = card.locator(".turn-trace-block");
     await blocks.nth(1).locator("summary").click();
     await blocks.nth(1).getByText("second_check", { exact: false }).first().waitFor();
@@ -496,14 +501,15 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         await panel.waitFor();
         assert.equal(await panel.evaluate(node => node.open), !expectedFinal);
         if (expectedFinal) await panel.locator("summary").click();
-        assert.deepEqual(await exchangeIds(panel), partialCount ? exchangeOrder : ["phase-comment"]);
+        assert.deepEqual(await exchangeIds(panel), partialCount ? exchangeOrder : commentaryOrder);
         if (partialCount) {
           const actions = await panel.locator('[data-turn-exchange-item="steer-one"] .msg-actions').boundingBox();
           const following = await panel.locator('[data-turn-exchange-item="phase-part-one"]').boundingBox();
           assert.ok(actions.y + actions.height <= following.y, "input actions cannot cover the following answer");
         }
         assert.equal(await panel.getByText("По ходу работы", { exact: true }).count(), 0);
-        assert.equal(await saved.getByText(browserControl, { exact: true }).count(), 0);
+        assert.equal(await panel.getByText(browserControl, { exact: true }).count(), 1);
+        assert.equal(await saved.getByText(browserControl, { exact: true }).count(), 1);
         assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
         assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
         assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);
