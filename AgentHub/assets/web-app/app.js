@@ -8688,14 +8688,16 @@ function focusResponseAnnotationCard(button) {
   const index = String(button?.dataset?.responseCitationIndex ?? "");
   if (!targetKey || !index) return false;
   const root = renderedResponseAnnotationSourceRoot(targetKey);
-  const target = root?.querySelector?.(
+  const article = root?.matches(".msg-user") ? root : root?.querySelector(":scope > .msg-user");
+  if (!article) return false;
+  materializeDeferredCitationSource(article, "message-body");
+  const target = article.querySelector(
     `.msg-annotation-content[data-response-annotation-index="${index}"]`,
   );
   if (!target) return false;
-  const article = target.closest(".msg-user");
-  const exchange = article?.closest("details[data-turn-history]");
+  const exchange = article.closest("details[data-turn-history]");
   if (exchange) exchange.open = true;
-  const body = article?.querySelector(".msg-body[data-user-message-disclosure]");
+  const body = article.querySelector(".msg-body[data-user-message-disclosure]");
   if (body?.classList.contains("is-collapsed")) {
     const id = messageDisclosureId(article);
     if (id) expandedUserMessageIds.add(id);

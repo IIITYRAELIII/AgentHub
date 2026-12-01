@@ -101,6 +101,18 @@ test("rollout observer through desktop and shipped client renders exact commenta
   }
 });
 
+async function followCollapsedInterStreamCitation({ page, control, itemId }) {
+  const report = page.locator('article[data-item-id="' + itemId + '"]');
+  const disclosure = report.getByRole("button", { name: "Показать ещё", exact: true });
+  assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+  assert.equal(await report.locator(".msg-annotation-content").count(), 0);
+
+  await control.focus();
+  await page.keyboard.press("Enter");
+  await report.locator('.msg-annotation-content.is-citation-target[data-response-annotation-index="1"]').waitFor();
+  assert.equal(await report.getByRole("button", { name: "Свернуть", exact: true }).getAttribute("aria-expanded"), "true");
+}
+
 test("commentary citation reaches the quoted user through live and streaming final", { timeout: 30_000 }, async () => {
   const raw = 'The correction is ready. :agent-annotation{index="1"}';
   const literal = 'Example `:agent-annotation{index="2"}`\n\n```text\n:agent-annotation{index="3"}\n```';
@@ -116,7 +128,7 @@ test("commentary citation reaches the quoted user through live and streaming fin
     runs: { titleFor: () => "Quoted reply" },
     context: { latestUsage: () => null, compactionFor: () => null },
   });
-  const user = { id: 'quoted-user', role: 'user', itemId: 'quoted-user', provider: 'codex',
+  const user = { id: 'quoted-user', role: 'user', itemId: 'quoted-user', provider: 'codex', kind: "interstream", author: "S8",
     threadId: 'thread-a', turnId, text: 'Check this change',
     responseAnnotations: [{ text: 'Apply the correction', annotation: 'Is this ready?' }] };
   const live = desktopRunSnapshot(run, { operationKind: 'user-turn' });
@@ -154,8 +166,7 @@ test("commentary citation reaches the quoted user through live and streaming fin
         assert.ok((await trace.locator('code').allTextContents()).includes(':agent-annotation{index="2"}'));
         assert.ok((await trace.locator('code').allTextContents()).some(text => text.includes(':agent-annotation{index="3"}')));
         const link = trace.locator('[data-response-citation-index="1"]');
-        await link.focus(); await page.keyboard.press('Enter');
-        await page.locator('.msg-annotation-content.is-citation-target').waitFor();
+        await followCollapsedInterStreamCitation({ page, control: link, itemId: user.itemId });
         const next = structuredClone(value);
         next.version = 'quoted-final';
         activity = parseCodexRolloutActivity(source + message('quoted-final', 'final_answer', raw));
@@ -178,7 +189,7 @@ test("commentary citations survive SQLite history and addressed trace pages with
   const raw = 'A saved reply. :agent-annotation{index="1"}';
   const activity = parseCodexRolloutActivity(start() + message('saved-comment', 'commentary', raw));
   const groups = activity.activityGroups[turnId];
-  const user = { role: 'user', itemId: 'saved-user', text: 'Check the saved reply',
+  const user = { role: 'user', itemId: 'saved-user', kind: "interstream", author: "S8", text: 'Check the saved reply',
     responseAnnotations: [{ text: 'Exact quoted change', annotation: 'Please check' }] };
   const directory = await mkdtemp(path.join(os.tmpdir(), 'hub-comment-citation-'));
   const binding = { provider: 'codex', threadId: 'thread-a', streamId: 'stream-a', projectRoot: directory };
@@ -229,8 +240,7 @@ test("commentary citations survive SQLite history and addressed trace pages with
           assert.ok((await control.innerText()).includes('Please check'));
           assert.equal((await control.innerText()).includes('Wrong later target'), false);
           assert.equal((await trace.innerText()).includes(':agent-annotation'), false);
-          await control.focus(); await view.keyboard.press('Enter');
-          await view.locator('.msg-annotation-content.is-citation-target').waitFor();
+          await followCollapsedInterStreamCitation({ page: view, control, itemId: user.itemId });
         }
         assert.equal(await view.title(), 'Agent Hub');
         assert.deepEqual(errors, []);
