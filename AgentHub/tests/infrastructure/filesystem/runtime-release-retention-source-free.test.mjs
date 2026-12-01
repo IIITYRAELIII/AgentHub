@@ -24,7 +24,7 @@ async function recipient(t) {
     assert.equal((await lstat(root)).isSymbolicLink(), false);
     await rm(root, { recursive: true });
   });
-  const prepare = async (n, count = 1) => {
+  const prepare = async (n, count = 1, additions = {}) => {
     const releaseId = `zip-${n}`, releaseRoot = path.join(runtimeRoot, "releases", releaseId);
     await mkdir(path.join(releaseRoot, "assets"), { recursive: true });
     // Synthetic declared bytes: the real installer copies stable launchers but
@@ -35,18 +35,23 @@ async function recipient(t) {
       "AgentHub.RuntimeHost.exe": "non-executable test host bytes",
       "AgentHub.RuntimeHost.source.sha256": `${hash("synthetic host source")}\n`,
       "AgentHub.RuntimeHost.exe.sha256": `${hash("non-executable test host bytes")}\n`,
+      ...additions,
     };
     for (let i = 0; i < count; i++) content[`assets/${String(i).padStart(3, "0")}.txt`] = `version ${n} asset ${i}`;
     const files = [];
     for (const [relative, text] of Object.entries(content)) {
       const bytes = Buffer.from(text);
+      await mkdir(path.dirname(path.join(releaseRoot, relative)), { recursive: true });
       await writeFile(path.join(releaseRoot, relative), bytes);
       files.push({ path: relative, bytes: bytes.length, sha256: hash(bytes) });
     }
     const manifest = { releaseId, version: "2.0.3", releaseVersion: `2.0.3+build.${n}`,
       versionScheme: "semver-build-v1", publicVersion: "2.0.3", buildNumber: n,
       publicationRevision: String(n).repeat(40), distributionSource: { preparedManifestSha256: hash(`prepared ${n}`) },
-      directories: ["assets"], files };
+      directories: [...new Set(["assets", ...Object.keys(additions).flatMap(name => {
+        const parts = name.split("/");
+        return parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join("/"));
+      })])], files };
     assert.equal(Object.hasOwn(manifest, "sourceRoot"), false);
     await writeFile(path.join(releaseRoot, "runtime-manifest.json"), `${JSON.stringify(manifest)}\n`);
     return { releaseId, releaseRoot };
@@ -69,6 +74,27 @@ async function recipient(t) {
   };
   return { root, runtimeRoot, prepare, install, context, open };
 }
+
+test("the web-only package removes only the owned desktop launcher at a successful cutover", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows runtime installation");
+  const f = await recipient(t);
+  const former = await f.prepare(1, 0, { "src/composition/local-window-control-stdio.mjs": "export {};\n" });
+  await installPreparedRuntime({ runtimeRoot: f.runtimeRoot, ...former });
+  const control = path.join(f.runtimeRoot, "AgentHub.Control.exe");
+  const oldBytes = await readFile(path.join(former.releaseRoot, "AgentHub.RuntimeHost.exe"));
+  await writeFile(control, oldBytes);
+  const pointer = await readRuntimePointer(f.runtimeRoot);
+  await writeRuntimePointer(f.runtimeRoot, { ...pointer, localWindowRelease: former.releaseId });
+  const target = await f.prepare(2, 0, { "src/composition/local-window-web/panel-server.mjs": "export {};\n" });
+  await assert.rejects(installPreparedRuntime({ runtimeRoot: f.runtimeRoot, ...target,
+    beforePointerCommit: () => { throw new Error("Injected pointer failure"); },
+  }), /Injected pointer failure/u);
+  assert.deepEqual(await readFile(control), oldBytes);
+  assert.equal((await readRuntimePointer(f.runtimeRoot)).localWindowRelease, former.releaseId);
+  await installPreparedRuntime({ runtimeRoot: f.runtimeRoot, ...target });
+  await assert.rejects(lstat(control), { code: "ENOENT" });
+  assert.equal((await readRuntimePointer(f.runtimeRoot)).localWindowRelease, target.releaseId);
+});
 
 test("source-free recipient updates retire exact old versions through original bounded batches", async t => {
   if (process.platform !== "win32") return t.skip("Native Windows custody");

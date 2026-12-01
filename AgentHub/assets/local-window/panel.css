@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light dark;
+  font: 1rem/1.5 system-ui, sans-serif;
+  --page: #f2f5fa;
+  --panel: #fff;
+  --ink: #17233a;
+  --muted: #4f5e74;
+  --stroke: #c9d1df;
+  --accent: #234db3;
+  --danger: #a31824;
+  --good: #08794a;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --page:#111724; --panel:#1a2436; --ink:#edf2fc; --muted:#b3c0d7; --stroke:#44516a; --accent:#365fcb; --danger:#ad2937; --good:#6ce2a9; }
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); }
+main { width: min(100% - 2rem, 48rem); margin: 3.5rem auto; display: grid; gap: 1rem; }
+header, section { border: 1px solid var(--stroke); border-radius: .9rem; background: var(--panel); padding: clamp(1rem, 4vw, 2rem); }
+h1, h2, p, dl { margin: 0; }
+h1 { font-size: clamp(1.55rem, 4vw, 2.15rem); line-height: 1.15; }
+h2 { font-size: 1.15rem; margin-bottom: .75rem; }
+.state { margin: .9rem 0; font-weight: 650; }
+.state[data-state="ready"] { color: var(--good); }
+.runtime { display: grid; gap: .5rem; margin-bottom: 1.15rem; }
+.runtime div { display: grid; grid-template-columns: 5.3rem minmax(0,1fr); gap: .5rem; }
+dt, .hint { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+.field { display: block; margin-bottom: .35rem; }
+.hint { overflow-wrap: anywhere; margin-top: .45rem; font-size: .9rem; }
+button, select { font: inherit; color: inherit; background: var(--panel); padding: .55rem .8rem; border: 1px solid var(--stroke); border-radius: .5rem; }
+button:not(:disabled) { cursor: pointer; }
+button:disabled, select:disabled { opacity: .55; }
+.primary, .danger { color: white; border-color: transparent; }
+.primary { background: var(--accent); }
+.danger { background: var(--danger); }
+select { width: 100%; min-width: 0; }
+.controls { display: flex; flex-wrap: wrap; gap: .55rem; margin-top: .8rem; }
+.error { margin: .4rem 0; overflow-wrap: anywhere; }
+#reconcile { margin-top: .65rem; }
+[hidden] { display: none !important; }
+@media (max-width: 36rem) { main { margin: 1.5rem auto; } }
