@@ -837,23 +837,20 @@ test("completed reasoning and tools exist only while their disclosure is open", 
     }]);
 
     const trace = page.locator('[data-message-id="agent-trace"] details.turn-trace');
-    const actions = page.locator('[data-message-id="agent-trace"] details.activity-feed');
     assert.equal(await trace.getAttribute("open"), null);
     assert.equal(await trace.locator(".turn-trace-reasoning").count(), 0);
-    assert.equal(await actions.locator(".activity-item").count(), 0);
+    assert.equal(await trace.locator(".activity-item").count(), 0);
 
     await trace.locator(":scope > summary").click();
     await trace.locator(".turn-trace-reasoning").waitFor();
     assert.equal(await trace.locator(".turn-trace-reasoning").textContent(), "Скрытое рассуждение");
-    assert.equal(await actions.locator(".activity-item").count(), 0);
-    await actions.locator(":scope > summary").click();
-    await actions.locator(".activity-item").waitFor();
-    assert.match(await actions.locator(".activity-item").textContent(), /Скрытый инструмент/u);
+    await trace.locator(".activity-item").waitFor();
+    assert.match(await trace.locator(".activity-item").textContent(), /Скрытый инструмент/u);
 
     await trace.locator(":scope > summary").click();
     await page.waitForFunction(() => !document.querySelector('[data-message-id="agent-trace"] .turn-trace-reasoning'));
     assert.equal(await trace.locator(".turn-trace-reasoning").count(), 0);
-    assert.equal(await actions.locator(".activity-item").count(), 1);
+    assert.equal(await trace.locator(".activity-item").count(), 0);
     assert.equal(await trace.locator("[data-deferred-disclosure-content]").evaluate((node) => node.childElementCount), 0);
   } finally {
     await page.close();
