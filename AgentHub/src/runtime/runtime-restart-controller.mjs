@@ -88,7 +88,7 @@ export class RuntimeRestartController {
     if (this.updateOffset() < Number(request.minimumUpdateOffset ?? 0)) {
       return { status: "waiting-for-update" };
     }
-    if (this.hasBlockingWork()) {
+    if (this.hasBlockingWork(request)) {
       try {
         if (await this.setWaiting(true) === false) return { status: "ignored" };
       } catch (error) {
@@ -103,7 +103,7 @@ export class RuntimeRestartController {
         // Inspection awaits I/O with admission open; recheck immediately before
         // the existing synchronous stopping fence, with no new async gap.
         if (this.isStopping()) return { status: "ignored" };
-        if (this.hasBlockingWork()) {
+        if (this.hasBlockingWork(request)) {
           if (await this.setWaiting(true) === false) return { status: "ignored" };
           return { status: "waiting-for-work" };
         }

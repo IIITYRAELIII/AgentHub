@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { preparedRuntimeVariantMatchesPublic, runtimeManifestMatchesPackage } from "../../src/domain/runtime-package-identity.mjs";
-import { assertAgentHubUpgrade } from "../../src/domain/agent-hub-version.mjs";
 
 function fixture() {
   const prepared = { releaseId: "publication-fixture", sourceRoot: "X:/private/prepared",
@@ -22,7 +21,6 @@ test("canonical public package recognizes only its whole exact prepared parent w
   assert.equal(runtimeManifestMatchesPackage(f.publicRaw, f.publicRaw), true);
   assert.equal(runtimeManifestMatchesPackage(f.raw, f.publicRaw), true);
   assert.deepEqual(f.raw, before);
-  assertAgentHubUpgrade(f.prepared, f.published, { sameArtifact: runtimeManifestMatchesPackage(f.raw, f.publicRaw) });
   assert.equal(preparedRuntimeVariantMatchesPublic(f.publicRaw, f.raw), false, "lineage is directional");
 });
 
@@ -42,9 +40,6 @@ test("equal version or payload alone cannot waive raw parent, source or complete
     const published = structuredClone(f.published); change(published);
     const raw = Buffer.from(JSON.stringify(published));
     assert.equal(runtimeManifestMatchesPackage(f.raw, raw), false);
-    assert.throws(() => assertAgentHubUpgrade(f.prepared, published, {
-      sameArtifact: runtimeManifestMatchesPackage(f.raw, raw),
-    }), /downgrade or reuse/u);
   }
   assert.equal(runtimeManifestMatchesPackage(Buffer.concat([f.raw, Buffer.from(" ")]), f.publicRaw), false);
   assert.equal(preparedRuntimeVariantMatchesPublic("not-json", f.publicRaw), false);

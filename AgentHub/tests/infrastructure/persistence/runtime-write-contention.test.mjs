@@ -66,6 +66,36 @@ function restartService(operationStore) {
   return { service, effects, request: () => request };
 }
 
+test("a cold boot can reach Ready with an unrelated UNKNOWN restart and a later exact launch settles only its own original", async (t) => {
+  const { dataDir, operations } = await fixture(t);
+  const target = { streamId: "stream", threadId: "thread" };
+  const original = operations.create({ kind: "restart", ...target, status: "reconciling", outcome: "unknown",
+    phase: "reconciling", metadata: { expectedReleaseId: "previous-branch" } });
+  const reopened = new MaintenanceOperationStore({ dataDir });
+  const { service, request } = restartService(reopened);
+  service.currentReleaseId = () => "chosen-branch";
+  const cold = await recoverRestartOperation(reopened, original, target, {
+    releaseId: "chosen-branch", operationId: "",
+  });
+  assert.equal(cold, null);
+  assert.deepEqual(reopened.get(original.operationId), original);
+  await assert.rejects(recoverRestartOperation(reopened, original, target, {
+    releaseId: "chosen-branch", operationId: original.operationId,
+  }), /launch does not match/u);
+
+  const accepted = await service.fromDesktop();
+  assert.equal(accepted.accepted, true);
+  const next = request();
+  assert.notEqual(next.operationId, original.operationId);
+  await service.checkpoint(next.operationId, "launching", { expectedReleaseId: "chosen-branch" });
+  const exact = await recoverRestartOperation(reopened, original, target, {
+    releaseId: "chosen-branch", operationId: next.operationId,
+  });
+  assert.equal(exact.operationId, next.operationId);
+  assert.equal((await service.complete(exact.operationId)).status, "succeeded");
+  assert.deepEqual(reopened.get(original.operationId), original);
+});
+
 test("read acknowledgements retry real SQLITE_BUSY and remain monotonic after queued stale input", async (t) => {
   const { readState, blocker } = await fixture(t);
   const value = { accountId: "owner", provider: "codex", threadId: "thread", answerTurnId: "turn", answerAtMs: Date.now(), answerRevision: 2 };
