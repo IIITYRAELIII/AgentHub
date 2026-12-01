@@ -286,9 +286,30 @@ export function createDesktopShellComposition({
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
-      readVisualization: async (identity, startedAt) => {
-        const file = await findCodexRolloutPath(identity.threadId, startedAt);
-        return file ? readCodexVisualizationInWorker(file, { ...identity, attachmentDirectory }) : null;
+      readVisualization: async (identity, startedAt, traceTiming) => {
+        const lookupStarted = performance.now();
+        let file;
+        try {
+          file = await findCodexRolloutPath(identity.threadId, startedAt);
+        } finally {
+          traceTiming?.("visualization-rollout-lookup", file ? "succeeded" : "failed",
+            performance.now() - lookupStarted);
+        }
+        if (!file) return null;
+        const submitted = performance.now();
+        let workerSample;
+        const timing = traceTiming && ((sample) => { workerSample = sample; });
+        let html;
+        try {
+          html = await readCodexVisualizationInWorker(file, { ...identity, attachmentDirectory }, timing);
+          return html;
+        } finally {
+          if (traceTiming) {
+            const { queueWaitMs, readMs, returnMs, scanBytes, decodedRecords } = workerSample ?? {};
+            traceTiming("visualization-rollout-worker", html ? "succeeded" : "failed",
+              performance.now() - submitted, { queueWaitMs, readMs, returnMs, scanBytes, decodedRecords });
+          }
+        }
       },
       readHistoryPage: (...args) => taskSyncStore.readHistoryPage(...args),
       refreshHistory,

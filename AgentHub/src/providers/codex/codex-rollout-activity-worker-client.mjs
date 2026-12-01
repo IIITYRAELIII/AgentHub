@@ -90,6 +90,7 @@ const { request: requestWorker } = createRolloutWorkerClient();
 const { request: requestAdmissionWorker, prepare: prepareAdmissionWorker } = createRolloutWorkerClient(true);
 // Interactive exact reads cannot wait behind background rollout scans or page browsing.
 const { request: requestExactTraceWorker } = createRolloutWorkerClient();
+const { request: requestVisualizationWorker } = createRolloutWorkerClient();
 
 const MAX_ADMISSION_READS = 8;
 const admissionReads = new Map();
@@ -133,6 +134,6 @@ export function readCodexTracePageInWorker(rolloutPath, options, timing) {
   return request("trace-page", { rolloutPath, options }, timing);
 }
 
-export function readCodexVisualizationInWorker(rolloutPath, options) {
-  return requestWorker("visualization", { rolloutPath, options });
+export function readCodexVisualizationInWorker(rolloutPath, options, timing) {
+  return requestVisualizationWorker("visualization", { rolloutPath, options }, timing);
 }

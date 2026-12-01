@@ -10,9 +10,12 @@ semantics. The retained answer remains the original text.
 
 The existing task-history control always resolves the source Thread from the
 Stream catalog, then reads the exact terminal item and matching marker digest
-from the Codex rollout in its existing worker. The browser supplies no file
-path to the read operation. History and the live message model carry only the
-reference text. The rollout and available artifact remain the sources on reopen.
+from the Codex rollout in a dedicated lane of the rollout worker. General
+history and accounting reads use their own lane. The addressed reader keeps
+the exact session and turn checks while skipping JSON decoding for unrelated
+records. The saved final aliases are resolved against the terminal event for
+that turn. The browser supplies no file path. The rollout and available
+artifact remain the sources on reopen.
 
 New files may live in the Hub-owned attachments directory under
 `visualizations/<Codex Thread ID>/<title>.html`. A direct child of the old

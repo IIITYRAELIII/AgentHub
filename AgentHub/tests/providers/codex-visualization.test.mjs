@@ -26,7 +26,7 @@ async function fixture(t) {
   await Promise.all([mkdir(ownDirectory, { recursive: true }), mkdir(foreignDirectory, { recursive: true })]);
   t.after(() => rm(directory, { recursive: true, force: true }));
   const read = async (marker, {
-    creation, session = threadId, request = {}, content = marker, phase = "final_answer", atomic = true,
+    creation, session = threadId, request = {}, content = marker, phase = "final_answer", atomic = true, encodeTurn = false,
   } = {}) => {
     const row = (payload, timestamp = at) => ({ timestamp, type: "event_msg", payload });
     const records = [
@@ -40,7 +40,9 @@ async function fixture(t) {
       } }),
       row({ type: "task_complete", turn_id: turnId, last_agent_message: content }, "2026-11-22T19:14:00.000Z"),
     ];
-    await writeFile(rollout, records.map(record => JSON.stringify(record)).join("\n") + (atomic ? "\n" : ""));
+    const encoded = records.map(record => JSON.stringify(record)).join("\n");
+    await writeFile(rollout, (encodeTurn ? encoded.replaceAll(turnId, "\\u0074" + turnId.slice(1)) : encoded)
+      + (atomic ? "\n" : ""));
     return readCodexVisualizationInWorker(rollout, { attachmentDirectory, threadId, turnId, itemId,
       markerHash: createHash("sha256").update(marker).digest("hex"), ...request });
   };
@@ -54,7 +56,12 @@ test("same Codex final can open its scoped HTML after a fresh read", async (t) =
   assert.equal(await read(marker), null);
   await writeFile(filename, html);
   assert.equal(await read(marker), html);
-  assert.equal(await read(marker, { request: { itemId: turnId + ":agent:final" } }), html);
+  assert.equal(await read(marker, { encodeTurn: true }), html);
+  for (const suffix of [":agent:final", ":rollout-agent:final"]) {
+    assert.equal(await read(marker, { request: { itemId: turnId + suffix } }), html);
+    assert.equal(await read(marker, { request: { itemId: turnId + suffix, markerHash: "0".repeat(64) } }), null);
+    assert.equal(await read(marker, { request: { itemId: turnId + suffix }, content: "No marker" }), null);
+  }
   assert.equal(await read(marker, { request: { itemId: "other-message" } }), null);
   assert.equal(await read(marker, { request: { turnId: "other-turn" } }), null);
   assert.equal(await read(marker, { session: foreignThread }), null);

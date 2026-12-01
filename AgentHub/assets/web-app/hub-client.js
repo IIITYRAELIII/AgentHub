@@ -4381,8 +4381,8 @@ agentHub.on("history:trace-page", ({ identity, tracePage, commandId, resolve, re
   }).catch(reject);
 });
 
-agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, itemId, markerHash, resolve, reject }) => {
-  void control("task-history", { provider, threadId, streamId, visualization: { turnId, itemId, markerHash } })
+agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, itemId, markerHash, clientTraceId, resolve, reject }) => {
+  void control("task-history", { provider, threadId, streamId, clientTraceId, visualization: { turnId, itemId, markerHash } })
     .then((result) => {
       if (result?.provider !== provider || result.threadId !== threadId || result.streamId !== streamId
         || result.turnId !== turnId || result.itemId !== itemId || result.markerHash !== markerHash) {

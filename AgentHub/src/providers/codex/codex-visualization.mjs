@@ -6,6 +6,7 @@ import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
 
 const MAX_HTML_BYTES = 1_000_000;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
+const SCAN_CHUNK_BYTES = 1024 * 1024;
 const FILE_NAME = /^[a-z0-9][a-z0-9._-]{0,180}\.html$/iu;
 const RESERVED_NAME = /^(?:aux|con|nul|prn|com[1-9]|lpt[1-9])\./iu;
 const MARKER = /^\uE200visualize\uE202(\{.*\})\uE201$/u;
@@ -32,18 +33,24 @@ function findReference(text, markerHash) {
   return "";
 }
 
-// This read is addressed, not part of projection or polling. Keep one bounded
-// JSONL record at a time and stop at the requested terminal event.
-async function* rolloutRecords(handle, size) {
+// Keep the first session record and possible records of the addressed turn.
+// The byte filter does not authenticate a record. Escaped IDs also go through
+// JSON.parse, and every selected record still passes the exact identity checks.
+async function* rolloutRecords(handle, size, turnId, scan) {
+  const ordinaryId = /^[a-z0-9._:-]+$/iu.test(turnId) ? Buffer.from(turnId) : null;
+  const unicodeEscape = Buffer.from("\\u");
+  const eventType = Buffer.from('"event_msg"');
+  let session = true;
   let parts = [];
   let bytes = 0;
   let ignored = null;
   for (let offset = 0; offset < size;) {
-    const buffer = Buffer.alloc(Math.min(64 * 1024, size - offset));
+    const buffer = Buffer.allocUnsafe(Math.min(SCAN_CHUNK_BYTES, size - offset));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
     if (!bytesRead) break;
     const chunk = buffer.subarray(0, bytesRead);
     offset += bytesRead;
+    scan.scanBytes += bytesRead;
     for (let start = 0; start < chunk.length;) {
       const newline = chunk.indexOf(10, start);
       const part = chunk.subarray(start, newline < 0 ? chunk.length : newline);
@@ -57,7 +64,15 @@ async function* rolloutRecords(handle, size) {
       else if (part.length) { parts.push(part); bytes += part.length; }
       if (newline < 0) continue;
       if (ignored) ignored.finish();
-      else if (bytes) yield JSON.parse(Buffer.concat(parts, bytes).toString("utf8"));
+      else if (bytes) {
+        const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
+        if (session || !ordinaryId || line.includes(eventType) && line.includes(ordinaryId)
+          || line.includes(unicodeEscape)) {
+          scan.decodedRecords++;
+          yield JSON.parse(line.toString("utf8"));
+        }
+        session = false;
+      }
       parts = [];
       bytes = 0;
       ignored = null;
@@ -115,7 +130,7 @@ function assistantText(content) {
   return Array.isArray(content) ? content.map((part) => part?.text ?? "").join("") : "";
 }
 
-async function findTurnArtifact(rolloutPath, options, identity) {
+async function findTurnArtifact(rolloutPath, options, identity, scan) {
   const { attachmentDirectory } = options;
   const transcript = await open(rolloutPath, "r");
   const created = new Set();
@@ -125,7 +140,7 @@ async function findTurnArtifact(rolloutPath, options, identity) {
   try {
     const before = await transcript.stat();
     if (!before.isFile() || !before.size) return null;
-    for await (const { type, payload, timestamp } of rolloutRecords(transcript, before.size)) {
+    for await (const { type, payload, timestamp } of rolloutRecords(transcript, before.size, identity.turnId, scan)) {
       if (!sessionVerified) {
         if (type !== "session_meta" || (payload?.id ?? payload?.session_id) !== identity.threadId
           || (payload.session_id && payload.session_id !== identity.threadId)) return null;
@@ -155,8 +170,9 @@ async function findTurnArtifact(rolloutPath, options, identity) {
       const completedAt = Date.parse(timestamp);
       const final = assistantText(payload.last_agent_message);
       const finalPath = findReference(final, identity.markerHash);
-      const ownedPath = identity.itemId === identity.turnId + ":agent:final"
-        ? finalPath : findReference(exactFinal, identity.markerHash);
+      const terminalAlias = identity.itemId === identity.turnId + ":agent:final"
+        || identity.itemId === identity.turnId + ":rollout-agent:final";
+      const ownedPath = terminalAlias ? finalPath : findReference(exactFinal, identity.markerHash);
       if (!ownedPath || ownedPath !== finalPath || !Number.isFinite(completedAt) || completedAt < startedAt) return null;
       const artifact = artifactScope(ownedPath, attachmentDirectory, identity.threadId);
       if (!artifact || (artifact.legacy && !created.has(pathKey(artifact.source)))) return null;
@@ -205,11 +221,11 @@ async function readArtifact(artifact, attachmentDirectory, threadId) {
   }
 }
 
-export async function readCodexVisualization(rolloutPath, options) {
+export async function readCodexVisualization(rolloutPath, options, scan = { scanBytes: 0, decodedRecords: 0 }) {
   const identity = codexVisualizationIdentity(options);
   if (!rolloutPath || !identity || !options.attachmentDirectory) return null;
   try {
-    const artifact = await findTurnArtifact(rolloutPath, options, identity);
+    const artifact = await findTurnArtifact(rolloutPath, options, identity, scan);
     return artifact ? await readArtifact(artifact, options.attachmentDirectory, identity.threadId) : null;
   } catch {
     return null;
