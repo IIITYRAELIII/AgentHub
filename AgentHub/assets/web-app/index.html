@@ -2064,13 +2064,13 @@
             </span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
-          <label class="setting-row setting-field">
-            <span class="setting-name">Снятие отметок готовых ответов</span>
-            <select data-ready-read-mode aria-label="Снятие отметок готовых ответов">
-              <option value="auto" selected>Авто</option>
-              <option value="manual">Ручное</option>
-            </select>
-          </label>
+          <div class="setting-row ready-read-setting">
+            <span class="setting-name" id="ready-read-label">Снятие отметок готовых ответов</span>
+            <span class="settings-segmented" role="group" aria-labelledby="ready-read-label">
+              <button type="button" data-ready-read-mode="auto" aria-pressed="true">Авто</button>
+              <button type="button" data-ready-read-mode="manual" aria-pressed="false">Ручное</button>
+            </span>
+          </div>
         </div>
       </section>
       <section class="settings-section">

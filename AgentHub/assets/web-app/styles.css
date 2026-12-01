@@ -7440,29 +7440,9 @@ html[data-surface="mobile"]
     outline-offset: 2px;
   }
 
-  html:not([data-surface="mobile"]) .stream-card-settings-segmented {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-  }
-
-  html:not([data-surface="mobile"]) .stream-card-settings-segmented button {
-    background: var(--surface-1);
-    border: 1px solid var(--line);
-    color: var(--text-muted);
-    min-height: 1.8rem;
-    white-space: nowrap;
-  }
-
-  html:not([data-surface="mobile"]) .stream-card-settings-segmented [data-stream-effect-mode] {
+  html:not([data-surface="mobile"]) .settings-segmented [data-stream-effect-mode] {
     font-size: 0.75rem;
     padding-inline: 0.125rem;
-  }
-
-  html:not([data-surface="mobile"])
-    .stream-card-settings-segmented button[aria-pressed="true"] {
-    background: var(--accent-soft);
-    border-color: var(--accent-line);
-    color: var(--text);
   }
 
   html:not([data-surface="mobile"]) .stream-card-settings-range {
@@ -10731,6 +10711,29 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   display: grid;
   gap: 0.7rem;
   grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+}
+
+.settings-segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.settings-segmented button {
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  color: var(--text-muted);
+  min-height: 1.8rem;
+  white-space: nowrap;
+}
+
+.settings-segmented button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.ready-read-setting {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .setting-stack {

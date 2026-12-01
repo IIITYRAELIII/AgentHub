@@ -173,15 +173,18 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
   assert.equal(await visible("mine"), true);
   assert.equal(reads.length, 0);
   if (mode === "auto") {
-    const setting = page.locator("[data-ready-read-mode]");
-    assert.equal(await setting.inputValue(), "auto");
+    const setting = page.getByRole("group", { name: "Снятие отметок готовых ответов" });
+    const auto = setting.getByRole("button", { name: "Авто", exact: true });
+    const manual = setting.getByRole("button", { name: "Ручное" });
     const end = turn => page.locator(`[data-chat-log] [data-turn-id="${turn}"] > [data-answer-end]`);
     await end("mine").evaluate(node => node.scrollIntoView({ block: "center" }));
     await list.locator("[data-ready-turn=mine]").waitFor({ state: "detached" });
     assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
     await page.locator('[data-panel-open="settings"]:visible').first().click();
-    await page.getByRole("button", { name: "Снятие отметок готовых ответов" }).click();
-    await page.getByRole("option", { name: "Ручное" }).click();
+    assert.equal(await auto.getAttribute("aria-pressed"), "true");
+    await manual.click();
+    assert.equal(await manual.getAttribute("aria-pressed"), "true");
+    assert.equal(await auto.getAttribute("aria-pressed"), "false");
     await page.locator("[data-settings-panel] [data-panel-close]").click();
     await page.locator("[data-settings-panel]").waitFor({ state: "hidden" });
     await end("sub-one").evaluate(node => node.scrollIntoView({ block: "center" }));
@@ -189,8 +192,7 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
     assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
     assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub.ready-read-mode")), "manual");
     await page.locator('[data-panel-open="settings"]:visible').first().click();
-    await page.getByRole("button", { name: "Снятие отметок готовых ответов" }).click();
-    await page.getByRole("option", { name: "Авто", exact: true }).click();
+    await auto.click();
     await page.locator("[data-settings-panel] [data-panel-close]").click();
     await list.locator("[data-ready-turn=sub-one]").waitFor({ state: "detached" });
     assert.deepEqual(reads.map(read => read.final.turnId), ["mine", "sub-one"]);

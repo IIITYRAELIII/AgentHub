@@ -1212,7 +1212,7 @@
             <h3 class="stream-card-settings-group-title" id="stream-settings-status-title">Потоки</h3>
             <div class="stream-card-settings-section stream-card-settings-inline-section">
               <span class="stream-card-settings-kicker">Эффект</span>
-              <span class="stream-card-settings-segmented" role="group"
+              <span class="settings-segmented" role="group"
                 aria-label="Эффект активности и готового ответа потока">
                 <button type="button" data-stream-effect-mode="static">Статичный</button>
                 <button type="button" data-stream-effect-mode="dynamic">Динамичный</button>
@@ -1223,14 +1223,14 @@
             <h3 class="stream-card-settings-group-title" id="stream-settings-top-title">Верхняя панель</h3>
             <div class="stream-card-settings-section stream-card-settings-inline-section">
               <span class="stream-card-settings-kicker">Порядок</span>
-              <span class="stream-card-settings-segmented" role="group" aria-label="Порядок потоков">
+              <span class="settings-segmented" role="group" aria-label="Порядок потоков">
                 <button type="button" data-stream-order-mode="activity" title="По последней активности">Авто</button>
                 <button type="button" data-stream-order-mode="manual">Фикс</button>
               </span>
             </div>
             <div class="stream-card-settings-section stream-card-settings-inline-section">
               <span class="stream-card-settings-kicker">Ширина</span>
-              <span class="stream-card-settings-segmented" role="group" aria-label="Режим ширины карточек потоков">
+              <span class="settings-segmented" role="group" aria-label="Режим ширины карточек потоков">
                 <button type="button" data-stream-width-mode="auto" aria-pressed="true">Авто</button>
                 <button type="button" data-stream-width-mode="fixed" aria-pressed="false">Фикс</button>
               </span>

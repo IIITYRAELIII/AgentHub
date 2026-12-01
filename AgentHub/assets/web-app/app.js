@@ -72,12 +72,19 @@ const themeSelect = document.querySelector("[data-theme-select]");
 const backgroundSelect = document.querySelector("[data-background-select]");
 const backgroundMotionToggle = document.querySelector("[data-background-motion-toggle]");
 const chatBackgroundToggle = document.querySelector("[data-chat-background-toggle]");
-const readyReadMode = document.querySelector("[data-ready-read-mode]");
+const readyReadButtons = document.querySelectorAll("[data-ready-read-mode]");
 const readyReadModeKey = "agent-hub.ready-read-mode";
-if (readyReadMode) {
-  try { readyReadMode.value = localStorage.getItem(readyReadModeKey) === "manual" ? "manual" : "auto"; }
-  catch { readyReadMode.value = "auto"; }
+let readyReadMode = "auto";
+try {
+  if (localStorage.getItem(readyReadModeKey) === "manual") readyReadMode = "manual";
+} catch { /* WebView session only. */ }
+
+function renderReadyReadMode() {
+  for (const button of readyReadButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.readyReadMode === readyReadMode));
+  }
 }
+renderReadyReadMode();
 const observedReadyEnds = new Map();
 const readyEndsByQueue = new WeakMap();
 let readyEndFrame = null;
@@ -85,7 +92,7 @@ const readyEndObserver = typeof IntersectionObserver === "function" ? new Inters
   const visible = new Map();
   for (const { target, isIntersecting, intersectionRatio } of entries) {
     if (!isIntersecting || intersectionRatio < 1 || !target.isConnected || document.hidden
-      || readyReadMode?.value !== "auto" || root.dataset.view !== "chat") continue;
+      || readyReadMode !== "auto" || root.dataset.view !== "chat") continue;
     const observed = observedReadyEnds.get(target);
     const card = target.parentElement;
     if (!observed || card.dataset.turnId !== observed.final.turnId
@@ -101,11 +108,11 @@ const readyEndObserver = typeof IntersectionObserver === "function" ? new Inters
 }, { threshold: 1 }) : null;
 
 function syncReadyEnds() {
-  if (!readyEndObserver || readyEndFrame !== null || readyReadMode?.value !== "auto") return;
+  if (!readyEndObserver || readyEndFrame !== null || readyReadMode !== "auto") return;
   readyEndFrame = requestAnimationFrame(() => {
     readyEndFrame = null;
     const next = new Set();
-    if (readyReadMode?.value === "auto" && !document.hidden && root.dataset.view === "chat") {
+    if (readyReadMode === "auto" && !document.hidden && root.dataset.view === "chat") {
       for (const pane of document.querySelectorAll("[data-stream-chat-task-id]")) {
         const id = pane.dataset.streamChatTaskId;
         const task = state.tasks.find(item => item.id === id);
@@ -144,10 +151,15 @@ function resetReadyEnds() {
   observedReadyEnds.clear();
   syncReadyEnds();
 }
-readyReadMode?.addEventListener("change", () => {
-  try { localStorage.setItem(readyReadModeKey, readyReadMode.value); } catch { /* WebView session only. */ }
-  resetReadyEnds();
-});
+for (const button of readyReadButtons) {
+  button.addEventListener("click", () => {
+    if (readyReadMode === button.dataset.readyReadMode) return;
+    readyReadMode = button.dataset.readyReadMode;
+    renderReadyReadMode();
+    try { localStorage.setItem(readyReadModeKey, readyReadMode); } catch { /* WebView session only. */ }
+    resetReadyEnds();
+  });
+}
 document.addEventListener("visibilitychange", resetReadyEnds);
 document.addEventListener("close", resetReadyEnds, true);
 const journalGroupingButtons = [...document.querySelectorAll("[data-journal-grouping]")];
