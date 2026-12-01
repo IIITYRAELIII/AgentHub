@@ -505,6 +505,7 @@ test("ordinary Accept refuses to lose an accepted edit at a rename destination",
   const edited = original.replace("original line 42\n", "previously accepted edit\n");
   const source = "rename-source.txt";
   const destination = "rename-target.txt";
+  await writeFile(path.join(f.primary, "CHANGELOG.md"), "Release-owned notes\n");
   await writeFile(path.join(f.primary, source), original);
   await commit(f.primary, "Agree on the original file");
   f.publication.repositories[0].revision = await git(f.primary, "rev-parse", "HEAD");
