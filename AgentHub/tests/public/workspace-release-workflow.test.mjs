@@ -28,6 +28,11 @@ test("Task workflow renders every rule as a visible tooltip paragraph", async ()
   assert.equal(workflow.renderTooltip(container), true);
   assert.deepEqual(children.map((item) => item.textContent), [...workflow.tooltip]);
   assert.ok(children.every((item) => item.tagName === "p"));
+  const help = children.map(item => item.textContent).join("\n");
+  assert.match(help, /Integrate[^.]+dev[^.]+Test/u);
+  assert.match(help, /Accept[^.]+PreRelease[^.]+Await/u);
+  assert.match(help, /один репозиторий[^\n]+git worktree/u);
+  assert.match(help, /закреплённого SHA PreRelease[^.]+worktree/u);
   assert.equal(workflow.renderTooltip(container), true);
   assert.deepEqual(children.map((item) => item.textContent), [...workflow.tooltip]);
 });

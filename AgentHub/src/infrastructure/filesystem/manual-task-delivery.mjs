@@ -10,6 +10,8 @@ import { RUNTIME_HOST_SOURCE_INPUTS, runtimeHostSourceHash } from "../process/ru
 import { callDesktopControl, readDesktopControlEndpoint } from "../process/desktop-control.mjs";
 import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 import { parseGitHubRemote } from "../persistence/github-publication-baseline.mjs";
+import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, releaseBuildWorktree,
+  sameReleasePath } from "./release-worktree.mjs";
 
 const sha = value => createHash("sha256").update(value).digest("hex");
 
@@ -17,6 +19,31 @@ const sha = value => createHash("sha256").update(value).digest("hex");
 // The primary remains the registered Task/dev repository and is read-only here.
 export async function readManualPublishedRepository({ dataDir, repositoryRoot, revision, gitAt, verifyOrigin = true }) {
   const primaryRoot = path.resolve(repositoryRoot);
+  const active = await activeReleaseWorktree(dataDir, primaryRoot);
+  if (active) {
+    const owner = await assertSharedReleaseWorktree(active, gitAt);
+    const build = releaseBuildWorktree(active, revision);
+    const gitDir = await assertOwnedLinkedCheckout({ root: build.root, primaryRoot,
+      commonDir: owner.primaryGitCommonDir, reason: build.reason, gitAt });
+    const git = (args, options) => gitAt(build.root, args, options);
+    const [head, branch, pinned, main, origin, remote, dirty, originUrl] = await Promise.all([
+      git(["rev-parse", "HEAD^{commit}"]), git(["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] }),
+      git(["rev-parse", `${build.ref}^{commit}`]), git(["rev-parse", "refs/heads/main^{commit}"]),
+      git(["rev-parse", "refs/remotes/origin/main^{commit}"]),
+      verifyOrigin ? git(["ls-remote", "--exit-code", "origin", "refs/heads/main"]) : null,
+      git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"]),
+      git(["remote", "get-url", "origin"]),
+    ]);
+    if (head !== revision || pinned !== revision || main !== revision || origin !== revision || branch || dirty
+        || verifyOrigin && remote !== `${revision}\trefs/heads/main`
+        || !sameReleasePath(gitDir, await assertOwnedLinkedCheckout({ root: build.root, primaryRoot,
+          commonDir: owner.primaryGitCommonDir, reason: build.reason, gitAt }))) {
+      throw new Error("Shared build worktree and published main must match the pinned revision");
+    }
+    return { root: build.root, primaryRoot, primaryMain: main, revision, sharedGitCommonDir: owner.primaryGitCommonDir,
+      gitDir, retainedRef: build.ref, markerSha256: sha(await readFile(owner.markerFile)),
+      originIdentitySha256: sha(originUrl) };
+  }
   const managedRoot = path.join(dataDir, "release-repositories");
   const root = path.join(managedRoot, taskRepositoryKey(primaryRoot), "repository");
   const exists = await lstat(root).catch(error => { if (error.code === "ENOENT") return null; throw error; });

@@ -1,5 +1,48 @@
 # REL-001 — Task Git integration
 
+## Shared Git PreRelease (ADR-HUB-592)
+
+The Release Manager can preview and confirm a one-time migration of the actual
+standalone PreRelease. The preview binds the request, registered repository,
+main, current PreRelease commit and tree, previous prepared manifest and
+journal, and the complete current Await results for that Workspace and
+repository. The existing Await and repository owners serialize the transition.
+An empty bootstrap from main requires a canonically empty Await set for the
+repository. Missing or incomplete legacy evidence cannot discard an Await result.
+The same confirmed request may resume its retained intent or return its
+original receipt. A change to the proof requires a fresh preview.
+The preview reports any accepted Task whose content is missing in the actual
+candidate. A confirmation of such a preview fails before writing migration
+intent or Git refs.
+The owner verifies the original ordered preparation before replaying each
+selected result against the historical common ancestor of that preparation
+base and the result. Changes inherited from that ancestor are distinct from
+the selected Task's own delta. A later manual amendment may replace inherited
+content while preserving each selected result.
+
+Activation requires an exact clean managed PreRelease worktree in the
+registered Git common directory, owned PreRelease and archival refs, and
+the original selection demonstrably present in the exact transferred tree.
+The legacy checkout, checkpoint, manifests, operation receipts and release
+artifacts stay at their original locations. The primary HEAD, index and
+participant files are read-only during preparation and migration.
+The Release Manager can bind an explicit local-main and origin-main approval
+to the migration preview. Both ends must name the same exact main above the
+repository's recorded publication. Confirm rechecks the approval. The receipt
+authorizes history checks for newly integrated results claimed at that main
+while the local main and recorded publication still match the approved input.
+Existing selected results keep their original history proof, and the approval
+does not update the published revision.
+
+For an activated repository, Accept appends the exact Test result to the
+current PreRelease and verifies the whole accepted composition. Ordinary
+Git conflicts use a separate Hub-owned worktree in the same common directory.
+The Release Manager pins a clean, detached build worktree with its own
+immutable commit and tree. Later accepts can advance PreRelease while that
+build retains the checked bytes. Publication stays separate and requires exact
+main and origin to match the verified build before manual delivery is confirmed.
+Legacy repositories continue using their existing ownership until migration.
+
 ## Exact retained insertion (ADR-HUB-460)
 
 The existing literal replay proof may also verify one pure insertion independently
@@ -344,14 +387,14 @@ must match the captured parents/stages, preserve automatic clean context and
 retain all earlier and new owned content. Test failure/unknown does not imply
 acceptance.
 
-Await uses `TaskIntegrationService`, `TaskCompositionPlanService` and
-`TaskIntegrationGitService`. It reads the current selected Task set, canonical
-accepted results, full native history and live Git authority. It prepares and
-validates an isolated candidate, rereads authority at the existing promotion
-boundaries, and commits the Task transition by its existing final CAS. A late
-change refuses/rolls back through the existing owner; a partial prospective
-composition is not an accepted PreRelease. Primary and unrelated checkouts,
-prepared/checkpoint state and prior accepted results remain protected.
+Accept uses `TaskIntegrationService`, `TaskCompositionPlanService` and
+`TaskIntegrationGitService`. The current Task revision and repository select the
+exact successful Integrate receipt. The receipt binds the tested result and its
+dev integration independently of the current Task branch. A contradictory receipt
+refuses acceptance. Historical results without a receipt retain exact first-parent
+verification, and specialized transfer and selected-composition proofs keep their
+owners. The existing Git promotion and Task CAS protect the candidate, checkpoint
+and selected content. A partial composition remains under its original operation.
 
 Original-ID reconciliation can continue an ordinary prepared promotion using
 the exact pending Task transition, current publication and ordered selection,
@@ -369,25 +412,16 @@ original operation ID. This compatibility read is needed only while a v1
 preparation admitted by an earlier version remains unresolved. See
 [ADR-HUB-530](../decisions/ADR-HUB-530-interrupted-await.md).
 
-The planner computes the baseline and prospective plans from one fresh live Git
-pass per acceptance boundary. After Git evidence it rereads canonical Task rows
-and durable selected composition authority on that invocation. Each boundary
-still checks its original revisions, current Git evidence and existing native
-base, history and content proofs before promotion or final CAS. Ordinary Await
-may reuse the immutable changed-file projection within the same invocation
-after reading the same live Git authorities again. The broader multiple-base and
-publication policy from canceled work remains outside this mechanism. See
+Ordinary Accept appends to the exact confirmed PreRelease and its durable
+manifest. The owner checks the current canonical selection and reads current
+Git and Task authority before promotion and CAS. The confirmed tree proves the
+retained paths across disjoint appends. An overlap, historical metadata or an
+unconfirmed prefix invokes the applicable native content or history proof.
+The ordinary confirmed path requires neither the primary working state nor the
+installed product. Exact upstream adoption and release publication keep their
+origin/publication checks. Legacy and multi-repository preparations still use
+the fresh acceptance plan pair from
 [ADR-HUB-461](../decisions/ADR-HUB-461-fresh-acceptance-plan-pair.md).
-
-For a fresh ordinary Await in one repository, a local main behind the
-publication does not require inspecting the installed runtime. An exact selected
-adoption or a retained partial Git publication for the selected Tasks can still
-require the installed-source proof. The native Git candidate owns the current
-main, selected adoption refs and publication checks at promotion.
-The application checks the current Task plan first. The Git owner reads
-publication once after the mutable adoption and historical checks, using the
-same record for the publish base and metadata. Each effect boundary reads the
-live inputs again.
 
 ## Native content and conflict preservation
 
