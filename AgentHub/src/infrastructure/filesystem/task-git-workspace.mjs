@@ -21,6 +21,7 @@ import { canonicalPath } from "./config.mjs";
 import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
+import { projectTaskSource, taskSourceProjection } from "./task-source-projection.mjs";
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
 import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
@@ -3525,12 +3526,14 @@ export class TaskGitWorkspaceService {
         branch,
         lease: ownedLease,
       });
+      const sourceBase = await branchExists(repoRoot, branch) ? null : await projectTaskSource(
+        (args, options) => this.#runOwned(args, { ...options, cwd: repoRoot, lease: ownedLease }), baseCommit);
       const taskWorktree = await this.#ensureBranchWorktree({
         repositoryRoot: repoRoot,
         branch,
         worktreeRoot: taskRootPath,
         managedRoot: path.join(this.taskWorktreesRoot, id),
-        startCommit: baseCommit,
+        startCommit: sourceBase ?? baseCommit,
         noCheckout: true,
         lease: ownedLease,
       });
@@ -3549,6 +3552,9 @@ export class TaskGitWorkspaceService {
       const headCommit = await this.#runOwned(["rev-parse", "HEAD^{commit}"], {
         cwd: taskRoot, lease: ownedLease,
       });
+      const projection = sourceBase ? { base: sourceBase } : await taskSourceProjection(
+        (args, options) => this.#runOwned(args, { ...options, cwd: repoRoot, lease: ownedLease }),
+        { baseCommit, resultCommit: headCommit });
       return {
         taskId: id,
         repositoryRoot: repoRoot,
@@ -3557,7 +3563,7 @@ export class TaskGitWorkspaceService {
         baseRef,
         baseCommit,
         headCommit,
-        gitBaseline: { repoRoot, tree: baseCommit },
+        gitBaseline: { repoRoot, tree: projection?.base ?? baseCommit },
       };
     };
     // Ordinary Claim owns only its Task refs and worktree. The base-ref
@@ -3888,10 +3894,12 @@ export class TaskGitWorkspaceService {
     const prepare = owner => this.prepareOwned({ taskId, taskNumber, projectRoot, lease: owner });
     const capture = async (workspace, taskRoot, owner, observedHead) => {
       const headCommit = observedHead ?? await this.#runOwned(["rev-parse", "HEAD^{commit}"], { cwd: taskRoot, lease: owner });
-      const diff = await this.#runOwned([
-        "-c", "core.quotePath=false",
-        "diff", "--name-status", "--find-renames", workspace.baseCommit, headCommit, "--",
-      ], { cwd: taskRoot, lease: owner });
+      const git = (args, options) => this.#runOwned(args, { ...options, cwd: taskRoot, lease: owner });
+      const projected = await taskSourceProjection(git, { baseCommit: workspace.baseCommit, resultCommit: headCommit });
+      const diff = await git([
+        "-c", "core.quotePath=false", "diff", "--name-status", "--find-renames",
+        projected?.base ?? workspace.baseCommit, headCommit, "--",
+      ]);
       return {
         ...workspace,
         headCommit,
@@ -5633,10 +5641,12 @@ export class TaskGitWorkspaceService {
       cwd: workspace.repositoryRoot,
     });
     if (recordedCommit !== expectedCommit) return null;
-    const diff = await runGit([
+    const git = (args, options) => this.#runOwned(args, { ...options, cwd: taskRoot, lease: params.lease });
+    const projected = await taskSourceProjection(git, { baseCommit: workspace.baseCommit, resultCommit: expectedCommit });
+    const diff = await git([
       "-c", "core.quotePath=false", "diff", "--name-status", "--find-renames",
-      workspace.baseCommit, expectedCommit, "--",
-    ], { cwd: taskRoot });
+      projected?.base ?? workspace.baseCommit, expectedCommit, "--",
+    ]);
     const changedFiles = changedFilesFromNameStatus(diff, workspace.repositoryRoot);
     if (!changedFiles.length) return null;
     return this.#withClearDevLock(workspace.repositoryRoot, params.lease, async (ownedLease) => {
@@ -5735,9 +5745,12 @@ export class TaskGitWorkspaceService {
     const pathspecs = adoptedCommit === acceptedCommit
       ? ["--", ".", ":(exclude,glob)**/CHANGELOG.md"]
       : ["--"];
+    const projected = previousDiff ? null : await taskSourceProjection(
+      (args, options) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repoRoot }),
+      { baseCommit, resultCommit: acceptedCommit });
     const changedFiles = previousDiff?.changedFiles ?? changedFilesFromNameStatus(await runGit([
       "--no-replace-objects", "-c", "core.quotePath=false",
-      "diff", "--name-status", "--find-renames", baseCommit, acceptedCommit, ...pathspecs,
+      "diff", "--name-status", "--find-renames", projected?.base ?? baseCommit, acceptedCommit, ...pathspecs,
     ], { cwd: repoRoot }), repoRoot);
     return {
       projectRoot: repoRoot,

@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { readRuntimeManifest } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
+import { materializeTaskPackageVersions } from "../infrastructure/filesystem/task-source-projection.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 
 const execute = promisify(execFile);
@@ -106,7 +107,29 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     throw error;
   });
   const sourceRoot = nested ? path.join(scratch, "AgentHub") : scratch;
-  await prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit });
+  const build = () => prepareRuntime({ sourceRoot, runtimeRoot, releaseId, publicationRevision: subject.commit });
+  if (nested && !Object.hasOwn(JSON.parse(nested), "version")) {
+    // Materialize the exact agreed-main version in the existing private build
+    // checkout. The selected Task and its recorded publicationRevision remain
+    // source-only, and the checkout is restored before the source recheck.
+    const base = await git(scratch, "merge-base", "refs/heads/main", subject.commit);
+    const lockPath = path.join(sourceRoot, "package-lock.json"), packagePath = path.join(sourceRoot, "package.json");
+    const lock = await readFile(lockPath, "utf8");
+    const [mainPackage, mainLock] = await Promise.all([
+      git(scratch, "show", base + ":AgentHub/package.json"),
+      git(scratch, "show", base + ":AgentHub/package-lock.json"),
+    ]);
+    const overlay = materializeTaskPackageVersions(JSON.parse(nested), JSON.parse(lock), JSON.parse(mainPackage), JSON.parse(mainLock));
+    try {
+      await writeFile(packagePath, JSON.stringify(overlay.manifest, null, 2) + "\n", "utf8");
+      await writeFile(lockPath, JSON.stringify(overlay.lock, null, 2) + "\n", "utf8");
+      await build();
+    } finally {
+      await Promise.all([writeFile(packagePath, nested, "utf8"), writeFile(lockPath, lock, "utf8")]);
+    }
+  } else {
+    await build();
+  }
   await tool.assertUnchanged();
   await assertSource();
   const actual = await readRuntimeManifest(releaseRoot);

@@ -400,6 +400,16 @@ root `CHANGELOG.md`. The selected source commit and its parents stay intact;
 the root changelog contributes no Task content or conflict. Release preparation
 and synchronization from published main keep their existing authority over it.
 See [ADR-HUB-562](../decisions/ADR-HUB-562-release-changelog-ownership.md).
+New Agent Hub Task branches start from one deterministic source projection of
+their agreed main. The Task base receipt still names that exact main. The
+projection physically omits root CHANGELOG and the release version entries in
+the application package and its lockfile. Task deltas use the projected base.
+Scripts, dependency versions, the lock graph and non-metadata Git objects are
+source content. The native composition preserves the destination owner's
+metadata and uses the exact selected Task result as a parent. Historical Task
+branches and receipts keep their original history and validation. See
+[ADR-HUB-593](../decisions/ADR-HUB-593-source-only-task-trees.md).
+
 Existing lifecycle receipts remain available to recover the exact older
 operations they originally recorded. New Task-to-Task merges are normal Git
 history. See [ADR-HUB-573](../decisions/ADR-HUB-573-task-commit-with-merges.md).
