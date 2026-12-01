@@ -477,6 +477,7 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
             payload=cache/'verified/body'; payload.write_bytes(b'verified payload fixture')
             installer._write_record(cache/'verified/package-manifest.json',dict(schema=1,repository='IIITYRAELIII/AgentHub',releaseId='new',
                 files=[dict(path='body',bytes=payload.stat().st_size,sha256=installer.file_hash(payload))]))
+            shutil.copyfile(cache/'verified/package-manifest.json',pkg/'package-manifest.json')
             binding=dict(runtimeRoot=str(root),releaseId='new',workerPid=os.getpid(),installerSha256=request['installerSha256'],
                 archiveSha256='a'*64,packageManifestSha256=installer.file_hash(cache/'verified/package-manifest.json'),
                 storageScope=dict(cache=installer._directory_identity(cache),worker=identity,requestSha256=installer.file_hash(cache/'request.json')))

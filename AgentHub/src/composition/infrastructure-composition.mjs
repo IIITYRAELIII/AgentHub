@@ -52,6 +52,7 @@ import { copyWindowsFileObject, revealWindowsFile } from "../infrastructure/proc
 import { MiniAppServer } from "../interfaces/web/mini-app-server.mjs";
 import { HubMcpServer } from "../interfaces/mcp/hub-mcp-server.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
+import { AGENT_HUB_STARTUP_OPERATIONS } from "../application/agent-hub-startup-coordinator.mjs";
 import { ensureLocalWebSecret } from "../interfaces/web/local-web-auth.mjs";
 import { TrustedDeviceRegistry } from "../interfaces/web/trusted-device-access.mjs";
 import { CodexRolloutContextSanitizer } from "../providers/codex/codex-rollout-context.mjs";
@@ -238,17 +239,12 @@ export async function createHubInfrastructure({
     for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
     Object.assign(process.env, environment);
     githubAccount = new GitHubAccountService({ directory: path.join(config.dataDir, "github-account") });
-    await githubAccount.initialize();
-    await prepareGitHubAgentTools(githubAccount.vault.directory);
-    // One Hub process owns one data root. This public process locator is consumed
-    // by internal Git and provider spawn; it contains no credential or identity.
-    process.env.AGENT_HUB_GITHUB_DIRECTORY = githubAccount.vault.directory;
     // The same HTTP owner serves its startup shell/health while infrastructure
     // safety is pending. It opens no journal and accepts no business intake.
-    agentHubRuntimeHealth.begin({ operations: [
-      { id: "database", label: "Подготовка данных" },
-      { id: "infrastructure", label: "Загрузка инфраструктуры" },
-    ] });
+    agentHubRuntimeHealth.begin({
+      operations: AGENT_HUB_STARTUP_OPERATIONS, operationId: startupTraceId,
+      startedAtMs: Math.round(Date.now() - process.uptime() * 1_000),
+    });
     agentHubRuntimeHealth.startOperation("database");
     if (config.miniApp.enabled) {
       miniAppServer = new MiniAppServer({ ...config.miniApp, startupOnly: true,
@@ -279,6 +275,11 @@ export async function createHubInfrastructure({
       }
     }
     try {
+      await githubAccount.initialize();
+      await prepareGitHubAgentTools(githubAccount.vault.directory);
+      // One Hub process owns one data root. This public process locator is consumed
+      // by internal Git and provider spawn; it contains no credential or identity.
+      process.env.AGENT_HUB_GITHUB_DIRECTORY = githubAccount.vault.directory;
       sqliteRecovery = await startupStep("sqlite-recovery",
         (recordPhase) => sqliteRecoveryCoordinator.prepare({ recordPhase }), { providePhaseRecorder: true });
       agentHubRuntimeHealth.completeOperation("database");
@@ -614,7 +615,6 @@ export async function createHubInfrastructure({
     );
   }
 
-  agentHubRuntimeHealth.completeOperation("infrastructure");
   return {
     trustedDeviceStore,
     githubAccount,

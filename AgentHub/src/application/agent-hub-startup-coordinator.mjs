@@ -28,6 +28,8 @@ export function observeAgentHubProviderInitializationFailure(error) {
 export const AGENT_HUB_STARTUP_OPERATIONS = Object.freeze([
   { id: "release", label: "Проверка установленного релиза", state: "completed" },
   { id: "configuration", label: "Загрузка конфигурации и хранилищ", state: "completed" },
+  { id: "database", label: "Подготовка данных" },
+  { id: "infrastructure", label: "Загрузка инфраструктуры" },
   { id: "web", label: "Запуск Web-интерфейса" },
   { id: "desktop-control", label: "Запуск Desktop Control" },
   { id: "runtime-command", label: "Запуск Runtime Command" },
@@ -200,7 +202,13 @@ export class AgentHubStartupCoordinator {
 
   async start() {
     activeStartupCoordinator = this;
-    this.health.begin({ operations: AGENT_HUB_STARTUP_OPERATIONS });
+    if (this.health.isOperationRunning("infrastructure")) {
+      this.health.completeOperation("infrastructure");
+    } else {
+      this.health.begin({ operations: AGENT_HUB_STARTUP_OPERATIONS.filter(
+        operation => operation.id !== "database" && operation.id !== "infrastructure",
+      ) });
+    }
     if (this.sqliteRecovery?.degraded) {
       this.health.setCapability("sqlite_recovery", {
         critical: false,
