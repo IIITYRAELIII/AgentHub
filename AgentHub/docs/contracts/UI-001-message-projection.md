@@ -554,18 +554,17 @@ generation fence. Pending sends, drafts, queue/live authority and exact read
 receipts are independent and are not evicted with history (ADR-HUB-343).
 
 Known phased Codex rollout items retain their native item identity and phase
-through observation and active-history projection. The root prompt retains its
-place in the conversation. Accepted inputs during the same turn and the
-visible commentary and labelled partial answers appear once in the adjacent exchange,
-in provider order. On desktop the exchange sits to the left of the answer.
-On narrow screens it sits below the answer. It starts open during the turn,
-collapses when the final turn is rendered, and can be reopened in retained
-history. The live answer uses the theme's ordinary card surface as soon as a
-stage is visible, including before it has text or an exchange. Explicit phase
-IDs and the identity of
-the preceding provider user item establish the interleaving; legacy groups
-whose position against a steer is unavailable remain readable in the trace.
-Tool steps retain their original group. The explicit streaming final keeps
+through observation and active-history projection. The root prompt stays in
+the conversation above a single themed turn card on desktop and mobile. The
+card is visible as soon as the stage is visible. During the turn, user
+follow-ups, visible reasoning and commentary, intermediate answers and tool
+steps appear once in the card's visible timeline. At terminal delivery the
+same timeline is collapsed under "Выполненные действия" and can be reopened
+in retained history. The final body stays below the timeline and remains
+visible when it is closed. Exact provider item identities and observed
+preceding user items establish interleaving. Retained entries without that
+evidence keep their existing trace order and tool group.
+The explicit streaming final keeps
 its own answer body and citations even when text repeats across distinct native
 items. Partial answers survive interrupted history and remain addressable by
 their original item identity. Only turn-level evidence controls occupancy,

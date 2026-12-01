@@ -1,6 +1,6 @@
 # ADR-HUB-535-exchange-layout — Placement and card surface
 
-Status: Accepted
+Status: Superseded by [ADR-HUB-535-turn-card](ADR-HUB-535-turn-card.md)
 Contract: UI-001
 
 Place the turn exchange to the left of the main answer on desktop and below it

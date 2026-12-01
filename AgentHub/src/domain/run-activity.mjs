@@ -7,8 +7,10 @@ const MAX_RUN_ACTIVITY_BYTES = 2_500_000;
 function normalizedRunActivity(activity, fallbackId) {
   const id = String(activity.id ?? "").trim()
     || fallbackId;
+  const exchangeAfterUser = normalizedResponseAnnotationTarget(activity.exchangeAfterUser);
   return {
     id,
+    ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
     type: String(activity.type ?? "stage"),
     label: String(activity.label ?? "Действие"),
     detail: String(activity.detail ?? ""),
@@ -67,11 +69,9 @@ export function upsertRunReasoningBlock(run, {
     if (target) group.responseAnnotationTarget = target;
     groups.push(group);
   }
-  if (phase === "commentary" || phase === "partial_answer") {
-    group.phase = phase;
-    const predecessor = normalizedResponseAnnotationTarget(exchangeAfterUser);
-    if (predecessor && !Object.hasOwn(group, "exchangeAfterUser")) group.exchangeAfterUser = predecessor;
-  }
+  if (phase === "commentary" || phase === "partial_answer") group.phase = phase;
+  const predecessor = normalizedResponseAnnotationTarget(exchangeAfterUser);
+  if (predecessor && !Object.hasOwn(group, "exchangeAfterUser")) group.exchangeAfterUser = predecessor;
   if (text) group.reasoning = String(text).trim();
   else if (delta) group.reasoning = `${group.reasoning}${String(delta)}`.slice(-40_000);
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);

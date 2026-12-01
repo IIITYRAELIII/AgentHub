@@ -271,7 +271,8 @@
         ? matches.find((node) => node.closest("[data-citation-trace]")) ?? matches[0] : null;
     }
     if (normalized.surfaceKind === "message-body") {
-      return Array.from(root.querySelectorAll(".msg-body"))[normalized.surfaceIndex] ?? null;
+      return Array.from(root.querySelectorAll(".msg-body"))
+        .filter(node => node.closest("[data-role]") === root)[normalized.surfaceIndex] ?? null;
     }
     const selector = normalized.surfaceKind === "trace-reasoning"
       ? ".turn-trace-reasoning"
@@ -290,7 +291,8 @@
       ["reasoning", ".msg-reasoning"],
     ];
     for (const [surfaceKind, selector] of candidates) {
-      const surfaceIndex = Array.from(root.querySelectorAll(selector)).indexOf(surface);
+      const surfaceIndex = Array.from(root.querySelectorAll(selector))
+        .filter(node => node.closest("[data-role]") === root).indexOf(surface);
       if (surfaceIndex >= 0 && surfaceIndex <= RESPONSE_ANNOTATION_MAX_SURFACE_INDEX) {
         return { surfaceKind, surfaceIndex };
       }

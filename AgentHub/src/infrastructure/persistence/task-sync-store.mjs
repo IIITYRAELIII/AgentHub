@@ -108,6 +108,8 @@ function cleanActivities(activities) {
       detail: cleanText(activity?.detail, 4_000),
       status: cleanText(activity?.status, 40),
       ...(activity?.time ? { time: cleanText(activity.time, 80) } : {}),
+      ...(normalizedResponseAnnotationTarget(activity?.exchangeAfterUser)
+        ? { exchangeAfterUser: normalizedResponseAnnotationTarget(activity.exchangeAfterUser) } : {}),
     }))
     .filter((activity) => activity.id || activity.label);
 }
