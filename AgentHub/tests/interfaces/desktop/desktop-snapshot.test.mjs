@@ -1337,6 +1337,30 @@ test("cached catalog activity cannot outlive its exact SQLite terminal after a l
   assert.equal(projected.run, null);
   assert.equal(projected.activityUnknown, false);
   assert.equal(projected.latestFinal.turnId, "later-answer");
+  entry.turnId = "pending-terminal";
+  const polls = [];
+  for (const snapshotProtocol of [3, 4]) {
+    const options = { snapshotProtocol, compactSnapshot: true };
+    const initial = await desktopSnapshot(options);
+    const task = initial.tasks?.[0] ?? initial.collectionDeltas.conversations.reset[0];
+    assert.equal(task.activityUnknown, true);
+    const request = { ...options, knownVersion: initial.version };
+    for (const [name, delta] of Object.entries(initial.collectionDeltas ?? {})) {
+      request[name + "Version"] = delta.version;
+    }
+    assert.equal((await desktopSnapshot(request)).snapshotTiming.cacheHit, true);
+    polls.push({ request, task });
+  }
+  await terminals.commit({ ...identity, turnId: entry.turnId, status: "aborted" });
+  for (const { request, task } of polls) {
+    const next = await desktopSnapshot(request);
+    const updated = next.tasks?.[0] ?? next.collectionDeltas.conversations.upserts[0];
+    assert.equal(updated.activityUnknown, false);
+    assert.equal(updated.run, null);
+    assert.equal(updated.unread, task.unread);
+    assert.deepEqual(updated.readyAnswers, task.readyAnswers);
+  }
+  entry.turnId = identity.turnId;
   for (const running of [true, false]) {
     entry.running = running;
     const task = desktopTaskSnapshot(entry);

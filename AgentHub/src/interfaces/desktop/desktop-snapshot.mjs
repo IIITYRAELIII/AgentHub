@@ -632,6 +632,7 @@ export function createDesktopSnapshotFactory({
 
   function desktopTaskSnapshot(entry, {
     accountId = "", compactSnapshot = false, computeUnread = true, onProjection = null,
+    catalogTerminalReads = null,
   } = {}) {
     const displayTitle = taskDisplayTitle(entry);
     const task = {
@@ -654,11 +655,13 @@ export function createDesktopSnapshotFactory({
     const lastMessage = tasks.savedLastMessage(task);
     const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
     const catalogTurnId = String(entry.turnId ?? "").trim();
-    const catalogTurnFinished = Boolean(catalogTurnId && (
-      catalogTurnId === savedAnswerTurnId
-      || (!boundRun && (entry.running || entry.activityUnknown)
-        && readState?.hasTerminalTurn?.({ provider: task.provider, threadId: task.threadId, turnId: catalogTurnId }))
-    ));
+    let catalogTurnFinished = Boolean(catalogTurnId && catalogTurnId === savedAnswerTurnId);
+    if (!catalogTurnFinished && catalogTurnId && !boundRun
+      && (entry.running || entry.activityUnknown) && readState?.hasTerminalTurn) {
+      const identity = { provider: task.provider, threadId: task.threadId, turnId: catalogTurnId };
+      catalogTurnFinished = Boolean(readState.hasTerminalTurn(identity));
+      catalogTerminalReads?.push({ identity, finished: catalogTurnFinished });
+    }
     const run = boundRun ?? (catalogTurnFinished ? null : catalogActiveRun(entry, lastMessage));
     const context = desktopContextSnapshot(entry.threadId, run?.turnId, entry.contextUsage);
     const internalMaintenanceObserver = isInternalMaintenanceObserver(run, context);
@@ -836,6 +839,9 @@ export function createDesktopSnapshotFactory({
       && cached.revision === beforeRevision
       && cached.receiptRequestKey === receiptRequestKey
       && collectionVersionsMatch(cached.collectionVersions)
+      // A terminal without an answer can change the catalog fallback alone.
+      && cached.catalogTerminalReads.every(({ identity, finished }) =>
+        Boolean(readState.hasTerminalTurn(identity)) === finished)
     ) {
       return finishTiming({ notModified: true, version: knownVersion }, true);
     }
@@ -861,9 +867,10 @@ export function createDesktopSnapshotFactory({
         running: false,
       }]);
     }
+    const catalogTerminalReads = [];
     const taskSnapshots = entries.map((entry) => {
       const task = desktopTaskSnapshot(entry, {
-        accountId, compactSnapshot, computeUnread: !projectTask,
+        accountId, compactSnapshot, computeUnread: !projectTask, catalogTerminalReads,
         onProjection: (diagnostic) => { snapshotTiming.selectedProjection = diagnostic; },
       });
       return projectTask ? projectTask(task) : task;
@@ -1090,7 +1097,7 @@ export function createDesktopSnapshotFactory({
     const afterRevision = await sourceRevision(revisionParams);
     snapshotTiming.revisionAfterMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     if (beforeRevision !== null && beforeRevision === afterRevision) {
-      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey });
+      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey, catalogTerminalReads });
     } else {
       versionCache.delete(cacheKey);
     }
