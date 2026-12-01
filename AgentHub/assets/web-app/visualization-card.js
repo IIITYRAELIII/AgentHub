@@ -70,9 +70,14 @@
     #watching = false;
     #requested = false;
     #frame;
+    #artifactReady = false;
     #input;
     #status;
     #pendingPaint;
+
+    get artifactReady() {
+      return this.#artifactReady;
+    }
 
     configure(input) {
       this.#input = input;
@@ -106,6 +111,8 @@
     #resize = (event) => {
       if (!this.#frame || event.source !== this.#frame.contentWindow || event.origin !== "null"
         || event.data?.kind !== "agent-hub-visualization-size" || !Number.isFinite(event.data.height)) return;
+      // The shell forwards measurements only from its current nested artifact.
+      this.#artifactReady = true;
       const height = Math.min(1024, Math.max(32, Math.ceil(event.data.height)));
       this.#frame.height = String(height);
       const pending = this.#pendingPaint;
