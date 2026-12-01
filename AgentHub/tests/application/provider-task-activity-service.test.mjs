@@ -88,6 +88,36 @@ test("a retired Hub turn waits only for a current writer, including a real exter
   assert.equal((await service.readCodex(target, { admissionTrace: trace })).state, "unknown");
 });
 
+test("negative writer probe rechecks the same retired rollout before opening admission", async () => {
+  for (const [current, expected] of [
+    [{ running: true, activeTurnIds: ["new-turn"] }, "active"],
+    [{ sourceUnavailable: true }, "unknown"],
+    [{ sourceKind: "compressed" }, "unknown"],
+    [{ running: false }, "inactive"],
+  ]) {
+    const { service } = fixture();
+    const retired = { running: true, activeTurnIds: ["old"] };
+    const deadlines = [];
+    let snapshot = retired;
+    service.isRetiredCodexTurn = (_thread, turn) => turn === "old";
+    service.readCodexThread = async id => ({ thread: { id, path: "C:/rollout.jsonl", status: { type: "idle" } } });
+    service.readAdmissionRolloutActivity = async (path, thread, deadline) => {
+      assert.equal(path, "C:/rollout.jsonl");
+      assert.equal(thread, "arch");
+      deadlines.push(deadline);
+      return { activity: snapshot };
+    };
+    service.resolveActivity = async () => {
+      snapshot = current;
+      return { state: "inactive", executionOwner: null };
+    };
+    const result = await service.readCodex({ threadId: "arch" }, { admissionTrace: (_stage, operation) => operation() });
+    assert.equal(result.state, expected);
+    assert.equal(deadlines.length, 2);
+    assert.equal(deadlines[0], deadlines[1]);
+  }
+});
+
 test("ProviderTaskActivityService reads a known Codex rollout without starting another server", async () => {
   const state = fixture();
   const result = await state.service.readCodex({ threadId: "thread-1" });
