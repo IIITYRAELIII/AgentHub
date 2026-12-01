@@ -207,6 +207,7 @@ async function openFixture(page, {
   attachmentStorageOpenFailure = false,
   surface = "vscode",
   localWeb = false,
+  localSessionAuthorized = true,
   directTransport = false,
   webAppRoot = WEB_APP_ROOT,
   assetOverrides = {},
@@ -481,7 +482,7 @@ async function openFixture(page, {
       return;
     }
     if (localWeb && requestUrl.pathname === "/api/local-session") {
-      await route.fulfill({ status: 204 });
+      await route.fulfill({ status: localSessionAuthorized ? 204 : 401 });
       return;
     }
     if (requestUrl.pathname === "/api/attachment-upload") {

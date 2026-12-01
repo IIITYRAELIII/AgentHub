@@ -5,6 +5,35 @@ import path from "node:path";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
 
+test("loopback without a protected session explains the disabled GitHub sign-in", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const fixtureSnapshot = snapshot();
+    fixtureSnapshot.server.githubAccount = { status: "disconnected", account: null };
+    const [session] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === "/api/local-session"
+        && response.request().method() === "HEAD"),
+      openClientEventFixture(page, {
+        fixtureSnapshot, surface: "web", localWeb: true, localSessionAuthorized: false,
+      }),
+    ]);
+    assert.equal(session.status(), 401);
+    const commands = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/control") commands.push(request.postDataJSON()?.action);
+    });
+    await page.locator('[data-view-button="server"]').click();
+    const panel = page.locator("[data-github-account]");
+    await panel.getByText("Для входа нужен защищённый локальный сеанс.", { exact: false }).waitFor({ timeout: 5_000 });
+    await panel.getByText("npm run open:web -- http://127.0.0.1/", { exact: false }).waitFor();
+    const connect = panel.getByRole("button", { name: "Войти", exact: true });
+    assert.equal(await connect.isDisabled(), true);
+    await connect.evaluate((button) => button.click());
+    assert.equal(commands.includes("connect-github-account"), false);
+  } finally { await browser.close(); }
+});
+
 test("local browser opens GitHub from the sign-in click and updates the same panel", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   try {
@@ -38,6 +67,7 @@ test("local browser opens GitHub from the sign-in click and updates the same pan
     const [popup] = await Promise.all([page.waitForEvent("popup"), panel.getByRole("button", { name: "Войти", exact: true }).click()]);
     await popup.waitForURL(url);
     await panel.getByText("local-user · Local User <local@example.invalid>", { exact: true }).waitFor();
+    assert.equal(await panel.getByText("Для входа нужен защищённый локальный сеанс.", { exact: false }).isVisible(), false);
     assert.equal(await popup.evaluate(() => window.opener), null);
     assert.equal(await panel.getByLabel("Код входа GitHub").count(), 0);
     assert.deepEqual(errors, []);

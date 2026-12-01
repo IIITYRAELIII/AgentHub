@@ -20,6 +20,42 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+test("a reopened SQLite ledger reserves dispatch using the full stored occupancy key", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-occupancy-key-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const command = messageCommandFixture({ item: { streamId: "stream-Ю", threadId: "thread-🧪" } });
+  const expectedKey = "stream\0stream-Ю\0codex\0thread-🧪";
+  const { item } = command;
+  const writer = new MessageCommandLedgerStore({ dataDir });
+  try {
+    writer.accept({ ...command, destination: "queued" });
+  } finally { writer.close(); }
+
+  const store = new MessageCommandLedgerStore({ dataDir });
+  try {
+    const dispatch = { ...item, dispatchingAt: item.createdAt };
+    assert.throws(() => store.reserveDispatch({ ...dispatch, threadId: "foreign-thread" }), {
+      code: "ERR_DEFERRED_DISPATCH_CONFLICT",
+    });
+    assert.equal(store.get(item.clientUserMessageId).state, "queued");
+    assert.equal(store.reserveDispatch(dispatch), true);
+    const [active] = store.activeRecords();
+    assert.equal(active.occupancyKey, expectedKey);
+    assert.equal(active.item.occupancyKey, expectedKey);
+    assert.equal(active.state, "dispatching");
+
+    const observer = new DatabaseSync(messageCommandLedgerPath(dataDir), { readOnly: true });
+    try {
+      const row = observer.prepare(`
+        SELECT typeof(occupancy_key) AS storage, CAST(occupancy_key AS BLOB) AS bytes
+        FROM message_commands WHERE client_user_message_id = ?
+      `).get(item.clientUserMessageId);
+      assert.equal(row.storage, "text");
+      assert.deepEqual(Buffer.from(row.bytes), Buffer.from(expectedKey));
+    } finally { observer.close(); }
+  } finally { store.close(); }
+});
+
 test("steer reservation can refine a provisional lane only within the known binding", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-steer-provisional-"));
   const store = new MessageCommandLedgerStore({ dataDir });
