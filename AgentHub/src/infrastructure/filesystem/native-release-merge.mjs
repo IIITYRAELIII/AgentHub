@@ -785,11 +785,22 @@ async function retainsOrderedResolution({ git, baseCommit, merges, resolutions, 
   return retained === head;
 }
 
+export async function historicalSelectedBase(git, historicalBase, task) {
+  const taskBase = task.baseCommit ?? historicalBase;
+  if (taskBase === historicalBase) return taskBase;
+  const commonBase = String(await git(["merge-base", "--all", historicalBase, task.resultCommit],
+    { acceptableExitCodes: [1] }));
+  return /^[a-f0-9]{40}$/u.test(commonBase) && commonBase !== task.resultCommit
+      && await maybe(git, ["merge-base", "--is-ancestor", taskBase, commonBase]) !== null
+    ? commonBase : taskBase;
+}
+
 // Reachability alone does not prove content. Reproduce each selected delta, but
 // retain the actual automatic context and verified conflict resolutions instead
 // of requiring a message to authorize that same Git evidence.
 async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
-  manualCompatibilityReview = null, verifyManualReview = null, root = null }) {
+  manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null,
+  contentPaths = null }) {
   const compatibility = await verifyManualCompatibility({ git, root, identity, head,
     proof: manualCompatibilityReview, verifyReview: verifyManualReview });
   const virtualReplay = await publishedVirtualReplay({ git, identity, baseCommit, tasks });
@@ -815,6 +826,11 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     ? new Map(await entries(git, ["ls-tree", "-r", "-z", publication.commit])) : new Map();
   const capturedComposition = identity.policy === NATIVE_RELEASE_POLICY && identity.baseCommit === baseCommit
     && Array.isArray(identity.tasks) && taskGitIdentityHash(identity.tasks) === taskGitIdentityHash(tasks);
+  const contentBase = identity.retainedContentBase ?? identity.commonGitAppend?.contentReplayBase ?? null;
+  if (contentBase && (!/^[a-f0-9]{40}$/u.test(contentBase)
+      || await maybe(git, ["merge-base", "--is-ancestor", contentBase, head]) === null)) {
+    throw failure("Selected content base is outside the candidate history");
+  }
   const treeEntries = new Map();
   const inventory = async tree => {
     if (!treeEntries.has(tree)) treeEntries.set(tree, new Map(await entries(git, ["ls-tree", "-r", "-z", tree])));
@@ -835,13 +851,9 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     // after the publication advances on a separate branch. Use the common
     // history of the captured base and result, never the later candidate,
     // whose ancestry already includes every selected result.
-    if (capturedComposition && !publishedBase && replayBase !== baseCommit) {
-      const commonBase = String(await git(["merge-base", "--all", baseCommit, task.resultCommit],
-        { acceptableExitCodes: [1] }));
-      if (/^[a-f0-9]{40}$/u.test(commonBase) && commonBase !== task.resultCommit
-          && await maybe(git, ["merge-base", "--is-ancestor", replayBase, commonBase]) !== null) {
-        replayBase = commonBase;
-      }
+    const historicalBase = contentBase ?? (capturedComposition ? baseCommit : null);
+    if (historicalBase && !publishedBase && replayBase !== historicalBase) {
+      replayBase = await historicalSelectedBase(git, historicalBase, { ...task, baseCommit: replayBase });
     }
     const replayBefore = virtualReplay ? baseCommit : head;
     const replayInput = await taskSourceMergeInput(git, replayBefore, task.resultCommit, projection,
@@ -870,8 +882,8 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     const conflicts = new Set();
     for (const file of replay) { if (!file) break; conflicts.add(file); }
     const expected = await inventory(replayTree);
-    const missing = [];
-    for (const file of new Set([...expected.keys(), ...target.keys()])) {
+    let missing = [];
+    for (const file of contentPaths ?? new Set([...expected.keys(), ...target.keys()])) {
       if (file === ROOT_CHANGELOG && ownsTaskMerge(identity)) continue;
       if (expected.get(file) === target.get(file) || resolvedPaths.has(file)
           || actual.get(file) === target.get(file) && actual.has(file)) continue;
@@ -892,6 +904,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       if ((!conflicts.has(file) || await changesCleanConflictContext(git, replayTree, head, file, replayBefore, replayInput))
           && !await repeatsRetainedContent(git, head, replayTree, file)) missing.push(file);
     }
+    if (missing.length && retainedContent) missing = await retainedContent(task, missing);
     if (missing.length) throw failure(`Selected Task ${task.taskId} changes are missing from the candidate`,
       "RELEASE_SELECTED_CONTENT_MISSING", { taskId: task.taskId, resultCommit: task.resultCommit,
         candidateCommit: head, missingPaths: missing.sort() });
@@ -1013,10 +1026,20 @@ export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, h
 }
 
 export async function assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree,
-  identity, manualCompatibilityReview = null, verifyManualReview = null, root = null }) {
+  identity, manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null }) {
   const resolutions = await assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree, identity });
   await assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
-    manualCompatibilityReview, verifyManualReview, root });
+    manualCompatibilityReview, verifyManualReview, root, retainedContent });
+}
+
+// For a confirmed prefix, unchanged tree entries retain their existing proof.
+// Replay with the same historical bases and conflict rules as full retention
+// verification. A whole-tree merge still accounts for renames and conflicts.
+export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, contentBase, paths }) {
+  const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks, retainedContentBase: contentBase };
+  const merges = tasks.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true }));
+  const resolutions = await assertNativeMergeGraph({ git, baseCommit: head, tasks, merges, head, tree, identity });
+  await assertSelectedContent({ git, baseCommit: head, tasks, head, tree, resolutions, identity, merges, contentPaths: paths });
 }
 
 const nativeCommitConfig = ["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",
