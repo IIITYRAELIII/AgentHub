@@ -42,6 +42,8 @@ When answering a comment from <response-annotations>, add :agent-annotation{inde
 
 ## Inter-Stream interaction
 
+Start every inter-stream message with a descriptive plain-text title of no more than 70 characters on the first line, followed by one blank line and then the response body.
+
 - Send the requester and Team Lead one final report after completion and any required review: result, checks, and remaining limitations. Keep routine progress and technical details in the Task; do not send acknowledgments, repeated statuses, or review chatter.
 - Executors and reviewers communicate directly. Do not copy the requester or relay their correspondence.
 - Before the final report, contact the requester only when a specific decision is needed. State the blocker, evidence, and required decision; do not repeat the request without a material change. If blocked, report it honestly and end the turn. Do not bypass the blocker or claim completion.
