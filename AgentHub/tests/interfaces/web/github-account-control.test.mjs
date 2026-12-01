@@ -5,12 +5,13 @@ import path from "node:path";
 import os from "node:os";
 import { createDesktopApplicationRouter } from "../../../src/interfaces/desktop/desktop-application-router.mjs";
 import { ServerControlController } from "../../../src/interfaces/web/server-control-controller.mjs";
+import { MiniAppServer } from "../../../src/interfaces/web/mini-app-server.mjs";
 import { GitHubAccountService } from "../../../src/application/github-account-service.mjs";
 import { GitHubAccountVault } from "../../../src/infrastructure/filesystem/github-account-vault.mjs";
 import { GitHubBrowserAuthorization } from "../../../src/infrastructure/network/github-browser-authorization.mjs";
 import { createRuntimeRestartComposition } from "../../../src/composition/runtime-restart-composition.mjs";
 
-test("protected local control connects/disconnects shared account without secret receipts or command dispatch", async t => {
+test("authenticated Hub HTTP connects/disconnects shared account without secret receipts or command dispatch", async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-github-control-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const token = "github_pat_SYNTHETIC_CONTROL_VALUE_123456";
@@ -40,17 +41,44 @@ test("protected local control connects/disconnects shared account without secret
   const router = createDesktopApplicationRouter({ handlers, receiptFile,
     commands: { dispatch: async (...args) => { dispatches.push(args); }, settingTarget: () => ({}) },
     commandTrace: { recordBestEffort: value => traces.push(value) } });
-  const submit = source => router.handleDesktopControl({ action: "connect-github-account", params: {}, context: { source, commandId: "github-connect" } });
-  for (const source of ["trusted-device", "telegram-mini-app", "remote"]) await assert.rejects(submit(source), /локальному/u);
-  const started = await submit("desktop-control");
+  const server = new MiniAppServer({
+    port: 0,
+    localAccessSecret: "l".repeat(43),
+    journalDatabase: { subscribe: () => () => {} },
+    deviceStore: { resolveSession: async token => {
+      if (token !== "fixture-device-session") throw new Error("Unknown device session");
+      return { id: "fixture-user", deviceId: "fixture-device" };
+    } },
+    controlHandler: router.handleDesktopControl,
+  });
+  const { url } = await server.start();
+  t.after(() => server.close());
+  const submit = async (action, params = {}, headers = {}) => fetch(new URL("api/control", url), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify({ action, params, commandId: "github-connect" }),
+  });
+  const device = { Authorization: "device fixture-device-session" };
+  const forwardedDevice = { ...device, "X-Forwarded-For": "203.0.113.5", "X-Forwarded-Proto": "https" };
+  assert.equal((await fetch(new URL("api/local-session", url), { method: "HEAD", headers: device })).status, 401);
+  assert.equal((await submit("connect-github-account")).status, 401);
+  assert.equal((await submit("connect-github-account", {}, { Authorization: "device invalid-session" })).status, 403);
+  const localStart = await submit("connect-github-account", {}, device);
+  assert.equal(localStart.status, 200);
+  const { result: localAttempt } = await localStart.json();
+  assert.equal(new URL(localAttempt.login.authorizationUrl).pathname, "/login/oauth/authorize");
+  assert.equal((await submit("cancel-github-account-login", { attemptId: localAttempt.login.attemptId }, device)).status, 200);
+  const remoteStart = await submit("connect-github-account", {}, forwardedDevice);
+  assert.equal(remoteStart.status, 200);
+  const { result: started } = await remoteStart.json();
   assert.equal(new URL(started.login.authorizationUrl).pathname, "/login/oauth/authorize");
-  for (const source of ["trusted-device", "telegram-mini-app", "remote"]) {
-    for (const action of ["poll-github-account-login", "cancel-github-account-login"]) {
-      await assert.rejects(router.handleDesktopControl({ action, params: { attemptId: started.login.attemptId }, context: { source } }), /локальному/u);
-    }
-  }
+  const pollParams = { attemptId: started.login.attemptId };
+  assert.equal((await submit("poll-github-account-login", pollParams)).status, 401);
+  assert.equal((await submit("cancel-github-account-login", pollParams)).status, 401);
   now += 5000;
-  const response = await router.handleDesktopControl({ action: "poll-github-account-login", params: { attemptId: started.login.attemptId }, context: { source: "desktop-control" } });
+  const poll = await submit("poll-github-account-login", pollParams, forwardedDevice);
+  assert.equal(poll.status, 200);
+  const { result: response } = await poll.json();
   assert.equal(response.githubAccount.status, "connected");
   assert.match(verifier, /^[A-Za-z0-9_-]{43}$/u);
   assert.equal(JSON.stringify(started).includes(verifier), false);
@@ -61,7 +89,10 @@ test("protected local control connects/disconnects shared account without secret
   const receipts = await readFile(receiptFile, "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error; });
   assert.equal(receipts.includes(token), false);
   assert.equal(receipts.includes("github-connect"), false);
-  const disconnected = await router.handleDesktopControl({ action: "disconnect-github-account", params: {}, context: { source: "local-mini-app" } });
+  assert.equal((await submit("disconnect-github-account")).status, 401);
+  const disconnect = await submit("disconnect-github-account", {}, forwardedDevice);
+  assert.equal(disconnect.status, 200);
+  const { result: disconnected } = await disconnect.json();
   assert.equal(disconnected.githubAccount.status, "disconnected");
 });
 

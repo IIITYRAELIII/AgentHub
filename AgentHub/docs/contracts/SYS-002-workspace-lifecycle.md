@@ -169,8 +169,8 @@ they do not depend on the complete desktop snapshot fitting the IPC response.
 The paired client updates account cards before binding the starter's local URL,
 preserving unrelated state without a second full snapshot request. Protected
 local session/WebView proof takes precedence over coexisting device credentials
-only on the existing unforwarded local boundary; remote device authority never
-grants local-only sign-in commands.
+only on the existing unforwarded local boundary. Provider sign-in remains local;
+GitHub browser sign-in uses the regular authenticated Hub control (ADR-HUB-610).
 
 - Account cards display the provider's current account email or authentication
   method, separately from the state of a login attempt. Idle/succeeded attempt
