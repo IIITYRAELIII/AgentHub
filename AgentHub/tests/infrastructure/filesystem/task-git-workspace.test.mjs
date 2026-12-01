@@ -547,6 +547,49 @@ async function repositoryWithOrigin(context) {
   return { root, origin };
 }
 
+test("ordinary Test uses agreed main for inherited metadata and repeated Task results", async (context) => {
+  const root = await repository(context);
+  const dataDir = path.join(root, "..", path.basename(root) + "-claim-history-data");
+  context.after(() => rm(dataDir, { recursive: true, force: true }));
+  const save = async (cwd, relative, content) => {
+    await writeFile(path.join(cwd, relative), content + "\n", "utf8");
+    await git(cwd, "add", "--", relative);
+    await git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", relative);
+    return git(cwd, "rev-parse", "HEAD");
+  };
+  const manifest = version => JSON.stringify({ name: "fixture", version });
+  const published = await save(root, "package.json", manifest("1.0.0"));
+  const owner = new TaskGitWorkspaceService({ dataDir,
+    readPublication: async () => ({ generation: "g1", repositories: [{ root, revision: published }] }) });
+  const legacy = await owner.prepare({ taskId: "c1c1c1c1-4141-4141-8141-414141414141", projectRoot: root });
+  const main = await save(root, "package.json", manifest("2.0.0"));
+  await git(legacy.projectRoot, "merge", "--ff-only", main);
+  const legacyResult = await save(legacy.projectRoot, "legacy.txt", "legacy");
+  const integrate = (task, operationId, previous = null) =>
+    owner.withTaskLock(task.taskId, lease => owner.withOrdinaryTestRepository({
+      taskId: task.taskId, projectRoot: root, lease, operationId,
+      expectedResultReferences: previous ? [{ projectRoot: root, resultCommit: previous }] : null,
+    }, (_lease, run) => run()));
+  const legacyOutcome = await integrate(legacy, "inherited-main-version");
+  assert.equal(legacyOutcome.snapshot.headCommit, legacyResult);
+  assert.equal(legacyOutcome.integration.integrated, true);
+
+  const task = await owner.prepare({ taskId: "c2c2c2c2-4242-4242-8242-424242424242", projectRoot: root });
+  const firstResult = await save(task.projectRoot, "app.txt", "first");
+  const first = await integrate(task, "claim-first");
+  assert.equal(first.snapshot.headCommit, firstResult);
+  const secondResult = await save(task.projectRoot, "app.txt", "second");
+  const second = await integrate(task, "claim-retest", firstResult);
+  assert.equal(second.snapshot.headCommit, secondResult);
+  assert.equal(await git(root, "show", "dev:app.txt"), "second");
+  assert.equal(await git(root, "show", "dev:package.json"), manifest("2.0.0"));
+
+  await save(legacy.projectRoot, "package.json", manifest("3.0.0"));
+  const before = await git(root, "rev-parse", "dev");
+  await assert.rejects(integrate(legacy, "edited-version", legacyResult), /release-owned package-version metadata/u);
+  assert.equal(await git(root, "rev-parse", "dev"), before);
+});
+
 test("Task Git preview includes committed, staged and untracked work without changing refs or index", async (context) => {
   const root = await repository(context);
   const dataDir = path.join(root, "..", path.basename(root) + "-review-data");

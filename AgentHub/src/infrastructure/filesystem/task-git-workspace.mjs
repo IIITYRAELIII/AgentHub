@@ -4873,22 +4873,34 @@ export class TaskGitWorkspaceService {
     const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: snapshot.repositoryRoot, lease });
     const adoptions = await readNativeUpstreamAdoptions({ git, tasks, repositoryRoot: snapshot.repositoryRoot,
       localMainCommit: dev.mainCommit });
+    const belongsToAgreedMain = async () => {
+      if (snapshot.baseCommit === dev.mainCommit) return true;
+      const mergeBase = async (left, right) => await git(
+        ["merge-base", left, right], { acceptableExitCodes: [1] });
+      return await mergeBase(snapshot.baseCommit, dev.mainCommit) === snapshot.baseCommit
+        && await mergeBase(dev.mainCommit, snapshot.headCommit) === dev.mainCommit
+        && await mergeBase(dev.mainCommit, dev.headCommit) === dev.mainCommit;
+    };
     const claimAuthority = () => {
-      const binding = { claimBase: snapshot.baseCommit, baseline: null, adoptions: [] };
-      if (adoptions.length || snapshot.baseCommit !== dev.mainCommit
-          || (expected && JSON.stringify(binding) !== JSON.stringify(expected))) {
+      const inheritedMain = snapshot.baseCommit !== dev.mainCommit;
+      const binding = { claimBase: snapshot.baseCommit,
+        ...(inheritedMain ? { agreedMainBase: dev.mainCommit } : {}), baseline: null, adoptions: [] };
+      if (adoptions.length || (expected && JSON.stringify(binding) !== JSON.stringify(expected))) {
         throw new Error("Ordinary Test Claim base or adoption changed");
       }
-      return { binding, bases: [dev.headCommit], metadataBases: [], adoptions: [] };
+      return { binding, bases: [dev.headCommit], metadataBases: inheritedMain ? [dev.mainCommit] : [], adoptions: [] };
     };
-    if (expected?.claimBase) return claimAuthority();
+    if (expected?.claimBase) {
+      if (!await belongsToAgreedMain()) throw new Error("Ordinary Test Claim base or adoption changed");
+      return claimAuthority();
+    }
     if (adoptions.length) await assertNativeUpstreamOrigin({ git, adoptions, originCommit: adoptions[0].adoptedCommit });
     const publication = await this.readPublication();
     const publishedEntry = publicationStateRepositories(publication ?? {})
       .find(entry => samePath(entry.root, snapshot.repositoryRoot));
     const published = publishedEntry?.revision;
     if (expected === undefined && proof && !savedAbsorption && !adoptions.length
-        && snapshot.baseCommit === dev.mainCommit && (!published
+        && await belongsToAgreedMain() && (!published
           || await git(["merge-base", published, dev.mainCommit], { acceptableExitCodes: [1] }) === published)) {
       return claimAuthority();
     }
@@ -5046,7 +5058,8 @@ export class TaskGitWorkspaceService {
           if (ordinaryTestStage.composition) await this.#assertOrdinaryTestStage(record, ordinaryTestStage);
         } else {
           record = await this.#prepareNativeIntegrationRecord(snapshot, dev, { lease: ownedLease, operationId,
-            nativeAbsorptionInput, nativeAbsorptionHistory, expectedTaskRevision, initialNativeTest });
+            nativeAbsorptionInput, nativeAbsorptionHistory, expectedTaskRevision, initialNativeTest,
+            proof: ownedLease[ordinaryTestCutover] ? {} : null });
         }
         if (ordinaryTestStage && !ordinaryTestStage.composition
             && !samePath(ordinaryTestStage.root, this.#nativeIntegrationStaging(record).root)) {
