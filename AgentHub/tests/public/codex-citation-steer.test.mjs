@@ -445,7 +445,7 @@ test("native A survives late completion observation and SQLite history while a n
     await applyFixtureSnapshot(page, liveSnapshot(run, "native-after-observation"));
     assert.match(await aLink.innerText(), /Comment A/u);
     assert.doesNotMatch(await aLink.innerText(), /Comment B/u);
-    const finalText = marked("New final B.", 2);
+    const finalText = 'New final B. :agent-annotation[index="2"]';
     startCodexAgentMessage(run, { turnId, item: { id: "native-B", type: "agentMessage", phase: "final_answer" } });
     completeCodexAgentMessage(run, { turnId, item: { id: "native-B", type: "agentMessage", phase: "final_answer", text: finalText } });
     await applyFixtureSnapshot(page, liveSnapshot(run, "native-final-B"));
