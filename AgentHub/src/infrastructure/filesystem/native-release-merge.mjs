@@ -274,7 +274,7 @@ async function testedPublication({ git, task, taskBase, projectRoot, authority, 
 
 // A migrated common PreRelease can carry a historical composition base even
 // after Integrate used the migration's approved main for this exact result.
-export async function readReviewedIntegrateMain({ git, task, projectRoot, dataDir, workspaceId,
+export async function readReviewedIntegrateMain({ git, integrateGit = git, task, projectRoot, dataDir, workspaceId,
   reviewedMain, compositionBase, prefixHead, expected = null }) {
   if (!reviewedMain || !task?.baseCommit || !task.integrations?.length
       || task.baseCommit === reviewedMain || reviewedMain === compositionBase
@@ -320,7 +320,7 @@ export async function readReviewedIntegrateMain({ git, task, projectRoot, dataDi
     }));
     const receipt = readReceipt();
     if (receipt?.devCommit !== test.devCommit || receipt.baseCommit !== task.baseCommit
-        || String(await git(["show", "-s", "--format=%P%n%T", test.devCommit])).replace(/\r\n/gu, "\n")
+        || String(await integrateGit(["show", "-s", "--format=%P%n%T", test.devCommit])).replace(/\r\n/gu, "\n")
           !== `${record.before} ${task.resultCommit}\n${record.targetTree}`) continue;
     const binding = { operationId: test.operationId, receiptHash: receipt.recordHash,
       journalHash: createHash("sha256").update(bytes).digest("hex") };

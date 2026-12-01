@@ -16,6 +16,8 @@ import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/work
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { readManualPublishedRepository } from "../../src/infrastructure/filesystem/manual-task-delivery.mjs";
+import { nativeIntegrationRecordFile } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
+import { publicationStateFile, writePublicationState } from "../../src/infrastructure/persistence/publication-state.mjs";
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 
 
@@ -427,6 +429,130 @@ async function activateCommonPreRelease(f, requestId) {
   const result = await runtimeMaintenance("prerelease-worktree-migrate", { ...input, expectedDigest: preview.digest });
   assert.equal(result.phase, "succeeded");
 }
+
+test("cold PreRelease validation and original Accept use the exact reviewed Integrate", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const dataDir = path.join(f.root, "data");
+  const environment = { ...process.env, LOCALAPPDATA: path.join(f.root, "local-app-data") };
+  await writePublicationState(f.publication, publicationStateFile(environment));
+  const owner = new TaskIntegrationGitService({ dataDir, environment });
+  f.releasePreflight.releaseGitWorkspaces = owner;
+  const workspaceId = f.workspace.id;
+  const baseCommit = f.publication.repositories[0].revision;
+  const first = await f.testedTask("First", "first.txt", "already accepted\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation",
+    operationId: "reviewed-prefix" });
+  const legacy = await owner.frozenCandidate(f.primary);
+
+  const metadata = { name: "agent-hub", version: "2026.9.16" };
+  await writeFile(path.join(f.primary, "AgentHub", "package.json"), JSON.stringify(metadata));
+  await writeFile(path.join(f.primary, "AgentHub", "package-lock.json"), JSON.stringify({
+    ...metadata, packages: { "": metadata },
+  }));
+  await commit(f.primary, "Reviewed main updates release metadata");
+  const reviewedMain = await git(f.primary, "rev-parse", "HEAD");
+  await git(f.primary, "push", "origin", "main");
+  await git(legacy.releaseRoot, "fetch", f.primary, reviewedMain);
+  await git(legacy.releaseRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "merge", "--no-edit", reviewedMain);
+  const migrate = { projectRoot: f.primary, workspaceId, requestId: "reviewed-main-migration",
+    readAwaitResults: (...args) => f.store.acceptedReleaseResults(...args),
+    approvedLocalMainCommit: reviewedMain, approvedOriginMainCommit: reviewedMain };
+  const preview = await owner.migratePreReleaseWorktree(migrate);
+  const migration = await owner.migratePreReleaseWorktree({ ...migrate, expectedDigest: preview.digest });
+  assert.equal(migration.phase, "succeeded");
+  const readAcceptedAwaitOutcome = id => f.taskBoard.lifecycleOutcome(id);
+  const prefix = await owner.readConfirmedAwaitPrefix({ projectRoot: f.primary, workspaceId, readAcceptedAwaitOutcome });
+
+  // Model an older Claim whose exact result already carries the later main.
+  // Its Integrate merge exists in the common ODB, outside the PreRelease history.
+  const taskId = "reviewed-legacy-task", branch = "reviewed-legacy-branch", integrateId = "reviewed-integrate-original";
+  const taskRoot = path.join(f.root, "reviewed-task");
+  await git(f.primary, "worktree", "add", "--detach", taskRoot, reviewedMain);
+  await writeFile(path.join(taskRoot, "reviewed.txt"), "reviewed selected result\n");
+  await commit(taskRoot, "Selected changes after reviewed main");
+  const resultCommit = await git(taskRoot, "rev-parse", "HEAD");
+  const resultTree = await git(taskRoot, "rev-parse", "HEAD^{tree}");
+  const dev = await git(f.primary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", resultTree, "-p", reviewedMain, "-p", resultCommit, "-m", "Exact Integrate merge");
+  await git(f.primary, "update-ref", "refs/heads/dev", dev);
+  const recordFile = nativeIntegrationRecordFile(dataDir, taskId, f.primary, integrateId);
+  await mkdir(path.dirname(recordFile), { recursive: true });
+  await writeFile(recordFile, JSON.stringify({
+    version: 1, kind: "native-task-integration-v1", phase: "prepared", operationId: integrateId,
+    before: reviewedMain, target: dev, targetTree: resultTree, mainCommit: reviewedMain,
+    snapshot: { taskId, repositoryRoot: f.primary, branch, baseCommit, headCommit: resultCommit },
+    nativeHistoryAuthority: { claimBase: baseCommit, agreedMainBase: reviewedMain, baseline: null, adoptions: [] },
+  }));
+  const writeReceipt = (extra = {}) => {
+    const db = new DatabaseSync(f.databaseFile);
+    try {
+      db.prepare(`INSERT OR REPLACE INTO hub_task_lifecycle_outcomes
+        (operation_id, task_id, kind, result_json, completed_at_ms) VALUES (?, ?, 'workflow', ?, ?)`)
+        .run(integrateId, taskId, JSON.stringify({
+          task: { id: taskId, workspaceId, workflowStatus: "testing",
+            gitReferences: [{ projectRoot: f.primary, branch, resultCommit }] },
+          evidence: { outcome: "integrated", resultCommit, devHeadCommit: dev,
+            response: { gitWorkspace: { branch, headCommit: resultCommit, baseCommit },
+              gitIntegration: { integrated: true, devHeadCommit: dev } }, ...extra },
+        }), 1);
+    } finally { db.close(); }
+  };
+  writeReceipt();
+  const request = { projectRoot: f.primary, workspaceId, planRevision: "reviewed-legacy-plan",
+    approvedBaseCommit: baseCommit, baseProvenance: prefix.manifest.baseProvenance,
+    frozenTasks: [...prefix.tasks, { taskId, taskRevision: 1, baseCommit, resultCommit,
+      integrations: [{ commit: dev, parent: reviewedMain, order: 1 }] }] };
+  const operation = { awaitOperationId: "reviewed-legacy-original", appendTaskId: taskId, readAcceptedAwaitOutcome };
+  let original;
+  await assert.rejects(owner.prepareCandidate({ ...request, ...operation,
+    confirmedAwaitPrefix: { head: prefix.head, manifestHash: prefix.manifestHash, checkpointHash: prefix.checkpointHash },
+    validateBeforeCommit: async () => {},
+    commitPrepared(candidate) {
+      original = candidate;
+      throw Object.assign(new Error("fixture lost the Task CAS response"), { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
+    },
+  }), { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
+  assert.equal(original.manifest.commonGitAppend.reviewedIntegrate.operationId, integrateId);
+  assert.equal(await git(original.releaseRoot, "rev-parse", "HEAD^1"), prefix.head);
+  await assert.rejects(git(original.releaseRoot, "merge-base", "--is-ancestor", dev, original.preReleaseHead), { code: 1 });
+  const checkpointFile = path.join(path.dirname(original.releaseRoot), "checkpoint.json");
+  const checkpoint = await readFile(checkpointFile);
+  const journalFile = path.join(path.dirname(original.releaseRoot), "native-preparation.json");
+  const interruptedJournal = await readFile(journalFile);
+  const resume = await owner.readReviewedAwaitContinuation({
+    projectRoot: f.primary, workspaceId, operationId: operation.awaitOperationId,
+  });
+  let commits = 0;
+  const continueOriginal = () => owner.prepareCandidate({ ...request, ...operation, reviewedAwaitContinuation: resume,
+    commitPrepared: async candidate => {
+      await candidate.verifyNativeAwaitAuthority();
+      assert.equal(candidate.nativeAwaitProof.operationId, operation.awaitOperationId);
+      commits++;
+    },
+  });
+  const validated = await owner.validateCandidate(request);
+  assert.equal(validated.tree, original.tree);
+  assert.deepEqual(validated.taskIds, [first.id, taskId].sort());
+  const pool = path.join(dataDir, "native-git-objects", "sha1", "objects.git");
+  assert.equal(await git(pool, "cat-file", "-t", original.preReleaseHead), "commit");
+  await assert.rejects(git(pool, "cat-file", "-t", dev));
+  await assert.rejects(git(pool, "rev-parse", "--verify", migration.retainedRef));
+  await git(f.primary, "update-ref", migration.retainedRef, reviewedMain, prefix.head);
+  await assert.rejects(owner.validateCandidate(request), /Migrated PreRelease pin changed/u);
+  await git(f.primary, "update-ref", migration.retainedRef, prefix.head, reviewedMain);
+  writeReceipt({ changed: true });
+  await assert.rejects(owner.validateCandidate(request), /Original Integrate agreed main evidence changed/u);
+  await assert.rejects(continueOriginal(), { code: "AWAIT_PREPARATION_UNKNOWN" });
+  assert.equal(commits, 0);
+  assert.deepEqual(await readFile(journalFile), interruptedJournal);
+  assert.deepEqual(await readFile(checkpointFile), checkpoint);
+  writeReceipt();
+  await continueOriginal();
+  assert.equal(commits, 1);
+  assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), original.preReleaseHead);
+  assert.deepEqual(await readFile(checkpointFile), checkpoint);
+});
 
 test("ordinary Accept uses the committed Integrate result with a different Task tip and detached primary", async t => {
   const timings = [];
