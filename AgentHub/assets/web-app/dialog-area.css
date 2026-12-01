@@ -999,6 +999,39 @@ html[data-view="chat"][data-surface][data-theme] {
   white-space: pre-wrap;
 }
 
+.msg-interstream > .msg-head {
+  white-space: nowrap;
+}
+
+.msg-interstream > .msg-head > .msg-author,
+.msg-interstream .msg-deferred-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-user-bubble[data-interstream-collapsed] {
+  align-items: center;
+  display: grid;
+  gap: 0 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.msg-user-bubble[data-interstream-collapsed] > .msg-disclosure {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.msg-interstream .msg-user-bubble[data-interstream-collapsed] > .msg-body::after {
+  content: none;
+}
+
+.msg-user-bubble[data-interstream-collapsed] > .attachment-strip,
+.msg-stack:has(> .msg-interstream > [data-interstream-collapsed]) > .msg-actions {
+  display: none;
+}
+
 .msg-agent .msg-body,
 .msg-live .msg-body {
   background: transparent;

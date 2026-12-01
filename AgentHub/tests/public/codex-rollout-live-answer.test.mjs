@@ -787,3 +787,59 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Inter-Stream follow-ups keep their compact disclosure in live and retained turn cards", { timeout: 30_000 }, async () => {
+  const identity = { provider: "codex", threadId: "thread-a", turnId };
+  const root = { ...identity, role: "user", itemId: "root", text: "Initial prompt", turnUserSlot: "root" };
+  const followup = { ...identity, role: "user", itemId: "foreign-followup", turnUserSlot: "steer",
+    kind: "interstream", author: "S8", text: "Short title\n\nBody only after expansion." };
+  const direct = { ...identity, role: "user", itemId: "direct-followup", turnUserSlot: "steer",
+    text: "My first paragraph.\n\nMy second paragraph." };
+  const users = [root, followup, direct].map(user => ({ ...user, providerAccepted: true }));
+  const history = { ...identity, streamId: "stream-a", start: 0, end: 1, total: 1, messageTotal: 3,
+    version: "interstream-followups", items: [{ id: turnId, active: true, prompt: root.text, messages: users }] };
+  const active = snapshot();
+  Object.assign(active.tasks[0], { running: true, run: { ...identity, operationKind: "user-turn",
+    projectionState: "active", stage: "Ход выполняется", userMessages: users } });
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 800 }, isMobile: true, hasTouch: true });
+    const errors = await openFixture(page, { fixtureSnapshot: active, fixtureHistory: history });
+    await page.evaluate(() => window.AgentHub.showSelectedTask());
+    const live = page.locator("[data-chat-live] [data-turn-history]");
+    const report = panel => panel.locator('[data-item-id="foreign-followup"]');
+    const more = panel => report(panel).getByRole("button", { name: "Показать ещё", exact: true });
+    await live.getByText("Служебное · S8", { exact: true }).waitFor();
+    assert.equal(await more(live).getAttribute("aria-expanded"), "false");
+    assert.equal(await report(live).getByText("Body only after expansion.", { exact: true }).count(), 0);
+    const ordinary = live.locator('[data-item-id="direct-followup"]');
+    await ordinary.getByText("My second paragraph.", { exact: true }).waitFor();
+    assert.equal(await ordinary.locator("[data-message-disclosure]").count(), 0);
+
+    await more(live).click();
+    await report(live).getByText("Body only after expansion.", { exact: true }).waitFor();
+    const next = structuredClone(active);
+    next.version = "interstream-live-refresh";
+    next.tasks[0].run.activityGroups = [{ id: "another-comment", phase: "commentary",
+      reasoning: "New commentary after the report was opened.", activities: [] }];
+    await applyFixtureSnapshot(page, next);
+    await live.getByText("New commentary after the report was opened.", { exact: true }).waitFor();
+    assert.equal(await report(live).getByRole("button", { name: "Свернуть" }).getAttribute("aria-expanded"), "true");
+
+    const saved = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const savedErrors = await openFixture(saved, { fixtureHistory: { ...history,
+      version: "interstream-retained", messageTotal: 4, items: [{ id: turnId, completed: true,
+        prompt: root.text, answer: "The turn is finished.", messages: [...users,
+          { role: "agent", itemId: "final", text: "The turn is finished." }] }],
+    } });
+    await saved.locator("[data-stream-task-id='stream-a']").first().click();
+    const retained = saved.locator("details[data-turn-history]");
+    await retained.locator("summary").click();
+    assert.equal(await more(retained).getAttribute("aria-expanded"), "false");
+    assert.equal(await report(retained).getByText("Body only after expansion.", { exact: true }).count(), 0);
+    await more(retained).click();
+    await report(retained).getByText("Body only after expansion.", { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(savedErrors, []);
+  } finally { await browser.close(); }
+});
