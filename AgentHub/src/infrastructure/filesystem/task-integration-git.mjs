@@ -28,7 +28,7 @@ import { canonicalPath } from "./config.mjs";
 import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../process/interprocess-lock.mjs";
 import { measureTaskOperation, recordTaskOperationTiming, taskOperationGitCommandClass } from "../process/task-operation-timing.mjs";
 import { publicationStateFile, publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
-import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
+import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -2292,6 +2292,12 @@ export class TaskIntegrationGitService {
           // The previous terminal proof already verifies its exact tree. Only
           // changes to that selected path set can invalidate the saved proof.
           if (!changed.some(file => retained.has(file))) return;
+          if (clone.shared && Array.isArray(prefix.manifest.retainedReleasePaths)
+              && stableManifest(retainedTasks) === stableManifest(prefix.tasks)) {
+            return measureTaskOperation("native:await-retained-delta",
+              () => assertRetainedReleasePathDelta({ git: historyGit, tasks: retainedTasks, head, tree,
+                contentBase: prior.baseCommit, paths: changed }));
+          }
         }
         await assertRetainedReleaseResults(historyGit, retainedTasks, head, tree, prior);
       }) : undefined;

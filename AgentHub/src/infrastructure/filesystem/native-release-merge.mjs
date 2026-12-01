@@ -791,7 +791,8 @@ export async function historicalSelectedBase(git, historicalBase, task) {
 // retain the actual automatic context and verified conflict resolutions instead
 // of requiring a message to authorize that same Git evidence.
 async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
-  manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null }) {
+  manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null,
+  contentPaths = null }) {
   const compatibility = await verifyManualCompatibility({ git, root, identity, head,
     proof: manualCompatibilityReview, verifyReview: verifyManualReview });
   const virtualReplay = await publishedVirtualReplay({ git, identity, baseCommit, tasks });
@@ -870,7 +871,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     for (const file of replay) { if (!file) break; conflicts.add(file); }
     const expected = await inventory(replayTree);
     let missing = [];
-    for (const file of new Set([...expected.keys(), ...target.keys()])) {
+    for (const file of contentPaths ?? new Set([...expected.keys(), ...target.keys()])) {
       if (file === ROOT_CHANGELOG && ownsTaskMerge(identity)) continue;
       if (expected.get(file) === target.get(file) || resolvedPaths.has(file)
           || actual.get(file) === target.get(file) && actual.has(file)) continue;
@@ -993,6 +994,16 @@ export async function assertNativeMergedResults({ git, baseCommit, tasks, merges
   const resolutions = await assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree, identity });
   await assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
     manualCompatibilityReview, verifyManualReview, root, retainedContent });
+}
+
+// For a confirmed prefix, unchanged tree entries retain their existing proof.
+// Replay with the same historical bases and conflict rules as full retention
+// verification. A whole-tree merge still accounts for renames and conflicts.
+export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, contentBase, paths }) {
+  const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks, retainedContentBase: contentBase };
+  const merges = tasks.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true }));
+  const resolutions = await assertNativeMergeGraph({ git, baseCommit: head, tasks, merges, head, tree, identity });
+  await assertSelectedContent({ git, baseCommit: head, tasks, head, tree, resolutions, identity, merges, contentPaths: paths });
 }
 
 const nativeCommitConfig = ["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",

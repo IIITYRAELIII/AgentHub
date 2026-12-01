@@ -421,9 +421,17 @@ test("Await refuses a missing native runtime import before promotion and accepts
 
 // Await, return and re-acceptance exercise finite Git/SQLite transitions. Await
 // their assertions and cleanup instead of cancelling the scenario by wall time.
+async function activateCommonPreRelease(f, requestId) {
+  const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId };
+  const preview = await runtimeMaintenance("prerelease-worktree-migrate", input);
+  const result = await runtimeMaintenance("prerelease-worktree-migrate", { ...input, expectedDigest: preview.digest });
+  assert.equal(result.phase, "succeeded");
+}
+
 test("ordinary Accept uses the committed Integrate result with a different Task tip and detached primary", async t => {
   const timings = [];
-  const f = await fixture(t, { recordTiming: event => timings.push(event) });
+  const f = await fixture(t, { maintenance: true, recordTiming: event => timings.push(event) });
+  await activateCommonPreRelease(f, "receipt-append-layout");
   const first = await f.testedTask("First", "first.txt", "first\n");
   await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "first" });
   const before = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
@@ -455,10 +463,14 @@ test("ordinary Accept uses the committed Integrate result with a different Task 
   assert.equal(await git(source.projectRoot, "rev-parse", "HEAD"), later);
   assert.equal(publicationReads, 0);
   assert.ok(timings.some(event => event.operationId === "receipt-append" && event.stage === "native:await-retained"));
+  assert.equal(timings.some(event => event.operationId === "receipt-append"
+    && event.stage === "native:await-retained-delta"), false);
 });
 
 test("ordinary Accept refuses to remove a previously accepted result from a confirmed prefix", async t => {
-  const f = await fixture(t);
+  const timings = [];
+  const f = await fixture(t, { maintenance: true, recordTiming: event => timings.push(event) });
+  await activateCommonPreRelease(f, "discard-retained-layout");
   const first = await f.testedTask("First", "first.txt", "keep this result\n");
   await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "keep-first" });
   const retained = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
@@ -471,6 +483,8 @@ test("ordinary Accept refuses to remove a previously accepted result from a conf
   await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: second.id,
     status: "awaiting_implementation", operationId: "discard-retained" }),
   error => error.cause?.code === "RELEASE_SELECTED_CONTENT_MISSING" || error.code === "RELEASE_SELECTED_CONTENT_MISSING");
+  assert.ok(timings.some(event => event.operationId === "discard-retained"
+    && event.stage === "native:await-retained-delta" && event.phase === "end" && event.outcome === "error"));
   assert.equal(await git(retained.releaseRoot, "rev-parse", "PreRelease"), retained.preReleaseHead);
   assert.equal(await git(retained.releaseRoot, "show", "PreRelease:first.txt"), "keep this result");
   assert.deepEqual(await readFile(retained.checkpointFile), before);
