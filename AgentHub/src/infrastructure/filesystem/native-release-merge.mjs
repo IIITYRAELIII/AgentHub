@@ -273,6 +273,69 @@ async function testedPublication({ git, task, taskBase, projectRoot, authority, 
   return null;
 }
 
+// A migrated common PreRelease can carry a historical composition base even
+// after Integrate used the migration's approved main for this exact result.
+export async function readReviewedIntegrateMain({ git, integrateGit = git, task, projectRoot, dataDir, workspaceId,
+  reviewedMain, compositionBase, prefixHead, expected = null }) {
+  if (!reviewedMain || !task?.baseCommit || !task.integrations?.length
+      || task.baseCommit === reviewedMain || reviewedMain === compositionBase
+      || await maybe(git, ["merge-base", "--is-ancestor", compositionBase, reviewedMain]) === null
+      || await maybe(git, ["merge-base", "--is-ancestor", reviewedMain, prefixHead]) === null
+      || await maybe(git, ["merge-base", "--is-ancestor", reviewedMain, task.resultCommit]) === null) return null;
+  const databaseFile = path.join(dataDir, "journal.sqlite");
+  if (!await access(databaseFile).then(() => true, error => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  })) return null;
+  const query = callback => {
+    const store = new TaskBoardStore({ databaseFile, readOnly: true });
+    try { return callback(store); }
+    finally { store.close(); }
+  };
+  const tests = query(store => store.committedNativeTestsForResult({ ...task, projectRoot,
+    operationId: expected?.operationId }));
+  for (const test of tests) {
+    const integration = task.integrations.find(step => step.commit === test.devCommit);
+    if (!integration) continue;
+    const file = nativeIntegrationRecordFile(dataDir, task.taskId, projectRoot, test.operationId);
+    const bytes = await readFile(file).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!bytes) continue;
+    const record = JSON.parse(bytes);
+    const { snapshot, nativeHistoryAuthority: authority } = record;
+    if (record.version !== 1 || record.kind !== "native-task-integration-v1" || record.phase !== "prepared"
+        || record.operationId !== test.operationId || record.before !== integration.parent
+        || record.target !== test.devCommit || !/^[a-f0-9]{40}$/u.test(record.targetTree ?? "")
+        || record.mainCommit !== reviewedMain || authority?.agreedMainBase !== reviewedMain
+        || authority.claimBase !== task.baseCommit || authority.baseline !== null
+        || authority.sourcePublication || authority.publishedMetadata || authority.publishedHistoryMetadata
+        || !Array.isArray(authority.adoptions) || authority.adoptions.length
+        || snapshot?.taskId !== task.taskId || snapshot.baseCommit !== task.baseCommit
+        || snapshot.headCommit !== task.resultCommit || !snapshot.branch
+        || canonicalPath(snapshot.repositoryRoot ?? "") !== canonicalPath(projectRoot)) continue;
+    const readReceipt = () => query(store => store.integrateReceiptForRelease({
+      taskId: task.taskId, workspaceId, projectRoot, branch: snapshot.branch,
+      resultCommit: task.resultCommit, operationId: test.operationId,
+    }));
+    const receipt = readReceipt();
+    if (receipt?.devCommit !== test.devCommit || receipt.baseCommit !== task.baseCommit
+        || String(await integrateGit(["show", "-s", "--format=%P%n%T", test.devCommit])).replace(/\r\n/gu, "\n")
+          !== `${record.before} ${task.resultCommit}\n${record.targetTree}`) continue;
+    const binding = { operationId: test.operationId, receiptHash: receipt.recordHash,
+      journalHash: createHash("sha256").update(bytes).digest("hex") };
+    if (expected && Object.keys(binding).some(key => binding[key] !== expected[key])) return null;
+    return { binding, verify: async () => {
+      const current = await readFile(file);
+      if (!current.equals(bytes) || readReceipt()?.recordHash !== binding.receiptHash) {
+        throw failure("Original Integrate agreed main evidence changed");
+      }
+    } };
+  }
+  return null;
+}
+
 export async function assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority = null,
   testRepositoryRoot = null, onVerified = null }) {
   const evidence = onVerified ? [] : null;

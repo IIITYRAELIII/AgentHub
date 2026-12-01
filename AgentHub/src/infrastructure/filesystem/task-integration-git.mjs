@@ -29,7 +29,7 @@ import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../
 import { measureTaskOperation, recordTaskOperationTiming, taskOperationGitCommandClass } from "../process/task-operation-timing.mjs";
 import { publicationStateFile, publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
 import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
-  assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
+  assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, readReviewedIntegrateMain, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -282,13 +282,13 @@ async function changedReleasePaths(git, before, after) {
   return String(output).split("\0").filter(Boolean);
 }
 
-function releaseContentWitness(git, head, manifest, readEvidence) {
+function releaseContentWitness(git, head, manifest, readEvidence, readMigrationRef) {
   if (!/^[a-f0-9]{40}$/u.test(head ?? "")) throw new Error("Prepared PreRelease proof has no exact head");
   const tasks = normalizedFrozenTasks(manifest.tasks);
   let verified;
   return { head, tasks, baseCommit: manifest.baseCommit, verify: () => verified ??= (async () => {
     const tree = await git(["rev-parse", `${head}^{tree}`]);
-    await assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence });
+    await assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence, readMigrationRef });
   })() };
 }
 
@@ -299,14 +299,15 @@ async function readSharedReleaseEvidence(root, hash) {
   return JSON.parse(bytes);
 }
 
-async function assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence }) {
+async function assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence,
+  readMigrationRef = ref => git(["rev-parse", "--verify", ref]) }) {
   if (manifest.worktreeMigration) {
     const pin = manifest.worktreeMigration;
-    if (pin.head !== head || pin.tree !== tree || await git(["rev-parse", pin.retainedRef]) !== head) {
+    if (pin.head !== head || pin.tree !== tree || await readMigrationRef(pin.retainedRef) !== head) {
       throw new Error("Migrated PreRelease pin changed");
     }
     const { worktreeMigration, ...prepared } = manifest;
-    const prior = releaseContentWitness(git, pin.preparedHead, prepared, readEvidence);
+    const prior = releaseContentWitness(git, pin.preparedHead, prepared, readEvidence, readMigrationRef);
     return assertRetainedReleaseResults(git, tasks, head, tree, prior);
   }
   const append = manifest.commonGitAppend ?? manifest.awaitAppend;
@@ -331,7 +332,7 @@ async function assertSharedPreparedResults({ git, manifest, tasks, head, tree, r
   await assertNativeMergedResults({ git, baseCommit: append.before, tasks: selected,
     merges: manifest.merges, head, tree, identity: { policy: NATIVE_RELEASE_POLICY, commonGitAppend: append } });
   const prior = append.previousManifestHash
-    ? releaseContentWitness(git, append.previousHead, await readEvidence(append.previousManifestHash), readEvidence)
+    ? releaseContentWitness(git, append.previousHead, await readEvidence(append.previousManifestHash), readEvidence, readMigrationRef)
     : null;
   return assertRetainedReleaseResults(git, tasks.filter(task => task.taskId !== append.taskId), head, tree, prior);
 }
@@ -1361,6 +1362,9 @@ export class TaskIntegrationGitService {
       }
       const verify = async verificationRepository => {
       const git = (args, options = {}) => runGit(args, { ...options, cwd: verificationRepository });
+      // The isolated object closure contains exact candidate inputs, but not
+      // the Integrate merge descendant or the retained migration ref.
+      const sourceGit = args => runGit(["--no-replace-objects", "--no-lazy-fetch", ...args], { cwd: source.releaseRoot });
       const derived = this.#derivedLocalSourceProof({ projectRoot, provenance: baseProvenance, planRevision, tasks });
       if (derived) await this.assertDerivedInstalledSourceCurrent({ projectRoot, provenance: baseProvenance, planRevision, tasks });
       const historyAuthority = await this.#nativeHistoryAuthority({ projectRoot, provenance: manifest.baseProvenance,
@@ -1368,8 +1372,20 @@ export class TaskIntegrationGitService {
       if (manifest.worktreeMigration || manifest.commonGitAppend) {
         const reviewedMain = await this.#reviewedAppendMain(projectRoot, layout, workspaceId,
           manifest.baseProvenance?.publishedBaseCommit);
-        const laterClaims = reviewedMain && reviewedMain !== source.baseCommit
-          ? tasks.filter(task => task.baseCommit === reviewedMain) : [];
+        const laterClaims = [], recheckIntegrates = [];
+        if (reviewedMain && reviewedMain !== source.baseCommit) {
+          for (const task of tasks) {
+            const expected = task.taskId === manifest.commonGitAppend?.taskId
+              ? manifest.commonGitAppend.reviewedIntegrate : null;
+            const proof = await readReviewedIntegrateMain({ git, integrateGit: sourceGit, task, projectRoot, dataDir: this.#publicationDataDir,
+              workspaceId, reviewedMain, compositionBase: source.baseCommit, prefixHead: source.preReleaseHead, expected });
+            if (expected && !proof) throw stale("Original Integrate agreed main evidence changed");
+            if (proof) recheckIntegrates.push(proof.verify);
+            if (proof || task.baseCommit === reviewedMain) laterClaims.push(task);
+          }
+        } else if (manifest.commonGitAppend?.reviewedIntegrate) {
+          throw stale("Prepared PreRelease reviewed main changed");
+        }
         const earlierClaims = await Promise.all(tasks.filter(task => !laterClaims.includes(task)).map(async task =>
           ({ ...task, baseCommit: await historicalSelectedBase(git, source.baseCommit, task) })));
         await assertNativeTaskHistories({ git, baseCommit: source.baseCommit, tasks: earlierClaims,
@@ -1378,7 +1394,13 @@ export class TaskIntegrationGitService {
           tasks: laterClaims, historyAuthority: { agreedMainMetadataBase: reviewedMain, adoptions: [] },
           testRepositoryRoot: projectRoot });
         await assertSharedPreparedResults({ git, manifest, tasks, head: source.preReleaseHead, tree: source.tree,
-          readEvidence: hash => readSharedReleaseEvidence(path.dirname(source.manifestFile), hash) });
+          readEvidence: hash => readSharedReleaseEvidence(path.dirname(source.manifestFile), hash),
+          readMigrationRef: ref => sourceGit(["rev-parse", "--verify", ref]) });
+        if (recheckIntegrates.length && await this.#reviewedAppendMain(projectRoot, await this.#layout(projectRoot),
+          workspaceId, manifest.baseProvenance?.publishedBaseCommit) !== reviewedMain) {
+          throw stale("Prepared PreRelease reviewed main changed");
+        }
+        for (const recheck of recheckIntegrates) await recheck();
       } else await assertNativePreparedComposition({ git, baseCommit: source.baseCommit, tasks,
         historyAuthority, testRepositoryRoot: projectRoot,
         merges: manifest.merges, head: source.preReleaseHead, tree: source.tree,
@@ -2234,8 +2256,23 @@ export class TaskIntegrationGitService {
       const needsReviewedMain = prefix?.reviewedMain && incoming.baseCommit !== baseCommit
         && await gitMaybe(["--no-replace-objects", "merge-base", "--is-ancestor", incoming.baseCommit, baseCommit],
           { cwd: initial.root }) === null;
-      const reviewedHistoryBase = preparedPromotion?.journal.commonGitAppend?.reviewedHistoryBase
-        ?? (needsReviewedMain ? incoming.baseCommit : null);
+      const priorAppend = preparedPromotion?.journal.commonGitAppend;
+      const approvedMigrationMain = prefix?.reviewedMain?.agreedMainCommit;
+      const legacyReviewMain = priorAppend?.reviewedIntegrate ? priorAppend.reviewedHistoryBase
+        : !needsReviewedMain && approvedMigrationMain && incoming.baseCommit !== approvedMigrationMain
+          && incomingPaths.some(file => /(?:^|\/)(?:package(?:-lock)?\.json)$/iu.test(file)) ? approvedMigrationMain : null;
+      const scopedTask = priorAppend?.reviewedIntegrate
+        ? tasks.find(task => task.taskId === priorAppend.taskId) : incoming;
+      const reviewedIntegrate = legacyReviewMain && await readReviewedIntegrateMain({
+        git: historyGit, task: scopedTask, projectRoot: initial.root, dataDir: this.#publicationDataDir, workspaceId,
+        reviewedMain: legacyReviewMain, compositionBase: baseCommit, prefixHead: priorAppend?.before ?? prefix.head,
+        expected: priorAppend?.reviewedIntegrate,
+      });
+      if (priorAppend?.reviewedIntegrate && !reviewedIntegrate) {
+        throw interruptedAwaitRefusal("original Integrate agreed main evidence changed");
+      }
+      const reviewedHistoryBase = priorAppend?.reviewedHistoryBase
+        ?? (reviewedIntegrate ? legacyReviewMain : needsReviewedMain ? incoming.baseCommit : null);
       const verifyReviewedHistoryBase = async () => {
         if (reviewedHistoryBase && await this.#reviewedAppendMain(initial.root, await this.#layout(initial.root),
           workspaceId, provenance?.publishedBaseCommit) !== reviewedHistoryBase) {
@@ -2246,7 +2283,7 @@ export class TaskIntegrationGitService {
       await verifyReviewedHistoryBase();
       const needsHistoryAuthority = !prefix || incomingPaths.some(file => file !== "CHANGELOG.md"
         && /(?:^|\/)(?:CHANGELOG\.md|package(?:-lock)?\.json)$/iu.test(file));
-      const historyTasks = prefix ? [historyIncoming] : reviewedHistoryBase
+      const historyTasks = reviewedIntegrate ? [scopedTask] : prefix ? [historyIncoming] : reviewedHistoryBase
         ? tasks.filter(task => task.taskId === appendTaskId) : tasks;
       const historyRequest = { projectRoot: initial.root, provenance, planRevision: revision, tasks: historyTasks };
       const historyAuthority = reviewedHistoryBase ? { agreedMainMetadataBase: reviewedHistoryBase, adoptions: [] }
@@ -2284,6 +2321,7 @@ export class TaskIntegrationGitService {
         previousManifestHash: checkpoint.manifestHash, previousHead: checkpoint.preReleaseHead,
         contentReplayBase: baseCommit,
         ...(reviewedHistoryBase ? { reviewedHistoryBase } : {}),
+        ...(reviewedIntegrate ? { reviewedIntegrate: reviewedIntegrate.binding } : {}),
       } : null);
       const readEvidence = hash => readSharedReleaseEvidence(clone.evidenceRoot, hash);
       const prior = commonGitAppend ? releaseContentWitness(historyGit, commonGitAppend.previousHead,
@@ -2647,6 +2685,7 @@ export class TaskIntegrationGitService {
         }
         await validatePreparationMain();
         await verifyReviewedHistoryBase();
+        await reviewedIntegrate?.verify();
         if (reviewedAwaitContinuation) {
           await promotionLease.assertOwned();
           await assertPreparationProcessOwned();
