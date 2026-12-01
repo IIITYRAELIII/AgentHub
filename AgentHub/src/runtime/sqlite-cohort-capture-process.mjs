@@ -37,7 +37,7 @@ function captureError(code, message) { return Object.assign(new Error(message), 
 // Only metadata and the process handle live here. All source DB connections,
 // retained read transactions, backup and large-file hashing belong to the child.
 export async function captureSqliteCohortInProcess({ sourceDataDirectory, outputDirectory,
-  deadlineMs = 120_000, terminationTimeoutMs = 5_000, attempts = 3, signal, onProgress,
+  deadlineMs = 120_000, terminationTimeoutMs = 5_000, attempts = 3, signal, onProgress, includeQueueFiles = false,
 } = {}, { spawnImpl = spawn, workerEntry = workerFile } = {}) {
   boundedInteger(deadlineMs, "capture deadline", 600_000);
   boundedInteger(terminationTimeoutMs, "termination deadline", 30_000);
@@ -107,7 +107,7 @@ export async function captureSqliteCohortInProcess({ sourceDataDirectory, output
       // Persist the owned PID before the worker may open production read pins.
       await save();
       if (finished || killRequested) return;
-      child.send({ type: "capture", options: { sourceDataDirectory: source, outputDirectory: workerOutput, attempts } }, (error) => {
+      child.send({ type: "capture", options: { sourceDataDirectory: source, outputDirectory: workerOutput, attempts, includeQueueFiles } }, (error) => {
         if (error) stop(captureError("CAPTURE_IPC_FAILED", error.message));
       });
     })().catch((error) => stop(captureError("CAPTURE_IPC_FAILED", error.message))));

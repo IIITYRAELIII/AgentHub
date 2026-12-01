@@ -21,6 +21,7 @@ export function serveCaptureWorker(capture = captureSqliteCohort) {
         sourceDataDirectory: message.options.sourceDataDirectory,
         outputDirectory: message.options.outputDirectory,
         attempts: message.options.attempts,
+        includeQueueFiles: message.options.includeQueueFiles === true,
         onProgress: (progress) => send({ type: "progress", progress }),
       });
       await send({ type: "result", result });
