@@ -1544,8 +1544,10 @@ export class MiniAppServer {
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
       const preview = url.searchParams.get("preview") === "image";
-      const webviewPreview = preview && authorization.source === "local-vscode-webview";
-      if (authorization.source !== "local-mini-app" && !webviewPreview) {
+      const authorizedPreview = preview && (
+        authorization.source === "local-vscode-webview" || authorization.source === "trusted-device"
+      );
+      if (authorization.source !== "local-mini-app" && !authorizedPreview) {
         json(response, 403, { error: "Локальные файлы Workspace доступны только локальному Agent Hub." }, method);
         return;
       }
@@ -1560,6 +1562,7 @@ export class MiniAppServer {
         // Image documents can also be navigated to directly. Keep the image
         // response sandboxed even when the source is an active SVG document.
         headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+        headers["Cross-Origin-Resource-Policy"] = "same-origin";
         const extension = path.extname(file.name).toLowerCase();
         const type = WORKSPACE_IMAGE_TYPES.get(extension) ?? STATIC_CONTENT_TYPES.get(extension) ?? file.type;
         if (!type.startsWith("image/")) {

@@ -6004,7 +6004,9 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
       await loadAttachmentImage({ url, name, workspaceImagePreview: true }, index, generation);
       return;
     }
-    if (!vscode && localWorkspaceFilesAvailable) {
+    if (!vscode) {
+      // The image request carries the same-origin HttpOnly session. The
+      // server decides whether it grants preview access on each request.
       agentHub.showAttachmentViewer({ dataUrl: url, name, generation, index });
       return;
     }
