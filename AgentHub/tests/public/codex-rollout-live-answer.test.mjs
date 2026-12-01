@@ -346,7 +346,7 @@ test("linked commentary can be quoted again and its exact source reopened after 
 
 
 
-test("a stage-only live card keeps the theme surface before an exchange", { timeout: 25_000 }, async () => {
+test("the live card keeps its theme and shows a single current action at the bottom", { timeout: 30_000 }, async () => {
   const registry = loadThemeRegistry(process.env.AGENT_HUB_TEST_WEB_APP_ROOT
     ?? path.resolve(import.meta.dirname, "../../assets/web-app"));
   const value = snapshot();
@@ -384,6 +384,41 @@ test("a stage-only live card keeps the theme surface before an exchange", { time
         assert.deepEqual(errors, []);
         if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
           path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `stage-only-${id}.png`),
+        });
+        const working = structuredClone(value);
+        working.version = "running-tool";
+        Object.assign(working.tasks[0].run, {
+          stage: "Проверяю текущий файл",
+          response: "Текст ответа",
+          responsePhase: "final_answer",
+          activityGroups: [{ id: "commentary", reasoning: "Видимый комментарий", activities: [
+            { id: "past", label: "Завершённый инструмент", detail: "previous_tool", status: "completed" },
+            { id: "current", label: "Выполняется инструмент", detail: "current_tool", status: "running" },
+          ] }],
+        });
+        await applyFixtureSnapshot(page, working);
+        await card.getByText("Видимый комментарий", { exact: true }).waitFor();
+        await card.getByText("Текст ответа", { exact: true }).waitFor();
+        const action = card.locator("[data-live-stage-detail]:visible");
+        assert.equal(await action.count(), 1);
+        assert.equal(await action.textContent(), "Проверяю текущий файл");
+        assert.equal(await action.evaluate(node => node === node.parentElement.lastElementChild), true);
+        assert.equal(await card.locator(".activity-item, summary").count(), 0);
+        assert.equal(await action.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
+        const next = structuredClone(working);
+        next.version = "next-tool";
+        next.tasks[0].run.stage = "";
+        next.tasks[0].run.activityGroups[0].activities[1].status = "completed";
+        next.tasks[0].run.activityGroups[0].activities.push({
+          id: "next", label: "Выполняется инструмент", detail: "next_tool\nВнутренний вывод", status: "running",
+        });
+        await applyFixtureSnapshot(page, next);
+        await card.getByText("Выполняется инструмент · next_tool", { exact: true }).waitFor();
+        assert.equal(await action.count(), 1);
+        assert.equal(await card.locator(".activity-item, summary").count(), 0);
+        assert.deepEqual(errors, []);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `current-action-${id}.png`),
         });
       } finally { await page.close(); }
     }
@@ -426,7 +461,7 @@ test("late visible native reasoning stays before the tools and clarification tha
     const live = page.locator("[data-chat-live] [data-turn-history]");
     await live.getByText(summary.reasoning, { exact: true }).waitFor();
     await live.getByText(steer.text, { exact: true }).waitFor();
-    assert.deepEqual(await readOrder(live), expected);
+    assert.deepEqual(await readOrder(live), [summary.reasoning, steer.text]);
     await page.close();
     const cold = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const retainedErrors = await openFixture(cold, { fixtureHistory: {
@@ -583,7 +618,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       "commentary:phase-comment", "commentary:phase-browser-control",
       "partial_answer:phase-part-one", "partial_answer:phase-part-two",
     ]);
-    await assertToolOrder(exchange);
+    assert.equal(await exchange.locator(".activity-item").count(), 0);
     await assertRightAlignedFollowups(exchange);
 
     await applyFixtureSnapshot(page, await project(final, "phase-final"));
@@ -592,6 +627,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     assert.equal(streaming.backgroundImage, waiting.backgroundImage);
     assert.equal(streaming.backgroundColor, waiting.backgroundColor);
     assert.equal(await exchange.getByText(shared, { exact: true }).count(), 3);
+    assert.equal(await exchange.locator(".activity-item").count(), 0);
     assert.equal(await card.locator("summary").count(), 0);
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
     assert.deepEqual(errors, []);

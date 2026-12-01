@@ -4,8 +4,10 @@ Status: Accepted
 Contracts: UI-001, TURN-001
 
 Keep the initial user message in the conversation. Show visible progress,
-reasoning, intermediate replies, tool steps and user follow-ups in the main
-card as they arrive. When the turn ends, render its timeline under one
+reasoning, intermediate replies and user follow-ups in the main card as they
+arrive. Show the current action on one line at the bottom so tool calls do
+not push that exchange out of view. When the turn ends, render the full
+timeline, including tool steps, under one
 "Выполненные действия" disclosure above the final message in the same card.
 Retained interrupted turns keep a reopenable timeline and their actual
 terminal state. The body and its citations retain separate message ownership.
