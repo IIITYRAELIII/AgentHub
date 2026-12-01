@@ -158,6 +158,46 @@ for (const binaryOnly of [false, true]) test(`PreRelease preserves ${binaryOnly 
   assert.equal(retry.preReleaseHead, candidate.preReleaseHead);
 });
 
+test("PreRelease accepts an exact source-only Claim through its isolated Git transport", async (context) => {
+  const setup = await fixture(context);
+  const notes = "Agreed release notes\n";
+  await writeFile(path.join(setup.primary, "CHANGELOG.md"), notes);
+  const baseCommit = await commit(setup.primary, "Add release notes");
+  await git(setup.primary, "push", "origin", "main");
+  const taskId = "59300000-0000-4000-8000-000000000001";
+  const workspace = await new TaskGitWorkspaceService({ dataDir: setup.dataDir }).prepare({
+    projectRoot: setup.primary, taskId, taskNumber: "HUB-593",
+  });
+  assert.equal(workspace.baseCommit, baseCommit);
+  const anchorTree = await git(setup.primary, "rev-parse", workspace.headCommit + "^{tree}");
+  const oldAnchor = String((await execFileAsync("git", ["-c", "commit.gpgSign=false", "commit-tree", anchorTree,
+    "-p", baseCommit, "-m", "Agent Hub source tree without release metadata"], { cwd: setup.primary, windowsHide: true,
+    env: { ...process.env, GIT_AUTHOR_NAME: "Agent Hub", GIT_COMMITTER_NAME: "Agent Hub",
+      GIT_AUTHOR_EMAIL: "agent-hub@local.invalid", GIT_COMMITTER_EMAIL: "agent-hub@local.invalid",
+      GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" },
+  })).stdout).trim();
+  assert.equal(workspace.headCommit, oldAnchor);
+  assert.equal(await git(setup.primary, "ls-tree", oldAnchor, "--", "CHANGELOG.md"), "");
+  const manifestPath = "AgentHub/package.json";
+  const lockPath = "AgentHub/package-lock.json";
+  const sourceManifest = JSON.parse(await readFile(path.join(workspace.projectRoot, manifestPath), "utf8"));
+  assert.equal(Object.hasOwn(sourceManifest, "version"), false);
+  const scripts = { smoke: "node smoke.mjs" };
+  await writeFile(path.join(workspace.projectRoot, manifestPath), JSON.stringify({ ...sourceManifest, scripts }, null, 2) + "\n");
+  const resultCommit = await commit(workspace.projectRoot, "Source-only change");
+  const request = { planRevision: "source-only-claim", projectRoot: setup.primary,
+    frozenTasks: [{ taskId, taskRevision: 3, baseCommit, resultCommit }] };
+  const candidate = await setup.service.prepareCandidate(request);
+  assert.equal(await git(candidate.releaseRoot, "show", "-s", "--format=%P", candidate.preReleaseHead), baseCommit + " " + resultCommit);
+  assert.equal(await git(candidate.releaseRoot, "show", candidate.preReleaseHead + ":CHANGELOG.md"), notes.trim());
+  assert.equal(await git(candidate.releaseRoot, "rev-parse", candidate.preReleaseHead + ":" + lockPath),
+    await git(setup.primary, "rev-parse", baseCommit + ":" + lockPath));
+  assert.deepEqual(JSON.parse(await git(candidate.releaseRoot, "show", candidate.preReleaseHead + ":" + manifestPath)),
+    { ...sourceManifest, version: "2026.8.23", scripts });
+  assert.equal((await setup.service.prepareCandidate(request)).preReleaseHead, candidate.preReleaseHead);
+  assert.equal(await git(workspace.projectRoot, "rev-parse", "HEAD"), resultCommit);
+});
+
 test("candidate requires the exact agreed local main and refuses a stale base after main advances", async (context) => {
   const setup = await fixture(context);
   const service = new TaskIntegrationGitService({ dataDir: setup.dataDir });

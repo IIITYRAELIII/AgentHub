@@ -647,6 +647,7 @@
         "task-operation-reconcile.mjs",
         "docs/decisions/ADR-0105-bound-absorbed-own-admission.md",
         "src/infrastructure/filesystem/native-release-merge.mjs",
+        "src/infrastructure/filesystem/task-source-projection.mjs",
         "src/infrastructure/filesystem/native-merge-reuse.mjs",
         "tests/infrastructure/filesystem/native-merge-reuse.test.mjs",
         "tests/infrastructure/filesystem/native-merge-reuse-authority.test.mjs",

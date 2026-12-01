@@ -3,6 +3,7 @@ import { access, lstat, mkdir, readFile } from "node:fs/promises";
 import { createSelectedGitBundle, hasExactGitCommitObjects } from "./selected-git-bundle.mjs";
 import { createHash } from "node:crypto";
 import { sourceBlobs } from "./local-source-baseline.mjs";
+import { materializeTaskSourceTree, taskSourceMergeInput, taskSourceProjection } from "./task-source-projection.mjs";
 import { canonicalPath } from "./config.mjs";
 import { TaskBoardStore } from "../persistence/task-board-store.mjs";
 import { selectedCompositionFields, normalizedSelectedAbsorption, selectedAbsorptionHandoff, nativeAbsorptionInputs }
@@ -301,7 +302,9 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
       ":(glob)**/package.json", ":(glob)**/package-lock.json",
     ], { rawOutput: true })).split("\0").filter(Boolean);
     const notes = changedMetadata.filter(file => file !== ROOT_CHANGELOG && matchesMetadata(file, ["CHANGELOG.md"]));
-    const packages = changedMetadata.filter(file => matchesMetadata(file, ["package.json", "package-lock.json"]));
+    const projected = await taskSourceProjection(git, task);
+    const packages = changedMetadata.filter(file => matchesMetadata(file, ["package.json", "package-lock.json"])
+      && !(projected && ["AgentHub/package.json", "AgentHub/package-lock.json"].includes(file)));
     const legacyBases = notes.length || packages.length
       ? await legacyPublishedMetadataBases({ git, task, taskBase, baseCommit, authority: historyAuthority, contains, evidence })
       : [];
@@ -821,6 +824,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     }
   }
   for (const [index, task] of tasks.entries()) {
+    const projection = await taskSourceProjection(git, task);
     let replayBase = publishedBase || task.baseCommit || baseCommit;
     // Descendants of the same published tree can have inherited content even
     // after the publication advances on a separate branch. Use the common
@@ -835,9 +839,11 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       }
     }
     const replayBefore = virtualReplay ? baseCommit : head;
+    const replayInput = await taskSourceMergeInput(git, replayBefore, task.resultCommit, projection,
+      virtualReplay ? null : replayBase);
     const replay = String(await git(["merge-tree", "--write-tree", "--name-only", "-z",
       ...(virtualReplay ? [] : [`--merge-base=${replayBase}`]),
-      replayBefore, task.resultCommit], { acceptableExitCodes: [1] })).split("\0");
+      replayBefore, replayInput], { acceptableExitCodes: [1] })).split("\0");
     const replayTree = replay.shift();
     if (!/^[a-f0-9]{40}$/u.test(replayTree)) throw failure("Selected Task content replay is unavailable");
     // An exact complete tree proves the whole replay directly. The automatic
@@ -850,7 +856,8 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     const verified = resolutions.find(item => item.commit === merges[index]?.commit
       && item.binding.parents[0] === prefix && item.binding.parents[1] === task.resultCommit);
     const actualTree = !merged ? null : verified?.binding.automaticTree
-      ?? (String(await git(["merge-tree", "--write-tree", "--name-only", "-z", prefix, task.resultCommit],
+      ?? (String(await git(["merge-tree", "--write-tree", "--name-only", "-z", prefix,
+        await taskSourceMergeInput(git, prefix, task.resultCommit, projection)],
         { acceptableExitCodes: [1] })).split("\0"))[0];
     const actual = actualTree === null ? new Map() : await inventory(actualTree);
     const source = inherited.size
@@ -877,7 +884,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
         resolvedPaths.add(file);
         continue;
       }
-      if ((!conflicts.has(file) || await changesCleanConflictContext(git, replayTree, head, file, replayBefore, task.resultCommit))
+      if ((!conflicts.has(file) || await changesCleanConflictContext(git, replayTree, head, file, replayBefore, replayInput))
           && !await repeatsRetainedContent(git, head, replayTree, file)) missing.push(file);
     }
     if (missing.length) throw failure(`Selected Task ${task.taskId} changes are missing from the candidate`,
@@ -889,7 +896,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
 // Recompute Git evidence on every reopen. Historical reviewedResolution is only
 // an old spelling of this immutable Git binding; its message/receipt is ignored.
 async function verifyMergeStep(git, before, result, target, {
-  storedBinding = null, ownedResolution = false, baseCommit = null, keepChangelog = false,
+  storedBinding = null, ownedResolution = false, baseCommit = null, keepChangelog = false, projection = null,
 } = {}) {
   if (await maybe(git, ["merge-base", "--is-ancestor", result, before]) !== null) {
     if (target !== before) throw failure("Contained native result changed the prefix");
@@ -902,7 +909,8 @@ async function verifyMergeStep(git, before, result, target, {
     throw failure("Task merge changed the destination CHANGELOG", "RELEASE_SELECTED_CONTENT_MISSING",
       { candidateCommit: target, missingPaths: [ROOT_CHANGELOG] });
   }
-  const output = String(await git(["merge-tree", "--write-tree", "--name-only", "-z", before, result],
+  const mergeInput = await taskSourceMergeInput(git, before, result, projection);
+  const output = String(await git(["merge-tree", "--write-tree", "--name-only", "-z", before, mergeInput],
     { acceptableExitCodes: [1] })).split("\0");
   const automaticTree = output.shift();
   if (!/^[a-f0-9]{40}$/u.test(automaticTree)) throw failure("Native automatic tree unavailable");
@@ -910,6 +918,9 @@ async function verifyMergeStep(git, before, result, target, {
   for (const file of output) { if (!file) break; conflicts.add(file); }
   if (keepChangelog) conflicts.delete(ROOT_CHANGELOG);
   const tree = String(await git(["rev-parse", `${target}^{tree}`]));
+  if (projection && await materializeTaskSourceTree(git, target, before) !== tree) {
+    throw failure("Native merge changed the destination release metadata", "RELEASE_SELECTED_CONTENT_MISSING");
+  }
   const extraPaths = [];
   let diff = Buffer.alloc(0);
   if (automaticTree !== tree) {
@@ -919,7 +930,7 @@ async function verifyMergeStep(git, before, result, target, {
       if (keepChangelog && file === ROOT_CHANGELOG) continue;
       if (automatic.get(file) === resolved.get(file)) continue;
       if (!conflicts.has(file)
-          || await changesCleanConflictContext(git, automaticTree, target, file, before, result)) extraPaths.push(file);
+          || await changesCleanConflictContext(git, automaticTree, target, file, before, mergeInput)) extraPaths.push(file);
     }
     diff = await git(["diff", "--binary", "--full-index", "--no-renames", automaticTree, tree], { rawOutput: true });
   }
@@ -936,7 +947,7 @@ async function verifyMergeStep(git, before, result, target, {
   const conflictPaths = [];
   for (const file of conflicts) {
     if (extraPaths.includes(file) && (ownedResolution || storedBinding)
-        && !await retainsConflictCleanContext(git, automaticTree, target, file, before, result, baseCommit)) {
+        && !await retainsConflictCleanContext(git, automaticTree, target, file, before, mergeInput, baseCommit)) {
       throw failure("Owned conflict resolution discards selected clean context", "RELEASE_SELECTED_CONTENT_MISSING",
         { candidateCommit: target, missingPaths: [file] });
     }
@@ -966,7 +977,7 @@ export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, h
     }
     const resolution = await verifyMergeStep(git, prefix, step.resultCommit, step.commit,
       { storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding, baseCommit,
-        keepChangelog: ownsTaskMerge(identity) && step.keptChangelog === true });
+        keepChangelog: ownsTaskMerge(identity) && step.keptChangelog === true, projection: await taskSourceProjection(git, task) });
     if (resolution) resolutions.push(resolution);
     prefix = step.commit;
   }
@@ -994,13 +1005,15 @@ async function mergeNativeGitObjects(git, before, task) {
   if (contained) {
     tree = String(await git(["rev-parse", before + "^{tree}"]));
   } else {
+    const projection = await taskSourceProjection(git, task);
+    const mergeInput = await taskSourceMergeInput(git, before, result, projection);
     const [automaticTree, conflictingPath, separator] = String(await git(
-      ["merge-tree", "--write-tree", "--name-only", "-z", before, result],
+      ["merge-tree", "--write-tree", "--name-only", "-z", before, mergeInput],
       { acceptableExitCodes: [1] },
     )).split("\0");
     if (!/^[a-f0-9]{40}$/u.test(automaticTree)) throw failure("Native automatic tree unavailable");
     if (conflictingPath || separator || await rootChangelogChanged(git, before, automaticTree)) return null;
-    tree = automaticTree;
+    tree = projection ? await materializeTaskSourceTree(git, automaticTree, before) : automaticTree;
     head = String(await git([...nativeCommitConfig, "-c", "commit.gpgSign=false",
       "commit-tree", tree, "-p", before, "-p", result, "-m", "Merge commit '" + result + "' into HEAD"]));
   }
@@ -1042,13 +1055,18 @@ export async function prepareNativeGitObjects({ git: invokeGit, baseCommit, task
   return { head, tree, merges };
 }
 
-async function pendingMergeConflict(git, result, { keepChangelog = false, mergeError = null } = {}) {
+async function pendingMergeConflict(git, result, { keepChangelog = false, mergeError = null, mergeInput = result } = {}) {
   const mergeHead = await maybe(git, ["rev-parse", "--verify", "MERGE_HEAD"]);
   if (!mergeHead) {
     if (mergeError) throw mergeError;
     return null;
   }
-  if (mergeHead !== result) throw failure("Interrupted native merge side changed");
+  if (mergeHead !== result) {
+    if (mergeHead !== mergeInput) throw failure("Interrupted native merge side changed");
+    // Stage against the common owner's metadata, but expose the actual Task
+    // result as the second parent of the conflict and its resolution.
+    await git(["update-ref", "--no-deref", "MERGE_HEAD", result, mergeHead]);
+  }
   let ignoredConflict = false;
   if (keepChangelog) {
     const changes = String(await git(["diff", "--cached", "--name-only", "--no-renames", "-z", "--", ROOT_CHANGELOG]));
@@ -1061,7 +1079,7 @@ async function pendingMergeConflict(git, result, { keepChangelog = false, mergeE
   const paths = [...new Set(stages.filter(([, entry]) => !entry.endsWith(" 0")).map(([file]) => file))];
   if (paths.length) return { paths, stages, automatic: stages.filter(([, entry]) => entry.endsWith(" 0")) };
   if (mergeError && !ignoredConflict) throw mergeError;
-  if (!keepChangelog) throw failure("Interrupted native merge lacks conflict stages");
+  if (!keepChangelog && mergeInput === result) throw failure("Interrupted native merge lacks conflict stages");
   await git([...nativeCommitConfig, "commit", "--no-edit"]);
   return null;
 }
@@ -1161,8 +1179,16 @@ export async function mergeSelectedResults({
   }
   const git = (args, options) => gitAt(repository, args, options);
   const keepChangelog = state.keepTaskChangelog === true && ownsTaskMerge(identity);
-  const verifyStep = (before, result, target, options = {}) => verifyMergeStep(git, before, result, target,
-    { baseCommit, keepChangelog, ...options });
+  const projections = new Map();
+  const projectionFor = result => {
+    if (!projections.has(result)) {
+      const task = tasks.find(candidate => candidate.resultCommit === result);
+      projections.set(result, ownsTaskMerge(identity) && task ? taskSourceProjection(git, task) : null);
+    }
+    return projections.get(result);
+  };
+  const verifyStep = async (before, result, target, options = {}) => verifyMergeStep(git, before, result, target,
+    { baseCommit, keepChangelog, projection: await projectionFor(result), ...options });
   // Proof is input to this existing journal, never to its immutable business
   // identity. Reopen must carry and reauthenticate it even when no new argument
   // is supplied. A caller cannot erase a stored review by omitting the field.
@@ -1294,10 +1320,11 @@ export async function mergeSelectedResults({
   if (prefix !== state.head) throw failure("Native merge journal prefix changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
   while (state.next < tasks.length) {
     const task = tasks[state.next];
+    const mergeInput = await taskSourceMergeInput(git, state.head, task.resultCommit, await projectionFor(task.resultCommit));
     if (state.merging && !state.conflict) {
       let head = String(await git(["rev-parse", "HEAD^{commit}"]));
       if (head === state.head) {
-        state.conflict = await pendingMergeConflict(git, task.resultCommit, { keepChangelog });
+        state.conflict = await pendingMergeConflict(git, task.resultCommit, { keepChangelog, mergeInput });
         if (state.conflict) await writeJson(stateFile, state);
         else head = String(await git(["rev-parse", "HEAD^{commit}"]));
       }
@@ -1394,15 +1421,16 @@ export async function mergeSelectedResults({
     state.merging = true;
     await writeJson(stateFile, state);
     const conflict = await measureTaskOperation("native:merge", async () => {
-      const stopBeforeCommit = keepChangelog && await rootChangelogChanged(git, state.head, task.resultCommit);
+      const stopBeforeCommit = mergeInput !== task.resultCommit
+        || keepChangelog && await rootChangelogChanged(git, state.head, task.resultCommit);
       try {
         await git([...nativeCommitConfig, "merge", "--no-ff", "--no-edit", "--no-overwrite-ignore",
-          ...(stopBeforeCommit ? ["--no-commit"] : []), task.resultCommit]);
+          ...(stopBeforeCommit ? ["--no-commit"] : []), mergeInput]);
       } catch (error) {
         if (error.processTreeStopped === false) throw error;
-        return pendingMergeConflict(git, task.resultCommit, { keepChangelog, mergeError: error });
+        return pendingMergeConflict(git, task.resultCommit, { keepChangelog, mergeError: error, mergeInput });
       }
-      return stopBeforeCommit ? pendingMergeConflict(git, task.resultCommit, { keepChangelog }) : null;
+      return stopBeforeCommit ? pendingMergeConflict(git, task.resultCommit, { keepChangelog, mergeInput }) : null;
     });
     if (conflict) {
       state.conflict = conflict;
