@@ -432,6 +432,10 @@ async function activateCommonPreRelease(f, requestId) {
 
 test("cold PreRelease validation and original Accept use the exact reviewed Integrate", async t => {
   const f = await fixture(t, { maintenance: true });
+  await writeFile(path.join(f.primary, "CHANGELOG.md"), "Initial release notes\n");
+  await commit(f.primary, "Add release-owned notes to the published fixture");
+  await git(f.primary, "push", "origin", "main");
+  f.publication.repositories[0].revision = await git(f.primary, "rev-parse", "HEAD");
   const dataDir = path.join(f.root, "data");
   const environment = { ...process.env, LOCALAPPDATA: path.join(f.root, "local-app-data") };
   await reviewedPublicationState.writePublicationState(f.publication, reviewedPublicationState.publicationStateFile(environment));
