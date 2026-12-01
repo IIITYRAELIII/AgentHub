@@ -3986,7 +3986,7 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
         && !(retained && displayedFinalAcknowledgement({
         messages: displayedHistory(id), final: priority, selectedTaskId: id, taskId: id,
       }))) return loadPriorityTurn(identity, priority);
-      if (saved && !saved.pinned && !displayedHistory(id).some(message => message.id === saved.anchor.id)) {
+      if (saved?.anchor.id && !saved.pinned && !displayedHistory(id).some(message => message.id === saved.anchor.id)) {
         const fallback = unreadAnswerQueue(task)?.[0];
         if (!Number.isSafeInteger(saved.historyOrder)) {
           if (saved.turnId) {

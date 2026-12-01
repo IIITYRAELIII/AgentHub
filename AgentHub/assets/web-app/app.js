@@ -5883,7 +5883,8 @@ function selectTaskFromUi(id, {
   const selectionStarted = performance.now();
   const target = state.tasks.find(task => task.id === id);
   const saved = savedChatPosition(target);
-  const hasSavedMessage = saved?.pinned || (saved && state.messages.get(id)?.some(message => message.id === saved.anchor.id));
+  const hasSavedMessage = saved?.pinned || (saved && (!saved.anchor.id
+    || state.messages.get(id)?.some(message => message.id === saved.anchor.id)));
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
     emit("task:select", { id, selectionStarted });
@@ -6213,15 +6214,19 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   // нижний якорь рисуем уже после layout, поэтому открытый чат не остаётся выше.
   renderStreamChatDeck();
 
+  let restoredScroll = null;
   if (taskChanged) {
     activeChatId = task.id;
     activeChatHistoryBinding = historyBinding;
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
     const savedScroll = state.messageScrollStates.get(task.id);
-    const restoredScroll = savedScroll?.binding === historyBinding ? savedScroll : null;
+    restoredScroll = savedScroll?.binding === historyBinding ? savedScroll : null;
     renderMessages({ forceBottom: !restoredScroll, restoredScroll });
   }
   renderLive();
+  // Both streams share the viewport. The restored offset can be clamped
+  // until the destination's live turn has replaced the outgoing one.
+  if (restoredScroll && !restoredScroll.pinned) restoreRetainedChatScroll(restoredScroll);
   renderApprovals();
   renderQueue();
   renderComposerQuickMessages();
@@ -6771,20 +6776,24 @@ function savedChatPosition(task) {
 function rememberChatPosition() {
   if (!activeChatId || !state.messages.has(activeChatId) || chatScroll.clientHeight <= 0
     || chatLog.dataset.messageOwnerKey !== activeChatId) return;
-  const anchor = captureChatAnchor();
-  if (!anchor.id) return;
+  const pinned = scrollContainerIsNearBottom(chatScroll);
+  const anchor = captureChatAnchor({ includeLive: true });
+  if (!anchor.id && anchor.liveOffset == null) return;
   const message = state.messages.get(activeChatId).find(item => item.id === anchor.id);
   state.messageScrollStates.set(activeChatId, {
     binding: activeChatHistoryBinding, anchor,
-    historyOrder: message?.historyOrder, turnId: message?.turnId, pinned: scrollContainerIsNearBottom(chatScroll),
+    historyOrder: message?.historyOrder, turnId: message?.turnId, pinned,
   });
 }
 
-function captureChatAnchor() {
+function captureChatAnchor({ includeLive = false } = {}) {
   const viewportTop = chatScroll.getBoundingClientRect().top;
-  const message = [...chatLog.querySelectorAll("[data-message-id]")].find(
-    (node) => node.getBoundingClientRect().bottom >= viewportTop,
-  );
+  const messages = [...chatLog.querySelectorAll("[data-message-id]")];
+  const firstVisible = messages.find(node => node.getBoundingClientRect().bottom >= viewportTop);
+  // The live turn follows the history. Its preceding message still locates
+  // the reader after a prepend, even when that message is above the viewport.
+  const readingLive = includeLive && !firstVisible && !chatLive.hidden;
+  const message = firstVisible ?? (readingLive ? messages.at(-1) : null);
   return {
     // Keep an absolute fallback too.  A history page may legitimately contain
     // only hidden/system items, in which case its former visual anchor is not
@@ -6792,6 +6801,10 @@ function captureChatAnchor() {
     // the reader to the beginning of the chat.
     scrollTop: chatScroll.scrollTop,
     scrollHeight: chatScroll.scrollHeight,
+    ...(readingLive ? {
+      liveOffset: chatLive.getBoundingClientRect().top - viewportTop,
+      liveTurnId: state.live.get(activeChatId)?.turnId,
+    } : {}),
     ...(message ? {
       id: message.dataset.messageId,
       offset: message.getBoundingClientRect().top - viewportTop,
@@ -6840,7 +6853,11 @@ function restoreRetainedChatScroll(snapshot) {
     const anchor = snapshot.anchor;
     const message = [...chatLog.querySelectorAll("[data-message-id]")]
       .find((node) => node.dataset.messageId === anchor?.id);
-    if (message) {
+    if (anchor?.liveOffset != null && !chatLive.hidden
+      && anchor.liveTurnId === state.live.get(activeChatId)?.turnId) {
+      chatScroll.scrollTop += chatLive.getBoundingClientRect().top
+        - chatScroll.getBoundingClientRect().top - anchor.liveOffset;
+    } else if (message) {
       chatScroll.scrollTop += message.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.offset;
     } else {

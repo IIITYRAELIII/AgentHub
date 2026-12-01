@@ -28,6 +28,50 @@ async function drainFixtureReads(page){
 const A=process.env.AGENT_HUB_UI_EVIDENCE_DIR || await mkdtemp(path.join(os.tmpdir(),'hub-retained-anchor-'));
 after(async()=>{if(!process.env.AGENT_HUB_UI_EVIDENCE_DIR) await rm(A,{recursive:true,force:true});});
 const assetOverrides=process.env.AGENT_HUB_TEST_OVERRIDE_WEB_APP_ROOT ? Object.fromEntries(await Promise.all(['app.js','hub-client.js'].map(async n=>[n,await readFile(path.join(process.env.AGENT_HUB_TEST_OVERRIDE_WEB_APP_ROOT,n))]))) : {};
+
+test('return from another stream restores the latest position inside a long live turn', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1060, height: 850 } });
+    await openFixture(page, { surface: 'web', fixtureSnapshot: snapshot(), fixtureHistory: history('a'), assetOverrides });
+    await page.getByText('Answer a/3', { exact: false }).first().waitFor();
+    const results = await page.evaluate(async () => {
+      const app = window.AgentHub;
+      const scroll = document.querySelector('[data-chat-scroll]');
+      const live = document.querySelector('[data-chat-live]');
+      const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const move = top => {
+        scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: top - scroll.scrollTop, bubbles: true }));
+        scroll.scrollTop = top;
+      };
+      app.setMessages('stream-b', [{ id: 'b', role: 'user', text: 'Short stream' }]);
+      app.setLive('stream-a', { provider: 'codex', threadId: 'thread-a', turnId: 'live-a',
+        text: Array.from({ length: 90 }, (_, i) => 'Live paragraph ' + i).join('\n\n') });
+      await settle();
+      move(400);
+      app.selectTask('stream-b');
+      app.selectTask('stream-a');
+      await settle();
+      const result = [];
+      for (const distance of [0, 330, 0]) {
+        move(scroll.scrollHeight - scroll.clientHeight - distance);
+        const offset = live.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        if (offset >= 0) throw new Error('test must leave the entire history above the viewport');
+        app.selectTask('stream-b');
+        app.selectTask('stream-a');
+        const measure = () => scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight;
+        const immediate = measure();
+        await settle();
+        result.push({ distance, immediate, settled: measure() });
+      }
+      return result;
+    });
+    for (const { distance, immediate, settled } of results) {
+      assert.ok(Math.abs(immediate - distance) <= 2 && Math.abs(settled - distance) <= 2,
+        JSON.stringify({ distance, immediate, settled }));
+    }
+  } finally { await browser.close(); }
+});
 const history=(suffix,count=4)=>({streamId:'stream-'+suffix,provider:'codex',threadId:'thread-'+suffix,start:0,end:count,total:count,messageTotal:count*2,nextBefore:null,version:suffix+'-'+count,items:Array.from({length:count},(_,i)=>({id:'turn-'+suffix+'-'+i,completed:true,terminalRevision:1,messages:[{role:'user',itemId:'u-'+suffix+'-'+i,text:'Question '+suffix+'/'+i},{role:'agent',itemId:'f-'+suffix+'-'+i,phase:'final',text:'Answer '+suffix+'/'+i+'\n\n'+'Retained existing visible paragraph. '.repeat(120)}]}))});
 test('return preserves the same visible text when a retained inactive page receives a new final', {timeout:30000},async()=>{
  const browser=await launchBrowser();
