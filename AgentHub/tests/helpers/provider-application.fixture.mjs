@@ -3,21 +3,21 @@ import path from "node:path";
 import os from "node:os";
 import { importCompositionWithPorts } from "./composition-ports.fixture.mjs";
 
-export async function providerApplicationFixture(t) {
+export async function providerApplicationFixture(t, { taskRuns, api = {}, late = {} } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub345-provider-phase-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const inputs = {};
   const events = [];
   const runs = [];
   const deferred = [];
-  const runRegistry = { values: () => [...runs], forTask: () => runs[0] ?? null, get size() { return runs.length; } };
+  const runRegistry = taskRuns ?? { values: () => [...runs], forTask: () => runs[0] ?? null, get size() { return runs.length; } };
   const deferredRegistry = { diagnostics: () => [...deferred], get size() { return deferred.length; } };
   const context = { provider: "codex", tokens: 23 };
   const returns = {
     createProviderProcessComposition: { resolveClaudeInvocation: () => ({ command: "fixture-claude" }) },
     createRunAccountingComposition: {},
     createRuntimeDataComposition: { taskRuns: runRegistry, deferredInputs: deferredRegistry,
-      streamMaintenance: { begin() {}, end() {} }, lastSeenTaskTurnIds: new Map() },
+      streamMaintenance: { begin() {}, end() {}, entry: () => null, isActive: () => false }, lastSeenTaskTurnIds: new Map() },
     createStorageRetentionComposition: {},
     createCodexObservabilityComposition: { usageTracker: {
       latestExactContext: () => context, waitForContextUpdate() {},
@@ -62,8 +62,8 @@ export async function providerApplicationFixture(t) {
       workLogUsageRemoteConfigStore: { load() {} }, workspaceCatalogStore: {},
       hubMcpService: { setActiveRuns: (read) => { mcp.activeRuns = read; }, setDeferredInputs: (read) => { mcp.deferredInputs = read; } },
     }, taskServices: {},
-    api: { saveState: async () => events.push(["save"]), launchTurn() {}, startCodexAppServer() {}, initializeCodex() {} },
-    late: {}, ports: { providerStartup: { bind: (value) => value } },
+    api: { saveState: async () => events.push(["save"]), launchTurn() {}, startCodexAppServer() {}, initializeCodex() {}, ...api },
+    late, ports: { providerStartup: { bind: (value) => value } },
   });
   return { result, inputs, mcp, runs, deferred, events, state, runRegistry, deferredRegistry };
 }

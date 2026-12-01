@@ -279,15 +279,19 @@ export async function createProviderApplicationComposition({
     },
     afterCompletion: async (run) => {
       const maintenance = streamContextMaintenance.maintainAfterTurn(run);
-      if (run.provider === "codex" && run.executionOwner === TASK_EXECUTION_OWNERS.HUB
-        && providerRunTerminalIdentity(run)) {
+      const terminalIdentity = providerRunTerminalIdentity(run);
+      if (run.provider === "codex" && run.executionOwner === TASK_EXECUTION_OWNERS.HUB && terminalIdentity) {
         const transport = late.codexTransport();
         const generation = transport.generation;
-        const { threadId, turnId, clientUserMessageId } = run;
+        const { threadId, turnId } = terminalIdentity;
+        const { clientUserMessageId } = run;
         const canUnsubscribe = () => transport.running && transport.generation === generation
           && !hostState.stopping && !hostState.restartRequest
           && !streamContextMaintenance.isActive(run)
-          && !taskRunIsActive(runtimeData.taskRuns.forTask(run))
+          && !runtimeData.taskRuns.values().some((active) => (
+            taskRunIsActive(active) && String(active.provider ?? "").trim().toLowerCase() === terminalIdentity.provider
+            && String(active.threadId ?? "").trim() === threadId
+          ))
           && !late.runCoordinator().hasPendingAdmission((target) => (
             target.provider === "codex" && target.threadId === threadId
           ));
