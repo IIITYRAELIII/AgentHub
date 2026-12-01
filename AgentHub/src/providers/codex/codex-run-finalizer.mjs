@@ -130,7 +130,7 @@ export class CodexRunFinalizer {
     const responseAttachments = await measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
-        foreground: true, onRolloutTiming,
+        foreground: true, onRolloutTiming, imageGenerationCount: tracker.imageGenerationCount,
       }),
     );
     run.responseAttachments = responseAttachments;

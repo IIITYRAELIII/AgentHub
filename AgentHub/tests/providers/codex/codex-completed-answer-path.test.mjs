@@ -6,17 +6,25 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { CodexCompletionService } from "../../../src/providers/provider-completion-services.mjs";
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
+import { createStoppedTurnRolloutReader } from "../../../src/providers/codex/codex-stopped-turn-rollout.mjs";
+import { createCodexTerminalAttachmentResolver } from "../../../src/providers/codex/codex-terminal-attachments.mjs";
 import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { CodexRunFinalizer } from "../../../src/providers/codex/codex-run-finalizer.mjs";
 import { CodexTaskSnapshotService } from "../../../src/providers/codex/codex-task-snapshot-service.mjs";
-import { readCodexCompletedTurnAnswer } from "../../../src/providers/codex/codex-rollout-activity.mjs";
+import { readCodexCompletedTurnAnswer, readCodexTerminalAttachmentActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 
 const threadId = "thread-exact";
 const turnId = "turn-exact";
 const record = (type, payload) => JSON.stringify({ type, payload }) + "\n";
 
-test("exact completed rollout final reaches durable managed terminal without a full metadata scan", async () => {
+test("exact completed rollout final reaches durable managed terminal without a full metadata scan",
+  () => assertQueueRelease("completed"));
+test("interrupted turn persists its partial answer and releases once while background scans are blocked",
+  () => assertQueueRelease("interrupted"));
+
+async function assertQueueRelease(status) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "codex-completed-answer-"));
   const rolloutPath = path.join(directory, "rollout.jsonl");
   const fullAnswer = "Передал S2 на ревью; затем полный результат и вывод.";
@@ -29,7 +37,10 @@ test("exact completed rollout final reaches durable managed terminal without a f
       record("event_msg", { type: "item_completed", turn_id: turnId, item: {
         type: "AgentMessage", phase: "final_answer", content: [{ type: "text", text: "Передал S2 на рев" }],
       } }),
-      record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: fullAnswer }),
+      ...(status === "interrupted" ? [
+        record("event_msg", { type: "agent_message", turn_id: turnId, message: fullAnswer }),
+        record("event_msg", { type: "turn_aborted", turn_id: turnId }),
+      ] : [record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: fullAnswer })]),
       record("event_msg", { type: "task_complete", turn_id: "later-turn", last_agent_message: "Later" }),
     ].join(""), "utf8");
 
@@ -44,10 +55,17 @@ test("exact completed rollout final reaches durable managed terminal without a f
     const run = {
       id: "run-exact", provider: "codex", streamId: "stream-exact", threadId, turnId,
       status: "running", responseText: "Передал S2 на рев", projectRoot: directory,
+      clientUserMessageId: "command-exact", rolloutPath,
       startedAt: "2026-09-29T07:00:00.000Z", userMessages: [], promptPreview: "Prompt",
       rolloutChangeTrackingKnown: true, telegramDeliveryRequested: false,
     };
+    const spans = [];
+    const commandTrace = new CommandTraceService({
+      store: { appendBestEffort: (span) => spans.push(span) },
+    });
+    const readStoppedTurnRollout = createStoppedTurnRolloutReader(commandTrace);
     const snapshot = new CodexTaskSnapshotService({
+      readStoppedTurnRollout,
       knownRolloutPath: async () => rolloutPath,
       readCompletedTurnAnswer: readCodexCompletedTurnAnswer,
       readRolloutActivity: async () => {
@@ -64,6 +82,7 @@ test("exact completed rollout final reaches durable managed terminal without a f
       delay: async () => {}, reindexRun: () => {}, logger: { warn: (message) => events.push(message) },
     });
     const finalizer = new CodexRunFinalizer({
+      commandTrace,
       turnStarts: new Map(),
       notifications: {
         get: () => null,
@@ -86,7 +105,10 @@ test("exact completed rollout final reaches durable managed terminal without a f
       },
       markRunCompleted: async (value) => { value.status = "completed"; events.push("completed"); },
       completeRun: async () => { events.push("released"); },
-      resolveTerminalAttachments: async () => [],
+      resolveTerminalAttachments: status === "completed" ? async () => [] : createCodexTerminalAttachmentResolver({
+        readTerminalRolloutActivity: readCodexTerminalAttachmentActivity, readRolloutActivity: () => fullScanGate,
+        wait: () => { throw new Error("unexpected attachment retry"); },
+      }),
       formatUsage: () => "", logger: { error: (message) => events.push(message) },
     });
     const completion = new CodexCompletionService({
@@ -101,7 +123,7 @@ test("exact completed rollout final reaches durable managed terminal without a f
       temporaryFiles: new Map(), speechButtons: new Map(),
     });
     const delivery = completion.completeManaged(run, { eventTurn: {
-      id: turnId, status: "completed",
+      id: turnId, status,
       items: [{ type: "agentMessage", phase: "final_answer", text: "Передал S2 на рев" }],
     } });
     const timeout = new AbortController();
@@ -117,6 +139,18 @@ test("exact completed rollout final reaches durable managed terminal without a f
     }
     const persisted = await terminal.get({ provider: "codex", threadId, turnId });
     assert.equal(persisted.finalAnswer, fullAnswer);
+    if (status === "interrupted") {
+      assert.equal(persisted.status, "aborted");
+      const reads = ["codex-stop-answer-read", "codex-terminal-attachment-rollout"];
+      const finished = spans.filter((span) => span.outcome === "succeeded" && reads.includes(span.stage));
+      assert.deepEqual(finished.map((span) => span.stage), reads);
+      for (const span of finished) {
+        assert.equal(span.commandId, run.clientUserMessageId);
+        assert.equal(span.metadata.turnId, turnId);
+        assert.ok(span.metadata.readMs >= 0);
+        assert.ok(span.metadata.queueWaitMs >= 0);
+      }
+    }
     assert.equal(persisted.payload.completion.finalAnswer, fullAnswer);
     assert.equal(run.status, "completed");
     assert.equal(run.responseText, fullAnswer);
@@ -129,7 +163,7 @@ test("exact completed rollout final reaches durable managed terminal without a f
     releaseOutbox?.();
     await rm(directory, { recursive: true, force: true });
   }
-});
+}
 
 test("bounded final reader fails closed for a different source or incomplete record", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "codex-completed-answer-"));
