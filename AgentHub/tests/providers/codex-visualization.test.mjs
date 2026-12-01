@@ -74,6 +74,55 @@ test("same Codex final can open its scoped HTML after a fresh read", async (t) =
   assert.equal(await read(marker), null);
 });
 
+test("a retained visualization seeks the recent turn and reuses only an unchanged offset", async (t) => {
+  const { directory, attachmentDirectory, ownDirectory } = await fixture(t);
+  const rollout = path.join(directory, "recent.jsonl");
+  const file = path.join(ownDirectory, "recent.html");
+  const marker = markerFor(file);
+  const opts = { attachmentDirectory, threadId, turnId, itemId: turnId + ":rollout-agent:final",
+    markerHash: createHash("sha256").update(marker).digest("hex") };
+  const entry = payload => JSON.stringify({ type: "event_msg", payload, timestamp: at });
+  const start = entry({ type: "task_started", turn_id: turnId });
+  const completion = entry({ type: "task_complete", turn_id: turnId, last_agent_message: marker });
+  const session = JSON.stringify({ type: "session_meta", payload: { id: threadId } });
+  const unrelated = entry({ type: "tool_event", turn_id: "older-turn", value: "x".repeat(256 * 1024) });
+  const prefix = [session, ...Array(64).fill(unrelated)];
+  await writeFile(file, html);
+  await writeFile(rollout, [...prefix, start, completion, ""].join("\n"));
+  const samples = [];
+  const read = () => readCodexVisualizationInWorker(rollout, opts, timing => samples.push(timing));
+  assert.equal(await read(), html);
+  assert.equal(await read(), html);
+  assert.equal(samples[0].offsetSource, "tail");
+  assert.ok(samples[0].scanBytes < 12 * 1024 * 1024);
+  assert.equal(samples[1].offsetSource, "verified");
+  assert.equal(samples[1].seekBytes, 0);
+  await writeFile(rollout, [...prefix, start, completion.replace("task_complete", "turn_aborted "), ""].join("\n"));
+  assert.equal(await read(), null, "same-size rewrite never reuses prior terminal authority");
+  assert.notEqual(samples[2].offsetSource, "verified");
+});
+
+test("a repeated start cannot substitute the newer terminal for an older exact turn", async (t) => {
+  const { directory, attachmentDirectory, ownDirectory } = await fixture(t);
+  const rollout = path.join(directory, "duplicate.jsonl");
+  const file = path.join(ownDirectory, "duplicate.html");
+  const marker = markerFor(file);
+  const row = payload => JSON.stringify({ type: "event_msg", payload, timestamp: at });
+  const start = row({ type: "task_started", turn_id: turnId });
+  await writeFile(file, html);
+  await writeFile(rollout, [
+    JSON.stringify({ type: "session_meta", payload: { id: threadId } }),
+    start, row({ type: "task_complete", turn_id: turnId, last_agent_message: "Original terminal" }),
+    start, row({ type: "task_complete", turn_id: turnId, last_agent_message: marker }), "",
+  ].join("\n"));
+  let sample;
+  assert.equal(await readCodexVisualizationInWorker(rollout, {
+    attachmentDirectory, threadId, turnId, itemId: turnId + ":rollout-agent:final",
+    markerHash: createHash("sha256").update(marker).digest("hex"),
+  }, timing => { sample = timing; }), null);
+  assert.equal(sample.offsetSource, "ordered");
+});
+
 test("direct legacy attachment needs exact creation and unchanged turn-local bytes", async (t) => {
   const { read, attachmentDirectory } = await fixture(t);
   const filename = path.join(attachmentDirectory, "legacy.html");

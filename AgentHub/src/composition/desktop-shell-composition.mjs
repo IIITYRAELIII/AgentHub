@@ -305,9 +305,9 @@ export function createDesktopShellComposition({
           return html;
         } finally {
           if (traceTiming) {
-            const { queueWaitMs, readMs, returnMs, scanBytes, decodedRecords } = workerSample ?? {};
+            const { queueWaitMs, readMs, returnMs, scanBytes, seekBytes, decodedRecords, offsetSource } = workerSample ?? {};
             traceTiming("visualization-rollout-worker", html ? "succeeded" : "failed",
-              performance.now() - submitted, { queueWaitMs, readMs, returnMs, scanBytes, decodedRecords });
+              performance.now() - submitted, { queueWaitMs, readMs, returnMs, scanBytes, seekBytes, decodedRecords, offsetSource });
           }
         }
       },

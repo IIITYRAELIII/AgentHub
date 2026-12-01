@@ -43,7 +43,7 @@ async function execute(message, scan) {
 
 async function respond(message) {
   const startedAt = performance.timeOrigin + performance.now();
-  const scan = message.operation === "visualization" ? { scanBytes: 0, decodedRecords: 0 } : undefined;
+  const scan = message.operation === "visualization" ? { scanBytes: 0, seekBytes: 0, decodedRecords: 0 } : undefined;
   const timing = () => {
     if (!Number.isFinite(message.sentAt)) return null;
     const finishedAt = performance.timeOrigin + performance.now();
