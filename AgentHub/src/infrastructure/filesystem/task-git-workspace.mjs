@@ -2115,6 +2115,54 @@ export class TaskGitWorkspaceService {
     return path.join(this.dataDir, "integration-blocks", `${taskRepositoryKey(repoRoot)}.json`);
   }
 
+  async recheckDevIndexBlock({ projectRoot, selection, operationId }) {
+    if (!/^[a-f0-9]{64}$/u.test(selection ?? "") || !/^[a-f0-9-]{36}$/u.test(operationId ?? "")) {
+      throw new TypeError("Exact dev index block selection is required");
+    }
+    const root = await repositoryRoot(projectRoot);
+    return this.#withDevLock(root, null, async lease => {
+      await this.#assertRepositoryProcessTreeClear(root);
+      const file = await this.#integrationBlockFile(root);
+      const readRecord = pathname => readFile(pathname).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      const retired = `${file}.retired-${operationId}`;
+      const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+      const bytes = await readRecord(file);
+      const previous = await readRecord(retired);
+      const reused = previous !== null && digest(previous) === selection;
+      if (previous && !reused) throw new Error("Dev index block original changed");
+      if (!reused && (!bytes || digest(bytes) !== selection)) return { state: "selection-changed" };
+      const record = JSON.parse(reused ? previous : bytes);
+      const key = taskRepositoryKey(root);
+      const dev = path.join(this.devWorktreesRoot, key);
+      if (record.reason !== "index.lock exists" || !samePath(record.repositoryRoot, root) || !samePath(record.devRoot, dev)
+        || !samePath(await realpath(dev), dev)
+        || !parseWorktrees(await runGit(["worktree", "list", "--porcelain"], { cwd: root }))
+          .some(item => samePath(item.path, dev) && item.branchRef === `refs/heads/${this.devBranch}`)) {
+        throw new Error("Dev integration block is not bound to the existing managed checkout");
+      }
+      const gitPath = name => runGit(["rev-parse", "--path-format=absolute", "--git-path", name], { cwd: dev });
+      for (const name of ["index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"]) {
+        const resource = await gitPath(name);
+        const present = await lstat(resource).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (present) return { state: "git-resource-still-held", resource, originalReleased: reused };
+      }
+      const dirty = await runGit(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], { cwd: dev });
+      if (dirty) return { state: "git-worktree-dirty", originalReleased: reused };
+      if (reused) return { state: "recorded-block-released", originalReleased: true, anotherBlock: bytes !== null };
+      await lease.assertOwned();
+      const current = await readRecord(file);
+      if (!current || !current.equals(bytes)) return { state: "selection-changed" };
+      await rename(file, retired);
+      return { state: "recorded-block-released", originalReleased: true, anotherBlock: false };
+    }, { timeoutMs: 0 });
+  }
+
   async #assertRecoverableDev(repoRoot, devRoot, { lease = null } = {}) {
     await requiredGuardLease(lease).assertOwned();
     const withdrawal = await readFile(this.#withdrawalFile(repoRoot), "utf8").then(JSON.parse, (error) => {
@@ -5395,6 +5443,36 @@ export class TaskGitWorkspaceService {
 
   #releaseWaitRef(taskId, repoRoot) {
     return `refs/agent-hub/task-release-waits/${normalizedTaskId(taskId)}/${taskRepositoryKey(repoRoot)}`;
+  }
+
+  async clearDependencyWaitOwned({ taskId, projectRoot, blocker, prior, persist, lease }) {
+    const root = await repositoryRoot(projectRoot);
+    return this.#withClearDevLock(root, lease, async owner => {
+      await owner.assertOwned();
+      if (await access(this.#withdrawalFile(root)).then(() => true, error => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      })) throw new Error("Task withdrawal must settle before cancelling its dependency wait");
+      const ref = this.#releaseWaitRef(taskId, root);
+      const readRef = () => gitMaybe(["rev-parse", "--verify", ref], { cwd: root });
+      const object = await readRef();
+      if (prior && (prior.ref !== ref || !samePath(prior.repositoryRoot, root) || (object && object !== prior.object))) {
+        throw new Error("Task dependency wait changed after admission");
+      }
+      if (object) {
+        const wait = JSON.parse(await runGit(["cat-file", "blob", object], { cwd: root }));
+        if (wait.version !== 1 || wait.taskId !== normalizedTaskId(taskId) || !samePath(wait.repositoryRoot, root)
+          || wait.blockedBy?.taskId !== blocker.taskId || wait.blockedBy?.resultCommit !== blocker.resultCommit) {
+          throw new Error("Task dependency wait does not match the selected prerequisite");
+        }
+      }
+      const intent = prior ?? { ref, object, repositoryRoot: root };
+      if (!prior) await persist(intent);
+      await owner.assertOwned();
+      if (object) await this.#runOwned(["update-ref", "-d", ref, object], { cwd: root, lease: owner });
+      if (await readRef()) throw new Error("Task dependency wait changed during cancellation");
+      return intent;
+    });
   }
 
   async pendingWithdrawal({ projectRoot, taskId, operationId } = {}) {

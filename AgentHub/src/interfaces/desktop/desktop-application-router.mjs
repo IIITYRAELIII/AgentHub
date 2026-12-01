@@ -91,6 +91,18 @@ export function createDesktopApplicationRouter({
       snapshot: handlers.snapshot,
       "refresh-model-catalog": handlers.refreshModelCatalog,
       "runtime-health": handlers.runtimeHealth,
+      "manual-lock-inventory": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Lock inventory requires authenticated Desktop IPC");
+        return handlers.manualLockInventory(params);
+      },
+      "manual-cancel-prepared-start": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Start cancellation requires authenticated Desktop IPC");
+        return handlers.cancelDesktopPreparedStart(params);
+      },
+      "manual-cancel-dependency-wait": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Dependency cancellation requires authenticated Desktop IPC");
+        return handlers.cancelDesktopDependencyWait(params);
+      },
       "installer-wait-cutover": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Installer wait requires authenticated Desktop IPC");
         return handlers.claimInstallerWaitCutover(params);

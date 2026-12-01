@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
-import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
+import { cancelInstallerWaitingAdmission, claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../../src/application/installer-cutover.mjs";
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 import { DatabaseSync } from "node:sqlite";
@@ -18,6 +18,36 @@ function coordinatorPorts() {
     beginRun: async () => { throw Error("Unexpected new run"); },
     rollbackAdmission: async () => {}, launchTurn: async () => { throw Error("Unexpected provider launch"); } };
 }
+
+test("manual installer wait cancellation fences the exact original before native stop", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-installer-cancel-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  await mkdir(dataDir);
+  const createStore = () => new MaintenanceOperationStore({ dataDir });
+  const store = createStore();
+  const create = operationId => store.create({
+    operationId, kind: "restart", streamId: "agent-hub-installer",
+    threadId: process.platform === "win32" ? root.toLowerCase() : root,
+    status: "running", phase: "installer-waiting",
+    metadata: { autonomousInstaller: { runtimeRoot: root, mode: "wait", waitAdmissionProtocol: 2 } },
+  });
+  const original = create("waiting-original");
+  const selection = { operationId: original.operationId, requestId: "manual-abort", revision: original.revision };
+  assert.equal((await cancelInstallerWaitingAdmission({ store, dataDir }, selection)).state, "wait-cancelled");
+  const reopened = createStore();
+  const repeated = await cancelInstallerWaitingAdmission({ store: reopened, dataDir }, selection);
+  assert.equal(repeated.state, "wait-cancelled");
+  assert.equal(repeated.revision, original.revision + 1);
+  assert.equal(installerCutoverOperation(reopened, dataDir), null);
+  const other = create("already-admitted");
+  store.transition(other.operationId, { phase: "installer-stopping" }, { expectedRevision: other.revision });
+  const refused = await cancelInstallerWaitingAdmission({ store: reopened, dataDir },
+    { ...selection, operationId: other.operationId, revision: other.revision + 1 });
+  assert.equal(refused.state, "selection-changed");
+  assert.equal(refused.phase, "installer-stopping");
+  assert.equal(installerCutoverOperation(reopened, dataDir).operationId, other.operationId);
+});
 
 test("installer original fences new inputs through the existing run owner while current completion remains available", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-cutover-"));

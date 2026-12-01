@@ -252,10 +252,22 @@ export async function createHubInfrastructure({
         localAccessSecret: localWebSecret,
         localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
         openLocalWindow: process.platform === "win32" ? async () => {
-          const child = spawn(runtimeLayout(runtimeCommandRoot).launcherFile, ["--local-window"],
+          const panelAvailable = async () => {
+            const response = await fetch("http://127.0.0.1:47831/", {
+              redirect: "error", signal: AbortSignal.timeout(500),
+            }).catch(() => null);
+            return response?.ok && (await response.text().catch(() => "")).includes('name="panel-token"');
+          };
+          if (await panelAvailable()) return;
+          const child = spawn(runtimeLayout(runtimeCommandRoot).launcherFile, ["--local-window-web"],
             { cwd: runtimeCommandRoot, windowsHide: true, stdio: "ignore" });
           await once(child, "spawn");
           child.unref();
+          for (let attempt = 0; attempt < 30; attempt += 1) {
+            if (await panelAvailable()) return;
+            await new Promise(resolve => setTimeout(resolve, 200));
+          }
+          throw new Error("The independent emergency panel did not start");
         } : null,
         assetBundleProvider: runtimeAssetBundleProvider(runtimeCommandRoot),
       });

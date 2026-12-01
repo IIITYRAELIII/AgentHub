@@ -30,6 +30,32 @@ function observesOpenWait(operation) {
   return operation?.phase === "installer-waiting" && binding?.mode === "wait" && binding.waitAdmissionProtocol === 2;
 }
 
+export function cancelInstallerWaitingAdmission({ store, dataDir }, { operationId, revision, requestId }) {
+  if (!operationId || !requestId || !Number.isSafeInteger(revision)) {
+    throw new TypeError("Exact waiting installer selection is required");
+  }
+  return store.runMaintenanceMutation(() => {
+    const operation = store.getReadonly(operationId);
+    if (!matchesInstaller(operation, installerScope(dataDir))) return { state: "selection-changed" };
+    const originalCancellation = operation.metadata.manualWaitCancellation;
+    if (originalCancellation?.requestId === requestId && originalCancellation.revision === revision) {
+      return { state: "wait-cancelled", operationId, revision: operation.revision };
+    }
+    if (operation.revision !== revision || operation.status !== "running" || !observesOpenWait(operation)) {
+      return { state: "selection-changed", operationId, revision: operation.revision, phase: operation.phase };
+    }
+    const result = store.transition(operationId, {
+      status: "failed", outcome: "wait-refused", phase: "installer-wait-refused",
+      metadata: {
+        autonomousWaitError: { code: "MANUAL_WAIT_CANCELLATION" },
+        manualWaitCancellation: { requestId, revision },
+      },
+    }, { expectedRevision: revision });
+    return { state: result.applied ? "wait-cancelled" : "selection-changed", operationId,
+      revision: result.operation?.revision ?? revision };
+  }, { requestId });
+}
+
 const STOPPING_PHASES = new Set(["installer-stopping", "installer-retiring", "installer-backed-up", "installer-applying"]);
 
 function preApplyWorker(operation) {

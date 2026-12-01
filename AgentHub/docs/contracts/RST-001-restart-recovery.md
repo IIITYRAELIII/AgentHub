@@ -5,18 +5,57 @@
 The Windows installation has an independent RuntimeHost entry for emergency
 control. The installed panel release remains pinned separately from the selected
 server release so a failed or older branch cannot remove access to the panel.
-The browser's Server tab may open that entry only from an authenticated local
-browser session. It has no web action that forces retirement or chooses a
-branch. A disconnected health endpoint does not establish process absence.
+The browser's Server tab opens the independent panel in a named browser tab.
+Starting its Windows owner from Hub requires an authenticated local session.
+The independent HTTP listener binds to loopback and accepts a command only
+with its same-origin panel token. A disconnected health endpoint does not
+establish process absence.
 
 Explicit emergency restart joins the exact installed Host Job and can end
-active turns immediately. The durable local original precedes retirement, has
+active turns immediately. Emergency Stop uses the same retirement proof and
+does not launch a replacement. The durable local original precedes retirement, has
 one native launch permit, and settles Ready only for the selected release and
-the newly launched Host/Node pair. Interrupted turns and durable commands keep
+the newly launched Host/Node pair. A different Ready settles a previous
+launch as superseded only after the old native cohort is proven gone. An
+explicit retry may retire a still-live exact previous launch and records its
+original outcome before admitting the next command. Interrupted turns and durable commands keep
 the existing recovery semantics. Ordinary restart keeps its drain policy.
 Branch preparation uses the selected connected Git reference and exact commit,
 a detached source checkout, and the pinned external builder. Preparation
-precedes retirement. Existing installation ownership publishes the candidate.
+precedes retirement. Manual PreRelease shows the existing managed branch and
+its exact commit even when the prepared checkpoint is missing or names another
+commit. The panel explains the difference and leaves the checkpoint intact.
+A local launch uses the selected ref and commit. The displayed checkpoint
+does not validate the candidate for publication. A selected branch is recorded in the
+verified runtime manifest closure and kept through normal restart.
+Existing installation ownership publishes the candidate.
+
+## Manual lock recovery (ADR-HUB-599)
+
+The local emergency panel reads lock evidence independently of the server.
+An unavailable Desktop IPC connection makes live state unknown. Durable task
+rows and on-disk lease observations remain available through their own readers.
+The panel uses its existing loopback Origin and session token, then uses
+authenticated Desktop IPC for actions that belong to a live Hub.
+
+Manual retirement of an interprocess lock requires the observed native file
+identities and exact owner. The interprocess owner admits retirement only
+after proving that owner dead, mismatched or already released. A replaced
+owner, an ambiguous record and a failed read keep their own dispositions.
+The local command receipt records the effect and returns a fresh read of
+the resource on repeat. Loss of the action reply never reruns a Task,
+Git operation, installer, or input.
+
+The local caller saves the exact manual stop result before acknowledging it
+to Desktop IPC. Retrying the same panel command after a lost reply reads that
+receipt. A cancelled context reservation cannot start compaction or rotation
+after a wait. The exact reservation enters starting before the provider call.
+
+An installer wait can be refused through its maintenance original while the
+verified v2 waiter is still in the open wait phase. The request binds the
+original and revision. Native-stop admission and wait cancellation contend
+on the same CAS. A committed stop permit is still governed by the installer
+and native retirement owners.
 
 ## Application and independent package boundary (ADR-HUB-463)
 

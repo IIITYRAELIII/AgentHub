@@ -3,6 +3,7 @@ import {
   access,
   chmod,
   cp,
+  lstat,
   mkdir,
   readFile,
   readdir,
@@ -92,15 +93,12 @@ export function stableRuntimeFiles(layout, releaseRoot) {
 
 async function installStableRuntimeFiles(layout, releaseRoot, {
   beforeCommit,
-  installLocalWindow = false,
+  obsoleteControl = null,
   commitFile = (source, target) => cp(source, target, { force: true }),
 } = {}) {
   const staging = path.join(layout.root, `.stable-runtime-${randomUUID()}`);
   const files = stableRuntimeFiles(layout, releaseRoot);
-  if (installLocalWindow) files.push({
-    source: path.join(releaseRoot, "AgentHub.RuntimeHost.exe"),
-    target: path.join(layout.root, "AgentHub.Control.exe"),
-  });
+  if (obsoleteControl) files.push(obsoleteControl);
   await mkdir(staging, { recursive: true });
   let settled = false;
   const rollback = async () => {
@@ -128,6 +126,7 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
   };
   try {
     for (const [index, file] of files.entries()) {
+      if (file.obsoleteHash) continue;
       file.staged = path.join(staging, `new-${index}`);
       file.backup = path.join(staging, `old-${index}`);
       file.existed = await exists(file.target);
@@ -140,6 +139,19 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
     await beforeCommit?.();
     try {
       for (const file of files) {
+        if (file.obsoleteHash) {
+          const current = await lstat(file.target).catch(error => {
+            if (error.code === "ENOENT") return null;
+            throw error;
+          });
+          if (current?.isFile() && await hashFile(file.target) === file.obsoleteHash) {
+            const displaced = path.join(layout.root, ".stable-runtime-replaced-" + randomUUID() + ".exe");
+            await rename(file.target, displaced);
+            file.displaced = displaced;
+            file.changed = true;
+          }
+          continue;
+        }
         if (!file.changed) continue;
         try {
           await commitFile(file.staged, file.target);
@@ -215,15 +227,25 @@ async function installPreparedRuntimeOwned({
   await verifyRuntimeManifest(releaseRoot, releaseId);
   const targetManifest = (await readRuntimeManifest(releaseRoot)).manifest;
   const currentPointer = await readRuntimePointer(runtimeRoot);
-  const installLocalWindow = process.platform === "win32" && !currentPointer.localWindowRelease
-    && targetManifest.files.some(file => file.path === "src/composition/local-window-control-stdio.mjs");
+  const webPanelPath = "src/composition/local-window-web/panel-server.mjs";
+  const priorPanel = process.platform === "win32" && currentPointer.localWindowRelease
+    ? await readRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, currentPointer.localWindowRelease))
+      .then(result => result.manifest, () => null)
+    : null;
+  const hasWebPanel = targetManifest.files.some(file => file.path === webPanelPath);
+  const pinLocalWindow = process.platform === "win32" && hasWebPanel && currentPointer.localWindowRelease !== releaseId
+    && (!priorPanel?.files.some(file => file.path === webPanelPath) || !releaseId.startsWith("local-branch-"));
+  const oldControlHash = hasWebPanel && priorPanel?.files.some(file => file.path === "src/composition/local-window-control-stdio.mjs")
+    ? priorPanel.files.find(file => file.path === "AgentHub.RuntimeHost.exe")?.sha256
+    : null;
+  const obsoleteControl = oldControlHash ? { target: path.join(layout.root, "AgentHub.Control.exe"), obsoleteHash: oldControlHash } : null;
   const priorPointerText = await readFile(layout.currentFile, "utf8").catch((error) => {
     if (error?.code === "ENOENT") return null;
     throw error;
   });
   const previousPointer = JSON.parse(priorPointerText ?? "{}");
   const supportsReferences = manifestSupportsTerminalPayloadReferences(targetManifest);
-  if (!installLocalWindow && currentPointer.current === releaseId
+  if (!pinLocalWindow && !obsoleteControl && currentPointer.current === releaseId
       && await guardTerminalPayloadRollbackPair(runtimeRoot, currentPointer, supportsReferences) === currentPointer
       && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
     return { layout, releaseId, releaseRoot, reused: true, stableUpdateDeferred: false, blockedStableTarget: null };
@@ -239,9 +261,9 @@ async function installPreparedRuntimeOwned({
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
       beforeCommit: beforeStableLauncherCommit,
       commitFile: commitStableFile,
-      installLocalWindow,
+      obsoleteControl,
     });
-    if (installLocalWindow) pointer.localWindowRelease = releaseId;
+    if (pinLocalWindow) pointer.localWindowRelease = releaseId;
     try {
       await beforePointerCommit?.({ layout, releaseId, releaseRoot, pointer });
       if (previousPointer.current !== releaseId && !supportsReferences) {
