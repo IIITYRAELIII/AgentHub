@@ -2339,7 +2339,7 @@ export class TaskIntegrationGitService {
               && stableManifest(retainedTasks) === stableManifest(prefix.tasks)) {
             return measureTaskOperation("native:await-retained-delta",
               () => assertRetainedReleasePathDelta({ git: historyGit, tasks: retainedTasks, head, tree,
-                contentBase: prior.baseCommit, paths: changed }));
+                contentBase: prior.baseCommit, paths: changed, prefix: { head: prefix.head, tree: prefix.tree } }));
           }
         }
         await assertRetainedReleaseResults(git, retainedTasks, head, tree, prior);

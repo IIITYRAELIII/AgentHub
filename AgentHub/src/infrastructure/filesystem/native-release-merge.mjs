@@ -946,6 +946,101 @@ async function retainedReplayDifferences(git, tree, replays, paths) {
   return changes;
 }
 
+// Keep line positions anchored to one old Git blob, even when the same
+// text occurs more than once. Zero-length ranges mark insertions only.
+async function retainedLineRanges(git, before, after) {
+  if (before === after) return [];
+  const patch = await git(["-c", "diff.algorithm=myers", "diff", "--no-ext-diff", "--no-textconv",
+    "--no-renames", "--no-color", "--no-indent-heuristic", "--unified=0", "--inter-hunk-context=0",
+    before, after], { rawOutput: true });
+  const ranges = [...String(patch).matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gmu)]
+    .map(([, oldStart, oldCount = "1", newStart, newCount = "1"]) => ({
+      oldStart: Number(oldStart) - Number(oldCount !== "0"), oldCount: Number(oldCount),
+      newStart: Number(newStart) - Number(newCount !== "0"), newCount: Number(newCount),
+    }));
+  return ranges.length && Buffer.from(String(patch)).equals(Buffer.from(patch)) ? ranges : null;
+}
+
+function unchangedLineAt(line, ranges) {
+  let shift = 0;
+  for (const { oldStart, oldCount, newStart, newCount } of ranges) {
+    if (line < oldStart) break;
+    if (line < oldStart + oldCount) return null;
+    shift = newStart + newCount - oldStart - oldCount;
+  }
+  return line + shift;
+}
+
+async function retainsConfirmedPrefixLines(git, { prefixBlob, candidateBlob, incomingBlobs }) {
+  const candidate = await retainedLineRanges(git, prefixBlob, candidateBlob);
+  if (!candidate) return false;
+  if (candidate.every(({ oldCount }) => oldCount === 0)) return true;
+  const incoming = [];
+  for (const blob of incomingBlobs) {
+    const ranges = await retainedLineRanges(git, prefixBlob, blob);
+    if (!ranges) return false;
+    incoming.push(ranges);
+  }
+  // The confirmed prefix includes earlier conflict resolutions. A line
+  // preserved by both choices of the incoming merge must survive here too.
+  for (const { oldStart, oldCount } of candidate) {
+    for (let line = oldStart; line < oldStart + oldCount; line++) {
+      if (incoming.every(side => unchangedLineAt(line, side) !== null)) return false;
+    }
+  }
+  return true;
+}
+
+// The confirmed prefix can already carry a resolution that retired an old
+// insertion. Replaying a historical Task can try to add it back. Transport
+// only that insertion debt from the exact prefix and check that the new
+// replay adds nothing beyond it. Any unproved difference remains missing.
+async function retainedLegacyInsertions(git, { prefixReplay, replay, missing }) {
+  if (prefixReplay.replayBase !== replay.replayBase || prefixReplay.replayInput !== replay.replayInput) return missing;
+  const paths = missing.filter(file => replay.conflicts.has(file) && !file.includes("\uFFFD"));
+  if (!paths.length) return missing;
+  const cleanSide = async ({ replayBase, replayBefore, replayInput }) => {
+    const tree = await maybe(git, ["merge-tree", "--write-tree", "--name-only", "-z", "-Xours",
+      `--merge-base=${replayBase}`, replayBefore, replayInput]);
+    const [oid, end, extra] = String(tree).split("\0");
+    return /^[a-f0-9]{40}$/u.test(oid) && end === "" && extra === undefined ? oid : null;
+  };
+  const oldReplay = await cleanSide(prefixReplay);
+  const newReplay = await cleanSide(replay);
+  if (!oldReplay || !newReplay) return missing;
+  const oldHead = prefixReplay.replayBefore;
+  const newHead = replay.replayBefore;
+  const [before, incoming, extra] = String(await git(["show", "-s", "--format=%P", newHead])).split(" ");
+  if (before !== oldHead || !/^[a-f0-9]{40}$/u.test(incoming ?? "") || extra !== undefined) return missing;
+  const incomingTrees = [];
+  for (const side of ["-Xours", "-Xtheirs"]) {
+    const result = await maybe(git, ["merge-tree", "--write-tree", "--name-only", "-z", side, before, incoming]);
+    if (!/^[a-f0-9]{40}\0$/u.test(result ?? "")) return missing;
+    incomingTrees.push(result.slice(0, 40));
+  }
+  const merge = (ours, base, theirs) => maybe(git, ["merge-file", "--object-id", ours, base, theirs]);
+  const additionsOnly = async (before, after) => before !== after && /^[1-9][0-9]*\t0\t/u.test(
+    String(await git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", before, after])));
+  const proven = new Set();
+  for (const file of paths) {
+    const entries = [];
+    for (const ref of [replay.replayBase, replay.replayInput, oldHead, newHead, oldReplay, newReplay, ...incomingTrees]) {
+      entries.push(await metadataEntry(git, ref, file));
+    }
+    if (entries.some(value => !/^100(?:644|755) [a-f0-9]{40}$/u.test(value ?? ""))
+        || !entries.every(value => value.slice(0, 6) === entries[0].slice(0, 6))) continue;
+    const [prefixBlob, candidateBlob, oldWanted, newWanted, ...incomingBlobs] = entries.slice(2).map(value => value.slice(7));
+    if (!await additionsOnly(prefixBlob, oldWanted) || !await additionsOnly(candidateBlob, newWanted)) continue;
+    const allowed = await merge(candidateBlob, prefixBlob, oldWanted);
+    if (!/^[a-f0-9]{40}$/u.test(allowed ?? "") || !await additionsOnly(candidateBlob, allowed)) continue;
+    if (await merge(newWanted, candidateBlob, allowed) === allowed
+        && await retainsConfirmedPrefixLines(git, { prefixBlob, candidateBlob, incomingBlobs })) {
+      proven.add(file);
+    }
+  }
+  return missing.filter(file => !proven.has(file));
+}
+
 async function* selectedContentReplays(git, tasks, prepareReplay, { batched, virtualReplay, tree, scopedPaths }) {
   // Bound the amount of prepared replay output held before checking its paths.
   const batchSize = batched ? 32 : 1;
@@ -975,7 +1070,7 @@ async function* selectedContentReplays(git, tasks, prepareReplay, { batched, vir
 // of requiring a message to authorize that same Git evidence.
 async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
   manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null,
-  contentPaths = null, retainedTasksContained = false }) {
+  contentPaths = null, retainedTasksContained = false, confirmedPrefix = null }) {
   const compatibility = await verifyManualCompatibility({ git, root, identity, head,
     proof: manualCompatibilityReview, verifyReview: verifyManualReview });
   const virtualReplay = await publishedVirtualReplay({ git, identity, baseCommit, tasks });
@@ -1032,7 +1127,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       if (target.get(file) === resolved.get(file)) resolvedPaths.add(file);
     }
   }
-  const prepareReplay = async task => {
+  const prepareReplay = async (task, replayBefore = virtualReplay ? baseCommit : head) => {
     const projection = await taskSourceProjection(git, task);
     let replayBase = publishedBase || agreedMainBase || task.baseCommit || baseCommit;
     // Descendants of the same published tree can have inherited content even
@@ -1043,13 +1138,12 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     if (historicalBase && !publishedBase && replayBase !== historicalBase) {
       replayBase = await historicalSelectedBase(git, historicalBase, { ...task, baseCommit: replayBase });
     }
-    const replayBefore = virtualReplay ? baseCommit : head;
     const replayInput = await taskSourceMergeInput(git, replayBefore, task.resultCommit, projection,
       virtualReplay ? null : replayBase);
     return { task, replayBase, replayBefore, replayInput, projection };
   };
   let index = -1;
-  for await (const { task, replayBefore, replayInput, projection, replayTree, conflicts, changedPaths } of
+  for await (const { task, replayBase, replayBefore, replayInput, projection, replayTree, conflicts, changedPaths } of
     selectedContentReplays(git, tasks, prepareReplay, { batched: retainedTasksContained, virtualReplay, tree, scopedPaths })) {
     index++;
     // An exact complete tree proves the whole replay directly. The automatic
@@ -1092,6 +1186,11 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       }
       if ((!conflicts.has(file) || await changesCleanConflictContext(git, replayTree, head, file, replayBefore, replayInput))
           && !await repeatsRetainedContent(git, head, replayTree, file)) missing.push(file);
+    }
+    if (missing.length && confirmedPrefix && missing.some(file => conflicts.has(file))) {
+      await confirmedPrefix.verify();
+      missing = await retainedLegacyInsertions(git, { prefixReplay: await prepareReplay(task, confirmedPrefix.head),
+        replay: { replayBase, replayBefore, replayInput, conflicts }, missing });
     }
     if (missing.length && retainedContent) missing = await retainedContent(task, missing);
     if (missing.length) throw failure(`Selected Task ${task.taskId} changes are missing from the candidate`,
@@ -1224,7 +1323,7 @@ export async function assertNativeMergedResults({ git, baseCommit, tasks, merges
 // For a confirmed prefix, unchanged tree entries retain their existing proof.
 // Replay with the same historical bases and conflict rules as full retention
 // verification. A whole-tree merge still accounts for renames and conflicts.
-export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, contentBase, paths }) {
+export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, contentBase, paths, prefix = null }) {
   const commits = [...new Set(tasks.map(task => task.resultCommit))];
   if (![head, tree, ...commits].every(value => /^[a-f0-9]{40}$/u.test(value))
       || String(await git(["rev-parse", `${head}^{tree}`])) !== tree) {
@@ -1237,6 +1336,20 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
       throw failure("Retained native result is outside the candidate history", "RELEASE_NATIVE_CHECKOUT_CHANGED");
     }
   }
+  if (prefix && ![prefix.head, prefix.tree].every(value => /^[a-f0-9]{40}$/u.test(value))) {
+    throw failure("Confirmed retained prefix is malformed");
+  }
+  if (prefix?.head === head) {
+    if (prefix.tree !== tree) throw failure("Confirmed retained prefix tree changed");
+    return;
+  }
+  let checkedPrefix;
+  const confirmedPrefix = prefix && { head: prefix.head, verify: () => checkedPrefix ??= (async () => {
+    if (String(await git(["rev-parse", `${prefix.head}^{tree}`])) !== prefix.tree) {
+      throw failure("Confirmed retained prefix tree changed");
+    }
+    await git(["merge-base", "--is-ancestor", prefix.head, head]);
+  })() };
   const provenAncestors = new Set();
   const proofGit = async (args, options) => {
     if (args[0] !== "merge-base" || args[1] !== "--is-ancestor") return git(args, options);
@@ -1249,7 +1362,7 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
   const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks, retainedContentBase: contentBase };
   const merges = tasks.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true }));
   await assertSelectedContent({ git: proofGit, baseCommit: head, tasks, head, tree, resolutions: [],
-    identity, merges, contentPaths: paths, retainedTasksContained: true });
+    identity, merges, contentPaths: paths, retainedTasksContained: true, confirmedPrefix });
 }
 
 const nativeCommitConfig = ["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",
