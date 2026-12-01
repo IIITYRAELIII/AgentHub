@@ -429,7 +429,8 @@ test("opening and reloading a Stream URL paints its local page before the ordere
     }
   });
 
-test("a cold Stream paints its page and opens a missing priority answer by exact revision",
+for (const prioritySource of ["initial snapshot", "selection response", "deferred snapshot"])
+  test(`a cold Stream paints its page and opens a missing priority answer from the ${prioritySource}`,
   { timeout: 15000 }, async () => {
     const browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -443,6 +444,9 @@ test("a cold Stream paints its page and opens a missing priority answer by exact
     const selected = structuredClone(initial);
     selected.version = "selected-priority-stream";
     for (const entry of selected.tasks) entry.selected = entry.streamId === task.streamId;
+    if (prioritySource !== "initial snapshot") {
+      Object.assign(task, { unread: false, priorityFinal: null, latestFinal: null });
+    }
     const history = {
       provider: task.provider, streamId: task.streamId, threadId: task.threadId,
       start: 0, end: 1, total: 1, version: "before-priority",
@@ -468,6 +472,10 @@ test("a cold Stream paints its page and opens a missing priority answer by exact
         const reply = result => route.fulfill({ json: { ok: true, result } });
         if (action === "select-task") {
           await releaseSelection.promise;
+          if (prioritySource === "deferred snapshot") {
+            await page.evaluate(value => { window.__agentHubFixture.snapshot = value; }, selected);
+            return reply({ snapshotDeferred: true });
+          }
           return reply(selected);
         }
         if (action === "task-history") {
