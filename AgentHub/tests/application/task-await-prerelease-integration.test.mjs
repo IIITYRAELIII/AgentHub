@@ -88,7 +88,7 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false } = {})
     assert.equal(result.task.workflowStatus, "testing");
     return task;
   }
-  return { root, primary, origin, databaseFile, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePlanner, releasePreflight, lifecycle, testedTask, workspace, publication };
+  return { root, primary, origin, databaseFile, catalogStore, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePlanner, releasePreflight, lifecycle, testedTask, workspace, publication };
 }
 
 // A successful Await already carries its prepared candidate: the accepted
@@ -101,6 +101,39 @@ async function acceptAndPrepare(fixture, task, operationId) {
   const prepared = await fixture.releasePreflight.prepareAwaitSet({ workspaceId: fixture.workspace.id });
   return { response, prepared, candidate: prepared.releaseCandidates[0] };
 }
+
+test("PreRelease maintenance CLI uses the selected Workspace directory outside the global project list", async t => {
+  const f = await fixture(t, { maintenance: true });
+  await writeFile(path.join(f.root, "config.json"), JSON.stringify({ projectRoot: f.root }));
+  const foreignWorkspace = await f.catalogStore.runMutation(() => f.catalogStore.createWorkspace({
+    name: "Other", settings: { workingDirectory: f.root, releaseWorkflowEnabled: true },
+  }));
+  const input = {
+    runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId: "workspace-project",
+  };
+  const runMaintenance = async (action, changes = {}) => {
+    const pending = exec(process.execPath, ["runtime-maintenance.mjs", action], {
+      cwd: new URL("../../", import.meta.url), windowsHide: true,
+    });
+    pending.child.stdin.end(JSON.stringify({ ...input, ...changes }));
+    return JSON.parse((await pending).stdout);
+  };
+  const migrate = "prerelease-worktree-migrate";
+  const buildPin = "prerelease-build-pin";
+  const preview = await runMaintenance(migrate);
+  assert.equal(preview.phase, "preview");
+  assert.equal(preview.plan.head, await git(f.primary, "rev-parse", "HEAD"));
+  const pin = { commit: preview.plan.head, tree: preview.plan.tree };
+  for (const [action, args] of [[migrate, { expectedDigest: preview.digest }], [buildPin, pin]]) {
+    await assert.rejects(runMaintenance(action, { ...args, projectRoot: f.root }), /release-enabled Workspace for this project/u);
+    await assert.rejects(runMaintenance(action, { ...args, workspaceId: foreignWorkspace.id }), /release-enabled Workspace for this project/u);
+  }
+  await assert.rejects(git(f.primary, "rev-parse", "--verify", "refs/heads/PreRelease"));
+  assert.equal((await runMaintenance(migrate, { expectedDigest: preview.digest })).phase, "succeeded");
+  const build = await runMaintenance(buildPin, pin);
+  assert.equal(await git(build.releaseRoot, "rev-parse", "HEAD"), pin.commit);
+  assert.equal(await git(build.releaseRoot, "rev-parse", "HEAD^{tree}"), pin.tree);
+});
 
 test("PreRelease migration preserves its actual history and ordinary Accept, with a pinned build and separate dev", async t => {
   const f = await fixture(t, { maintenance: true });
