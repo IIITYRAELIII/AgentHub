@@ -104,11 +104,15 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
   const taskId = "11111111-1111-4111-8111-111111111111";
   const uri = "agent-hub://task/" + taskId;
   const taskLink = '[Task](' + uri + ' "With \\"quotes\\"")';
+  const inlineTaskLink = '[HUB-123](' + uri + ' "Review task")';
   const codeLink = "[Literal](" + uri + ")";
-  const title = "Review report " + "with extra detail ".repeat(30).trimEnd();
-  const full = [title, "", taskLink, "", "~~~text", codeLink, "~~~", "", "full body ".repeat(500),
+  const titleTail = " · " + "with extra detail ".repeat(30).trimEnd();
+  const full = ["SOURCE ACCEPT · " + inlineTaskLink + titleTail, "", taskLink, "", "~~~text", codeLink, "~~~", "", "full body ".repeat(500),
     "", "FULL-REPORT-TAIL"].join("\n");
   const short = ["Short report", "", taskLink].join("\r");
+  const literalPreview = ["\x60" + codeLink + "\x60", "\\" + codeLink, "!" + codeLink, "[Other](https://example.com/)"].join(" ");
+  const longCode = codeLink + " " + "x".repeat(1650);
+  const clippedCode = "\x60" + longCode + "\x60";
   const attachment = { id: "missing-file", name: "missing.txt", missing: true };
   const turn = (id, text, kind = "interstream", attachments = []) => ({
     id, completed: true, status: "completed", terminalRevision: 1,
@@ -116,10 +120,11 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
   });
   const history = {
     provider: "codex", streamId: "stream-a", threadId: "thread-a",
-    start: 0, end: 4, total: 4, messageTotal: 4, version: "compact-reports",
+    start: 0, end: 6, total: 6, messageTotal: 6, version: "compact-reports",
     items: [
       turn("long-report", full), turn("ordinary-user", full, ""),
       turn("short-report", short, "interstream", [attachment]), turn("short-user", short, ""),
+      turn("literal-report", literalPreview), turn("clipped-code", clippedCode),
     ],
   };
   const browser = await launchBrowser();
@@ -149,31 +154,50 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
         const report = card("long-report");
         const preview = report.locator(".msg-deferred-preview");
         const disclosure = report.getByRole("button", { name: "Показать ещё", exact: true });
+        const compactLink = preview.getByRole("link", { name: "HUB-123", exact: true });
         await preview.waitFor();
         const assertCollapsed = async () => {
           assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
-          assert.equal(await preview.textContent(), title);
+          assert.equal(await preview.textContent(), "SOURCE ACCEPT · HUB-123" + titleTail);
           assert.equal(await report.locator(".msg-author").textContent(), "Служебное · S8");
-          assert.equal(await report.getByRole("link").count(), 0);
+          assert.equal(await report.getByRole("link").count(), 1);
+          assert.equal(await compactLink.getAttribute("href"), uri);
+          assert.equal(await compactLink.getAttribute("title"), "Review task");
           assert.equal(await report.getByText("FULL-REPORT-TAIL", { exact: true }).count(), 0);
         };
         await assertCollapsed();
         const geometry = await preview.evaluate(node => {
           const previewBounds = node.getBoundingClientRect();
           const buttonBounds = node.closest("article").querySelector("[data-message-disclosure]").getBoundingClientRect();
+          const linkBounds = node.querySelector("a").getBoundingClientRect();
           return {
             line: parseFloat(getComputedStyle(node).lineHeight), height: previewBounds.height,
             previewRight: previewBounds.right, buttonLeft: buttonBounds.left,
+            linkFits: linkBounds.width > 0 && linkBounds.right <= previewBounds.right - parseFloat(getComputedStyle(node).fontSize),
             sameRow: previewBounds.top < buttonBounds.bottom && buttonBounds.top < previewBounds.bottom,
           };
         });
         assert.ok(Math.abs(geometry.line - geometry.height) <= 1, JSON.stringify(geometry));
+        assert.ok(geometry.linkFits, JSON.stringify(geometry));
         assert.ok(geometry.sameRow && geometry.previewRight <= geometry.buttonLeft, JSON.stringify(geometry));
         const screenshotDir = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
         if (screenshotDir) {
           await report.scrollIntoViewIfNeeded();
           await report.screenshot({ path: screenshotDir + "/collapsed-report-" + width + ".png" });
         }
+
+        await compactLink.click();
+        assert.deepEqual(await page.evaluate(() => window.__openedReportTasks), [taskId]);
+        await assertCollapsed();
+        assert.equal(await card("literal-report").locator(".msg-deferred-preview").textContent(), literalPreview);
+        assert.equal(await card("literal-report").getByRole("link").count(), 0);
+
+        const codeReport = card("clipped-code");
+        assert.equal(await codeReport.locator(".msg-deferred-preview").textContent(), clippedCode.slice(0, 1600));
+        assert.equal(await codeReport.getByRole("link").count(), 0);
+        await codeReport.getByRole("button", { name: "Показать ещё", exact: true }).click();
+        assert.equal(await codeReport.locator(".msg-body code").textContent(), longCode);
+        assert.equal(await codeReport.getByRole("link").count(), 0);
 
         const ordinaryUser = card("ordinary-user");
         assert.ok((await ordinaryUser.locator(".msg-deferred-preview").textContent()).includes(taskLink));
@@ -197,7 +221,7 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
         assert.equal(await report.locator("pre code").textContent(), codeLink);
         assert.equal(await report.getByText("FULL-REPORT-TAIL", { exact: true }).count(), 1);
         await link.click();
-        assert.deepEqual(await page.evaluate(() => window.__openedReportTasks), [taskId]);
+        assert.deepEqual(await page.evaluate(() => window.__openedReportTasks), [taskId, taskId]);
         await report.locator("..").locator("[data-message-copy]").dispatchEvent("click");
         await page.waitForFunction(text => window.__reportCopies[0] === text, full);
         await collapse.click();

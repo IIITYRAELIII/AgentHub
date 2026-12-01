@@ -154,7 +154,7 @@ test("collapsed activity disclosure materializes only while it is open", async (
 test("long user messages expose a bounded preview without parsing the full body", async () => {
   const api = await messageViewApi();
   const text = `${"Большой межпоточный отчёт. ".repeat(220)}ФИНАЛ`;
-  const preview = api.deferredUserMessagePreview({ role: "user", text });
+  const { text: preview } = api.deferredUserMessagePreview({ role: "user", text });
 
   assert.ok(preview);
   assert.ok(preview.length <= 1_602);
@@ -162,7 +162,7 @@ test("long user messages expose a bounded preview without parsing the full body"
   assert.equal(preview.includes("ФИНАЛ"), false);
   assert.equal(api.deferredUserMessagePreview({ role: "agent", text }), null);
   assert.equal(api.deferredUserMessagePreview({ role: "user", text: "Короткий запрос" }), null);
-  const annotatedPreview = api.deferredUserMessagePreview({
+  const { text: annotatedPreview } = api.deferredUserMessagePreview({
     role: "user",
     text,
     responseAnnotations: [{ text: "цитата", annotation: "комментарий" }],
