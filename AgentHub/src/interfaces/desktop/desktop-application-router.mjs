@@ -36,10 +36,6 @@ const LOCAL_ONLY_ACTIONS = Object.freeze([
   "attachment-upload",
   "update-server-configuration",
   "start-provider-login",
-  "connect-github-account",
-  "disconnect-github-account",
-  "poll-github-account-login",
-  "cancel-github-account-login",
   "submit-provider-login-code",
   "refresh-model-catalog",
   "cancel-provider-login",
@@ -139,8 +135,7 @@ export function createDesktopApplicationRouter({
         if (!handlers.startProviderLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
         return handlers.startProviderLogin(params);
       },
-      // Secret input deliberately bypasses command receipts/fingerprints. Like
-      // provider login codes it is accepted only on the protected local route.
+      // GitHub browser OAuth uses authenticated Hub control and no durable receipts.
       "connect-github-account": (params) => {
         if (!handlers.connectGitHub) throw new Error("Подключение GitHub недоступно");
         return handlers.connectGitHub(params);

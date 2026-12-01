@@ -107,7 +107,14 @@ const DEVICE_ID_PATTERN = CONTROL_ID_PATTERN;
 const DEVICE_CODE_PATTERN = /^[A-Z2-7]{20}$/u;
 const DEVICE_PUBLIC_KEY_PATTERN = /^[A-Za-z0-9_-]{80,256}$/u;
 const DEVICE_SIGNATURE_PATTERN = /^[A-Za-z0-9_-]{86}$/u;
+const GITHUB_OAUTH_CONTROL_ACTIONS = [
+  "connect-github-account",
+  "poll-github-account-login",
+  "cancel-github-account-login",
+  "disconnect-github-account",
+];
 const CONTROL_ACTIONS = new Set([
+  ...GITHUB_OAUTH_CONTROL_ACTIONS,
   "snapshot",
   "task-history",
   "rate-limit-history",
@@ -561,6 +568,14 @@ export function validateControlCommand(payload) {
   if (!CONTROL_ACTIONS.has(action)) throw new Error("control action is not allowed");
   if (source && !CONTROL_SOURCES.has(source)) throw new Error("control source is not allowed");
   if (!isPlainObject(params)) throw new Error("invalid control command params");
+  if (GITHUB_OAUTH_CONTROL_ACTIONS.includes(action)) {
+    const attemptId = params.attemptId;
+    const attemptAction = action === "poll-github-account-login" || action === "cancel-github-account-login";
+    // The durable transport carries only the Hub-issued attempt identifier.
+    const oauthParams = attemptAction && typeof attemptId === "string" && CONTROL_ID_PATTERN.test(attemptId)
+      ? { attemptId } : {};
+    return { id, action, ...(source ? { source } : {}), params: oauthParams };
+  }
   const attachmentIds = attachmentIdsFromParams(action, params);
   const remainingParams = { ...params };
   delete remainingParams.attachments;

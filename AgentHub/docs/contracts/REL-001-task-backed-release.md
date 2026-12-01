@@ -23,14 +23,14 @@ explicit confirmation.
 
 ## Connected GitHub account (ADR-HUB-254)
 
-The Hub owns one optional GitHub connection for its managed Git work. Protected
-local control verifies the account before saving its credential under current-user
-Windows DPAPI and the existing private-directory ACL. No credential enters a Task,
+The Hub owns one optional GitHub connection for its managed Git work. The
+account owner verifies the account before saving its credential under
+current-user Windows DPAPI and the existing private-directory ACL. No credential enters a Task,
 command receipt, agent instruction, provider environment or ordinary diagnostic.
 The shared public profile contains only name/email and a generation-bound credential
 helper locator. GitHub permissions remain those of the user's access token.
-Browser OAuth uses the shared registered application. Only explicit local sign-in
-starts it. The GitHub callback marks its bounded attempt at the isolated OAuth Worker.
+Browser OAuth uses the shared registered application. An explicit sign-in through
+authenticated Hub control starts it (ADR-HUB-610). The GitHub callback marks its bounded attempt at the isolated OAuth Worker.
 The initiating Hub polls over HTTPS and proves its possession of the PKCE verifier.
 The exchange uses the Worker's secret, redeems only once, and sends the token only to
 that caller without storing it at the Worker. The existing account owner verifies

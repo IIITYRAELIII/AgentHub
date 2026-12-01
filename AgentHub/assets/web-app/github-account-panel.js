@@ -6,7 +6,7 @@
     if (className) node.className = className;
     return node;
   };
-  function render(root, accountState = {}, emit, localAccess = false) {
+  function render(root, accountState = {}, emit) {
     if (!root) return;
     let view = states.get(root);
     if (!view) {
@@ -26,14 +26,6 @@
       heading.append(title, help);
       const status = element("span", "", "server-component-status");
       const identity = element("small");
-      const localSessionHelp = element("small", "Для входа нужен защищённый локальный сеанс.");
-      localSessionHelp.id = "github-account-local-session-help";
-      if (["127.0.0.1", "localhost"].includes(window.location.hostname)) {
-        const command = element("code", `npm run open:web -- ${window.location.origin}/`);
-        localSessionHelp.append(" Выполни в каталоге Agent Hub ", command, ".");
-      } else {
-        localSessionHelp.append(" Открой Hub на компьютере, где он запущен.");
-      }
       const connect = element("button", "Войти", "chip-button");
       connect.type = "button";
       const disconnect = element("button", "Отключить", "chip-button ghost");
@@ -50,12 +42,12 @@
       error.setAttribute("role", "status");
       const actions = element("div", "", "server-account-actions");
       actions.append(connect, disconnect);
-      root.append(heading, status, identity, localSessionHelp, actions, login, error);
-      view = { status, identity, localSessionHelp, connect, disconnect, error, login, link,
-        busy: false, localAccess: false, waiting: false };
+      root.append(heading, status, identity, actions, login, error);
+      view = { status, identity, connect, disconnect, error, login, link,
+        busy: false, waiting: false };
       states.set(root, view);
       connect.addEventListener("click", () => {
-        if (view.busy || !view.localAccess) return;
+        if (view.busy || connect.disabled) return;
         view.busy = true;
         error.textContent = "Подготовка входа через GitHub…";
         connect.disabled = disconnect.disabled = true;
@@ -63,24 +55,21 @@
       });
       cancel.addEventListener("click", () => emit("server:github-cancel", {}));
       disconnect.addEventListener("click", () => {
-        if (view.busy || !view.localAccess) return;
+        if (view.busy || disconnect.disabled) return;
         view.busy = true;
         connect.disabled = disconnect.disabled = true;
         emit("server:github-disconnect", {});
       });
     }
     const account = accountState.account;
-    view.localAccess = localAccess === true;
-    view.localSessionHelp.hidden = view.localAccess;
-    if (view.localAccess) view.connect.removeAttribute("aria-describedby");
-    else view.connect.setAttribute("aria-describedby", view.localSessionHelp.id);
+    const available = Boolean(accountState.status && accountState.status !== "unavailable");
     view.status.textContent = ({ connected: "Подключён", disconnected: "Не подключён",
       expired: "Авторизация истекла — войди через GitHub снова" })[accountState.status] ?? "Подключение недоступно";
     view.identity.textContent = account ? `${account.login} · ${account.name} <${account.email}>` : "";
     view.disconnect.hidden = !account;
     view.connect.hidden = view.waiting;
-    view.connect.disabled = view.busy || !view.localAccess || accountState.status === "unavailable";
-    view.disconnect.disabled = view.busy || !view.localAccess;
+    view.connect.disabled = view.busy || !available;
+    view.disconnect.disabled = view.busy || !available;
   }
   function setLogin(root, login) {
     const view = states.get(root);
@@ -96,7 +85,6 @@
     const view = states.get(root);
     if (!view) return;
     view.busy = false;
-    view.connect.disabled = view.disconnect.disabled = !view.localAccess;
     view.error.textContent = message;
   }
   window.AgentHubGitHubAccountPanel = { render, finish, setLogin };
