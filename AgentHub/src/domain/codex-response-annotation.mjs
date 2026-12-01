@@ -1,7 +1,8 @@
-const COMPLETE_MARKER = /^([ \t]*):(?:agent|codex)-annotation\{index="([^"\r\n]*)"\}(?:[ \t]+(.*)|[ \t]*$)/u;
+const COMPLETE_MARKER = /^([ \t]*):(?:agent|codex)-annotation\{index="([^"\r\n]*)"(?:[ \t]+batch="([^"\r\n]*)")?\}(?:[ \t]+(.*)|[ \t]*$)/u;
 const MARKER_PREFIXES = [':agent-annotation{index="', ':codex-annotation{index="'];
-const PARTIAL_MARKER = /^:(?:agent|codex)-annotation\{index="[^"\r\n]*(?:"\}?)?$/u;
+const PARTIAL_MARKER = /^:(?:agent|codex)-annotation\{index="[^}\r\n]*$/u;
 const DECIMAL_INDEX = /^\d+$/u;
+const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 const FENCE_START = /^[ \t]{0,3}(`{3,}|~{3,})/u;
 
 export const MAX_CODEX_RESPONSE_ANNOTATION_INDEX = 20;
@@ -16,6 +17,7 @@ function normalizedResponseAnnotationLocator(value) {
   if (!Object.keys(target).length) return null;
   if (value.origin === "native-item") target.origin = "native-item";
   if (value.batchScoped === true) target.batchScoped = true;
+  if (value.explicitBatch === true && BATCH_ID.test(target.clientUserMessageId ?? "")) target.explicitBatch = true;
   return target;
 }
 
@@ -25,7 +27,9 @@ export function normalizedResponseAnnotationTarget(value) {
     && value.byIndex.length <= MAX_CODEX_RESPONSE_ANNOTATION_INDEX) {
     return { byIndex: value.byIndex.map(normalizedResponseAnnotationLocator), ...origin };
   }
-  if (value?.unresolved === true) return { unresolved: true, ...origin };
+  if (value?.unresolved === true) return {
+    unresolved: true, ...origin, ...(value.explicitBatch === true ? { explicitBatch: true } : {}),
+  };
   return normalizedResponseAnnotationLocator(value);
 }
 
@@ -42,6 +46,7 @@ export function responseAnnotationTargetAtIndex(value, index) {
 export function preferredResponseAnnotationTarget(existing, incoming) {
   const previous = normalizedResponseAnnotationTarget(existing);
   const next = normalizedResponseAnnotationTarget(incoming);
+  if (previous?.explicitBatch || next?.explicitBatch) return previous?.explicitBatch ? previous : next;
   return next?.origin === "native-item" && previous?.origin !== "native-item"
     ? next : previous ?? next;
 }
@@ -186,8 +191,12 @@ export function codexAssistantResponseProjection(value, references = []) {
     const offset = value.search(/\S/u);
     if (offset >= 0) firstVisible = start + offset;
   };
-  const addReference = (index, start) => {
-    const target = suppliedAt.get(`${index}:${start - (firstVisible ?? start)}`);
+  const addReference = (index, start, batch) => {
+    const target = batch === undefined
+      ? suppliedAt.get(`${index}:${start - (firstVisible ?? start)}`)
+      : BATCH_ID.test(batch)
+        ? { clientUserMessageId: batch, batchScoped: true, explicitBatch: true }
+        : { unresolved: true, explicitBatch: true };
     const locator = !target?.unresolved && annotationLocatorKey(target);
     const address = locator && `${index}\u001f${locator}`;
     if (address ? referencedAddresses.has(address) : referencedIndices.has(index)) return false;
@@ -212,7 +221,7 @@ export function codexAssistantResponseProjection(value, references = []) {
         && (MARKER_PREFIXES.some((prefix) => prefix.startsWith(candidate)) || PARTIAL_MARKER.test(candidate))) segment = segment.slice(0, tail);
     }
     let difference = 0;
-    return segment.replace(/:(?:agent|codex)-annotation\{index="([^"\r\n]*)"\}[ \t]*/gu, (marker, raw, offset) => {
+    return segment.replace(/:(?:agent|codex)-annotation\{index="([^"\r\n]*)"(?:[ \t]+batch="([^"\r\n]*)")?\}[ \t]*/gu, (marker, raw, batch, offset) => {
       if (escapedAt(segment, offset)) return marker;
       const index = DECIMAL_INDEX.test(raw) ? Number(raw) : Number.NaN;
       const valid = Number.isSafeInteger(index) && index >= 1 && index <= MAX_CODEX_RESPONSE_ANNOTATION_INDEX;
@@ -221,7 +230,7 @@ export function codexAssistantResponseProjection(value, references = []) {
       const label = valid ? `Цитата ${index}` : "Цитата";
       const start = outputOffset + offset + difference + before.length;
       rememberText(segment.slice(0, offset), outputOffset);
-      if (valid && !addReference(index, start)) { difference -= marker.length; return ""; }
+      if (valid && !addReference(index, start, batch)) { difference -= marker.length; return ""; }
       rememberText(label, start);
       const replacement = `${before}${label}${after}`;
       difference += replacement.length - marker.length;
@@ -284,12 +293,12 @@ export function codexAssistantResponseProjection(value, references = []) {
       const index = DECIMAL_INDEX.test(complete[2]) ? Number(complete[2]) : Number.NaN;
       const valid = Number.isSafeInteger(index) && index >= 1
         && index <= MAX_CODEX_RESPONSE_ANNOTATION_INDEX;
-      if (valid && !addReference(index, outputOffset + complete[1].length)) {
-        return complete[3] ? `${complete[1]}${inlineProjection(complete[3], textOffset + line.length - complete[3].length, outputOffset + complete[1].length)}` : complete[1];
+      if (valid && !addReference(index, outputOffset + complete[1].length, complete[3])) {
+        return complete[4] ? `${complete[1]}${inlineProjection(complete[4], textOffset + line.length - complete[4].length, outputOffset + complete[1].length)}` : complete[1];
       }
       const label = valid ? `${complete[1]}Цитата ${index}` : `${complete[1]}Цитата`;
       rememberText(label, outputOffset);
-      return complete[3] ? `${label}${newline}${complete[1]}${inlineProjection(complete[3], textOffset + line.length - complete[3].length, outputOffset + label.length + newline.length + complete[1].length)}` : label;
+      return complete[4] ? `${label}${newline}${complete[1]}${inlineProjection(complete[4], textOffset + line.length - complete[4].length, outputOffset + label.length + newline.length + complete[1].length)}` : label;
     }
     return inlineProjection(line, textOffset, outputOffset);
   };

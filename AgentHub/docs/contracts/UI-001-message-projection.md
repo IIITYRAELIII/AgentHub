@@ -360,7 +360,11 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   never as service markup. One trusted assistant parser consumes both
   `:agent-annotation{index="N"}` and legacy `:codex-annotation{index="N"}`
   with the same index identity, including mixed aliases without duplicate
-  references. Codex and Claude live, replay, history, terminal and notification
+  references. New annotated submissions tell the provider to include
+  `batch="<clientUserMessageId>"` in the marker. An explicit batch addresses
+  only that exact annotated user command in the same provider, Thread and
+  turn, even when several commands share the same local index. Codex and
+  Claude live, replay, history, terminal and notification
   projections share this parser. It consumes every complete
   marker outside Markdown code with a quoted index payload, including after
   ordinary prose, before validating the payload (ADR-0036);
@@ -383,7 +387,8 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   renders the user's annotation/comment text and exposes a keyboard-operable
   jump to that exact annotation card only when the target annotation exists.
   Missing mappings render non-interactive
-  `Цитата N`. User-authored marker-like literals and code remain ordinary user
+  `Цитата N`. An ambiguous retained index or a failed explicit batch lookup
+  explains why there is no link. User-authored marker-like literals and code remain ordinary user
   content.
 - The same trusted assistant parser retains each first valid marker's UTF-16
   range in its LF-normalized, boundary-trimmed projected text. Live, observed,
@@ -423,6 +428,18 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   locator. Legacy annotations
   without a locator keep the annotation-card jump and are never backfilled by
   text, time or display order.
+
+  If the original agent body is absent from the current page or differs from
+  the visible projection, the history owner can read the exact retained item
+  by provider, Thread, turn and item within the selected Stream. The browser
+  reveals it only after the same three hashes pass. A missing or unconfirmed
+  source gives an explicit result, including after reload. The addressed read
+  neither refreshes the provider nor repairs retained history. See
+  ADR-HUB-598.
+  New agent body locators use version 2. Their canonical hash binds the
+  message identity and body, independently of the adjacent reasoning and
+  activity groups. The rendered surface and selected range hashes are still
+  required. Version-1 locators retain their original canonical hash.
 
   Active trace groups carry their actual provider `sourceItemId` independently
   of the current answer item. Native event, rollout, history and persisted

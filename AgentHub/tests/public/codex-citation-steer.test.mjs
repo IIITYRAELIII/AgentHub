@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -7,6 +8,7 @@ import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollo
 import { readCodexTracePageInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSourceText } from "../../src/providers/codex/codex-agent-message-reducer.mjs";
 import { upsertRunReasoningBlock } from "../../src/domain/run-activity.mjs";
+import { codexAssistantResponseProjection, bindResponseAnnotationTarget } from "../../src/domain/codex-response-annotation.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -36,6 +38,138 @@ function liveSnapshot(run, version) {
 const historyFor = activity => ({ provider: "codex", threadId: "thread-a", streamId: "stream-a",
   start: 0, end: 1, total: 1, messageTotal: 1, version: "citation-context",
   items: codexRolloutHistory(activity) });
+
+test("a retained exact body opens beyond the current page and a wrong hash shows a result", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-source-"));
+  const filePath = path.join(directory, "tasks.json");
+  const browser = await launchBrowser();
+  const store = new LocalTaskSyncStore({ filePath });
+  try {
+    await store.load();
+    const body = "Original body beyond this page.";
+    const candidate = { provider: "codex", threadId: "thread-a", turnId: "retained-turn",
+      itemId: "retained-turn:rollout-agent:final", role: "agent" };
+    const messageKey = ["provider", candidate.provider, candidate.threadId, candidate.turnId,
+      candidate.itemId, candidate.role].join("\u001f");
+    const digest = value => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+    const quote = "Original body";
+    const source = { version: 1, ...candidate, messageKey, surfaceKind: "message-body",
+      surfaceIndex: 0, start: 0, end: quote.length,
+      contentHash: digest(JSON.stringify({ version: 1, ...candidate, messageKey, text: body,
+        reasoning: "", activityGroups: [] })),
+      surfaceHash: digest(body), selectionHash: digest(quote) };
+    const binding = { provider: "codex", threadId: "thread-a", streamId: "stream-a", projectRoot: directory };
+    await store.recordHistory(binding, [{ id: candidate.turnId, prompt: "Original request", answer: body,
+      status: "completed", completed: true, messages: [
+        { itemId: candidate.itemId, role: "agent", text: body, phase: "final_answer" },
+        { itemId: "native-final", role: "agent", text: body, phase: "final_answer" },
+      ] }]);
+    const requests = [];
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => "codex", threadId: () => "thread-a", chatId: () => 42 },
+      catalog: { entries: () => [binding], refresh: () => assert.fail("addressed read refreshes the catalog") },
+      historyReader: { readTurn: identity => store.historyTurn(identity) },
+    });
+    const bodySource = { ...source, version: 2,
+      contentHash: digest(JSON.stringify({ version: 2, ...candidate, messageKey, text: body })) };
+    const annotations = [{ text: quote, annotation: "", source },
+      { text: quote, annotation: "", source: { ...source, selectionHash: digest("wrong range") } },
+      { text: quote, annotation: "", source: bodySource }];
+    const history = { ...binding, start: 1, end: 2, total: 2, messageTotal: 2, nextBefore: 1,
+      version: "exact-quote", items: [{ id: "quoting-turn", completed: true, messages: [
+        { role: "user", itemId: "quoting-item", text: "Check the source", responseAnnotations: annotations },
+      ] }] };
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(5_000);
+    const errors = await openFixture(page, { fixtureHistory: history, surface: "browser", localWeb: true,
+      annotationSourceReader: params => { requests.push(params); return api(params); },
+    });
+    await page.evaluate(() => window.AgentHub.showSelectedTask());
+    const citation = (index) => page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`);
+    const recovered = page.getByRole("article", { name: "Исходное сообщение цитаты" });
+    await citation(1).click();
+    await recovered.locator("[data-response-citation-source-focus]").waitFor();
+    assert.equal(await recovered.locator("[data-response-citation-source-focus]").count(), 1);
+    assert.equal(await recovered.locator(".msg-source-citation-highlight").innerText(), quote);
+    assert.equal(requests[0].annotationSource.itemId, candidate.itemId);
+    assert.equal(requests[0].streamId, binding.streamId);
+    await citation(2).click();
+    await page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true }).waitFor();
+    assert.equal(await recovered.count(), 0);
+    await page.reload();
+    await page.evaluate(() => window.AgentHub.showSelectedTask());
+    await citation(3).click();
+    await recovered.locator(".msg-source-citation-highlight").waitFor();
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].annotationSource.version, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    store.close();
+    await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("two local indices across annotated steers keep their explicit batch through history", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-batches-"));
+  const filePath = path.join(directory, "tasks.json");
+  const browser = await launchBrowser();
+  let store = new LocalTaskSyncStore({ filePath });
+  try {
+    await store.load();
+    const user = (id, note) => ({ role: "user", itemId: `provider-${id}`, clientUserMessageId: id,
+      text: `Review ${note}`, responseAnnotations: [{ text: "Selected fragment", annotation: note }] });
+    const a = user("command-a", "Comment A");
+    const b = user("command-b", "Comment B");
+    const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(
+      'A :agent-annotation{index="1" batch="command-a"}\nB :agent-annotation{index="1" batch="command-b"}'
+      + '\nOld :agent-annotation{index="2"}\nForeign :agent-annotation{index="1" batch="foreign"}',
+    ), { byIndex: [null, null], origin: "native-item" });
+    const legacy = bindResponseAnnotationTarget(codexAssistantResponseProjection('Old :agent-annotation{index="1"}'),
+      { unresolved: true, origin: "native-item" });
+    const completed = (id, output) => ({
+      id, status: "completed", completed: true, answer: output.text,
+      messages: [a, b, { itemId: `final-${id}`, role: "agent", phase: "final_answer", text: output.text,
+        responseAnnotationReferences: output.responseAnnotationReferences }],
+    });
+    const old = completed("legacy-turn", legacy);
+    // User command identity is unique across turns.
+    old.messages = old.messages.map(message => message.role === "user" ? {
+      ...message, itemId: `legacy-${message.itemId}`, clientUserMessageId: `legacy-${message.clientUserMessageId}`,
+    } : message);
+    await store.recordHistory({ ...binding, projectRoot: directory }, [old, completed("batch-turn", projection)]);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    const history = { ...binding, start: 0, end: 2, total: 2, messageTotal: 6, nextBefore: null,
+      version: "explicit-batch", items: store.history(binding) };
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(5_000);
+    const errors = await openFixture(page, { fixtureHistory: history });
+    await page.evaluate(() => window.AgentHub.showSelectedTask());
+    const prompt = await page.evaluate(({ id, annotations }) => (
+      window.AgentHubMessageLifecycle.responseAnnotationPrompt("Review", annotations, id)
+    ), { id: a.clientUserMessageId, annotations: a.responseAnnotations });
+    assert.ok(prompt.includes(':agent-annotation{index="N" batch="command-a"}'));
+    const links = page.locator("button[data-response-citation-target]");
+    await links.first().waitFor();
+    assert.deepEqual((await links.allTextContents()).map(text => text.match(/Comment [AB]/u)?.[0]), ["Comment A", "Comment B"]);
+    assert.notEqual(await links.nth(0).getAttribute("data-response-citation-target"),
+      await links.nth(1).getAttribute("data-response-citation-target"));
+    await links.nth(1).click();
+    assert.match(await page.locator(".msg-annotation-content.is-citation-target").innerText(), /Comment B/u);
+    const neutral = page.getByRole("group", { name: "Цитата 1. Не удалось однозначно определить цитату" });
+    assert.equal(await neutral.count(), 2);
+    assert.deepEqual(await neutral.allTextContents(), ["Цитата 1", "Цитата 1"]);
+    assert.match(await neutral.first().locator("[data-citation-unavailable]").evaluate(node =>
+      getComputedStyle(node, "::after").content), /Не удалось однозначно определить цитату/u);
+    assert.deepEqual(errors, []);
+  } finally {
+    store.close();
+    await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("real quote clicks acknowledge immediately and paint the exact card after live completion", { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-live-quote-"));

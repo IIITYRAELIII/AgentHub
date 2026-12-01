@@ -11,7 +11,7 @@ import {
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
 import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
-import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
+import { normalizedResponseAnnotations, normalizedResponseAnnotationSource } from "../../domain/response-annotation-source.mjs";
 import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
   canonicalizeUserMessages,
@@ -567,8 +567,8 @@ export function createDesktopTaskHistoryFactory({
     // already sufficient to identify the task and render its latest page.
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
-      : await catalog.refresh();
-    if (!params.visualization) scheduleCatalogRefresh();
+      : params.annotationSource ? [] : await catalog.refresh();
+    if (!params.visualization && !params.annotationSource) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
       ? catalog.threadsForStream(selectedStreamId)
@@ -604,6 +604,42 @@ export function createDesktopTaskHistoryFactory({
       taskTitle: binding.taskTitle,
       chatId: binding.chatId,
     })) : [binding];
+    if (params.annotationSource) {
+      const source = normalizedResponseAnnotationSource(params.annotationSource);
+      if (!source || source.role !== "agent" || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0
+        || source.provider !== provider || source.threadId !== selectedThreadId
+        || !selectedStreamId || !threadBindings.some(thread =>
+          thread.provider === provider && thread.threadId === selectedThreadId)) {
+        throw new Error("Invalid annotation source identity");
+      }
+      const result = { provider, threadId: selectedThreadId, streamId: binding.streamId,
+        messageKey: source.messageKey, annotationSource: null };
+      const turn = await historyReader.readTurn?.({
+        provider, threadId: selectedThreadId, turnId: source.turnId, requireUnique: true,
+      });
+      if (turn?.id !== source.turnId) return result;
+      const messages = Array.isArray(turn.messages) ? turn.messages : [];
+      const matches = messages.filter(message => message.role === source.role && message.itemId === source.itemId);
+      if (matches.length !== 1) return result;
+      const message = matches[0];
+      const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
+      const precedingAnnotations = references.length
+        ? messages.slice(0, messages.indexOf(message))
+          .filter(user => user.role === "user" && user.responseAnnotations?.length)
+          .map(user => ({ provider, threadId: selectedThreadId, turnId: source.turnId, role: "user",
+            itemId: user.itemId, clientUserMessageId: user.clientUserMessageId,
+            sourceOccurrenceId: user.sourceOccurrenceId, responseAnnotations: user.responseAnnotations }))
+        : [];
+      const annotationSource = {
+        provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
+        text: String(message.text ?? ""), reasoning: String(message.reasoning ?? ""),
+        responseAnnotationReferences: references,
+        activityGroups: (turn.activityGroups ?? []).map(group => ({ id: group.id, reasoning: group.reasoning })),
+        precedingAnnotations,
+      };
+      return Buffer.byteLength(JSON.stringify(annotationSource)) <= (params.maxResponseBytes ?? 3_500_000)
+        ? { ...result, annotationSource } : result;
+    }
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });
       const source = threadBindings.find((thread) => thread.provider === provider && thread.threadId === selectedThreadId);

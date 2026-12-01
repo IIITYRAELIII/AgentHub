@@ -155,6 +155,7 @@
         index,
         ...(reference.position ? { position: reference.position } : {}),
         label: `Цитата ${index}`,
+        ...(!interactive && (locator?.explicitBatch || eligible.length > 1) ? { unavailable: true } : {}),
         quote: interactive ? quote : "",
         annotation: comment,
         targetMessageKey: interactive ? messageKey(target.candidate, target.offset) : "",
@@ -176,6 +177,7 @@
       interactive,
       label: String(citation?.label ?? (Number.isSafeInteger(index) ? `Цитата ${index}` : "Цитата")),
       quote: interactive ? String(citation?.quote ?? "").trim() : "",
+      ...(citation?.unavailable ? { unavailable: "Не удалось однозначно определить цитату" } : {}),
       ...(interactive ? { index, targetMessageKey } : {}),
     };
   }

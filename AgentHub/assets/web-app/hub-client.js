@@ -3880,10 +3880,6 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") considerDisplayedFinal(selectedTaskId);
 });
 
-function annotatedText(text, annotations) {
-  return responseAnnotationPrompt(text, annotations);
-}
-
 function dataUrlBody(dataUrl) {
   const match = String(dataUrl ?? "").match(/^data:([^;,]+);base64,(.+)$/u);
   if (!match) throw new Error("Файл имеет неподдерживаемый формат");
@@ -4381,6 +4377,19 @@ agentHub.on("history:trace-page", ({ identity, tracePage, commandId, resolve, re
   }).catch(reject);
 });
 
+agentHub.on("history:annotation-source", ({ source, streamId, commandId, resolve, reject }) => {
+  void control("task-history", {
+    provider: source.provider, threadId: source.threadId, streamId, annotationSource: source,
+    ...(commandId ? { clientTraceId: commandId } : {}),
+  }).then(result => {
+    if (result?.provider !== source.provider || result.threadId !== source.threadId
+      || result.streamId !== streamId || result.messageKey !== source.messageKey) {
+      throw new Error("Annotation source identity mismatch");
+    }
+    resolve(result.annotationSource);
+  }).catch(reject);
+});
+
 agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, itemId, markerHash, resolve, reject }) => {
   void control("task-history", { provider, threadId, streamId, visualization: { turnId, itemId, markerHash } })
     .then((result) => {
@@ -4655,7 +4664,7 @@ function sendUserMessage(request, frozenParams = null) {
       );
       renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
       const params = {
-        text: annotatedText(request.text, request.annotations),
+        text: responseAnnotationPrompt(request.text, request.annotations, request.requestId),
         displayText: visibleText,
         responseAnnotations: normalizedResponseAnnotations(request.annotations),
         responseAnnotationRequest: String(request.text ?? "").trim(),

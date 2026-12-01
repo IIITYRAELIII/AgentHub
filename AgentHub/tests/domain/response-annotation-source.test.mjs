@@ -72,6 +72,28 @@ test("response annotation source accepts only exact bounded provider item ranges
   assert.equal(normalizedResponseAnnotationSource(source({ role: "system" })), null);
 });
 
+test("v2 body proof survives adjacent trace changes while v1 retains its original digest", async () => {
+  const context = vm.createContext({ crypto: webcrypto, TextEncoder });
+  context.window = context;
+  vm.runInContext(await readFile(new URL("../../assets/web-app/messages/disclosure.js", import.meta.url), "utf8"), context);
+  const api = context.AgentHubMessageDisclosure;
+  const locator = source({ version: 2 });
+  assert.deepEqual(normalizedResponseAnnotationSource(locator), locator);
+  assert.deepEqual(JSON.parse(JSON.stringify(api.normalizedResponseAnnotationSource(locator))), locator);
+  const live = { ...locator, text: "Canonical body", reasoning: "Previous detail",
+    activityGroups: [{ id: "group", reasoning: "Live preview" }] };
+  const saved = { ...live, reasoning: "", activityGroups: [] };
+  const content = api.responseAnnotationSourceContent(live, locator);
+  assert.equal(api.responseAnnotationSourceContent(saved, locator), content);
+  assert.notEqual(api.responseAnnotationSourceContent({ ...saved, text: "Different body" }, locator), content);
+  assert.notEqual(api.responseAnnotationSourceContent({ ...saved, itemId: "foreign" }, locator), content);
+  assert.notEqual(api.responseAnnotationSourceContent(saved, source()), api.responseAnnotationSourceContent(live, source()));
+  for (const invalid of [source({ version: 2, role: "user" }), { ...locator, surfaceKind: "trace-reasoning" }]) {
+    assert.equal(normalizedResponseAnnotationSource(invalid), null);
+    assert.equal(api.normalizedResponseAnnotationSource(invalid), null);
+  }
+});
+
 test("invalid source metadata fails closed without discarding readable legacy annotation", () => {
   assert.deepEqual(normalizedResponseAnnotations([{
     text: "Читаемая цитата",

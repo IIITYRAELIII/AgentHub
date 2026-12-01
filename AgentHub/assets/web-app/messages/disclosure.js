@@ -6,6 +6,7 @@
   const USER_MESSAGE_COLLAPSE_HEIGHT_PX = 448;
   const TURN_TRACE_ACTIVITY_GROUP_ID = "trace:activities";
   const RESPONSE_ANNOTATION_SOURCE_VERSION = 1;
+  const BODY_ANNOTATION_SOURCE_VERSION = 2;
   const RESPONSE_ANNOTATION_MAX_OFFSET = 1_000_000;
   const RESPONSE_ANNOTATION_MAX_SURFACE_INDEX = 199;
   const RESPONSE_ANNOTATION_SURFACES = new Set(["message-body", "trace-reasoning", "reasoning"]);
@@ -60,6 +61,10 @@
   function responseAnnotationSourceContent(message, source = null) {
     const identity = responseAnnotationSourceIdentity(message, source);
     if (!identity) return "";
+    if (source?.version === BODY_ANNOTATION_SOURCE_VERSION) {
+      if (identity.role !== "agent" || source.surfaceKind !== "message-body" || source.traceGroupId) return "";
+      return JSON.stringify({ version: BODY_ANNOTATION_SOURCE_VERSION, ...identity, text: String(message?.text ?? "") });
+    }
     if (source?.traceGroupId) {
       const matches = (message.activityGroups ?? []).filter((group) => group.id === source.traceGroupId);
       if (matches.length !== 1) return "";
@@ -79,7 +84,8 @@
   }
 
   function normalizedResponseAnnotationSource(value) {
-    if (!value || Number(value.version) !== RESPONSE_ANNOTATION_SOURCE_VERSION) return null;
+    const version = Number(value?.version);
+    if (version !== RESPONSE_ANNOTATION_SOURCE_VERSION && version !== BODY_ANNOTATION_SOURCE_VERSION) return null;
     const provider = cleanSourceIdentity(value.provider, 20).toLowerCase();
     const threadId = cleanSourceIdentity(value.threadId);
     const turnId = cleanSourceIdentity(value.turnId);
@@ -89,6 +95,7 @@
     if (value.clientUserMessageId && (!clientUserMessageId || role !== "user" || turnId || itemId)) return null;
     const surfaceKind = String(value.surfaceKind ?? "").trim();
     const traceGroupId = cleanSourceIdentity(value.traceGroupId);
+    if (version === BODY_ANNOTATION_SOURCE_VERSION && (role !== "agent" || surfaceKind !== "message-body")) return null;
     if (value.traceGroupId && (!traceGroupId || surfaceKind !== "trace-reasoning" || role !== "agent")) return null;
     const surfaceIndex = Number(value.surfaceIndex);
     const start = Number(value.start);
@@ -106,7 +113,7 @@
       || start < 0 || end <= start || end > RESPONSE_ANNOTATION_MAX_OFFSET
       || !SHA256.test(contentHash) || !SHA256.test(surfaceHash) || !SHA256.test(selectionHash)) return null;
     return {
-      version: RESPONSE_ANNOTATION_SOURCE_VERSION,
+      version,
       provider,
       threadId,
       turnId,
@@ -432,6 +439,7 @@
   }
 
   window.AgentHubMessageDisclosure = Object.freeze({
+    BODY_ANNOTATION_SOURCE_VERSION,
     USER_MESSAGE_COLLAPSE_HEIGHT_PX,
     TURN_TRACE_ACTIVITY_GROUP_ID,
     hasCollapsedOverflow,
