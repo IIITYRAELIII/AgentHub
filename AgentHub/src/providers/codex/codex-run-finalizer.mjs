@@ -1,6 +1,7 @@
 import { emptyTokenUsage, formatTurnTokenUsage } from "../../domain/token-usage.mjs";
 import { normalizedCompletion, turnEndKey } from "../../application/turn-end-notifications.mjs";
 import { conciseTurnTitle } from "../../application/turn-title.mjs";
+import { codexTerminalTraceInput, measureCodexTerminalPhase } from "./codex-terminal-trace.mjs";
 
 function exactRunChangedFiles(run) {
   if (run?.rolloutChangeTrackingKnown !== true) return [];
@@ -39,6 +40,7 @@ export class CodexRunFinalizer {
     currentChatId,
     defaultNotificationChatId,
     saveState,
+    commandTrace = null,
     commitTerminal,
     deliverTerminal,
     markRunCompleted,
@@ -57,6 +59,7 @@ export class CodexRunFinalizer {
     this.currentChatId = currentChatId;
     this.defaultNotificationChatId = defaultNotificationChatId;
     this.saveState = saveState;
+    this.commandTrace = commandTrace;
     this.commitTerminal = commitTerminal;
     this.deliverTerminal = deliverTerminal;
     this.markRunCompleted = markRunCompleted;
@@ -77,7 +80,10 @@ export class CodexRunFinalizer {
     silent = false,
     description = "финальный ответ Codex",
   } = {}) {
-    if (await this.discardContextCompaction(run, completedTurnId)) return null;
+    if (await measureCodexTerminalPhase(
+      this.commandTrace, run, completedTurnId, "codex-terminal-finalizer-check-internal",
+      () => this.discardContextCompaction(run, completedTurnId),
+    )) return null;
     if (!run || !completedTurnId) {
       return this.finalizeRunDelivery(run, {
         answer,
@@ -99,7 +105,10 @@ export class CodexRunFinalizer {
       run.promptPreview = turnStart.prompt || run.promptPreview;
     }
     if (run.rolloutChangeTrackingKnown !== true) {
-      await this.refreshTaskDiff(run).catch((error) => {
+      await measureCodexTerminalPhase(
+        this.commandTrace, run, completedTurnId, "codex-terminal-git-diff",
+        () => this.refreshTaskDiff(run),
+      ).catch((error) => {
         this.logger.error(`Cannot capture changed files for turn ${completedTurnId}:`, error.message);
       });
     }
@@ -109,7 +118,21 @@ export class CodexRunFinalizer {
       turnId: completedTurnId,
     };
     const existingCompletion = this.notifications.get(identity);
-    const responseAttachments = await this.resolveTerminalAttachments(run, completedTurnId);
+    const workerTrace = this.commandTrace
+      && codexTerminalTraceInput(run, completedTurnId, "codex-terminal-attachment-rollout");
+    const onRolloutTiming = workerTrace ? ({ queueDepth, queueWaitMs, readMs, returnMs }, outcome) => {
+      this.commandTrace.recordBestEffort({
+        ...workerTrace, outcome, queueDepth,
+        monotonicDurationMs: (queueWaitMs ?? 0) + (readMs ?? 0) + (returnMs ?? 0),
+        metadata: { ...workerTrace.metadata, queueWaitMs, readMs, returnMs },
+      });
+    } : undefined;
+    const responseAttachments = await measureCodexTerminalPhase(
+      this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
+      () => this.resolveTerminalAttachments(run, completedTurnId, {
+        foreground: true, onRolloutTiming,
+      }),
+    );
     run.responseAttachments = responseAttachments;
     const responseAnnotationReferences = preferredResponseAnnotationReferences(
       tracker.responseAnnotationReferences,

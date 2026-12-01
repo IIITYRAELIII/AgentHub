@@ -42,3 +42,71 @@ test("preparing Codex admission alone does not keep an otherwise idle process al
   assert.equal(stdout, "");
   assert.equal(stderr, "");
 });
+
+test("live terminal attachment reads finish while the shared rollout worker is occupied", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "codex-terminal-worker-"));
+  const sharedFile = path.join(root, "background.jsonl");
+  const terminalFile = path.join(root, "terminal.jsonl");
+  const module = new URL("../../../src/providers/codex/codex-rollout-activity.mjs", import.meta.url);
+  // Pause one stat only inside the actual rollout worker. Its other reads and
+  // both workers' message queues remain production code.
+  const gate = `
+    import { isMainThread } from "node:worker_threads";
+    import { createRequire, syncBuiltinESMExports } from "node:module";
+    import { setTimeout as sleep } from "node:timers/promises";
+    if (!isMainThread) {
+      const fs = createRequire(${JSON.stringify(module.href)})("node:fs/promises");
+      const stat = fs.stat;
+      fs.stat = async (target, ...args) => {
+        if (target === ${JSON.stringify(sharedFile)}) {
+          await fs.writeFile(${JSON.stringify(path.join(root, "held"))}, "");
+          while (!await stat(${JSON.stringify(path.join(root, "release"))}).then(() => true, () => false)) {
+            await sleep(5);
+          }
+        }
+        return stat(target, ...args);
+      };
+      syncBuiltinESMExports();
+    }
+  `;
+  try {
+    await Promise.all([writeFile(sharedFile, "{}\n"), writeFile(terminalFile,
+      JSON.stringify({ type: "event_msg", payload: {
+        type: "task_complete", turn_id: "turn-1", last_agent_message: "Text",
+      } }) + "\n")]);
+    const preload = `data:text/javascript,${encodeURIComponent(gate)}`;
+    const program = `
+      import assert from "node:assert/strict";
+      import { stat, writeFile } from "node:fs/promises";
+      import { setTimeout as sleep } from "node:timers/promises";
+      import { readCodexRolloutActivity, readCodexTerminalAttachmentActivity } from ${JSON.stringify(module.href)};
+      let backgroundDone = false;
+      const background = readCodexRolloutActivity(${JSON.stringify(sharedFile)}).then(() => { backgroundDone = true; });
+      try {
+        while (!await stat(${JSON.stringify(path.join(root, "held"))}).then(() => true, () => false)) await sleep(5);
+        let timing;
+        const activity = await readCodexTerminalAttachmentActivity(
+          ${JSON.stringify(terminalFile)}, { freshnessMs: Infinity, reparseTail: true },
+          (value, outcome) => { timing = { ...value, outcome }; },
+        );
+        assert.equal(activity.finalMessages["turn-1"], "Text");
+        assert.equal(backgroundDone, false);
+        assert.equal(timing.outcome, "succeeded");
+        assert.equal(timing.queueDepth, 0);
+        assert.ok(timing.queueWaitMs >= 0);
+        assert.ok(timing.readMs >= 0);
+        assert.ok(timing.returnMs >= 0);
+      } finally {
+        await writeFile(${JSON.stringify(path.join(root, "release"))}, "");
+        await background;
+      }
+    `;
+    const script = path.join(root, "terminal-worker.mjs");
+    await writeFile(script, program);
+    await promisify(execFile)(process.execPath, ["--import", preload, script], {
+      timeout: 8_000,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

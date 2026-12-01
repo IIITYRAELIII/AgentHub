@@ -72,7 +72,11 @@ function createRolloutWorkerClient(admission = false) {
     const requestId = ++nextRequestId;
     activeWorker.ref();
     return new Promise((resolve, reject) => {
-      pending.set(requestId, { resolve, reject, timing });
+      const queueDepth = pending.size;
+      pending.set(requestId, {
+        resolve, reject,
+        timing: timing && ((result, outcome) => timing({ ...result, queueDepth }, outcome)),
+      });
       try {
         activeWorker.postMessage({
           requestId, operation, ...payload,
@@ -83,10 +87,13 @@ function createRolloutWorkerClient(admission = false) {
       }
     });
   }
-  return { request: requestWorker, prepare: ensureWorker };
+  return { request: requestWorker, prepare: ensureWorker, busy: () => pending.size > 0 };
 }
 
-const { request: requestWorker } = createRolloutWorkerClient();
+const { request: requestWorker, busy: rolloutWorkerBusy } = createRolloutWorkerClient();
+// Reuse the shared cache if idle. Live terminal reads must not queue behind
+// background history and accounting reads on that worker.
+const { request: requestTerminalWorker, busy: terminalWorkerBusy } = createRolloutWorkerClient();
 const { request: requestAdmissionWorker, prepare: prepareAdmissionWorker } = createRolloutWorkerClient(true);
 // Interactive exact reads cannot wait behind background rollout scans or page browsing.
 const { request: requestExactTraceWorker } = createRolloutWorkerClient();
@@ -118,6 +125,11 @@ export function readCodexAdmissionActivityInWorker(rolloutPath, pathKey, threadI
 
 export function readCodexRolloutActivityInWorker(rolloutPath, options = {}) {
   return requestWorker("read", { rolloutPath, options });
+}
+
+export function readCodexTerminalRolloutInWorker(rolloutPath, options, timing) {
+  const request = rolloutWorkerBusy() || terminalWorkerBusy() ? requestTerminalWorker : requestWorker;
+  return request("read", { rolloutPath, options }, timing);
 }
 
 export function pinCodexRolloutActivityCacheInWorker(rolloutPath) {

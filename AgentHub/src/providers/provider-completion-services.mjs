@@ -4,6 +4,7 @@ import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs"
 import { claudeFailureMessage, formatClaudeUsage } from "./claude/claude.mjs";
 import { TASK_EXECUTION_OWNERS } from "../domain/task-execution-owner.mjs";
 import { rememberProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
+import { measureCodexTerminalPhase } from "./codex/codex-terminal-trace.mjs";
 
 function requiredFunction(value, name) {
   if (typeof value !== "function") throw new TypeError(`${name} is required`);
@@ -92,16 +93,24 @@ export class CodexCompletionService {
     run.status = "finishing";
     const status = eventTurn?.status ?? "completed";
     const error = eventTurn?.error?.message;
-    const answer = await this.#d.completedAnswer(run, completedTurnId, eventTurn)
-      || (error ? `Ошибка: ${error}` : `Поток завершён: ${status}`);
+    const answer = await measureCodexTerminalPhase(
+      this.#d.commandTrace, run, completedTurnId, "codex-terminal-answer-read",
+      () => this.#d.completedAnswer(run, completedTurnId, eventTurn),
+    ) || (error ? `Ошибка: ${error}` : `Поток завершён: ${status}`);
     this.#rememberTerminalAnswer(run, completedTurnId, answer, eventTurn);
     const tracker = this.#d.consumeTracker(completedTurnId);
-    const forceSpeechButton = await this.#releaseTurnResources(completedTurnId);
-    await this.#d.finishProgress(
-      run,
-      error || status === "failed"
-        ? `Поток завершился с ошибкой: ${error ?? status}`
-        : "Поток завершён.",
+    const forceSpeechButton = await measureCodexTerminalPhase(
+      this.#d.commandTrace, run, completedTurnId, "codex-terminal-resource-release",
+      () => this.#releaseTurnResources(completedTurnId),
+    );
+    await measureCodexTerminalPhase(
+      this.#d.commandTrace, run, completedTurnId, "codex-terminal-progress-finish",
+      () => this.#d.finishProgress(
+        run,
+        error || status === "failed"
+          ? `Поток завершился с ошибкой: ${error ?? status}`
+          : "Поток завершён.",
+      ),
     );
     return this.#d.finalizeDelivery(run, {
       answer,

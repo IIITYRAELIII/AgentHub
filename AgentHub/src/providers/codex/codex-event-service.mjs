@@ -1,4 +1,9 @@
 import { unlink } from "node:fs/promises";
+import {
+  codexTerminalTraceInput,
+  measureCodexTerminalPhase,
+  measureCodexTerminalQueue,
+} from "./codex-terminal-trace.mjs";
 import { emptyTokenUsage, isGpt62UsageModel } from "../../domain/token-usage.mjs";
 import {
   appendCodexAgentMessageDelta,
@@ -147,6 +152,12 @@ export class CodexEventService {
       // A late task_started from a stopped turn cannot adopt a new unbound
       // input by Thread alone. The new RPC receipt/exact command readback can.
     }
+    const terminalTrace = method === "turn/completed" && d.commandTrace && run?.status === "running"
+      ? codexTerminalTraceInput(run, eventTurnId, "codex-terminal-event-received")
+      : null;
+    if (terminalTrace) d.commandTrace.recordBestEffort({
+      ...terminalTrace, outcome: "succeeded", observedAtMs: receivedAt,
+    });
     if (run && eventTurnId && eventTurnId === run.turnId && run.status === "running") {
       if (method === "error") {
         // Structured provider retry evidence, never inferred from error text or age.
@@ -175,9 +186,12 @@ export class CodexEventService {
         : method === "turn/completed" ? params.turn?.items ?? [] : [];
       for (const item of questionItems) {
         if (item?.type !== "agentMessage" || !item.questions?.length) continue;
-        await d.requestUserInput(item.id, {
-          asyncItem: item, threadId: params.threadId, turnId: eventTurnId,
-        }, run);
+        await measureCodexTerminalPhase(
+          terminalTrace ? d.commandTrace : null, run, eventTurnId, "codex-terminal-question",
+          () => d.requestUserInput(item.id, {
+            asyncItem: item, threadId: params.threadId, turnId: eventTurnId,
+          }, run),
+        );
       }
     }
     if (method !== "mcpServer/elicitation/request" && [
@@ -437,17 +451,31 @@ export class CodexEventService {
       }
       const completedCompaction = params.turn?.items?.findLast?.((item) => d.isCompactionItem(item));
       if (completedCompaction) {
-        await d.beginCompactionCleanup(params.threadId, {
-          turnId: eventTurnId, itemId: completedCompaction.id, compactedAt: params.completedAtMs ?? receivedAt,
-        });
+        await measureCodexTerminalQueue(
+          d.commandTrace, terminalTrace, "codex-terminal-compaction-cleanup",
+          (...timing) => d.beginCompactionCleanup(params.threadId, {
+            turnId: eventTurnId, itemId: completedCompaction.id, compactedAt: params.completedAtMs ?? receivedAt,
+          }, ...timing),
+        );
       }
-      await d.settleCompactionTurn(params.threadId, {
-        turnId: eventTurnId,
-        status: params.turn?.status,
-      });
+      await measureCodexTerminalQueue(
+        d.commandTrace, terminalTrace, "codex-terminal-compaction-settle",
+        (...timing) => d.settleCompactionTurn(params.threadId, {
+          turnId: eventTurnId, status: params.turn?.status,
+        }, ...timing),
+      );
       if (run) {
-        hydrateCodexAgentMessages(run, params.turn?.items, { turnId: eventTurnId });
-        d.replaceActivityGroups(run, d.turnActivityGroups(params.turn));
+        const hydrateTrace = terminalTrace && d.commandTrace.startBestEffortSpan({
+          ...terminalTrace, stage: "codex-terminal-event-hydrate",
+        });
+        let hydrated = false;
+        try {
+          hydrateCodexAgentMessages(run, params.turn?.items, { turnId: eventTurnId });
+          d.replaceActivityGroups(run, d.turnActivityGroups(params.turn));
+          hydrated = true;
+        } finally {
+          hydrateTrace?.finish({ outcome: hydrated ? "succeeded" : "failed" });
+        }
       }
       if (!run) {
         d.turnTokenUsage.delete(eventTurnId);
@@ -465,7 +493,10 @@ export class CodexEventService {
       }
       if (run.status !== "running") return;
       const completedTurnId = eventTurnId ?? run.turnId;
-      if (await d.discardContextCompaction(run, completedTurnId)) return;
+      if (await measureCodexTerminalPhase(
+        terminalTrace ? d.commandTrace : null, run, completedTurnId, "codex-terminal-check-internal",
+        () => d.discardContextCompaction(run, completedTurnId),
+      )) return;
       if (run.observer === true) {
         const tracker = d.consumeTracker(completedTurnId);
         d.speechButtons.delete(completedTurnId);
