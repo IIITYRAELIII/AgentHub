@@ -75,8 +75,8 @@ async function seed(page) {
       window.AgentHub.setTasks(d.workspaceNavigation);
       window.AgentHubTaskBoard.setSnapshot(structuredClone(d));
     };
-    window.__applyCatalog();
     document.querySelector('[data-view-button="dashboard"]').click();
+    window.__applyCatalog();
     window.__catalogActions = [];
     document.addEventListener("agenthub:board-action", e => window.__catalogActions.push(e.detail));
   }, catalogSeedData());
@@ -138,6 +138,7 @@ async function canonicalGeometry(page) {
   const drawerButton=page.locator('[data-mobile-workspaces-open]');
   if(await drawerButton.isVisible()) await drawerButton.click();
   const data=await page.evaluate(()=>{
+    window.__applyCatalog();
     const list=document.querySelector('[data-task-list]');
     const rect=n=>n?.getBoundingClientRect().toJSON();
     const row=[...list.querySelectorAll('.task-workspace-folder-summary')].find(n=>n.querySelector('.task-workspace-folder-name').textContent==='Команда');
@@ -150,7 +151,10 @@ async function canonicalGeometry(page) {
       tokens:[...list.children].flatMap(n=>n.dataset.workspaceFolder?[n.dataset.workspaceFolder,...[...n.querySelectorAll('[data-workspace-id]')].map(w=>`workspace:${w.dataset.workspaceId}`)]:n.dataset.workspaceId?[`workspace:${n.dataset.workspaceId}`]:[])};
   });
   if(await page.locator('[data-mobile-workspace-drawer]').evaluate(n=>n.open)) await page.keyboard.press('Escape');
-  await page.evaluate(()=>document.querySelector('[data-view-button="dashboard"]').click());
+  await page.evaluate(() => {
+    document.querySelector('[data-view-button="dashboard"]').click();
+    window.__applyCatalog();
+  });
   return data;
 }
 
@@ -173,9 +177,11 @@ for (const surface of [
       const nav=page.locator('[data-task-board-scopes]');
       assert.equal(await nav.count(),1);
       assert.equal(await page.locator('[data-task-board-scope-select]').count(),0);
-      assert.equal(await nav.locator('[draggable], [data-workspace-select], [data-workspace-menu], input, select').count(),0);
+      assert.equal(await nav.locator('[data-workspace-select], [data-workspace-menu], input, select').count(),0);
       const destinations=await nav.locator('[data-board-destination]').evaluateAll(nodes=>nodes.map(n=>[n.dataset.boardScope,n.dataset.boardDestination]));
-      assert.deepEqual(destinations,surface.width>959?['active','long','a','z','zero'].map(id=>[`workspace:${id}`,`workspace:${id}`]):[]);
+      const movable = ['notes', ...['active','long','a','z','zero'].map(id => `workspace:${id}`)];
+      assert.deepEqual(destinations,surface.width>959?movable.map(id=>[id,id]):[]);
+      assert.equal(await nav.locator('[draggable]').count(), destinations.length);
       const order=await nav.locator('[data-board-scope^="workspace:"]').evaluateAll(nodes=>nodes.map(n=>n.dataset.boardScope));
       assert.deepEqual(order,['workspace:active','workspace:long','workspace:a','workspace:z','workspace:zero']);
       await checkCounts(page);
