@@ -203,6 +203,43 @@ test("a repeated published Test retains its full own delta when the common paren
     error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("inherited.txt"));
 });
 
+test("native replay uses the sealed agreed main without resurrecting its deleted file", async t => {
+  const f = await fixture(t);
+  const inherited = path.join(f.sourceRoot, "retired-panel.txt");
+  await writeFile(inherited, "panel inherited from agreed main\n");
+  const agreed = await commit(f.sourceRoot, "agreed main after Claim");
+  const result = await f.create("selected change", "new selected\n", agreed);
+  await gitAt(f.sourceRoot, ["checkout", "--detach", agreed]);
+  await rm(inherited);
+  const before = await commit(f.sourceRoot, "dev retires the inherited panel");
+  const tasks = [{ taskId: "selected", baseCommit: f.base, resultCommit: result }];
+  const identity = { policy: "native-dev-merge-v1", taskId: "selected", resultCommit: result,
+    before, mainCommit: agreed,
+    nativeHistoryAuthority: { claimBase: f.base, agreedMainBase: agreed, baseline: null, adoptions: [] } };
+  const merged = await f.compose(before, tasks, { identity });
+  await assert.rejects(gitAt(merged.root, ["cat-file", "-e", "HEAD:retired-panel.txt"]));
+  assert.equal(await gitAt(merged.root, ["show", "HEAD:selection.txt"]), "new selected");
+  assert.equal((await f.compose(before, tasks, { identity })).head, merged.head);
+
+  const input = { git: (args, opts) => gitAt(merged.root, args, opts), baseCommit: before,
+    tasks, merges: merged.merges, head: merged.head, tree: merged.tree, identity };
+  const { agreedMainBase, ...unbound } = identity.nativeHistoryAuthority;
+  await assert.rejects(assertNativeMergedResults({ ...input, identity: { ...identity, nativeHistoryAuthority: unbound } }),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("retired-panel.txt"));
+  await assert.rejects(assertNativeMergedResults({ ...input, identity: { ...identity, mainCommit: f.base } }),
+    { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+
+  await writeFile(path.join(merged.root, "selection.txt"), "old selected\n");
+  await gitAt(merged.root, ["add", "selection.txt"]);
+  await gitAt(merged.root, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
+    "commit", "--amend", "--no-edit"]);
+  const badHead = await gitAt(merged.root, ["rev-parse", "HEAD"]);
+  const badTree = await gitAt(merged.root, ["rev-parse", "HEAD^{tree}"]);
+  await assert.rejects(assertNativeMergedResults({ ...input, head: badHead, tree: badTree,
+    merges: [{ taskId: "selected", resultCommit: result, commit: badHead }] }),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+});
+
 test("an ancestor result cannot silently lose its selected content", async t => {
   const f = await fixture(t);
   const result = await f.create("accepted result", "new head\n");
