@@ -73,6 +73,7 @@
           ? message.responseCitationPresentations
           : [],
         activities: message?.activities ?? [],
+        activityCount: message?.activityCount ?? 0,
         activityGroups: message?.activityGroups ?? [],
         attachments: message?.attachments ?? [],
         withDiff: withDiff === true,
@@ -442,6 +443,9 @@
       },
       sync,
       update,
+      dispose() {
+        details.removeEventListener("toggle", sync);
+      },
     });
   }
 

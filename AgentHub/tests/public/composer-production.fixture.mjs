@@ -214,6 +214,7 @@ async function openFixture(page, {
   themeRegistry = null,
   followSelection = false,
   tracePageReader = null,
+  activityPageReader = null,
 } = {}) {
   const diagnostics = [];
   page.on("pageerror", (error) => diagnostics.push(error.message));
@@ -221,6 +222,7 @@ async function openFixture(page, {
     if (message.type() === "error") diagnostics.push(message.text());
   });
   if (tracePageReader) await page.exposeFunction("__fixtureTracePageReader", tracePageReader);
+  if (activityPageReader) await page.exposeFunction("__fixtureActivityPageReader", activityPageReader);
   await page.addInitScript(({
     initialSnapshot, initialHistory, initialDrafts, authorityAvailable, holdAuthority, attachmentOpenFailure,
     transportSurface, direct, followSelection,
@@ -390,6 +392,14 @@ async function openFixture(page, {
         else if (message.action === "task-history" && message.params.tracePage
           && typeof window.__fixtureTracePageReader === "function") {
           void window.__fixtureTracePageReader(message.params).then(
+            result => respond({ id: message.id, result }),
+            failure => respond({ id: message.id, ok: false, error: String(failure?.message ?? failure) }),
+          );
+          return;
+        }
+        else if (message.action === "task-history" && message.params.activityPage
+          && typeof window.__fixtureActivityPageReader === "function") {
+          void window.__fixtureActivityPageReader(message.params).then(
             result => respond({ id: message.id, result }),
             failure => respond({ id: message.id, ok: false, error: String(failure?.message ?? failure) }),
           );

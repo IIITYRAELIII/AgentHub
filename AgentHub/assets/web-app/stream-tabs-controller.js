@@ -309,7 +309,7 @@
     if (task?.running) return {
       preview: text(user) ? `Вы: ${text(user)}` : answer,
       status: currentLive && (text(live.text) || text(live.reasoning)
-        || live.activities?.length || live.activityGroups?.length) ? "Отвечает" : "Готовит ответ",
+        || live.activityCount || live.activities?.length || live.activityGroups?.length) ? "Отвечает" : "Готовит ответ",
     };
     const failed = task?.failed || task?.error || ["failed", "cancelled"].includes(task?.status);
     if (failed) return { preview: answer || "Ответ не получен",

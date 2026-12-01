@@ -33,7 +33,12 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
       return value;
     };
     await f.poll();
-    const errors = await openFixture(page, { fixtureSnapshot: project(), fixtureHistory: history });
+    const errors = await openFixture(page, { fixtureSnapshot: project(), fixtureHistory: history,
+      activityPageReader: ({ provider, threadId, streamId, activityPage }) => ({
+        provider, threadId, streamId, activityPage: { ...activityPage, groupId: "", generation: "live-actions", nextOffset: null,
+          entries: f.run.activityGroups.flatMap(group => group.activities) },
+      }),
+    });
     if (width === 390) await page.locator("[data-mobile-button='chat']").click();
     const live = page.locator("[data-chat-live]");
     await live.waitFor({ state: "visible" });
@@ -57,9 +62,11 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     assert.match(await live.innerText(), /Current progress continues/u);
     const command = live.getByText("shell_command", { exact: true });
     // Activity bodies are lazy until their real disclosure opens.
+    assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 0);
     await live.locator(".turn-trace-activities > summary").click();
     await command.waitFor({ state: "visible" });
     assert.equal(await command.isVisible(), true);
+    assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 1);
     assert.equal(await live.count(), 1);
     assert.equal(await page.evaluate(() => window.__progressDocument), documentId);
     assert.equal(await page.getByText("Current request", { exact: true }).count(), 1);
@@ -94,4 +101,55 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
         action: event.metadata.action, beforeRun: event.metadata.beforeRun, afterRun: event.metadata.afterRun,
         render: event.metadata.render, snapshotVersion: event.metadata.snapshotVersion })) }));
   } finally { await browser.close(); }
+});
+
+test("historical reasoning opens while its separate action page is pending", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 844 } });
+  const firstAttempt = Promise.withResolvers();
+  const retryAttempt = Promise.withResolvers();
+  const requests = [];
+  try {
+    const fixtureHistory = structuredClone(history);
+    fixtureHistory.items[0].activityCount = 1;
+    fixtureHistory.items[0].activityGroups = [{ id: "thought-1", reasoning: "Reasoning from the common history", activityCount: 1 }];
+    const errors = await openFixture(page, {
+      fixtureHistory, activityPageReader: async params => {
+        requests.push(params);
+        const { provider, threadId, streamId, activityPage } = params;
+        const turnId = await (requests.length === 1 ? firstAttempt.promise : retryAttempt.promise);
+        return { provider, threadId, streamId, activityPage: { ...activityPage, turnId, groupId: "",
+          generation: "stored-actions", nextOffset: null, entries: [{ id: "mcp-1", label: "MCP result", detail: "Requested detail" }] } };
+      },
+    });
+    const article = page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="previous-turn"]');
+    const reasoning = article.locator("details.turn-trace");
+    const actions = article.locator("details.activity-feed");
+    await actions.locator(":scope > summary").waitFor();
+    assert.equal(requests.length, 0);
+    await reasoning.locator(":scope > summary").click();
+    await reasoning.getByText("Reasoning from the common history").waitFor();
+    assert.equal(requests.length, 0);
+    await reasoning.locator(":scope > summary").click();
+    await actions.locator(":scope > summary").click();
+    await actions.getByText("..................", { exact: true }).waitFor();
+    await reasoning.locator(":scope > summary").click();
+    await reasoning.getByText("Reasoning from the common history").waitFor();
+    assert.equal(await actions.getByText("..................", { exact: true }).isVisible(), true);
+    firstAttempt.resolve("wrong-turn");
+    await actions.getByText("Сервер вернул другую страницу действий").waitFor();
+    assert.equal(await actions.getByText("MCP result").count(), 0);
+    await actions.getByRole("button", { name: "Повторить" }).click();
+    await actions.getByText("..................", { exact: true }).waitFor();
+    await actions.locator(":scope > summary").click();
+    await actions.locator(":scope > summary").click();
+    retryAttempt.resolve("previous-turn");
+    await actions.getByText("Requested detail").waitFor();
+    assert.equal(await actions.getByText("..................", { exact: true }).count(), 0);
+    assert.equal(await reasoning.getByText("Reasoning from the common history").isVisible(), true);
+    assert.deepEqual(requests.map(({ provider, threadId, streamId, activityPage }) =>
+      [provider, threadId, streamId, activityPage.turnId, activityPage.scope, activityPage.offset]),
+    Array.from({ length: 2 }, () => ["codex", "thread-a", "stream-a", "previous-turn", "grouped", 0]));
+    assert.deepEqual(errors, []);
+  } finally { firstAttempt.resolve(""); retryAttempt.resolve(""); await browser.close(); }
 });
