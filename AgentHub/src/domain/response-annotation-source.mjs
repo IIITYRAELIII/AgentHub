@@ -1,4 +1,5 @@
 const SOURCE_VERSION = 1;
+export const BODY_SOURCE_VERSION = 2;
 const MAX_IDENTITY_LENGTH = 300;
 const MAX_SOURCE_OFFSET = 1_000_000;
 const MAX_SURFACE_INDEX = 199;
@@ -34,7 +35,8 @@ export function responseAnnotationSourceMessageKey({
 }
 
 export function normalizedResponseAnnotationSource(value) {
-  if (!value || Number(value.version) !== SOURCE_VERSION) return null;
+  const version = Number(value?.version);
+  if (version !== SOURCE_VERSION && version !== BODY_SOURCE_VERSION) return null;
   const provider = cleanIdentity(value.provider, 20).toLowerCase();
   const threadId = cleanIdentity(value.threadId);
   const turnId = cleanIdentity(value.turnId);
@@ -44,6 +46,7 @@ export function normalizedResponseAnnotationSource(value) {
   if (value.clientUserMessageId && (!clientUserMessageId || role !== "user" || turnId || itemId)) return null;
   const surfaceKind = String(value.surfaceKind ?? "").trim();
   const traceGroupId = cleanIdentity(value.traceGroupId);
+  if (version === BODY_SOURCE_VERSION && (role !== "agent" || surfaceKind !== "message-body")) return null;
   if (value.traceGroupId && (!traceGroupId || surfaceKind !== "trace-reasoning" || role !== "agent")) return null;
   const surfaceIndex = Number(value.surfaceIndex);
   const start = Number(value.start);
@@ -60,7 +63,7 @@ export function normalizedResponseAnnotationSource(value) {
     || start < 0 || end <= start || end > MAX_SOURCE_OFFSET
     || !SHA256.test(contentHash) || !SHA256.test(surfaceHash) || !SHA256.test(selectionHash)) return null;
   return {
-    version: SOURCE_VERSION,
+    version,
     provider,
     threadId,
     turnId,

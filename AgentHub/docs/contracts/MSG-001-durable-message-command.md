@@ -130,7 +130,10 @@ a UTF-16 range, and SHA-256 boundaries for canonical source content, rendered
 surface content and the selected range. Intake validates that schema before the
 locator enters a receipt. The same validated object crosses queue, provider
 prompt and history with the original `clientUserMessageId`; no downstream layer
-reconstructs it from selected text, time or order.
+reconstructs it from selected text, time or order. The version-2 agent-body
+variant retains the exact provider-item address and all three hashes while
+excluding adjacent activity groups and reasoning from the canonical body
+digest. It is valid only for the agent message-body surface (ADR-HUB-598).
 
 The selected quote has no separate character limit and is never silently
 truncated during intake or history normalization. General message/transport

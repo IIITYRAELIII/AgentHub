@@ -542,13 +542,16 @@ function visibleUserText(value) {
     .trim();
 }
 
-function responseAnnotationPrompt(request, values) {
+function responseAnnotationPrompt(request, values, clientUserMessageId = "") {
   const payload = normalizedResponseAnnotations(values);
   if (!payload.length) return String(request ?? "");
+  const batch = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(clientUserMessageId)
+    ? `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.\n`
+    : "";
   return "# Response annotations:\n"
     + "Each item contains text selected from an earlier assistant response and may include a user comment. "
     + "Use every selection as context and address every comment in your response.\n"
-    + `<response-annotations>\n${JSON.stringify(payload)}\n</response-annotations>\n\n`
+    + batch + `<response-annotations>\n${JSON.stringify(payload)}\n</response-annotations>\n\n`
     + `## My request:\n${String(request ?? "")}`;
 }
 
