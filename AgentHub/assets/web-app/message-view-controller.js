@@ -147,7 +147,8 @@
         owned.add(key);
       }
       const comment = String(annotation?.annotation ?? "").trim();
-      const quote = comment || String(annotation?.text ?? "").trim();
+      const quote = comment || String(target?.candidate.text ?? "").trim();
+      const originalQuote = comment || String(annotation?.text ?? "").trim();
       const source = globalThis.AgentHubMessageDisclosure?.normalizedResponseAnnotationSource?.(
         annotation?.source,
       );
@@ -157,6 +158,7 @@
         label: `Цитата ${index}`,
         ...(!interactive && (locator?.explicitBatch || eligible.length > 1) ? { unavailable: true } : {}),
         quote: interactive ? quote : "",
+        ...(interactive && quote !== originalQuote ? { originalQuote } : {}),
         annotation: comment,
         targetMessageKey: interactive ? messageKey(target.candidate, target.offset) : "",
         ...(interactive && source ? { source } : {}),
@@ -177,6 +179,7 @@
       interactive,
       label: String(citation?.label ?? (Number.isSafeInteger(index) ? `Цитата ${index}` : "Цитата")),
       quote: interactive ? String(citation?.quote ?? "").trim() : "",
+      ...(interactive && citation?.originalQuote ? { originalQuote: citation.originalQuote } : {}),
       ...(citation?.unavailable ? { unavailable: "Не удалось однозначно определить цитату" } : {}),
       ...(interactive ? { index, targetMessageKey } : {}),
     };

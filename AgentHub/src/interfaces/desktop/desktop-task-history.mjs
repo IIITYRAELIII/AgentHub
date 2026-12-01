@@ -630,9 +630,15 @@ export function createDesktopTaskHistoryFactory({
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))
           .filter(user => user.role === "user" && user.responseAnnotations?.length)
-          .map(user => ({ provider, threadId: selectedThreadId, turnId: source.turnId, role: "user",
-            itemId: user.itemId, clientUserMessageId: user.clientUserMessageId,
-            sourceOccurrenceId: user.sourceOccurrenceId, responseAnnotations: user.responseAnnotations }))
+          .map(user => {
+            const text = user.responseAnnotations.some(annotation => !String(annotation?.annotation ?? "").trim())
+              ? displayUserPrompt(user.responseAnnotationRequest ?? responseAnnotationDetails(user.text)?.request) : "";
+            return { provider, threadId: selectedThreadId, turnId: source.turnId, role: "user",
+              itemId: user.itemId, clientUserMessageId: user.clientUserMessageId,
+              sourceOccurrenceId: user.sourceOccurrenceId, responseAnnotations: user.responseAnnotations,
+              ...(text ? { text } : {}),
+            };
+          })
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
@@ -645,8 +651,13 @@ export function createDesktopTaskHistoryFactory({
         precedingAnnotations,
       };
       const loaded = { ...result, annotationSource };
-      return Buffer.byteLength(JSON.stringify(loaded)) <= (params.maxResponseBytes ?? 3_500_000)
-        ? loaded : result;
+      const maxBytes = params.maxResponseBytes ?? 3_500_000;
+      if (Buffer.byteLength(JSON.stringify(loaded)) <= maxBytes) return loaded;
+      // Older source proofs never depended on the preceding user bodies.
+      if (!precedingAnnotations.some(user => user.text)) return result;
+      const legacy = { ...result, annotationSource: { ...annotationSource,
+        precedingAnnotations: precedingAnnotations.map(({ text, ...user }) => user) } };
+      return Buffer.byteLength(JSON.stringify(legacy)) <= maxBytes ? legacy : result;
     }
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });

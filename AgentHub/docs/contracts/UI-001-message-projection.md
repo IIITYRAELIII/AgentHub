@@ -384,8 +384,11 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   response body must not create a second detached citation.
   Legacy references without target metadata retain the nearest preceding
   annotated-user compatibility mapping by canonical message key. The renderer
-  renders the user's annotation/comment text and exposes a keyboard-operable
-  jump to that exact annotation card only when the target annotation exists.
+  displays the user's comment on the addressed annotation, or the body of
+  that exact user command when the comment is empty. With neither text it
+  displays only `Цитата N`. The user annotation retains the original selected
+  fragment. The response exposes a keyboard-operable jump to that exact
+  annotation card only when the target annotation exists.
   Missing mappings render non-interactive
   `Цитата N`. An ambiguous retained index or a failed explicit batch lookup
   explains why there is no link. User-authored marker-like literals and code remain ordinary user
@@ -433,7 +436,9 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   the visible projection, the history owner can read the exact retained item
   by provider, Thread, turn and item within the selected Stream. The browser
   reveals it only after the same three hashes pass. A missing or unconfirmed
-  source gives an explicit result, including after reload. The addressed read
+  source gives an explicit result, including after reload. Existing locators
+  bound to the earlier response-card text can still reveal the verified
+  original rendering. The addressed read
   neither refreshes the provider nor repairs retained history. See
   ADR-HUB-598.
   New agent body locators use version 2. Their canonical hash binds the

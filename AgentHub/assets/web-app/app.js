@@ -8528,6 +8528,7 @@ function renderResponseCitation(citation) {
       type: "button",
       "data-response-citation-index": String(control.index),
       "data-response-citation-target": control.targetMessageKey,
+      ...(control.originalQuote ? { "data-response-citation-original-quote": control.originalQuote } : {}),
       title: control.quote ? `Перейти к цитате: ${control.quote}` : "Перейти к цитате",
     } : {}),
   }, [
@@ -8728,17 +8729,36 @@ async function openResponseCitationSource(button, commandId) {
     : "Не удалось подтвердить исходный фрагмент цитаты.");
 }
 
-async function verifiedCitationSurface(message, surface, source, verifiedContentHash) {
+async function verifiedCitationSurface(surface, source, contentDigest) {
   const range = domRangeFromOffsets(surface, source.start, source.end);
   if (!range) return false;
   const rendered = surface.textContent;
   const [contentHash, surfaceHash, selectionHash] = await Promise.all([
-    verifiedContentHash ?? responseAnnotationSha256(responseAnnotationSourceContent(message, source)),
+    contentDigest,
     responseAnnotationSha256(rendered),
     responseAnnotationSha256(range.toString().trim()),
   ]);
   return surface.textContent === rendered
     && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash });
+}
+
+async function matchingCitationSurface(message, surface, source, verifiedContentHash) {
+  const contentDigest = verifiedContentHash ?? responseAnnotationSha256(responseAnnotationSourceContent(message, source));
+  if (await verifiedCitationSurface(surface, source, contentDigest)) return surface;
+
+  // Previously saved offsets include the old card text. Reconstruct that
+  // presentation only for an exact source read, leaving the current card alone.
+  const selector = "[data-response-citation-original-quote]";
+  if (await contentDigest !== source.contentHash || !surface.querySelector(selector)) return null;
+  const original = surface.cloneNode(true);
+  for (const card of original.querySelectorAll(selector)) {
+    const text = card.dataset.responseCitationOriginalQuote;
+    const quote = card.querySelector(".msg-response-citation-quote");
+    if (quote) quote.textContent = text;
+    else card.append(el("span", { class: "msg-response-citation-quote", text }));
+    delete card.dataset.responseCitationOriginalQuote;
+  }
+  return await verifiedCitationSurface(original, source, contentDigest) ? original : null;
 }
 
 async function loadCitationBody(source, streamId, commandId) {
@@ -8753,7 +8773,7 @@ async function loadCitationBody(source, streamId, commandId) {
   renderAgentResponseBody(surface, { ...message,
     responseCitationPresentations: MessageView.responseCitationPresentations(context, context.length - 1),
   }, message.text);
-  return await verifiedCitationSurface(message, surface, source, contentHash) ? surface : null;
+  return matchingCitationSurface(message, surface, source, contentHash);
 }
 
 async function focusResponseCitationSource(button, { current, streamId, commandId }) {
@@ -8789,11 +8809,12 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     }
     projection = { ...projection, message: { ...projection.message, activityGroups: [group] } };
   }
-  let surface = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
-  if (!article || !surface || !await verifiedCitationSurface(projection.message, surface, source)
-    || !article.isConnected) {
-    if (!current()) return false;
-    surface = await loadCitationBody(source, streamId, commandId);
+  const candidate = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
+  let surface = article && candidate ? await matchingCitationSurface(projection.message, candidate, source) : null;
+  if (!current()) return false;
+  if (!article?.isConnected) surface = null;
+  if (!surface || (surface !== candidate && !recoveredTraceSurface)) {
+    surface ??= await loadCitationBody(source, streamId, commandId);
     if (!surface || !current()) return false;
     const quotingArticle = button.closest("article.msg, details.msg");
     if (!quotingArticle) return false;
@@ -8803,11 +8824,9 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     ]);
     quotingArticle.before(article);
     recoveredCitationSource = article;
-  }
-  if (!current()) return false;
-  if (recoveredTraceSurface) {
+  } else if (recoveredTraceSurface) {
     article.querySelector("[data-citation-trace]")?.remove();
-    article.append(el("section", { "data-citation-trace": "" }, [recoveredTraceSurface]));
+    article.append(el("section", { "data-citation-trace": "" }, [surface]));
   }
   const highlight = highlightResponseAnnotationRange(surface, source.start, source.end);
   if (!highlight) return false;
