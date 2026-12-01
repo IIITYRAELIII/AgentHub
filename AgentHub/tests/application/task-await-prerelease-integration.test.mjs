@@ -783,8 +783,58 @@ test("ordinary Accept reconciles an already-promoted append under its original I
   f.taskBoard.commitWorkflowTransition = commitStatus;
   f.taskBoard.lifecycleOutcome = read;
   f.taskGitWorkspaces.recoverProcessTreeGuard = async () => ({ recovered: true });
-  const recovered = await f.lifecycle.reconcileUnknownWorkflowStatus({ taskId: next.id, operationId: "warm-original",
+  const reconcile = () => f.lifecycle.reconcileUnknownWorkflowStatus({ taskId: next.id, operationId: "warm-original",
     projectRoot: f.primary, guardId: "warm-exact-guard", proof: { confirmed: true } });
+  const journalFile = path.join(path.dirname(held.releaseRoot), "native-preparation.json");
+  const journalBytes = await readFile(journalFile);
+  const oldCheckpoint = Buffer.from(JSON.parse(journalBytes).before.checkpointBytes, "base64");
+  const releaseRef = "refs/heads/PreRelease";
+  const prepare = f.releaseGitWorkspaces.prepareCandidate.bind(f.releaseGitWorkspaces);
+  const assertGuard = f.taskGitWorkspaces.assertNoProcessTreeGuardOwned.bind(f.taskGitWorkspaces);
+  for (const boundary of ["after the first promoted read", "before the Task CAS"]) {
+    let enteredCommit = false;
+    let rewound = false;
+    const rewind = async () => {
+      if (rewound) return;
+      rewound = true;
+      await git(held.releaseRoot, "update-ref", "--no-deref", "HEAD", pending);
+      await git(held.releaseRoot, "update-ref", releaseRef, held.preReleaseHead, pending);
+      await writeFile(held.checkpointFile, oldCheckpoint);
+    };
+    f.releaseGitWorkspaces.prepareCandidate = ({ validateBeforeCommit, commitPrepared, ...request }) => prepare({
+      ...request,
+      validateBeforeCommit: async input => {
+        await validateBeforeCommit(input);
+        if (boundary === "after the first promoted read") await rewind();
+      },
+      commitPrepared: (...args) => {
+        enteredCommit = true;
+        return commitPrepared(...args);
+      },
+    });
+    f.taskGitWorkspaces.assertNoProcessTreeGuardOwned = async (...args) => {
+      await assertGuard(...args);
+      if (boundary === "before the Task CAS" && enteredCommit) await rewind();
+    };
+
+    await assert.rejects(reconcile(), { code: "AWAIT_PREPARATION_UNKNOWN" });
+    assert.ok(rewound, boundary);
+    assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing", boundary);
+    assert.equal(f.taskBoard.lifecycleTransition("warm-original").phase, "pending_git", boundary);
+    assert.equal(read("warm-original"), null, boundary);
+    assert.equal(await git(held.releaseRoot, "rev-parse", releaseRef), held.preReleaseHead, boundary);
+    assert.equal(await git(held.releaseRoot, "rev-parse", "HEAD"), pending, boundary);
+    await assert.rejects(git(held.releaseRoot, "symbolic-ref", "-q", "HEAD"));
+    assert.deepEqual(await readFile(held.checkpointFile), oldCheckpoint, boundary);
+    assert.deepEqual(await readFile(journalFile), journalBytes, boundary);
+
+    await git(held.releaseRoot, "update-ref", releaseRef, pending, held.preReleaseHead);
+    await git(held.releaseRoot, "symbolic-ref", "HEAD", releaseRef);
+    await writeFile(held.checkpointFile, checkpoint);
+  }
+  f.releaseGitWorkspaces.prepareCandidate = prepare;
+  f.taskGitWorkspaces.assertNoProcessTreeGuardOwned = assertGuard;
+  const recovered = await reconcile();
   assert.equal(recovered.result.task.workflowStatus, "awaiting_implementation");
   assert.equal(await git(held.releaseRoot, "rev-parse", "PreRelease"), pending);
   assert.deepEqual(await readFile(held.checkpointFile), checkpoint);

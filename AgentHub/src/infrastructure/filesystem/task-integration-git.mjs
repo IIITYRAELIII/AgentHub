@@ -2470,7 +2470,10 @@ export class TaskIntegrationGitService {
         return current;
       };
       const verifyPromotedCheckout = async () => {
-        if ((await readPromotion()).oldCheckpoint) throw interruptedAwaitRefusal("new checkpoint was not confirmed");
+        const current = await readPromotion();
+        if (current.oldCheckpoint || current.branch !== composition.head || current.checkout !== branchRef) {
+          throw interruptedAwaitRefusal("original still requires promotion admission");
+        }
       };
       if (archive && journal?.phase === "published-notes-archived") journal = null;
       if (journal && journal.phase !== "completed" && journal.phase !== "rolled_back"
@@ -2556,7 +2559,10 @@ export class TaskIntegrationGitService {
       // A fetch only imports objects. Check the live inputs after it, just
       // before creating the new journal and changing the checkout.
       if (!newOrdinaryPromotion) await validate();
-      if (reused) {
+      if (samePromotedOriginal) {
+        // Guard-only recovery may settle the promoted candidate but has no Git promotion permit.
+        await verifyPromotedCheckout();
+      } else if (reused) {
         if (await git(["rev-parse", `${branchRef}^{commit}`]) !== composition.head) throw new Error("Native candidate ref changed");
         await requireCheckout(composition.head);
       } else {
@@ -2619,7 +2625,7 @@ export class TaskIntegrationGitService {
         await validate();
         const current = preparedPromotion ? await readPromotion() : null;
         promotionPhase = "ref promotion";
-        if (current && !samePromotedOriginal) {
+        if (current) {
           if (typeof admitAwaitPromotion !== "function") throw interruptedAwaitRefusal("promotion admission is unavailable");
           const permit = await admitAwaitPromotion();
           if (permit.manifestHash !== manifestHash || permit.head !== composition.head || permit.tree !== composition.tree) {
