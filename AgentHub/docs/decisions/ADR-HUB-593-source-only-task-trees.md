@@ -12,10 +12,10 @@ fields in its destination. The resulting merge has the actual Task commit as
 its second parent. Conflict recovery and verification bind that same parent
 and recompute the source input. The destination owns its version and notes.
 Historical branches without the source projection remain readable with their
-original metadata checks. There is no rewrite of a historical Task result.
+original metadata checks. For a known source-only result, restoring any\nrelease field or root CHANGELOG refuses composition. There is no rewrite of a historical Task result.
 
 PreRelease and its installer remain versioned. The release manager's existing
 version and notes preparation uses the composed tree, with the selected source
 and publisher metadata separately proved. A local branch build uses the agreed
-main version only in its private build checkout and restores those files before
+version of the projection's agreed main parent only in its private build checkout and restores those files before
 checking its exact source again.

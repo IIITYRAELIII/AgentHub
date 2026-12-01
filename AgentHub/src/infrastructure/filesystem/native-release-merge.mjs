@@ -302,7 +302,7 @@ export async function assertNativeTaskHistories({ git, baseCommit, tasks, histor
       ":(glob)**/package.json", ":(glob)**/package-lock.json",
     ], { rawOutput: true })).split("\0").filter(Boolean);
     const notes = changedMetadata.filter(file => file !== ROOT_CHANGELOG && matchesMetadata(file, ["CHANGELOG.md"]));
-    const projected = changedMetadata.includes(ROOT_CHANGELOG) && await taskSourceProjection(git, task);
+    const projected = await taskSourceProjection(git, task);
     const packages = changedMetadata.filter(file => matchesMetadata(file, ["package.json", "package-lock.json"])
       && !(projected && ["AgentHub/package.json", "AgentHub/package-lock.json"].includes(file)));
     const legacyBases = notes.length || packages.length

@@ -14,6 +14,7 @@ import {
 import {
   materializeTaskSourceTree,
   projectTaskSource,
+  taskSourceVersionOwner,
 } from "../../../src/infrastructure/filesystem/task-source-projection.mjs";
 
 import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
@@ -168,4 +169,48 @@ test("a real content conflict issues the original Task parent and resumes withou
   assert.equal(await f.gitAt(issued, ["show", "-s", "--format=%P", merged.head]), before + " " + resultCommit);
   assert.equal(await f.gitAt(issued, ["show", merged.head + ":CHANGELOG.md"]), "Release 2.1.0");
   assert.equal(await f.git(["rev-parse", "HEAD"]), before);
+});
+
+test("source-only lineage refuses release fields or a restored CHANGELOG without discarding ordinary npm edits", async t => {
+  const f = await repository(t);
+  const projected = await projectTaskSource(f.git, f.main);
+  await f.git(["switch", "-c", "task", projected]);
+  for (const [file, value] of [
+    [f.source + "package.json", { ...f.pkg, scripts: { ...f.pkg.scripts, smoke: "node smoke.mjs" } }],
+    [f.source + "package-lock.json", f.lock],
+    ["CHANGELOG.md", "Reintroduced notes\n"],
+  ]) {
+    await f.write(file, value);
+    await f.git(["add", "--all"]);
+    await f.git(["commit", "-m", "Restore release metadata"]);
+    const resultCommit = await f.git(["rev-parse", "HEAD"]);
+    const tasks = [{ taskId: "source-only-metadata", baseCommit: f.main, resultCommit }];
+    for (const policy of ["native-dev-merge-v1", NATIVE_RELEASE_POLICY]) {
+      await assert.rejects(prepareNativeGitObjects({ git: f.git, baseCommit: f.main, tasks,
+        identity: { policy, baseCommit: f.main, tasks } }), /Source-only Task result restores release metadata/u);
+    }
+    await f.git(["switch", "--detach", projected]);
+  }
+});
+
+test("local build provenance keeps the original versioned main even after main contains the Task", async t => {
+  const f = await repository(t);
+  const projected = await projectTaskSource(f.git, f.main);
+  await f.git(["switch", "-c", "task", projected]);
+  await f.write(f.source + "file.txt", "source");
+  await f.git(["add", "--all"]);
+  await f.git(["commit", "-m", "Task source"]);
+  const result = await f.git(["rev-parse", "HEAD"]);
+  assert.equal(await taskSourceVersionOwner(f.git, result), f.main);
+  const tree = await materializeTaskSourceTree(f.git, result, f.main);
+  const published = await f.git(["commit-tree", tree, "-p", f.main, "-p", result, "-m", "Release Task result"]);
+  await f.git(["update-ref", "refs/heads/main", published, f.main]);
+  assert.equal(await f.git(["merge-base", "refs/heads/main", result]), result);
+  await f.write(f.source + "additional.txt", "late source-only edit");
+  await f.git(["add", "--all"]);
+  await f.git(["commit", "-m", "Continue published Task"]);
+  const continued = await f.git(["rev-parse", "HEAD"]);
+  assert.equal(await f.git(["merge-base", "refs/heads/main", continued]), result);
+  assert.equal(await taskSourceVersionOwner(f.git, result), f.main);
+  assert.equal(await taskSourceVersionOwner(f.git, continued), f.main);
 });

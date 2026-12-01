@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { readRuntimeManifest } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
-import { materializeTaskPackageVersions } from "../infrastructure/filesystem/task-source-projection.mjs";
+import { materializeTaskPackageVersions, taskSourceVersionOwner } from "../infrastructure/filesystem/task-source-projection.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 
 const execute = promisify(execFile);
@@ -15,12 +15,19 @@ const allowedRef = /^refs\/(?:heads|remotes)\/[^ \x00-\x20]+$/u;
 const gitEnvironment = () => Object.fromEntries(Object.entries(process.env)
   .filter(([key]) => !/^GIT_/iu.test(key) || key === "GIT_EXEC_PATH"));
 
-async function git(root, ...arguments_) {
-  const { stdout } = await execute("git", ["-C", root, ...arguments_], {
-    env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+function git(root, ...args) {
+  return gitCommand(root, args);
+}
+
+async function gitCommand(root, args, { input, rawOutput = false, env = {} } = {}) {
+  const invocation = execute("git", ["-C", root, "--no-replace-objects", ...args], {
+    env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", ...env },
+    encoding: rawOutput ? "buffer" : "utf8",
     timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
   });
-  return stdout.trim();
+  if (input != null) invocation.child.stdin.end(input);
+  const { stdout } = await invocation;
+  return rawOutput ? stdout : stdout.trim();
 }
 
 async function localSources(runtimeRoot) {
@@ -112,7 +119,7 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     // Materialize the exact agreed-main version in the existing private build
     // checkout. The selected Task and its recorded publicationRevision remain
     // source-only, and the checkout is restored before the source recheck.
-    const base = await git(scratch, "merge-base", "refs/heads/main", subject.commit);
+    const base = await taskSourceVersionOwner((args, options) => gitCommand(scratch, args, options), subject.commit);
     const lockPath = path.join(sourceRoot, "package-lock.json"), packagePath = path.join(sourceRoot, "package.json");
     const lock = await readFile(lockPath, "utf8");
     const [mainPackage, mainLock] = await Promise.all([

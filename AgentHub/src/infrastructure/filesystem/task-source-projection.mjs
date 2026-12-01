@@ -144,17 +144,41 @@ export function materializeTaskPackageVersions(manifest, lock, ownerManifest, ow
   };
 }
 
-// The base ref is still the exact agreed main. Only its deterministic
-// projection being in the result's ancestry enables the source-only path.
+async function sourceProjectionCandidates(git, history) {
+  return String(await git(["log", "--format=%H%x09%P", "--grep=^" + projectionMessage + "$", ...history]))
+    .split(/\r?\n/u).filter(Boolean).map(line => line.split("\t"));
+}
+
+async function assertSourceOnlyResult(git, result) {
+  const source = await readTree(git, result);
+  if (!source || source.root.has(notesFile) || versionFields(source).some(value => Object.hasOwn(value, "version"))) {
+    throw new Error("Source-only Task result restores release metadata");
+  }
+}
+
+// The agreed-main base ref is still the custody authority. Recognize its
+// exact projection before looking for release fields in the result itself.
 export async function taskSourceProjection(git, task) {
-  if (!task.baseCommit || await git(["ls-tree", task.resultCommit, "--", notesFile])) return null;
-  const source = await readTree(git, task.resultCommit);
-  if (!source) return null;
+  if (!task.baseCommit) return null;
+  const candidates = await sourceProjectionCandidates(git, ["--ancestry-path", task.baseCommit + ".." + task.resultCommit]);
+  const projected = candidates.filter(([, parent]) => parent === task.baseCommit);
+  if (!projected.length) return null;
   const base = await projectTaskSource(git, task.baseCommit);
-  if (!base) return null;
-  const ancestors = String(await git(["merge-base", "--all", base, task.resultCommit],
-    { acceptableExitCodes: [1] })).split(/\r?\n/u);
-  return ancestors.includes(base) ? { base } : null;
+  if (!projected.some(([commit]) => commit === base)) return null;
+  await assertSourceOnlyResult(git, task.resultCommit);
+  return { base };
+}
+
+// A source-only Task keeps the version of the agreed main that created its
+// first-parent projection, including after this Task is contained in main.
+export async function taskSourceVersionOwner(git, result) {
+  const candidates = await sourceProjectionCandidates(git, ["--first-parent", result]);
+  for (const [commit, parent] of candidates) {
+    if (!oid.test(parent) || await projectTaskSource(git, parent) !== commit) continue;
+    await assertSourceOnlyResult(git, result);
+    return parent;
+  }
+  throw new Error("Source-only branch has no verified versioned main parent");
 }
 
 // Adapt Git's right-hand tree to the metadata of the common ancestor. Its
