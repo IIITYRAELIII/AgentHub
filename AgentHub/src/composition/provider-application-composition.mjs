@@ -1,4 +1,5 @@
 import { taskRunIsActive } from "../domain/task-runs.mjs";
+import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
 import { retargetTelegramClientSelections } from "../application/client-task-selection-service.mjs";
 import { StreamContextMaintenanceService } from "../application/stream-context-maintenance-service.mjs";
 import { UsageSyncAutoService } from "../application/usage-sync-auto-service.mjs";
@@ -194,6 +195,7 @@ export async function createProviderApplicationComposition({
   hubMcpService.setDeferredInputs(() => runtimeData.deferredInputs.diagnostics());
 
   let correctCommittedTerminal = async () => ({ corrected: false });
+  const readStoppedTurnRollout = createStoppedTurnRolloutReader(commandTraceService);
   const codexObservability = createCodexObservabilityComposition({
     config,
     sendRpc: api.sendRpc,
@@ -414,6 +416,7 @@ export async function createProviderApplicationComposition({
     saveState: api.saveState,
   });
   const providerSnapshots = createProviderSnapshotComposition({
+    readStoppedTurnRollout,
     readClaudeSessionSnapshot,
     findProject,
     saveState: api.saveState,

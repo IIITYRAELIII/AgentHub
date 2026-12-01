@@ -539,3 +539,32 @@ test("terminal resolver does not delay an exact final without generated images",
   assert.deepEqual(await resolver({ threadId: "thread-1" }, "turn-text"), []);
   assert.equal(reads, 1);
 });
+
+test("a stopped turn waits for late images if the rollout or tracker still expects an output", async () => {
+  for (const reason of ["tracker", "tool", "other-turn", "unavailable"]) {
+    const turnId = "turn-image";
+    let reads = 0;
+    const resolver = createCodexTerminalAttachmentResolver({
+      retryDelaysMs: [0, 0],
+      readRolloutActivity: async () => {
+        reads += 1;
+        if (reads === 2) return { generatedImageSources: {
+          [turnId]: [{ type: "generated-path", value: "image.png" }],
+        } };
+        return {
+          terminalStatusesByTurnId: { [reason === "other-turn" ? "other" : turnId]: "aborted" },
+          sourceUnavailable: reason === "unavailable",
+          activityGroups: reason === "tool" ? { [turnId]: [{ activities: [
+            { type: "tool", detail: "image_gen__imagegen", status: "running" },
+          ] }] } : {},
+        };
+      },
+      importAttachments: async () => [{ id: "image" }],
+    });
+    const result = await resolver({ rolloutPath: "rollout.jsonl" }, turnId, {
+      imageGenerationCount: reason === "tracker" ? 1 : 0,
+    });
+    assert.deepEqual(result, [{ id: "image" }], reason);
+    assert.equal(reads, 2, reason);
+  }
+});
