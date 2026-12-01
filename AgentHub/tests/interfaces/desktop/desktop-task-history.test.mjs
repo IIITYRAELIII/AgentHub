@@ -848,6 +848,90 @@ test("desktop task history preserves existing messages with legacy context ident
   assert.deepEqual(result.items.map((item) => item.id), ["real-turn", "probe-turn"]);
 });
 
+test("cold history hides the retained copy of a Codex browser control by its exact item ID", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-browser-control-history-"));
+  const filePath = path.join(directory, "tasks.json");
+  const binding = { provider: "codex", threadId: "thread-1", projectRoot: directory };
+  const marker = '::browser-complete{title="Checked browser access"}';
+  const control = {
+    id: "browser-control", sourceItemId: "browser-control", phase: "commentary", reasoning: marker,
+    activities: [{ id: "tool-1", type: "tool", label: "Browser" }],
+  };
+  let store = new LocalTaskSyncStore({ filePath });
+  try {
+    await store.load();
+    const historyOwner = new ManagedRunHistoryService({
+      taskSyncStore: store, mergeActiveHistory: mergeActiveTaskHistory,
+      hubExecutionOwner: "hub", nowIso: () => "2026-12-01T10:01:00Z",
+      nowMs: () => Date.parse("2026-12-01T10:01:00Z"),
+    });
+    const run = {
+      ...binding, id: "managed-run", turnId: "aborted", promptPreview: "Check browser",
+      startedAt: "2026-12-01T10:00:00Z", responseText: marker,
+      responseItemId: control.sourceItemId, activityGroups: [control],
+    };
+    await historyOwner.persist(run, { status: "aborted", active: false });
+    const [aborted] = store.history(binding);
+    const copy = aborted.messages.find(message => message.role === "agent");
+    assert.equal(copy.itemId, control.sourceItemId);
+    assert.equal(copy.phase, undefined);
+    await store.recordHistory(binding, [
+      aborted,
+      {
+        ...aborted, id: "different-item", prompt: "Keep another item",
+        startedAt: "2026-12-01T10:02:00Z",
+        messages: [copy, { ...copy, itemId: "another-item" }],
+      },
+      {
+        ...aborted, id: "explicit-final", prompt: "Keep the exact final",
+        startedAt: "2026-12-01T10:03:00Z", messages: [{ ...copy, phase: "final_answer" }],
+      },
+      {
+        ...aborted, id: "another-turn", prompt: "Keep the other turn",
+        startedAt: "2026-12-01T10:04:00Z", activityGroups: [], messages: [copy],
+      },
+      {
+        ...aborted, id: "partial", prompt: "Keep the partial answer",
+        startedAt: "2026-12-01T10:05:00Z",
+        activityGroups: [control, {
+          ...control, id: "partial", sourceItemId: "partial", phase: "partial_answer", activities: [],
+        }],
+        messages: [copy, { ...copy, itemId: "partial", phase: "partial_answer" }],
+      },
+    ]);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    const retained = store.history(binding);
+    const { desktopTaskHistory, calls } = fixture({ run: null, history: retained });
+    const result = await desktopTaskHistory({ ...binding, includeActive: false, coldHistory: true, limit: 5 });
+    const turns = new Map(result.items.map(item => [item.id, item]));
+    assert.equal(turns.get("aborted").answer, "");
+    assert.deepEqual(turns.get("aborted").messages.map(message => message.role), ["user"]);
+    assert.equal(turns.get("aborted").activityGroups[0].reasoning, "");
+    assert.equal(turns.get("aborted").activityGroups[0].activities[0].id, "tool-1");
+    for (const [turnId, itemId] of [
+      ["different-item", "another-item"], ["explicit-final", copy.itemId], ["another-turn", copy.itemId],
+    ]) {
+      const turn = turns.get(turnId);
+      assert.equal(turn.answer, marker);
+      assert.deepEqual(turn.messages.filter(message => message.role === "agent")
+        .map(message => [message.itemId, message.text]), [[itemId, marker]]);
+    }
+    assert.equal(turns.get("explicit-final").messages[0].phase, "final_answer");
+    const partial = turns.get("partial");
+    assert.equal(partial.answer, "");
+    assert.equal(partial.messages[0].itemId, "partial");
+    assert.equal(partial.activityGroups[1].reasoning, marker);
+    assert.deepEqual(store.history(binding), retained);
+    assert.equal(retained.find(turn => turn.id === "aborted").answer, marker);
+    assert.equal(calls.refreshes, 0);
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("verified old probe identity cannot reappear as a fresh final after restart", async () => {
   const oldTurnId = "01a07cd5-b5cc-7b30-8078-e6abc2e9ce01";
   const oldClientId = "agent-hub-context-probe:de823030-9f98-40e6-9d93-066062d977c6";

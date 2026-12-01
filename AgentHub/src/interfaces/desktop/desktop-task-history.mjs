@@ -13,7 +13,7 @@ import {
 import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
 import { normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
-import { isCodexBrowserCompletion, presentAssistantTraceGroup } from "../../domain/codex-browser-control.mjs";
+import { presentAssistantTraceGroup, presentCodexHistoryMessages } from "../../domain/codex-browser-control.mjs";
 import {
   canonicalizeUserMessages,
   mergedUserMessageSnapshotAuthority,
@@ -834,6 +834,10 @@ export function createDesktopTaskHistoryFactory({
         const source = pageSources[index];
         const itemProvider = source?.provider ?? provider;
         const itemThreadId = source?.threadId ?? selectedThreadId;
+        const messages = Array.isArray(item.messages) ? item.messages : [];
+        const presented = itemProvider === "codex"
+          ? presentCodexHistoryMessages(item, messages)
+          : { messages, answer: String(item.answer ?? "") };
         const auditedOrigins = new Map();
         const auditedOriginForClientMessage = (clientUserMessageId) => {
           const clientId = String(clientUserMessageId ?? "").trim();
@@ -894,7 +898,7 @@ export function createDesktopTaskHistoryFactory({
           ...(promptOrigin ? { promptOrigin } : {}),
           promptAnnotations: normalizedResponseAnnotations(item.promptAnnotations),
           promptRequest: String(item.promptRequest ?? ""),
-          answer: String(item.answer ?? "").slice(0, maxAnswerChars),
+          answer: presented.answer.slice(0, maxAnswerChars),
           status: String(item.status ?? ""),
           active: item.active === true,
           completed: item.completed === true,
@@ -909,10 +913,7 @@ export function createDesktopTaskHistoryFactory({
             : {}),
           messages: (() => {
             const sourceMessages = coalesceInterstreamRootAlias(
-              (Array.isArray(item.messages) ? item.messages : []).filter(message => (
-                itemProvider !== "codex" || message?.role !== "agent"
-                  || !isCodexBrowserCompletion(message.text, message.phase)
-              )).map((message) => {
+              presented.messages.map((message) => {
                 const identity = consistentInterstreamRecordIdentity({
                   clientUserMessageIds: [message?.clientUserMessageId],
                   origins: [message?.origin ?? message?.messageOrigin],

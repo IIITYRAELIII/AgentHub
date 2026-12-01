@@ -27,3 +27,31 @@ export function presentAssistantTraceGroup(group, provider) {
   }
   return assistantTraceAnnotationPresentation(group);
 }
+
+export function presentCodexHistoryMessages(turn, messages) {
+  const answer = String(turn.answer ?? "");
+  const groups = Array.isArray(turn.activityGroups) ? turn.activityGroups : [];
+  const controlItemIds = new Set();
+  for (const group of groups) {
+    if (group?.sourceItemId && isCodexBrowserCompletion(group.reasoning, group.phase)) {
+      controlItemIds.add(group.sourceItemId);
+    }
+  }
+  // Older managed history copied the selected commentary item into the answer
+  // and a phase-less agent message. Only the same turn's native item proves it.
+  const answerText = answer.trimEnd();
+  let removedAnswerCopy = false;
+  const visible = messages.filter(message => {
+    if (message?.role !== "agent") return true;
+    const parentAgent = message.kind !== "subagent";
+    const phase = message.phase || (parentAgent && controlItemIds.has(message.itemId) ? "commentary" : "");
+    if (!isCodexBrowserCompletion(message.text, phase)) return true;
+    if (parentAgent && String(message.text).trimEnd() === answerText) removedAnswerCopy = true;
+    return false;
+  });
+  const otherAnswerSource = removedAnswerCopy && visible.some(message =>
+    message?.role === "agent" && message.kind !== "subagent"
+    && message.phase !== "partial_answer"
+    && String(message.text ?? "").trimEnd() === answerText);
+  return { messages: visible, answer: removedAnswerCopy && !otherAnswerSource ? "" : answer };
+}
