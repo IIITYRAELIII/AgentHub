@@ -548,9 +548,12 @@ Known phased Codex rollout items retain their native item identity and phase
 through observation and active-history projection. The root prompt retains its
 place in the conversation. Accepted inputs during the same turn and the
 visible commentary and labelled partial answers appear once in the adjacent exchange,
-in provider order. The right-hand exchange starts open during the turn and
-collapses when the final turn is rendered. It can be reopened from retained
-history, including on narrow screens. Explicit phase IDs and the identity of
+in provider order. On desktop the exchange sits to the left of the answer.
+On narrow screens it sits below the answer. It starts open during the turn,
+collapses when the final turn is rendered, and can be reopened in retained
+history. The live answer uses the theme's ordinary card surface as soon as a
+stage is visible, including before it has text or an exchange. Explicit phase
+IDs and the identity of
 the preceding provider user item establish the interleaving; legacy groups
 whose position against a steer is unavailable remain readable in the trace.
 Tool steps retain their original group. The explicit streaming final keeps

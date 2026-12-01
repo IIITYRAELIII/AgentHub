@@ -8673,7 +8673,17 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   align-self: stretch;
   display: grid;
   gap: 0.7rem;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  grid-template-areas: "exchange answer";
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+
+.turn-exchange-layout > :first-child {
+  grid-area: answer;
+}
+
+.turn-exchange-layout > :last-child {
+  grid-area: exchange;
+  min-width: 0;
 }
 
 .live-turn-layout.turn-exchange-layout:not([hidden]) {
@@ -8716,11 +8726,12 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
 
 @media (max-width: 700px) {
   .turn-exchange-layout {
+    grid-template-areas: "answer" "exchange";
     grid-template-columns: minmax(0, 1fr);
   }
 
   .turn-exchange-layout > :last-child {
-    justify-self: end;
+    justify-self: start;
     max-width: 94%;
   }
 

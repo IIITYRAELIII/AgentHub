@@ -194,7 +194,7 @@ html[data-theme="senpo"][data-view="chat"][data-surface] .msg-user .msg-user-bub
   box-shadow: var(--turn-shadow);
 }
 html[data-theme="senpo"][data-view="chat"][data-surface] .chat-log .msg.msg-agent:not(.msg-live),
-html[data-theme="senpo"][data-view="chat"][data-surface] .chat-scroll > .msg.msg-live {
+html[data-theme="senpo"][data-view="chat"][data-surface] .chat-scroll > :where(.live-turn-layout) > .msg.msg-live {
   background-image: var(--senpo-lacquer);
 }
 html[data-theme="senpo"] .msg-body,
