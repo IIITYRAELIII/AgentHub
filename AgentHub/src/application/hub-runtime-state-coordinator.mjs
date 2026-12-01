@@ -1,4 +1,69 @@
+import { randomUUID } from "node:crypto";
 import { rapidDeferredInputDuplicate } from "../domain/deferred-input.mjs";
+
+const SLOW_SYNC_SAVE_MS = 100;
+const SLOW_SAVE_MS = 1_000;
+
+function observeRuntimeSave(trace, waiters) {
+  const startedAtMs = Date.now();
+  const started = performance.now();
+  const phases = {};
+  const ledger = {};
+  let writerReplyWaitMs;
+  let writer;
+  return {
+    ledger,
+    sync(phase, operation) {
+      const before = performance.now();
+      const cpu = process.threadCpuUsage?.();
+      let outcome = "failed";
+      try {
+        const result = operation();
+        outcome = "succeeded";
+        return result;
+      } finally {
+        const elapsedMs = performance.now() - before;
+        const consumed = cpu && process.threadCpuUsage(cpu);
+        phases[phase] = { startOffsetMs: before - started, elapsedMs, outcome,
+          ...(consumed ? { threadCpuMs: (consumed.user + consumed.system) / 1_000 } : {}) };
+      }
+    },
+    writerPosted() {
+      const before = performance.now();
+      return (timing) => {
+        const received = performance.now();
+        writerReplyWaitMs = received - before;
+        if (!timing) return;
+        const { receivedAt, replyAt, ...work } = timing;
+        writer = { ...work,
+          requestTransitMs: Math.max(0, receivedAt - before),
+          replyTransitMs: Math.max(0, received - replyAt) };
+      };
+    },
+    finish(outcome) {
+      const elapsedMs = performance.now() - started;
+      const batchQueueWaitMs = started - waiters[0].enqueuedAt;
+      const syncMs = Object.values(phases).reduce((total, phase) => total + phase.elapsedMs, 0);
+      if (outcome === "succeeded" && syncMs < SLOW_SYNC_SAVE_MS && batchQueueWaitMs + elapsedMs < SLOW_SAVE_MS) return;
+      try {
+        const operationSpanId = randomUUID();
+        const byCommandId = new Map();
+        for (const waiter of waiters) {
+          if (waiter.commandId && !byCommandId.has(waiter.commandId)) byCommandId.set(waiter.commandId, waiter);
+          if (byCommandId.size === 8) break;
+        }
+        if (!byCommandId.size) byCommandId.set(`runtime-save:${operationSpanId}`, waiters[0]);
+        for (const [commandId, waiter] of byCommandId) {
+          trace.recordBestEffort({ commandId, stage: "runtime-state-save", transport: "runtime", outcome,
+            queueDepth: waiter.queueDepth, monotonicDurationMs: elapsedMs,
+            metadata: { operationSpanId, startedAtMs, queueWaitMs: started - waiter.enqueuedAt, batchQueueWaitMs,
+              waiters: waiters.length, phases, ledger, writerReplyWaitMs, writer,
+              serializedCodeUnits: this.serializedCodeUnits } });
+        }
+      } catch { /* Diagnostics cannot change the persistence result. */ }
+    },
+  };
+}
 
 function setBoundedMapValue(map, key, value, limit) {
   if (map.has(key)) map.delete(key);
@@ -7,11 +72,12 @@ function setBoundedMapValue(map, key, value, limit) {
 }
 
 export class HubRuntimeStateCoordinator {
-  constructor({ store, canonicalize, restoreSnapshot, createSnapshot, log = console }) {
+  constructor({ store, canonicalize, restoreSnapshot, createSnapshot, commandTrace = null, log = console }) {
     this.store = store;
     this.canonicalize = canonicalize;
     this.restoreSnapshot = restoreSnapshot;
     this.createSnapshot = createSnapshot;
+    this.commandTrace = commandTrace;
     this.log = log;
     this.writeQueue = Promise.resolve();
     this.pendingSave = false;
@@ -37,10 +103,11 @@ export class HubRuntimeStateCoordinator {
     }
   }
 
-  save() {
+  save({ commandId = null } = {}) {
     const saved = new Promise((resolve, reject) => {
       this.pendingSave = true;
-      this.pendingSaveWaiters.push({ resolve, reject });
+      this.pendingSaveWaiters.push({ resolve, reject, commandId, enqueuedAt: performance.now(),
+        queueDepth: this.pendingSaveWaiters.length });
     });
     if (!this.draining) this.#startDrain();
     return saved;
@@ -71,13 +138,18 @@ export class HubRuntimeStateCoordinator {
       const waiters = this.pendingSaveWaiters;
       this.pendingSave = false;
       this.pendingSaveWaiters = [];
+      const timing = this.commandTrace ? observeRuntimeSave(this.commandTrace, waiters) : null;
+      let outcome = "failed";
       try {
-        const snapshot = this.createSnapshot();
-        await this.store.save(snapshot);
+        const snapshot = timing ? timing.sync("snapshot", () => this.createSnapshot()) : this.createSnapshot();
+        await this.store.save(snapshot, timing);
+        outcome = "succeeded";
         for (const waiter of waiters) waiter.resolve();
       } catch (error) {
         failure ??= error;
         for (const waiter of waiters) waiter.reject(error);
+      } finally {
+        timing?.finish(outcome);
       }
     }
     if (failure) throw failure;

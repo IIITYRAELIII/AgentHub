@@ -320,6 +320,9 @@ function configure(database) {
     CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_squash_source_idx
       ON hub_task_lifecycle_outcomes(json_extract(result_json, '$.evidence.squashTransfer.source.taskId'))
       WHERE kind = 'workflow';
+    CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_workflow_task_idx
+      ON hub_task_lifecycle_outcomes(task_id, completed_at_ms DESC, operation_id DESC)
+      WHERE kind = 'workflow';
     CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_selected_test_idx
       ON hub_task_lifecycle_outcomes(task_id, completed_at_ms DESC, operation_id)
       WHERE ${SELECTED_TEST_OUTCOME_PREDICATE};

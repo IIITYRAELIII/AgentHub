@@ -2683,6 +2683,9 @@ export class LocalTaskSyncStore {
     return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
+      // Replaying many terminal histories must leave a turn for control I/O
+      // without changing the order in which the captured writes commit.
+      yieldBeforeExecute: true,
       ...(timing ? { onTiming: (queueTiming) => onTiming({ ...queueTiming, ...timing }) } : {}),
     });
   }

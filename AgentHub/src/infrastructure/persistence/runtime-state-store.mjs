@@ -168,6 +168,7 @@ class RuntimeStateWriter {
       const request = this.pending.get(message?.id);
       if (!request) return;
       this.pending.delete(message.id);
+      request.finishReply?.(message.timing);
       if (message.error) {
         const error = new Error(message.error.message);
         error.code = message.error.code;
@@ -184,13 +185,19 @@ class RuntimeStateWriter {
     });
   }
 
-  request(type, payload = {}) {
+  request(type, payload = {}, timing = null) {
     if (this.closed) return Promise.reject(this.failure ?? new Error("runtime state writer is closed"));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const request = { resolve, reject };
+      this.pending.set(id, request);
       try {
-        this.worker.postMessage({ id, type, payload });
+        const requestPayload = timing ? { ...payload, traceTiming: true } : payload;
+        const post = () => this.worker.postMessage({ id, type, payload: requestPayload });
+        if (timing) {
+          timing.sync("writerDispatch", post);
+          request.finishReply = timing.writerPosted();
+        } else post();
       } catch (error) {
         this.pending.delete(id);
         reject(error);
@@ -211,7 +218,10 @@ class RuntimeStateWriter {
   }
 
   #rejectPending(error) {
-    for (const request of this.pending.values()) request.reject(error);
+    for (const request of this.pending.values()) {
+      request.finishReply?.();
+      request.reject(error);
+    }
     this.pending.clear();
   }
 }
@@ -355,14 +365,17 @@ export class RuntimeStateStore {
     return this.#messageCommands.overlay(readMergedRuntimeState(this.#database));
   }
 
-  save(value) {
+  save(value, timing = null) {
+    const sync = (phase, operation) => timing ? timing.sync(phase, operation) : operation();
     let content;
     return this.#snapshotWrites.run(() => {
       if (content === undefined) {
-        this.#messageCommands.projectSnapshot(value);
-        content = JSON.stringify(this.#messageCommands.withoutOwnedProjections(value));
+        sync("ledger", () => this.#messageCommands.projectSnapshot(value, timing?.ledger));
+        const compacted = sync("compaction", () => this.#messageCommands.withoutOwnedProjections(value));
+        content = sync("serialization", () => JSON.stringify(compacted));
+        if (timing && typeof content === "string") timing.serializedCodeUnits = content.length;
       }
-      return this.#writer.request("save-state", { content });
+      return this.#writer.request("save-state", { content }, timing);
     }, { timeoutMs: 5_000 });
   }
 

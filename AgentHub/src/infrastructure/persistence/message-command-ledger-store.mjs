@@ -756,8 +756,8 @@ export class MessageCommandLedgerStore {
     return migrated;
   }
 
-  projectSnapshot(value) {
-    return this.#projectSnapshot(value);
+  projectSnapshot(value, timing = null) {
+    return this.#projectSnapshot(value, null, timing);
   }
 
   restoreSteerRetry(item) {
@@ -896,6 +896,7 @@ export class MessageCommandLedgerStore {
     let records = [exactRecord];
     if (!exactRecord) {
       const evidenceIds = new Set([...receipts.keys(), ...pending.keys(), ...queued.keys(), ...runs.keys()]);
+      if (timing) timing.evidenceIds = evidenceIds.size;
       if (!evidenceIds.size) return { scanned: 0, changed: 0 };
       // Final receipts can still be in RAM. Filter by active state before
       // reading their payloads and reuse the statement for the exact IDs.
@@ -905,6 +906,7 @@ export class MessageCommandLedgerStore {
       `);
       records = [...evidenceIds].map(id => recordFromRow(find.get(id, ...ACTIVE_STATES))).filter(Boolean);
     }
+    if (timing) timing.matchingRecords = records.length;
     if (!records.length) return { scanned: 0, changed: 0 };
     const update = this.#database.prepare(`
       UPDATE message_commands
