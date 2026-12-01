@@ -425,6 +425,54 @@ test("the live card keeps its theme and shows a single current action at the bot
   } finally { await browser.close(); }
 });
 
+test("a tool-only live preview opens omitted commentary on demand", { timeout: 25_000 }, async () => {
+  const fixtureSnapshot = snapshot();
+  Object.assign(fixtureSnapshot.tasks[0], { running: true, run: {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a", turnId,
+    projectionState: "active", operationKind: "user-turn", stage: "Ход выполняется",
+    activityGroups: [{ id: "latest-tool", reasoning: "", omittedGroupsBefore: 2, activities: [
+      { id: "current", label: "Выполняется инструмент", detail: "current_tool", status: "running" },
+    ] }],
+  } });
+  const browser = await launchBrowser();
+  try {
+    for (const width of [1280, 390]) {
+      const mobile = width === 390;
+      const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile });
+      page.setDefaultTimeout(4_000);
+      const reads = [];
+      try {
+        const errors = await openFixture(page, { fixtureSnapshot, tracePageReader: params => {
+          reads.push(params);
+          return { provider: params.provider, threadId: params.threadId, tracePage: {
+            turnId: params.tracePage.turnId, offset: 0, generation: "fixture", sourceHash: "fixture",
+            groups: [{ id: "old-commentary", reasoning: "Earlier visible agent commentary", phase: "commentary", activities: [] }],
+          } };
+        } });
+        if (mobile) await page.evaluate(() => window.AgentHub.showSelectedTask());
+        else await page.locator("[data-stream-task-id='stream-a']").first().click();
+        const card = page.locator("[data-chat-live]");
+        const action = card.getByText("Выполняется инструмент · current_tool", { exact: true });
+        await action.waitFor();
+        const archive = card.locator("details.turn-trace-archive");
+        assert.equal(await archive.count(), 1);
+        assert.equal(await archive.evaluate(node => node.open), false);
+        assert.equal(await card.locator(".activity-item").count(), 0);
+        assert.equal(await card.getByText("Earlier visible agent commentary", { exact: true }).count(), 0);
+        assert.equal(reads.length, 0);
+
+        await archive.getByText("Все этапы", { exact: true }).click();
+        await archive.getByText("Earlier visible agent commentary", { exact: true }).waitFor();
+        assert.equal(reads.length, 1);
+        assert.deepEqual([reads[0].provider, reads[0].threadId, reads[0].tracePage.turnId, reads[0].tracePage.offset],
+          ["codex", "thread-a", turnId, 0]);
+        assert.equal(await action.count(), 1);
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
 test("late visible native reasoning stays before the tools and clarification that followed its start", { timeout: 20_000 }, async () => {
   const identity = { provider: "codex", threadId: "thread-a", turnId };
   const streamId = "stream-a";

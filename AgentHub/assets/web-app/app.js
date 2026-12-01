@@ -8990,7 +8990,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     history ? [state.selectedId, turnExchangeKey(live), historyItems, history.groups[0]?.omittedGroupsBefore,
       history.groups.some(group => group.omittedActivities)] : renderParts.trace, () => {
     if (history) {
-      const entries = historyItems.length ? turnHistoryEntries({ ...history, items: historyItems }, liveMessage) : [];
+      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage);
       liveTrace.replaceChildren(...(entries.length
         ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []));
       return;
