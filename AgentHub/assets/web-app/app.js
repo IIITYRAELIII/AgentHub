@@ -12405,6 +12405,7 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
 
 const AgentHub = {
   workspaceFolders: folderCatalogController,
+  workspaceFolderCatalogNames,
   legacyWorkspaceFolderNames() { restoreWorkspaceFolders(); return [...state.workspaceFolderNames]; },
   acknowledgeWorkspaceFolderImport() { state.workspaceFolderNames.clear(); persistWorkspaceFolders(); },
   /** Подписка на действия пользователя. */
