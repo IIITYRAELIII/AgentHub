@@ -70,11 +70,13 @@ export function createCodexTerminalAttachmentResolver({
         const sources = codexTerminalAttachmentSources(activity, normalizedTurnId);
         const imageTools = imageGenerationTools(activity, normalizedTurnId);
         const aborted = activity?.terminalStatusesByTurnId?.[normalizedTurnId] === "aborted";
+        const pendingImage = aborted && (activity.ambiguousGeneratedImageOwner
+          || activity.pendingGeneratedImageTurnIds?.includes(normalizedTurnId));
         const expectedImages = Math.max(aborted ? imageGenerationCount || 0 : 0,
           imageTools.filter((item) => item.status === "completed").length);
         if (!sources.length) {
           const settled = aborted
-            ? !activity.sourceUnavailable && !imageTools.length
+            ? !activity.sourceUnavailable && !pendingImage && !imageTools.length
             : exactTurnFinalized(activity, normalizedTurnId);
           if (settled && expectedImages === 0) {
             return [];
@@ -85,7 +87,7 @@ export function createCodexTerminalAttachmentResolver({
         const attachments = await importAttachments(sources);
         if (Array.isArray(attachments) && attachments.length) {
           bestAttachments = attachments.map((attachment) => ({ ...attachment }));
-          if (bestAttachments.length >= Math.max(1, expectedImages)) return bestAttachments;
+          if (!pendingImage && bestAttachments.length >= Math.max(1, expectedImages)) return bestAttachments;
         }
       }
       return bestAttachments;
