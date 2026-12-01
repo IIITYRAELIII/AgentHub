@@ -4,6 +4,7 @@ import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-trac
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
 import { ContextCompactionTracker, isContextCompactionItem } from "../../../src/providers/codex/context-compaction-tracker.mjs";
 import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
+import { responseAnnotationTargetAtIndex } from "../../../src/domain/codex-response-annotation.mjs";
 import { codexTraceEntry, parseCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexThreadHistory, codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -11,6 +12,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { TaskRunRegistry, markProviderTurnRequested } from "../../../src/domain/task-runs.mjs";
+import { EventEmitter, once } from "node:events";
+import { PassThrough } from "node:stream";
+import { CodexAppServerTransport } from "../../../src/providers/codex/codex-app-server-transport.mjs";
 
 test("late old turn callbacks cannot capture the next input before its provider acknowledgement", async () => {
   const registry = new TaskRunRegistry();
@@ -38,6 +42,64 @@ test("late old turn callbacks cannot capture the next input before its provider 
   assert.equal(registry.forTask(next), next);
 });
 
+test("standalone browser completion remains visible as live and recorded Codex commentary", async () => {
+  const marker = '::browser-complete{title="Checked browser access"}';
+  const fenced = "\x60\x60\x60text\n" + marker + "\n\x60\x60\x60";
+  const inline = "\x60" + marker + "\x60";
+  const quotedTitle = '::browser-complete{title="Checked \\"Browser\\" access"}';
+  const items = [
+    { type: "agentMessage", id: "ordinary", phase: "commentary", text: "Checking browser access." },
+    { type: "agentMessage", id: "control", phase: "commentary", text: marker },
+    { type: "agentMessage", id: "control-escaped", phase: "commentary", text: quotedTitle },
+    { type: "agentMessage", id: "fenced", phase: "commentary", text: fenced },
+    { type: "agentMessage", id: "inline", phase: "commentary", text: inline },
+    { type: "agentMessage", id: "indented", phase: "commentary", text: "    " + marker },
+    { type: "agentMessage", id: "prose", phase: "commentary", text: marker + "\n\nOrdinary text." },
+    { type: "agentMessage", id: "partial", phase: "partial_answer", text: "Partial answer." },
+    { type: "agentMessage", id: "final", phase: "final_answer", text: "Final answer." },
+  ];
+  const [ordinary, control, , , , , prose] = items;
+  const run = { id: "run", provider: "codex", threadId: "thread", turnId: "turn", status: "running" };
+  const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+  const send = (method, params) => service.handle({ method, params: { threadId: "thread", turnId: "turn", ...params } });
+  await send("item/completed", { item: ordinary });
+  await send("item/started", { item: { type: control.type, id: control.id, phase: control.phase } });
+  let streamed = "";
+  for (const delta of [":", ":browser-", 'complete{title="Checked ', 'browser access"}']) {
+    streamed += delta;
+    await send("item/agentMessage/delta", { itemId: control.id, delta });
+    assert.equal(run.responseItemId, control.id);
+    assert.equal(run.responseText, streamed);
+  }
+  await send("item/completed", { item: control });
+  assert.equal(run.activityGroups.find(group => group.sourceItemId === control.id).reasoning, marker);
+  for (const item of items.slice(2)) await send("item/completed", { item });
+  assert.equal(run.responseItemId, "final");
+  assert.equal(run.responseText, "Final answer.");
+  const expectedGroups = ["ordinary", "control", "control-escaped", "fenced", "inline", "indented", "prose", "partial"];
+  assert.deepEqual(run.activityGroups.map(group => group.sourceItemId),
+    expectedGroups);
+  assert.equal(run.activityGroups.find(group => group.sourceItemId === "prose").reasoning, prose.text);
+
+  const turn = { id: "turn", status: "completed", items: [
+    { type: "userMessage", id: "user", content: [{ type: "text", text: "Check browser access." }] },
+    ...items,
+  ] };
+  const groups = codexTurnActivityGroups(turn);
+  assert.deepEqual(groups.map(group => group.sourceItemId), expectedGroups);
+  assert.equal(groups.find(group => group.sourceItemId === control.id).reasoning, marker);
+  const [history] = codexThreadHistory([turn]);
+  assert.equal(history.messages.find(message => message.itemId === control.id).text, marker);
+  assert.equal(history.answer, "Final answer.");
+  const recordFor = item => ({ type: "response_item", payload: { type: "message", role: "assistant",
+    phase: item.phase, id: item.id, content: [{ type: "output_text", text: item.text }] } });
+  const rollout = recordFor(control);
+  const before = JSON.stringify(rollout);
+  assert.equal(codexTraceEntry(rollout).reasoning, marker);
+  assert.equal(JSON.stringify(rollout), before);
+  assert.deepEqual(items.map(item => codexTraceEntry(recordFor(item))?.sourceItemId).filter(Boolean), expectedGroups);
+});
+
 test("late commentary phase keeps the native item's pre-steer annotation target through SQLite", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub469-native-target-"));
   const filePath = path.join(directory, "tasks.json"); let store;
@@ -51,7 +113,8 @@ test("late commentary phase keeps the native item's pre-steer annotation target 
     run.userMessages.push(b);
     await send("item/completed", { item: { id: "answer-A", type: "agentMessage", phase: "commentary", text: 'A :agent-annotation{index="1"}' } });
     await send("item/completed", { item: { id: "answer-B", type: "agentMessage", phase: "commentary", text: 'B :agent-annotation{index="1"}' } });
-    assert.deepEqual(run.activityGroups.map(group => group.responseAnnotationTarget.clientUserMessageId), ["client-A", "client-B"]);
+    assert.equal(responseAnnotationTargetAtIndex(run.activityGroups[0].responseAnnotationTarget, 1).clientUserMessageId, "client-A");
+    assert.equal(responseAnnotationTargetAtIndex(run.activityGroups[1].responseAnnotationTarget, 1).unresolved, true);
     assert.equal(run.activityGroups[0].reasoning, 'A :agent-annotation{index="1"}',
       "native commentary retains the original provider source for the existing citation projection");
     const recovered = {}; replaceRunActivityGroups(recovered, run.activityGroups);
@@ -60,7 +123,9 @@ test("late commentary phase keeps the native item's pre-steer annotation target 
     store = new LocalTaskSyncStore({ filePath }); await store.load();
     await store.recordHistory(task, [{ id: "turn", prompt: "Check", answer: "", active: true, activityGroups: run.activityGroups }]);
     store.close(); store = new LocalTaskSyncStore({ filePath }); await store.load();
-    assert.deepEqual(store.history(task)[0].activityGroups.map(group => group.responseAnnotationTarget.clientUserMessageId), ["client-A", "client-B"]);
+    const [reopenedA, reopenedB] = store.history(task)[0].activityGroups;
+    assert.equal(responseAnnotationTargetAtIndex(reopenedA.responseAnnotationTarget, 1).clientUserMessageId, "client-A");
+    assert.equal(responseAnnotationTargetAtIndex(reopenedB.responseAnnotationTarget, 1).unresolved, true);
   } finally { store?.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -124,6 +189,153 @@ function createService(run, overrides = {}) {
     taskDiffs: { remember: noop }, ...overrides,
   });
 }
+
+test("live reply placement follows first native occurrences independently of phase and steer acknowledgement", async () => {
+  const threadId = "thread-exchange";
+  const turnId = "turn-exchange";
+  const run = { threadId, turnId, status: "running", userMessages: [] };
+  const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+  const notify = (method, params) => service.handle({ method, params: { threadId, turnId, ...params } });
+  const user = (id, text) => ({ id, type: "userMessage", content: [{ type: "text", text }] });
+  const reply = (id, text, phase) => ({ id, type: "agentMessage", text, phase });
+  const observe = (kind, item) => notify(`item/${kind}`, { item });
+  const root = user("root", "Start");
+  const firstSteer = user("steer-one", "Clarify this");
+  const secondSteer = user("steer-two", "Clarify more");
+  const before = reply("prior", "Prior reply");
+  const after = reply("after", "Reply to clarification", "partial_answer");
+  const known = reply("known", "Reply to acknowledged clarification", "commentary");
+
+  await observe("completed", root);
+  run.userMessages.push({ role: "user", itemId: root.id });
+  await observe("started", before);
+  await notify("item/agentMessage/delta", { itemId: before.id, delta: "Prior reply" });
+  await observe("started", firstSteer);
+  run.userMessages.push({ role: "user", itemId: firstSteer.id });
+  await observe("completed", { ...before, phase: "commentary" });
+  assert.deepEqual(run.activityGroups[0].exchangeAfterUser, { itemId: root.id });
+
+  await observe("completed", secondSteer);
+  await observe("completed", firstSteer);
+  await observe("started", after);
+  assert.deepEqual(run.activityGroups[1].exchangeAfterUser, { itemId: secondSteer.id });
+  run.userMessages.push({ role: "user", itemId: secondSteer.id });
+  await observe("completed", after);
+  await observe("started", known);
+  await observe("completed", known);
+  assert.deepEqual(run.activityGroups[2].exchangeAfterUser, { itemId: secondSteer.id });
+
+  const record = (type, payload) => JSON.stringify({ type, payload });
+  const rolloutItem = (item, role) => record("response_item", {
+    type: "message", id: item.id, role, phase: item.phase,
+    content: item.content ?? [{ type: "output_text", text: item.text }],
+    internal_chat_message_metadata_passthrough: { turn_id: turnId },
+  });
+  const rollout = parseCodexRolloutActivity([
+    record("event_msg", { type: "task_started", turn_id: turnId }),
+    rolloutItem(root, "user"),
+    rolloutItem({ ...before, phase: "commentary" }, "assistant"),
+    rolloutItem(firstSteer, "user"), rolloutItem(secondSteer, "user"),
+    rolloutItem(after, "assistant"), rolloutItem(known, "assistant"),
+  ].join("\n") + "\n");
+  const placement = groups => groups.map(group => [group.sourceItemId, group.exchangeAfterUser?.itemId]);
+  assert.deepEqual(placement(run.activityGroups), placement(rollout.activityGroups[turnId]));
+});
+
+test("live reply keeps unknown placement after an unanchored first occurrence", async () => {
+  const run = { threadId: "thread-gap", turnId: "turn-gap", status: "running", userMessages: [] };
+  const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+  const notify = (method, params) => service.handle({
+    method, params: { threadId: run.threadId, turnId: run.turnId, ...params },
+  });
+  await notify("item/agentMessage/delta", { itemId: "reply", delta: "Text" });
+  await notify("item/completed", {
+    item: { type: "userMessage", id: "later", content: [{ type: "text", text: "Later" }] },
+  });
+  run.userMessages.push({ role: "user", itemId: "later" });
+  await notify("item/completed", {
+    item: { type: "agentMessage", id: "reply", text: "Text", phase: "commentary" },
+  });
+  await notify("item/completed", {
+    item: { type: "agentMessage", id: "completion-only", text: "Another reply", phase: "partial_answer" },
+  });
+  assert.equal(Object.hasOwn(run.activityGroups[0], "exchangeAfterUser"), false);
+  assert.equal(Object.hasOwn(run.activityGroups[1], "exchangeAfterUser"), false);
+});
+
+test("App Server stdout preserves delta ordering across live coalescing without granting it to hydration replay", { timeout: 15_000 }, async (t) => {
+  for (const mode of ["same drain", "separate drains", "hydration replay"]) {
+    await t.test(mode, async (scope) => {
+      const run = { threadId: "thread-wire", turnId: "turn-wire", status: "running", userMessages: [] };
+      const service = createService(run, { upsertReasoningBlock: upsertRunReasoningBlock });
+      const child = new EventEmitter();
+      child.pid = 321;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      const handled = [];
+      let drained;
+      const transport = new CodexAppServerTransport({
+        spawnProcess: async () => child,
+        stopProcessTree: async () => true,
+        onMessage: message => {
+          if (message.method === "test/drain") drained.resolve();
+          else handled.push(service.handle(message));
+        },
+      });
+      await transport.start();
+      scope.after(() => transport.stop());
+      const write = (...messages) => child.stdout.write(messages.map(message => JSON.stringify(message)).join("\n") + "\n");
+      const frame = (method, params) => ({
+        method, params: { threadId: run.threadId, turnId: run.turnId, ...params },
+      });
+      const user = id => frame("item/completed", {
+        item: { id, type: "userMessage", content: [{ type: "text", text: id }] },
+      });
+      const flush = async () => {
+        drained = Promise.withResolvers();
+        write({ method: "test/drain" });
+        await drained.promise;
+        await Promise.all(handled.splice(0));
+      };
+      const delta = frame("item/agentMessage/delta", { itemId: "reply", delta: "Early" });
+      const completion = frame("item/completed", {
+        item: { id: "reply", type: "agentMessage", text: "Early reply", phase: "commentary" },
+      });
+      write(user("root"));
+      await flush();
+      if (mode === "hydration replay") {
+        const outgoing = once(child.stdin, "data");
+        const reading = transport.readThread(run.threadId, {
+          fresh: true, includeTurns: false, applySnapshot: async () => {},
+        });
+        const [payload] = await outgoing;
+        const { id } = JSON.parse(String(payload));
+        write(delta, user("steer"), completion, { id, result: { thread: { id: run.threadId } } });
+        await reading;
+      } else if (mode === "separate drains") {
+        write(delta);
+        await flush();
+        write(user("steer"), completion);
+      } else {
+        write(delta, user("steer"), completion);
+      }
+      await flush();
+      assert.equal(run.activityGroups.length, 1);
+      assert.equal(run.activityGroups[0].reasoning, "Early reply");
+      assert.deepEqual(run.activityGroups[0].exchangeAfterUser,
+        mode === "hydration replay" ? undefined : { itemId: "root" });
+      if (mode === "hydration replay") {
+        write(frame("item/agentMessage/delta", { itemId: "after-read", delta: "After read" }),
+          frame("item/completed", {
+            item: { id: "after-read", type: "agentMessage", text: "After read", phase: "commentary" },
+          }));
+        await flush();
+        assert.equal(run.activityGroups[1].exchangeAfterUser, undefined);
+      }
+    });
+  }
+});
 
 test("exact structured retry is persisted and cleared by response or terminal, foreign turn cannot alter it", async () => {
   const run = { status: "running", turnId: "turn-network", threadId: "thread-network", providerStart: { turnId: "turn-network" } };

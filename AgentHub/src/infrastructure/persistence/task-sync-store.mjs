@@ -121,6 +121,8 @@ function cleanActivityGroups(groups) {
       id: cleanText(group?.id, 300) || `group:${index}`,
       ...(normalizedResponseAnnotationTarget(group?.responseAnnotationTarget)
         ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
+      ...(Object.hasOwn(group ?? {}, "exchangeAfterUser")
+        ? { exchangeAfterUser: normalizedResponseAnnotationTarget(group.exchangeAfterUser) } : {}),
       ...(normalizedResponseAnnotationItemId(group?.sourceItemId) ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
       reasoning,
       activities,
@@ -406,7 +408,9 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       )) : [];
       const target = preferredResponseAnnotationTarget(matches.length === 1 ? matches[0].responseAnnotationTarget : null,
         group.responseAnnotationTarget);
-      return target ? { ...group, responseAnnotationTarget: target } : group;
+      const exchangeAfterUser = group.exchangeAfterUser ?? (matches.length === 1 ? matches[0].exchangeAfterUser : null);
+      return { ...group, ...(target ? { responseAnnotationTarget: target } : {}),
+        ...(exchangeAfterUser ? { exchangeAfterUser } : {}) };
     });
     if (Array.isArray(turn?.messages)) {
       next.messages = turn.messages.map((message) => {

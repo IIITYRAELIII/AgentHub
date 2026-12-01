@@ -80,14 +80,15 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(number) && number > 0 ? number : fallback;
 }
 
-function hydrationMessageKey(message) {
+function hydrationMessageKey(message, itemIdOverride) {
   const params = message?.params ?? {};
+  const threadId = String(params.threadId ?? "").trim();
   const turnId = String(params.turnId ?? params.turn?.id ?? "").trim();
-  const itemId = String(params.itemId ?? params.item?.id ?? "").trim();
-  return turnId && itemId ? `${turnId}\0${itemId}` : "";
+  const itemId = String(itemIdOverride ?? params.itemId ?? params.item?.id ?? "").trim();
+  return turnId && itemId ? JSON.stringify([threadId, turnId, itemId]) : "";
 }
 
-function coalesceHydrationMessages(messages) {
+function coalesceHydrationMessages(messages, { liveDrain = false } = {}) {
   const completed = new Set();
   for (const message of messages) {
     if (message?.method === "item/completed") {
@@ -95,14 +96,14 @@ function coalesceHydrationMessages(messages) {
       if (key) completed.add(key);
     }
     if (message?.method === "turn/completed") {
-      const turnId = String(message.params?.turn?.id ?? message.params?.turnId ?? "").trim();
       for (const item of Array.isArray(message.params?.turn?.items) ? message.params.turn.items : []) {
-        const itemId = String(item?.id ?? "").trim();
-        if (turnId && itemId) completed.add(`${turnId}\0${itemId}`);
+        const key = hydrationMessageKey(message, item?.id);
+        if (key) completed.add(key);
       }
     }
   }
   const deltas = new Map();
+  const liveOccurrences = new Set();
   const replay = [];
   for (const message of messages) {
     if (message?.method !== "item/agentMessage/delta") {
@@ -110,14 +111,29 @@ function coalesceHydrationMessages(messages) {
       continue;
     }
     const key = hydrationMessageKey(message);
-    if (key && completed.has(key)) continue;
     const existing = key ? deltas.get(key) : null;
+    const superseded = key && completed.has(key);
+    const firstLiveDelta = liveDrain && key && message.params?.threadId
+      && !message.agentHubHydratedNotification && !message.params?.agentHubHydrationReplay
+      && !liveOccurrences.has(key);
+    if (firstLiveDelta) {
+      liveOccurrences.add(key);
+      // Keep the first wire position even when the text is covered by a
+      // completion or is folded into an earlier hydration notification.
+      if (superseded || existing) {
+        const { threadId, turnId, itemId } = message.params;
+        replay.push({ method: message.method, agentHubLiveDelta: true, agentHubOccurrenceOnly: true,
+          params: { threadId, turnId, itemId } });
+      }
+    }
+    if (superseded) continue;
     if (existing) {
       existing.params.delta += String(message.params?.delta ?? "");
       continue;
     }
     const buffered = {
       ...message,
+      ...(firstLiveDelta ? { agentHubLiveDelta: true } : {}),
       params: {
         ...message.params,
         delta: String(message.params?.delta ?? ""),
@@ -735,7 +751,7 @@ export class CodexAppServerTransport {
           const replay = coalesceHydrationMessages(hydration.messages);
           stats.replayedMessages += replay.length;
           stats.coalescedMessages += hydration.messages.length - replay.length;
-          for (const message of replay) this.#dispatchMessage(message);
+          for (const message of replay) this.#dispatchMessage({ ...message, agentHubHydratedNotification: true });
         }
       } finally {
         stats.currentWireBytes -= hydration.wireBytes;
@@ -832,7 +848,7 @@ export class CodexAppServerTransport {
       if (this.child !== child) return;
       this.messageDrainScheduled = false;
       if (this.stopOperation?.child === child) return;
-      const messages = coalesceHydrationMessages(this.messageQueue.splice(0));
+      const messages = coalesceHydrationMessages(this.messageQueue.splice(0), { liveDrain: true });
       for (const queued of messages) {
         Promise.resolve()
           .then(() => {

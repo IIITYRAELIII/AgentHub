@@ -1,5 +1,6 @@
 import { unlink } from "node:fs/promises";
 import { emptyTokenUsage, isGpt62UsageModel } from "../../domain/token-usage.mjs";
+import { codexNativeExchangeUser } from "../../application/task-history.mjs";
 import {
   appendCodexAgentMessageDelta,
   completeCodexAgentMessage,
@@ -16,7 +17,9 @@ import {
   markProviderTurnEvent,
 } from "../../domain/task-runs.mjs";
 
-function projectAgentTraceItem(dependencies, run, item, sourceItemId) {
+const MAX_EXCHANGE_OCCURRENCES = 5000;
+
+function projectAgentTraceItem(dependencies, run, item, sourceItemId, exchangeAfterUser) {
   const phase = String(item?.phase ?? "");
   if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return;
   const block = {
@@ -26,6 +29,7 @@ function projectAgentTraceItem(dependencies, run, item, sourceItemId) {
     phase,
     text: codexAgentMessageSourceText(item),
   };
+  if (exchangeAfterUser) block.exchangeAfterUser = exchangeAfterUser;
   if (item.responseAnnotationTarget) block.responseAnnotationTarget = item.responseAnnotationTarget;
   dependencies.upsertReasoningBlock(run, block);
 }
@@ -99,6 +103,56 @@ function contextUsagePercent(context) {
 
 export class CodexEventService {
   #d;
+  #exchangeOrder = new WeakMap();
+
+  #observeExchangeOrder(run, message, turnId) {
+    const { method, params = {} } = message;
+    if (!turnId || run.turnId !== turnId || !params.threadId || run.threadId !== params.threadId) return undefined;
+    let order = this.#exchangeOrder.get(run);
+    const sameOrder = order?.turnId === turnId && order.threadId === params.threadId;
+    if (message.agentHubHydratedNotification && sameOrder) {
+      // Replay can bridge unobserved users. Keep established item bindings,
+      // but require new wire evidence for the next first occurrence.
+      order.latestUser = null;
+    }
+    const itemEvent = method === "item/started" || method === "item/completed";
+    const user = itemEvent && params.item?.type === "userMessage";
+    const agent = (itemEvent && params.item?.type === "agentMessage") || method === "item/agentMessage/delta";
+    if (!user && !agent) return undefined;
+    const id = String(itemEvent ? params.item.id ?? "" : params.itemId ?? "").trim();
+    if (!id) return undefined;
+    if (message.agentHubHydratedNotification) {
+      return sameOrder && agent ? order.agents.get(id) : undefined;
+    }
+    if (params.agentHubHydrationReplay === true && !message.agentHubLiveDelta) return undefined;
+    if (!sameOrder) {
+      order = { turnId, threadId: params.threadId, users: new Map(), agents: new Map(), latestUser: null };
+      this.#exchangeOrder.set(run, order);
+    }
+    if (user) {
+      const target = codexNativeExchangeUser(params.item);
+      if (target === null) return undefined;
+      if (!order.users.has(id)) {
+        if (order.users.size >= MAX_EXCHANGE_OCCURRENCES) {
+          order.latestUser = null;
+          return undefined;
+        }
+        order.users.set(id, { target });
+        order.latestUser = order.users.get(id);
+      } else if (target) {
+        order.users.get(id).target = target;
+      }
+      return undefined;
+    }
+    // A late phase belongs to the first native occurrence, including an
+    // occurrence whose predecessor was unavailable at the time.
+    if (!order.agents.has(id) && order.agents.size < MAX_EXCHANGE_OCCURRENCES) {
+      const earlierItem = run.responseItems?.some(item => item.id === id && item.turnId === turnId);
+      const predecessor = method === "item/completed" || earlierItem ? undefined : order.latestUser?.target;
+      order.agents.set(id, predecessor);
+    }
+    return order.agents.get(id);
+  }
 
   constructor(dependencies = {}) {
     for (const name of [
@@ -123,7 +177,7 @@ export class CodexEventService {
     const d = this.#d;
     const receivedAt = Date.now();
     const { method, params = {}, id } = message;
-    if (params.threadId) d.invalidateThreadRead(params.threadId);
+    if (params.threadId && !message.agentHubOccurrenceOnly) d.invalidateThreadRead(params.threadId);
     if (method === "rawResponseItem/completed") {
       d.rememberRawCompactionItem(params.threadId, {
         turnId: params.turnId,
@@ -150,6 +204,8 @@ export class CodexEventService {
       // A late task_started from a stopped turn cannot adopt a new unbound
       // input by Thread alone. The new RPC receipt/exact command readback can.
     }
+    const exchangeAfterUser = run ? this.#observeExchangeOrder(run, message, eventTurnId) : undefined;
+    if (message.agentHubOccurrenceOnly) return;
     if (run && eventTurnId && eventTurnId === run.turnId && run.status === "running") {
       if (method === "error") {
         // Structured provider retry evidence, never inferred from error text or age.
@@ -304,7 +360,7 @@ export class CodexEventService {
         delta,
         hydrationReplay: params.agentHubHydrationReplay === true,
       });
-      projectAgentTraceItem(d, run, item, params.itemId ?? "");
+      projectAgentTraceItem(d, run, item, params.itemId ?? "", exchangeAfterUser);
       if (delta && params.agentHubHydrationReplay !== true) {
         const reasoning = ["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""));
         markProviderTurnContent(run, {
@@ -348,7 +404,7 @@ export class CodexEventService {
       }
       if (run) {
         const item = startCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        projectAgentTraceItem(d, run, item, params.item?.id ?? "");
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangeAfterUser);
         d.startLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, false));
         const activity = d.itemActivity(params.item, false);
@@ -368,7 +424,7 @@ export class CodexEventService {
       }
       if (run) {
         const item = completeCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        projectAgentTraceItem(d, run, item, params.item?.id ?? "");
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangeAfterUser);
         d.completeLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, true));
         const activity = d.itemActivity(params.item, true);

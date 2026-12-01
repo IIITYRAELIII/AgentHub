@@ -54,6 +54,7 @@ const JournalView = window.AgentHubJournalView;
 const JournalAccountPanel = window.AgentHubJournalAccountPanel;
 const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
+const liveExchangeDisclosure = new Map();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
 let activeSourceCitationCleanup = null;
@@ -6998,6 +6999,8 @@ function renderedMessageTarget(identity) {
 function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   const target = renderedMessageTarget(identity);
   if (!target) return false;
+  const exchange = target.closest("[data-turn-exchange]");
+  if (exchange) exchange.open = true;
   chatLog.querySelectorAll("[data-search-match], [data-pin-highlight]").forEach((node) => {
     node.removeAttribute("data-search-match");
     node.removeAttribute("data-pin-highlight");
@@ -7238,7 +7241,7 @@ function patchRenderedMessage(node, message) {
   }
 }
 
-function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = []) {
+function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = [], exchange) {
   const withDiff = index === lastAgentIndex && Boolean(taskDiff);
   let renderedMessage = citationPresentations.length
     ? { ...message, responseCitationPresentations: citationPresentations }
@@ -7248,12 +7251,16 @@ function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPre
       activityGroups: message.activityGroups.map((group) => traceCitationPresentation(group, message)),
     };
   }
+  if (exchange?.items.length) {
+    exchange = exchangeWithCitations(exchange, message);
+    renderedMessage = { ...renderedMessage, exchange };
+  }
   return {
     key: MessageView.messageKey(message, index),
     signature: MessageView.messageContentSignature(renderedMessage, {
       withDiff,
       diffText: taskDiff?.text ?? "",
-    }),
+    }) + (exchange?.items.length ? JSON.stringify(exchange.items) : ""),
     message: renderedMessage,
     withDiff,
     taskDiff,
@@ -7355,6 +7362,24 @@ function renderMessagesContent({
   }
   const taskDiff = state.taskDiffs.get(taskId);
   const messageOffset = Math.max(0, allMessages.length - messages.length);
+  const exchangeUsers = turnExchangeUsers(messages);
+  const inlineUsers = new Set();
+  const exchanges = new Map();
+  const live = state.live.get(taskId);
+  const liveTurn = turnExchangeKey(live);
+  const hasLive = liveTurn && liveCardHasContent(live);
+  const takeExchange = (owner) => {
+    const exchange = turnExchangePlan(owner, exchangeUsers);
+    for (const item of exchange.items) if (item.user) inlineUsers.add(item.user);
+    return exchange;
+  };
+  if (hasLive) takeExchange(live);
+  for (const message of messages) {
+    const turn = turnExchangeKey(message);
+    if (message.role === "agent" && message.kind !== "subagent" && turn && (!hasLive || turn !== liveTurn)) {
+      exchanges.set(message, takeExchange(message));
+    }
+  }
   const citationsFor = (index) => MessageView.responseCitationPresentations(
     allMessages,
     messageOffset + index,
@@ -7362,9 +7387,9 @@ function renderMessagesContent({
   let prependedNodes = null;
   let newTailMessages = 0;
   const added = Math.min(messages.length, Math.max(0, Number(prependedCount) || 0));
-  if (!ownerChanged && added > 0 && added < messages.length) {
+  if (!ownerChanged && inlineUsers.size === 0 && added > 0 && added < messages.length) {
     const prefixSpecs = messages.slice(0, added).map((message, index) => (
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index))
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), exchanges.get(message))
     ));
     const expectedExistingKeys = messages.slice(added).map((message, index) => (
       MessageView.messageKey(message, added + index)
@@ -7377,9 +7402,9 @@ function renderMessagesContent({
     );
   }
   if (prependedNodes == null) {
-    const specs = messages.map((message, index) => (
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index))
-    ));
+    const specs = messages.flatMap((message, index) => inlineUsers.has(message) ? [] : [
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), exchanges.get(message)),
+    ]);
     newTailMessages = !ownerChanged && !tailLimit && !incrementalPrepend && !stickToBottom
       ? specs.filter((spec, index) => index >= previousMessageKeys.size
         && !previousMessageKeys.has(String(spec?.key ?? ""))).length
@@ -8100,6 +8125,7 @@ function activityFeedNode(activities, { groupId = "", open = false } = {}) {
 function visibleTurnTraceGroups(groups) {
   return (Array.isArray(groups) ? groups : []).filter((group) => (
     String(group?.reasoning ?? "").trim() || (group?.activities?.length ?? 0) > 0
+    || Number(group?.omittedGroupsBefore) > 0
   ));
 }
 
@@ -8147,6 +8173,65 @@ function traceOutputNodes(group, identity) {
   const body = traceReasoningNode(group, identity);
   if (!label) return [body];
   return [el("div", { class: "turn-trace-phase", "data-phase": group.phase, text: label }), body];
+}
+
+function turnExchangeKey(message) {
+  const provider = String(message?.provider ?? "");
+  const thread = String(message?.threadId ?? "");
+  const turn = String(message?.turnId ?? "");
+  return provider && thread && turn ? JSON.stringify([provider, thread, turn]) : "";
+}
+
+function turnExchangeUsers(messages) {
+  const users = new Map();
+  for (const message of messages) {
+    const turn = turnExchangeKey(message);
+    if (!turn || message.role !== "user" || message.providerAccepted === false) continue;
+    if (!users.has(turn)) users.set(turn, []);
+    users.get(turn).push(message);
+  }
+  return users;
+}
+
+function turnExchangePlan(owner, exchangeUsers) {
+  const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
+  const steers = users.filter(message => message.turnUserSlot === "steer");
+  const slots = Array.from({ length: steers.length + 1 }, () => []);
+  const groups = new Set();
+  for (const group of owner.activityGroups ?? []) {
+    if (!["commentary", "partial_answer"].includes(group.phase) || !String(group.reasoning ?? "").trim()) continue;
+    const anchor = group.exchangeAfterUser;
+    const matches = anchor ? users.filter(user => ["clientUserMessageId", "itemId", "sourceOccurrenceId"]
+      .some(key => anchor[key] && user[key] === anchor[key])) : [];
+    if (anchor ? matches.length !== 1 : steers.length > 0) continue;
+    slots[steers.indexOf(matches[0]) + 1].push({ group });
+    groups.add(group.id);
+  }
+  const items = slots.flatMap((slot, index) => index ? [{ user: steers[index - 1] }, ...slot] : slot);
+  return { items, groups };
+}
+
+function withoutExchangeContents(groups, exchange) {
+  return (groups ?? []).map(group => exchange?.groups.has(group.id)
+    ? { ...group, reasoning: "", responseAnnotationPresentation: undefined } : group);
+}
+
+function exchangeWithCitations(exchange, owner) {
+  return { ...exchange, items: exchange.items.map(item => item.group
+    ? { group: traceCitationPresentation(item.group, owner) } : item) };
+}
+
+function turnExchangeNode(exchange, owner, { open = false } = {}) {
+  if (!exchange?.items.length) return null;
+  return el("details", { class: "turn-exchange", "data-turn-exchange": "", open }, [
+    el("summary", { text: "По ходу" }),
+    el("div", { class: "turn-exchange-items" }, exchange.items.map(({ user, group }) => {
+      if (!user) return el("section", { "data-role": "agent", "data-turn-exchange-item": group.sourceItemId },
+        traceOutputNodes(group, owner));
+      const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) });
+      return el("section", { "data-turn-exchange-item": user.itemId || user.clientUserMessageId }, [node]);
+    })),
+  ]);
 }
 
 function requestTracePage(identity, tracePage, commandId) {
@@ -8371,7 +8456,7 @@ function renderMessageActions(message, role) {
 }
 
 function syncMessagePinActions() {
-  for (const button of chatLog.querySelectorAll("[data-message-pin]")) {
+  for (const button of chatScroll.querySelectorAll("[data-message-pin]")) {
     const article = button.closest(".msg-stack")?.querySelector("[data-message-key]");
     const messageKey = String(article?.dataset.messageKey ?? "");
     const pinned = pinsForTask().some((pin) => pin.messageKey === messageKey);
@@ -8490,7 +8575,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
 
   if (maintenance) article.append(body);
   else { article.append(head); if (!readOnly) syncMessageUploadActions(head, message); }
-  const trace = turnTraceNode(message.activityGroups, message);
+  const trace = turnTraceNode(withoutExchangeContents(message.activityGroups, message.exchange), message);
   const activity = trace ? null : activityFeedNode(message.activities);
   if (trace) article.append(trace);
   else if (activity) article.append(activity);
@@ -8509,8 +8594,9 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     return article;
   }
   syncAnswerEnd(article, message);
-  if (!actions) return article;
-  return el("div", { class: `msg-stack msg-stack-${role}` }, [article, actions]);
+  const main = !actions ? article : el("div", { class: `msg-stack msg-stack-${role}` }, [article, actions]);
+  const exchange = turnExchangeNode(message.exchange, message, { open: message.traceOnly === true });
+  return exchange ? el("div", { class: "turn-exchange-layout", "data-turn-layout": "" }, [main, exchange]) : main;
 }
 
 function subagentResponseTitle(message) {
@@ -8757,12 +8843,14 @@ function focusResponseAnnotationCard(button) {
   const targetKey = String(button?.dataset?.responseCitationTarget ?? "");
   const index = String(button?.dataset?.responseCitationIndex ?? "");
   if (!targetKey || !index) return false;
-  const root = Array.from(chatLog.children).find((node) => node.dataset?.messageKey === targetKey);
+  const root = renderedResponseAnnotationSourceRoot(targetKey);
   const target = root?.querySelector?.(
     `.msg-annotation-content[data-response-annotation-index="${index}"]`,
   );
   if (!target) return false;
   const article = target.closest(".msg-user");
+  const exchange = article?.closest("[data-turn-exchange]");
+  if (exchange) exchange.open = true;
   const body = article?.querySelector(".msg-body[data-user-message-disclosure]");
   if (body?.classList.contains("is-collapsed")) {
     const id = messageDisclosureId(article);
@@ -8818,7 +8906,8 @@ function sourceMessageProjection(source) {
 
 function renderedResponseAnnotationSourceRoot(renderedKey) {
   if (!renderedKey) return null;
-  const historyRoot = Array.from(chatLog.children).find((node) => node.dataset?.messageKey === renderedKey);
+  const historyRoot = Array.from(chatScroll.querySelectorAll("[data-message-key]"))
+    .find((node) => node.dataset.messageKey === renderedKey);
   if (historyRoot) return historyRoot;
   return chatLive.dataset?.messageKey === renderedKey ? chatLive : null;
 }
@@ -8909,8 +8998,11 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     }
   }
   let recoveredTraceSurface = null;
+  const exchange = article?.closest("[data-turn-layout]")?.querySelector("[data-turn-exchange]");
+  const findSourceSurface = () => responseAnnotationSourceSurface(article, source)
+    ?? (source.traceGroupId ? responseAnnotationSourceSurface(exchange, source) : null);
   if (source.traceGroupId && article) {
-    let surface = responseAnnotationSourceSurface(article, source);
+    const surface = findSourceSurface();
     let group = surface && traceDetailSources.get(surface);
     const previewContent = group && responseAnnotationSourceContent(
       { ...projection.message, activityGroups: [group] }, source,
@@ -8924,7 +9016,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     }
     projection = { ...projection, message: { ...projection.message, activityGroups: [group] } };
   }
-  let surface = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
+  let surface = recoveredTraceSurface || findSourceSurface();
   if (!article || !surface || !await verifiedCitationSurface(projection.message, surface, source)
     || !article.isConnected) {
     if (!current()) return false;
@@ -8951,6 +9043,8 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   surface.tabIndex = -1;
   surface.dataset.responseCitationSourceFocus = "";
   surface.setAttribute("aria-label", `Цитируемый фрагмент: ${target.quote}`);
+  const surfaceExchange = surface.closest("[data-turn-exchange]");
+  if (surfaceExchange) surfaceExchange.open = true;
   revealResponseCitationSource(article, surface);
   highlight.first.scrollIntoView({ behavior: "smooth", block: "center" });
   surface.focus({ preventScroll: true });
@@ -8998,7 +9092,7 @@ function liveCardHasContent(live) {
   ));
 }
 
-function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask()) {
+function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask(), exchange) {
   if (!node || !liveCardHasContent(live)) return false;
   const visibleText = liveTextAfterMessages(live);
   node.querySelector("[data-live-author]").textContent = live.author || fallbackAuthor;
@@ -9017,13 +9111,15 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     durationNode.textContent = durationLabel;
     durationNode.hidden = !durationLabel;
   }
-  const groups = visibleTurnTraceGroups(live.activityGroups).map((group) => traceCitationPresentation(group, live));
+  const visibleGroups = visibleTurnTraceGroups(live.activityGroups);
+  const groups = visibleTurnTraceGroups(withoutExchangeContents(visibleGroups, exchange))
+    .map((group) => traceCitationPresentation(group, live));
   const stageDetail = node.querySelector("[data-live-stage-detail]");
-  const standaloneStageDetail = standaloneLiveStageDetail({ stage: live.stage, traceGroups: groups });
+  const standaloneStageDetail = standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
   stageDetail.textContent = standaloneStageDetail;
   stageDetail.hidden = !standaloneStageDetail;
   const reasoning = node.querySelector("[data-live-reasoning]");
-  const standaloneReasoning = groups.length ? "" : live.reasoning || "";
+  const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
   const fileContext = currentFileLinkContext(task);
   const activities = Array.isArray(live.activities) ? live.activities : [];
   const historyMessages = state.messages.get(state.selectedId) ?? [];
@@ -9133,15 +9229,43 @@ function renderLive() {
   };
   const stickToBottom = scrollSnapshot?.pinned || chatIsNearBottom();
   const live = state.live.get(state.selectedId);
+  const layout = chatLive.parentElement;
+  const side = layout.querySelector("[data-live-turn-exchange]");
+  const previous = side.firstElementChild;
+  const previousTask = previous?.dataset.exchangeTask;
+  const previousTurn = previous?.dataset.exchangeTurn;
+  if (previousTask && previousTurn && turnExchangeKey(state.live.get(previousTask)) === previousTurn) {
+    liveExchangeDisclosure.set(previousTask, previous.open);
+  }
   if (!liveCardHasContent(live)) {
     chatLive.hidden = true;
+    layout.hidden = true;
+    liveCardRenderController.reconcile(chatLive, "exchange", null, () => side.replaceChildren());
     if (stickToBottom) pinChatToBottom();
     else window.requestAnimationFrame(restoreScroll);
     scheduleUnderfilledHistoryLoad();
     return;
   }
   chatLive.hidden = false;
-  populateLiveCard(chatLive, live);
+  layout.hidden = false;
+  const messages = MessageView.conversationSurfaceMessages(state.messages.get(state.selectedId) ?? []);
+  const exchange = exchangeWithCitations(turnExchangePlan(live, turnExchangeUsers(messages)), live);
+  const turn = turnExchangeKey(live);
+  const exchangeTask = state.selectedId;
+  liveCardRenderController.reconcile(chatLive, "exchange", [exchangeTask, turn, exchange.items], () => {
+    if (!exchange.items.length) {
+      side.replaceChildren();
+      return;
+    }
+    const open = turn ? liveExchangeDisclosure.get(exchangeTask) ?? true : true;
+    const panel = turnExchangeNode(exchange, live, { open });
+    panel.dataset.exchangeTask = exchangeTask;
+    panel.dataset.exchangeTurn = turn;
+    side.replaceChildren(panel);
+  });
+  layout.classList.toggle("turn-exchange-layout", exchange.items.length > 0);
+  populateLiveCard(chatLive, live, undefined, undefined, exchange);
+  syncMessagePinActions();
   if (stickToBottom) pinChatToBottom();
   else window.requestAnimationFrame(restoreScroll);
   scheduleUnderfilledHistoryLoad();
@@ -10462,7 +10586,7 @@ document.addEventListener("copy", (event) => {
   if (event.defaultPrevented || !event.clipboardData) return;
   if (document.activeElement?.matches("input, textarea, [contenteditable]:not([contenteditable='false'])")) return;
   const selection = selectedMessageDomRange();
-  if (!selection || selection.rangeCount !== 1 || !selection.message.closest("[data-chat-log], [data-chat-live]")) return;
+  if (!selection || selection.rangeCount !== 1 || !selection.message.closest("[data-chat-log], [data-live-turn-layout]")) return;
   const clipboard = MessageView.messageSelectionClipboard(selection.startSurface, selection.range);
   if (!clipboard) return;
   event.clipboardData.setData("text/plain", clipboard.text);
@@ -10485,8 +10609,14 @@ document.addEventListener("selectionchange", () => {
 });
 
 function sourceMessageForSelection(selection) {
-  let renderedRoot = selection?.message ?? null;
-  while (renderedRoot && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
+  const exchange = selection?.message?.closest("[data-turn-exchange]");
+  const group = traceDetailSources.get(selection?.surface);
+  let renderedRoot = exchange && group
+    ? exchange.closest("[data-turn-layout]")
+    : selection?.message ?? null;
+  if (renderedRoot?.hasAttribute("data-live-turn-layout")) renderedRoot = chatLive;
+  while (renderedRoot && !renderedRoot.dataset?.messageKey
+    && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
     renderedRoot = renderedRoot.parentElement;
   }
   const renderedKey = String(renderedRoot?.dataset?.messageKey ?? "");
@@ -10496,7 +10626,6 @@ function sourceMessageForSelection(selection) {
     MessageView.messageKey(message, messageIndex) === renderedKey
   ));
   if (index < 0) return null;
-  const group = traceDetailSources.get(selection.surface);
   const groupIdentity = group
     ? responseAnnotationSourceIdentity({ ...messages[index], activityGroups: [group] }, { traceGroupId: group.id })
     : null;
@@ -12940,10 +13069,16 @@ const AgentHub = {
   /** Живой ход: { author, stage, reasoning, text } или null, чтобы скрыть. */
   setLive(taskId, live) {
     const next = live ?? null;
-    if (sameData(state.live.get(taskId) ?? null, next)) return;
+    const previous = state.live.get(taskId) ?? null;
+    if (sameData(previous, next)) return;
+    const turnChanged = turnExchangeKey(previous) !== turnExchangeKey(next);
+    if (turnChanged) liveExchangeDisclosure.delete(taskId);
     state.live.set(taskId, next);
     mobileDialogs?.sync();
-    if (taskId === state.selectedId) renderLive();
+    if (taskId === state.selectedId) {
+      if (turnChanged) renderMessages({ preserveTop: true });
+      renderLive();
+    }
     else refreshSupplementaryStreamChat(taskId);
   },
   setSearchResults(query, results) {

@@ -540,10 +540,15 @@ generation fence. Pending sends, drafts, queue/live authority and exact read
 receipts are independent and are not evicted with history (ADR-HUB-343).
 
 Known phased Codex rollout items retain their native item identity and phase
-through observation and active-history projection. Commentary remains in its
-trace group and is displayed without a phase heading. A native partial answer
-occupies an individually labelled block in the same ordered trace, with the
-following tool steps attached to that block. The explicit streaming final keeps
+through observation and active-history projection. The root prompt retains its
+place in the conversation. Accepted inputs during the same turn and the
+visible commentary and labelled partial answers appear once in the adjacent exchange,
+in provider order. The right-hand exchange starts open during the turn and
+collapses when the final turn is rendered. It can be reopened from retained
+history, including on narrow screens. Explicit phase IDs and the identity of
+the preceding provider user item establish the interleaving; legacy groups
+whose position against a steer is unavailable remain readable in the trace.
+Tool steps retain their original group. The explicit streaming final keeps
 its own answer body and citations even when text repeats across distinct native
 items. Partial answers survive interrupted history and remain addressable by
 their original item identity. Only turn-level evidence controls occupancy,

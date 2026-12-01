@@ -1064,6 +1064,7 @@ function mergeLiveUserMessages(messages, {
       ...candidate,
       id: existing.id ?? candidate.id,
       itemId: existing.itemId || candidate.itemId,
+      ...(duplicateIndex >= 0 && existing.turnUserSlot === "root" ? { turnUserSlot: "root" } : {}),
       clientUserMessageId: existing.clientUserMessageId || candidate.clientUserMessageId,
       author: candidate.author === "Вы" && String(existing.author ?? "").trim()
         ? existing.author
@@ -1619,8 +1620,25 @@ function historicalAgentResponseVisible(turn) {
 function historicalMessagesForDisplay(item) {
   const messages = Array.isArray(item?.messages) ? item.messages : [];
   const phaseGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
-  const parentAgents = messages.filter((message) => message?.role === "agent" && message?.kind !== "subagent"
-    && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId));
+  const answer = String(item.answer ?? "");
+  const answerBody = answer.trim();
+  let answerRepeatsCommentary = false;
+  const parentAgents = messages.filter((message) => {
+    if (message?.role !== "agent" || message.kind === "subagent") return false;
+    if (phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId)) {
+      return false;
+    }
+    if (item.provider !== "codex" || message.phase || !message.itemId || message.attachments?.length) return true;
+    // Older managed history copied the selected commentary into a phase-less
+    // answer. Only a group for the exact same item can account for that copy.
+    const body = String(message.text ?? "").trim();
+    const repeatsCommentary = body && phaseGroups.some(group => (
+      group.phase === "commentary" && group.sourceItemId === message.itemId
+      && String(group.responseAnnotationPresentation?.text ?? group.reasoning ?? "").trim() === body
+    ));
+    if (repeatsCommentary && body === answerBody) answerRepeatsCommentary = true;
+    return !repeatsCommentary;
+  });
   const visibleAgent = historicalAgentResponseVisible(item)
     ? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(message.phase))
       ?? parentAgents.at(-1)
@@ -1640,14 +1658,15 @@ function historicalMessagesForDisplay(item) {
       responseAnnotationRequest: item.promptRequest,
     });
   }
-  if (!visibleAgent && historicalAgentResponseVisible(item) && (String(item?.answer ?? "").trim()
+  const fallbackAnswer = answerRepeatsCommentary ? "" : answer;
+  if (!visibleAgent && historicalAgentResponseVisible(item) && (fallbackAnswer.trim()
     || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) {
     visible.push({
       itemId: `${item.id}:answer`,
       role: "agent",
-      text: String(item.answer ?? ""),
-      traceOnly: !String(item.answer ?? "").trim(),
-      ...(item.transportOriginalAnswerSha256
+      text: fallbackAnswer,
+      traceOnly: !fallbackAnswer.trim(),
+      ...(fallbackAnswer.trim() && item.transportOriginalAnswerSha256
         ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}),
     });
   }
@@ -1846,6 +1865,7 @@ function createHistoryMessageProjection({
       semanticSlot: String(message.semanticSlot ?? ""),
       pinEligible: message.pinEligible === true,
       clientUserMessageId: String(message.clientUserMessageId ?? ""),
+      sourceOccurrenceId: String(message.sourceOccurrenceId ?? ""),
       turnUserSlot: String(message.turnUserSlot ?? ""),
       role: message.role,
       operationKind: String(item.operationKind ?? "user-turn"),
