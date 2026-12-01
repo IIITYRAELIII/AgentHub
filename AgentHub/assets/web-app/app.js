@@ -10394,15 +10394,17 @@ function sourceMessageForSelection(selection) {
 }
 
 function bindResponseAnnotationBody(article, message, taskId) {
-  if (message.role === "agent" && taskId) {
-    responseAnnotationBodyOwners.set(article, {
-      taskId, identity: responseAnnotationSourceIdentity(message), text: String(message.text ?? ""),
-    });
-  }
+  if (!taskId || !["user", "agent"].includes(message.role)) return;
+  const identity = responseAnnotationSourceIdentity(message);
+  responseAnnotationBodyOwners.set(article, {
+    taskId, identity, text: String(message.text ?? ""),
+    providerIdentity: identity?.clientUserMessageId ? responseAnnotationSourceIdentity(message, {}) : identity,
+  });
 }
 
-function isAgentBodySelection(selection) {
-  return selection?.message?.dataset.role === "agent" && selection.surface?.classList.contains("msg-body");
+function isMessageBodySelection(selection) {
+  return ["user", "agent"].includes(selection?.message?.dataset.role)
+    && selection.surface?.classList.contains("msg-body");
 }
 
 function sourceMessageForBodySelection(selection, onMissing) {
@@ -10411,14 +10413,18 @@ function sourceMessageForBodySelection(selection, onMissing) {
   if (owner.taskId !== state.selectedId) return onMissing("source-replaced");
   const { identity } = owner;
   if (!identity) return onMissing("item-identity-unavailable");
-  // The rendered live alias and its retained item can have different UI keys.
+  const rendered = responseAnnotationBodyOwners.get(selection.message);
+  const renderedIdentity = identity.clientUserMessageId ? rendered?.identity : rendered?.providerIdentity;
+  if (rendered?.taskId !== owner.taskId || renderedIdentity?.messageKey !== identity.messageKey
+      || rendered.text !== owner.text) return onMissing("source-replaced");
+  // Pin keys and live/history UI keys do not identify the selected source.
   const matches = selectedResponseAnnotationSourceMessages().filter(message =>
-    responseAnnotationSourceIdentity(message)?.messageKey === identity.messageKey);
+    responseAnnotationSourceIdentity(message, identity)?.messageKey === identity.messageKey);
   if (!matches.length) return onMissing("source-projection-missing");
   if (matches.length > 1) return onMissing("source-projection-ambiguous");
   const [message] = matches;
   if (String(message.text ?? "") !== owner.text) return onMissing("source-body-changed");
-  return { message };
+  return { message, identity };
 }
 
 function responseAnnotationRefusal(decision, commandId) {
@@ -10434,15 +10440,15 @@ async function responseAnnotationFromSelection(selection, commandId) {
   const quote = normalizedAnnotationQuote(selection?.quote);
   const captured = selection?.traceSource;
   if (captured && captured.taskId !== state.selectedId) return refuse("source-replaced");
-  const agentBody = isAgentBodySelection(selection);
-  const projection = captured?.projection ?? (agentBody
+  const messageBody = isMessageBodySelection(selection);
+  const projection = captured?.projection ?? (messageBody
     ? sourceMessageForBodySelection(selection, refuse) : sourceMessageForSelection(selection));
-  const identity = responseAnnotationSourceIdentity(projection?.message);
+  const identity = projection?.identity ?? responseAnnotationSourceIdentity(projection?.message);
   const locator = captured?.locator ?? responseAnnotationSurfaceLocator(selection?.message, selection?.surface);
   const start = Number(selection?.offsets?.start);
   const end = Number(selection?.offsets?.end);
   if (!quote) return refuse("empty-selection");
-  if (!projection) return agentBody ? null : refuse("source-unavailable");
+  if (!projection) return messageBody ? null : refuse("source-unavailable");
   if (!identity) return refuse("item-identity-unavailable");
   if (!locator) return refuse("surface-unavailable");
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return refuse("invalid-range");
@@ -10452,7 +10458,7 @@ async function responseAnnotationFromSelection(selection, commandId) {
   const selectedSurfaceText = captured?.text ?? String(sourceSurface.textContent ?? "");
   const selectedNativeItemId = captured?.nativeItemId ?? traceDetailSources.get(sourceSurface)?.sourceItemId;
   const selectedPrefix = selectedSurfaceText.trimEnd();
-  if (agentBody && domRangeFromOffsets(sourceSurface, start, end)?.toString().trim() !== quote) {
+  if (messageBody && domRangeFromOffsets(sourceSurface, start, end)?.toString().trim() !== quote) {
     return refuse("selected-range-mismatch");
   }
   // An exact native group can keep growing or move into collapsed history.
@@ -10481,13 +10487,18 @@ async function responseAnnotationFromSelection(selection, commandId) {
   }
   const version = locator.surfaceKind === "message-body" && identity.role === "agent"
     ? window.AgentHubMessageDisclosure.BODY_ANNOTATION_SOURCE_VERSION : 1;
+  const sourceIdentity = { ...locator, ...identity, version };
+  const sourceContent = responseAnnotationSourceContent(sourceMessage, sourceIdentity);
   const [contentHash, surfaceHash, selectionHash] = await Promise.all([
-    responseAnnotationSha256(responseAnnotationSourceContent(sourceMessage, { ...locator, version, itemId: identity.itemId })),
+    responseAnnotationSha256(sourceContent),
     responseAnnotationSha256(sourceSurface.textContent),
     responseAnnotationSha256(quote),
   ]);
-  if (agentBody && (sourceSurface.textContent !== selectedSurfaceText
-      || !sourceMessageForBodySelection(selection, () => null))) return refuse("source-replaced");
+  if (messageBody) {
+    const current = sourceMessageForBodySelection(selection, () => null);
+    if (!current || sourceSurface.textContent !== selectedSurfaceText
+        || responseAnnotationSourceContent(current.message, sourceIdentity) !== sourceContent) return refuse("source-replaced");
+  }
   if (locator.traceGroupId && identity.provider === "codex" && !currentTraceSelection()) return refuse("source-replaced");
   const source = normalizedResponseAnnotationSource({
     version,
