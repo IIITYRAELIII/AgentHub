@@ -361,13 +361,26 @@
     return match ? match[1] : null;
   }
 
-  function inlineMarkdownTokens(value) {
+  function inlineMarkdownTokens(value, end = Infinity) {
     const text = String(value ?? "");
     const pattern = /(:codex-file-citation\{[^}\n]+\}|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(<[^>\n]+>\)|\[[^\]\n]+\]\([^)\n]+\))/gu;
-    return [...text.matchAll(pattern)].map((match) => ({
-      index: match.index,
-      token: match[0],
-    }));
+    if (end >= text.length) {
+      return Array.from(text.matchAll(pattern), match => ({ index: match.index, token: match[0] }));
+    }
+
+    // Only try starts in the preview, but match against the original text so
+    // the cutoff cannot turn the contents of an incomplete token into markup.
+    const tokenAt = new RegExp(pattern.source, "uy");
+    const tokens = [];
+    for (const { index } of text.slice(0, end).matchAll(/[:\x60*\[]/gu)) {
+      if (index < tokenAt.lastIndex) continue;
+      tokenAt.lastIndex = index;
+      const match = tokenAt.exec(text);
+      if (!match) continue;
+      if (tokenAt.lastIndex > end) break;
+      tokens.push({ index, token: match[0] });
+    }
+    return tokens;
   }
 
   function messageDisclosurePresentation(expanded) {
@@ -390,8 +403,8 @@
         ].filter(Boolean).join("\n")
       : String(message?.text ?? "");
     if (message.kind === "interstream") {
-      return text.trimStart().slice(0, DEFERRED_USER_MESSAGE_PREVIEW_CHARS)
-        .split(/\r\n?|\n/u, 1)[0].trimEnd();
+      const sourceLine = text.trimStart().split(/\r\n?|\n/u, 1)[0];
+      return { text: sourceLine.slice(0, DEFERRED_USER_MESSAGE_PREVIEW_CHARS).trimEnd(), sourceLine };
     }
     if (text.length < DEFERRED_USER_MESSAGE_THRESHOLD) return null;
     const head = text.slice(0, DEFERRED_USER_MESSAGE_PREVIEW_CHARS);
@@ -402,7 +415,7 @@
       0,
       boundary >= Math.floor(DEFERRED_USER_MESSAGE_PREVIEW_CHARS * 0.75) ? boundary : head.length,
     ).trimEnd();
-    return `${preview}\n…`;
+    return { text: `${preview}\n…` };
   }
 
   function createDeferredDisclosureController(details, content, renderContent) {

@@ -111,6 +111,8 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
     "", "FULL-REPORT-TAIL"].join("\n");
   const short = ["Short report", "", taskLink].join("\r");
   const literalPreview = ["\x60" + codeLink + "\x60", "\\" + codeLink, "!" + codeLink, "[Other](https://example.com/)"].join(" ");
+  const longCode = codeLink + " " + "x".repeat(1650);
+  const clippedCode = "\x60" + longCode + "\x60";
   const attachment = { id: "missing-file", name: "missing.txt", missing: true };
   const turn = (id, text, kind = "interstream", attachments = []) => ({
     id, completed: true, status: "completed", terminalRevision: 1,
@@ -118,11 +120,11 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
   });
   const history = {
     provider: "codex", streamId: "stream-a", threadId: "thread-a",
-    start: 0, end: 5, total: 5, messageTotal: 5, version: "compact-reports",
+    start: 0, end: 6, total: 6, messageTotal: 6, version: "compact-reports",
     items: [
       turn("long-report", full), turn("ordinary-user", full, ""),
       turn("short-report", short, "interstream", [attachment]), turn("short-user", short, ""),
-      turn("literal-report", literalPreview),
+      turn("literal-report", literalPreview), turn("clipped-code", clippedCode),
     ],
   };
   const browser = await launchBrowser();
@@ -189,6 +191,13 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
         await assertCollapsed();
         assert.equal(await card("literal-report").locator(".msg-deferred-preview").textContent(), literalPreview);
         assert.equal(await card("literal-report").getByRole("link").count(), 0);
+
+        const codeReport = card("clipped-code");
+        assert.equal(await codeReport.locator(".msg-deferred-preview").textContent(), clippedCode.slice(0, 1600));
+        assert.equal(await codeReport.getByRole("link").count(), 0);
+        await codeReport.getByRole("button", { name: "Показать ещё", exact: true }).click();
+        assert.equal(await codeReport.locator(".msg-body code").textContent(), longCode);
+        assert.equal(await codeReport.getByRole("link").count(), 0);
 
         const ordinaryUser = card("ordinary-user");
         assert.ok((await ordinaryUser.locator(".msg-deferred-preview").textContent()).includes(taskLink));
