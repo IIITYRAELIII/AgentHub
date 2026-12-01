@@ -551,6 +551,13 @@ export class TaskBoardService {
     );
   }
 
+  async recoverRejectedStart({ id, ...options }) {
+    requiredMethod(this.store, "recoverRejectedStart");
+    const result = await this.store.recoverRejectedStart(id, options);
+    await this.#withEvent(result.task, "task.start-cancelled");
+    return result;
+  }
+
   cancelPreparedStart({
     id, requestId, reassign = false, expectedRevision = null, attemptId = null,
   } = {}) {

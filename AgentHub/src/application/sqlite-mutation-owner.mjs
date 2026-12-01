@@ -33,7 +33,7 @@ const TASK_MUTATIONS = new Set([
   "applyTriage", "markTriageFailed", "retryTriage", "move", "reassignWorkspace",
   "assignWorkspaceTaskNumbers", "moveColumn", "setNotesComment", "prepareStart",
   "admitPreparedStart", "cancelPreparedStart", "fencePreparedStartCancellation",
-  "completePreparedStartCancellation", "markStarted", "complete", "setWorkflowStatus", "claim",
+  "completePreparedStartCancellation", "recoverRejectedStart", "markStarted", "complete", "setWorkflowStatus", "claim",
   "requestWorkflowStatus", "beginLifecycleTransition", "admitInterruptedAwaitPromotion", "recordWorkflowAdmissionRefusal", "recordUnadmittedAwaitRefusal", "failLifecycleTransition", "resumeConfirmedDeleteTransition",
   "commitWorkflowTransition", "commitSquashTransferTransition", "rollbackWorkflowOutcome", "recordArchivePreview", "finalizeCleanupTransition", "recordTaskTurn",
   "recordTaskGitReference", "adoptLegacyGitReference", "remove", "setCaptureEnabled",

@@ -515,6 +515,10 @@ export class RuntimeStateStore {
     return this.#messageCommands.acceptedTerminalCommands(identity);
   }
 
+  withMessageCommand(clientUserMessageId, operation) {
+    return this.#messageCommands.withCurrentCommand(clientUserMessageId, operation);
+  }
+
   async close() {
     try {
       await this.#snapshotWrites.idle();
