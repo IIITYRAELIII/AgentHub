@@ -24,6 +24,7 @@ import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
 import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
+import { sharedReleaseLayout } from "./release-worktree.mjs";
 import { manualDeliveryReferenceSourceBinding } from "../../domain/task-checklist.mjs";
 import { NativeMergeTransportRetention } from "./native-merge-transport-retention.mjs";
 import { OwnedNativeObjectStore, nativeObjectStorageDescriptor } from "./owned-native-object-store.mjs";
@@ -5668,7 +5669,8 @@ export class TaskGitWorkspaceService {
     });
   }
 
-  async releaseEvidence({ taskId, taskNumber = null, projectRoot, branch, resultCommit, previousDiff = null } = {}) {
+  async releaseEvidence({ taskId, taskNumber = null, projectRoot, branch, resultCommit, previousDiff = null,
+    acceptedReferenceOnly = false } = {}) {
     const id = normalizedTaskId(taskId);
     const repoRoot = await repositoryRoot(projectRoot);
     const expectedBranch = taskBranchName(id, repoRoot, taskNumber);
@@ -5689,7 +5691,7 @@ export class TaskGitWorkspaceService {
     const branchRef = `refs/heads/${storedBranch}`;
     const custody = this.#claimNamespace(id);
     if (custody && storedBranch !== custody.namespace.workspace.branch) throw new Error("Custody result branch differs");
-    const refNames = new Set([...baseRefs, ...adoptionRefs, ...(!custody ? [branchRef] : [])]);
+    const refNames = new Set([...baseRefs, ...adoptionRefs, ...(!custody && !acceptedReferenceOnly ? [branchRef] : [])]);
     const refObjects = new Map();
     const refs = await runGit(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)",
       ...refNames], { cwd: repoRoot });
@@ -5717,14 +5719,15 @@ export class TaskGitWorkspaceService {
       await runGit(["rev-parse", "--verify", `${baseRefs[0]}^{commit}`], { cwd: repoRoot });
       throw new Error("Task base reference is unavailable");
     }
-    const branchCommit = (!custody && await resolveRef(branchRef))
-      || await runGit(["rev-parse", "--verify", `${branchRef}^{commit}`], { cwd: custody?.namespace.root ?? repoRoot });
+    const branchCommit = acceptedReferenceOnly ? null : ((!custody && await resolveRef(branchRef))
+      || await runGit(["rev-parse", "--verify", `${branchRef}^{commit}`], { cwd: custody?.namespace.root ?? repoRoot }));
     const acceptedCommit = resultCommit === branchCommit && !custody ? branchCommit
       : await runGit(["rev-parse", "--verify", `${String(resultCommit)}^{commit}`], { cwd: repoRoot });
-    if (custody && await runGit(["rev-parse", `${this.#custodyResultRef(id, taskRepositoryKey(repoRoot))}^{commit}`], { cwd: repoRoot }) !== acceptedCommit) {
+    if (custody && !acceptedReferenceOnly
+        && await runGit(["rev-parse", `${this.#custodyResultRef(id, taskRepositoryKey(repoRoot))}^{commit}`], { cwd: repoRoot }) !== acceptedCommit) {
       throw new Error("Task result is not the current custody result authority");
     }
-    if (acceptedCommit !== branchCommit) {
+    if (branchCommit && acceptedCommit !== branchCommit) {
       await runGit(["merge-base", "--is-ancestor", acceptedCommit, branchCommit], { cwd: repoRoot });
     }
     const adoptedCommit = await existingCommits(adoptionRefs);
@@ -6435,7 +6438,8 @@ export class TaskGitWorkspaceService {
   }
 
   async releaseIntegrationEvidence({ projectRoot, tasks = [], lease = null, forwardPreparation = false,
-    synchronizeAcceptedMain = false, committedDev = false } = {}) {
+    synchronizeAcceptedMain = false, committedDev = false, acceptedReferenceOnly = false,
+    confirmedAwaitPrefix = false } = {}) {
     return measureTaskOperation("release:integration-evidence", async () => {
     let dev;
     if (committedDev) {
@@ -6444,8 +6448,8 @@ export class TaskGitWorkspaceService {
       const headCommit = await this.#runOwned(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`], {
         cwd: root, lease,
       });
-      const mainCommit = await localMainCommit(root);
-      if (await gitMaybe(["merge-base", "--is-ancestor", mainCommit, headCommit], { cwd: root }) === null) {
+      const mainCommit = confirmedAwaitPrefix ? null : await localMainCommit(root);
+      if (mainCommit && await gitMaybe(["merge-base", "--is-ancestor", mainCommit, headCommit], { cwd: root }) === null) {
         throw new Error("Committed dev does not contain accepted local main");
       }
       dev = { repositoryRoot: root, projectRoot: root, branch: this.devBranch,
@@ -6454,19 +6458,53 @@ export class TaskGitWorkspaceService {
       dev = forwardPreparation ? await this.inspectForwardPreparationDevOwned(projectRoot, { lease })
         : await this.prepareDev(projectRoot, { lease, synchronizeAcceptedMain });
     }
-    const firstParentHistory = String(await runGit([
+    const firstParentHistory = tasks.every(task => task.integrateReceipt && !task.squashTransfer) ? [] : String(await runGit([
       "log", "--first-parent", "--reverse", "--format=%H%x00%P", dev.headCommit,
     ], { cwd: dev.projectRoot })).split(/\r?\n/u).filter(Boolean).map((line, order) => {
       const [commit, parentsText = ""] = line.split("\0");
       return { commit, parents: parentsText.split(" ").filter(Boolean), order };
     });
     const resolvedTasks = [];
+    const receiptTasks = [];
     for (const task of tasks) {
       const taskRevision = Number(task.taskRevision);
       if (!Number.isInteger(taskRevision) || taskRevision < 1) {
         throw new Error(`Task ${task.taskId} requires an exact positive revision for release integration evidence`);
       }
-      const evidence = await this.releaseEvidence(task);
+      if (task.integrateReceipt && !task.squashTransfer) {
+        const receipt = task.integrateReceipt;
+        const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: dev.repositoryRoot, lease });
+        if (!samePath(receipt.projectRoot, dev.repositoryRoot) || receipt.resultCommit !== task.resultCommit) {
+          throw new Error("Committed Integrate receipt does not match the release result");
+        }
+        await git(["merge-base", "--is-ancestor", receipt.devCommit, dev.headCommit]);
+        const parents = String(await git(["show", "-s", "--format=%P", receipt.devCommit])).split(" ").filter(Boolean);
+        const exactMerge = parents.length === 2 && parents[1] === task.resultCommit;
+        const proof = selectedCompositionFields(task);
+        if (!exactMerge) {
+          if (!receipt.alreadyIntegrated && !proof.selectedCompositionRequired) {
+            throw new Error("Committed Integrate receipt has no exact result parent");
+          }
+          await git(["merge-base", "--is-ancestor", task.resultCommit, receipt.devCommit]);
+        }
+        if (proof.selectedCompositionRequired) {
+          const selected = proof.selectedComposition?.kind === "native-task-integration-v1"
+            ? await this.#nativeSelectedCompositionForResult(proof.selectedComposition, lease)
+            : await this.#selectedCompositionForResult({ taskId: task.taskId, repositoryRoot: dev.repositoryRoot,
+              resultCommit: task.resultCommit, devHeadCommit: dev.headCommit });
+          if (!selected || selectedCompositionIdentity({ ...task, selectedComposition: selected })
+              !== selectedCompositionIdentity({ ...task, ...proof })) {
+            throw selectedCompositionRequiredError("selected Test filesystem proof missing or differs from durable outcome");
+          }
+        }
+        const history = firstParentHistory.find(step => step.commit === receipt.devCommit);
+        receiptTasks.push({ taskId: String(task.taskId), taskRevision,
+          baseCommit: receipt.baseCommit, resultCommit: task.resultCommit, ...proof,
+          integrations: exactMerge ? [{ commit: receipt.devCommit, parent: parents[0],
+            order: history?.order ?? receipt.order }] : [] });
+        continue;
+      }
+      const evidence = await this.releaseEvidence({ ...task, acceptedReferenceOnly });
       const authoritative = selectedCompositionFields(task);
       const selectedComposition = authoritative.selectedComposition?.kind === "native-task-integration-v1"
         ? await this.#nativeSelectedCompositionForResult(authoritative.selectedComposition, lease)
@@ -6602,12 +6640,21 @@ export class TaskGitWorkspaceService {
     }
     return {
       ...dev,
-      tasks: resolvedTasks.map(({ lineage, ...task }) => ({
+      ...(confirmedAwaitPrefix ? { verifyCommittedDev: async () => {
+        const git = args => this.#runOwned(["--no-replace-objects", ...args], { cwd: dev.repositoryRoot, lease });
+        const head = await git(["rev-parse", "--verify", "refs/heads/" + this.devBranch + "^{commit}"]);
+        if (head !== dev.headCommit) {
+          for (const { integrateReceipt } of tasks) {
+            await git(["merge-base", "--is-ancestor", integrateReceipt.devCommit, head]);
+          }
+        }
+      } } : {}),
+      tasks: [...receiptTasks, ...resolvedTasks.map(({ lineage, ...task }) => ({
         ...task,
         integrations: task.integrations.filter((integration) => (
           integrationOwners.get(integration.commit) === task.taskId
         )),
-      })).sort((left, right) => (
+      }))].sort((left, right) => (
         (left.integrations[0]?.order ?? Number.MAX_SAFE_INTEGER)
         - (right.integrations[0]?.order ?? Number.MAX_SAFE_INTEGER)
         || left.taskId.localeCompare(right.taskId)
@@ -7108,8 +7155,9 @@ export class TaskGitWorkspaceService {
     const manifestCopies = [];
     const manifestFiles = [];
     for (const repositoryKey of repositoryKeys) {
-      manifestFiles.push(path.join(this.dataDir, "release-repositories", repositoryKey,
-        "evidence", `${manifestHash}.json`));
+      const owner = path.join(this.dataDir, "release-repositories", repositoryKey);
+      manifestFiles.push(path.join(owner, "evidence", `${manifestHash}.json`),
+        path.join(sharedReleaseLayout(owner).evidenceRoot, `${manifestHash}.json`));
     }
     if (completed) {
       const identityHash = createHash("sha256").update(
@@ -7408,7 +7456,7 @@ export class TaskGitWorkspaceService {
   async #readManualCleanupPublicationOwned(repoRoot, input, results, lease, onVerified) {
     return this.measureOperation("manual-cleanup-publication", async () => {
       const revision = exactCommitId(input?.revision, "published cleanup revision");
-      const gitAt = (cwd, args) => runGit(args, { cwd });
+      const gitAt = (cwd, args, options) => runGit(args, { ...options, cwd });
       const inspect = async (verifyOrigin) => {
         const published = await readManualPublishedRepository({ dataDir: this.dataDir, repositoryRoot: repoRoot,
           revision, gitAt, verifyOrigin });

@@ -103,6 +103,32 @@ test("ordinary selected replay refuses unbound publication ancestry", async t =>
   assert.equal(await gitAt(f.sourceRoot, ["rev-parse", "HEAD"]), f.moved);
 });
 
+test("a contained result retains its selected delta after inherited content is retired", async t => {
+  const { base, sourceRoot } = await fixture(t);
+  const inherited = path.join(sourceRoot, "retired.test.txt");
+  await writeFile(inherited, "published test\n");
+  const published = await commit(sourceRoot, "published preparation base");
+  const own = path.join(sourceRoot, "selected.txt");
+  await writeFile(own, "exact selected delta\n");
+  const resultCommit = await commit(sourceRoot, "selected result from an earlier Claim");
+  await rm(inherited);
+  const current = await commit(sourceRoot, "retire the inherited test");
+  const tasks = [{ taskId: "selected", baseCommit: base, resultCommit }];
+  const verify = async (head, contentReplayBase) => assertNativeMergedResults({
+    git: (args, options) => gitAt(sourceRoot, args, options), baseCommit: head, tasks, head,
+    tree: await gitAt(sourceRoot, ["rev-parse", head + "^{tree}"]),
+    merges: [{ taskId: "selected", resultCommit, commit: head, contained: true }],
+    identity: { policy: NATIVE_RELEASE_POLICY, commonGitAppend: { contentReplayBase } },
+  });
+  await assert.rejects(verify(current), error =>
+    error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("retired.test.txt"));
+  await verify(current, published);
+  await rm(own);
+  const lost = await commit(sourceRoot, "drop the selected delta");
+  await assert.rejects(verify(lost, published), error =>
+    error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selected.txt"));
+});
+
 test("a newer publication does not make an earlier release's content belong to a Task", async t => {
   const f = await publishedReplayFixture(t);
   await gitAt(f.sourceRoot, ["checkout", "--detach", f.published]);

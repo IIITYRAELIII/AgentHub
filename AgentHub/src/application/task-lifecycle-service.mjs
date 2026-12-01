@@ -1153,10 +1153,10 @@ export class TaskLifecycleService {
                   current = await this.#mutation(async () => {
                     if (nativeAwaitRecovery || prepared.verifyNativeAwaitAuthority) {
                       if (typeof prepared.verifyNativeAwaitAuthority !== "function") throw new Error("Native Await terminal authority recheck is unavailable");
-                      await prepared.verifyNativeAwaitAuthority();
                       if (nativeAwaitRecovery?.predecessor) this.#assertFailedAwaitPredecessor(task, nativeAwaitRecovery.predecessor, selectedProjectRoot);
                       await this.taskGitWorkspaces.assertNoProcessTreeGuardOwned(task.id, { lease: repositoryLease });
                       await this.#assertOwned(repositoryLease);
+                      await prepared.verifyNativeAwaitAuthority();
                     }
                     return this.taskBoard.commitWorkflowTransition({
                     operationId, gitReferences: [], replaceGitReferences: false, ...binding,

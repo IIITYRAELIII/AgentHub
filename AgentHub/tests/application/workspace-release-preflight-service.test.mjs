@@ -380,6 +380,45 @@ test("automatic Await preparation composes accepted code without running release
   assert.equal(calls.find(([name]) => name === "prepare-candidate")[1].approvedBaseCommit, "published-head");
 });
 
+test("reviewed guard recovery uses the sealed Accept base and preserves an ambiguous original", async () => {
+  const { service, projectRoot, plan } = fixture();
+  const continuation = { journalHash: "9".repeat(64), reviewedHistoryBase: "a".repeat(40),
+    baseCommit: "b".repeat(40), baseProvenance: { agreedMainCommit: "c".repeat(40) } };
+  service.releaseGitWorkspaces.readReviewedAwaitContinuation = async input => {
+    assert.deepEqual(input, { projectRoot, workspaceId: "workspace-1", operationId: "same-accept" });
+    return continuation;
+  };
+  service.readPublicationState = async () => assert.fail("ordinary base derivation must not replace the sealed base");
+  const planAcceptance = service.releasePlanner.planAcceptance.bind(service.releasePlanner);
+  const receiptMaps = [];
+  service.releasePlanner.planAcceptance = (workspaceId, options) => {
+    assert.ok(options.integrateReceipts instanceof Map);
+    receiptMaps.push(options.integrateReceipts);
+    return planAcceptance(workspaceId, options);
+  };
+  let drifted = true, commits = 0;
+  service.releaseGitWorkspaces.prepareCandidate = async request => {
+    assert.equal(request.reviewedAwaitContinuation, continuation);
+    assert.equal(request.approvedBaseCommit, continuation.baseCommit);
+    assert.equal(request.baseProvenance, continuation.baseProvenance);
+    assert.equal(request.admitAwaitPromotion, undefined);
+    await request.validateBeforeCommit();
+    if (drifted) throw new Error("reviewed publication changed");
+    await request.commitPrepared({ repositoryRoot: projectRoot, frozenTasks: plan.ready });
+  };
+  const request = { workspaceId: "workspace-1", acceptingTask: { id: "task-1" }, projectRoot,
+    operationId: "same-accept", commitPrepared: async () => ++commits };
+  await assert.rejects(service.prepareAwaitAcceptance(request),
+    { code: "AWAIT_PREPARATION_UNKNOWN", message: "reviewed publication changed" });
+  assert.equal(commits, 0);
+  drifted = false;
+  assert.equal(await service.prepareAwaitAcceptance(request), 1);
+  assert.equal(receiptMaps.length, 4);
+  assert.equal(receiptMaps[0], receiptMaps[1]);
+  assert.equal(receiptMaps[2], receiptMaps[3]);
+  assert.notEqual(receiptMaps[0], receiptMaps[2]);
+});
+
 test("prospective composition validation does not promote candidates or commit acceptance", async () => {
   const { service, projectRoot } = fixture();
   const before = { revision: "before", blocked: [], conflicts: [], ready: [] };
