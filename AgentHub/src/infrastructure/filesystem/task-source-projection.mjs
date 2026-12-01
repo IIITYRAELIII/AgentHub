@@ -5,11 +5,7 @@ const notesFile = "CHANGELOG.md";
 const packageFile = "package.json";
 const lockFile = "package-lock.json";
 const projectionMessage = "Agent Hub source tree without release metadata";
-const projectionIdentity = Object.fromEntries(["AUTHOR", "COMMITTER"].flatMap(role => [
-  ["GIT_" + role + "_NAME", "Agent Hub"],
-  ["GIT_" + role + "_EMAIL", "agent-hub@local.invalid"],
-  ["GIT_" + role + "_DATE", "2000-01-01T00:00:00Z"],
-]));
+const projectionIdentity = "Agent Hub <agent-hub@local.invalid> 946684800 +0000";
 const oid = /^[0-9a-f]{40}$/u;
 
 async function entries(git, tree) {
@@ -79,6 +75,13 @@ async function writeTree(git, tree) {
   return makeTree(git, tree.root);
 }
 
+// Preserve the original commit-tree bytes even when the release Git adapter
+// isolates the command from author, date and configuration settings.
+async function writeProjectionCommit(git, tree, parent, message) {
+  const input = `tree ${tree}\nparent ${parent}\nauthor ${projectionIdentity}\ncommitter ${projectionIdentity}\n\n${message}\n`;
+  return String(await git(["hash-object", "-t", "commit", "-w", "--stdin"], { input }));
+}
+
 // Write one deterministic source commit in the existing object database. Tasks
 // created from the same agreed main use the same parent and shared Git objects.
 export async function projectTaskSource(git, agreedMain) {
@@ -92,8 +95,7 @@ export async function projectTaskSource(git, agreedMain) {
   tree.root.delete(notesFile);
   for (const value of versions) delete value.version;
   const sourceTree = await writeTree(git, tree);
-  return String(await git(["-c", "commit.gpgSign=false", "commit-tree", sourceTree,
-    "-p", agreedMain, "-m", projectionMessage], { env: projectionIdentity }));
+  return writeProjectionCommit(git, sourceTree, agreedMain, projectionMessage);
 }
 
 // Keep the owner's position for the version entry. Materializing a projection
@@ -197,6 +199,5 @@ export async function taskSourceMergeInput(git, before, result, projection, expl
   source.lock.value.packages[""] = setVersion(source.lock.value.packages[""], owner.lock.value.packages[""]);
   const tree = await writeTree(git, source);
   if (tree === String(await git(["rev-parse", result + "^{tree}"]))) return result;
-  return String(await git(["-c", "commit.gpgSign=false", "commit-tree", tree,
-    "-p", result, "-m", "Materialize common release metadata for native merge"], { env: projectionIdentity }));
+  return writeProjectionCommit(git, tree, result, "Materialize common release metadata for native merge");
 }
