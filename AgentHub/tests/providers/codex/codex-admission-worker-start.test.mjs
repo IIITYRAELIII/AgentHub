@@ -7,7 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { runtimeWorkerMemorySnapshot } from "../../../src/domain/runtime-worker-memory.mjs";
 import {
-  readCodexAdmissionActivityInWorker, warmCodexAdmissionWorker,
+  readCodexAdmissionActivityInWorker, readCodexTerminalRolloutInWorker, warmCodexAdmissionWorker,
 } from "../../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 
 test("preparing Codex admission creates one worker that serves the first fresh read", async () => {
@@ -43,10 +43,27 @@ test("preparing Codex admission alone does not keep an otherwise idle process al
   assert.equal(stderr, "");
 });
 
-test("live terminal attachment reads finish while the shared rollout worker is occupied", async () => {
+test("terminal worker reports a synchronous postMessage failure once with elapsed time", async () => {
+  const traces = [];
+  await assert.rejects(readCodexTerminalRolloutInWorker(
+    "unused.jsonl", { injectedUncloneable: () => {} }, (timing, outcome) => {
+      traces.push({ timing, outcome });
+      throw new Error("trace caller unavailable");
+    },
+  ), { name: "DataCloneError" });
+  assert.equal(traces.length, 1);
+  assert.equal(traces[0].outcome, "failed");
+  assert.equal(traces[0].timing.queueDepth, 0);
+  assert.ok(Number.isFinite(traces[0].timing.elapsedMs) && traces[0].timing.elapsedMs >= 0);
+  assert.equal(traces[0].timing.queueWaitMs, undefined);
+  assert.equal(traces[0].timing.readMs, undefined);
+});
+
+test("live terminal attachment reads recover worker exit without joining the shared worker", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "codex-terminal-worker-"));
   const sharedFile = path.join(root, "background.jsonl");
   const terminalFile = path.join(root, "terminal.jsonl");
+  const exitFile = path.join(root, "exit.jsonl");
   const module = new URL("../../../src/providers/codex/codex-rollout-activity.mjs", import.meta.url);
   // Pause one stat only inside the actual rollout worker. Its other reads and
   // both workers' message queues remain production code.
@@ -58,6 +75,7 @@ test("live terminal attachment reads finish while the shared rollout worker is o
       const fs = createRequire(${JSON.stringify(module.href)})("node:fs/promises");
       const stat = fs.stat;
       fs.stat = async (target, ...args) => {
+        if (target === ${JSON.stringify(exitFile)}) process.exit(7);
         if (target === ${JSON.stringify(sharedFile)}) {
           await fs.writeFile(${JSON.stringify(path.join(root, "held"))}, "");
           while (!await stat(${JSON.stringify(path.join(root, "release"))}).then(() => true, () => false)) {
@@ -84,6 +102,16 @@ test("live terminal attachment reads finish while the shared rollout worker is o
       const background = readCodexRolloutActivity(${JSON.stringify(sharedFile)}).then(() => { backgroundDone = true; });
       try {
         while (!await stat(${JSON.stringify(path.join(root, "held"))}).then(() => true, () => false)) await sleep(5);
+        const failures = [];
+        await assert.rejects(readCodexTerminalAttachmentActivity(
+          ${JSON.stringify(exitFile)}, { freshnessMs: Infinity, reparseTail: true },
+          (timing, outcome) => { failures.push({ ...timing, outcome }); },
+        ), /exited with code 7/u);
+        assert.equal(failures.length, 1);
+        assert.equal(failures[0].outcome, "failed");
+        assert.equal(failures[0].queueDepth, 0);
+        assert.ok(Number.isFinite(failures[0].elapsedMs) && failures[0].elapsedMs >= 0);
+        assert.equal(failures[0].readMs, undefined);
         let timing;
         const activity = await readCodexTerminalAttachmentActivity(
           ${JSON.stringify(terminalFile)}, { freshnessMs: Infinity, reparseTail: true },

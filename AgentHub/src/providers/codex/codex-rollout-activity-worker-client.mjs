@@ -18,8 +18,10 @@ function createRolloutWorkerClient(admission = false) {
   function failWorker(activeWorker, error) {
     if (worker !== activeWorker) return;
     worker = null;
-    for (const [requestId, request] of pending) {
-      pending.delete(requestId);
+    const requests = [...pending.values()];
+    pending.clear();
+    for (const request of requests) {
+      request.reportTiming?.(null, "failed");
       request.reject(error);
     }
   }
@@ -36,7 +38,7 @@ function createRolloutWorkerClient(admission = false) {
       }
       if (message?.ok) {
         settlePending(requestId, (request, result) => {
-          try { request.timing?.(message.timing, "succeeded"); } catch { /* Diagnostics only. */ }
+          request.reportTiming?.(message.timing, "succeeded");
           request.resolve(result);
         },
             admission ? { activity: message.result, timing: message.timing } : message.result);
@@ -44,7 +46,7 @@ function createRolloutWorkerClient(admission = false) {
         settlePending(
           requestId,
           (request, error) => {
-            try { request.timing?.(message.timing, "failed"); } catch { /* Diagnostics only. */ }
+            request.reportTiming?.(message.timing, "failed");
             request.reject(error);
           },
           Object.assign(new Error(message?.error?.message || "Codex rollout activity worker failed"), {
@@ -68,22 +70,38 @@ function createRolloutWorkerClient(admission = false) {
   }
 
   function requestWorker(operation, payload, timing) {
-    const activeWorker = ensureWorker();
+    const queueDepth = pending.size;
+    const timed = typeof timing === "function";
+    const requestedAt = timed ? performance.now() : 0;
+    const reportTiming = timed ? (result, outcome) => {
+      try {
+        timing(result ? { ...result, queueDepth } : {
+          queueDepth,
+          elapsedMs: Math.max(0, performance.now() - requestedAt),
+        }, outcome);
+      } catch { /* Diagnostics only. */ }
+    } : null;
+    let activeWorker;
+    try {
+      activeWorker = ensureWorker();
+      activeWorker.ref();
+    } catch (error) {
+      reportTiming?.(null, "failed");
+      throw error;
+    }
     const requestId = ++nextRequestId;
-    activeWorker.ref();
     return new Promise((resolve, reject) => {
-      const queueDepth = pending.size;
-      pending.set(requestId, {
-        resolve, reject,
-        timing: timing && ((result, outcome) => timing({ ...result, queueDepth }, outcome)),
-      });
+      pending.set(requestId, { resolve, reject, reportTiming });
       try {
         activeWorker.postMessage({
           requestId, operation, ...payload,
-          ...(admission || timing ? { sentAt: performance.timeOrigin + performance.now() } : {}),
+          ...(admission || timed ? { sentAt: performance.timeOrigin + performance.now() } : {}),
         });
       } catch (error) {
-        settlePending(requestId, (request, reason) => request.reject(reason), error);
+        settlePending(requestId, (request, reason) => {
+          request.reportTiming?.(null, "failed");
+          request.reject(reason);
+        }, error);
       }
     });
   }

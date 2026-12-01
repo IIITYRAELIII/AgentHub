@@ -120,10 +120,10 @@ export class CodexRunFinalizer {
     const existingCompletion = this.notifications.get(identity);
     const workerTrace = this.commandTrace
       && codexTerminalTraceInput(run, completedTurnId, "codex-terminal-attachment-rollout");
-    const onRolloutTiming = workerTrace ? ({ queueDepth, queueWaitMs, readMs, returnMs }, outcome) => {
+    const onRolloutTiming = workerTrace ? ({ queueDepth, queueWaitMs, readMs, returnMs, elapsedMs }, outcome) => {
       this.commandTrace.recordBestEffort({
         ...workerTrace, outcome, queueDepth,
-        monotonicDurationMs: (queueWaitMs ?? 0) + (readMs ?? 0) + (returnMs ?? 0),
+        monotonicDurationMs: elapsedMs ?? ((queueWaitMs ?? 0) + (readMs ?? 0) + (returnMs ?? 0)),
         metadata: { ...workerTrace.metadata, queueWaitMs, readMs, returnMs },
       });
     } : undefined;
