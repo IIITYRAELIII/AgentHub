@@ -860,7 +860,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .chat-log .msg-agent:not(.msg-live),
-.chat-scroll > .msg-live {
+.chat-scroll > :where(.live-turn-layout) > .msg-live {
   background: var(--dialog-bubble-agent);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-md);
@@ -868,7 +868,7 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 12px 16px;
 }
 
-.chat-scroll > .msg-live {
+.chat-scroll > .live-turn-layout:not(.turn-exchange-layout) > .msg-live {
   margin-left: auto;
   margin-right: auto;
   margin-top: 28px;
@@ -1658,7 +1658,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 &[data-theme="pulsar"] .chat-log .msg-agent:not(.msg-live),
-&[data-theme="pulsar"] .chat-scroll > .msg-live {
+&[data-theme="pulsar"] .chat-scroll > :where(.live-turn-layout) > .msg-live {
   background: transparent;
   border-color: transparent;
   border-radius: 0;
@@ -2416,7 +2416,7 @@ html[data-view="chat"][data-surface][data-theme] {
   }
 
   .chat-log,
-  .msg-live,
+  .chat-scroll > .live-turn-layout:not(.turn-exchange-layout) > .msg-live,
   .queue {
     width: calc(100% - 24px);
   }

@@ -3,6 +3,7 @@ import test from "node:test";
 import path from "node:path";
 import os from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
@@ -13,6 +14,37 @@ import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-con
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { message, observer, row, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+
+const { loadThemeRegistry } = createRequire(import.meta.url)("../../theme-registry.cjs");
+
+async function checkExchangeLayout(card, { narrow = false } = {}) {
+  const view = await card.evaluate((article) => {
+    const layout = article.closest("[data-turn-layout]");
+    const panel = layout.querySelector("[data-turn-exchange]");
+    const bounds = node => {
+      const { x, y, right, bottom } = node.getBoundingClientRect();
+      return { x, y, right, bottom };
+    };
+    const { backgroundColor, backgroundImage, borderTopWidth } = getComputedStyle(article);
+    return { card: bounds(article), panel: bounds(panel), layout: bounds(layout),
+      backgroundColor, backgroundImage, borderTopWidth };
+  });
+  const { card: main, panel, layout, backgroundColor, backgroundImage, borderTopWidth } = view;
+  if (narrow) {
+    assert.ok(main.bottom <= panel.y + 1, "the narrow layout keeps the main answer above the disclosure");
+  } else {
+    assert.ok(panel.right <= main.x + 1, "the disclosure fits left of the main answer");
+    assert.ok(Math.abs(panel.y - main.y) <= 1, "the two desktop columns start on the same row");
+  }
+  for (const rect of [main, panel]) {
+    assert.ok(rect.x >= layout.x - 1 && rect.right <= layout.right + 1,
+      "the answer and disclosure both fit inside the turn");
+  }
+  assert.ok(backgroundImage !== "none" || backgroundColor !== "rgba(0, 0, 0, 0)",
+    "the themed answer card has a visible background");
+  assert.notEqual(borderTopWidth, "0px", "the answer keeps its themed border");
+  return view;
+}
 
 test("rollout observer through desktop and shipped client renders exact commentary and final owners", async () => {
   const text = "Equal text belongs to distinct provider items.";
@@ -123,6 +155,7 @@ test("commentary citation reaches the quoted user through live and streaming fin
         else await page.locator("[data-stream-task-id='stream-a']").first().click();
         const trace = page.locator('[data-live-turn-layout] [data-turn-exchange] .turn-trace-reasoning');
         await trace.waitFor({ state: 'visible' });
+        await checkExchangeLayout(page.locator("[data-chat-live]"), { narrow: width === 390 });
         assert.equal((await trace.innerText()).includes(':agent-annotation'), false);
         assert.equal(await trace.locator('[data-response-citation-index="1"]').count(), 0);
         value.version = 'quoted-full-commentary';
@@ -325,6 +358,51 @@ test("linked commentary can be quoted again and its exact source reopened after 
 });
 
 
+
+test("a stage-only live card keeps the theme surface before an exchange", { timeout: 25_000 }, async () => {
+  const registry = loadThemeRegistry(process.env.AGENT_HUB_TEST_WEB_APP_ROOT
+    ?? path.resolve(import.meta.dirname, "../../assets/web-app"));
+  const value = snapshot();
+  Object.assign(value.tasks[0], { running: true, run: {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a", turnId,
+    projectionState: "active", operationKind: "user-turn", stage: "Этап завершён.",
+  } });
+  const browser = await launchBrowser();
+  try {
+    for (const [id, width] of [["nexus", 1280], ["orbit", 390]]) {
+      const narrow = width === 390;
+      const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: narrow, hasTouch: narrow });
+      page.setDefaultTimeout(4_000);
+      try {
+        const errors = await openFixture(page, { fixtureSnapshot: value,
+          themeRegistry: { ...registry, themes: registry.themes.filter(theme => theme.id === id) } });
+        if (narrow) await page.evaluate(() => window.AgentHub.showSelectedTask());
+        else await page.locator("[data-stream-task-id='stream-a']").first().click();
+        const card = page.locator("[data-chat-live]");
+        await card.getByText("Этап завершён.", { exact: true }).waitFor();
+        assert.equal(await card.locator("[data-live-stage]").textContent(), "Готовит ответ");
+        assert.equal(await card.locator("[data-live-body]").isVisible(), false);
+        assert.equal(await page.locator("[data-live-turn-layout] [data-turn-exchange]").count(), 0);
+        const metrics = await card.evaluate((node) => {
+          const { backgroundColor, backgroundImage, borderTopWidth, paddingLeft } = getComputedStyle(node);
+          return { backgroundColor, backgroundImage, borderTopWidth, paddingLeft,
+            display: getComputedStyle(node.parentElement).display };
+        });
+        assert.equal(metrics.display, "contents");
+        assert.ok(metrics.backgroundImage !== "none" || metrics.backgroundColor !== "rgba(0, 0, 0, 0)",
+          `${id} stage displays its card background before any answer`);
+        if (id === "nexus") assert.match(metrics.backgroundColor, /^rgb\(/u, "Nexus has a solid base");
+        assert.notEqual(metrics.borderTopWidth, "0px");
+        assert.notEqual(metrics.paddingLeft, "0px");
+        assert.deepEqual(errors, []);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `stage-only-${id}.png`),
+        });
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
 test("phased Codex output stays ordered through tools, final delivery and interrupted history", { timeout: 45_000 }, async () => {
   const shared = "Equal text in separate provider items.";
   const browserControl = '::browser-complete{title="Проверил доступ к браузеру"}';
@@ -381,6 +459,9 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(4_000);
+    const themeRegistry = loadThemeRegistry(process.env.AGENT_HUB_TEST_WEB_APP_ROOT
+      ?? path.resolve(import.meta.dirname, "../../assets/web-app"));
+    const nexus = { ...themeRegistry, themes: themeRegistry.themes.filter(theme => theme.id === "nexus") };
     const twoActiveTurns = async (source, version) => {
       const value = await project(source, version);
       const { run: firstRun } = value.tasks[0];
@@ -398,7 +479,8 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       value.tasks[1] = { ...other, running: true, run: secondRun };
       return value;
     };
-    const errors = await openFixture(page, { fixtureSnapshot: await twoActiveTurns(commentary, "phase-comment"),
+    const errors = await openFixture(page, { themeRegistry: nexus,
+      fixtureSnapshot: await twoActiveTurns(commentary, "phase-comment"),
       fixtureHistory: { ...binding, start: 0, end: 1, total: 1, version: "phase-history", items: codexRolloutHistory(activity) } });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
@@ -407,7 +489,10 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     await exchange.getByText(browserControl, { exact: true }).waitFor();
     assert.equal(await page.getByText(browserControl, { exact: true }).count(), 1);
     assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 0);
-    assert.ok((await exchange.boundingBox()).x > (await card.boundingBox()).x);
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "nexus");
+    const waiting = await checkExchangeLayout(card);
+    assert.match(waiting.backgroundImage, /^linear-gradient\(/u);
+    assert.match(waiting.backgroundColor, /^rgb\(/u, "Nexus has a solid base");
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
 
     await exchange.locator("summary").click();
@@ -441,6 +526,10 @@ test("phased Codex output stays ordered through tools, final delivery and interr
 
     await applyFixtureSnapshot(page, await project(final, "phase-final"));
     await card.locator("[data-live-body]").getByText("A separate final.").waitFor();
+    const streaming = await checkExchangeLayout(card);
+    assert.equal(streaming.backgroundImage, waiting.backgroundImage);
+    assert.equal(streaming.backgroundColor, waiting.backgroundColor);
+    assert.ok(streaming.card.bottom < streaming.panel.bottom, "the answer does not stretch to the height of the disclosure");
     assert.equal(await exchange.getByText(shared, { exact: true }).count(), 3);
     assert.equal(await exchange.evaluate(node => node.open), true);
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
@@ -485,6 +574,11 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         const historyPanel = page.locator("[data-chat-log] [data-turn-exchange]");
         await historyPanel.waitFor();
         assert.equal(await historyPanel.evaluate(node => node.open), false);
+        const settledCard = page.locator("[data-chat-log] [data-turn-layout] article[data-role='agent']")
+          .filter({ hasText: "A separate final." });
+        const retained = await checkExchangeLayout(settledCard);
+        assert.equal(retained.backgroundImage, streaming.backgroundImage);
+        assert.equal(retained.backgroundColor, streaming.backgroundColor);
         if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
           path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-settled.png"),
         });
@@ -493,14 +587,20 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       }
       const saved = await browser.newPage({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
       saved.setDefaultTimeout(4_000);
-      const savedErrors = await openFixture(saved, { fixtureHistory: history });
+      const savedErrors = await openFixture(saved, { fixtureHistory: history, themeRegistry: nexus });
       for (const reload of [false, true]) {
         if (reload) await saved.reload({ waitUntil: "load" });
         await saved.evaluate(() => window.AgentHub.showSelectedTask());
         const panel = saved.locator("[data-chat-log] [data-turn-exchange]");
         await panel.waitFor();
         assert.equal(await panel.evaluate(node => node.open), !expectedFinal);
-        if (expectedFinal) await panel.locator("summary").click();
+        if (expectedFinal) {
+          const savedCard = saved.locator("[data-chat-log] [data-turn-layout] article[data-role='agent']")
+            .filter({ hasText: "A separate final." });
+          const mobile = await checkExchangeLayout(savedCard, { narrow: true });
+          assert.equal(mobile.backgroundImage, streaming.backgroundImage);
+          await panel.locator("summary").click();
+        }
         assert.deepEqual(await exchangeIds(panel), partialCount ? exchangeOrder : commentaryOrder);
         if (partialCount) {
           const actions = await panel.locator('[data-turn-exchange-item="steer-one"] .msg-actions').boundingBox();
