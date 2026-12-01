@@ -3965,7 +3965,7 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-agentHub.on("task:select", ({ id, selectionStarted }) => {
+function selectChatTask({ id, selectionStarted }) {
   const identity = taskIdentity(id);
   if (!identity) {
     const draft = emptyStreamModels(lastSnapshot ?? {}, id).find((task) => task.id === id);
@@ -4043,6 +4043,15 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
+      const currentOpeningPriority = () => stillOpening() && selectedTaskId === id
+        ? priorityOnOpen(snapshotTask(lastSnapshot, id)) : null;
+      const focusPriority = answer => {
+        const target = answerTarget(displayedHistory(id), answer);
+        if (!target) return;
+        agentHub.showSelectedTask();
+        const exact = { streamId: id, turnId: answer.turnId, turnTarget: answer };
+        if (!agentHub.focusLoadedAnswer(exact, target.itemId)) renderTaskMessages(id, { exactNavigation: exact });
+      };
       const historyRead = { id, identity, controller: new AbortController() };
       coldSelectionRead = historyRead;
       syncHistoryPagination(id);
@@ -4063,12 +4072,7 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
             const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
               responseSnapshotBaselines.get(history));
             applyOpened(opened, { skipSnapshot: true, settleHistory: false });
-            if (priority && historyPageByTask.has(id)) {
-              agentHub.showSelectedTask();
-              const exact = { streamId: id, turnId: priority.turnId, turnTarget: priority };
-              const target = answerTarget(displayedHistory(id), priority);
-              if (target && !agentHub.focusLoadedAnswer(exact, target.itemId)) renderTaskMessages(id, { exactNavigation: exact });
-            }
+            if (priority && historyPageByTask.has(id)) focusPriority(priority);
             const paintedPage = historyPageByTask.get(id);
             commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
               { ...identity, clientAssetRevision: "hub517.history.1", trigger: "cold-page",
@@ -4100,12 +4104,37 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
       ]);
       if (history.status === "rejected") throw history.reason;
       if (selection.status === "rejected") throw selection.reason;
-      return { retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value };
+      let selectionStateHandled = false;
+      if (!priority && stillOpening() && selectedTaskId === id) {
+        // A final can arrive while ordered selection is pending. Read the
+        // selection's snapshot before deciding which exact answer to open.
+        if (selection.value?.snapshotDeferred === true) await refresh({ afterCurrent: true });
+        else applySnapshot(selection.value);
+        selectionStateHandled = true;
+      }
+      const openingPriority = priority ?? currentOpeningPriority();
+      if (openingPriority) {
+        const stillOpeningPriority = () => readMarker.finalIdentity(currentOpeningPriority())
+          === readMarker.finalIdentity(openingPriority);
+        // The local page has already painted. Open the exact missing answer
+        // after the ordered selection, since open-turn also selects a Stream.
+        if (stillOpeningPriority()) {
+          if (!answerTarget(displayedHistory(id), openingPriority)) {
+            const opened = await loadPriorityTurn({ ...identity, clientTraceId: traceId }, openingPriority);
+            if (stillOpeningPriority() && (opened.missingTurn || opened.focusedTurn?.turnId === openingPriority.turnId)) {
+              return Object.assign(opened, { openingPriority });
+            }
+          } else if (!priority) focusPriority(openingPriority);
+        }
+      }
+      return { retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value, selectionStateHandled };
     },
     (result) => {
       if (result.retainedHistory) {
-        if (result.snapshot?.snapshotDeferred === true) void refresh();
-        else applySnapshot(result.snapshot);
+        if (!result.selectionStateHandled) {
+          if (result.snapshot?.snapshotDeferred === true) void refresh();
+          else applySnapshot(result.snapshot);
+        }
         if (result.openedEarly) agentHub.selectTask(id);
       }
       else if (result.aroundMessages) {
@@ -4121,8 +4150,8 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
         agentHub.restoreChatPosition(saved);
       }
       else if (result.fallbackAnswer) presentOpenedTurn(result, result.fallbackAnswer);
-      else if (priority && result.focusedTurn?.turnId === priority.turnId) {
-        presentOpenedTurn(result, priority);
+      else if (result.openingPriority || (priority && result.focusedTurn?.turnId === priority.turnId)) {
+        presentOpenedTurn(result, result.openingPriority ?? priority);
       } else if (result.missingTurn) presentOpenedTurn(result);
       else applyOpened(result);
       pendingSelectionId = "";
@@ -4133,7 +4162,9 @@ agentHub.on("task:select", ({ id, selectionStarted }) => {
     if (pendingSelectionId === id) pendingSelectionId = "";
   });
   return selectionTail;
-});
+}
+
+agentHub.on("task:select", selectChatTask);
 
 async function settleOpenedTaskHistory(id, identity, { preserveScroll = false } = {}) {
   await enqueueTaskHistoryLoad(id, identity, {
@@ -6725,6 +6756,12 @@ async function openRoute() {
     const streamId = parts[2];
     const task = snapshotTask(lastSnapshot, streamId);
     if (task) {
+      // The initial Stream route has the same current binding as a tab click.
+      // Let its canonical page paint while the ordered selection is pending.
+      const saved = agentHub.savedChatPosition?.(streamId);
+      if (initialRouteOpening && (!saved || saved.pinned)) {
+        return Boolean(await selectChatTask({ id: streamId }));
+      }
       const identity = {
         provider: task.provider,
         threadId: task.threadId,
@@ -6865,7 +6902,8 @@ function refreshConnectionLatency() {
   return connectionLatencyProbe;
 }
 
-async function refresh({ reportError = false, afterSend = false } = {}) {
+async function refresh({ reportError = false, afterSend = false, afterCurrent = false } = {}) {
+  while (afterCurrent && refreshFlight) await refreshFlight.finished;
   if (refreshFlight) {
     // A confirmed send may replace a background Web read once. Other callers
     // still coalesce; the VS Code bridge has no cancellation handshake.
@@ -6877,7 +6915,8 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
   }
   window.clearTimeout(refreshTimer);
   refreshTimer = null;
-  const flight = { afterSend, controller: vscode ? null : new AbortController() };
+  const { promise: finished, resolve: finish } = Promise.withResolvers();
+  const flight = { afterSend, finished, controller: vscode ? null : new AbortController() };
   refreshFlight = flight;
   const signal = flight.controller?.signal;
   try {
@@ -6946,6 +6985,7 @@ async function refresh({ reportError = false, afterSend = false } = {}) {
       if (reportError) throw error;
     }
   } finally {
+    finish();
     if (refreshFlight === flight) {
       refreshFlight = null;
       if (refreshRequested) {
