@@ -707,6 +707,61 @@ async function publishedTaskReplayBase({ git, baseCommit, tasks, identity }) {
   return { publishedBase: publication.commit, publication, commonBases };
 }
 
+function repeatedTestCommonBase(commonBases, agreedMainBase) {
+  const commits = String(commonBases).split(/\r?\n/u);
+  if (commits.length !== 2 || !commits.includes(agreedMainBase)) return null;
+  const prior = commits.find(commit => commit !== agreedMainBase);
+  return /^[a-f0-9]{40}$/u.test(prior ?? "") ? prior : null;
+}
+
+async function confirmsRepeatedTestGit(git, proof, currentDev) {
+  if (![proof.resultCommit, proof.before, proof.devCommit, proof.devTree]
+    .every(value => /^[a-f0-9]{40}$/u.test(value ?? ""))) return false;
+  const identity = await maybe(git, ["show", "-s", "--format=%P%n%T", proof.devCommit]);
+  return identity === `${proof.before} ${proof.resultCommit}\n${proof.devTree}`
+    && await maybe(git, ["merge-base", "--is-ancestor", proof.devCommit, currentDev]) !== null;
+}
+
+export async function readRepeatedNativeTest({ git, dataDir, snapshot, dev, agreedMainBase, expected }) {
+  const common = await git(["merge-base", "--all", dev.headCommit, snapshot.headCommit], { acceptableExitCodes: [1] });
+  const resultCommit = repeatedTestCommonBase(common, agreedMainBase);
+  if (resultCommit) {
+    const databaseFile = path.join(dataDir, "journal.sqlite");
+    const present = await access(databaseFile).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+    if (present) {
+      const store = new TaskBoardStore({ databaseFile, readOnly: true });
+      let tests;
+      try {
+        tests = store.committedNativeTestsForResult({ taskId: snapshot.taskId, projectRoot: snapshot.repositoryRoot,
+          resultCommit, operationId: expected?.operationId ?? null });
+      } finally { store.close(); }
+      for (const test of tests) {
+        const file = nativeIntegrationRecordFile(dataDir, snapshot.taskId, snapshot.repositoryRoot, test.operationId);
+        const bytes = await readFile(file).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (bytes === null) continue;
+        const record = JSON.parse(bytes.toString("utf8"));
+        if (record.version !== 1 || record.kind !== "native-task-integration-v1" || record.phase !== "prepared"
+          || record.operationId !== test.operationId || record.target !== test.devCommit || record.mainCommit !== agreedMainBase
+          || record.snapshot?.taskId !== snapshot.taskId || record.snapshot?.headCommit !== resultCommit
+          || record.snapshot.baseCommit !== snapshot.baseCommit
+          || canonicalPath(record.snapshot.repositoryRoot ?? "") !== canonicalPath(snapshot.repositoryRoot)) continue;
+        const proof = { operationId: test.operationId, resultCommit, devCommit: test.devCommit,
+          before: record.before, devTree: record.targetTree, journalSha256: createHash("sha256").update(bytes).digest("hex") };
+        if ((!expected || JSON.stringify(proof) === JSON.stringify(expected))
+          && await confirmsRepeatedTestGit(git, proof, dev.headCommit)) return proof;
+      }
+    }
+  }
+  if (expected) throw failure("Previous native Test authority changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+  return null;
+}
+
 async function agreedMainTaskReplayBase({ git, baseCommit, tasks, identity }) {
   const authority = identity.policy === "native-dev-merge-v1" ? identity.nativeHistoryAuthority : null;
   if (!authority || !Object.hasOwn(authority, "agreedMainBase")) return null;
@@ -723,6 +778,15 @@ async function agreedMainTaskReplayBase({ git, baseCommit, tasks, identity }) {
   // A repeated Test can share an earlier own result. Such a common commit
   // proves ancestry but must not replace the sealed replay base.
   const commonBase = await git(["merge-base", "--all", baseCommit, task.resultCommit], { acceptableExitCodes: [1] });
+  if (authority.repeatedTest) {
+    const proof = authority.repeatedTest;
+    if (repeatedTestCommonBase(commonBase, agreedMainBase) !== proof.resultCommit
+      || !proof.operationId || !/^[0-9a-f]{64}$/u.test(proof.journalSha256 ?? "")
+      || !await confirmsRepeatedTestGit(git, proof, baseCommit)) {
+      throw failure("Previous native Test authority changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+    }
+    return agreedMainBase;
+  }
   if (commonBase === agreedMainBase) return agreedMainBase;
   return /^[a-f0-9]{40}$/u.test(commonBase)
     && await maybe(git, ["merge-base", "--is-ancestor", agreedMainBase, commonBase]) !== null ? agreedMainBase : null;

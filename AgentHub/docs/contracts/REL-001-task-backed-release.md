@@ -343,6 +343,13 @@ original journal and Git objects. It may prepare against newer dev only before
 a target is admitted. Historical captures and issued conflict checkouts retain
 their original format and owner. See ADR-HUB-584.
 
+A repeated Test can use the sealed agreed main for selected-content replay when
+Git finds exactly that main and one earlier result of the same Task as the two
+common bases. The earlier result requires a committed Test receipt and its
+matching prepared journal. The recorded Test commit must have the exact tree
+and ordered parents and belong to the current dev history. A new original seals
+that evidence at preparation. Existing originals keep their recorded authority.
+
 Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt
 rolling dev, another checkout or a broader operational aggregate as Task source.
