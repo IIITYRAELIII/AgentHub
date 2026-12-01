@@ -162,6 +162,15 @@ test("canonical SQLite ledger replaces, upserts and deletes records transactiona
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-journal-ledger-"));
   const file = path.join(root, "journal.sqlite");
   const first = new JournalDatabase(file);
+  const resetRevision = () => {
+    const reader = new DatabaseSync(file, { readOnly: true });
+    try {
+      return reader.prepare("SELECT value FROM journal_store_meta WHERE key = ?")
+        .get("journal_ingest_reset_revision")?.value;
+    } finally {
+      reader.close();
+    }
+  };
   try {
     const replaced = await first.replaceLedger({
       version: 8,
@@ -176,6 +185,7 @@ test("canonical SQLite ledger replaces, upserts and deletes records transactiona
     });
     assert.equal(replaced.replaced, 2);
     assert.equal(replaced.revision, 1);
+    assert.equal(resetRevision(), "1");
 
     await assert.rejects(
       first.replaceLedger({ version: 8, turns: {} }, { expectedRevision: 0 }),
@@ -187,6 +197,7 @@ test("canonical SQLite ledger replaces, upserts and deletes records transactiona
     const deletion = await first.deleteRecords(["claude\0thread-2\0turn-2"]);
     assert.equal(deletion.deleted, 1);
     assert.equal(deletion.revision, 3);
+    assert.equal(resetRevision(), "3");
     first.close();
 
     const reopened = new JournalDatabase(file);

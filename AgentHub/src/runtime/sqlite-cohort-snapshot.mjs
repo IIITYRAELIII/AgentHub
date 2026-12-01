@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
+import { readQueueFiles, verifyQueueFiles, writeQueueFiles } from "./queue-sidecar-snapshot.mjs";
 
 export const COHORT_FILES = Object.freeze(["journal.sqlite", "runtime.sqlite", "message-command-ledger.sqlite"]);
 const inside = (file, root) => {
@@ -80,7 +81,7 @@ async function pinCohort(sourceDirectory, { attempts, onPinnedDatabase }) {
 }
 
 export async function captureSqliteCohort({ sourceDataDirectory, outputDirectory,
-  attempts = 3, onPinnedDatabase, onCohortPinned, onProgress,
+  attempts = 3, onPinnedDatabase, onCohortPinned, backupImpl = backup, onProgress, includeQueueFiles = false,
 } = {}) {
   if (!sourceDataDirectory || !outputDirectory) throw new Error("Explicit source and output directories are required");
   const source = path.resolve(sourceDataDirectory);
@@ -103,6 +104,7 @@ export async function captureSqliteCohort({ sourceDataDirectory, outputDirectory
   let pinned;
   try {
     await onProgress?.({ phase: "initialized", root, manifestFile });
+    const queueFiles = includeQueueFiles ? await readQueueFiles(source) : null;
     pinned = await pinCohort(source, { attempts, onPinnedDatabase });
     manifest.pin = pinned.evidence;
     await onProgress?.({ phase: "pinned", root, manifestFile });
@@ -114,6 +116,12 @@ export async function captureSqliteCohort({ sourceDataDirectory, outputDirectory
       await onProgress?.({ phase: "copying", database: pin.name, root, manifestFile });
       const pages = await backupImpl(pin.reader, target, { rate: 256 });
       manifest.databases.push({ name: pin.name, pages });
+    }
+    if (queueFiles) {
+      await verifyQueueFiles(source, queueFiles);
+      manifest.queueFiles = await writeQueueFiles(root, queueFiles);
+      manifest.exclusions = manifest.exclusions.map((item) => item === "external queue files and attachments are not captured"
+        ? "queue files are inert evidence; attachments are not captured" : item);
     }
     closePins(pinned.pins);
     pinned = null;
