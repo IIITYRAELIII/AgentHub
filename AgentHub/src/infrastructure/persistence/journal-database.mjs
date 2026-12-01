@@ -990,6 +990,7 @@ export class JournalDatabase {
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
       `).run(String(Number(ledger?.version) || LEDGER_VERSION));
       revision = advanceRevision(database);
+      writeStoreMetadataValue(database, "journal_ingest_reset_revision", revision);
       database.exec("COMMIT");
     } catch (error) {
       database.exec("ROLLBACK");
@@ -1126,6 +1127,7 @@ export class JournalDatabase {
         deleted += Number(remove.run(value.provider, value.threadId, value.turnId).changes) || 0;
       }
       revision = deleted ? advanceRevision(database) : revisionOf(database);
+      if (deleted) writeStoreMetadataValue(database, "journal_ingest_reset_revision", revision);
       database.exec("COMMIT");
     } catch (error) {
       database.exec("ROLLBACK");
