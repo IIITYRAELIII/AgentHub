@@ -10,6 +10,7 @@ function observeRuntimeSave(trace, waiters) {
   const phases = {};
   const ledger = {};
   let writerReplyWaitMs;
+  let writer;
   return {
     ledger,
     sync(phase, operation) {
@@ -29,7 +30,15 @@ function observeRuntimeSave(trace, waiters) {
     },
     writerPosted() {
       const before = performance.now();
-      return () => { writerReplyWaitMs = performance.now() - before; };
+      return (timing) => {
+        const received = performance.now();
+        writerReplyWaitMs = received - before;
+        if (!timing) return;
+        const { receivedAt, replyAt, ...work } = timing;
+        writer = { ...work,
+          requestTransitMs: Math.max(0, receivedAt - before),
+          replyTransitMs: Math.max(0, received - replyAt) };
+      };
     },
     finish(outcome) {
       const elapsedMs = performance.now() - started;
@@ -48,7 +57,7 @@ function observeRuntimeSave(trace, waiters) {
           trace.recordBestEffort({ commandId, stage: "runtime-state-save", transport: "runtime", outcome,
             queueDepth: waiter.queueDepth, monotonicDurationMs: elapsedMs,
             metadata: { operationSpanId, startedAtMs, queueWaitMs: started - waiter.enqueuedAt, batchQueueWaitMs,
-              waiters: waiters.length, phases, ledger, writerReplyWaitMs,
+              waiters: waiters.length, phases, ledger, writerReplyWaitMs, writer,
               serializedCodeUnits: this.serializedCodeUnits } });
         }
       } catch { /* Diagnostics cannot change the persistence result. */ }

@@ -82,6 +82,7 @@ test("runtime state writer retries SQLite contention without blocking the main e
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-runtime-contention-"));
   context.after(() => rm(dataDir, { recursive: true, force: true }));
   const store = new RuntimeStateStore({ dataDir });
+  await store.save({ sequence: 0 });
   const blocker = new DatabaseSync(runtimeDatabasePath(dataDir));
   blocker.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;");
   let timerFired = false;
@@ -90,15 +91,25 @@ test("runtime state writer retries SQLite contention without blocking the main e
     blocker.exec("COMMIT;");
     blocker.close();
     resolve();
-  }, 50));
+  }, 150));
+
+  let writerTiming;
+  const timing = {
+    ledger: {},
+    sync: (_phase, operation) => operation(),
+    writerPosted: () => (value) => { writerTiming = value; },
+  };
 
   await Promise.all([
-    store.save({ sequence: 1, payload: "x".repeat(1_000_000) }),
+    store.save({ sequence: 1, payload: "x".repeat(1_000_000) }, timing),
     releaseLock,
   ]);
 
   assert.equal(timerFired, true);
   assert.equal(store.read().sequence, 1);
+  assert.ok(writerTiming.sqliteAttempts > 1);
+  assert.ok(writerTiming.sqliteContentionMs > 0);
+  assert.ok(writerTiming.replyAt >= writerTiming.receivedAt);
   await store.close();
 });
 
