@@ -229,6 +229,11 @@ test("native replay uses the sealed agreed main without resurrecting its deleted
   await assert.rejects(assertNativeMergedResults({ ...input, identity: { ...identity, mainCommit: f.base } }),
     { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
 
+  // An earlier result is now the common parent, but the next Integrate still
+  // needs to check the full selected delta from agreed main.
+  await gitAt(f.sourceRoot, ["fetch", "--no-tags", "--no-write-fetch-head", merged.root, merged.head]);
+  const repeat = await f.compose(merged.head, tasks, { identity: { ...identity, before: merged.head } }, "repeated");
+  assert.equal(repeat.head, merged.head);
   await writeFile(path.join(merged.root, "selection.txt"), "old selected\n");
   await gitAt(merged.root, ["add", "selection.txt"]);
   await gitAt(merged.root, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
@@ -237,6 +242,9 @@ test("native replay uses the sealed agreed main without resurrecting its deleted
   const badTree = await gitAt(merged.root, ["rev-parse", "HEAD^{tree}"]);
   await assert.rejects(assertNativeMergedResults({ ...input, head: badHead, tree: badTree,
     merges: [{ taskId: "selected", resultCommit: result, commit: badHead }] }),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+  await gitAt(f.sourceRoot, ["fetch", "--no-tags", "--no-write-fetch-head", merged.root, badHead]);
+  await assert.rejects(f.compose(badHead, tasks, { identity: { ...identity, before: badHead } }, "lost-on-repeat"),
     error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
 });
 

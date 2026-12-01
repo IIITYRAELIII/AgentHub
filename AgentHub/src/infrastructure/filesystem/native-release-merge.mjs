@@ -712,9 +712,12 @@ async function agreedMainTaskReplayBase({ git, baseCommit, tasks, identity }) {
       || await maybe(git, ["merge-base", "--is-ancestor", claimBase, agreedMainBase]) === null) {
     throw failure("Native Test agreed main content authority changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
   }
-  // Only the sealed agreed main and the original parents can prove this replay
-  // base. A newer common commit can contain changes of the selected Task itself.
-  return await git(["merge-base", "--all", baseCommit, task.resultCommit]) === agreedMainBase ? agreedMainBase : null;
+  // A repeated Test can share an earlier own result. Such a common commit
+  // proves ancestry but must not replace the sealed replay base.
+  const commonBase = await git(["merge-base", "--all", baseCommit, task.resultCommit], { acceptableExitCodes: [1] });
+  if (commonBase === agreedMainBase) return agreedMainBase;
+  return /^[a-f0-9]{40}$/u.test(commonBase)
+    && await maybe(git, ["merge-base", "--is-ancestor", agreedMainBase, commonBase]) !== null ? agreedMainBase : null;
 }
 
 // A replay can reinsert a complete block already present in the composition.
