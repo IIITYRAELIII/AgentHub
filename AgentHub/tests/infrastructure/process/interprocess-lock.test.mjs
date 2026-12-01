@@ -12,6 +12,7 @@ import {
 } from "../../../src/infrastructure/process/interprocess-lock.mjs";
 import { runOwnedGit, runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
+import { prepareOwnedWindowsTaskProcess } from "../../../src/infrastructure/process/windows-task-process-owner.mjs";
 
 function ownerPath(lock, token) {
   const digest = createHash("sha256").update(String(token)).digest("hex");
@@ -135,6 +136,83 @@ test("owned Git rechecks primary ownership after waiting for another fence", asy
   await assert.rejects(runTaskGitCommand(["config", "--local", "--get", "hub.fence"],
     { cwd: repository }));
 });
+
+async function changeNativeRepositoryOwner(root) {
+  const locks = path.join(root, "locks");
+  const [name] = (await readdir(locks)).filter(entry => entry.startsWith("native-repository-"));
+  const lock = path.join(locks, name);
+  const owner = await currentOwner(lock);
+  await writeFile(ownerPath(lock, owner.token), JSON.stringify({
+    ...owner, processInstanceId: owner.processInstanceId.replace(/^./u, value => value === "0" ? "1" : "0"),
+  }) + "\n");
+}
+
+test("native repository Git joins its pre-guard reads and fences later owner changes", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-native-repository-fence-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repository = path.join(root, "repository");
+  await runTaskGitCommand(["init", repository], { cwd: root });
+  const service = new TaskGitWorkspaceService({ dataDir: root });
+  const events = [];
+  await assert.rejects(service.withNativeRepositoryOwner({ sourceRoot: root, repositoryRoot: repository },
+    async ({ lease }) => {
+      await withTaskOperationTiming({ operationId: "native-fence", taskId: "task", record: event => events.push(event) },
+        async () => assert.equal(await runOwnedGit(["rev-parse", "--is-inside-work-tree"], { cwd: repository, lease }), "true"));
+      const count = events.find(event => event.stage === "trace-summary")
+        .stageAggregates.find(entry => entry.stage === "lock-owner-read-await").count;
+      assert.equal(count, 3);
+      await changeNativeRepositoryOwner(root);
+      await runOwnedGit(["config", "--local", "hub.fence", "must-not-write"], { cwd: repository, lease });
+    }), /durable ownership was lost/u);
+  await assert.rejects(runTaskGitCommand(["config", "--local", "--get", "hub.fence"], { cwd: repository }));
+});
+
+test("Git without a native Job checks its own guard lease after the inherited lease", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-non-native-fence-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repository = path.join(root, "repository");
+  await runTaskGitCommand(["init", repository], { cwd: root });
+  const service = new TaskGitWorkspaceService({ dataDir: root });
+  let spawns = 0;
+  await withInterprocessLocks([path.join(root, "outer")], async inherited => {
+    await assert.rejects(service.withNativeRepositoryOwner({ sourceRoot: root, repositoryRoot: repository },
+      async ({ lease }) => {
+        const compound = { ...lease, async assertOwned() {
+          await lease.assertOwned();
+          await changeNativeRepositoryOwner(root);
+          await inherited.assertOwned();
+        } };
+        await runOwnedGit(["config", "--local", "hub.fence", "effect"], {
+          cwd: repository, lease: compound,
+          spawnProcess(...args) { spawns++; return spawn(...args); },
+        });
+      }), /durable ownership was lost/u);
+  });
+  assert.equal(spawns, 0);
+  assert.equal(await runTaskGitCommand(["config", "--local", "--get", "hub.fence"],
+    { cwd: repository, acceptableExitCodes: [1] }), "");
+});
+
+test("Windows guarded Git resolves the first accessible PATH executable on each launch",
+  { skip: process.platform !== "win32" }, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-native-path-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const directories = Array.from({ length: 26 }, (_, index) => path.join(root, String(index)));
+    const early = path.join(directories[2], "git.exe");
+    const late = path.join(directories[24], "git.exe");
+    await mkdir(directories[24]);
+    await writeFile(late, "");
+    const job = { guardId: "path-fixture", recordBase: path.join(root, "job") };
+    const resolve = async () => (await prepareOwnedWindowsTaskProcess(job, "git", [], {
+      env: { PATH: directories.join(path.delimiter) }, timeoutMs: 1,
+    })).args.at(-1);
+    assert.equal(await resolve(), late);
+    await mkdir(directories[2]);
+    await writeFile(early, "");
+    assert.equal(await resolve(), early);
+    await rm(early);
+    assert.equal(await resolve(), late);
+  });
 
 test("interprocess lock recovers a stale dead owner", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-lock-stale-"));

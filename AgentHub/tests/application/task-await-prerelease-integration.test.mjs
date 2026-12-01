@@ -13,8 +13,10 @@ import { TaskCompositionPlanService } from "../../src/application/task-compositi
 import { TaskIntegrationService } from "../../src/application/task-integration-service.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
-import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { publicationStateFile } from "../../src/infrastructure/persistence/publication-state.mjs";
+import { runTaskGitCommand, TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
+import { assertRetainedReleasePathDelta } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { readManualPublishedRepository } from "../../src/infrastructure/filesystem/manual-task-delivery.mjs";
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 
@@ -28,7 +30,7 @@ async function commit(cwd, message) {
   await git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message);
 }
 
-async function fixture(t, { recordTiming = () => {}, maintenance = false } = {}) {
+async function fixture(t, { recordTiming = () => {}, maintenance = false, isolatePublication = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-await-integration-"));
   const primary = path.join(root, "primary");
   const origin = path.join(root, "origin.git");
@@ -71,7 +73,8 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false } = {})
   };
   const taskBoard = new TaskBoardService({ store, workspaceCatalog });
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, recordTiming });
-  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir });
+  const environment = isolatePublication ? { ...process.env, LOCALAPPDATA: path.join(root, "profile") } : undefined;
+  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir, environment });
   const releasePlanner = new TaskCompositionPlanService({ taskBoard, taskGitWorkspaces });
   const forbidden = () => assert.fail("Await must not start publication or production validation");
   const releasePreflight = new TaskIntegrationService({
@@ -89,7 +92,7 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false } = {})
     assert.equal(result.task.workflowStatus, "testing");
     return task;
   }
-  return { root, primary, origin, databaseFile, catalogStore, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePlanner, releasePreflight, lifecycle, testedTask, workspace, publication };
+  return { root, primary, origin, databaseFile, catalogStore, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePlanner, releasePreflight, lifecycle, testedTask, workspace, publication, environment };
 }
 
 // A successful Await already carries its prepared candidate: the accepted
@@ -422,6 +425,160 @@ test("Await refuses a missing native runtime import before promotion and accepts
 
 // Await, return and re-acceptance exercise finite Git/SQLite transitions. Await
 // their assertions and cleanup instead of cancelling the scenario by wall time.
+test("ordinary Accept refuses to lose an accepted edit at a rename destination", async t => {
+  const timings = [];
+  const f = await fixture(t, { maintenance: true, isolatePublication: true, recordTiming: event => timings.push(event) });
+  const original = Array.from({ length: 80 }, (_, i) => `original line ${i}\n`).join("");
+  const edited = original.replace("original line 42\n", "previously accepted edit\n");
+  const source = "rename-source.txt";
+  const destination = "rename-target.txt";
+  await writeFile(path.join(f.primary, "CHANGELOG.md"), "Release-owned notes\n");
+  await writeFile(path.join(f.primary, source), original);
+  await commit(f.primary, "Agree on the original file");
+  f.publication.repositories[0].revision = await git(f.primary, "rev-parse", "HEAD");
+  await git(f.primary, "push", "origin", "main");
+  const stateFile = publicationStateFile(f.environment);
+  await mkdir(path.dirname(stateFile), { recursive: true });
+  await writeFile(stateFile, JSON.stringify({ repositories: [{ ...f.publication.repositories[0], status: "verified" }] }));
+  await activateCommonPreRelease(f, "retained-rename-layout");
+  const first = await f.testedTask("First", source, edited);
+  await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "keep-rename-origin" });
+  const warmup = await f.testedTask("Warmup", "warmup.txt", "also accepted\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: warmup.id, status: "awaiting_implementation", operationId: "keep-rename-warmup" });
+  const retained = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const manifest = JSON.parse(await readFile(retained.manifestFile, "utf8"));
+  assert.ok(manifest.retainedReleasePaths.includes(source));
+  assert.ok(!manifest.retainedReleasePaths.includes(destination));
+  const firstResult = f.taskBoard.task(first.id).gitReferences[0].resultCommit;
+  const second = await f.testedTask("Second", "second.txt", "second\n", async root => {
+    await git(root, "merge", "--ff-only", firstResult);
+    await git(root, "mv", source, destination);
+    await writeFile(path.join(root, destination), original);
+  });
+  const operationId = "rename-discards-retained";
+  const checkpoint = await readFile(retained.checkpointFile);
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: second.id,
+    status: "awaiting_implementation", operationId }), error => {
+    const cause = error.cause ?? error;
+    assert.equal(cause.code, "RELEASE_SELECTED_CONTENT_MISSING");
+    assert.deepEqual(cause.missingPaths, [destination]);
+    return true;
+  });
+  assert.ok(timings.some(event => event.operationId === operationId
+    && event.stage === "native:await-retained-delta" && event.phase === "end" && event.outcome === "error"));
+  assert.equal(await git(retained.releaseRoot, "rev-parse", "PreRelease"), retained.preReleaseHead);
+  assert.deepEqual(await readFile(retained.checkpointFile), checkpoint);
+  assert.equal(f.taskBoard.task(second.id).workflowStatus, "testing");
+  assert.equal(f.taskBoard.lifecycleOutcome(operationId), null);
+});
+
+test("retained delta requires the exact Git tree and still detects removal through rename", async t => {
+  const f = await fixture(t);
+  const baseCommit = await git(f.primary, "rev-parse", "HEAD");
+  await writeFile(path.join(f.primary, "already accepted.txt"), "keep the accepted bytes\n");
+  await commit(f.primary, "Accepted result");
+  const resultCommit = await git(f.primary, "rev-parse", "HEAD");
+  await writeFile(path.join(f.primary, "neighbor.txt"), "also accepted\n");
+  await commit(f.primary, "Second accepted result");
+  const prefix = await git(f.primary, "rev-parse", "HEAD");
+  const prefixTree = await git(f.primary, "rev-parse", "HEAD^{tree}");
+  const tasks = [
+    { taskId: "retained", baseCommit, resultCommit },
+    { taskId: "neighbor", baseCommit, resultCommit: prefix },
+  ];
+  await git(f.primary, "mv", "already accepted.txt", "moved.txt");
+  await commit(f.primary, "Move the accepted path");
+  const head = await git(f.primary, "rev-parse", "HEAD");
+  const tree = await git(f.primary, "rev-parse", "HEAD^{tree}");
+  const baseTree = await git(f.primary, "rev-parse", baseCommit + "^{tree}");
+  const check = (args, options) => runTaskGitCommand(args, { ...options, cwd: f.primary });
+  const input = { git: check, tasks, head, tree, contentBase: baseCommit,
+    paths: ["already accepted.txt", "moved.txt"] };
+  await assertRetainedReleasePathDelta({ ...input, head: prefix, tree: prefixTree });
+  const invalidTail = async (args, options) => {
+    const output = await check(args, options);
+    return args[0] === "merge-tree" && args.includes("--stdin")
+      ? Buffer.concat([output, Buffer.from("unexpected")]) : output;
+  };
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, git: invalidTail, head: prefix, tree: prefixTree }),
+    { code: "RELEASE_NATIVE_HISTORY_REQUIRED" });
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, tree: baseTree }), /head or tree changed/u);
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: baseCommit, tree: baseTree }),
+    { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  await assert.rejects(assertRetainedReleasePathDelta(input), {
+    code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: ["already accepted.txt"],
+  });
+});
+
+test("retained delta discounts proven retired insertions but refuses a lost live edit in the same file", async t => {
+  const f = await fixture(t);
+  const check = (args, options) => runTaskGitCommand(args, { ...options, cwd: f.primary });
+  const file = "reviewed.txt";
+  const pad = label => Array.from({ length: 10 }, (_, index) => `${label} ${index}\n`).join("");
+  const first = pad("early");
+  const second = pad("middle");
+  const third = pad("late");
+  const fourth = pad("end");
+  const base = `base conflict\n${first}retired anchor\n${second}live anchor\n${third}neighbor\n${fourth}`;
+  const selected = base.replace("base conflict", "task conflict")
+    .replace("retired anchor\n", "retired anchor\nretired selection\n")
+    .replace("live anchor\n", "live anchor\nlive selection\n");
+  const accepted = base.replace("base conflict", "accepted resolution")
+    .replace("live anchor\n", "live anchor\nlive selection\n");
+  const makeTree = async value => {
+    await writeFile(path.join(f.primary, file), value);
+    await check(["add", "--", file]);
+    return check(["write-tree"]);
+  };
+  const makeCommit = (tree, ...parents) => check(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", tree, ...parents.flatMap(parent => ["-p", parent]), "-m", "Retained composition"]);
+  const baseCommit = await makeCommit(await makeTree(base), await check(["rev-parse", "HEAD"]));
+  const resultCommit = await makeCommit(await makeTree(selected), baseCommit);
+  const prefixTree = await makeTree(accepted);
+  const prefixHead = await makeCommit(prefixTree, baseCommit, resultCommit);
+  const changed = accepted.replace("neighbor\n", "new neighbor\n");
+  const candidateTree = await makeTree(changed);
+  const incoming = await makeCommit(await makeTree(base.replace("neighbor\n", "new neighbor\n")), baseCommit);
+  const candidateHead = await makeCommit(candidateTree, prefixHead, incoming);
+  const lostTree = await makeTree(changed.replace("live selection\n", ""));
+  const lostHead = await makeCommit(lostTree, prefixHead, incoming);
+  const replacedTree = await makeTree(changed.replace("accepted resolution", "replaced old resolution"));
+  const replacedHead = await makeCommit(replacedTree, prefixHead, incoming);
+  const input = { git: check, tasks: [{ taskId: "retained", baseCommit, resultCommit }],
+    contentBase: baseCommit, paths: [file] };
+  const prefix = { head: prefixHead, tree: prefixTree };
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: prefixHead, tree: prefixTree }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
+  await assertRetainedReleasePathDelta({ ...input, head: prefixHead, tree: prefixTree, prefix });
+  await assertRetainedReleasePathDelta({ ...input, head: candidateHead, tree: candidateTree, prefix });
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: candidateHead, tree: candidateTree,
+    prefix: { ...prefix, tree: candidateTree } }), /Confirmed retained prefix tree changed/u);
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: lostHead, tree: lostTree, prefix }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: replacedHead, tree: replacedTree, prefix }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
+});
+
+test("retained delta still refuses a selected path whose bytes cannot be passed as a literal argument", async t => {
+  const f = await fixture(t);
+  const check = (args, options) => runTaskGitCommand(args, { ...options, cwd: f.primary });
+  const baseCommit = await check(["rev-parse", "HEAD"]);
+  const baseTree = await check(["rev-parse", "HEAD^{tree}"]);
+  const blob = await check(["hash-object", "-w", "--stdin"], { input: "retained bytes\n" });
+  const entry = Buffer.concat([Buffer.from(`100644 blob ${blob}\told-`), Buffer.from([0xff]),
+    Buffer.from(".txt\0")]);
+  const selectedTree = await check(["mktree", "-z"], { input: entry });
+  const commitTree = (tree, parent) => check(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", tree, "-p", parent, "-m", "Exact path bytes"]);
+  const resultCommit = await commitTree(selectedTree, baseCommit);
+  const head = await commitTree(baseTree, resultCommit);
+  const paths = String(await check(["diff", "--name-only", "--no-renames", "-z", resultCommit, head],
+    { rawOutput: true })).split("\0").filter(Boolean);
+  assert.ok(paths.some(file => file.includes("\uFFFD")));
+  await assert.rejects(assertRetainedReleasePathDelta({ git: check,
+    tasks: [{ taskId: "retained", baseCommit, resultCommit }], head, tree: baseTree, contentBase: baseCommit, paths }));
+});
+
 test("ordinary Await appends only the exact Test to current PreRelease and retains its manual history", async t => {
   const timings = [];
   const f = await fixture(t, { recordTiming: value => timings.push(value) });
