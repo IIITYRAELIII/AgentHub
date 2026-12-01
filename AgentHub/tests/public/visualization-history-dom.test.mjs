@@ -15,6 +15,7 @@ import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 const identity = { provider: "codex", streamId: "stream-a", threadId: "88888888-2222-4555-9555-aaaaaaaaaaaa" };
 const turnId = "turn-visualization";
 const itemId = "final-visualization";
+const storedItemId = turnId + ":rollout-agent:final";
 const marker = (file, other) => "\uE200visualize\uE202" + JSON.stringify({ path: file, ...other }) + "\uE201";
 
 test("chat renders a Codex visualization in place and reopens it from SQLite history", { timeout: 45_000 }, async (t) => {
@@ -94,7 +95,7 @@ test("chat renders a Codex visualization in place and reopens it from SQLite his
   await writeFile(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
   await store.load();
   await store.recordHistory(binding, [{ id: turnId, startedAt: start, completedAt: end, completed: true,
-    messages: [{ itemId, role: "agent", phase: "final_answer", text: answer }] }]);
+    messages: [{ itemId: storedItemId, role: "agent", phase: "final_answer", text: answer }] }]);
   const { url } = await server.start();
   const frameUrl = new URL("/visualization-frame.html", url);
   const localFrame = await fetch(frameUrl, { method: "HEAD" });
@@ -192,7 +193,7 @@ test("chat renders a Codex visualization in place and reopens it from SQLite his
   }
   assert.ok(requested.length >= 4);
   assert.ok(requested.every(request => request.threadId === identity.threadId
-    && request.turnId === turnId && request.itemId === itemId));
+    && request.turnId === turnId && request.itemId === storedItemId));
   assert.equal(store.historyTurn({ ...identity, turnId }).messages.at(-1).text, answer);
   const foreign = await backend({ ...identity, threadId: "88888888-2222-4555-9555-bbbbbbbbbbbb",
     visualization: { turnId, itemId, markerHash: requested[0].markerHash } });
