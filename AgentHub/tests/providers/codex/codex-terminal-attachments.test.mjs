@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 
 import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
 import { TurnEndDeliveryService } from "../../../src/application/turn-end-delivery-service.mjs";
@@ -567,4 +567,32 @@ test("a stopped turn waits for late images if the rollout or tracker still expec
     assert.deepEqual(result, [{ id: "image" }], reason);
     assert.equal(reads, 2, reason);
   }
+});
+
+test("a stopped turn retains an imagegen call before the trace tail until its output arrives", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-stopped-image-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  const turnId = "stopped";
+  const record = (type, payload) => JSON.stringify({ type, payload }) + "\n";
+  await writeFile(rolloutPath, [
+    record("event_msg", { type: "task_started", turn_id: turnId }),
+    record("response_item", { type: "function_call", turn_id: turnId, call_id: "img",
+      name: "imagegen", arguments: "{}", status: "running" }),
+    record("irrelevant", { filler: "x".repeat(4096) }),
+    record("event_msg", { type: "turn_aborted", turn_id: turnId }),
+  ].join(""));
+  let waits = 0;
+  const resolver = createCodexTerminalAttachmentResolver({
+    retryDelaysMs: [0, 1],
+    readRolloutActivity: (file, options) => readCodexRolloutActivityOnCurrentThread(file, { ...options, tailBytes: 1024 }),
+    wait: async () => {
+      waits++;
+      await appendFile(rolloutPath, record("response_item", { type: "function_call_output", call_id: "img",
+        output: [{ type: "output_text", text: "Generated images are saved to C:/generated as C:/generated/late.png by default." }] }));
+    },
+    importAttachments: async (sources) => sources.map(({ value }) => ({ id: value })),
+  });
+  assert.deepEqual(await resolver({ rolloutPath }, turnId), [{ id: "C:/generated/late.png" }]);
+  assert.equal(waits, 1);
 });

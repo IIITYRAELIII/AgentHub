@@ -724,6 +724,19 @@ function pendingGeneratedImageCallOwner(metadata, callId) {
   return typeof owner === "string" ? owner : "";
 }
 
+function pendingGeneratedImageOwners(calls) {
+  const turnIds = new Set();
+  let ambiguous = false;
+  for (const [, owner] of calls ?? []) {
+    if (typeof owner === "string") turnIds.add(owner);
+    else if (owner?.state === AMBIGUOUS_GENERATED_IMAGE_CALL_OWNER.state) ambiguous = true;
+  }
+  return {
+    ...(turnIds.size ? { pendingGeneratedImageTurnIds: [...turnIds] } : {}),
+    ...(ambiguous ? { ambiguousGeneratedImageOwner: true } : {}),
+  };
+}
+
 function consumePendingGeneratedImageCall(metadata, callId, turnId) {
   if (!callId || !turnId) return;
   const currentOwner = metadata.pendingGeneratedImageCalls.get(callId);
@@ -1417,6 +1430,7 @@ export function parseCodexRolloutActivity(text, options = {}) {
       : {}),
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
     userMessages: Object.fromEntries(metadata.userMessages),
+    ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.generatedImageSources.size
       ? { generatedImageSources: Object.fromEntries(metadata.generatedImageSources) }
       : {}),
@@ -1570,6 +1584,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
         : {}),
       userMessages: Object.fromEntries(cached?.userMessages ?? []),
       generatedImageSources: Object.fromEntries(cached?.generatedImageSources ?? []),
+      ...pendingGeneratedImageOwners(cached?.pendingGeneratedImageCalls),
       ...(cached?.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
@@ -1621,6 +1636,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
       ),
       userMessages: Object.fromEntries(cached.userMessages ?? []),
       generatedImageSources: Object.fromEntries(cached.generatedImageSources ?? []),
+      ...pendingGeneratedImageOwners(cached.pendingGeneratedImageCalls),
       ...(cached.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
@@ -1989,6 +2005,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
     userMessages: Object.fromEntries(metadata.userMessages),
     generatedImageSources: Object.fromEntries(metadata.generatedImageSources),
+    ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.activityGroups.size
       ? { activityGroups: Object.fromEntries(metadata.activityGroups) }
       : {}),

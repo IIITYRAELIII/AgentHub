@@ -319,6 +319,7 @@ export class CodexTaskSnapshotService {
 
   async completedAnswer(run, completedTurnId, eventTurn = null) {
     const turnId = String(completedTurnId ?? "").trim();
+    if (!turnId) return "";
     const eventStatus = String(eventTurn?.status ?? "").trim().toLowerCase();
     const interrupted = eventStatus && eventStatus !== "completed";
     let rolloutPath = "";
