@@ -5,6 +5,7 @@ import path from "node:path";
 import { CommandTraceService } from "../../application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../infrastructure/persistence/command-trace-worker-store.mjs";
 import { LocalWindowControl } from "../../runtime/local-window-control.mjs";
+import { createManualLockRoutes } from "./manual-lock-api.mjs";
 
 const runtimeRoot = process.env.AGENT_HUB_RUNTIME_ROOT ?? "";
 const port = Number(process.argv[2] ?? 47831);
@@ -32,6 +33,7 @@ const assets = new Map(await Promise.all([
 const traceStore = new CommandTraceWorkerStore({ databaseFile: path.join(runtimeRoot, "data", "command-traces.sqlite") });
 const trace = new CommandTraceService({ store: traceStore, logger: { warn() {} } });
 const control = new LocalWindowControl({ runtimeRoot, trace });
+const handleManualLock = createManualLockRoutes({ runtimeRoot, origin, token });
 let active;
 let lastError = null;
 
@@ -111,6 +113,7 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     return json(response, 202, { id: command.id });
   }
   try {
+    if (await handleManualLock(request, response)) return;
     if (request.method === "GET" && request.url === "/api/status") {
       const { state, release, commit, operation } = await control.status();
       return json(response, 200, { state, release, commit, operation: operationInfo(operation), active, error: lastError });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -7,6 +7,8 @@ import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
@@ -58,33 +60,54 @@ test("offline runtime maintenance retires one exact stopped owner and reads back
   });
 });
 
-test("the local panel can retire an exact lock in a real browser while Hub IPC is absent", async t => {
+test("the local panel entry can retire an exact lock in a real browser while Hub IPC is absent", { timeout: 30_000 }, async t => {
   const { chromium } = await import("playwright");
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-lock-"));
-  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  let browser, panel, panelClosed;
+  t.after(async () => {
+    await browser?.close();
+    if (panel) {
+      panel.kill();
+      await panelClosed;
+    }
+    await rm(runtimeRoot, { recursive: true, force: true });
+  });
   const lockPath = path.join(runtimeRoot, "data", "journal.sqlite.lock");
   await writeStoppedLock(lockPath, "stopped-journal");
-  const token = randomUUID();
-  let dispatch;
-  const server = createServer(async (request, response) => {
-    if (request.url === "/") {
-      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      response.end(`<!doctype html><meta name="panel-token" content="${token}"><main></main><script src="/manual-locks.js" defer></script>`);
-    } else if (!await dispatch(request, response)) response.writeHead(404).end();
+  const reservation = createServer();
+  reservation.listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const { port } = reservation.address();
+  await new Promise(resolve => reservation.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  const entry = fileURLToPath(new URL("../../src/composition/local-window-web/panel-server.mjs", import.meta.url));
+  panel = spawn(process.execPath, [entry, String(port)], {
+    env: { ...process.env, AGENT_HUB_RUNTIME_ROOT: runtimeRoot },
+    stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const origin = `http://127.0.0.1:${server.address().port}`;
-  dispatch = createManualLockRoutes({ runtimeRoot, origin, token });
+  let diagnostic = "";
+  panel.stderr.on("data", bytes => { diagnostic += bytes; });
+  panel.on("error", error => { diagnostic += error.message; });
+  panelClosed = new Promise(resolve => panel.once("close", resolve));
+  const deadline = Date.now() + 8_000;
+  let ready = false;
+  while (!ready && Date.now() < deadline && panel.exitCode === null && panel.signalCode === null) {
+    ready = await fetch(origin, { signal: AbortSignal.timeout(500) }).then(response => response.ok, () => false);
+    if (!ready) await delay(50);
+  }
+  assert.ok(ready, diagnostic || "The local panel did not start");
+  const unauthenticated = await fetch(origin + "/api/locks");
+  assert.equal(unauthenticated.status, 403);
+  browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const page = await browser.newPage();
+  await page.goto(origin);
+  const token = await page.locator('meta[name="panel-token"]').getAttribute("content");
+  assert.ok(token);
   const forbidden = await fetch(origin + "/api/locks", {
     method: "POST", headers: { origin: "http://example.invalid", "x-panel-token": token,
       "content-type": "application/json" }, body: "{}",
   });
   assert.equal(forbidden.status, 403);
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
-  t.after(() => browser.close());
-  const page = await browser.newPage();
   page.on("dialog", dialog => { void dialog.accept(); });
   let lost = false;
   await page.route("**/api/locks", async route => {
@@ -94,7 +117,6 @@ test("the local panel can retire an exact lock in a real browser while Hub IPC i
       await route.abort();
     } else await route.continue();
   });
-  await page.goto(origin);
   await page.getByText("Hub control is unavailable. Showing local evidence.").waitFor();
   await page.getByText(/stopped-journal/u).waitFor();
   await page.getByRole("button", { name: "Release stopped lock" }).click();
