@@ -515,6 +515,50 @@ test("owned conflict compatibility edits retain their selected-content evidence 
   assert.deepEqual(await readFile(stateFile), saved);
 });
 
+test("owned CRLF conflict accepts the resolution and still refuses loss of clean context", async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.sourceRoot, ".gitattributes"), "selection.txt -text\n");
+  const gap = Array.from({ length: 12 }, (_, i) => `stable context ${i}\r\n`).join("");
+  const body = (clean, shared) => `${clean}${gap}${shared}\r\n`;
+  const retained = "unique selected implementation\r\n";
+  await writeFile(path.join(f.sourceRoot, "selection.txt"), body("base clean\r\n", "base shared"));
+  const base = await commit(f.sourceRoot, "CRLF base");
+  const before = await f.create("left", body(retained, "selected left"), base);
+  const result = await f.create("right", body("base clean\r\n", "selected right"), base);
+  const tasks = [{ taskId: "selected", baseCommit: base, resultCommit: result }];
+  let repository;
+  await assert.rejects(f.compose(before, tasks), error => {
+    assert.equal(error.code, "RELEASE_NATIVE_MERGE_CONFLICT");
+    repository = error.conflictRoot;
+    return true;
+  });
+  const mergeTree = await gitAt(repository, ["merge-tree", "--write-tree", "--name-only", "-z", before, result],
+    { acceptableExitCodes: [1], rawOutput: true });
+  const automaticTree = mergeTree.toString("utf8").split("\0")[0];
+  const automatic = await gitAt(repository, ["show", `${automaticTree}:selection.txt`], { rawOutput: true });
+  assert.ok(automatic.includes(Buffer.from(`<<<<<<< ${before}\r\n`)));
+  assert.ok(automatic.includes(Buffer.from(`\r\n=======\r\n`)));
+  assert.ok(automatic.includes(Buffer.from(`>>>>>>> ${result}\r\n`)));
+
+  const selectedFile = path.join(repository, "selection.txt");
+  await writeFile(selectedFile, body("", "selected left and right"));
+  await commit(repository, "invalid resolution deletes clean context");
+  await assert.rejects(f.compose(before, tasks), error =>
+    error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+
+  const expected = Buffer.from(body(retained, "selected left and right"));
+  await writeFile(selectedFile, expected);
+  await gitAt(repository, ["add", "--", "selection.txt"]);
+  await gitAt(repository, ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
+    "commit", "--amend", "-m", "preserve CRLF clean context"]);
+  const head = await gitAt(repository, ["rev-parse", "HEAD"]);
+  const value = await f.compose(before, tasks);
+  assert.equal(value.head, head);
+  assert.deepEqual(value.merges[0].resolution.conflictPaths, ["selection.txt"]);
+  assert.deepEqual(await gitAt(repository, ["show", "HEAD:selection.txt"], { rawOutput: true }), expected);
+  assert.equal((await f.compose(before, tasks)).head, head);
+});
+
 for (const loss of ["delete", "restore-parent", "replace-novel", "shared-delete"]) test(`owned conflict compatibility cannot ${loss} unique clean selected code`, async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.sourceRoot, ".gitattributes"), "*.txt text eol=lf\n");

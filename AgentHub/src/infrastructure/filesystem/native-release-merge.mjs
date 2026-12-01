@@ -458,6 +458,11 @@ async function retainsJsonConflictContext(git, automaticTree, target, file, rawB
     && suffix.every((token, index) => actual[actual.length - suffix.length + index] === token);
 }
 
+function conflictMarkerLine(line) {
+  // Git uses the file's line endings for markers. The blob and diff stay raw.
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
 // A conflict belongs to its marker ranges, not to every byte of its file.
 // In particular, replacing that whole file with one parent may discard clean
 // changes made by another selected Task outside the actual conflict.
@@ -467,7 +472,7 @@ async function changesCleanConflictContext(git, automaticTree, target, file, bef
   catch { return true; }
   const lines = String(rawBody).split("\n");
   const start = `<<<<<<< ${before}`, end = `>>>>>>> ${result}`;
-  if (!lines.includes(start)) {
+  if (!lines.some(line => conflictMarkerLine(line) === start)) {
     // Binary/type/delete conflicts have no text marker ranges. Existing exact
     // parent choices remain ordinary resolution; other bytes need review.
     const entry = async ref => new Map(await entries(git,
@@ -477,7 +482,8 @@ async function changesCleanConflictContext(git, automaticTree, target, file, bef
   }
   const ranges = [];
   let opened = null, separator = false;
-  for (const [index, line] of lines.entries()) {
+  for (const [index, rawLine] of lines.entries()) {
+    const line = conflictMarkerLine(rawLine);
     if (line === start) {
       if (opened !== null) return true;
       opened = index + 1; separator = false;
@@ -531,7 +537,8 @@ async function retainsConflictCleanContext(git, automaticTree, target, file, bef
   if (parents.includes(resolved)) return false;
   const ranges = [];
   let opened = null;
-  for (const [index, line] of body.split("\n").entries()) {
+  for (const [index, rawLine] of body.split("\n").entries()) {
+    const line = conflictMarkerLine(rawLine);
     if (line === `<<<<<<< ${before}`) opened = index + 1;
     if (line === `>>>>>>> ${result}` && opened !== null) {
       ranges.push([opened, index + 1]); opened = null;
