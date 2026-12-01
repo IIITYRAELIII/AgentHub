@@ -7,7 +7,7 @@ import {
   IMAGE_GENERATION_ESTIMATE_CREDITS,
   looksLikeImageGenerationPrompt,
 } from "../domain/codex-usage-estimate.mjs";
-import { normalizeServiceTier, normalizeTokenUsage } from "../domain/token-usage.mjs";
+import { needsMeasuredPricingUsage, normalizeServiceTier, normalizeTokenUsage, restoreMeasuredPricingUsage } from "../domain/token-usage.mjs";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
 import { journalProjectionVersion, replaceJournalProjectionFromMarkdown } from "./journal-projection-service.mjs";
 import { buildLazyJournalPayload } from "./journal-projection-data.mjs";
@@ -567,7 +567,7 @@ export class WorkLogUsageStore {
       return Object.values(this.#ledger.turns)
         .filter((record) => (
           record.provider === normalizedProvider
-          && (!record.model || !record.pricingMetadataResolved)
+          && (!record.model || !record.pricingMetadataResolved || needsMeasuredPricingUsage(record))
         ))
         .map((record) => ({
           provider: record.provider,
@@ -575,6 +575,7 @@ export class WorkLogUsageStore {
           turnId: record.turnId,
           projectRoot: record.projectRoot,
           startedAt: record.startedAt,
+          ...(needsMeasuredPricingUsage(record) ? { recoverUsage: true } : {}),
         }));
     });
   }
@@ -663,9 +664,15 @@ export class WorkLogUsageStore {
         const threadId = String(item?.threadId ?? "").trim();
         const turnId = String(item?.turnId ?? "").trim();
         const model = String(item?.model ?? "").trim().toLowerCase();
-        if (!provider || !threadId || !turnId || !model) continue;
+        if (!provider || !threadId || !turnId) continue;
         const record = this.#ledger.turns[workLogTurnKey({ provider, threadId, turnId })];
         if (!record || !sameProjectRoot(record.projectRoot, projectRoot)) continue;
+        const usage = restoreMeasuredPricingUsage(record, item.exactUsage);
+        if (usage) {
+          record.usage = usage;
+          updated += 1;
+        }
+        if (!model || (item.recoverUsage && record.pricingMetadataResolved)) continue;
         const serviceTier = normalizeServiceTier(item?.serviceTier);
         if (
           record.model === model
@@ -675,7 +682,7 @@ export class WorkLogUsageStore {
         record.model = model;
         record.serviceTier = serviceTier;
         record.pricingMetadataResolved = true;
-        updated += 1;
+        if (!usage) updated += 1;
       }
       if (!updated) return { updated: 0, projected: false, reason: "unchanged" };
       await this.#save();
@@ -952,24 +959,6 @@ export class WorkLogUsageStore {
       });
     }
     return this.#usageSyncStore.usageSyncState();
-  }
-
-  async readTestContourJournalPage(options) {
-    if (typeof this.#usageSyncStore?.readTestContourJournalPage !== "function") {
-      throw new Error("Test Contour import requires the existing usage worker");
-    }
-    // Initialize the durable read once. The worker compares committed snapshots;
-    // import and checkpoint acknowledgement still go through the mutation owner.
-    await this.#repositoryBarrier(options?.operationId, "contour-read", true);
-    return this.#usageSyncStore.readTestContourJournalPage(options);
-  }
-
-  acknowledgeTestContourJournalPage(options) {
-    return this.#usageSyncStore.acknowledgeTestContourJournalPage(options, {
-      mutationLock: (mutate) => this.#repository.enqueue(
-        () => this.#repository.applyExternalMutation(mutate), { load: false, pointRead: true },
-      ),
-    });
   }
 
   async ensureAccountUsageProjectionCurrent({

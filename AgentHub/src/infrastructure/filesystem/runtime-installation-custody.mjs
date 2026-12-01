@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, open, realpath, stat } from "node:fs/promises";
+import { closeSync, openSync, readSync } from "node:fs";
 import path from "node:path";
 import { runtimeLayout } from "./runtime-layout.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
@@ -78,6 +79,28 @@ export async function readRuntimePointer(runtimeRoot) {
   } catch (error) {
     if (error.code === "ENOENT") return {};
     throw error;
+  }
+}
+
+// Synchronous only for a final identity read in an already-owned mutation.
+export function runtimePointerSelects(runtimeRoot, releaseId) {
+  const maximum = 256 * 1024;
+  let file;
+  try {
+    file = openSync(runtimeLayout(runtimeRoot).currentFile, "r");
+    const bytes = Buffer.allocUnsafe(maximum + 1);
+    let used = 0;
+    while (used <= maximum) {
+      const count = readSync(file, bytes, used, bytes.length - used, null);
+      if (!count) return JSON.parse(bytes.toString("utf8", 0, used)).current === releaseId;
+      used += count;
+    }
+    throw new Error("runtime-pointer-budget");
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  } finally {
+    if (file !== undefined) closeSync(file);
   }
 }
 

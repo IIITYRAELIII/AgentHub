@@ -1,5 +1,4 @@
 import { PersistentDeliveryOutbox } from "../infrastructure/persistence/delivery-outbox.mjs";
-import { createRecordingContourDelivery } from "../runtime/test-contour-recording-delivery.mjs";
 
 export async function createDeliveryOutboxComposition({
   directoryPath,
@@ -7,7 +6,6 @@ export async function createDeliveryOutboxComposition({
   runtimeTimers,
   isStopping,
   deliver,
-  recordingRoot = null,
   onUncertain,
   attemptDelivery,
   onDelivered,
@@ -16,7 +14,7 @@ export async function createDeliveryOutboxComposition({
 }) {
   const deliveryOutbox = new PersistentDeliveryOutbox({
     directoryPath,
-    deliver: recordingRoot ? await createRecordingContourDelivery({ root: recordingRoot }) : deliver,
+    deliver,
     onUncertain,
     attemptDelivery,
     onDelivered,

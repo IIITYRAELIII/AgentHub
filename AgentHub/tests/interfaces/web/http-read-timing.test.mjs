@@ -93,6 +93,8 @@ test("authenticated control names body, snapshot build and actual HTTP delivery 
     handlers: {
       snapshot: async () => snapshot,
       "runtime-health": async () => { throw Object.assign(new Error("private diagnostic"), { statusCode: 409 }); },
+      "open-task": async (_params, context) => context.historyTiming.measure("open-task-selection", () => ({ selected: true })),
+      "open-turn": async (_params, context) => context.historyTiming.measure("open-turn-selection", () => ({ selected: true })),
       "send-message": async () => ({ accepted: true }),
     },
     commandTrace: { recordBestEffort: record }, mutationActions: ["send-message"],
@@ -105,6 +107,8 @@ test("authenticated control names body, snapshot build and actual HTTP delivery 
     const address = await server.start();
     for (const [action, traceId, status] of [
       ["snapshot", "fixture-snapshot", 200],
+      ["open-turn", "fixture-turn", 200],
+      ["open-task", "fixture-task", 200],
       ["runtime-health", "fixture-health", 409],
       ["send-message", "fixture-send", 200],
     ]) {
@@ -130,6 +134,7 @@ test("authenticated control names body, snapshot build and actual HTTP delivery 
       }
       assert.ok(rows.some(row => row.stage === "http-response-write" && row.outcome === end.outcome));
     }
+    assert.ok(spans.some(row => row.commandId === "fixture-turn" && row.stage === "open-turn-selection" && row.outcome === "succeeded"));
     const build = spans.find(row => row.stage === "snapshot-build");
     assert.equal(build.commandId, "fixture-snapshot");
     assert.equal(build.monotonicDurationMs, 21);

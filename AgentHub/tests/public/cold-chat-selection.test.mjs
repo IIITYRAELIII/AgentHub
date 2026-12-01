@@ -226,6 +226,8 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
         assert.ok(finalText.includes("Full final beginning") && finalText.includes("Full final ending"));
         measurements.fullExchangeMs = performance.now() - started;
         stage = "read-clear";
+        assert.equal(measurements.read, null);
+        await page.locator('[data-chat-answer-list] [data-ready-turn="final-b"]').click();
         await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute("data-answer-ready"));
         measurements.clearMs = performance.now() - started;
         await page.evaluate(async () => {

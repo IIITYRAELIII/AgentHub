@@ -96,7 +96,7 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
-test("cached navigation paints before selection; a new final clears locally after paint and persists the exact read on ACK", { timeout: 30000 }, async (t) => {
+test("cached navigation paints before selection; only an explicit queue click clears the painted SQLite revision", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });
   let revision = 1;
@@ -104,7 +104,6 @@ test("cached navigation paints before selection; a new final clears locally afte
   let holdAck = false;
   let releaseAck;
   const ackGate = new Promise(resolve => { releaseAck = resolve; });
-  const persistedNewRead = Promise.withResolvers();
   const serverReads = [];
   const completedAt = "2026-11-05T00:00:00.000Z";
   const service = new DesktopReadModelService({
@@ -129,7 +128,6 @@ test("cached navigation paints before selection; a new final clears locally afte
       if (holdAck) await ackGate;
       row.result = await service.markTaskRead(params);
       row.completedAt = Date.now();
-      if (params.final.revision === 2) persistedNewRead.resolve(row.result);
       return row.result;
     });
     await page.addInitScript(() => {
@@ -181,6 +179,9 @@ test("cached navigation paints before selection; a new final clears locally afte
     const click = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`).click();
     await click("b");
     await page.getByText("Loaded answer b/11", { exact: false }).first().waitFor();
+    const answerButton = page.locator('[data-chat-answer-list] [data-ready-turn="turn-b-11"]');
+    assert.equal(await page.evaluate(() => window.__critical.acknowledgements.length), 0);
+    await answerButton.click();
     await page.waitForFunction(() => window.__critical.acknowledgements.length === 1);
     await page.waitForFunction(() => !document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"));
     await click("a");
@@ -206,28 +207,28 @@ test("cached navigation paints before selection; a new final clears locally afte
     assert.equal(cached.acks, 1, "cached revision1 is not display evidence for unseen revision2");
     assert.equal(cached.badge, true);
     await page.waitForFunction(() => window.__critical.held.some(m => m.action === "task-history"));
-    await drainTrace();
     await page.evaluate(body => {
       const p = window.__critical;
       p.respond(p.held.find(m => m.action === "task-history"), body);
     }, history("b", 2));
     await page.getByText("Loaded answer b/11 revision 2", { exact: false }).first().waitFor();
+    assert.equal(await page.evaluate(() => window.__critical.acknowledgements.length), 1);
+    await drainTrace();
+    await answerButton.click();
     await page.waitForFunction(() => window.__critical.acknowledgements.length === 2);
     const painted = await page.evaluate(start => ({ elapsedMs: performance.now() - start,
       badge: document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"),
       acknowledgement: window.__critical.acknowledgements[1],
     }), started);
-    assert.equal(painted.badge, false, "the exact displayed final clears this document's marker without waiting for the write");
+    assert.equal(painted.badge, true, "a displayed final alone cannot clear before its durable exact receipt");
     assert.equal(serverReads[1].result, undefined);
-    const whilePending = await service.snapshot();
-    assert.equal(whilePending.tasks.find(task => task.threadId === "thread-b").unread, true);
     assert.equal(painted.acknowledgement.params.final.revision, 2);
     assert.ok(painted.acknowledgement.renderedRevision.includes(2));
-    const clearedAtMs = painted.elapsedMs;
-    // The local paint and the later durable receipt retain the same original ID.
+    // Deliver the fixture's earlier traces before releasing the held read receipt.
     await drainTrace();
     releaseAck();
-    assert.equal((await persistedNewRead.promise).marked, true);
+    await page.waitForFunction(() => !document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"));
+    const clearedAtMs = await page.evaluate(start => performance.now() - start, started);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const durable = await service.snapshot();
     assert.equal(durable.tasks.find(task => task.threadId === "thread-b").unread, false);
@@ -237,10 +238,7 @@ test("cached navigation paints before selection; a new final clears locally afte
     const events = traceBatches.flatMap(batch => batch.events ?? []);
     const ackId = serverReads[1].params.clientTraceId;
     const ackEvents = events.filter(event => event.commandId === ackId);
-    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "viewed"),
-      JSON.stringify({ actions: ackEvents.map(event => event.metadata?.action),
-        reportedActions: [...new Set(events.map(event => event.metadata?.action))],
-        batches: traceBatches.length }));
+    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "explicit"));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-receipt" && event.metadata?.render === "confirmed"));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-clear" && event.outcome === "succeeded"));
     assert.ok(events.some(event => event.metadata?.action === "history-page-paint"
@@ -303,9 +301,16 @@ test("recent canonical windows stay bounded and explicit close fences its late r
       };
     }, Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`stream-${i}`, history(String(i))])));
     const click = (id, options) => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${id}"]`).click(options);
+    let firstPosition;
+    const viewport = page.locator("[data-chat-scroll]");
     for (let i = 1; i < 8; i += 1) {
       await click(i);
       await page.getByText(`Loaded answer ${i}/11`, { exact: false }).first().waitFor();
+      if (i === 1) firstPosition = await viewport.evaluate(node => {
+        node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+        node.scrollTop = Math.floor(node.scrollHeight / 3);
+        return node.scrollTop;
+      });
     }
     assert.deepEqual(await page.evaluate(() => [...new Set(window.__bounds.released)].sort()),
       ["stream-0", "stream-1", "stream-2", "stream-3"], "only the existing four-page recent working set survives replacement");
@@ -328,6 +333,14 @@ test("recent canonical windows stay bounded and explicit close fences its late r
     assert.equal(await page.evaluate(() => window.__bounds.held.some(m => m.params.streamId === "stream-4"
       && (m.action === "open-task" || (m.action === "task-history" && m.params.includeActive == null)))), true,
     "an explicitly closed page needs a fresh canonical read before it can reappear");
+    await page.evaluate(() => { window.__bounds.hold = false; });
+    await click(1);
+    await page.getByText("Loaded answer 1/11", { exact: false }).first().waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    assert.ok(firstPosition > 0);
+    assert.ok(Math.abs(await viewport.evaluate(node => node.scrollTop) - firstPosition) <= 2,
+      "pending tail layout must yield to the restored anchor after page eviction");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -405,7 +418,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         JSON.stringify({ url: page.url(), title: await page.title(), viewport: page.viewportSize(), coldRequests, evidence, expectedScrollB, errors }, null, 2));
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
-    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "returning to a loaded page preserves its scroll position");
+    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

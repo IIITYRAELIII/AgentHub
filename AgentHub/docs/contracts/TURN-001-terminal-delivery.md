@@ -13,7 +13,7 @@ final status and final content.
 The minimal `provider_run_terminals` lifecycle ledger is not a second final or
 delivery owner. The managed-run completion boundary records only the immutable
 normalized outcome (`completed`, `failed` or `aborted`) needed by external
-ownership recovery such as a surviving manual Test Contour helper. It contains
+ownership recovery. It contains
 no final content, message command identity or outbox and cannot satisfy or alter
 the terminal projection invariants below. Codex's ordinary terminal record
 remains authoritative for its final status/content and is also valid lifecycle
@@ -166,6 +166,13 @@ terminal.
   missing chronology cannot authorize a new numeric-parent descendant.
 - Terminal is absorbing: late running, progress, snapshot or reconnect events
   cannot revive it.
+  The catalog excludes retained Codex `inProgress` only with an exact
+  provider/Thread/turn terminal from the native rollout or durable terminal
+  store, and with no contrary native active identity for that turn. A cold
+  rollout cache does not erase durable evidence. Different live turns and
+  missing or foreign proof retain their own activity. This projection leaves
+  admission, terminals and the read cursor with their existing owners.
+  See ADR-HUB-342-catalog-terminal-absorption.
 - A bounded restart or opened-history-page reprojection may replace a corrupted terminal user
   projection only when the retained terminal payload and command ledger prove
   the same non-empty `provider + threadId + turnId + runId` for every distinct
@@ -222,9 +229,8 @@ terminal.
   display metadata or account attribution. Projection-only recovery never
   repeats the provider turn, command trace or Telegram delivery.
   An older terminal payload can omit the completion time or carry no reported
-  usage. If the preceding exact terminal revision has a completion time for the
-  same identity and status within the recorded time bounds, recovery uses that
-  time to correct the journal, turn index and usage fact before ACK. Otherwise it
+  usage. If exact terminal evidence establishes a valid completion time for that
+  identity, recovery uses it to correct the journal, turn index and usage fact before ACK. Otherwise it
   can retain the valid time already stored for the exact journal turn. Both
   paths preserve independently reported journal usage. The managed history and
   completed answer list use the same proven time without changing retained raw
@@ -240,6 +246,9 @@ terminal.
   latest valid prior revision of that identity, then exact provider terminal
   telemetry. A verified later status correction still owns its own time.
   Observation, retry and commit clocks are separate from completion time.
+  If recovery resolves a time from terminal evidence, the exact-revision
+  outbox acknowledgement also updates the ready-answer index in the same
+  SQLite transaction. Raw terminal timestamps and read cursors stay intact.
 - The configured `TurnEndDeliveryService.recoverJournalCompletion` supports a
   read-only preview and an explicit addressable apply for a legacy Codex
   terminal revision with missing time. The caller pins the current terminal

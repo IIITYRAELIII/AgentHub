@@ -90,6 +90,28 @@ function normalizeImageGenerationCount(value, { estimatedCredits = 0, estimateKi
   return Math.max(0, Math.round(normalizeEstimatedCredits(estimatedCredits) / IMAGE_GENERATION_ESTIMATE_CREDITS));
 }
 
+function mergeLedgerAccounting(existing, incoming) {
+  if (incoming.usageReported || !existing.usageReported) {
+    existing.usage = incoming.usage;
+    existing.usageReported = incoming.usageReported;
+  }
+  if (incoming.estimatedCredits > 0) {
+    existing.estimatedCredits = incoming.estimatedCredits;
+    existing.estimateKind = incoming.estimateKind;
+  }
+  if (incoming.imageGenerationCount > 0) existing.imageGenerationCount = incoming.imageGenerationCount;
+  return existing;
+}
+
+export function journalAccountingCoversTerminal(record, completion) {
+  const merged = mergeLedgerAccounting({ ...record }, normalizedLedgerAccounting(completion));
+  return record.usageReported === merged.usageReported
+    && JSON.stringify(normalizeTokenUsage(record.usage)) === JSON.stringify(normalizeTokenUsage(merged.usage))
+    && (Number(record.estimatedCredits) || 0) === (Number(merged.estimatedCredits) || 0)
+    && (record.estimateKind ?? "") === (merged.estimateKind ?? "")
+    && (Number(record.imageGenerationCount) || 0) === (Number(merged.imageGenerationCount) || 0);
+}
+
 function effectiveEstimatedCredits(record) {
   return String(record?.estimateKind ?? "").trim() === "imagegen-default"
     ? 0
@@ -3201,28 +3223,6 @@ function usageSyncContent(record) {
     ...content
   } = event;
   return JSON.stringify(content);
-}
-
-function mergeLedgerAccounting(existing, incoming) {
-  if (incoming.usageReported || !existing.usageReported) {
-    existing.usage = incoming.usage;
-    existing.usageReported = incoming.usageReported;
-  }
-  if (incoming.estimatedCredits > 0) {
-    existing.estimatedCredits = incoming.estimatedCredits;
-    existing.estimateKind = incoming.estimateKind;
-  }
-  if (incoming.imageGenerationCount > 0) existing.imageGenerationCount = incoming.imageGenerationCount;
-  return existing;
-}
-
-export function journalAccountingCoversTerminal(record, completion) {
-  const merged = mergeLedgerAccounting({ ...record }, normalizedLedgerAccounting(completion));
-  return record.usageReported === merged.usageReported
-    && JSON.stringify(normalizeTokenUsage(record.usage)) === JSON.stringify(normalizeTokenUsage(merged.usage))
-    && (Number(record.estimatedCredits) || 0) === (Number(merged.estimatedCredits) || 0)
-    && (record.estimateKind ?? "") === (merged.estimateKind ?? "")
-    && (Number(record.imageGenerationCount) || 0) === (Number(merged.imageGenerationCount) || 0);
 }
 
 export function mergeLedgerRecord(existing, incoming) {

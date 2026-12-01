@@ -1,6 +1,5 @@
 import { open, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { codexTraceEntry, rolloutObservationGeneration } from "./codex-rollout-activity.mjs";
 import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
 
@@ -59,7 +58,6 @@ async function* parserChunks(chunks) {
 
 // Explicit detail reads run in the rollout worker, never during polling.
 export async function readCodexTracePage(rolloutPath, request = {}) {
-  assertCodexRolloutReadAllowed("readCodexTracePage");
   const turnId = String(request.turnId ?? "").trim();
   const offset = request.offset ?? 0;
   const groupId = String(request.groupId ?? "");

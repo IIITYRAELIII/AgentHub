@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open, stat } from "node:fs/promises";
 
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { readCodexRolloutTail } from "./codex-turn-usage.mjs";
 import { isRawCompactionItem } from "./context-compaction-tracker.mjs";
 
@@ -104,7 +103,6 @@ export async function readCodexTurnIdle(rolloutPath, turnId, {
   if (!path) return false;
   if (!observation) return codexTurnIdleFromJsonl(await readTail(path, { maxBytes }), turnId);
 
-  assertCodexRolloutReadAllowed("readCodexTurnIdle");
   const snapshot = async () => {
     const file = await statImpl(path, { bigint: true });
     return [path, turnId, maxBytes, file.dev, file.ino, file.birthtimeNs,
@@ -385,7 +383,6 @@ export async function readCodexTurnItemsAfterCompaction(rolloutPath, turnId, com
   readAnchor = sourceAnchor,
   indexCache = boundaryIndexes,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexTurnItemsAfterCompaction");
   const path = String(rolloutPath ?? "").trim();
   if (!path) {
     throw new CodexCompactionBoundaryError("Не найден rollout исходного Thread", { reason: "rollout-missing" });

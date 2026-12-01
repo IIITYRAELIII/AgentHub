@@ -20,6 +20,7 @@ import {
   normalizedTaskTitle,
   normalizedTaskWorkflowStatus,
   TASK_WORKFLOW_STATUSES,
+  TaskLifecycleBeginContentionError,
   TaskLifecycleBeginRejectedError,
   workflowAdmissionNoEffectEvidence,
   ordinaryAwaitOriginalArguments,
@@ -1696,6 +1697,20 @@ export class TaskBoardStore {
     ));
   }
 
+  retentionTasks() {
+    return this.#withDatabase(database => {
+      database.exec("SAVEPOINT retention_task_census");
+      try {
+        const tasks = database.prepare("SELECT id,status,workflow_status,completed_at_ms FROM hub_board_tasks ORDER BY id").all();
+        const references = database.prepare("SELECT task_id,project_root,branch,result_commit FROM hub_task_git_references ORDER BY task_id,project_root").all();
+        return tasks.map(row => ({ id: row.id, status: row.status, workflowStatus: row.workflow_status,
+          completedAt: row.completed_at_ms == null ? null : new Date(row.completed_at_ms).toISOString(),
+          gitReferences: references.filter(ref => ref.task_id === row.id).map(ref => ({ projectRoot: ref.project_root,
+            branch: ref.branch, resultCommit: ref.result_commit })) }));
+      } finally { database.exec("RELEASE retention_task_census"); }
+    });
+  }
+
   list({ includeDone = true, includeDetails = true, compactPresentation = false } = {}) {
     return this.#withDatabase((database) => {
       const compact = compactPresentation && !includeDetails;
@@ -2911,7 +2926,11 @@ export class TaskBoardStore {
     const target = targetWorkflowStatus == null ? null : normalizedTaskWorkflowStatus(targetWorkflowStatus);
     const timestamp = this.now();
     return this.#withDatabase((database) => {
-      database.exec("BEGIN IMMEDIATE");
+      try { database.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if ([5, 6].includes(Number(error.errcode) & 0xff)) throw new TaskLifecycleBeginContentionError(error);
+        throw error;
+      }
       try {
         if (database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(operation)) {
           throw new Error("Task lifecycle operation already has a terminal outcome");

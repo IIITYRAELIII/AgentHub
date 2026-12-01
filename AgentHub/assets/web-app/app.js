@@ -283,6 +283,30 @@ const serverState = document.querySelector("[data-server-state]");
 const serverStateNote = document.querySelector("[data-server-state-note]");
 const serverStateDot = document.querySelector("[data-server-state-dot]");
 const serverFacts = document.querySelector("[data-server-facts]");
+const localWindowAction = document.querySelector("[data-local-window-action]");
+if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) {
+  localWindowAction.hidden = false;
+  const button = localWindowAction.querySelector("button");
+  const status = localWindowAction.querySelector("[role=status]");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    status.textContent = "";
+    try {
+      await protectedLocalSessionReady;
+      const response = await fetch("/api/local-window", {
+        method: "POST",
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error("Emergency panel launch refused");
+      status.textContent = "Emergency panel launch requested.";
+    } catch {
+      status.textContent = "Could not open the panel from this session. Open AgentHub.Control.exe from the installation folder.";
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
 const serverComponents = document.querySelector("[data-server-components]");
 const serverAccounts = document.querySelector("[data-server-accounts]");
 const githubAccountPanel = document.querySelector("[data-github-account]");
@@ -1572,7 +1596,7 @@ const state = {
   selectedId: null,
   messages: new Map(),   // taskId -> message[]
   messageRenderLimits: new Map(), // taskId -> visible newest-message count
-  messageScrollStates: new Map(), // scalar position, evicted with its canonical page
+  messageScrollStates: new Map(), // session-only scalar anchor per catalog binding
   taskDiffs: new Map(),  // taskId -> { text, open }
   historyPagination: new Map(), // taskId -> { hasOlder, loading }
   live: new Map(),       // taskId -> live | null
@@ -3737,6 +3761,8 @@ function setView(view, { persist = true, activate = true } = {}) {
 
 function setViewContent(view, { persist = true, activate = true } = {}) {
   const next = navigationTabs.isStandaloneNavigationTab(view) ? view : "chat";
+  const enteringChat = next === "chat" && root.dataset.view !== "chat";
+  if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   root.dataset.view = next;
   for (const button of document.querySelectorAll("[data-view-button]")) {
     button.setAttribute("aria-pressed", String(button.dataset.viewButton === next));
@@ -3756,8 +3782,14 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
             : "Диалоги";
   }
   syncMobileNav();
+  window.AgentHubTaskBoard?.syncVisibleProjection?.();
   if (activate) activateView(next);
   if (persist) persistNavigationTab();
+  if (enteringChat && activeChatId) {
+    const saved = savedChatPosition(currentTask());
+    if (saved && !saved.pinned) restoreRetainedChatScroll(saved);
+    else pinChatToBottom();
+  }
   if (next === "chat") scheduleUnderfilledHistoryLoad();
 }
 
@@ -4172,7 +4204,7 @@ function streamEffectAttributes(tasks) {
   const ready = tasks.filter(task => task?.unread);
   return {
     "data-interstream-run": active.length && active.every(task => task.interstreamRun) ? "" : null,
-    "data-interstream-ready": ready.length && ready.every(task => task.latestFinal?.interstreamOnly) ? "" : null,
+    "data-interstream-ready": ready.length && ready.every(task => (task.readyFinal ?? task.latestFinal)?.interstreamOnly) ? "" : null,
     "data-open-question": tasks.some(task => task?.openQuestion) ? "" : null,
   };
 }
@@ -4609,13 +4641,44 @@ function syncChatScrollDownButton(scroll, button) {
   chatScrollControllers.get(scroll)?.sync();
 }
 
-function bindChatScrollDown(scroll, button) {
+const answerQueueLists = new WeakMap();
+
+function renderAnswerQueue(list, task) {
+  if (!list) return;
+  const answers = task?.readyAnswers ?? [];
+  const previous = answerQueueLists.get(list);
+  const same = (answer, other) => answer.turnId === other?.turnId && answer.threadId === other.threadId
+    && answer.provider === other.provider && answer.revision === other.revision
+    && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt && answer.title === other.title;
+  if (previous && previous.id === task?.id && previous.answers.length === answers.length
+    && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
+  answerQueueLists.set(list, { id: task?.id, answers });
+  list.replaceChildren();
+  list.scrollTop = 0;
+  let count = 0;
+  const appendPage = () => {
+    const batch = answers.slice(count, count + 32);
+    count += batch.length;
+    list.append(...batch.map(final => {
+      const label = final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
+      const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
+        title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
+        "data-ready-turn": final.turnId });
+      button.addEventListener("click", () => emit("answer:open", { id: task.id, final }));
+      return button;
+    }));
+  };
+  appendPage();
+  list.onscroll = () => {
+    if (count < answers.length && list.scrollHeight - list.clientHeight - list.scrollTop < 64) appendPage();
+  };
+}
+
+function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
-    onReturnBottom: scroll === chatScroll
-      ? () => emit("history:return-bottom", { taskId: state.selectedId })
-      : null,
+    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
 }
 
@@ -4638,7 +4701,7 @@ function createChatScrollDownButton(scroll, task = null) {
     el("span", { class: "chat-scroll-label", text: "Вниз" }),
     el("span", { class: "chat-scroll-count", hidden: true, text: "0" }),
   ]);
-  bindChatScrollDown(scroll, button);
+  bindChatScrollDown(scroll, button, task?.id);
   chatScrollControllers.get(scroll)?.setWorking(task?.running === true);
   return button;
 }
@@ -4730,7 +4793,9 @@ function renderStreamChatPreview(task) {
     state.activeMessagePinByStream.set(String(task.streamId), pin.id);
     jumpToMessagePin(pin);
   });
-  preview.append(head, ...(shelf ? [shelf] : []), scroll, scrollDown);
+  const answerList = el("div", { class: "chat-answer-list" });
+  renderAnswerQueue(answerList, task);
+  preview.append(head, ...(shelf ? [shelf] : []), scroll, el("div", { class: "chat-navigation-stack" }, [answerList, scrollDown]));
   window.requestAnimationFrame(() => {
     chatScrollControllers.get(scroll)?.pinNow();
   });
@@ -5816,6 +5881,14 @@ function selectTaskFromUi(id, {
 } = {}) {
   if (!id) return;
   const selectionStarted = performance.now();
+  const target = state.tasks.find(task => task.id === id);
+  const saved = savedChatPosition(target);
+  const hasSavedMessage = saved?.pinned || (saved && state.messages.get(id)?.some(message => message.id === saved.anchor.id));
+  const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
+  if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
+    emit("task:select", { id, selectionStarted });
+    return;
+  }
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
@@ -6080,7 +6153,9 @@ function renderChat({ preserveStreamTabs = false } = {}) {
 
 function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
-  const historyBinding = JSON.stringify([workspaceKey(task), streamKey(task), task?.provider, task?.threadId]);
+  const historyBinding = chatBinding(task);
+  chatScrollControllers.get(chatScroll)?.setWorking(task?.running === true);
+  renderAnswerQueue(document.querySelector("[data-chat-answer-list]"), task);
   const hasTask = Boolean(task);
   if (!hasTask) {
     chatEmpty.hidden = false;
@@ -6109,14 +6184,8 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   const taskChanged = activeChatId !== task.id
     || activeChatHistoryBinding !== historyBinding
     || String(chatLog.dataset.messageOwnerKey ?? "") !== String(task.id ?? "");
-  if (taskChanged && activeChatId && state.messages.has(activeChatId)
-    && String(chatLog.dataset.messageOwnerKey ?? "") === activeChatId) {
-    state.messageScrollStates.set(activeChatId, {
-      binding: activeChatHistoryBinding,
-      anchor: captureChatAnchor(),
-      distance: Math.max(0, chatScroll.scrollHeight - chatScroll.clientHeight - chatScroll.scrollTop),
-      pinned: scrollContainerIsNearBottom(chatScroll),
-    });
+  if (taskChanged) {
+    rememberChatPosition();
   }
   if (activeChatId && (activeChatId !== task.id || activeChatHistoryBinding !== historyBinding)) {
     const operation = pendingAnnotationOperations.get(activeChatId);
@@ -6690,6 +6759,27 @@ document.addEventListener("touchend", (event) => {
 }, { passive: true });
 document.addEventListener("touchcancel", () => { swipeStart = null; }, { passive: true });
 
+function chatBinding(task) {
+  return JSON.stringify([workspaceKey(task), streamKey(task), task?.provider, task?.threadId]);
+}
+
+function savedChatPosition(task) {
+  const saved = state.messageScrollStates.get(task?.id);
+  return saved && saved.binding === chatBinding(task) ? saved : null;
+}
+
+function rememberChatPosition() {
+  if (!activeChatId || !state.messages.has(activeChatId) || chatScroll.clientHeight <= 0
+    || chatLog.dataset.messageOwnerKey !== activeChatId) return;
+  const anchor = captureChatAnchor();
+  if (!anchor.id) return;
+  const message = state.messages.get(activeChatId).find(item => item.id === anchor.id);
+  state.messageScrollStates.set(activeChatId, {
+    binding: activeChatHistoryBinding, anchor,
+    historyOrder: message?.historyOrder, turnId: message?.turnId, pinned: scrollContainerIsNearBottom(chatScroll),
+  });
+}
+
 function captureChatAnchor() {
   const viewportTop = chatScroll.getBoundingClientRect().top;
   const message = [...chatLog.querySelectorAll("[data-message-id]")].find(
@@ -6709,6 +6799,15 @@ function captureChatAnchor() {
   };
 }
 
+function afterCurrentChatLayout(apply) {
+  const owner = chatLog.dataset.messageOwnerKey;
+  const controller = chatScrollControllers.get(chatScroll);
+  const generation = controller?.animationGeneration;
+  window.requestAnimationFrame(() => {
+    if (chatLog.dataset.messageOwnerKey === owner && controller?.animationGeneration === generation) apply();
+  });
+}
+
 function restoreChatAnchor(anchor) {
   if (!anchor) return;
   const message = [...chatLog.querySelectorAll("[data-message-id]")]
@@ -6719,7 +6818,7 @@ function restoreChatAnchor(anchor) {
       chatScroll.scrollTop = anchor.scrollTop + addedHeight;
     };
     applyFallback();
-    window.requestAnimationFrame(applyFallback);
+    afterCurrentChatLayout(applyFallback);
     return;
   }
   const apply = () => {
@@ -6727,11 +6826,12 @@ function restoreChatAnchor(anchor) {
     chatScroll.scrollTop += message.getBoundingClientRect().top - scrollTop - anchor.offset;
   };
   apply();
-  window.requestAnimationFrame(apply);
+  afterCurrentChatLayout(apply);
 }
 
 function restoreRetainedChatScroll(snapshot) {
   const controller = chatScrollControllers.get(chatScroll);
+  controller?.noteUserIntent();
   const owner = chatLog.dataset.messageOwnerKey;
   const generation = controller?.animationGeneration;
   const apply = () => {
@@ -6740,12 +6840,13 @@ function restoreRetainedChatScroll(snapshot) {
     const anchor = snapshot.anchor;
     const message = [...chatLog.querySelectorAll("[data-message-id]")]
       .find((node) => node.dataset.messageId === anchor?.id);
-    // Keep the same visible message across append/prepend. If it disappeared,
-    // retain the old top position instead of following an unrelated new tail.
     if (message) {
       chatScroll.scrollTop += message.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.offset;
-    } else chatScroll.scrollTop = anchor?.scrollTop ?? 0;
+    } else {
+      controller?.pinNow();
+      return;
+    }
     controller?.afterMutation({ pinned: false });
   };
   apply();
@@ -6761,8 +6862,11 @@ function matchesMessageTarget(message, { turnId, itemId, provider, threadId, rol
 }
 
 function renderedMessageTarget(identity) {
+  const turnTarget = identity?.turnTarget;
   return [...chatLog.querySelectorAll("[data-item-id]")].find((node) => (
     matchesMessageTarget(node.dataset, identity)
+    && (!turnTarget || (node.dataset.provider === turnTarget.provider && node.dataset.threadId === turnTarget.threadId
+      && (!turnTarget.revision || Number(node.dataset.terminalRevision) === turnTarget.revision)))
   )) ?? null;
 }
 
@@ -6778,10 +6882,10 @@ function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   const highlight = identity.workspaceSearch ? "data-search-match" : "data-pin-highlight";
   target.setAttribute(highlight, "");
   target.tabIndex = -1;
-  target.scrollIntoView({ block: "center", behavior });
+  target.scrollIntoView({ block: identity.turnTarget ? "start" : "center", behavior });
   target.focus({ preventScroll: true });
   scrollController?.completeExactNavigation(navigationGeneration);
-  if (messagePinStatus && !identity.workspaceSearch) messagePinStatus.textContent = "Закреплённое сообщение показано";
+  if (messagePinStatus && !identity.workspaceSearch && !identity.turnTarget) messagePinStatus.textContent = "Закреплённое сообщение показано";
   window.setTimeout(() => target.removeAttribute(highlight), 4_000);
   return true;
 }
@@ -7111,7 +7215,7 @@ function renderMessagesContent({
     else if (anchor) restoreChatAnchor(anchor);
     else if (stickToBottom) pinChatToBottom();
     else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-    else window.requestAnimationFrame(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
+    else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
     scheduleUnderfilledHistoryLoad();
     return;
   }
@@ -7167,7 +7271,7 @@ function renderMessagesContent({
   }
   else if (stickToBottom) pinChatToBottom();
   else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-  else window.requestAnimationFrame(() => scrollController?.afterMutation(scrollSnapshot, {
+  else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, {
     preserveDistance: true,
     newItemsCount: newTailMessages,
   }));
@@ -7352,11 +7456,15 @@ function appendLocalResourceOverflow(target, link, targetLink, name) {
   target.append(control);
 }
 
-function markdownLink(raw, fileContext = currentFileLinkContext()) {
+function markdownLinkValue(raw) {
   const source = String(raw ?? "").trim();
-  const value = source.startsWith("<") && source.endsWith(">")
+  return source.startsWith("<") && source.endsWith(">")
     ? source.slice(1, -1).trim()
     : source;
+}
+
+function markdownLink(raw, fileContext = currentFileLinkContext()) {
+  const value = markdownLinkValue(raw);
   const taskReferenceLink = TaskReferences.link(value);
   if (taskReferenceLink) return taskReferenceLink;
   const imageLink = projectedImageLink(value, fileContext.attachments);
@@ -7401,6 +7509,32 @@ function codexFileCitation(raw) {
   const name = path.replaceAll("\\", "/").split("/").filter(Boolean).at(-1) || "Файл";
   const location = [attributes.sheet, attributes.range].filter(Boolean).join(" · ");
   return { path, label: location ? `${name} · ${location}` : name };
+}
+
+function appendMarkdownLinkToken(target, token, resolveLink) {
+  const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
+  const destination = parts?.[2] ?? "";
+  const title = destination.endsWith('"')
+    ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
+    : null;
+  const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
+  const targetLink = parts && resolveLink(linkDestination);
+  if (!targetLink) {
+    target.append(document.createTextNode(token));
+    return;
+  }
+  const link = el("a", {
+    href: targetLink.href,
+    target: targetLink.taskId ? null : "_blank",
+    rel: targetLink.taskId ? null : "noopener noreferrer",
+    text: parts[1],
+    title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
+  });
+  if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
+  if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
+  if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
+  target.append(link);
+  appendLocalResourceOverflow(target, link, targetLink, parts[1]);
 }
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
@@ -7458,33 +7592,55 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
       appendInlineMarkdown(emphasis, token.slice(1, -1), fileContext);
       target.append(emphasis);
     } else {
-      const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
-      const destination = parts?.[2] ?? "";
-      const title = destination.endsWith('"')
-        ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
-        : null;
-      const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
-      const targetLink = markdownLink(linkDestination, fileContext);
-      if (targetLink) {
-        const link = el("a", {
-          href: targetLink.href,
-          target: targetLink.taskId ? null : "_blank",
-          rel: targetLink.taskId ? null : "noopener noreferrer",
-          text: parts[1],
-          title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
-        });
-        if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
-        if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
-        if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
-        target.append(link);
-        appendLocalResourceOverflow(target, link, targetLink, parts[1]);
-      } else {
-        target.append(document.createTextNode(token));
-      }
+      appendMarkdownLinkToken(target, token, value => markdownLink(value, fileContext));
     }
     cursor = match.index + token.length;
   }
   target.append(document.createTextNode(text.slice(cursor)));
+}
+
+function appendReportPreviewLine(target, line) {
+  let cursor = 0;
+  for (const { index, token } of MessageView.inlineMarkdownTokens(line)) {
+    const before = line.slice(0, index);
+    if ((before.match(/\\+$/u)?.[0].length ?? 0) % 2) continue;
+    if (token.startsWith("*")) {
+      const width = token.startsWith("**") ? 2 : 1;
+      target.append(line.slice(cursor, index + width));
+      appendReportPreviewLine(target, token.slice(width, -width));
+      target.append(token.slice(-width));
+    } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
+      target.append(line.slice(cursor, index));
+      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+    } else {
+      continue;
+    }
+    cursor = index + token.length;
+  }
+  target.append(line.slice(cursor));
+}
+
+function renderDeferredMessagePreview(target, source, message) {
+  const preview = el("p", { class: "msg-deferred-preview" });
+  if (message.kind !== "interstream" || !/agent-hub:\/\/task\//iu.test(source)) {
+    preview.textContent = source;
+  } else {
+    let fence = null;
+    const lines = source.split(/(\r\n?|\n)/u);
+    for (let index = 0; index < lines.length; index += 2) {
+      if (index) preview.append(lines[index - 1]);
+      const line = lines[index];
+      if (fence) {
+        preview.append(line);
+        if (MessageView.markdownFenceEnd(line, fence)) fence = null;
+      } else if ((fence = MessageView.markdownFenceStart(line))) {
+        preview.append(line);
+      } else {
+        appendReportPreviewLine(preview, line);
+      }
+    }
+  }
+  target.append(preview);
 }
 
 function markdownTableCells(line) {
@@ -7798,11 +7954,14 @@ function syncDeferredDisclosure(details) {
   deferredDisclosureControllers.get(details)?.sync();
 }
 
-function activityFeedNode(activities) {
+function activityFeedNode(activities, { groupId = "", open = false } = {}) {
   const values = Array.isArray(activities) ? activities : [];
   if (!values.length) return null;
   const content = el("div", { class: "activity-list", "data-deferred-disclosure-content": "" });
-  const details = el("details", { class: "activity-feed" }, [
+  const details = el("details", {
+    class: "activity-feed",
+    ...(groupId ? { "data-trace-group-id": groupId, open } : {}),
+  }, [
     activityDisclosureSummary({ count: values.length }),
     content,
   ]);
@@ -7856,6 +8015,13 @@ function traceReasoningNode(group, identity = null) {
   return node;
 }
 
+function traceOutputNodes(group, identity) {
+  const label = group.phase === "partial_answer" ? "Промежуточный ответ" : "";
+  const body = traceReasoningNode(group, identity);
+  if (!label) return [body];
+  return [el("div", { class: "turn-trace-phase", "data-phase": group.phase, text: label }), body];
+}
+
 function requestTracePage(identity, tracePage, commandId) {
   const boundIdentity = { ...identity, streamId: identity.streamId || currentTask()?.streamId };
   return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity, tracePage, commandId, resolve, reject }));
@@ -7887,7 +8053,7 @@ function traceArchiveNode(identity) {
       if (direction === "previous") offsets.pop();
       page = result;
       content.replaceChildren(...page.groups.map((group) => el("section", {}, [
-        ...(group.reasoning ? [traceReasoningNode(group, identity)] : []),
+        ...(group.reasoning ? traceOutputNodes(group, identity) : []),
         ...group.activities.map(activityItemNode),
       ])));
       status.textContent = "";
@@ -7916,17 +8082,26 @@ function traceOmissionNode(groups, identity = null) {
     : el("div", { class: "turn-trace-omission", text: "Показаны последние этапы" });
 }
 
-function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = [], identity = null } = {}) {
-  const content = turnTraceContent(values);
-  const blocks = content.reasoningBlocks.map((reasoning, index) => {
-    const section = el("section", {
-      class: "turn-trace-block",
-      "data-trace-index": String(index),
+function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(), identity = null } = {}) {
+  const omission = traceOmissionNode(values, identity);
+  if (values.some(group => group.phase === "partial_answer")) {
+    const blocks = values.map((group, index) => {
+      const output = group.reasoning ? traceOutputNodes(group, identity) : [];
+      const activities = activityFeedNode(group.activities, {
+        groupId: group.id, open: openGroupIds.has(group.id),
+      });
+      return el("section", {
+        class: "turn-trace-block",
+        "data-trace-index": String(index),
+      }, activities ? [...output, activities] : output);
     });
-    const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
-    section.append(reasoningNode);
-    return section;
-  });
+    return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
+  }
+  const content = turnTraceContent(values);
+  const blocks = values.filter(group => String(group.reasoning ?? "").trim()).map((group, index) => el("section", {
+    class: "turn-trace-block",
+    "data-trace-index": String(index),
+  }, traceOutputNodes(group, identity)));
   if (content.activities.length) {
     const activityContent = el("div", {
       class: "activity-list",
@@ -7947,13 +8122,13 @@ function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = [], identi
       target.replaceChildren(...content.activities.map(activityItemNode));
     }));
   }
-  const omission = traceOmissionNode(values, identity);
   return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
 }
 
 function turnTraceNode(groups, identity = null) {
   const values = visibleTurnTraceGroups(groups);
   if (!values.length) return null;
+  if (identity?.traceOnly || values.some(group => group.phase === "partial_answer")) return turnTraceGroupsNode(values, { identity });
   const activityCount = values.reduce((total, group) => total + (group.activities?.length ?? 0), 0);
   const content = turnTraceContent(values);
   const summary = turnTraceSummary({
@@ -7972,12 +8147,11 @@ function turnTraceNode(groups, identity = null) {
   return configureDeferredDisclosure(details, expanded, (target) => {
     const omission = traceOmissionNode(values, identity);
     if (omission) target.append(omission);
-    content.reasoningBlocks.forEach((reasoning, index) => {
-      const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
+    values.filter(group => String(group.reasoning ?? "").trim()).forEach((group, index) => {
       target.append(el("section", {
         class: "turn-trace-block",
         "data-trace-index": String(index),
-      }, [reasoningNode]));
+      }, traceOutputNodes(group, identity)));
     });
     if (content.activities.length) {
       target.append(el("div", { class: "activity-list" }, content.activities.map(activityItemNode)));
@@ -8173,10 +8347,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     body.dataset.deferredMessageBody = "";
     configureDeferredUserMessageBody(body, {
       expanded: Boolean(message.id && expandedUserMessageIds.has(message.id)),
-      renderPreview: (target) => target.append(el("p", {
-        class: "msg-deferred-preview",
-        text: deferredPreview,
-      })),
+      renderPreview: (target) => renderDeferredMessagePreview(target, deferredPreview, message),
       renderFull: renderBody,
     });
   } else renderBody(body);
@@ -8196,7 +8367,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
   }
-  const actions = readOnly ? null : renderMessageActions(message, role);
+  const actions = readOnly || message.traceOnly ? null : renderMessageActions(message, role);
   if (subagent) {
     if (actions) article.append(actions);
     return article;
@@ -12264,7 +12435,10 @@ const AgentHub = {
     );
     const nextTaskIds = new Set(nextTasks.map((task) => String(task?.id ?? "").trim()).filter(Boolean));
     for (const previousTask of previousTasks) {
-      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) removeComposerTask(previousTask.id);
+      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) {
+        removeComposerTask(previousTask.id);
+        state.messageScrollStates.delete(previousTask.id);
+      }
     }
     if (state.workspaceMessageSearch.open && nextSelectedTask
       && state.workspaceMessageSearch.workspaceId !== workspaceKey(nextSelectedTask)) {
@@ -12382,25 +12556,63 @@ const AgentHub = {
       renderStreamChatHeader(currentTask());
     } else refreshSupplementaryStreamChat(taskId);
   },
+  savedChatPosition(id) {
+    return savedChatPosition(state.tasks.find(task => task.id === id));
+  },
+  focusLoadedAnswer(exact, itemId) {
+    return focusRenderedMessage({ ...exact, itemId }, { behavior: "instant" });
+  },
+  hasVisibleAnswer(final) {
+    const view = chatScroll.getBoundingClientRect();
+    return [...chatLog.querySelectorAll('[data-role="agent"][data-turn-id]')].some(node => {
+      if (node.dataset.threadId !== final.threadId || node.dataset.provider !== final.provider
+        || node.dataset.turnId !== final.turnId || Number(node.dataset.terminalRevision) !== final.revision) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.bottom > view.top && rect.top < view.bottom;
+    });
+  },
+  restoreChatPosition(snapshot) {
+    if (snapshot?.binding !== activeChatHistoryBinding) return false;
+    if (snapshot.pinned) pinChatToBottom();
+    else {
+      const messages = state.messages.get(state.selectedId) ?? [];
+      const index = messages.findIndex(message => message.id === snapshot.anchor.id);
+      if (index >= 0 && messages.length - index > (state.messageRenderLimits.get(state.selectedId) ?? INITIAL_MESSAGE_RENDER_LIMIT)) {
+        state.messageRenderLimits.set(state.selectedId, messages.length - index);
+        renderMessages({ restoredScroll: snapshot });
+      } else restoreRetainedChatScroll(snapshot);
+    }
+    return true;
+  },
+  pinChatToBottom,
   releaseTaskHistory(taskId) {
     if (taskId === state.selectedId || state.visibleStreamTaskIds.includes(taskId)) return false;
     state.messages.delete(taskId);
     state.historyPagination.delete(taskId);
     state.messageRenderLimits.delete(taskId);
-    state.messageScrollStates.delete(taskId);
     return true;
   },
   setMessagesForExactNavigation(taskId, messages, exactNavigation) {
     const next = Array.isArray(messages) ? messages.slice() : [];
+    let expanded = false;
+    if (exactNavigation.turnTarget) {
+      const index = next.findIndex(message => message.turnId === exactNavigation.turnId
+        && message.threadId === exactNavigation.turnTarget.threadId && message.itemId === exactNavigation.itemId);
+      const limit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+      if (index >= 0 && next.length - index > limit) {
+        state.messageRenderLimits.set(taskId, next.length - index);
+        expanded = true;
+      }
+    }
     const sameMessages = state.messages.has(taskId) && sameData(state.messages.get(taskId), next);
     const selectedSurfaceOwned = taskId === state.selectedId
       && String(chatLog.dataset.messageOwnerKey ?? "") === String(taskId ?? "");
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
-      if (sameMessages && selectedSurfaceOwned && !exactNavigation.workspaceSearch) {
+      if (sameMessages && selectedSurfaceOwned && !expanded && !exactNavigation.workspaceSearch) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        focusRenderedMessage(exactNavigation, { behavior: reducedMotion ? "auto" : "smooth" });
+        focusRenderedMessage(exactNavigation, { behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth" });
       } else {
         renderMessages({ exactNavigation });
       }
@@ -12619,7 +12831,6 @@ const AgentHub = {
   /** running=true подсвечивает индикатор и показывает «Стоп». */
   setRunning(taskId, running) {
     this.patchTask(taskId, { running: Boolean(running) });
-    if (taskId === state.selectedId) chatScrollControllers.get(chatScroll)?.setWorking(Boolean(running));
   },
   setApprovals(taskId, approvals) {
     const next = Array.isArray(approvals) ? approvals : [];

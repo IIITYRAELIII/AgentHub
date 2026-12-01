@@ -584,7 +584,7 @@ export function createDesktopSnapshotFactory({
       responseAttachments: Array.isArray(run.responseAttachments)
         ? run.responseAttachments.map((attachment) => ({ ...attachment }))
         : [],
-      ...(responseProjection.text.trim() && !["analysis", "commentary", "reasoning"].includes(responseItem?.phase)
+      ...(responseProjection.text.trim() && !["analysis", "commentary", "reasoning", "partial_answer"].includes(responseItem?.phase)
         && responseProjection.responseAnnotationReferences.length
         ? {
           responseAnnotationReferences: responseProjection.responseAnnotationReferences,

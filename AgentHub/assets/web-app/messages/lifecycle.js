@@ -1608,7 +1608,9 @@ function historicalAgentResponseVisible(turn) {
 
 function historicalMessagesForDisplay(item) {
   const messages = Array.isArray(item?.messages) ? item.messages : [];
-  const parentAgents = messages.filter((message) => message?.role === "agent" && message?.kind !== "subagent");
+  const phaseGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
+  const parentAgents = messages.filter((message) => message?.role === "agent" && message?.kind !== "subagent"
+    && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId));
   const visibleAgent = historicalAgentResponseVisible(item)
     ? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(message.phase))
       ?? parentAgents.at(-1)
@@ -1628,10 +1630,16 @@ function historicalMessagesForDisplay(item) {
       responseAnnotationRequest: item.promptRequest,
     });
   }
-  if (!visibleAgent && historicalAgentResponseVisible(item) && String(item?.answer ?? "").trim()) {
-    visible.push({ itemId: `${item.id}:answer`, role: "agent", text: item.answer,
+  if (!visibleAgent && historicalAgentResponseVisible(item) && (String(item?.answer ?? "").trim()
+    || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) {
+    visible.push({
+      itemId: `${item.id}:answer`,
+      role: "agent",
+      text: String(item.answer ?? ""),
+      traceOnly: !String(item.answer ?? "").trim(),
       ...(item.transportOriginalAnswerSha256
-        ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}) });
+        ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}),
+    });
   }
   let userIndex = 0;
   return visible.map((message) => {
@@ -1844,6 +1852,7 @@ function createHistoryMessageProjection({
         ? { terminalRevisionMigrationGuard: "legacy-terminal-revision" }
         : {}),
       ...(message.kind ? { kind: message.kind } : {}),
+      ...(message.traceOnly ? { traceOnly: true } : {}),
       ...(message.origin ? { origin: message.origin } : {}),
       ...(message.agentThreadId ? { agentThreadId: message.agentThreadId } : {}),
       ...(message.model ? { model: message.model } : {}),
@@ -1978,6 +1987,11 @@ function createHistoryMessageProjection({
       role: "agent",
       author: focusedTurn.provider === "claude" ? "Claude" : "Codex",
       text: focusedTurn.answer || focusedTurn.title || "Ход завершён",
+      ...(focusedTurn.answer && focusedTurn.terminalRevision > 0 ? {
+        terminalRevision: focusedTurn.terminalRevision, semanticSlot: "final", phase: "final",
+        projectionState: canonicalProjectionState({ status: focusedTurn.status,
+          terminalRevision: focusedTurn.terminalRevision, running: false, operationKind: "user-turn" }),
+      } : {}),
       responseAnnotationReferences: normalizedResponseAnnotationReferences(
         focusedTurn.responseAnnotationReferences,
       ),

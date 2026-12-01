@@ -65,11 +65,10 @@ async function fixture(t, { recordTiming = () => {} } = {}) {
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, recordTiming });
   const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir });
   const releasePlanner = new TaskCompositionPlanService({ taskBoard, taskGitWorkspaces });
-  const forbidden = () => assert.fail("Await must not start publication, production validation or the test contour");
+  const forbidden = () => assert.fail("Await must not start publication or production validation");
   const releasePreflight = new TaskIntegrationService({
     releasePlanner, taskGitWorkspaces, releaseGitWorkspaces,
-    resolveReleaseValidationSource: forbidden, refreshTestContour: forbidden,
-    readTestContourStatus: forbidden, validateProductionCandidate: forbidden,
+    resolveReleaseValidationSource: forbidden, validateProductionCandidate: forbidden,
     readPublicationState: async () => publication,
   });
   const lifecycle = new TaskLifecycleService({ taskBoard, workspaceCatalog, taskGitWorkspaces, releasePreflight });
@@ -213,6 +212,14 @@ test("ordinary Await reuses an exact accepted prefix and falls back if its durab
   assert.ok(first.proof.manifestHash);
   const second = await accept("second", "second.txt", "second-accepted");
   assert.ok(second.proof.manifestHash);
+  const prepared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.equal(await git(prepared.releaseRoot, "for-each-ref", "refs/agent-hub/await-prepared"), "");
+  const preparedMerges = path.join(path.dirname(prepared.releaseRoot), "native-merges");
+  for (const name of await readdir(preparedMerges)) {
+    const capture = path.join(preparedMerges, name);
+    assert.equal(JSON.parse(await readFile(path.join(capture, "merge.json"), "utf8")).ordinaryGitObjects, true);
+    await assert.rejects(readdir(path.join(capture, "repository")), { code: "ENOENT" });
+  }
   assert.equal(timings.filter(event => event.operationId === "second-accepted"
     && event.stage === "native:promotion-authority" && event.phase === "end").length, 3);
   assert.equal(timings.find(event => event.operationId === "second-accepted"

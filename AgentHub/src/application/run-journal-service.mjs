@@ -117,6 +117,16 @@ export class RunJournalService {
         || "user-turn",
       clientUserMessageId: normalizeInterstreamClientUserMessageId(run.clientUserMessageId),
     };
+    // The account cursor determines whether this identity is still unread.
+    // Retain no second copy of the answer body or the intervening turns.
+    if (next.interstreamOnly && current) {
+      if (!current.interstreamOnly && !sameTurn && current.turnId) {
+        next.lastDirectFinal = { turnId: current.turnId, updatedAt: current.updatedAt,
+          terminalRevision: current.terminalRevision };
+      } else if (current.lastDirectFinal) {
+        next.lastDirectFinal = current.lastDirectFinal;
+      }
+    }
     if (
       current
       && current.interstreamOnly === next.interstreamOnly

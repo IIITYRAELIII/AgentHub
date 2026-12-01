@@ -142,6 +142,8 @@ export function createDesktopCommandWiring({
       snapshot: services.snapshot,
       taskHistory: services.taskHistory,
       readTurn: services.readTurn,
+      committedAnswer: services.committedAnswer,
+      supersededAnswer: services.supersededAnswer,
       searchMessage: services.searchMessage,
       threadsForStream: services.threadsForStream,
       currentThread: services.currentThread,

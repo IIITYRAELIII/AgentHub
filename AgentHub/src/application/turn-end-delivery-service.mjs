@@ -101,6 +101,8 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
+  #readyAnswerRecovery = null;
+  #readyAnswerBackfill = null;
   #telegramDeliveryLanes = new Map();
 
   constructor({
@@ -304,13 +306,13 @@ export class TurnEndDeliveryService {
   async #projectionInputs(item) {
     const terminalRevision = item.terminalRevision;
     const rawCompletion = item.payload?.completion ?? {};
-    const missingCodexTime = item.provider === "codex"
+    const needsCodexTime = item.provider === "codex"
       && !terminalCompletionTime(rawCompletion.completedAt, rawCompletion.startedAt);
-    let recoveredCompletedAt = rawCompletion.completedAt == null && terminalRevision > 1
-      ? await this.terminalCommits.precedingProjectionCompletedAt?.(item)
-      : null;
-    if (!recoveredCompletedAt && missingCodexTime) {
-      recoveredCompletedAt = (await this.terminalCommits.completionTimeEvidence?.(item))?.completedAt;
+    let recoveredCompletedAt = null;
+    if (needsCodexTime) {
+      recoveredCompletedAt = (await this.terminalCommits.completionTimeEvidence?.(item))?.completedAt || null;
+    } else if (rawCompletion.completedAt == null && terminalRevision > 1) {
+      recoveredCompletedAt = await this.terminalCommits.precedingProjectionCompletedAt?.(item);
     }
     const completion = {
       ...rawCompletion,
@@ -353,28 +355,40 @@ export class TurnEndDeliveryService {
         claimed = await measure("terminal-claim", item, () => this.terminalCommits.claim(item));
         if (claimed) {
           const terminalRevision = claimed.terminalRevision;
+          const readRevision = typeof this.terminalCommits.getRevision === "function"
+            ? () => this.terminalCommits.getRevision(claimed)
+            : typeof this.terminalCommits.get === "function"
+              ? async () => (await this.terminalCommits.get(claimed))?.terminalRevision
+              : null;
           const { rawCompletion, completion, history, body: notificationBody, recoveredCompletedAt } = await this.#projectionInputs(claimed);
           const notificationTitle = completion.message?.title
             || conciseTurnTitle(notificationBody, completion.status);
           let projection = this.readTurnProjection
             ? await measure("terminal-projection-readback", claimed, () => this.readTurnProjection(completion))
             : null;
+          const needsCodexTime = claimed.provider === "codex"
+            && !terminalCompletionTime(rawCompletion.completedAt, rawCompletion.startedAt);
+          const sparseTime = !rawCompletion.completedAt || needsCodexTime;
+          if (needsCodexTime && !recoveredCompletedAt) {
+            completion.completedAt = projectionIdentityMatches(projection?.record, completion)
+              ? terminalCompletionTime(projection.record.completedAt, completion.startedAt)
+              : "";
+          }
           let journalCurrent = projectionRecordMatches(projection, completion, notificationBody);
           const repairHistoryDate = recoveredCompletedAt && projectionIdentityMatches(projection?.record, completion)
             && projection.record.completedAt !== recoveredCompletedAt;
           // For a sparse terminal the journal proof alone does not cover the exact
           // history revision, even if its display and accounting are already current.
-          if (!journalCurrent || !rawCompletion.completedAt || preservesReportedUsage(projection?.record, completion)) {
+          if (!journalCurrent || sparseTime || preservesReportedUsage(projection?.record, completion)) {
             await measure("terminal-history-persist", claimed,
               () => this.#persistTerminalHistory(history, completion, notificationBody));
             // The exact final is already durable and readable by task-history.
             // Publish its existing last-message projection before accounting or
             // the global journal index can stall. This is not an outbox ACK:
             // all projection checks below still own acknowledgement/recovery.
-            if (typeof this.terminalCommits.get === "function") {
-              const latest = await measure("terminal-revision-read", claimed,
-                () => this.terminalCommits.get(claimed));
-              if (latest?.terminalRevision !== terminalRevision) return false;
+            if (readRevision) {
+              const currentRevision = await measure("terminal-revision-read", claimed, readRevision);
+              if (currentRevision !== terminalRevision) return false;
             }
             this.rememberCompletion(completion, notificationBody);
             if (journalCurrent) {
@@ -431,9 +445,9 @@ export class TurnEndDeliveryService {
             }
             if (!this.readTurnProjection && flushFailure) throw flushFailure;
           }
-          if (typeof this.terminalCommits.get === "function") {
-            const latest = await measure("terminal-revision-read", claimed, () => this.terminalCommits.get(claimed));
-            if (latest?.terminalRevision !== terminalRevision) return false;
+          if (readRevision) {
+            const currentRevision = await measure("terminal-revision-read", claimed, readRevision);
+            if (currentRevision !== terminalRevision) return false;
           }
           if (repairHistoryDate) {
             // The history owner merges existing journal records. Publish the corrected date
@@ -444,7 +458,8 @@ export class TurnEndDeliveryService {
           this.rememberCompletion(completion, notificationBody);
           this.legacy.markProjected(completion);
           await measure("terminal-state-save", completion, () => this.saveState());
-          const ackIdentity = recoveredCompletedAt ? { ...claimed, resolvedCompletedAt: recoveredCompletedAt } : claimed;
+          const ackIdentity = recoveredCompletedAt && claimed.provider === "codex"
+            ? { ...claimed, resolvedCompletedAt: recoveredCompletedAt } : claimed;
           const acknowledged = await measure("terminal-outbox-ack", claimed,
             () => this.terminalCommits.acknowledge(ackIdentity));
           if ((waitForProjection || recoveredCompletedAt) && !acknowledged) return false;
@@ -488,6 +503,7 @@ export class TurnEndDeliveryService {
   }
 
   startProjectionRecovery() {
+    if (!this.#projectionRecoveryEnabled) this.#readyAnswerRecovery?.owner?.resume();
     this.#projectionRecoveryEnabled = true;
     this.#scheduleProjectionRetry(0, 0);
   }
@@ -546,14 +562,63 @@ export class TurnEndDeliveryService {
     });
   }
 
-  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal } = {}) {
+  async retryPendingProjections({ recoverProjecting = false, startupTraceId = null, signal, titleRecoveryOwner } = {}) {
+    signal?.throwIfAborted();
+    if (recoverProjecting && this.terminalCommits?.backfillReadyAnswerTitles) {
+      this.#readyAnswerRecovery ??= { startupTraceId, signal, owner: titleRecoveryOwner };
+    }
+    // Both projections read committed terminals. A journal/usage batch can stay
+    // open while the answer list already needs its saved titles and origins.
+    const [projection, titles] = await Promise.allSettled([
+      this.#drainProjections({ recoverProjecting, startupTraceId, signal }),
+      this.#restoreReadyAnswerTitles(),
+    ]);
+    if (titles.status === "rejected") throw titles.reason;
+    if (projection.status === "rejected") throw projection.reason;
+    return projection.value;
+  }
+
+  #restoreReadyAnswerTitles() {
+    if (this.#readyAnswerBackfill || !this.#readyAnswerRecovery) return this.#readyAnswerBackfill;
+    // Retain unfinished work across quiesce. Each attempt captures one generation.
+    const { startupTraceId, signal: initialSignal, owner } = this.#readyAnswerRecovery;
+    const signal = owner?.currentSignal() ?? initialSignal;
+    if (signal?.aborted) {
+      this.#retryReadyAnswerTitles();
+      return;
+    }
+    this.#readyAnswerBackfill = Promise.resolve().then(() =>
+      this.#measure("terminal-ready-title-backfill", null,
+        () => this.terminalCommits.backfillReadyAnswerTitles({ signal }), { startupTraceId }))
+      .then(() => { this.#readyAnswerRecovery = null; })
+      .finally(() => {
+        this.#readyAnswerBackfill = null;
+        this.#retryReadyAnswerTitles();
+      });
+    owner?.track(this.#readyAnswerBackfill);
+    return this.#readyAnswerBackfill;
+  }
+
+  #retryReadyAnswerTitles() {
+    if (!this.#readyAnswerRecovery) return;
+    const { owner, signal } = this.#readyAnswerRecovery;
+    if ((owner?.currentSignal() ?? signal)?.aborted) {
+      // Quiesce can consume the only timer while the journal drain is held.
+      if (owner) owner.onResume(() => this.#scheduleProjectionRetry(0, 0));
+      else this.#readyAnswerRecovery = null;
+      return;
+    }
+    this.#scheduleProjectionRetry(0, this.projectionRetryMaxMs);
+  }
+
+  async #drainProjections({ recoverProjecting, startupTraceId, signal }) {
     signal?.throwIfAborted();
     if (this.#projectionDrain) {
       if (!recoverProjecting || this.recoveredOutbox) return this.#projectionDrain;
       // An ordinary timer may have started first. Restore abandoned claims once
       // its current drain settles, without racing either owner.
       await this.#projectionDrain.catch(() => {});
-      return this.retryPendingProjections({ recoverProjecting, startupTraceId, signal });
+      return this.#drainProjections({ recoverProjecting, startupTraceId, signal });
     }
     const drain = this.#retryPendingProjections({ recoverProjecting, startupTraceId, signal })
       .finally(() => {

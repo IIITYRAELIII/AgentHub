@@ -1,5 +1,23 @@
 # RST-001 — Restart and maintenance recovery
 
+## Independent local emergency panel
+
+The Windows installation has an independent RuntimeHost entry for emergency
+control. The installed panel release remains pinned separately from the selected
+server release so a failed or older branch cannot remove access to the panel.
+The browser's Server tab may open that entry only from an authenticated local
+browser session. It has no web action that forces retirement or chooses a
+branch. A disconnected health endpoint does not establish process absence.
+
+Explicit emergency restart joins the exact installed Host Job and can end
+active turns immediately. The durable local original precedes retirement, has
+one native launch permit, and settles Ready only for the selected release and
+the newly launched Host/Node pair. Interrupted turns and durable commands keep
+the existing recovery semantics. Ordinary restart keeps its drain policy.
+Branch preparation uses the selected connected Git reference and exact commit,
+a detached source checkout, and the pinned external builder. Preparation
+precedes retirement. Existing installation ownership publishes the candidate.
+
 ## Application and independent package boundary (ADR-HUB-463)
 
 The application owns status, Ready evidence, maintenance admission, package
@@ -201,6 +219,28 @@ effects remain under their original owners.
 
 ## Background storage policy (ADR-0126)
 
+The released runtime can use its three retained owners with an exact known v4
+registry that contains additional historical owners (ADR-HUB-425).
+The retained registry and historical child receipts stay in their existing
+store. The first background pass reserves already pending historical receipts
+for addressed reconciliation, and the retained receipts do not consume the
+background admission budget. Fresh eligible artifacts use the normal preview,
+intent, lease, and reconciliation. Unrecognized registry shapes still defer.
+
+A Task-native transport with an absent adjacent capture checkout may use the
+same bundle owner if the Task is closed and its original native integration and
+Task/MCP evidence are terminal. The canonical source's durable publication and
+managed dev ref must anchor the exact input/merge commits and every advertised
+commit. Tags require their exact original tag ref. The owner verifies bundle
+prerequisites and complete local object connectivity without fetching,
+reconstructing the checkout, or letting a Task/private ref or alternate stand
+in for published history. The registered source may verify the exact durable
+publication through the already owned standalone publication clone when its
+origin/main lags. The existing dev lock has bounded admission and holds the
+ref evidence through the Windows sealed file effect. Changed inputs, a
+reappearing checkout, or an unresolved original retain the bundle. A lost reply
+reconciles that same original transport and never starts a second delete.
+
 Normal installed startup schedules versioned storage maintenance after actual
 ready, then periodically; update installation itself does not launch the runtime.
 Test/recording/acceptance isolation and development do not construct production
@@ -217,8 +257,13 @@ cooperative admission budget. Restart recovers that child through the existing
 store; release drift requires a new preview on that SAME unadmitted identity.
 An admitted or uncertain effect still follows original-owner reconciliation.
 A lost reply remains with the SAME original child and is reconciled, never replayed as a
-new delete. Unknown resources do not starve every other owner. Shutdown stops new
-admission and drains the actual effect before closing stores or releasing the
+new delete. Unknown resources do not starve every other owner. A manual restart
+checks the current storage-retention pass before entering cutover. If a pass is
+still active, the original restart settles as a pre-cutover failure, input stays
+open, and the pass keeps its lease and original intent. The restart trace
+identifies the phase that was in progress without recording its binding or paths.
+Once cutover starts, storage retention cannot start another pass. Shutdown stops
+new admission and drains the actual effect before closing stores or releasing the
 instance lock; a timeout does not prove the child stopped. Policy v1 owns
 redundant completed/published native merge transports. Policy v2 adds only
 explicitly retired runtime bodies with exact current-pointer custody, fresh
@@ -282,6 +327,40 @@ archive, while live integration refuses to reconstruct a retired capture. New
 native provisioning shares only immutable object files with independent metadata;
 existing release holders remain standalone. No new database, maintenance registry,
 Task closure, UNKNOWN settlement or generic directory scavenger is introduced.
+
+HUB-425 adds the explicit `release-selected-repository` adapter described in
+ADR-HUB-425-selected-technical-repository-retirement. Its distinct typed original
+binds a literal completed technical clone and published selected source evidence.
+It preserves every local Git object and raw index/refs/config/worktree before
+unlink. Existing Task, repository, release Git, installation and archive leases
+cover the finite series. Each joined native result is persisted on the SAME
+original before the next batch. UNKNOWN, failed progress persistence or changed
+mutable authority stops the series. Historical readers use its exact verified
+archive, while current-checkpoint consumers prevent retirement. Background legacy
+discovery and transfer of a native-dev UNKNOWN original remain unsupported.
+
+The exact canonical v4 owner list may append this explicit adapter. Known v1/v2/v3
+prefix registries may reach that same list through their supported upgrade.
+Existing pending entries and UNKNOWN child rows retain their identities and
+bindings. Foreign lists, policy drift and rollback refuse. Normal composition
+registers the adapter with empty discovery, but its pending children wait for a
+fresh `runApproved` input. Background cadence preserves them and continues its
+other owners. Independent claim custody at `task-custody/<epoch>/repository`
+participates in the fresh Git/common-directory/recursive-alternate borrower proof,
+including a borrower attached after an earlier positive batch.
+
+The canonical Task Git owner may explicitly retire a separately typed completed
+Task private Git artifact below its ignored WIP (ADR-HUB-425-task-git-artifact-retirement).
+The source directory, branch, archived card and original lifecycle rows remain.
+A new literal maintenance disposition is not a fabricated historical creation
+receipt. Existing Task execution must be terminal; retained-unknown effects stay
+unchanged. Every private/unreachable object and distinct staged/raw/working
+version is archived before native unlink. Independent claim custody, live or
+unresolved originals, runtime/source pins and recursive borrowers retain the
+artifact. The SAME finite archive-lease/native-progress rules apply. Historical
+readback uses that typed original's full archive. Other ignored files, packages
+and arbitrary non-Git trees remain outside this adapter. Its exact known owner
+append preserves pending/cursor/cycle state and remains explicit-only.
 
 An allocation evidence read may open the existing maintenance store read-only,
 without schema initialization, migration or a writer reservation. It verifies
@@ -350,27 +429,6 @@ does not generate measurement turns, including after rotation. Former marker
 text has no special classification or suppression rule. The retired generated
 probe `client_id` remains an exact historical identity guard (ADR-0073).
 
-Test Contour refresh is a separate persisted infrastructure operation governed
-by REL-001 and ADR-0015. It binds contour root/marker/port and source/release
-identity instead of Stream, Thread or provider turn identity. It is likewise not
-a user turn and does not alter the restart/compaction operation schema.
-
-A manual Test Contour test session is a foreground owner of the same canonical
-per-root operation lease. It binds an exact already-ready contour identity, an
-idempotent acquisition receipt and one exact active Agent Hub provider/thread/
-turn. Normal release, handled helper cancellation and the turn's committed
-provider-run terminal record leave through the lease owner, including completed,
-failed and aborted Codex and Claude turns whose helper process remains alive.
-The owning completion boundary writes this minimal record separately from
-message delivery; Codex's existing committed terminal remains valid evidence.
-Missing active-run state without exact terminal evidence is unknown and does
-not release. Abrupt helper death is recovered only after
-confirmed process death. Time or a missed heartbeat alone never releases a live
-or identity-unknown session.
-Provider recovery read, reconnect or reattach failure is likewise unknown: a
-generic recovery exception and a local `interrupted` bookkeeping decision do
-not create provider terminal evidence or release the manual session. Only the
-provider/process completion owner may commit the exact terminal outcome.
 The 19 November user override (ADR-HUB-476) removes the complete automatic
 old-user-turn recovery mechanism, superseding ADR-HUB-470's narrower settlement
 policy. Startup has no runs-recovery operation or retry dependency. Reconnect,
@@ -510,12 +568,6 @@ measure local disposition and Ready/new input without message content.
   process exits before readiness the wait ends at once and recovery proceeds
   without the readiness timeout. A different or stale lock owner does not end
   that wait.
-- In a recording Test Contour a persisted global selection that the canonical
-  Thread binding rejects as a containing-project reference does not abort
-  startup. Only that selected Thread is cleared with a warning; the project,
-  canonical binding, history, queues and per-client selections stay unchanged,
-  and the containing project still has no execution authority. Other mapping
-  and startup failures remain fatal.
 - Runtime startup wakes the queue owner, which reconciles recoverable persisted
   `task-running` and `activity-unknown` lane heads against current occupancy
   before FIFO dispatch. A stale external-observation reservation therefore
@@ -589,48 +641,6 @@ measure local disposition and Ready/new input without message content.
   Completed stages and command dispatch are never replayed by a retry.
   An unavailable control plane requires the installed local launcher; a browser
   cannot start a process on an offline host.
-
-## Isolated recording recovery
-
-An explicitly prepared recording contour uses the same command, receipt, queue,
-terminal and delivery identities as its captured cohort (ADR-0038). Its raw
-capture is immutable evidence. Only declared operational paths are mapped into
-owned directories; canonical journal text and command identities are not
-rewritten. SQLite read pins plus unchanged sidecars establish the documented
-capture window, not a cross-store business transaction.
-
-Historical read models may retain a containing project directory different from
-the exact Thread execution directory. Recording read projections preserve those
-canonical fields and validate Thread/Stream membership; they do not grant command
-authority. Admission still requires the exact captured execution binding.
-
-The profile must verify cohort ownership and configuration before starting the
-Hub. Providers are literal local recording adapters in isolated homes. Captured
-external processes, rollout files, Git repositories and media jobs are not
-execution authority. Excluded operations retain their evidence and explicitly
-report exclusion; they must not report successful remote work. Recording
-delivery receipts retain their original idempotency identity across restart.
-
-The literal Codex recording adapter recovers a turn from its own isolated
-SQLite command and turn rows. A read-only projection checks the seeded Thread,
-exact command fingerprint and mapped execution identity before supplying that
-turn to the ordinary snapshot and terminal owner. This profile never consumes
-captured production rollout status. Outside the explicit recording profile,
-Codex recovery still requires the exact native rollout terminal event.
-
-Recovery checks must separately report queue/terminal/delivery behavior, source
-immutability, exact replacement identity and excluded effects. Synthetic shell
-recovery alone does not prove production-data parity or installed RuntimeHost
-replacement. The legacy destructive clone path cannot refresh a prepared cohort.
-
-Explicit adoption into the canonical Test Contour root retains the old data and
-profile under the existing contour operation lease. Staging and exact candidate
-preparation precede stop. The root identity and lock remain stable. Interrupted
-component replacement recovers without deleting either cohort; an already-ready
-exact candidate is finalized without discarding its writes. Unknown postlaunch
-readiness fails closed and cannot authorize an automatic rollback.
-Recovery may stop or roll back only the still-current adoption operation with
-its exact root/contour target; a newer independent operation remains untouched.
 
 ## Optional startup enrichment
 
@@ -891,13 +901,19 @@ worker dispatch. There is no version-specific wrapper or implicit wait-to-force
 transition. Without an explicit CLI mode an interactive entry offers both
 buttons; cancellation and noninteractive missing choice admit no dispatch.
 
-Wait requires a live authenticated selected runtime with the fenced-drain
-protocol. Its original closes new provider admission, while the same existing
-run owner accounts for current runs and in-flight admissions. The worker waits
-for exact-process, same-original positive idle. Unknown activity, changed
-identity or unavailable protocol refuses before native retirement; this refusal
-does not restore or stop the old Hub. Old versions lacking fenced drain retain
-the separately explicit force option. They are not reported as safely drained.
+Wait requires a live authenticated selected runtime with fenced drain. With
+wait admission protocol 2, the waiting original leaves normal user admission
+open. The selected runtime claims cutover through authenticated Desktop IPC:
+the existing run owner checks current runs, maintenance and in-flight
+admissions and commits the same original's stopping phase in one synchronous
+idle decision. An earlier admission keeps the original waiting. Admission
+after the fence uses the existing durable queue and original message identity.
+A pre-stop refusal settles the same original, reopens admission and wakes that
+queue. Protocol 1 originals keep their original fenced wait behavior so an
+older installer and a newer runtime can still interoperate. Unknown activity,
+changed identity or unavailable fenced drain refuses before native retirement,
+preserving the live old Hub. Explicit force is still a separate choice.
+See ADR-HUB-464-wait-admission.
 If the verified old Host uses a junction to the selected installation, wait
 uses the running Hub's config-based admission key. The physical installation
 and data directory must match before registration and again before retirement.
@@ -993,6 +1009,11 @@ Native rundown denial never proves exit: the original handle must signal.
 
 For the autonomous recipient entry, configured local web capability and TCP
 listener ownership must agree with the authenticated Node and launched Host.
+The worker resolves the Windows account from its effective context before
+stopping. Rollback probes the retained previous runtime address. An installer
+failure before package application can settle the same original once a different
+selected runtime has verified Ready. Unknown application effects remain unknown.
+See ADR-HUB-582-installer-admission-recovery.
 Headless installations keep disabled web semantics. Its existing observer may
 continue while the exact Host is live; elapsed startup time is not a joined
 failure authorizing rollback. Explicit startup capability failure or Host exit
@@ -1017,3 +1038,21 @@ the existing installation custody and exact per-generation lease with bounded
 The existing canonical readGeneration port passes through the same native owner
 registry. No public tool argument, release receipt, publication identity or
 runtime manifest is rewritten. See ADR-HUB-385-retired-generation-source-custody.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.

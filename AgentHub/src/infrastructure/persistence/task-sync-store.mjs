@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
+import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
@@ -122,6 +124,7 @@ function cleanActivityGroups(groups) {
       ...(normalizedResponseAnnotationItemId(group?.sourceItemId) ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
       reasoning,
       activities,
+      ...(group?.phase === "commentary" || group?.phase === "partial_answer" ? { phase: group.phase } : {}),
       ...(Number(group?.omittedGroupsBefore) > 0
         ? { omittedGroupsBefore: Math.min(1_000_000, Math.floor(Number(group.omittedGroupsBefore))) } : {}),
       ...(Number(group?.omittedActivities) > 0
@@ -395,7 +398,8 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       if (itemId) byItemId.set(itemId, message);
     }
     const next = { ...turn };
-    if (Array.isArray(turn.activityGroups)) next.activityGroups = turn.activityGroups.map((group) => {
+    const groups = retainPartialAnswerGroups(existingTurn.activityGroups, turn.activityGroups ?? []);
+    if (groups.length) next.activityGroups = groups.map((group) => {
       const nativeId = normalizedResponseAnnotationItemId(group?.sourceItemId);
       const matches = nativeId ? (existingTurn.activityGroups ?? []).filter(previous => (
         previous.id === group.id && previous.sourceItemId === nativeId
@@ -2666,17 +2670,24 @@ export class LocalTaskSyncStore {
     return true;
   }
 
-  recordHistory(task, history, snapshot = null, nowMs = Date.now()) {
+  recordHistory(task, history, snapshot = null, nowMs = Date.now(), { onTiming = null } = {}) {
+    const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
     const capturedHistory = structuredClone(history);
-    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs), {
+    const timing = onTiming ? {
+      captureMs: performance.now() - captureStartedAt,
+      transactionMs: 0,
+      committedAt: null,
+    } : null;
+    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
+      ...(timing ? { onTiming: (queueTiming) => onTiming({ ...queueTiming, ...timing }) } : {}),
     });
   }
 
-  #recordHistory(task, history, snapshot, nowMs) {
+  #recordHistory(task, history, snapshot, nowMs, timing) {
     const existing = this.#readTask(task, true) ?? {};
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
@@ -2709,12 +2720,18 @@ export class LocalTaskSyncStore {
     const searchChanged = this.#searchHistoryFingerprint(next) !== searchFingerprint;
     if (!next) return false;
     if (!metadataChanged && !historyChanged && !searchChanged) return false;
-    this.#transaction(() => {
-      if (metadataChanged || historyChanged) this.#writeTask(next);
-      if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
-      if (historyChanged) this.#writeHistory(next, cleanedHistory);
-      this.#prune();
-    });
+    const transactionStartedAt = timing ? performance.now() : null;
+    try {
+      this.#transaction(() => {
+        if (metadataChanged || historyChanged) this.#writeTask(next);
+        if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
+        if (historyChanged) this.#writeHistory(next, cleanedHistory);
+        this.#prune();
+      });
+      if (timing) timing.committedAt = performance.now();
+    } finally {
+      if (timing) timing.transactionMs += (timing.committedAt ?? performance.now()) - transactionStartedAt;
+    }
     return Boolean(metadataChanged || historyChanged);
   }
 

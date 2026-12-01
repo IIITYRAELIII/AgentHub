@@ -107,7 +107,15 @@ const MAX_MOBILE_UPDATE_BYTES = 100 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
 const TRACED_CONTROL_ACTIONS = new Set([
-  "snapshot", "runtime-health", "send-message", "select-task", "cancel-run", "deferred-input", "move-stream",
+  "snapshot",
+  "runtime-health",
+  "send-message",
+  "open-turn",
+  "open-task",
+  "select-task",
+  "cancel-run",
+  "deferred-input",
+  "move-stream",
 ]);
 const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
@@ -638,17 +646,18 @@ export class MiniAppServer {
   #unsubscribeJournal = null;
   #localAccessSecret;
   #localAccessSecretFile;
+  #openLocalWindow;
   #mobileUpdateDirectory;
   #port;
   #publicAuthAttempts = new PublicAuthAttemptLimiter();
   #requireTelegramAuth;
   #telegramRuntime;
-  #testContourRuntimeIdentity;
   #server = null;
   #closePromise = null;
   #workspaceFileTransferTickets;
 
   constructor(options = {}) {
+    this.#openLocalWindow = typeof options.openLocalWindow === "function" ? options.openLocalWindow : null;
     this.#configure(options);
     this.#startupOnly = options.startupOnly === true;
     this.#runtimeConfigured = !this.#startupOnly;
@@ -687,15 +696,11 @@ export class MiniAppServer {
     fileTransferService = null,
     fileTransferPolicy = null,
     health = agentHubRuntimeHealth,
-    testContourRuntimeIdentity = null,
     handlerCloseTimeoutMs = 1_000,
     startupOnly = false,
   } = {}) {
     this.#host = String(host);
     this.#health = health && typeof health.snapshot === "function" ? health : agentHubRuntimeHealth;
-    this.#testContourRuntimeIdentity = testContourRuntimeIdentity
-      ? Object.freeze({ ...testContourRuntimeIdentity })
-      : null;
     this.#handlerCloseTimeoutMs = Math.max(0, Number(handlerCloseTimeoutMs) || 0);
     this.#port = Number(port);
     this.#botToken = String(botToken);
@@ -1296,6 +1301,27 @@ export class MiniAppServer {
       }
       return;
     }
+    if (url.pathname === "/api/local-window") {
+      if (method !== "POST" || !loopbackRequest(request) || this.#requireTelegramAuth
+          || request.headers["sec-fetch-site"] !== "same-origin"
+          || !this.#localAccessSecret || !this.#openLocalWindow) {
+        json(response, 403, { error: "Панель доступна в локальном Hub на Windows." }, method);
+        return;
+      }
+      const authorization = await this.#authorize(request, response);
+      if (!authorization) return;
+      if (authorization.source !== "local-mini-app") {
+        json(response, 403, { error: "Требуется локальная сессия Hub." }, method);
+        return;
+      }
+      try {
+        await this.#openLocalWindow();
+        json(response, 202, { ok: true }, method);
+      } catch {
+        json(response, 503, { error: "Не удалось открыть панель через RuntimeHost." }, method);
+      }
+      return;
+    }
     if (url.pathname === "/api/control") {
       if (method !== "POST") {
         response.writeHead(405, {
@@ -1373,7 +1399,7 @@ export class MiniAppServer {
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
             ...(timing && traceControl && wireRequestId ? { traceWireId: wireRequestId } : {}),
             ...(timing && traceSelection ? { selectionTiming: timing } : {}),
-            ...(timing && action === "task-history" ? { historyTiming: timing } : {}),
+            ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
           },
         });
         const loopback = loopbackRequest(request);
@@ -1869,13 +1895,6 @@ export class MiniAppServer {
       json(response, 200, {
         ok: true,
         ...summary,
-        ...(this.#testContourRuntimeIdentity ? {
-          testContourRuntime: {
-            ...this.#testContourRuntimeIdentity,
-            pid: process.pid,
-            actualPort: this.address()?.port ?? this.#port,
-          },
-        } : {}),
         capabilities: capabilities.map(({ error: _error, ...capability }) => capability),
         ...(startup ? {
           startup: {

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { access, mkdir, readFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile } from "node:fs/promises";
 import { createSelectedGitBundle, hasExactGitCommitObjects } from "./selected-git-bundle.mjs";
 import { createHash } from "node:crypto";
 import { sourceBlobs } from "./local-source-baseline.mjs";
@@ -419,14 +419,53 @@ async function requireUntouchedConflict(git, before, result, conflict) {
   }
 }
 
+function jsonTokens(body) {
+  // Sticky matching consumes every character. Numbers, literals and raw string
+  // spellings are atomic, including at either boundary of a conflict range.
+  const token = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\],:]/uy;
+  const result = [];
+  let offset = 0;
+  while (offset < body.length) {
+    if (/[ \t\r\n]/u.test(body[offset])) { offset += 1; continue; }
+    token.lastIndex = offset;
+    const match = token.exec(body);
+    if (!match) return null;
+    result.push(match[0]);
+    offset = token.lastIndex;
+  }
+  return result;
+}
+
+async function retainsJsonConflictContext(git, automaticTree, target, file, rawBody, lines, ranges) {
+  if (!file.endsWith(".json") || ranges.length !== 1) return false;
+  const automaticEntry = await metadataEntry(git, automaticTree, file);
+  const targetEntry = await metadataEntry(git, target, file);
+  if (!/^100(?:644|755) /u.test(automaticEntry ?? "")
+      || automaticEntry.split(" ")[0] !== targetEntry?.split(" ")[0]) return false;
+  const rawTarget = await git(["show", `${target}:${file}`], { rawOutput: true });
+  const resolved = String(rawTarget);
+  // A replacement character from decoding must not hide distinct Git bytes.
+  if (!Buffer.from(String(rawBody)).equals(Buffer.from(rawBody))
+      || !Buffer.from(resolved).equals(Buffer.from(rawTarget))) return false;
+  try { JSON.parse(resolved); } catch { return false; }
+  const [first, last] = ranges[0];
+  const prefix = jsonTokens(lines.slice(0, first - 1).join("\n"));
+  const suffix = jsonTokens(lines.slice(last).join("\n"));
+  const actual = jsonTokens(resolved);
+  return prefix !== null && suffix !== null && actual !== null
+    && actual.length >= prefix.length + suffix.length
+    && prefix.every((token, index) => actual[index] === token)
+    && suffix.every((token, index) => actual[actual.length - suffix.length + index] === token);
+}
+
 // A conflict belongs to its marker ranges, not to every byte of its file.
 // In particular, replacing that whole file with one parent may discard clean
 // changes made by another selected Task outside the actual conflict.
 async function changesCleanConflictContext(git, automaticTree, target, file, before, result) {
-  let body;
-  try { body = String(await git(["show", `${automaticTree}:${file}`], { rawOutput: true })); }
+  let rawBody;
+  try { rawBody = await git(["show", `${automaticTree}:${file}`], { rawOutput: true }); }
   catch { return true; }
-  const lines = body.split("\n");
+  const lines = String(rawBody).split("\n");
   const start = `<<<<<<< ${before}`, end = `>>>>>>> ${result}`;
   if (!lines.includes(start)) {
     // Binary/type/delete conflicts have no text marker ranges. Existing exact
@@ -459,14 +498,18 @@ async function changesCleanConflictContext(git, automaticTree, target, file, bef
     hunks += 1;
     const first = Number(match[1]), count = match[2] === undefined ? 1 : Number(match[2]);
     if (count === 0) {
-      if (!ranges.some(([a, b]) => first >= a - 1 && first <= b)) return true;
+      if (!ranges.some(([a, b]) => first >= a - 1 && first <= b)) {
+        return !await retainsJsonConflictContext(git, automaticTree, target, file, rawBody, lines, ranges);
+      }
     } else {
       let next = first;
       for (const [a, b] of ranges) {
         if (next >= a && next <= b) next = Math.min(first + count, b + 1);
         if (next === first + count) break;
       }
-      if (next !== first + count) return true;
+      if (next !== first + count) {
+        return !await retainsJsonConflictContext(git, automaticTree, target, file, rawBody, lines, ranges);
+      }
     }
   }
   return hunks === 0;
@@ -634,14 +677,13 @@ async function publishedTaskReplayBase({ git, baseCommit, tasks, identity }) {
       || String(await git(["rev-parse", `${publication.commit}^{tree}`])) !== publication.tree) {
     throw failure("Native Test published content authority changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
   }
-  // A repeated Test can already contain the exact selected result. Its unique
-  // base is then that result, but only the same sealed publication inside it
-  // supplies the replay boundary; the full own delta still has to survive.
-  // Other histories, including multiple bases, keep their existing policy.
+  // A repeated Test may share an earlier own result with dev. Replay the
+  // full delta from the sealed publication when the common base is unique
+  // and contains it. Multiple or foreign bases confer no authority here.
   const mergeBase = String(await git(["merge-base", "--all", baseCommit, task.resultCommit]));
   const commonBases = mergeBase.split(/\r?\n/u);
-  if (mergeBase !== publication.commit && (mergeBase !== task.resultCommit
-      || await maybe(git, ["merge-base", "--is-ancestor", publication.commit, task.resultCommit]) === null)) {
+  if (mergeBase !== publication.commit && (!/^[a-f0-9]{40}$/u.test(mergeBase)
+      || await maybe(git, ["merge-base", "--is-ancestor", publication.commit, mergeBase]) === null)) {
     return { publishedBase: null, publication, commonBases };
   }
   if (await maybe(git, ["merge-base", "--is-ancestor", task.baseCommit || baseCommit, publication.commit]) === null) {
@@ -943,6 +985,62 @@ export async function assertNativeMergedResults({ git, baseCommit, tasks, merges
 
 const nativeCommitConfig = ["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",
   "-c", "core.hooksPath=", "-c", "rerere.enabled=false"];
+
+async function mergeNativeGitObjects(git, before, task) {
+  const result = task.resultCommit;
+  const contained = await maybe(git, ["merge-base", "--is-ancestor", result, before]) !== null;
+  let head = before;
+  let tree;
+  if (contained) {
+    tree = String(await git(["rev-parse", before + "^{tree}"]));
+  } else {
+    const [automaticTree, conflictingPath, separator] = String(await git(
+      ["merge-tree", "--write-tree", "--name-only", "-z", before, result],
+      { acceptableExitCodes: [1] },
+    )).split("\0");
+    if (!/^[a-f0-9]{40}$/u.test(automaticTree)) throw failure("Native automatic tree unavailable");
+    if (conflictingPath || separator || await rootChangelogChanged(git, before, automaticTree)) return null;
+    tree = automaticTree;
+    head = String(await git([...nativeCommitConfig, "-c", "commit.gpgSign=false",
+      "commit-tree", tree, "-p", before, "-p", result, "-m", "Merge commit '" + result + "' into HEAD"]));
+  }
+  if (!/^[a-f0-9]{40}$/u.test(head) || !/^[a-f0-9]{40}$/u.test(tree)) {
+    throw failure("Native ordinary Test result is unavailable");
+  }
+  const step = { taskId: task.taskId, resultCommit: result, commit: head,
+    ...(contained ? { contained: true } : { keptChangelog: true }) };
+  return { head, tree, step };
+}
+
+export async function prepareNativeGitObjects({ git: invokeGit, baseCommit, tasks, identity, prefix = null }) {
+  const git = (args, options) => invokeGit(["--no-replace-objects", "--no-lazy-fetch",
+    "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", ...args], options);
+  // The isolated merge owner does not inherit repository overrides. This also
+  // catches built-in drivers selected by untracked info/attributes.
+  const attributes = await git(["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"]);
+  const localAttributes = async () => lstat(attributes).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (await localAttributes()
+      || await git(["config", "--name-only", "--get-regexp", "^(merge[.].*[.]driver|core[.]attributesfile)$"],
+        { acceptableExitCodes: [1] })) return null;
+  let head = prefix?.head ?? baseCommit;
+  let tree = prefix?.tree;
+  const merges = [...(prefix?.merges ?? [])];
+  for (const task of tasks.slice(merges.length)) {
+    const merge = await mergeNativeGitObjects(git, head, task);
+    if (!merge) return null;
+    ({ head, tree } = merge);
+    merges.push(merge.step);
+  }
+  if (await localAttributes()) return null;
+  tree ??= String(await git(["rev-parse", head + "^{tree}"]));
+  await measureTaskOperation("native:selected-content", () => assertSelectedContent({
+    git, baseCommit, tasks, head, tree, resolutions: [], identity, merges,
+  }));
+  return { head, tree, merges };
+}
 
 async function pendingMergeConflict(git, result, { keepChangelog = false, mergeError = null } = {}) {
   const mergeHead = await maybe(git, ["rev-parse", "--verify", "MERGE_HEAD"]);

@@ -10,6 +10,7 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
+import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { normalizedResponseAnnotations } from "../../domain/response-annotation-source.mjs";
 import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
@@ -142,8 +143,10 @@ export function visibleTaskHistoryMessageCount(history) {
         : (role === "user" && Array.isArray(item?.attachments) ? item.attachments : []);
       return Boolean(text || attachments.length);
     });
+    const phaseGroups = Array.isArray(item?.activityGroups) ? item.activityGroups : [];
     const parentAgents = messages.filter((message) => (
       message?.role === "agent" && message?.kind !== "subagent"
+      && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId)
     ));
     const agentResponseVisible = item?.completed === true || item?.active !== true;
     const visibleAgent = agentResponseVisible
@@ -156,7 +159,8 @@ export function visibleTaskHistoryMessageCount(history) {
       || message === visibleAgent
     )).length;
     if (!messages.some((message) => message?.role === "user") && displayUserPrompt(item?.prompt)) count += 1;
-    if (!visibleAgent && agentResponseVisible && String(item?.answer ?? "").trim()) count += 1;
+    if (!visibleAgent && agentResponseVisible && (String(item?.answer ?? "").trim()
+      || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) count += 1;
     return total + count;
   }, 0);
 }
@@ -293,7 +297,7 @@ export function mergeDurableTaskHistory(hydratedHistory, durableHistory) {
         ? structuredClone(durable.activities)
         : current.activities,
       activityGroups: Array.isArray(durable?.activityGroups) && durable.activityGroups.length
-        ? structuredClone(durable.activityGroups)
+        ? retainPartialAnswerGroups(current.activityGroups, structuredClone(durable.activityGroups))
         : current.activityGroups,
     };
     merged.messages = mergeDurableMessages(
@@ -778,7 +782,23 @@ export function createDesktopTaskHistoryFactory({
         attachments: running.messageAttachments ?? [],
       });
     }
-    const savedCompletion = latestMessage(binding);
+    let savedCompletion = latestMessage(binding);
+    if (savedCompletion?.turnId && historyReader.supersededAnswer?.({
+      provider: binding.provider, threadId: binding.threadId, turnId: savedCompletion.turnId,
+      revision: savedCompletion.terminalRevision || 1,
+    })) savedCompletion = null;
+    let committedOpening = false;
+    const expected = params.knownFinal;
+    if (expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
+      && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
+      const terminal = historyReader.committedAnswer?.(expected);
+      if (terminal && terminal.terminalRevision >= expected.revision
+        && (!savedCompletion || terminal.turnId === savedCompletion.turnId
+          || Date.parse(terminal.updatedAt) >= Date.parse(savedCompletion.updatedAt))) {
+        savedCompletion = terminal;
+        committedOpening = true;
+      }
+    }
     const completed = savedCompletion?.threadId
       && String(savedCompletion.threadId) !== String(binding.threadId)
       ? null
@@ -818,7 +838,7 @@ export function createDesktopTaskHistoryFactory({
       binding.provider === "codex" && isEmptyTurnCompletionPlaceholder({
         answer: completed.text,
       })
-    ) && (matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
+    ) && (committedOpening || matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
       historyMerger.mergeCompleted(history, {
         turnId: completed.turnId,
         answer: completed.text,
@@ -826,7 +846,7 @@ export function createDesktopTaskHistoryFactory({
         status: completed.status,
         terminalRevision: completed.terminalRevision,
       }, {
-        matchSingleActive: !unrelatedActiveTurnVisible,
+        matchSingleActive: !committedOpening && !unrelatedActiveTurnVisible,
       });
     }
 

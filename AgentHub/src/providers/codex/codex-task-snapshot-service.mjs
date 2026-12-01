@@ -1,4 +1,4 @@
-import { preserveRunActivityAnnotationTargets } from "../../domain/run-activity.mjs";
+import { preserveRunActivityAnnotationTargets, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { codexAssistantResponseProjection, preferredResponseAnnotationTarget, responseAnnotationTargetAtIndex } from "../../domain/codex-response-annotation.mjs";
 import {
   codexExplicitFinalTurnAnswer,
@@ -157,19 +157,6 @@ export class CodexTaskSnapshotService {
     const d = this.#d;
     const responseObservationRevision = codexAgentMessageRevision(run);
     if (run.observer !== true && !String(run.turnId ?? "").trim()) return null;
-    if (d.readRecordingTurn) {
-      if (!String(run.turnId ?? "").trim()) return null;
-      const turn = await d.readRecordingTurn(run);
-      if (!turn) return null;
-      if (turn.id !== run.turnId) throw new Error("Recording snapshot changed the exact turn");
-      const snapshot = d.turnSnapshot(turn);
-      return {
-        ...snapshot, turnId: turn.id,
-        status: turn.status === "interrupted" ? "aborted" : turn.status,
-        activeTurnCount: snapshot.active ? 1 : 0,
-        executionOwner: d.hubOwner(),
-      };
-    }
     if (run.observer === true) {
       const rolloutPath = String(
         threadResult?.thread?.path
@@ -398,13 +385,14 @@ export class CodexTaskSnapshotService {
       run.turnId = snapshot.turnId;
       this.#d.reindexRun(run);
     }
+    const observationChanged = snapshot?.responseObservationRevision !== codexAgentMessageRevision(run);
     const observedItem = snapshot?.active && snapshot.responseItem?.id && run.turnId === snapshot.turnId
       ? snapshot.responseItem : null;
     if (observedItem) {
       const items = snapshot.responseItems?.length ? snapshot.responseItems : [observedItem];
       // Reject the whole held read before observing its ordered legacy items.
       // The synchronous batch itself advances the existing reducer revision.
-      if (snapshot.responseObservationRevision !== codexAgentMessageRevision(run)) {
+      if (observationChanged) {
         observeCodexAgentMessage(run, { turnId: snapshot.turnId, item: observedItem,
           expectedRevision: snapshot.responseObservationRevision });
       } else for (const item of items) {
@@ -431,7 +419,12 @@ export class CodexTaskSnapshotService {
     }
     if (Array.isArray(snapshot?.activityGroups) && snapshot.activityGroups.length) {
       const existingActivities = new Map((run.activities ?? []).map((activity) => [activity.id, activity]));
-      run.activityGroups = preserveRunActivityAnnotationTargets(run, snapshot.activityGroups, snapshot).map((group) => ({
+      const groups = preserveRunActivityAnnotationTargets(run, snapshot.activityGroups, snapshot);
+      const exactTurn = run.turnId === snapshot.turnId && (!snapshot.threadId || run.threadId === snapshot.threadId);
+      const currentGroups = exactTurn
+        ? retainPartialAnswerGroups(run.activityGroups, groups, { preferRetained: observationChanged })
+        : groups;
+      run.activityGroups = currentGroups.map((group) => ({
         ...group,
         activities: (group.activities ?? []).map((activity) => (
           existingActivities.has(activity.id)

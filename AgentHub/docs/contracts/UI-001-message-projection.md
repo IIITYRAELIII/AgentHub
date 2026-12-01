@@ -98,23 +98,20 @@ four-page recent working set, matching the existing four-column layout size;
 visible/open Workspace pages remain protected separately. This is disposable
 projection reuse, not another history store or a limit on available chats.
 Explicit column close removes its reuse eligibility. Older inactive windows
-are evicted with their scalar scroll/render state and invalidate late reads.
+are evicted with their render windows and invalidate late reads. One scalar reading position per catalog binding survives eviction for the life of the document.
 Durable history, outgoing commands, receipts and unresolved read ACKs are not
 evicted by that projection policy (ADR-HUB-414).
 
 A matching provider/Thread/Stream page renders before selection or history I/O.
 The ordinary selection mutation and known-version background history read keep
 their existing owners. A changed binding or exact historical navigation cannot
-reuse another page's authority. Loaded older pages and scroll position survive
-ordinary switching; queued bottom-pinning cannot override another page or newer
-user scroll intent. An unpinned retained page restores its first visible message
-and offset across inactive append/prepend, with its prior top position as the
-fallback if that message disappeared. The anchor contains only scalar identity
-and coordinates, has the same bounded lifetime as the page, and cannot cross a
-Workspace/Stream/provider/Thread replacement. Only a previously pinned reader
-follows the new bottom. Only the exact displayed final after paint can admit a read
-ACK, and only its durable confirmed receipt can clear the ready badge. Reusing
-an older page never acknowledges an unseen newer final.
+reuse another page's authority. A session remembers the visible message and its offset
+within each Workspace/Stream/provider/Thread. Ordinary entry restores that position.
+Without an available position, the oldest queued answer is the opening target, followed
+by the tail when the queue is empty. Explicit message addresses, including repeated
+journal arrows, take precedence. The first visible chat frame uses the resolved position.
+Queued layout work yields to navigation and user scroll intent. Only a previously
+pinned reader follows the new bottom. Opening or switching alone preserves the queue.
 
 The Server page exposes the private sync endpoint through its existing
 configuration save/cancel flow. Only HTTP(S) URLs without embedded credentials,
@@ -190,6 +187,11 @@ specified by PERF-001 and ADR-HUB-237-exact-trace-record-bounds, not permission
 to truncate or infer an annotation source.
 
 ## Invariants
+
+- Collapsed long Inter-Stream reports activate only complete Task links in the
+  existing bounded preview. Other text stays literal, including link-shaped
+  code and truncated tokens. The full body renders on disclosure, and message
+  copy uses the original full text.
 
 - Copying a selected ordered list inside one message preserves its visible
   ordinals in plain text, including a non-one start, selected item values,
@@ -521,11 +523,16 @@ receipts are independent and are not evicted with history (ADR-HUB-343).
 
 Known phased Codex rollout items retain their native item identity and phase
 through observation and active-history projection. Commentary remains in its
-trace group, while an explicit streaming final keeps its own answer body and
-citations, including when its text equals an earlier commentary item. The
-existing item reducer preserves a later streamed item during an older rollout
-observation. Unphased legacy recovery and exact terminal status/content retain
-their existing owners.
+trace group and is displayed without a phase heading. A native partial answer
+occupies an individually labelled block in the same ordered trace, with the
+following tool steps attached to that block. The explicit streaming final keeps
+its own answer body and citations even when text repeats across distinct native
+items. Partial answers survive interrupted history and remain addressable by
+their original item identity. Only turn-level evidence controls occupancy,
+read state, and the ready marker. The existing item reducer preserves a later
+streamed item during an older rollout observation. Unphased legacy recovery
+and exact terminal status/content retain their existing owners. See
+[ADR-HUB-535](../decisions/ADR-HUB-535-phased-codex-output.md).
 
 That read captures the reducer's process-local mutation revision before yielding.
 Native start, delta, completion, hydration and accepted observation advance it.
@@ -970,16 +977,17 @@ provider, Thread or request identity.
 
 ## Read protocol
 
-The snapshot exposes the latest final as
-`provider + threadId + turnId + revision`. After rendering that final, the client
-sends `mark-task-read` with the exact identity. The server compares it with the
-current latest final and advances the account cursor only on an exact match;
+The snapshot exposes the latest final and chronological ready answers by
+`provider + threadId + turnId + revision`. Choosing a queued answer opens its exact
+card and sends `mark-task-read` for that entry. A direct answer button shows the first line of its answer as plain text, falling back to `Ответ готов` when no title is available. Inter-Stream entries retain `Межпоточный ответ`. The ready index carries a bounded title prefix for each direct answer revision. Existing index entries acquire their titles in background recovery after Ready. An explicit click on the tail button («Вниз» or «Ход идёт») opens
+the tail and acknowledges the last queued answer observed at that click, including in an idle Thread. Scrolling alone preserves the cursor. The server compares
+the requested revision with the exact queue entry before advancing the account cursor;
 stale requests are rejected with the newer identity and retries are idempotent.
 The same canonical projection runs before snapshot versioning for both full
 snapshots and protocol 4 conversation deltas. Final revisions and read-cursor
 changes participate in collection hashes; unchanged snapshots reuse the existing
 revision cache without re-projecting conversations.
-Snapshot receipt alone is not display evidence: acknowledgement is emitted only
+For legacy snapshots without the ready-answer collection, acknowledgement is emitted only
 after `applyOpened` rendered a terminal card with the same exact identity and
 revision. Startup snapshot-before-history therefore cannot clear unread state.
 The existing opened-history evidence is rechecked after paint with the same
@@ -1034,8 +1042,7 @@ latest terminal revision still match exactly, the complete page ends at its
 reported total, and no canonical or focused window exists yet. Navigation and
 history-generation fences still apply. An existing page, explicit older-page
 intent, changed binding or newer final cannot be replaced through this path.
-Read acknowledgement still requires actual rendered final and after-paint
-eligibility; receipt of the page alone never clears unread state.
+Receiving a page preserves the queue. An explicit answer click verifies the rendered final before acknowledgement.
 
 ## Migration guards
 
@@ -1147,11 +1154,14 @@ substitution. The provider owner also refuses new Spark dispatch.
 The two eye controls beside the activity heading acknowledge the exact displayed
 ready identities on explicit user action. One selects finals of purely
 inter-Stream turns and the other selects all ready finals. Both use the existing
-account-scoped read cursor and exact-revision receipt. Automatic acknowledgement
-continues to require a rendered final. A newer revision retains its own marker.
+account-scoped read cursor and exact-revision receipt. Opening the current queue leaves it intact. A newer revision retains its own marker.
 
 Stream cards show running, compaction, unread final and outstanding question
 independently. The static and dynamic modes share their geometry. A verified
 inter-Stream root stays dotted only while every accepted user input in that turn
 has inter-Stream origin. Legacy finals without this evidence use the ordinary
 stroke. See ADR-HUB-420.
+
+An unread direct final takes priority over later inter-Stream-only finals in the
+same Thread. One retained final identity and the account cursor determine the
+stroke. The queue remains chronological across answer origins. Explicit clear-all targets the observed newest entry. See ADR-HUB-534.

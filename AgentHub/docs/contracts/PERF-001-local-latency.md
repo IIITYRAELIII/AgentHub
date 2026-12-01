@@ -1,5 +1,9 @@
 # PERF-001 — Local command latency
 
+Emergency restart reports retirement, launch and Ready under the same local
+operation ID. It starts the installed files without a Git or build phase.
+Branch launch reports its build separately, before replacing the active Hub.
+
 Deferred Codex admission reads the existing rollout activity evidence on a
 bounded path independent of history backfill and trace pages. A missing source
 can be rediscovered through the normal Thread read. An absent .jsonl can use
@@ -85,6 +89,14 @@ This is not a claim that any historical BITS/Edge holder has been identified.
 
 ## Bounded background storage work
 
+The explicit legacy rollback-loss owner operates only on the signed, finite
+snapshot list. It records content-free guard and native-plus-join durations on
+each existing maintenance original, including unknown outcomes. Hashing and
+SQLite integrity checks are real I/O; no fixed latency or production rollback
+claim follows from a fixture. A destructive native child is joined without
+abandonment. No periodic discovery, full-data copy or automatic migration is
+introduced by this addressed maintenance operation (ADR-HUB-421).
+
 Policy v1 admits at most three artifact units per pass and checks a cooperative
 20-second budget between units, with bounded metadata/head lists/file size and
 persisted discovery progress. It does not discard a completed eligible preview merely because admission's pass budget
@@ -148,6 +160,26 @@ retains failure and producer-join events. A diagnostic failure never replaces an
 effect error or changes authority. Nested durations are inclusive, not additive;
 reduced starts/proof counts alone do not establish a production wall-time gain.
 See ADR-HUB-385-native-capture-executor.
+
+An explicit completed selected technical clone may use one finite SAME-original
+series under the existing uninterrupted archive lease. Full immutable archive
+proof runs on entry. Task/original/publication/journal/source/borrower/root and
+lease authority remains fresh for every native batch, whose native limits and
+remaining-tree walk are unchanged. Positive native progress is durable before
+another call. Scope exit joins the producer and releases the archive lease.
+Its private resource scope requires a joined enclosing producer and shares that
+scope's source protocol proofs and failed binding fence. Default nested reuse is
+unchanged.
+This is no cache across admissions and supplies no production speedup or savings
+claim. See ADR-HUB-425-selected-technical-repository-retirement.
+
+The explicit completed-Task private Git artifact owner uses the same finite
+archive/native lifetime and fresh per-batch mutable custody checks. It reuses
+verified object identity in the existing pool rather than copying each pack or
+history independently. All distinct raw/index/working variants still require
+custody. Object deduplication and fixture timings alone establish neither net
+physical reclaim nor production wall-time gain. See
+ADR-HUB-425-task-git-artifact-retirement.
 
 Repeated journal projection may reuse a verified rendering only within the
 existing usage worker lifetime. Its bounded scalar receipt is not source
@@ -858,8 +890,7 @@ receipts are omitted from raw `runtime_state` JSON and overlaid from the ledger
 on read; non-ledger records remain in the snapshot. A failed writer revision
 rejects only its covered waiters and must not poison a later save.
 
-Periodic Test Contour journal comparison and full Mini App journal publication
-must remain separate from card-list reads. Board snapshots carry only card
+Full Mini App journal publication must remain separate from card-list reads. Board snapshots carry only card
 metadata/checklist state and per-Task detail revision counters, not work logs or
 Git details. The existing journal/binding write transactions maintain the derived
 Task-turn SQL projection once per addressed identity; one atomic migration covers
@@ -867,79 +898,7 @@ retained history. Opening a card performs one exact details read, fenced against
 another opening and newer revisions; closing releases the full history. See
 ADR-HUB-350-card-history-projection.
 
-Periodic Test Contour journal comparison and full Mini App journal publication
-use their existing ingestion/publication owners. Test Contour ingestion shares
-the existing usage worker and journal mutation lane; it adds no worker, timer,
-store or independent writer. Each read inspects at most 128 indexed metadata
-rows ordered by `(changed_revision, provider, thread_id, turn_id)`, hydrates at
-most 8 MiB of exact-row JSON and probes only eligible exact target identities.
-The original model/status/provisional/valid-JSON eligibility is classified by
-an exact primary-key SQLite lookup before the payload policy. Excluded rows
-advance the metadata cursor without JSON hydration or target lookup even when
-their payload exceeds 8 MiB; they cannot starve following eligible rows.
-SQLite may inspect that one addressed JSON to classify it, on the usage worker,
-not the Hub event loop; the policy bounds hydrated bytes, not arbitrary source
-JSON parsing cost. No complete-journal JSON predicate scan is introduced.
-The payload size check precedes JS materialization; an individual eligible
-record over 8 MiB fails visibly without advancing the checkpoint.
-It is neither truncated nor silently dropped. The owning data must be repaired
-or the explicit import policy revised before that page can continue.
-
-The durable checkpoint is one bounded (4 KiB) value in existing
-`journal_store_meta`, promoted with expected-value CAS only after successful
-canonical batch import and projection. A retry after imported rows but failed
-projection compares those exact target rows with the existing projection
-revision and repairs through the ordinary projection owner before ACK. Lost
-ACK is idempotent. No SQL transaction spans import, projection or worker RPC.
-Read/ACK worker spans and the import span retain the original cycle identity
-across retries and contain only counts, bytes, queue and elapsed measurements.
-After journal point-read initialization, a bounded comparison reads committed
-SQLite state without joining the mutation queue. Import and checkpoint writes
-still use the canonical mutation lane and their revision fences. Barrier
-telemetry distinguishes repository wait and predecessor occupancy, lock
-admission, preparation, release and resumption. A projection waiting behind
-another coalesced projection measures that interval separately.
-
-A window is `(acknowledgedRevision, snapshotUpperRevision]`, with a tuple cursor
-inside it; initial paging includes revision zero. Completion timestamps are
-eligibility/clone-boundary data, never cursor authority. Late timestamps,
-updates that become eligible, and rows moving beyond a page's fixed upper bound
-are observed in the next window. Existing target identities remain authoritative
-and are not overwritten by a richer source. Unchanged cycles read only metadata
-and perform zero record/target-row hydration and no checkpoint mutation.
-Source file identity, clone timestamp, target file identity/reset revision,
-model policy and observed revision rollback fence checkpoint reuse. Canonical
-target ledger replacement/deletion invalidates the checkpoint in the same
-transaction. Reclone/replacement restarts bounded paging, not a full payload
-scan. An active worker observing target-file replacement fails explicitly and requires
-the ordinary worker reopen; it cannot acknowledge via a stale open SQLite handle.
-The canonical source must have its existing `changed_revision` migration
-and index; a legacy schema fails explicitly, with no permanent full-scan fallback.
-Unversioned direct SQL edits are not a supported source mutation protocol.
-The 3-second initial and 10-second idle-after-completion cadence and both-PID
-guard remain; backlog pages yield via the same timer after at most one second.
-Stopping prevents subsequent import/ACK dispatch; an already authorized import
-cannot be recalled, and an unacknowledged page is recovered idempotently.
-
-Owning validation: `node --test tests/infrastructure/persistence/test-contour-journal-source.test.mjs
-tests/application/test-contour-journal-sync-service.test.mjs
-tests/runtime/test-contour-journal-import.test.mjs
-tests/runtime/work-log-usage-sync-worker.test.mjs` (one command).
-The isolated scale helper is `node --expose-gc
-tests/perf/test-contour-journal-import.bench.mjs <exact-base-reader.mjs>`;
-`AGENT_HUB_TEST_TEMP_ROOT` selects disposable storage. It generates only synthetic
-100/20,000-row journals, measures original reader versus existing worker, asserts
-empty-import parity, reports materialized rows/bytes, elapsed request and timer
-gap, main heap and process RSS deltas, and removes its fixtures in `finally`.
-RSS/heap deltas are not peak allocation or physical disk usage. Cold worker
-startup, host timer floor and queue wait must not be attributed to SQL execution.
-It accepts a reader module, not paths to live databases, and supplies no evidence
-of the installed runtime's historical freezes or UI delivery latency.
-
-Periodic comparison and full Mini App journal publication
-must not scan, materialize, stringify or compress the journal on the Hub event
-loop. Test Contour comparison runs in an isolated worker. Production journal
-publication reads one SQLite snapshot and performs JSON encoding plus gzip in an
+Full Mini App journal publication reads one SQLite snapshot and performs JSON encoding plus gzip in an
 isolated worker; compression favors bounded CPU over the smallest possible
 artifact. Under the existing publication command ID, separate attempt timing
 records preparation, HTTP delivery and retry scheduling. A bounded delivery
@@ -999,7 +958,9 @@ retry, total duration, depth and oldest pending age using a monotonic clock.
 The contention budget starts at dequeue. A drain fence is not a success receipt:
 the caller must observe its individual write result. These queues live in memory;
 accepted-message and terminal recovery continue to rely on their existing
-durable ledgers/outboxes. A bounded SQL retry does not establish durability by
+durable ledgers/outboxes. Derived task-title synchronization checks the journal
+revision on each committed batch and releases the writer between batches.
+Its existing trace reports transaction count, total and longest lock interval. A bounded SQL retry does not establish durability by
 itself and cannot justify replaying an unknown external effect.
 
 Unchanged journal HTTP/WebView reads resolve their ETag from content-free SQLite
@@ -1199,6 +1160,18 @@ at preview/admission, not rehashed before every deleted entry. A large copy may
 require multiple cooperative batches; observed pending excess is not a claim that
 five copies already remain. No production speed or disk saving is inferred from
 private fixture timings, and no periodic whole-disk scan is introduced.
+Consecutive verified backup entries of the same canonical child reuse one native
+PowerShell producer under the existing retention lease. Every entry still has
+its own persisted intent, fresh ancestry checks and final handle-bound delete.
+A fault keeps the original uncertain and cannot restart its producer in that
+scope.
+Backup original and installer evidence pages use their exact partial indexes in
+operation-ID order. Legacy read-only databases retain the same page query until
+the owning writable schema initialization creates the indexes. The background
+inventory reads the indexed pages in smaller batches and yields to the Node
+event loop between reads. It keeps the original page size on the legacy scan
+so it does not multiply scans before migration. Candidate eligibility and the
+artifact owner's deletion validation stay unchanged.
 
 
 The existing directory-security owner may avoid a repeated icacls invocation
@@ -1222,6 +1195,70 @@ identities without hydrating retained Git/WIP/dependency/payload trees, opening
 SQLite or acquiring writer reservations on the live runtime. The existing
 original-ID `package-backup-preflight` restart span measures that work. It is not
 queue wait or proof of snapshot completion; actual backup and ready remain distinct.
+## Worker memory observations
+
+The composition root forwards its existing commandTraceService to the client
+runtime. Journal preparation's existing started/terminal pair therefore reaches
+the same bounded best-effort worker/SQLite sink, under the original publication
+command and operation span with instance/release identity. Diagnostic failure or
+backpressure cannot change preparation, upload or retry results. Existing gzip
+encoding counts the actual buffers already produced: encodedInputBytes,
+encodingBufferCount and maxEncodingBufferBytes are fixed numeric terminal
+measurements, not another serialization, retained payload or process-memory
+bound. Failed preparation leaves unavailable input volume unknown. Missing older
+spans do not prove no operation and cannot be retrospectively reconstructed.
+
+Journal publication retains its canonical JSON serialization and complete gzip
+payload, but feeds UTF8 encoding blocks into gzip with stream backpressure rather
+than allocating another full uncompressed UTF8 Buffer. Block boundaries preserve
+surrogate pairs. This is an internal encoding granularity, not a history/content
+limit. Compression level, exact compressed bytes and sync ID, chunk protocol,
+read-snapshot generation, worker ownership and failure-before-publication remain
+unchanged. Full JSON strings, SQLite materialization and compressed output still
+consume memory; eliminating this copy is not an exclusive process-RSS bound or a
+claim that all retained-memory causes have been fixed.
+
+Usage-sync snapshot export removes message bodies, prompts, diffs and auxiliary
+file/tool lists from its SQLite record projection before materializing journal
+rows in JavaScript. These fields are not inputs to the canonical usage-fact
+projector. Full journal reads and stored records retain their original content;
+all usage fields, cursor selection, ordering and legacy handling are unchanged.
+This avoids copying unused content, not a new history limit or cache policy.
+
+The existing usage snapshot result and original worker-request trace report
+selectedJournalRecords and materializedRecordJsonBytes from the already returned
+SQLite JSON strings, before parsing. Invalid selected JSON still contributes to
+input volume; these counts are not output fact count or retained heap. A non-text
+legacy value leaves byte volume unknown. journalSelectionMode is numeric:0 full
+(including revision0),1 positive revision cursor,2 legacy observed-time cursor,
+3 no journal table. The existing revision-backed query takes precedence over
+the legacy timestamp argument. No raw cursor/identity/content is logged, no
+additional query/export/stringification is performed, and metrics do not change
+selection, fact normalization, original errors or operation identity. Existing
+health exposes only the latest bounded snapshot scalars through the same owner.
+
+The existing health sampler may read getHeapStatistics from already-owned Node
+workers, without spawning/refing/stopping them or posting business requests.
+Seven fixed owner classes retain weak references to at most 16 diagnostic
+records each; additional active workers remain explicitly unobserved. This is
+an observation bound, not worker admission or a limit on history/work. Exit
+removes the exact observation. Samples carry numeric thread/generation and
+request/completion times; missing/failed values are unknown, not zero. At most
+one observation per tracked worker is pending, with no added timer or wait on
+the business path. Automatic ticks join only observations started by that
+tick; an already pending observation retains no additional completion chain.
+Other workers can still be observed while one request stays pending. An
+explicit awaited sample may join existing pending observations. Native
+sampling failure cannot change an owner's result.
+
+Existing runtime-health trace frames retain the original metric selection and
+cap; separate small frames persist each worker owner's numeric summary through
+the same trace. Heap/physical/external values belong to worker isolates, may be
+stale and overlap native allocator accounting; they are not per-worker RSS.
+Summed latest samples are not a simultaneous exclusive decomposition of process
+RSS. Payload, paths, arbitrary names, stacks and provider data are not sampled.
+These observations do not authorize GC, heap dumps, inspector operations, cache
+clearing, retries, provider calls, restarts or a claim that a memory cause is fixed.
 
 ## Worker memory observations
 
@@ -1305,15 +1342,14 @@ measures these producer effects, not reclaimed production GB or provider latency
 Existing repository/pool and exact dependency-key locks serialize only their own
 resources; an unknown process tree retains its original lifetime fence.
 
-For a fresh durable Test or Await consumer without a reusable exact pack, the
-existing owner sends the imported object closure to one native
-`git pack-objects` call. The `native:object-consumer-pack` span measures it.
-An Await consumer can copy an existing owned pack and index from a completed
-intake or an exact subset of the selected Git results. A newly required
-closure delta is packed separately. The `native:object-consumer-copy` span
-covers this path. Consumers keep independent files and connectivity checks.
-The import queries selected objects, and validates its existing receipt and
-publishes refs through its original owner. See ADR-HUB-568 and ADR-HUB-574.
+Fresh durable Test and Await consumers link the immutable pool files that
+cover exactly the selected object set. Preparation reads pack indexes and file
+identities without packing or copying the full closure to each consumer. A
+legacy or repacked mixed pool materializes only the still-uncovered selection
+once in the pool. The native object inventory, aliases and pool projection
+spans measure these separate costs. Each consumer retains its own Git metadata
+and connectivity checks. Existing receipts continue to identify their original
+consumer. See ADR-HUB-581.
 
 ## Cold history selection dependency
 
@@ -1385,3 +1421,21 @@ An empty local page and explicit repairs
 retain the provider-first path. The provider work keeps the initiating history
 trace ID and its duration is reported separately from the local response.
 See ADR-HUB-517, ADR-HUB-536 and ADR-HUB-583-latest-history-delivery.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.

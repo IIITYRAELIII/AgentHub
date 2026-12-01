@@ -242,7 +242,6 @@ class WorkLogViewProvider {
       );
       this.unsubscribeRuntime = this.bridge.subscribeRuntime(
         () => this.refreshPanelShellIfReleaseChanged({
-          force: EXTENSION_PROFILE.name === "test-contour",
         }),
       );
     }
@@ -277,7 +276,6 @@ class WorkLogViewProvider {
       const shell = await sharedWebviewHtml(panel.webview, {
         runtimeUri,
         extensionUri: this.context.extensionUri,
-        testContour: EXTENSION_PROFILE.name === "test-contour",
         localWebAddress: ipv6 ? frame?.address : runtimeAddress,
       });
       if (signal.aborted) return;

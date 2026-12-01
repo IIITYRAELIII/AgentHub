@@ -58,6 +58,10 @@ async function openWebApp(page) {
       await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
       return;
     }
+    if (requestUrl.pathname === "/health") {
+      await route.fulfill({ status: 200, json: { ready: true } });
+      return;
+    }
     if (requestUrl.pathname === "/work-log.css") {
       await route.fulfill({
         status: 200,
