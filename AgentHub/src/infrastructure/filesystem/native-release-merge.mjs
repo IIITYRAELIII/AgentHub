@@ -1222,13 +1222,40 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
     }
     await git(["merge-base", "--is-ancestor", prefix.head, head]);
   })() };
-  const provenAncestors = new Set();
+  // Only this retained proof may reuse immutable Git answers. Promotion and
+  // other invocations read their own authority and use the original Git owner.
+  const ancestry = new Map();
+  const immutableReads = new Map();
+  let retainedBytes = 0;
+  const exactOid = value => /^[a-f0-9]{40}$/u.test(value);
   const proofGit = async (args, options) => {
-    if (args[0] !== "merge-base" || args[1] !== "--is-ancestor") return git(args, options);
-    const key = args.slice(2).join(":");
-    if (provenAncestors.has(key)) return "";
+    const [command, kind, object, descendant] = args;
+    if (command === "merge-base" && kind === "--is-ancestor" && args.length === 4
+        && exactOid(object) && exactOid(descendant) && options === undefined) {
+      const key = object + ":" + descendant;
+      if (!ancestry.has(key)) {
+        // An ancestor is the unique best common base. Unlike a thrown
+        // --is-ancestor failure, this distinguishes a negative proof from I/O.
+        const bases = String(await git(["merge-base", "--all", object, descendant], { acceptableExitCodes: [1] }));
+        if (bases && !bases.split(/\r?\n/u).every(exactOid)) {
+          throw failure("Retained ancestry proof is malformed");
+        }
+        ancestry.set(key, bases === object);
+      }
+      if (ancestry.get(key)) return "";
+      throw failure("Retained Git object is not an ancestor");
+    }
+
+    const objectRead = args.length === 3 && exactOid(object)
+      && (command === "cat-file" && kind === "blob" || command === "ls-tree" && kind === "-z");
+    if (!objectRead || options?.rawOutput !== true || Object.keys(options).length !== 1) return git(args, options);
+    const key = command + ":" + object;
+    if (immutableReads.has(key)) return Buffer.from(immutableReads.get(key));
     const result = await git(args, options);
-    provenAncestors.add(key);
+    if (Buffer.isBuffer(result) && retainedBytes + result.length <= 8 * 1024 * 1024) {
+      immutableReads.set(key, Buffer.from(result));
+      retainedBytes += result.length;
+    }
     return result;
   };
   const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks, retainedContentBase: contentBase };
