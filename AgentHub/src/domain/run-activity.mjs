@@ -310,8 +310,15 @@ export function codexItemActivity(item, completed) {
   return null;
 }
 
+function sameExchangePredecessor(left, right) {
+  for (const key of ["clientUserMessageId", "sourceOccurrenceId", "itemId"]) {
+    if (left[key] && right[key]) return left[key] === right[key];
+  }
+  return false;
+}
+
 /** Comparable native start positions refine the retained sequence. Legacy records keep their slots. */
-export function turnActivitySeries({ activities, activityGroups }) {
+export function turnActivitySeries({ activities, activityGroups, userMessages, messages }) {
   const groups = Array.isArray(activityGroups) ? activityGroups : [];
   const grouped = groups.some(group => group.activities?.length);
   const timeline = [];
@@ -342,7 +349,9 @@ export function turnActivitySeries({ activities, activityGroups }) {
   }
   let pending = [];
   let anchor = null;
-  let anchorKey = "";
+  const users = Array.isArray(userMessages) ? userMessages : Array.isArray(messages) ? messages : [];
+  let precedingUser = normalizedResponseAnnotationTarget(users.find(user =>
+    user?.role === "user" && user.providerAccepted !== false));
   const firstCallOccurrences = new Map();
   function flush() {
     if (!pending.length) return;
@@ -357,19 +366,23 @@ export function turnActivitySeries({ activities, activityGroups }) {
     timeline.push({ seriesId, count: pending.length, ...(anchor ? { exchangeAfterUser: anchor } : {}) });
     series.set(seriesId, pending.map(event => event.activity));
     pending = [];
+    anchor = null;
   }
   for (const event of events) {
     if (!event.activity) {
+      if (event.groupIndex == null) continue;
       flush();
       timeline.push({ groupIndex: event.groupIndex });
+      precedingUser = normalizedResponseAnnotationTarget(groups[event.groupIndex].exchangeAfterUser) ?? precedingUser;
       continue;
     }
-    const nextAnchor = event.activity.exchangeAfterUser
-      ? normalizedResponseAnnotationTarget(event.activity.exchangeAfterUser) : null;
-    const nextKey = nextAnchor ? JSON.stringify(nextAnchor) : "";
-    if (pending.length && nextKey !== anchorKey) flush();
-    anchor = nextAnchor;
-    anchorKey = nextKey;
+    const nextAnchor = normalizedResponseAnnotationTarget(event.activity.exchangeAfterUser);
+    if (nextAnchor) {
+      // The rollout and live events can use different aliases for the same user message.
+      if (pending.length && precedingUser && !sameExchangePredecessor(precedingUser, nextAnchor)) flush();
+      anchor ??= nextAnchor;
+      precedingUser = nextAnchor;
+    }
     pending.push(event);
   }
   flush();
@@ -377,9 +390,10 @@ export function turnActivitySeries({ activities, activityGroups }) {
 }
 
 /** Details stay on the run/turn. Chat projections carry descriptors, never action bodies. */
-export function turnActivityPreview({ activities, activityGroups } = {}) {
+export function turnActivityPreview(turn = {}) {
+  const { activities, activityGroups } = turn;
   const activityCount = Array.isArray(activities) ? activities.length : 0;
-  const { timeline, series } = turnActivitySeries({ activities, activityGroups });
+  const { timeline, series } = turnActivitySeries(turn);
   return {
     ...(activityCount ? { activityCount } : {}),
     ...(series.size ? { activityTimeline: timeline } : {}),

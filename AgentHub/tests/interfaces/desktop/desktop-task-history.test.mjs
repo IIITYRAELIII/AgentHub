@@ -2242,8 +2242,9 @@ test("a published live series address survives append while continuation remains
   const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-addressed" };
   state.entries = [{ ...state.entries[0], streamId: identity.streamId }];
   const action = index => ({ id: `call-${index}`, type: "tool", label: `Call ${index}` });
-  const first = action(1);
-  const second = action(2);
+  const first = { ...action(1), exchangeAfterUser: { clientUserMessageId: "client-live",
+    itemId: "saved-root", sourceOccurrenceId: "retained-root" } };
+  const second = { ...action(2), exchangeAfterUser: { clientUserMessageId: "client-live", itemId: "native-root" } };
   const following = action(3);
   const group = { id: "first", reasoning: "First thought", activities: [first] };
   Object.assign(state.run, { ...identity, status: "running",

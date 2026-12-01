@@ -28,6 +28,36 @@ test("activity previews partition chronological calls across reasoning and retai
   assert.doesNotMatch(JSON.stringify(turnActivityPreview({ activityGroups })), /private tool output/u);
 });
 
+test("aliases and absent predecessors do not split consecutive tool calls", () => {
+  const root = { role: "user", clientUserMessageId: "root-client", itemId: "native-root" };
+  const saved = { clientUserMessageId: root.clientUserMessageId, itemId: "saved-root",
+    sourceOccurrenceId: "rollout-root" };
+  const live = { clientUserMessageId: root.clientUserMessageId, itemId: root.itemId };
+  const calls = [...Array.from({ length: 3 }, (_, i) => ({ id: `saved-${i}`, exchangeAfterUser: saved })),
+    { id: "live", exchangeAfterUser: live }, { id: "unbound" }];
+  const turn = { messages: [root], activityGroups: [{ id: "thought", reasoning: "Reasoning", activities: calls.slice(0, 3) }] };
+  const initial = turnActivitySeries(turn).timeline[1].seriesId;
+  turn.activityGroups[0].activities = calls.slice(0, 4);
+  assert.deepEqual(turnActivitySeries(turn).timeline.map(value => value.groupIndex ?? value.count), [0, 4]);
+  turn.activityGroups[0].activities = calls;
+  const { timeline, series } = turnActivitySeries(turn);
+  assert.deepEqual(timeline.map(value => value.groupIndex ?? value.count), [0, 5]);
+  assert.equal(timeline[1].seriesId, initial);
+  assert.deepEqual(series.get(initial), calls);
+});
+
+test("a real follow-up still separates adjacent calls when a predecessor is missing", () => {
+  const root = { role: "user", clientUserMessageId: "root", itemId: "root-item" };
+  const steer = { role: "user", clientUserMessageId: "steer", itemId: "steer-item" };
+  const calls = [{ id: "before" }, { id: "after", exchangeAfterUser: steer }, { id: "after-unbound" }];
+  const turn = { userMessages: [root, steer], activityGroups: [{ id: "tools", activities: calls }] };
+  const { timeline, series } = turnActivitySeries(turn);
+  assert.deepEqual(timeline.map(value => value.count), [1, 2]);
+  assert.equal(timeline[1].exchangeAfterUser.clientUserMessageId, "steer");
+  assert.deepEqual(series.get(timeline[0].seriesId), calls.slice(0, 1));
+  assert.deepEqual(series.get(timeline[1].seriesId), calls.slice(1));
+});
+
 test("Codex live activities stay under the current commentary block", () => {
   const run = { id: "run-1", provider: "codex", turnId: "turn-1", activities: [] };
   upsertRunReasoningBlock(run, { id: "comment-1", text: "Проверяю." });
