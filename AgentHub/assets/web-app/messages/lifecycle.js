@@ -973,7 +973,8 @@ function mergeLiveUserMessages(messages, {
   attachments = [],
 } = {}) {
   const values = Array.isArray(messages) ? messages.slice() : [];
-  const live = Array.isArray(userMessages) && userMessages.length
+  const hasLiveItems = Array.isArray(userMessages) && userMessages.length > 0;
+  const live = hasLiveItems
     ? userMessages
     : String(prompt ?? "").trim()
       ? [{
@@ -1046,13 +1047,22 @@ function mergeLiveUserMessages(messages, {
       (clientKey && clientIdentityKey(existing) === clientKey)
       || (itemKey && identityKey(existing) === itemKey)
     ));
-    const fallbackDuplicateIndex = duplicateIndex < 0
-      && role === "user"
-      && turnUserSlot === "root"
-      && !candidate.origin
-      && sameTurnUsers.length > 0
-      ? values.indexOf(sameTurnUsers[0])
-      : duplicateIndex;
+    let fallbackDuplicateIndex = duplicateIndex;
+    if (duplicateIndex < 0 && role === "user" && turnUserSlot === "root") {
+      if (!candidate.origin && sameTurnUsers.length > 0) {
+        fallbackDuplicateIndex = values.indexOf(sameTurnUsers[0]);
+      } else if (!hasLiveItems && originRequestId && resolvedClientUserMessageId === "mcp:" + originRequestId) {
+        // Only a canonical root with an explicit slot can identify an unaliased provider item.
+        const roots = sameTurnUsers.filter((existing) => existing.projectionAuthority === "canonical"
+          && existing.turnUserSlot === "root" && !existing.turnUserSlotInferred);
+        const root = roots[0];
+        if (roots.length === 1 && String(root.itemId ?? "").trim()
+          && submissionIdentityKeys(root).every((key) => key === "submission:" + resolvedClientUserMessageId)
+          && (!root.origin || String(root.origin.requestId ?? "").trim() === originRequestId)) {
+          fallbackDuplicateIndex = values.indexOf(root);
+        }
+      }
+    }
     if (fallbackDuplicateIndex < 0) {
       values.push(candidate);
       continue;
@@ -1670,10 +1680,14 @@ function historicalMessagesForDisplay(item) {
   let userIndex = 0;
   return visible.map((message) => {
     if (message?.role !== "user") return message;
-    const turnUserSlot = String(message?.turnUserSlot ?? "").trim()
-      || (userIndex === 0 ? "root" : "steer");
+    const explicitSlot = String(message?.turnUserSlot ?? "").trim();
+    const turnUserSlot = explicitSlot || (userIndex === 0 ? "root" : "steer");
     userIndex += 1;
-    return { ...message, turnUserSlot };
+    return {
+      ...message,
+      turnUserSlot,
+      ...(!explicitSlot && turnUserSlot === "root" ? { turnUserSlotInferred: true } : {}),
+    };
   });
 }
 
@@ -1860,8 +1874,10 @@ function createHistoryMessageProjection({
       semanticSlot: String(message.semanticSlot ?? ""),
       pinEligible: message.pinEligible === true,
       clientUserMessageId: String(message.clientUserMessageId ?? ""),
+      ...(message.submissionId ? { submissionId: String(message.submissionId) } : {}),
       sourceOccurrenceId: String(message.sourceOccurrenceId ?? ""),
       turnUserSlot: String(message.turnUserSlot ?? ""),
+      ...(message.turnUserSlotInferred ? { turnUserSlotInferred: true } : {}),
       role: message.role,
       operationKind: String(item.operationKind ?? "user-turn"),
       ...(item.operationKindMigrationGuard

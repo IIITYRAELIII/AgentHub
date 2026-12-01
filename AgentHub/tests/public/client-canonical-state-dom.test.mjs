@@ -456,3 +456,34 @@ test("compact Inter-Stream attribution survives prompt fallback and origin-only 
 
   }, initial, { fixtureHistory: history, followSelection: true });
 });
+
+test("live inter-Stream prompt binds to the canonical native root without absorbing an identical steer", { timeout: 30_000 }, async () => {
+  const author = "Agent HUB - Source (Sol)";
+  const prompt = "Review report.\n\nThe full body belongs behind the disclosure.";
+  const turnId = "overlap-turn";
+  const initial = snapshot();
+  initial.tasks[0] = { ...initial.tasks[0], running: true, run: {
+    turnId, clientUserMessageId: "mcp:" + origin.requestId, operationKind: "user-turn", projectionState: "active",
+    stage: "working", prompt, promptAuthor: author, promptOrigin: { ...origin, kind: "interstream" },
+  } };
+  const history = {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    start: 0, end: 1, total: 1, messageTotal: 2, version: "native-overlap",
+    items: [{ id: turnId, active: true, prompt, messages: [
+      { role: "user", itemId: "native-root", turnUserSlot: "root", text: prompt },
+      { role: "user", itemId: "native-steer", turnUserSlot: "steer", clientUserMessageId: "ordinary-steer", text: prompt },
+    ] }],
+  };
+  await fixture(async page => {
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    const turn = page.locator('article[data-role="user"][data-turn-id="overlap-turn"]');
+    const root = turn.filter({ has: page.getByText("Служебное · " + author, { exact: true }) });
+    const steer = page.locator('article[data-role="user"][data-turn-id="overlap-turn"][data-item-id="native-steer"]');
+    await steer.waitFor({ timeout: 5_000 });
+    assert.equal(await turn.count(), 2);
+    assert.equal(await root.getAttribute("data-item-id"), "native-root");
+    assert.equal(await root.locator("[data-message-disclosure]").getAttribute("aria-expanded"), "false");
+    assert.equal(await steer.locator(".msg-author").textContent(), "Вы");
+    assert.equal(await steer.locator("[data-message-disclosure]").count(), 0);
+  }, initial, { fixtureHistory: history, followSelection: true });
+});
