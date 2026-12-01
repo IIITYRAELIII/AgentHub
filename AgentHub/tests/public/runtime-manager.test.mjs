@@ -49,6 +49,11 @@ test("rollback leaves the pointer unchanged while an older runtime cannot read t
 });
 
 test("terminal rollback stays guarded through failed Ready, restore, and writer reactivation", async t => {
+  await t.test("stdio local window", t => checkTerminalRollback(t, "src/composition/local-window-control-stdio.mjs"));
+  await t.test("web local window", t => checkTerminalRollback(t, "src/composition/local-window-web/panel-server.mjs"));
+});
+
+async function checkTerminalRollback(t, localWindowEntry) {
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-failed-ready-"));
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
   const dataDir = path.join(runtimeRoot, "configured-data");
@@ -62,7 +67,7 @@ test("terminal rollback stays guarded through failed Ready, restore, and writer 
     await writeFile(path.join(releaseRoot, "package.json"), '{"name":"agent-hub","version":"2.1.32"}');
     const sources = ["codex-stop-hook-launcher.mjs", "AgentHub.RuntimeHost.exe",
       "AgentHub.RuntimeHost.source.sha256", "AgentHub.RuntimeHost.exe.sha256", "runtime-launch.sh"];
-    if (releaseId === "new") sources.push(supportModule);
+    if (releaseId === "new") sources.push(supportModule, localWindowEntry);
     const files = [];
     for (const relative of sources) {
       const target = path.join(releaseRoot, relative);
@@ -118,12 +123,15 @@ test("terminal rollback stays guarded through failed Ready, restore, and writer 
   assert.equal(rolledBack.previous, null);
   assert.equal(rolledBack.guardedPrevious, "new");
   assert.equal(rolledBack.runtimeRetention.previous.releaseId, "new");
+  assert.equal(rolledBack.localWindowRelease, pointer.localWindowRelease);
   assert.equal((await installPreparedRuntime({ runtimeRoot, releaseId: "old" })).reused, true);
 
   assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "new", previous: "old" });
   const reactivated = await readFile(pointerFile, "utf8");
-  assert.equal(JSON.parse(reactivated).previous, null);
-  assert.equal(JSON.parse(reactivated).guardedPrevious, "old");
+  const reactivatedPointer = JSON.parse(reactivated);
+  assert.equal(reactivatedPointer.previous, null);
+  assert.equal(reactivatedPointer.guardedPrevious, "old");
+  assert.equal(reactivatedPointer.localWindowRelease, pointer.localWindowRelease);
   await store.commit({ ...identity, status: "completed", finalAnswer: "correction",
     payload: { ...payload, history: { ...payload.history, sample: "second revision" } } });
   const pending = await store.pendingProjections();
@@ -131,7 +139,7 @@ test("terminal rollback stays guarded through failed Ready, restore, and writer 
   assert.equal(pending[0].payload.history.sample, "second revision");
   await assert.rejects(rollbackRuntime({ runtimeRoot }), /Restore the terminal outbox payloads/u);
   assert.equal(await readFile(pointerFile, "utf8"), reactivated);
-});
+}
 
 async function copyFixtureModuleClosure(sourceRoot, selected) {
   const copied = new Set();
