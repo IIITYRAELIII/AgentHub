@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { providerApplicationFixture } from "../helpers/provider-application.fixture.mjs";
 
 import { resumePostTurnWork } from "../../src/composition/provider-application-composition.mjs";
+import { TaskRunRegistry } from "../../src/domain/task-runs.mjs";
 
 test("provider application shares current registries across MCP, completion, snapshots and catalog", async (t) => {
   const f = await providerApplicationFixture(t);
@@ -52,4 +54,49 @@ test("completed turn wakes deferred inputs when restart is not pending", () => {
     scheduleDeferredRestartIfReady: () => events.push("restart"),
   }), "deferred-inputs");
   assert.deepEqual(events, ["wake"]);
+});
+
+test("queued Codex subscription release observes active Thread runs without rebinding them", async (t) => {
+  const cases = [
+    { name: "one active run in a different Stream", threads: ["thread-exact"], canRelease: false },
+    { name: "two active runs in different Streams", threads: ["thread-exact", "thread-exact"], canRelease: false },
+    { name: "another active Thread", threads: ["thread-other"], canRelease: true },
+  ];
+  for (const { name, threads, canRelease } of cases) {
+    await t.test(name, async (t) => {
+      const taskRuns = new TaskRunRegistry();
+      const requests = [];
+      const transport = { running: true, generation: 1 };
+      const f = await providerApplicationFixture(t, {
+        taskRuns,
+        api: { wakeDeferredInputs() {}, sendRpc: (method, params, options) => {
+          requests.push({ method, params, options });
+          return Promise.resolve({ status: "skipped" });
+        } },
+        late: {
+          codexTransport: () => transport,
+          runCoordinator: () => ({ hasPendingAdmission: () => false }),
+        },
+      });
+      await f.inputs.createRunCompletionComposition.afterCompletion({
+        id: "retired-run", provider: "codex", executionOwner: "hub", streamId: "retired-stream",
+        threadId: "thread-exact", turnId: "completed-turn", providerTerminalStatus: "completed",
+      });
+      await setImmediate();
+      assert.equal(requests.length, 1);
+      const [{ method, params, options }] = requests;
+      assert.equal(method, "thread/unsubscribe");
+      assert.deepEqual(params, { threadId: "thread-exact" });
+
+      const streamIds = threads.map((_, index) => "current-stream-" + index);
+      for (const [index, threadId] of threads.entries()) {
+        taskRuns.add({ id: "active-run-" + index, provider: "codex", threadId,
+          streamId: streamIds[index], status: "running" });
+      }
+      const revision = taskRuns.revision;
+      assert.equal(options.canUnsubscribe(), canRelease);
+      assert.deepEqual(taskRuns.values().map((run) => run.streamId), streamIds);
+      assert.equal(taskRuns.revision, revision);
+    });
+  }
 });
