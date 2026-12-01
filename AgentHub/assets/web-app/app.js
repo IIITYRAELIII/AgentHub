@@ -8941,9 +8941,14 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const visibleGroups = visibleTurnTraceGroups(live.activityGroups);
   const groups = history ? [] : visibleGroups.map((group) => traceCitationPresentation(group, live));
   const stageDetail = node.querySelector("[data-live-stage-detail]");
-  const standaloneStageDetail = standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
-  stageDetail.textContent = standaloneStageDetail;
-  stageDetail.hidden = !standaloneStageDetail;
+  const activeActivity = history?.items.findLast(({ activity }) =>
+    activity?.status === "running" || activity?.status === "waiting")?.activity;
+  const currentAction = history
+    ? liveStage.detail || [activeActivity?.label, String(activeActivity?.detail ?? "").split(/\r?\n/u, 1)[0]]
+      .filter(Boolean).join(" · ")
+    : standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
+  stageDetail.textContent = currentAction;
+  stageDetail.hidden = !currentAction;
   const reasoning = node.querySelector("[data-live-reasoning]");
   const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
   const fileContext = currentFileLinkContext(task);
@@ -8979,13 +8984,13 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   });
   reasoning.hidden = !standaloneReasoning;
   const liveTrace = node.querySelector("[data-live-trace]");
-  const historyItems = history?.items.map(item => item.group
+  const historyItems = history?.items.filter(item => !item.activity).map(item => item.group
     ? { group: traceCitationPresentation(item.group, liveMessage) } : item);
   liveCardRenderController.reconcile(node, "trace",
     history ? [state.selectedId, turnExchangeKey(live), historyItems, history.groups[0]?.omittedGroupsBefore,
       history.groups.some(group => group.omittedActivities)] : renderParts.trace, () => {
     if (history) {
-      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage);
+      const entries = historyItems.length ? turnHistoryEntries({ ...history, items: historyItems }, liveMessage) : [];
       liveTrace.replaceChildren(...(entries.length
         ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []));
       return;

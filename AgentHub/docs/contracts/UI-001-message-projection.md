@@ -525,9 +525,10 @@ Known phased Codex rollout items retain their native item identity and phase
 through observation and active-history projection. The root prompt stays in
 the conversation above a single themed turn card on desktop and mobile. The
 card is visible as soon as the stage is visible. During the turn, user
-follow-ups, visible reasoning and commentary, intermediate answers and tool
-steps appear once in the card's visible timeline. At terminal delivery the
-same timeline is collapsed under "Выполненные действия" and can be reopened
+follow-ups, visible reasoning and commentary, and intermediate answers appear
+once in the card's visible timeline. A known current action appears as one
+line at the bottom of the card. At terminal delivery the full timeline,
+including tool steps, is collapsed under "Выполненные действия" and can be reopened
 in retained history. The final body stays below the timeline and remains
 visible when it is closed. Exact provider item identities and observed
 preceding user items establish interleaving. Retained entries without that

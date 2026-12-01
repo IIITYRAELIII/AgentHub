@@ -918,6 +918,13 @@ html[data-view="chat"][data-surface][data-theme] {
   margin-left: 0;
 }
 
+.msg-current-action {
+  margin-block-start: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .msg-delivery.is-failed {
   color: var(--dialog-danger);
 }
