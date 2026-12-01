@@ -255,14 +255,14 @@ from that cache. A rewrite or cache reconstruction starts a new token. These
 small scalar fields participate in the same budget and require no extra read.
 
 Explicit “All stages” reads use the existing history owner and rollout worker,
-  without provider calls, history writes or automatic polling. They stream a fixed
-  source prefix in 64 KiB parser chunks and retain at most 4 MiB for a raw record
+  without provider calls, history writes or automatic polling. They stream a pinned
+  source interval in 64 KiB parser chunks and retain at most 4 MiB for a raw record
   or its internal projected JSON representation. Raw records over 4 MiB are admitted only
 when complete structural and escape validation positively identifies a top-level
 `compacted` record or `response_item` with `payload.type=message` and
 `payload.role=user`. Their large string values may be omitted only from that
 bounded internal representation; it supplies no trace content, lifecycle state
-or source identity. The original bytes still enter the full raw-prefix hash.
+or source identity. The original bytes still enter the hash of the pinned interval.
 Oversized agent, lifecycle, unknown or unclassifiable records remain errors;
 invalid JSON, invalid escapes, incomplete records and a projected representation
 over 4 MiB also fail closed. This scoped exception does not raise the record
@@ -270,12 +270,19 @@ budget for agent evidence or change automatic preview reads
   (ADR-HUB-237-exact-trace-record-bounds). An exact-group read may reuse a
   bounded worker-local projection of a newline-terminated prefix only after
   rehashing the same bytes from the opened file. Any appended bytes in the
-  requested snapshot still pass through the parser. The response carries the
+  requested snapshot still pass through the parser. Legacy requests carry the
   complete prefix hash and the same group and ambiguity checks (ADR-HUB-546).
   If a turn exceeds the shared projection budget, the worker can retain the
   exact requested group for reuse on the same group only. Reuse still requires
   rehashing the bytes and rejects a duplicate in any newly scanned suffix.
   Filesystem reads are batched independently of the bounded parser chunks.
+
+  Clients requesting the versioned turn-range proof seek the native start with
+  the shared reverse reader and revalidate the boundary on the same open file.
+  The hash covers the bytes beginning at that complete lifecycle record through
+  the pinned source length, bound to file identity, session generation and turn.
+  Frozen pages verify the same interval. A legacy prefix hash or lack of a usable
+  native boundary uses the existing prefix verification (ADR-HUB-603).
   Creating a quote renders the complete selection on the first click while
   this exact read runs. The original client trace ID links provisional
   quote paint, source read, verified draft binding and confirmed paint.

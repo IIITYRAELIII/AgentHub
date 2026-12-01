@@ -19,7 +19,7 @@ function controller(overrides = {}) {
 }
 
 test("explicit Codex trace details read the retained source without provider discovery or history writes", async () => {
-  const request = { turnId: "turn-exact", offset: 0 };
+  const request = { turnId: "turn-exact", offset: 0, expectedSessionId: "untrusted-thread" };
   let reads = 0;
   const view = controller({
     findCodexRolloutPath: async (threadId) => {
@@ -28,7 +28,7 @@ test("explicit Codex trace details read the retained source without provider dis
     },
     readCodexTracePage: async (file, params) => {
       assert.equal(file, "retained-rollout");
-      assert.equal(params, request);
+      assert.deepEqual(params, { ...request, expectedSessionId: "thread-exact" });
       reads += 1;
       return { turnId: params.turnId, groups: [] };
     },
