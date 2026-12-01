@@ -11,7 +11,11 @@ import {
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
 import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
-import { normalizedResponseAnnotations, normalizedResponseAnnotationSource } from "../../domain/response-annotation-source.mjs";
+import {
+  BODY_SOURCE_VERSION,
+  normalizedResponseAnnotations,
+  normalizedResponseAnnotationSource,
+} from "../../domain/response-annotation-source.mjs";
 import { assistantTraceAnnotationPresentation, normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
 import {
   canonicalizeUserMessages,
@@ -632,13 +636,17 @@ export function createDesktopTaskHistoryFactory({
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
-        text: String(message.text ?? ""), reasoning: String(message.reasoning ?? ""),
+        text: String(message.text ?? ""),
+        ...(source.version === BODY_SOURCE_VERSION ? {} : {
+          reasoning: String(message.reasoning ?? ""),
+          activityGroups: (turn.activityGroups ?? []).map(group => ({ id: group.id, reasoning: group.reasoning })),
+        }),
         responseAnnotationReferences: references,
-        activityGroups: (turn.activityGroups ?? []).map(group => ({ id: group.id, reasoning: group.reasoning })),
         precedingAnnotations,
       };
-      return Buffer.byteLength(JSON.stringify(annotationSource)) <= (params.maxResponseBytes ?? 3_500_000)
-        ? { ...result, annotationSource } : result;
+      const loaded = { ...result, annotationSource };
+      return Buffer.byteLength(JSON.stringify(loaded)) <= (params.maxResponseBytes ?? 3_500_000)
+        ? loaded : result;
     }
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });

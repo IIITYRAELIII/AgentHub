@@ -59,19 +59,32 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
         reasoning: "", activityGroups: [] })),
       surfaceHash: digest(body), selectionHash: digest(quote) };
     const binding = { provider: "codex", threadId: "thread-a", streamId: "stream-a", projectRoot: directory };
-    await store.recordHistory(binding, [{ id: candidate.turnId, prompt: "Original request", answer: body,
+    const retainedTurn = { id: candidate.turnId, prompt: "Original request", answer: body,
       status: "completed", completed: true, messages: [
         { itemId: candidate.itemId, role: "agent", text: body, phase: "final_answer" },
         { itemId: "native-final", role: "agent", text: body, phase: "final_answer" },
-      ] }]);
+      ] };
     const requests = [];
     const api = createDesktopTaskHistoryFactory({
       selection: { activeProvider: () => "codex", threadId: () => "thread-a", chatId: () => 42 },
       catalog: { entries: () => [binding], refresh: () => assert.fail("addressed read refreshes the catalog") },
       historyReader: { readTurn: identity => store.historyTurn(identity) },
     });
-    const bodySource = { ...source, version: 2,
-      contentHash: digest(JSON.stringify({ version: 2, ...candidate, messageKey, text: body })) };
+    const bodyIdentity = { ...candidate, turnId: "heavy-turn", itemId: "heavy-turn:rollout-agent:final" };
+    const bodyKey = ["provider", bodyIdentity.provider, bodyIdentity.threadId, bodyIdentity.turnId,
+      bodyIdentity.itemId, bodyIdentity.role].join("\u001f");
+    const bodySource = { ...source, ...bodyIdentity, version: 2, messageKey: bodyKey,
+      contentHash: digest(JSON.stringify({ version: 2, ...bodyIdentity, messageKey: bodyKey, text: body })) };
+    await store.recordHistory(binding, [retainedTurn, { id: bodyIdentity.turnId, prompt: "Earlier trace", answer: body,
+      status: "completed", completed: true,
+      activityGroups: Array.from({ length: 8 }, (_, index) => ({
+        id: `reasoning-${index}`, reasoning: "界".repeat(40_000), activities: [],
+      })),
+      messages: [{ itemId: bodyIdentity.itemId, role: "agent", text: body, phase: "final_answer" }],
+    }]);
+    const retainedBytes = store.historyTurn(bodyIdentity).activityGroups
+      .reduce((count, group) => count + Buffer.byteLength(group.reasoning), 0);
+    assert.ok(retainedBytes > 850_000);
     const annotations = [{ text: quote, annotation: "", source },
       { text: quote, annotation: "", source: { ...source, selectionHash: digest("wrong range") } },
       { text: quote, annotation: "", source: bodySource }];
@@ -82,7 +95,7 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(5_000);
     const errors = await openFixture(page, { fixtureHistory: history, surface: "browser", localWeb: true,
-      annotationSourceReader: params => { requests.push(params); return api(params); },
+      annotationSourceReader: params => { requests.push(params); return api({ ...params, maxResponseBytes: 850_000 }); },
     });
     await page.evaluate(() => window.AgentHub.showSelectedTask());
     const citation = (index) => page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`);
@@ -99,7 +112,10 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     await page.reload();
     await page.evaluate(() => window.AgentHub.showSelectedTask());
     await citation(3).click();
-    await recovered.locator(".msg-source-citation-highlight").waitFor();
+    const highlight = recovered.locator(".msg-source-citation-highlight");
+    const refused = page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true });
+    await highlight.or(refused).waitFor();
+    assert.equal(await highlight.count(), 1, "long neighboring trace must not hide a verified v2 body");
     assert.equal(requests.length, 3);
     assert.equal(requests[2].annotationSource.version, 2);
     assert.deepEqual(errors, []);
