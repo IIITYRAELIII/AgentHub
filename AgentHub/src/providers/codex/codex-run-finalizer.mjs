@@ -242,11 +242,20 @@ export class CodexRunFinalizer {
       ),
     );
     run.terminalRevision = Number(committed.terminal?.terminalRevision) || null;
-    await this.markRunCompleted(run);
+    const releaseTrace = this.commandTrace
+      && codexTerminalTraceInput(run, completedTurnId, "terminal-prepare-admission-release");
+    const measureRelease = (stage, operation) => releaseTrace
+      ? this.commandTrace.measureBestEffort({
+        ...releaseTrace,
+        stage,
+        metadata: { ...releaseTrace.metadata, terminalRevision: run.terminalRevision },
+      }, operation)
+      : operation();
+    await measureRelease("terminal-prepare-admission-release", () => this.markRunCompleted(run));
     this.turnStarts.delete(startKey);
     // The durable terminal owns delivery retries. Release admission and start
     // reserved post-turn maintenance before optional outbox materialization.
-    await this.completeRun(run);
+    await measureRelease("terminal-admission-release", () => this.completeRun(run));
     let deliveryResult = null;
     try {
       deliveryResult = await this.deliverTerminal(committed.outbox);
