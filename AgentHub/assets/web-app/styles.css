@@ -8693,7 +8693,6 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
 
 .turn-exchange-layout > .msg,
 .turn-exchange-layout > .msg-stack {
-  align-self: start;
   margin: 0;
   max-width: none;
   min-width: 0;
