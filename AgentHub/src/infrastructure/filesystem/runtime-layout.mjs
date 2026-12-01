@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 export function defaultRuntimeRoot({
@@ -39,4 +40,16 @@ export function runtimeReleaseDirectory(runtimeRoot, releaseId) {
     throw new Error("Runtime release id contains unsupported characters");
   }
   return path.join(runtimeLayout(runtimeRoot).releasesDir, releaseId);
+}
+
+export async function configuredRuntimeDataDir(layout) {
+  const config = await readFile(layout.configFile, "utf8").catch(error => {
+    if (error.code === "ENOENT") return "{}";
+    throw error;
+  });
+  try {
+    return path.resolve(layout.root, JSON.parse(config).dataDir ?? "data");
+  } catch {
+    throw new Error("Cannot determine runtime storage directory from configuration");
+  }
 }

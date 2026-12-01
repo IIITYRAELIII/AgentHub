@@ -4,6 +4,7 @@ import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { readRuntimeManifest, readRuntimePointer, captureRuntimeReleaseBinding, sameRuntimeBinding } from "./runtime-installation-custody.mjs";
+import { runtimePreviousRelease } from "./runtime-release-retention-policy.mjs";
 const inside = (parent, child) => {
   const relative = path.relative(path.resolve(parent).toLowerCase(), path.resolve(child).toLowerCase());
   return relative === "" || relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
@@ -121,7 +122,7 @@ export async function assertNativeCaptureNotSourcePinned(runtimeRoot, repository
   if (!pointer?.current) throw new Error("Current runtime source custody unavailable");
   const retired = new Set((pointer.runtimeRetention?.retired || []).map(r => r.releaseId));
   for (const entry of await readdir(path.join(runtimeRoot, "releases"), { withFileTypes: true })) {
-    if (retired.has(entry.name) && ![pointer.current, pointer.previous].includes(entry.name)) continue;
+    if (retired.has(entry.name) && ![pointer.current, runtimePreviousRelease(pointer)].includes(entry.name)) continue;
     if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.includes(".staging-")) throw new Error("Runtime preparation is unresolved");
     const releaseRoot = path.join(runtimeRoot, "releases", entry.name);
     const { manifest, sha256 } = await readRuntimeManifest(releaseRoot);

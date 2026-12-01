@@ -200,6 +200,19 @@ test("resolved user-runtime alias protects user state without retaining the whol
     readClaimCustodyNamespace: () => null, localUserRoot: alias }), /live dependency/u);
 });
 
+test("technical disposal protects a guarded rollback release as a live dependency", async t => {
+  const f = await fixture(t);
+  const previous = path.join(f.runtimeRoot, "releases", "previous");
+  await mkdir(previous);
+  await writeFile(path.join(previous, "runtime-manifest.json"), "{}");
+  await writeFile(path.join(f.runtimeRoot, "current.json"), JSON.stringify({
+    current: "current", previous: null, guardedPrevious: "previous",
+  }));
+  await assert.rejects(assertDisposalUnreachable({ target: previous, dataDir: f.dataDir,
+    runtimeRoot: f.runtimeRoot, taskBoard: { list: () => f.tasks }, liveSet: f.candidate.liveSet,
+    readClaimCustodyNamespace: () => null, localUserRoot: null }), /live dependency/u);
+});
+
 test("explicit completed synthetic fixture disposal does not archive its synthetic DB and WAL", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t), group = path.join(f.root, "AH429-installer-finished-fixture");
   await rename(f.group, group);

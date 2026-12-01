@@ -74,11 +74,15 @@ function seedMissingLegacyCompletion(dataDir, { provider, threadId, turnId, term
     ? "json_set(payload_json, '$.completion.completedAt', NULL)"
     : "json_remove(payload_json, '$.completion.completedAt')";
   try {
-    for (const table of ["provider_turn_terminals", "provider_turn_terminal_outbox"]) {
-      assert.equal(database.prepare(`UPDATE ${table} SET payload_json = ${payload}
-        WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?`)
-        .run(provider, threadId, turnId, terminalRevision).changes, 1);
-    }
+    const key = [provider, threadId, turnId, terminalRevision];
+    const terminal = database.prepare(`UPDATE provider_turn_terminals SET payload_json = ${payload}
+      WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+      RETURNING payload_json`).get(...key);
+    assert.ok(terminal);
+    assert.equal(database.prepare(`UPDATE provider_turn_terminal_outbox
+      SET payload_json = CASE WHEN payload_json = '' THEN ? ELSE ${payload} END
+      WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?`)
+      .run(terminal.payload_json, ...key).changes, 1);
   } finally { database.close(); }
 }
 

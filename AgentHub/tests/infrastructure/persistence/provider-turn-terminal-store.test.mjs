@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,6 +12,7 @@ import {
 } from "../../../src/composition/provider-runtime-wiring-composition.mjs";
 import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { rewriteTerminalOutboxPayloadPage } from "../../../src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { MessageCommandLedgerStore } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { CodexTerminalAudit } from "../../../src/providers/codex/codex-terminal-audit.mjs";
 import { CodexTerminalReconciliationService } from "../../../src/providers/codex/codex-terminal-reconciliation-service.mjs";
@@ -87,6 +88,82 @@ test("queued observed Codex answers restore the audited root for new and migrate
     assert.equal(reader.readyAnswerRevision, version);
     assert.equal(attempts, 2);
   } finally { db.close(); }
+});
+
+test("terminal outbox deduplicates exact payloads with reversible staged cleanup", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "terminal-payload-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  await mkdir(dataDir);
+  const databaseFile = path.join(dataDir, "runtime.sqlite");
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const input = {
+    ...completion(), payload: { completion: completion(),
+      history: { clientUserMessageId: "original-message", promptPreview: "x".repeat(128 * 1024) } },
+  };
+  const first = await store.commit(input);
+  assert.deepEqual(first.outbox.payload, first.terminal.payload);
+  assert.deepEqual((await store.startupPendingCommands())[0].payload, first.terminal.payload);
+  assert.deepEqual((await store.pendingProjections())[0].payload, first.terminal.payload);
+  assert.deepEqual((await store.claim(first.outbox)).payload, first.terminal.payload);
+  await store.recoverProjecting();
+  const current = await store.commit({ ...input, finalAnswer: "New final" });
+  assert.strictEqual(current.terminal.terminalRevision, 2);
+  const second = await store.commit({ ...input, turnId: "turn-2" });
+  const inspect = (file, operation) => {
+    const db = new DatabaseSync(file);
+    try { return operation(db); } finally { db.close(); }
+  };
+  const staged = path.join(root, "staged.sqlite");
+  const legacyBytes = inspect(databaseFile, (db) => {
+    const rows = db.prepare("SELECT turn_id,terminal_revision,payload_json FROM provider_turn_terminal_outbox ORDER BY turn_id,terminal_revision").all();
+    assert.deepEqual(JSON.parse(rows[0].payload_json), first.terminal.payload);
+    assert.equal(rows[1].payload_json, "");
+    assert.equal(rows[2].payload_json, "");
+    db.prepare("VACUUM INTO ?").run(staged);
+    return rows[0].payload_json;
+  });
+  await assert.rejects(rewriteTerminalOutboxPayloadPage(root, { databaseFile, mode: "deduplicate" }), /staged copy/u);
+  const restore = await rewriteTerminalOutboxPayloadPage(root, { databaseFile: staged, mode: "restore" });
+  assert.equal(restore.changed, 2);
+  const legacySizeBefore = inspect(staged, (db) => {
+    const got = db.prepare("SELECT payload_json FROM provider_turn_terminal_outbox WHERE turn_id = 'turn-1' AND terminal_revision = 2").get();
+    assert.deepEqual(JSON.parse(got.payload_json), current.terminal.payload);
+    db.prepare("UPDATE provider_turn_terminal_outbox SET payload_json = json_set(payload_json, '$.legacyOnly', 1) WHERE turn_id = 'turn-2'").run();
+    db.exec("VACUUM");
+    return db.prepare("PRAGMA page_count").get().page_count;
+  });
+  inspect(staged, (db) => db.exec(`CREATE TRIGGER reject_terminal_payload_cleanup
+    BEFORE UPDATE OF payload_json ON provider_turn_terminal_outbox
+    WHEN NEW.turn_id = 'turn-1' AND NEW.terminal_revision = 2
+    BEGIN SELECT RAISE(ABORT, 'fixture payload cleanup refusal'); END`));
+  await assert.rejects(rewriteTerminalOutboxPayloadPage(root, { databaseFile: staged, mode: "deduplicate" }), /fixture payload cleanup refusal/u);
+  inspect(staged, (db) => {
+    const got = db.prepare("SELECT payload_json FROM provider_turn_terminal_outbox WHERE turn_id = 'turn-1' AND terminal_revision = 2").get();
+    assert.deepEqual(JSON.parse(got.payload_json), current.terminal.payload);
+    db.exec("DROP TRIGGER reject_terminal_payload_cleanup");
+  });
+  const beforeSize = (await stat(staged)).size;
+  const compact = await rewriteTerminalOutboxPayloadPage(root, { databaseFile: staged, mode: "deduplicate" });
+  assert.deepEqual(compact, { mode: "deduplicate", scanned: 3, changed: 1, next: null });
+  assert.equal((await rewriteTerminalOutboxPayloadPage(root, { databaseFile: staged, mode: "deduplicate" })).changed, 0);
+  inspect(staged, (db) => {
+    const rows = db.prepare("SELECT turn_id,terminal_revision,state,payload_json FROM provider_turn_terminal_outbox ORDER BY turn_id,terminal_revision").all();
+    assert.equal(rows[0].payload_json, legacyBytes);
+    assert.equal(rows[0].state, "superseded");
+    assert.equal(rows[1].payload_json, "");
+    assert.equal(rows[1].state, "pending");
+    assert.deepEqual(JSON.parse(rows[2].payload_json), { ...second.terminal.payload, legacyOnly: 1 });
+    db.exec("VACUUM");
+    assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+    assert.ok(db.prepare("PRAGMA page_count").get().page_count < legacySizeBefore);
+  });
+  assert.ok((await stat(staged)).size < beforeSize);
+  assert.equal((await rewriteTerminalOutboxPayloadPage(root, { databaseFile: staged, mode: "restore" })).changed, 1);
+  inspect(staged, (db) => {
+    const got = db.prepare("SELECT payload_json FROM provider_turn_terminal_outbox WHERE turn_id = 'turn-1' AND terminal_revision = 2").get();
+    assert.deepEqual(JSON.parse(got.payload_json), current.terminal.payload);
+  });
 });
 
 test("terminal store strips oversized client identity before serializing payload", async (context) => {
@@ -1336,6 +1413,11 @@ test("startup admits only the current command revision before and after legacy c
   const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
   try {
     database.exec(`
+      UPDATE provider_turn_terminal_outbox AS outbox SET payload_json = (
+        SELECT terminal.payload_json FROM provider_turn_terminals AS terminal
+        WHERE (terminal.provider, terminal.thread_id, terminal.turn_id, terminal.terminal_revision) =
+          (outbox.provider, outbox.thread_id, outbox.turn_id, outbox.terminal_revision)
+      ) WHERE payload_json = '';
       DROP INDEX provider_turn_terminal_outbox_command_intent_idx;
       DROP INDEX IF EXISTS provider_turn_terminal_outbox_legacy_command_idx;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_state;
@@ -1492,8 +1574,12 @@ test("legacy sparse revision opens at its proven time before recovery and surviv
     db.exec(`UPDATE provider_turn_terminals SET payload_json=json_set(payload_json,
       '$.completion.completedAt',NULL,'$.lastMessage.updatedAt',NULL),
       last_message_json=json_set(last_message_json,'$.updatedAt',NULL);
-      UPDATE provider_turn_terminal_outbox SET payload_json=json_set(payload_json,
-        '$.completion.completedAt',NULL,'$.lastMessage.updatedAt',NULL) WHERE terminal_revision=2;
+      UPDATE provider_turn_terminal_outbox AS outbox SET payload_json=CASE WHEN payload_json='' THEN (
+        SELECT terminal.payload_json FROM provider_turn_terminals AS terminal
+        WHERE terminal.provider=outbox.provider AND terminal.thread_id=outbox.thread_id
+          AND terminal.turn_id=outbox.turn_id AND terminal.terminal_revision=outbox.terminal_revision
+      ) ELSE json_set(payload_json,'$.completion.completedAt',NULL,'$.lastMessage.updatedAt',NULL)
+      END WHERE terminal_revision=2;
       DELETE FROM ready_answer_index`);
     const payload = () => db.prepare("SELECT payload_json FROM provider_turn_terminals").get().payload_json;
     const original = payload();

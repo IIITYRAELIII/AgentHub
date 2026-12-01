@@ -4,7 +4,7 @@ import path from "node:path";
 import { runtimeLayout, runtimeReleaseDirectory } from "./runtime-layout.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, sameRuntimeBinding,
   withRuntimeInstallationLease, writeRuntimePointer } from "./runtime-installation-custody.mjs";
-import { MAX_RETIRED_RUNTIMES, runtimeRetirementCandidates } from "./runtime-release-retention-policy.mjs";
+import { MAX_RETIRED_RUNTIMES, runtimePreviousRelease, runtimeRetirementCandidates } from "./runtime-release-retention-policy.mjs";
 import { retireSealedRuntimeRelease } from "./sealed-runtime-release.mjs";
 import { verifyRuntimeGeneratedCache } from "./runtime-generated-cache.mjs";
 
@@ -43,7 +43,7 @@ export class RuntimeReleaseRetention {
     const entries = await readdir(runtimeLayout(this.runtimeRoot).releasesDir, { withFileTypes: true });
     if (entries.length > 256) return "runtime-pin-inventory-budget";
     const retired = new Set(pointer.runtimeRetention?.retired?.map(r => r.releaseId) ?? []);
-    const keep = new Set([pointer.current, pointer.previous, pointer.localWindowRelease, runningReleaseId].filter(Boolean));
+    const keep = new Set([pointer.current, runtimePreviousRelease(pointer), pointer.localWindowRelease, runningReleaseId].filter(Boolean));
     for (const entry of entries) {
       // Every unretired/prepared manifest remains a conservative source pin.
       if (retired.has(entry.name) && !keep.has(entry.name)) continue;
@@ -181,7 +181,7 @@ export class RuntimeReleaseRetention {
     if (!record) {
       const root = runtimeReleaseDirectory(this.runtimeRoot, input.binding.releaseId);
       try { await lstat(root); } catch (error) {
-        if (absent(error) && pointer.current !== input.binding.releaseId && pointer.previous !== input.binding.releaseId
+        if (absent(error) && pointer.current !== input.binding.releaseId && runtimePreviousRelease(pointer) !== input.binding.releaseId
             && input.context.releaseId !== input.binding.releaseId) return { status: "already-removed", logicalBytes: 0 };
         throw error;
       }

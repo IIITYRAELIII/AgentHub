@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import test from "node:test";
 import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-tracker.mjs";
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
@@ -340,6 +341,48 @@ test("Codex event service completes a managed run through the coordinator", asyn
   await service.handle({ method: "turn/completed", params: { turn: { id: "turn-1" } } });
   assert.equal(completed.length, 1);
   assert.equal(completed[0][1].completedTurnId, "turn-1");
+});
+
+test("exact terminal trace separates the compaction queue from event work", async () => {
+  const traces = [];
+  const commandTrace = new CommandTraceService({
+    store: { appendBestEffort: (record) => traces.push(record) > 0 },
+  });
+  const run = { status: "running", threadId: "thread-1", turnId: "turn-1",
+    clientUserMessageId: "original-command" };
+  const tracker = new ContextCompactionTracker();
+  let hold;
+  const barrier = new Promise((resolve) => { hold = resolve; });
+  const ahead = tracker.mutate(run.threadId, () => barrier);
+  let completions = 0;
+  const service = createService(run, {
+    commandTrace,
+    settleCompactionTurn: (threadId, details, onTiming) => tracker.mutate(
+      threadId, () => tracker.settleProviderTurn(threadId, details), { onTiming },
+    ),
+    completeManaged: () => { completions++; },
+  });
+  const completion = service.handle({ method: "turn/completed",
+    params: { threadId: run.threadId, turn: { id: run.turnId, status: "completed", items: [] } } });
+  try {
+    assert.equal(completions, 0);
+    assert.deepEqual(traces.map(({ stage, outcome }) => [stage, outcome]), [
+      ["codex-terminal-event-received", "succeeded"],
+      ["codex-terminal-compaction-settle", "started"],
+    ]);
+  } finally {
+    hold();
+    await Promise.all([ahead, completion]);
+  }
+  assert.equal(completions, 1);
+  assert.ok(traces.every(({ commandId, metadata }) =>
+    commandId === "original-command" && metadata.threadId === run.threadId && metadata.turnId === run.turnId));
+  const settled = traces.find(({ stage, outcome }) =>
+    stage === "codex-terminal-compaction-settle" && outcome === "succeeded");
+  assert.equal(settled.queueDepth, 1);
+  assert.equal(settled.sqliteBusyWaitMs, 0);
+  assert.ok(settled.metadata.queueWaitMs >= 0);
+  assert.ok(settled.metadata.executionMs >= 0);
 });
 
 test("Codex event service settles an interrupted compaction provider turn", async () => {
