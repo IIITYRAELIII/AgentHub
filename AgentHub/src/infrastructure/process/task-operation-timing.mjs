@@ -4,7 +4,8 @@ import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 const context = new AsyncLocalStorage();
 const MAX_DETAIL_SPANS = 512;
 // Fixed diagnostic classes only; no argv, paths or caller-provided stage labels.
-const AGGREGATE_AWAITS = new Set(["lock-owner-readdir-await", "lock-owner-read-await", "native:object-alias-owner"]);
+const AGGREGATE_AWAITS = new Set(["lock-owner-readdir-await", "lock-owner-read-await", "native:object-alias-owner",
+  "git-native-executable-await", "git-native-binary-await"]);
 const AGGREGATE_STAGES = new Set([...AGGREGATE_AWAITS, "git-child", "owned-command", "lease-assert", "process-guard",
   "release:planner:canonical-read", "release:planner:selected-authority", "release:planner:git-evidence", "release:planner:projection",
   "dependency-project", "dependency-inventory", "dependency-full-proof", "dependency-npm",

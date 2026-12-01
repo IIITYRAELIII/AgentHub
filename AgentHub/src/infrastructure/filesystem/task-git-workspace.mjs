@@ -91,6 +91,7 @@ const HISTORICAL_ADOPTION_VALIDATION = "historical-immutable-v1";
 const LEGACY_CLAIM_REPOSITORY_GUARD_NO_EFFECT_VERSION = "task-git-repository-guard-before-dev-lock-v1";
 const CLAIM_REPOSITORY_GUARD_NO_EFFECT_VERSION = "task-git-repository-guard-under-dev-lock-v2";
 const commandGuardOwnership = Symbol("commandGuardOwnership");
+const nativeRepositoryGuards = new WeakSet();
 const CLAIM_REPOSITORY_GUARD_ERROR_PREFIX = "Task Git repository blocked: unresolved process-tree guard requires operator proof";
 
 async function writeSelectedRecord(pathname, value) {
@@ -399,10 +400,14 @@ function combinedLease(primary, secondary, { repositoryKey = null } = {}) {
 }
 
 export async function runOwnedGit(args, { lease = null, ...options } = {}) {
+  const native = process.platform === "win32" && !options.spawnProcess;
+  // Only the native launcher checks ownership again after preparing the job.
+  const joinGuardFence = native && nativeRepositoryGuards.has(lease?.beginProcessTreeGuard);
   const owner = interruptibleTaskLease(requiredGuardLease(lease));
-  await owner.assertOwned();
+  if (!joinGuardFence) await owner.assertOwned();
   const guard = await owner.beginProcessTreeGuard({ args, cwd: options.cwd,
-    native: process.platform === "win32" && !options.spawnProcess });
+    ...(joinGuardFence ? { [commandGuardOwnership]: owner } : {}),
+    native });
   try {
     const result = await runGit(args, { ...options, signal: owner.signal ?? null,
       nativeJob: guard.nativeJob, assertOwned: () => owner.assertOwned() });
@@ -1442,11 +1447,12 @@ export class TaskGitWorkspaceService {
   }
 
   async #beginProcessTreeGuard(taskId, lease, { args, cwd, scope = "repository",
-    repositoryRoot: guardRepositoryRoot, native = false, [commandGuardOwnership]: ownerChecked = false } = {}, state) {
+    repositoryRoot: guardRepositoryRoot, native = false, [commandGuardOwnership]: commandOwner = false } = {}, state) {
     if (typeof lease?.assertOwned !== "function") throw new Error("Task Git guard owner lease is required");
-    // The internal runner has just checked all leases in its composed owner.
-    // Direct callers still check the guard's own lease before writing.
-    if (!ownerChecked) await measureTaskOperationAwait("process-guard-lease-await", () => lease.assertOwned());
+    // The public native repository runner and this guard can join the same
+    // fresh leaf observation. The launch and completion have their own fences.
+    if (commandOwner !== true) await measureTaskOperationAwait("process-guard-lease-await",
+      () => commandOwner ? assertInterprocessLeasesOwned(commandOwner, lease) : lease.assertOwned());
     if (state.unresolved) throw state.unresolved;
     const repositoryRoot = await measureTaskOperationAwait("process-guard-identity-await",
       () => repositoryIdentityFromPath(guardRepositoryRoot ?? cwd));
@@ -1602,6 +1608,7 @@ export class TaskGitWorkspaceService {
         beginProcessTreeGuard: context => owner.beginProcessTreeGuard({
           ...context, repositoryRoot: target,
         }) };
+      nativeRepositoryGuards.add(lease.beginProcessTreeGuard);
       return operation({ lease,
         objects: this.#createNativeObjectStore({ sourceRoot: source, lease }, "task"),
         gitAt: (cwd, args, options = {}) => this.#runOwned(args, { ...options, cwd,

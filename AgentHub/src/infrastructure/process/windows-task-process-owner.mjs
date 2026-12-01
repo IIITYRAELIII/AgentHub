@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { prepareWindowsLockDirectoryPublisher } from "./windows-lock-directory-publication.mjs";
+import { measureTaskOperationAwait } from "./task-operation-timing.mjs";
 
 let ownerIdentity;
 
@@ -12,11 +13,18 @@ async function absoluteExecutable(executable, env) {
   const environment = { ...process.env, ...env };
   const name = Object.keys(environment).findLast(key => key.toLowerCase() === "path");
   const file = path.extname(executable) ? executable : executable + ".exe";
-  for (const entry of String(environment[name] ?? "").split(path.delimiter)) {
-    const directory = entry.trim().replace(/^"|"$/gu, "");
-    if (!path.isAbsolute(directory)) continue;
-    const candidate = path.join(directory, file);
-    if (await access(candidate).then(() => true, () => false)) return candidate;
+  const candidates = [...new Set(String(environment[name] ?? "").split(path.delimiter)
+    .map(entry => entry.trim().replace(/^"|"$/gu, ""))
+    .filter(directory => path.isAbsolute(directory))
+    .map(directory => path.join(directory, file)))];
+  // Keep the first accessible PATH entry and resolve it afresh before each
+  // launch. Group independent probes to avoid waiting on each missing entry.
+  const batchSize = 12;
+  for (let offset = 0; offset < candidates.length; offset += batchSize) {
+    const batch = candidates.slice(offset, offset + batchSize);
+    const found = await Promise.all(batch.map(candidate => access(candidate).then(() => true, () => false)));
+    const index = found.indexOf(true);
+    if (index >= 0) return batch[index];
   }
   throw new Error("Owned Windows executable was not found on PATH");
 }
@@ -27,8 +35,8 @@ export async function prepareOwnedWindowsTaskProcess({ guardId, recordBase }, ex
     if (!identity?.alive) throw new Error("Windows task process owner identity is unavailable");
     return identity;
   }).catch(error => { ownerIdentity = null; throw error; }));
-  const target = await absoluteExecutable(executable, env);
-  const binary = await publisher.ownedTaskProcessExecutable();
+  const target = await measureTaskOperationAwait("git-native-executable-await", () => absoluteExecutable(executable, env));
+  const binary = await measureTaskOperationAwait("git-native-binary-await", () => publisher.ownedTaskProcessExecutable());
   return {
     executable: binary,
     args: ["--run-owned-task-job", guardId, recordBase, String(owner.processId),
