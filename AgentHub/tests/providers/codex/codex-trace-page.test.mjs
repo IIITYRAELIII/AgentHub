@@ -102,6 +102,22 @@ test("range verification keeps partial rows and falls back on a repeated or miss
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
 
+test("a complete task start at the first byte of the seek overlap is included in duplicate detection", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "hub603-trace-overlap-"));
+  const file = path.join(folder, "rollout.jsonl");
+  const request = { turnId, groupId: "commentary:analysis-1", sourceProof: "turn-range-v1" };
+  try {
+    for (const shift of [0, 1]) {
+      const twoStarts = "\n".repeat(shift) + jsonl([started(turnId), row(1), started(turnId), row(1)]);
+      const padding = text => jsonl([{ type: "ignored", payload: { text } }]);
+      const tail = twoStarts + padding("x".repeat(1024 * 1024 - Buffer.byteLength(twoStarts + padding(""))));
+      assert.equal(Buffer.byteLength(tail), 1024 * 1024);
+      await writeFile(file, jsonl([meta]) + tail);
+      await assert.rejects(readCodexTracePageInWorker(file, request), /missing or ambiguous/);
+    }
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
 test("large tool results and item completion events cannot hide a later exact streaming quote source", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub469-tool-result-"));
   const file = path.join(directory, "rollout.jsonl");

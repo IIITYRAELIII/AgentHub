@@ -67,7 +67,9 @@ async function findRangeStart(file, rolloutPath, before, size, source, groupId, 
     if (!start) return null;
     // The search has already paid to reach this chunk. Check its overlap
     // before treating the nearest matching start as the requested occurrence.
-    const minOffset = size - (metrics.seekReadBytes - beforeSeek);
+    // Include the byte immediately before the overlap. If it is LF, the
+    // first row in the overlap is complete, including when it starts there.
+    const minOffset = Math.max(0, size - (metrics.seekReadBytes - beforeSeek) - 1);
     if (minOffset < start && await findCodexTurnStartOffsetFromTail(
       rolloutPath, turnId, { ...options, minOffset, endOffset: start },
     )) return null;
