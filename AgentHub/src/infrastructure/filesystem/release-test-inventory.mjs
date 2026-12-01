@@ -2,8 +2,7 @@ import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { E2E_FILES, VSCODE_FILES, VISUAL_FILES, PROFILE_FILES } from "../../domain/test-suite-groups.mjs";
 
-// Publication executes in frozen/main. The rolling dev contour is a separate
-// preview, not a second check of that immutable release source.
+// Publication executes in frozen/main.
 // Product checks are contributed by the independently pinned release recipe.
 export const RELEASE_CHECK_IDS = [];
 

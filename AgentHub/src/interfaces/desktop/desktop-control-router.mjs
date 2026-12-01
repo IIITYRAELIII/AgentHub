@@ -150,11 +150,10 @@ export function createDesktopControlRouter({
     if (action === "send-message" && context?.commandId && !resolvedParams.clientUserMessageId) {
       resolvedParams.clientUserMessageId = String(context.commandId);
     }
-    const traceCommandId = String(
-      resolvedParams.clientUserMessageId
-        ?? (/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(resolvedParams.clientTraceId ?? "")
-          ? resolvedParams.clientTraceId : context?.commandId) ?? "",
-    ).trim();
+    const clientTraceId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(resolvedParams.clientTraceId ?? "")
+      ? resolvedParams.clientTraceId : context?.commandId;
+    const traceCommandId = String((["deferred-input", "move-stream"].includes(action) ? clientTraceId
+      : resolvedParams.clientUserMessageId ?? clientTraceId) ?? "").trim();
     const traceTransport = String(context?.source ?? "desktop-control").trim().toLowerCase()
       || "desktop-control";
     const handlerEnteredAtMs = Date.now();
@@ -191,10 +190,17 @@ export function createDesktopControlRouter({
       metadata: { action, receivedAtMs, handlerEnteredAtMs },
       recordStarted: true,
     });
-    const measuredHandler = () => commandTrace?.measureBestEffort
-      ? commandTrace.measureBestEffort({ commandId: traceCommandId, stage: "control-handler", transport: traceTransport, metadata: { action } },
-        () => handler(resolvedParams, context))
+    const invokeHandler = () => action === "deferred-input"
+      ? handler(resolvedParams, context, {
+        commandId: traceCommandId, transport: traceTransport, wireRequestId: context?.traceWireId,
+      })
       : handler(resolvedParams, context);
+    const measuredHandler = () => commandTrace?.measureBestEffort
+      ? commandTrace.measureBestEffort({
+        commandId: traceCommandId, stage: "control-handler", transport: traceTransport,
+        metadata: { action, ...(context?.traceWireId ? { wireRequestId: context.traceWireId } : {}) },
+      }, invokeHandler)
+      : invokeHandler();
     try {
       let result;
       if (mutations.has(action)) {
@@ -207,7 +213,7 @@ export function createDesktopControlRouter({
         } else {
           const noLiveResult = Symbol("no-live-result");
           let liveResult = noLiveResult;
-          const durableResult = await receipts.execute({
+          const executeReceipt = () => receipts.execute({
             id: commandId,
             fingerprint: commandFingerprint({
               action,
@@ -218,6 +224,10 @@ export function createDesktopControlRouter({
             action,
             effect: async () => {
               liveResult = await execute();
+              if (action === "send-message" && liveResult?.queueAdmission) {
+                const { queueAdmission: _queueAdmission, ...result } = liveResult;
+                return projectDesktopReceiptResult(result);
+              }
               return projectDesktopReceiptResult(liveResult);
             },
             reconcile: typeof reconcileMutation === "function"
@@ -225,6 +235,12 @@ export function createDesktopControlRouter({
               : null,
             traceContext: { commandId: traceCommandId || commandId, transport: traceTransport, action },
           });
+          const durableResult = action === "send-message" && commandTrace?.measureBestEffort
+            ? await commandTrace.measureBestEffort({
+              commandId: traceCommandId || commandId, stage: "desktop-receipt-return", transport: traceTransport,
+              metadata: context?.traceWireId ? { wireRequestId: context.traceWireId } : {},
+            }, executeReceipt)
+            : await executeReceipt();
           result = liveResult !== noLiveResult
             ? await mutationResultForClient(liveResult, context)
             : await hydrateProjectedResult(durableResult, context);
@@ -232,11 +248,25 @@ export function createDesktopControlRouter({
       } else {
         result = await measuredHandler();
       }
-      const projection = action === "snapshot"
-        ? result?.snapshotTiming?.selectedProjection
-        : action === "open-task" ? result?.snapshot?.snapshotTiming?.selectedProjection : null;
+      const snapshot = action === "snapshot" ? result : action === "open-task" ? result?.snapshot : null;
+      const snapshotTiming = snapshot?.snapshotTiming;
+      if (snapshotTiming && Number.isFinite(snapshotTiming.totalMs) && snapshotTiming.totalMs >= 0) {
+        const phases = {};
+        for (const key of [
+          "revisionBeforeMs", "taskProjectionMs", "telemetryMs", "serverStateMs",
+          "messageReceiptProjectionMs", "stateAssemblyMs", "versioningMs", "revisionAfterMs",
+        ]) {
+          const value = snapshotTiming[key];
+          if (Number.isFinite(value) && value >= 0) phases[key] = value;
+        }
+        commandTrace?.recordBestEffort?.({
+          commandId: traceCommandId, stage: "snapshot-build", outcome: "succeeded",
+          transport: traceTransport, monotonicDurationMs: snapshotTiming.totalMs,
+          metadata: { action, cacheHit: snapshotTiming.cacheHit === true, ...phases },
+        });
+      }
+      const projection = snapshotTiming?.selectedProjection;
       if (projection) {
-        const snapshot = action === "snapshot" ? result : result.snapshot;
         const boundedId = (value) => {
           const text = String(value ?? "").trim();
           return /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(text) ? text : "";

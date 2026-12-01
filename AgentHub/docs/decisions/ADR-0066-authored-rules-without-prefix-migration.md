@@ -20,7 +20,7 @@ Saving still enforces the existing UTF-8 size bound, now against the whole
 submitted text with no policy-prefix exemption. This change performs no database
 migration, live-field cleanup, role-setting migration change, or publication.
 
-This supersedes policy-prefix compatibility in ADR-0060, ADR-0063, ADR-0064 and
+This supersedes policy-prefix compatibility in ADR-0060, ADR-0063 and
 ADR-0065. Their other release, role and lifecycle decisions remain in force.
 Validation covers exact custom-text preservation in composition, independent
 checkboxes, persistence/reopen without inferred settings or changed rule

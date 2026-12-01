@@ -307,6 +307,27 @@ test("linked Task completion flows one way and broken links preserve the item", 
   assert.equal(preserved.linkedTaskId, null);
 });
 
+test("linked checklist cards keep explicit and legacy titles in both directions", async (t) => {
+  const { store, create, databaseFile } = await fixture(t);
+  const { parent, linked } = await linkedChecklistFixture(store, create, "summary");
+  const writer = new DatabaseSync(databaseFile);
+  try {
+    const updateTitle = writer.prepare("UPDATE hub_board_tasks SET title=?, corrected_text=? WHERE id=?");
+    updateTitle.run("Preserved title", "Hidden text", linked.id);
+    updateTitle.run("\uFEFF\t\u2009", "Recovered parent title\nParent description", parent.id);
+    assert.equal(store.task(parent.id).checklist[0].linkedTask.title, "Preserved title");
+    assert.equal(store.task(linked.id).checklistParent.task.title, "Recovered parent title");
+
+    updateTitle.run("\u00A0\u3000", "Recovered child title\nChild description", linked.id);
+    updateTitle.run("", null, parent.id);
+    const summaries = store.list({ includeDetails: false, compactPresentation: true });
+    assert.equal(summaries.find(task => task.id === parent.id).checklist[0].linkedTask.title, "Recovered child title");
+    assert.equal(summaries.find(task => task.id === linked.id).checklistParent.task.title, "Parent summary");
+  } finally {
+    writer.close();
+  }
+});
+
 test("extract creates one unassigned New Task in the parent Workspace", async (t) => {
   const { store, create } = await fixture(t);
   let parent = create("Parent", "workspace-2");

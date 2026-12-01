@@ -10,7 +10,6 @@ import { setTimeout as wait } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import {
-  prepareTaskContourSource,
   runOwnedGit,
   runTaskGitCommand,
   stopTaskProcessTree,
@@ -25,12 +24,13 @@ import { unprovenProcessTaskGit } from "../../helpers/task-git-unproven-process.
 
 const execFileAsync = promisify(execFile);
 
-test("native Test and combined closure use the same saved source and preserve its later HEAD", { timeout: 120_000 }, async t => {
+test("native Test retains each absorbed source for combined closure and preserves later source HEAD", { timeout: 180_000 }, async t => {
   const root = await repository(t);
   const dataDir = path.join(root, "..", `${path.basename(root)}-saved-absorption`);
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   const owner = new TaskGitWorkspaceService({ dataDir });
   const sourceId = "14141414-1414-4414-8414-141414141414";
+  const secondSourceId = "16161616-1616-4616-8616-161616161616";
   const targetId = "15151515-1515-4515-8515-151515151515";
   const source = await owner.prepare({ taskId: sourceId, taskNumber: "HUB-14", projectRoot: root });
   const target = await owner.prepare({ taskId: targetId, taskNumber: "HUB-15", projectRoot: root });
@@ -54,37 +54,66 @@ test("native Test and combined closure use the same saved source and preserve it
     sourceTaskId: sourceId, sourceTaskRevision: 5, survivorTaskId: targetId, baseCommit: base,
     sourceCommit: saved, sourceTree: await git(root, "rev-parse", `${saved}^{tree}`),
     survivorParentCommit: survivor, absorptionCommit: result, saved: true, stopped: true };
-  const binding = d => {
+  const binding = (d, { prior = testedSource, taskNumber = "HUB-14", handoff = origin } = {}) => {
     const text = JSON.stringify(d);
-    return { requestId, text, origin, contentHash: interstreamAuditContentHash(text, { origin }),
-      createdAtMs: 1, sourceTaskNumber: "HUB-14", sourceDescriptionSha256: "a".repeat(64),
-      priorResults: [{ taskId: sourceId, projectRoot: root, resultCommit: testedSource,
+    return { requestId: handoff.requestId, text, origin: handoff, contentHash: interstreamAuditContentHash(text, { origin: handoff }),
+      createdAtMs: 1, sourceTaskNumber: taskNumber, sourceDescriptionSha256: "a".repeat(64),
+      priorResults: [{ taskId: d.sourceTaskId, projectRoot: root, resultCommit: prior,
         testOperationId: "previous-test", returnOperationId: "previous-return", testRevision: 3, returnRevision: 4,
         testOutcomeHash: "b".repeat(64), returnOutcomeHash: "c".repeat(64) }] };
   };
-  const operation = (operationId, input) => owner.withTaskLocks([sourceId, targetId], async lease => {
-    const options = { operationId, lease, nativeAbsorptionInput: input, validateAbsorption: () => {} };
-    const { snapshot, integration } = await owner.snapshotAndMergeOwned({ ...options, taskId: targetId,
-      taskNumber: "HUB-15", projectRoot: target.projectRoot, expectedTaskRevision: 5 });
-    assert.equal(integration.integrated, true);
-    return owner.withNativeIntegrationTerminalOwned(snapshot, options, descriptor => descriptor);
-  }, { guardTaskId: targetId });
+  const operation = (operationId, input, absorbedTaskId = sourceId, history = null, revision = 5) => (
+    owner.withTaskLocks([absorbedTaskId, targetId], async lease => {
+      const options = { operationId, lease, nativeAbsorptionInput: input, nativeAbsorptionHistory: history,
+        validateAbsorption: () => {} };
+      const { snapshot, integration } = await owner.snapshotAndMergeOwned({ ...options, taskId: targetId,
+        taskNumber: "HUB-15", projectRoot: target.projectRoot, expectedTaskRevision: revision });
+      assert.equal(integration.integrated, true);
+      return owner.withNativeIntegrationTerminalOwned(snapshot, options, descriptor => descriptor);
+    }, { guardTaskId: targetId })
+  );
   await assert.rejects(operation("head-not-bound", binding(declaration)), /source HEAD\/base\/branch or saved cleanliness changed/u);
   const descriptor = await operation("bound-saved-source", binding({ ...declaration, preservedSourceHead: preserved }));
-  const closure = () => owner.withTaskLocks([sourceId, targetId], lease => owner.withAbsorptionEvidenceOwned({
-    source: { id: sourceId, taskNumber: "HUB-14", revision: 5, gitReferences: [{ projectRoot: root, resultCommit: testedSource }] },
-    target: { id: targetId, gitReferences: [{ projectRoot: root, branch: target.branch, resultCommit: result }] },
-    lease, nativeAbsorption: descriptor,
+  const sourceTask = { id: sourceId, taskNumber: "HUB-14", revision: 5,
+    gitReferences: [{ projectRoot: root, resultCommit: testedSource }] };
+  const closure = (source, proof) => owner.withTaskLocks([source.id, targetId], lease => owner.withAbsorptionEvidenceOwned({
+    source,
+    target: { id: targetId, gitReferences: [{ projectRoot: root, branch: target.branch, resultCommit: proof.taskCommit }] },
+    lease, nativeAbsorption: proof,
   }, evidence => evidence), { guardTaskId: targetId });
-  const evidence = await closure();
+  const evidence = await closure(sourceTask, descriptor);
   assert.equal(evidence.repositories[0].sourceHead, preserved);
   assert.equal(evidence.repositories[0].selectedSourceCommit, saved);
   assert.deepEqual(evidence.repositories[0].results, [saved, testedSource]);
   assert.equal(await git(root, "rev-parse", source.branch), preserved);
   assert.equal(await readFile(path.join(source.projectRoot, "later.txt"), "utf8"), "later.txt\n");
   await assert.rejects(git(root, "cat-file", "-e", `${result}:later.txt`), { code: 128 });
+
+  const secondSource = await owner.prepare({ taskId: secondSourceId, taskNumber: "HUB-16", projectRoot: root });
+  const secondSaved = await commit(secondSource.projectRoot, "second.txt");
+  await git(target.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "merge", "--no-ff", secondSaved, "-m", "Absorb second saved source");
+  const combined = await git(target.projectRoot, "rev-parse", "HEAD");
+  const secondTree = await git(root, "rev-parse", secondSaved + "^{tree}");
+  const secondInput = binding({ ...declaration, sourceTaskId: secondSourceId, sourceCommit: secondSaved,
+    sourceTree: secondTree, survivorParentCommit: result, absorptionCommit: combined }, {
+    prior: secondSaved, taskNumber: "HUB-16", handoff: { ...origin, requestId: "second-source", streamId: "second" },
+  });
+  const combinedProof = await operation("second-with-history", secondInput, secondSourceId, descriptor, 7);
+  assert.equal(combinedProof.taskCommit, combined);
+  assert.deepEqual(combinedProof.absorptionHistory, descriptor);
+  assert.deepEqual((await closure(sourceTask, combinedProof)).repositories[0].results, [saved, testedSource]);
+  const secondTask = { id: secondSourceId, taskNumber: "HUB-16", revision: 5,
+    gitReferences: [{ projectRoot: root, resultCommit: secondSaved }] };
+  assert.deepEqual((await closure(secondTask, combinedProof)).repositories[0].results, [secondSaved]);
+  await assert.rejects(closure({ ...secondTask, revision: 6 }, combinedProof),
+    { code: "TASK_SELECTED_PROJECTION_REQUIRED" });
+  assert.equal(await git(root, "show", combined + ":saved.txt"), "saved.txt");
+  assert.equal(await git(root, "show", combined + ":second.txt"), "second.txt");
+
   await commit(source.projectRoot, "drift.txt");
-  await assert.rejects(closure(), /source HEAD\/base\/branch or saved cleanliness changed/u);
+  await assert.rejects(closure(sourceTask, combinedProof), /source HEAD\/base\/branch or saved cleanliness changed/u);
+  assert.deepEqual((await closure(secondTask, combinedProof)).repositories[0].results, [secondSaved]);
 });
 
 test("release Git can omit a wall clock cutoff while retaining explicit abort", async () => {
@@ -304,6 +333,34 @@ async function withdrawalFixture(context, { dependent = false } = {}) {
   return { root, service, a, b, firstA, firstB, tasks, withdraw, publish(value) { publication = value; } };
 }
 
+test("ordinary Test integrates the final Task commit after two Git merges", async (t) => {
+  const root = await repository(t);
+  const dataDir = path.join(root, "..", `\${path.basename(root)}-merged-tasks`);
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const owner = new TaskGitWorkspaceService({ dataDir });
+  const target = await owner.prepare({ taskId: "18181818-1818-4818-8818-181818181818", taskNumber: "HUB-18", projectRoot: root });
+  for (const [taskId, taskNumber, file] of [
+    ["19191919-1919-4919-8919-191919191919", "HUB-19", "first.txt"],
+    ["20202020-2020-4020-8020-202020202020", "HUB-20", "second.txt"],
+  ]) {
+    const source = await owner.prepare({ taskId, taskNumber, projectRoot: root });
+    await writeFile(path.join(source.projectRoot, file), file);
+    await git(source.projectRoot, "add", file);
+    await git(source.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", file);
+    await git(target.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "merge", "--no-ff", source.branch, "-m", file);
+  }
+  const head = await git(target.projectRoot, "rev-parse", "HEAD");
+  const result = await owner.snapshotAndMerge({ taskId: target.taskId, taskNumber: "HUB-18",
+    projectRoot: target.projectRoot, operationId: "test-final-merged-task" });
+  assert.equal(result.integration.integrated, true);
+  assert.equal(result.snapshot.headCommit, head);
+  const dev = await owner.prepareDev(root);
+  assert.equal(await readFile(path.join(dev.projectRoot, "first.txt"), "utf8"), "first.txt");
+  assert.equal(await readFile(path.join(dev.projectRoot, "second.txt"), "utf8"), "second.txt");
+  await git(root, "merge-base", "--is-ancestor", head, "dev");
+});
+
 test("withdrawal removes only its Task and ordinary Test reintegrates its full result", async (context) => {
   const { root, service, a, b, firstA, firstB, withdraw } = await withdrawalFixture(context);
   await writeFile(path.join(a.projectRoot, "unfinished.txt"), "keep my edits\n", "utf8");
@@ -427,7 +484,7 @@ async function git(cwd, ...args) {
 }
 
 async function repository(context) {
-  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-task-git-"));
+  const root = await mkdtemp(path.join(os.tmpdir(), "tg-"));
   context.after(() => rm(root, { recursive: true, force: true }));
   await git(root, "init", "-b", "main");
   await git(root, "config", "core.autocrlf", "false");
@@ -535,7 +592,7 @@ test("release service closure proves exact published manifest and Done result wi
 
 test("published duplicate proof requires exact clean published main and survivor lineage", async (context) => {
   const { root } = await repositoryWithOrigin(context);
-  const dataDir = path.join(root, "..", `${path.basename(root)}-published-duplicate-data`);
+  const dataDir = path.join(root, "..", `${path.basename(root)}-data`);
   context.after(() => rm(dataDir, { recursive: true, force: true }));
   let publication = null;
   const service = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication });
@@ -716,20 +773,6 @@ async function reviewedDevBootstrapFixture(context, {
   };
 }
 
-test("Test Contour source refuses a repository without dev", async (context) => {
-  const root = await repository(context);
-  const agentHubRoot = path.join(root, "AgentHub");
-  await mkdir(agentHubRoot);
-  await writeFile(path.join(agentHubRoot, "package.json"), "{}\n", "utf8");
-  await git(root, "add", "AgentHub/package.json");
-  await git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "agent hub");
-
-  await assert.rejects(
-    prepareTaskContourSource({ sourceRoot: agentHubRoot, integrationRoot: path.join(root, "data") }),
-    /requires branch dev/u,
-  );
-});
-
 test("repeated Test reuses only the clean exact result still integrated into dev", async (context) => {
   const root = await repository(context);
   const dataDir = path.join(root, "..", `${path.basename(root)}-repeat-data`);
@@ -876,27 +919,10 @@ test("Task Git workspace commits one Task branch and merges it into dev", async 
     resultCommit: result.snapshot.headCommit,
   }), /branch does not match/u);
 
-  const contour = await prepareTaskContourSource({ sourceRoot: agentHubRoot, integrationRoot: dataDir });
-  assert.equal(contour.branch, "dev");
-  assert.equal(contour.headCommit, result.integration.dev.headCommit);
-  assert.equal(contour.sourceRoot, path.join(result.integration.dev.projectRoot, "AgentHub"));
-  assert.equal(await readFile(path.join(contour.sourceRoot, "package.json"), "utf8"), "{}\n");
 
-  const releaseRoot = path.join(root, "..", `${path.basename(root)}-release`);
-  await git(root, "worktree", "add", "-b", "release-fixture", releaseRoot, "HEAD");
-  try {
-    const linkedContour = await prepareTaskContourSource({
-      sourceRoot: path.join(releaseRoot, "AgentHub"),
-      integrationRoot: dataDir,
-    });
-    assert.equal(linkedContour.sourceRoot, path.join(result.integration.dev.projectRoot, "AgentHub"));
-    assert.equal(await readFile(path.join(linkedContour.sourceRoot, "package.json"), "utf8"), "{}\n");
-  } finally {
-    await git(root, "worktree", "remove", "--force", releaseRoot);
-  }
 });
 
-test("a foreign live repository guard waits for the shared dev lock and then admits", async (context) => {
+test("ordinary Claim can prepare its own worktree under a held dev lock", { timeout: 30_000 }, async (context) => {
   const root = await repository(context);
   const dataDir = path.join(root, "..", `${path.basename(root)}-live-guard-data`);
   context.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -919,26 +945,27 @@ test("a foreign live repository guard waits for the shared dev lock and then adm
   const contender = new TaskGitWorkspaceService({ dataDir });
   const ownerTaskId = "31313131-3131-4131-8131-313131313131";
   const contenderTaskId = "32323232-3232-4232-8232-323232323232";
-  const ownerPrepare = owner.prepare({ taskId: ownerTaskId, projectRoot: root });
+  const ownerPrepare = owner.prepare({ taskId: ownerTaskId, projectRoot: root,
+    dependencyOverrideReason: "exercise the explicit release-wait override owner" });
+  ownerPrepare.catch(() => {});
   await ownerEntered;
   const guardDirectory = path.join(dataDir, "task-process-tree-guards", ownerTaskId);
   assert.equal((await readdir(guardDirectory)).length, 1);
 
-  let contenderSettled = false;
-  const contenderPrepare = contender.prepare({ taskId: contenderTaskId, projectRoot: root })
-    .finally(() => { contenderSettled = true; });
-  await wait(100);
-  assert.equal(contenderSettled, false);
-
-  releaseOwner();
-  const [first, second] = await Promise.all([ownerPrepare, contenderPrepare]);
-  assert.equal(first.repositoryRoot, canonicalPath(root));
-  assert.equal(second.repositoryRoot, canonicalPath(root));
+  try {
+    const second = await contender.prepare({ taskId: contenderTaskId, projectRoot: root });
+    assert.equal(second.repositoryRoot, canonicalPath(root));
+    assert.equal(second.headCommit, await git(root, "rev-parse", "refs/heads/main"));
+    assert.equal((await readdir(guardDirectory)).length, 1);
+  } finally {
+    releaseOwner();
+    assert.equal((await ownerPrepare).repositoryRoot, canonicalPath(root));
+  }
   assert.equal(await access(guardDirectory).then(() => true, () => false), true);
   assert.deepEqual(await readdir(guardDirectory), []);
 });
 
-test("an orphan foreign repository guard remains blocked and yields bounded claim no-effect evidence", async (context) => {
+test("repository-owned release-wait override refuses an orphan guard with no-effect evidence", async (context) => {
   const root = await repository(context);
   const otherRoot = await repository(context);
   const dataDir = path.join(root, "..", `${path.basename(root)}-orphan-guard-data`);
@@ -949,12 +976,18 @@ test("an orphan foreign repository guard remains blocked and yields bounded clai
   const guardPath = path.join(
     dataDir, "task-process-tree-guards", foreignTaskId, `${repositoryKey}.json`,
   );
+  const guardsRoot = path.dirname(path.dirname(guardPath));
+  const earlierDirectories = Array.from({ length: 20 }, (_, index) =>
+    path.join(guardsRoot, `20000000-0000-4000-8000-${String(index).padStart(12, "0")}`));
+  await Promise.all(earlierDirectories.map(directory => mkdir(directory, { recursive: true })));
+  await writeFile(path.join(earlierDirectories[0], `${repositoryKey}.json`),
+    JSON.stringify({ version: 1, scope: "task", repositoryRoot: canonicalPath(root) }), "utf8");
   await mkdir(path.dirname(guardPath), { recursive: true });
   await writeFile(guardPath, `${JSON.stringify({ version: 1, repositoryRoot: canonicalPath(root) })}\n`, "utf8");
   const service = new TaskGitWorkspaceService({ dataDir });
   let admissionError;
   await assert.rejects(
-    service.prepare({ taskId, projectRoot: root }),
+    service.prepare({ taskId, projectRoot: root, dependencyOverrideReason: "clear the recorded release wait" }),
     (error) => {
       admissionError = error;
       assert.equal(error.code, "TASK_GIT_REPOSITORY_GUARD_ADMISSION_NO_EFFECT");
@@ -1864,7 +1897,9 @@ test("release adoption requires a selected Task result and stays pinned when ori
     /already has different content/u,
   );
 
-  await assert.rejects(fixture.service.mergeIntoDev(fixture.snapshot), { code: "RELEASE_NATIVE_HISTORY_REQUIRED" });
+  const retainedDev = await git(fixture.root, "rev-parse", "dev");
+  assert.equal((await fixture.service.mergeIntoDev(fixture.snapshot)).integrated, true);
+  assert.equal(await git(fixture.root, "rev-parse", "dev"), retainedDev);
   const adopted = await fixture.service.assertExplicitUpstreamAdoption({
     projectRoot: fixture.root,
     acceptedLocalMainCommit: localMain,
@@ -2097,14 +2132,25 @@ test("release integration synchronizes accepted main once without changing the p
   assert.equal(await readFile(path.join(dev.projectRoot, "dev-only.txt"), "utf8"), "retained dev\n");
 });
 
-test("historical reviewed bootstrap does not authorize a fresh native result", async (context) => {
+test("historical native Test requires exact adoption and keeps dev changelog", async (context) => {
   for (const variant of [{}, { missingProof: true }, { ambiguousProof: true }, { modeMismatch: true }]) {
     await context.test(JSON.stringify(variant), async (child) => {
       const fixture = await reviewedDevBootstrapFixture(child, variant);
-      await assert.rejects(fixture.service.mergeIntoDev(fixture.snapshot), {
-        code: "RELEASE_NATIVE_HISTORY_REQUIRED",
-      });
-      assert.equal(await git(fixture.root, "rev-parse", "dev"), fixture.oldDev);
+      if (variant.missingProof || variant.ambiguousProof) {
+        await assert.rejects(fixture.service.mergeIntoDev(fixture.snapshot), {
+          code: "RELEASE_NATIVE_HISTORY_REQUIRED",
+        });
+        assert.equal(await git(fixture.root, "rev-parse", "dev"), fixture.oldDev);
+      } else {
+        assert.ok(fixture.adoption);
+        assert.equal((await fixture.service.mergeIntoDev(fixture.snapshot)).integrated, true);
+        const head = await git(fixture.root, "rev-parse", "dev");
+        assert.notEqual(head, fixture.oldDev);
+        assert.equal(await git(fixture.root, "ls-tree", head, "app.txt"),
+          await git(fixture.root, "ls-tree", fixture.snapshot.headCommit, "app.txt"));
+        assert.equal(await git(fixture.root, "show", head + ":CHANGELOG.md"),
+          await git(fixture.root, "show", fixture.oldDev + ":CHANGELOG.md"));
+      }
       assert.equal(await git(fixture.devRoot, "status", "--porcelain"), "");
     });
   }
@@ -2425,7 +2471,9 @@ test("known dev sibling context is preview-only while unrelated dev work is pres
   await git(root, "remote", "add", "origin", origin);
   const main = await git(root, "rev-parse", "main");
   const { TaskIntegrationGitService } = await import("../../../src/infrastructure/filesystem/task-integration-git.mjs");
-  const release = new TaskIntegrationGitService({ dataDir: path.join(dataDir, "publication") });
+  const releaseData = path.join(root, "..", `${path.basename(root)}-pub`);
+  context.after(() => rm(releaseData, { recursive: true, force: true }));
+  const release = new TaskIntegrationGitService({ dataDir: releaseData });
   await assert.rejects(release.prepareCandidate({
     projectRoot: root, workspaceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     planRevision: "a".repeat(64), approvedBaseCommit: main,
@@ -2504,6 +2552,7 @@ test("a clean managed Task worktree resolves its declared test dependency locall
   };
   await writeFile(path.join(agentHubRoot, "package.json"), `${JSON.stringify(packageJson, null, 2)}\n`, "utf8");
   await writeFile(path.join(agentHubRoot, "package-lock.json"), `${JSON.stringify(lock, null, 2)}\n`, "utf8");
+  await writeFile(path.join(agentHubRoot, ".npmrc"), "fund=false\n", "utf8");
   await writeFile(path.join(nestedRoot, "package.json"), "{\"name\":\"nested\",\"private\":true}\n", "utf8");
   await writeFile(path.join(nestedRoot, "package-lock.json"), "{\"name\":\"nested\",\"lockfileVersion\":3,\"packages\":{\"\":{\"name\":\"nested\",\"private\":true}}}\n", "utf8");
   await writeFile(path.join(publicTests, "stream-tabs-controller.test.mjs"), [
@@ -2515,7 +2564,7 @@ test("a clean managed Task worktree resolves its declared test dependency locall
     "});",
     "",
   ].join("\n"), "utf8");
-  await git(root, "add", "AgentHub/package.json", "AgentHub/package-lock.json", "AgentHub/tests/public/stream-tabs-controller.test.mjs", "AgentHub/tools/nested/package.json", "AgentHub/tools/nested/package-lock.json");
+  await git(root, "add", "AgentHub/.npmrc", "AgentHub/package.json", "AgentHub/package-lock.json", "AgentHub/tests/public/stream-tabs-controller.test.mjs", "AgentHub/tools/nested/package.json", "AgentHub/tools/nested/package-lock.json");
   await git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "dom test fixture");
   const dataDir = path.join(root, "..", `${path.basename(root)}-data`);
   context.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -2632,7 +2681,9 @@ test("unproven owned npm tree stop fences dependency preparation and the next ow
   };
   await writeFile(path.join(agentHubRoot, "package.json"), `${JSON.stringify(packageJson, null, 2)}\n`, "utf8");
   await writeFile(path.join(agentHubRoot, "package-lock.json"), `${JSON.stringify(lock, null, 2)}\n`, "utf8");
-  await git(root, "add", "AgentHub/package.json", "AgentHub/package-lock.json");
+  // Exercise the Task-local owner. Shared npm has its own guard coverage.
+  await writeFile(path.join(agentHubRoot, ".npmrc"), "fund=false\n", "utf8");
+  await git(root, "add", "AgentHub/.npmrc", "AgentHub/package.json", "AgentHub/package-lock.json");
   await git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "owned npm");
   const dataDir = path.join(root, "..", `${path.basename(root)}-data`);
   context.after(() => rm(dataDir, { recursive: true, force: true }));

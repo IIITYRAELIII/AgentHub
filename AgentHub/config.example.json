@@ -5,8 +5,7 @@
     "miniApp": true,
     "androidApp": true,
     "sharedDashboardBot": false,
-    "codexContextCleanup": false,
-    "testContour": false
+    "codexContextCleanup": false
   },
   "telegramBotToken": "123456789:replace_with_your_bot_token",
   "allowedUserIds": [

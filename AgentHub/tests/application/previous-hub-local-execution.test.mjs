@@ -10,6 +10,7 @@ import { TaskRunRegistry, persistedLocalExecutionIdentity, serializableTaskRun }
 import { restorePersistedTaskRun, createRuntimeStateRestorationComposition } from "../../src/composition/runtime-state-restoration-composition.mjs";
 import { CodexEventService } from "../../src/providers/codex/codex-event-service.mjs";
 import { RuntimeStateStore, readRuntimeState } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { SingleInstanceGuard } from "../../src/infrastructure/process/instance-lock.mjs";
 
 const savedRun = (extra = {}) => ({ id: "saved-run", provider: "codex", threadId: "original-thread",
   turnId: "original-turn", streamId: "stream", clientUserMessageId: "original-client",
@@ -109,6 +110,53 @@ function restoreContext(taskRuns) {
     cancelledManagedClaudeTasks: new Map(), pendingInputs: new Map(), queuedInputs: new Map(),
     desktopMessageReceipts: owner, updateDeferredDesktopReceipt: noop, forwardBundles: new Map() };
 }
+
+test("only the original item restored by the next Hub can explicitly retry an interrupted steer", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-steer-restoration-"));
+  const previousOwner = new SingleInstanceGuard({ dataDir });
+  const nextOwner = new SingleInstanceGuard({ dataDir });
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    await nextOwner.release();
+    await previousOwner.release();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const item = { id: "input", clientUserMessageId: "original", provider: "codex",
+    streamId: "stream", threadId: "thread", projectRoot: dataDir, input: "synthetic" };
+  const receipt = { clientUserMessageId: item.clientUserMessageId, fingerprint: "fixed" };
+  await previousOwner.acquire();
+  runtime = new RuntimeStateStore({ dataDir });
+  await runtime.saveDeferredIntake({ item, destination: "queued", receipt });
+  assert.equal(runtime.reserveDeferredSteer({ ...item, manualAction: "steer" }), true);
+  const reserved = runtime.messageCommand(item.clientUserMessageId);
+  await runtime.close();
+  runtime = null;
+  await previousOwner.release();
+
+  await nextOwner.acquire();
+  runtime = new RuntimeStateStore({ dataDir });
+  const { value } = await runtime.load();
+  assert.throws(() => runtime.reserveDeferredSteer(value.pendingInputs[0]),
+    { code: "ERR_DEFERRED_STEER_CONFLICT" });
+  const context = restoreContext(new TaskRunRegistry());
+  const restored = await createRuntimeStateRestorationComposition({
+    config: { dataDir, deferredInputTtlHours: 24 }, projects: [], maximumDeferredInputs: 100,
+    runtimeStateStore: runtime, canonicalizeProjectRoots: (snapshot) => snapshot,
+    restoreContext: context, snapshotContext: {},
+  });
+  assert.equal(restored.stateLoadFailed, false);
+  const original = context.pendingInputs.get(item.id);
+  assert.equal(original.clientUserMessageId, item.clientUserMessageId);
+  assert.equal(original.manualAction, undefined);
+  assert.deepEqual(runtime.messageCommand(item.clientUserMessageId), reserved);
+  assert.throws(() => runtime.reserveDeferredSteer({ ...original, manualAction: "steer" }),
+    { code: "ERR_DEFERRED_STEER_CONFLICT" });
+  original.manualAction = "steer";
+  assert.equal(runtime.reserveDeferredSteer(original), true);
+  assert.equal(runtime.messageCommand(item.clientUserMessageId).revision, reserved.revision + 1);
+  assert.throws(() => runtime.reserveDeferredSteer(original), { code: "ERR_DEFERRED_STEER_CONFLICT" });
+});
 
 for (const [partition, extra] of [
   ["legacy", {}],

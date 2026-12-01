@@ -53,7 +53,7 @@ export function runtimePointerTransition({ pointer = {}, installed, now = new Da
   const retired = known.retired.filter(r => ![result.current, result.previous].includes(r.releaseId));
   let deferred = null;
   const retiring = known.previous;
-  if (retiring && ![result.current, result.previous].includes(retiring.releaseId)
+  if (retiring && ![result.current, result.previous, result.localWindowRelease].includes(retiring.releaseId)
       && !retired.some(r => r.releaseId === retiring.releaseId)) {
     if (retired.length === MAX_RETIRED_RUNTIMES) deferred = "runtime-retirement-queue-full";
     else retired.push({ ...retiring, retiredAt: now });
@@ -76,7 +76,7 @@ export function runtimeRollbackPointer({ pointer, now = new Date().toISOString()
 export function runtimeRetirementCandidates({ pointer, runningReleaseId, pinnedReleaseIds = [] }) {
   const decoded = decode(pointer);
   if (decoded.kind !== "known") return { candidates: [], reason: "unproven-runtime-retirement" };
-  const keep = new Set([pointer.current, pointer.previous, runningReleaseId, ...pinnedReleaseIds].filter(Boolean));
+  const keep = new Set([pointer.current, pointer.previous, pointer.localWindowRelease, runningReleaseId, ...pinnedReleaseIds].filter(Boolean));
   return { candidates: decoded.value.retired.filter(r => !keep.has(r.releaseId)),
     reason: null, kept: [...keep] };
 }

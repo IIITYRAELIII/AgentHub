@@ -384,8 +384,8 @@ export function codexTurnActivityGroups(turn) {
     }
     const reasoning = codexVisibleReasoning(item);
     if (reasoning) {
-      const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
       const target = responseAnnotationTargetForMessages(annotationMessages);
+      const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
       current = {
         id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
         ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),

@@ -47,6 +47,41 @@ function accountPanel() {
   ].join("");
 }
 
+test("terminal readback keeps the exact projected row on legacy and upgraded journals", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-readback-"));
+  const file = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(file);
+  const legacyReader = new JournalDatabase(file, { readOnly: true });
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "turn-1" };
+  try {
+    const revision = await journal.currentRevision();
+    journal.close();
+    const writer = new DatabaseSync(file);
+    try {
+      writer.exec("DROP INDEX IF EXISTS journal_turn_index_identity_idx");
+      const insert = writer.prepare(`INSERT INTO journal_turn_index
+        (turn_ref, date, day_ms, workspace_id, stream_id, provider, thread_id, turn_id, completed_at_ms, html)
+        VALUES (?, '29.11.2026', 0, 'workspace', 'stream', ?, ?, 'turn-1', ?, '')`);
+      insert.run("older", "codex", "thread-1", 100);
+      insert.run("exact-b", "codex", "thread-1", 200);
+      insert.run("exact-a", "codex", "thread-1", 200);
+      insert.run("other-thread", "codex", "thread-2", 300);
+      insert.run("other-provider", "claude", "thread-1", 400);
+    } finally {
+      writer.close();
+    }
+    const expected = { turnRef: "exact-a", completedAtMs: 200 };
+    assert.deepEqual((await legacyReader.turnProjectionStatus(identity)).index, expected);
+    assert.equal(await journal.currentRevision(), revision);
+    assert.deepEqual((await journal.turnProjectionStatus(identity)).index, expected);
+    assert.equal((await journal.turnProjectionStatus({ ...identity, turnId: "missing" })).indexed, false);
+  } finally {
+    legacyReader.close();
+    journal.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("metadata upsert CAS preserves a concurrent exact record correction", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "journal-title-cas-"));
   const journal = new JournalDatabase(path.join(root, "journal.sqlite"));

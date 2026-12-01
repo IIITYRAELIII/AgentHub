@@ -100,6 +100,33 @@ test("ordinary installed baseline transports exact retained history between sepa
   assert.deepEqual(await f.state(), before);
 });
 
+test("fresh ordinary Await does not inspect an unrelated installation", async t => {
+  const f = await fixture(t);
+  await save(f.runtimeRoot, "current.json", "invalid installed pointer");
+  assert.equal(await f.owner.deriveInstalledLocalSourceBaselineForSelection({
+    ...f.request, ordinarySelection: true,
+  }), null);
+  assert.equal(await git(f.primary, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+    input: f.source + "\n",
+  }), f.source + " missing");
+  await assert.rejects(f.owner.deriveInstalledLocalSourceBaselineForSelection(f.request), SyntaxError);
+});
+
+test("installed baseline proves retained object connectivity once per invocation", async t => {
+  const f = await fixture(t);
+  let walks = 0;
+  const input = { ...f.input, git: (args, options) => {
+    if (args[0] === "rev-list" && args.includes("--missing=print")) walks++;
+    return f.input.git(args, options);
+  } };
+  for (const expected of [1, 2]) {
+    const baseline = await installedNativeHistoryBaseline(input);
+    assert.equal(baseline.sourceBaseCommit, f.source);
+    assert.equal(baseline.sourceBaseTree, f.sourceTree);
+    assert.equal(walks, expected);
+  }
+});
+
 test("installed history transport refuses source, pointer and outside-metadata drift", async t => {
   const f = await fixture(t), before = await f.state();
   await save(f.retained, "AgentHub/server.mjs", "dirty retained source\n");
@@ -124,7 +151,7 @@ test("installed history transport refuses source, pointer and outside-metadata d
   assert.deepEqual(await f.state(), before);
 });
 
-test("native Task Test imports installed history through its existing owned Git lane", async t => {
+test("ordinary Task Test does not import an unrelated installed repair", async t => {
   const f = await fixture(t);
   const owner = new TaskGitWorkspaceService({ dataDir: f.dataDir, readPublication: async () => f.publication, recordTiming: () => {} });
   const task = await owner.prepare({ taskId: "11111111-1111-4111-8111-111111111111", taskNumber: "HUB-1", projectRoot: f.primary });
@@ -137,7 +164,9 @@ test("native Task Test imports installed history through its existing owned Git 
   // History context does not add installed repair content to an unrelated Task.
   assert.equal(await git(integrated.dev.projectRoot, ["show", "HEAD:AgentHub/server.mjs"]), "export const repair = 0;");
   assert.equal(await git(integrated.dev.projectRoot, ["show", "HEAD:AgentHub/feature.mjs"]), "export const selected = true;");
-  assert.equal(await git(f.primary, ["rev-parse", `${f.source}^{tree}`]), f.sourceTree);
+  assert.equal(await git(f.primary, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+    input: `${f.source}\n`,
+  }), `${f.source} missing`);
   const after = await f.state();
   // Task prepare/Test own their normal refs; primary checkout/config/index do not change.
   assert.deepEqual({ ...after, refs: before.refs }, before);

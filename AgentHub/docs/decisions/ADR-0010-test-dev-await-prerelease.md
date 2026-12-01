@@ -8,8 +8,7 @@ the Await-to-`PreRelease` rebuild decision is superseded.
 ## Decision
 
 A Task result is snapshotted and merged into `dev` when the Task reaches
-`testing` or a later implementation status. The shared Test Contour is refreshed
-after successful integration and continues to represent the rolling `dev` head.
+`testing` or a later implementation status.
 
 Acceptance is a separate boundary. Moving a Task to `awaiting_implementation`
 rebuilds `PreRelease` from current `main` plus the exact result commits of all

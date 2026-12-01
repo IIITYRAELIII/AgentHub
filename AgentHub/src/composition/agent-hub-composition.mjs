@@ -35,7 +35,7 @@ const serverStartedAt = new Date().toISOString();
 const serverInstanceId = randomUUID();
 const serverReleaseId = path.basename(AGENT_HUB_ROOT);
 const {
-  globalWorkLogProjectRoots, journalDatabaseFile, testContourJournalDatabaseFile,
+  globalWorkLogProjectRoots, journalDatabaseFile,
   legacyWorkLogLedgerFile,
   legacyWorkLogFile,
   claudeModels: CLAUDE_MODELS,
@@ -78,7 +78,6 @@ const localWebSecret = config.miniApp.enabled
   : "";
 const { value: {
   trustedDeviceStore, taskLifecycle, taskGitWorkspaces, releaseGitWorkspaces,
-  contourExternalEffects,
   codexRolloutContextSanitizer,
   workLogUsageStore, workLogUsageIdentityStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, taskReleasePlanner, preTurnInstructions, taskBoard, taskVoiceTranscriber, hubMcpService, hubMcpServer, mcpAdmissionCoordinator,
   miniAppServer,
@@ -122,6 +121,13 @@ function measureComposition(stage, operation) {
     commandId: `startup:${startupTraceId}`, stage: `startup-${stage}`, transport: "server-runtime",
     metadata: { startupTraceId, operationId: "pre-web-composition" },
   }, operation);
+}
+
+function startCompositionSpan(stage) {
+  return commandTraceService.startBestEffortSpan({
+    commandId: `startup:${startupTraceId}`, stage: `startup-${stage}`, transport: "server-runtime",
+    recordStarted: true, metadata: { startupTraceId, operationId: "pre-web-composition" },
+  });
 }
 
 const { startAgentHub, shutdownAgentHub } = await measureComposition("pre-web-composition", composeAfterInfrastructure);
@@ -249,6 +255,8 @@ async function composeAfterInfrastructure() {
   } = agentHubDeferred;
   const providerApplication = await measureComposition("pre-web-provider-composition", () => createProviderApplicationComposition({
     config,
+    measureStartup: measureComposition,
+    startStartupSpan: startCompositionSpan,
     constants: {
       projects: PROJECTS,
       taskDiffsFile: TASK_DIFFS_FILE,
@@ -281,7 +289,6 @@ async function composeAfterInfrastructure() {
     infrastructure: {
       runJournal,
       taskBoard, taskGitWorkspaces, releaseGitWorkspaces,
-      contourExternalEffects,
       turnEndNotifications,
       workLogUsageStore, workLogUsageIdentityStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, hubMcpService,
       providerTurnTelemetryStore, commandTraceService, codexRolloutContextSanitizer, runtimeStateStore,
@@ -618,7 +625,7 @@ async function composeAfterInfrastructure() {
     runtimeCommandRoot,
     settings: {
       instanceLockFile: INSTANCE_LOCK_FILE,
-      globalWorkLogProjectRoots, journalDatabaseFile, testContourJournalDatabaseFile,
+      globalWorkLogProjectRoots, journalDatabaseFile,
       botMenu: BOT_MENU,
       botCommands: BOT_COMMANDS,
       menuCommands: MENU_COMMANDS,

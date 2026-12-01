@@ -553,7 +553,7 @@ test("production pin navigation survives stale and fresh history until an explic
     // Refresh this still-open focused window. Ordinary Stream replacement
     // legitimately releases a closed column's history (ADR-HUB-343).
     const response = page.waitForResponse((candidate) => {
-      if (!candidate.url().endsWith("/api/control")) return false;
+      if (new URL(candidate.url()).pathname !== "/api/control") return false;
       const body = candidate.request().postDataJSON();
       return body?.action === "select-task" && body?.params?.streamId === "stream-1";
     });
@@ -582,7 +582,7 @@ test("production pin navigation survives stale and fresh history until an explic
       const focusedPosition = await targetPosition(page);
 
       const staleHistoryResponse = page.waitForResponse((candidate) => {
-        if (!candidate.url().endsWith("/api/control")) return false;
+        if (new URL(candidate.url()).pathname !== "/api/control") return false;
         const body = candidate.request().postDataJSON();
         return body?.action === "task-history" && body?.params?.streamId === "stream-1";
       });
@@ -596,16 +596,8 @@ test("production pin navigation survives stale and fresh history until an explic
       assert.ok(Math.abs(afterStale.scrollTop - focusedPosition.scrollTop) <= 2);
       assert.ok(Math.abs(afterStale.top - focusedPosition.top) <= 2);
 
-      const freshHistoryResponse = page.waitForResponse((candidate) => {
-        if (!candidate.url().endsWith("/api/control")) return false;
-        const body = candidate.request().postDataJSON();
-        return body?.action === "select-task" && body?.params?.streamId === "stream-1";
-      });
       try {
-        await Promise.all([
-          freshHistoryResponse,
-          refreshOpenStreamWith(page, controller, navigationSnapshot({ version: "snapshot-2" })),
-        ]);
+        await refreshOpenStreamWith(page, controller, navigationSnapshot({ version: "snapshot-2" }));
       } catch (error) {
         throw new Error(`${error.message}; requests=${JSON.stringify(controller.requests)}`);
       }

@@ -1,11 +1,12 @@
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { taskOccupancyIdentity } from "../../domain/task-runs.mjs";
+import { taskOccupancyIdentity, taskRunKey } from "../../domain/task-runs.mjs";
 import { MESSAGE_COMMAND_LIFETIME_MS } from "../../domain/message-command-expiry.mjs";
 import { streamMessageDelivery } from "../../domain/deferred-input.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+const TERMINAL_STATES_SQL = [...TERMINAL_STATES].map((state) => `'${state}'`).join(", ");
 const ACTIVE_STATES = ["accepted", "queued", "attention-required", "dispatching", "started", "unknown"];
 const DEFAULT_MAX_ACTIVE_COMMANDS = 500;
 const DEFAULT_TERMINAL_HOT_LIMIT = 2_000;
@@ -87,6 +88,9 @@ function configureDatabase(database, now = Date.now) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS message_commands_terminal_idx
       ON message_commands(state, archived_at_ms, terminal_at_ms, client_user_message_id);
+    CREATE INDEX IF NOT EXISTS message_commands_missing_terminal_time_idx
+      ON message_commands(updated_at_ms, client_user_message_id)
+      WHERE terminal_at_ms IS NULL AND state IN (${TERMINAL_STATES_SQL});
     CREATE INDEX IF NOT EXISTS message_commands_occupancy_idx
       ON message_commands(state, occupancy_key, queue_order, accepted_at_ms, client_user_message_id);
   `);
@@ -568,23 +572,10 @@ function overlayRecords(value, records) {
   return state;
 }
 
-function withoutOwnedProjectionRecords(value, records) {
-  if (!records.length || !value || typeof value !== "object") return value;
-  const ids = new Set(records.map((record) => record.clientUserMessageId));
-  const withoutOwned = (values) => (Array.isArray(values)
-    ? values.filter((item) => !ids.has(clientMessageId(item)))
-    : values);
-  return {
-    ...value,
-    pendingInputs: withoutOwned(value.pendingInputs),
-    queuedInputs: withoutOwned(value.queuedInputs),
-    desktopMessageReceipts: withoutOwned(value.desktopMessageReceipts),
-  };
-}
-
 export class MessageCommandLedgerStore {
   #database;
   #now;
+  #restoredSteerRetries = new WeakMap();
   #maxActiveCommands;
   #terminalHotLimit;
   #terminalHotRetentionMs;
@@ -769,6 +760,47 @@ export class MessageCommandLedgerStore {
     return this.#projectSnapshot(value);
   }
 
+  restoreSteerRetry(item) {
+    const record = this.get(item.clientUserMessageId);
+    if (record?.item?.id === item.id && record.item.manualAction === "steer") {
+      this.#restoredSteerRetries.set(item, record.revision);
+    }
+  }
+
+  reserveSteer(item) {
+    const record = this.get(item?.clientUserMessageId);
+    if (!record) return false;
+    const occupancy = taskOccupancyIdentity(item);
+    const original = record.item;
+    const originalProvider = String(original?.provider ?? "").trim().toLowerCase();
+    const originalThread = String(original?.threadId ?? "").trim();
+    const originalStream = String(original?.streamId ?? "").trim();
+    const bindingChanged = record.occupancyBinding === "exact"
+      ? occupancy?.key !== record.occupancyKey
+      : (record.occupancyBinding === "provisional" && taskRunKey({ streamId: item.streamId }) !== record.occupancyKey)
+        || (originalStream && String(item.streamId ?? "").trim() !== originalStream)
+        || (originalProvider && String(item.provider ?? "").trim().toLowerCase() !== originalProvider)
+        || (originalThread && String(item.threadId ?? "").trim() !== originalThread)
+        || (original?.projectRoot && (!item.projectRoot || taskRunKey({ projectRoot: original.projectRoot })
+          !== taskRunKey({ projectRoot: item.projectRoot })));
+    if (item.manualAction !== "steer" || item.id !== record.item?.id
+      || !["accepted", "queued", "attention-required"].includes(record.state)
+      || record.dispatchRun || record.result?.providerAccepted === true
+      || record.receipt?.result?.providerAccepted === true
+      || bindingChanged
+      || (original.manualAction === "steer" && this.#restoredSteerRetries.get(item) !== record.revision)) {
+      throw Object.assign(new Error("Deferred command changed before steer reservation"), {
+        code: "ERR_DEFERRED_STEER_CONFLICT",
+      });
+    }
+    const { changed } = this.#projectSnapshot({ pendingInputs: [item] }, record);
+    if (changed !== 1) throw Object.assign(new Error("Deferred steer reservation was not committed"), {
+      code: "ERR_DEFERRED_STEER_CONFLICT",
+    });
+    this.#restoredSteerRetries.delete(item);
+    return true;
+  }
+
   reserveDispatch(item, receipt, timing = {}) {
     const started = performance.now();
     const record = this.get(item?.clientUserMessageId);
@@ -861,11 +893,18 @@ export class MessageCommandLedgerStore {
     const pending = inputByClientId(value, "pendingInputs");
     const queued = inputByClientId(value, "queuedInputs");
     const runs = runByClientId(value);
-    const evidenceIds = new Set([...receipts.keys(), ...pending.keys(), ...queued.keys(), ...runs.keys()]);
-    // Snapshot projection owns only the identities present in this snapshot.
-    // Do not hydrate every other active lane merely to discard it afterwards.
-    const records = exactRecord ? [exactRecord] : [...evidenceIds].map(id => this.get(id))
-      .filter(record => record && ACTIVE_STATES.includes(record.state));
+    let records = [exactRecord];
+    if (!exactRecord) {
+      const evidenceIds = new Set([...receipts.keys(), ...pending.keys(), ...queued.keys(), ...runs.keys()]);
+      if (!evidenceIds.size) return { scanned: 0, changed: 0 };
+      // Final receipts can still be in RAM. Filter by active state before
+      // reading their payloads and reuse the statement for the exact IDs.
+      const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
+      const find = this.#database.prepare(`
+        SELECT * FROM message_commands WHERE client_user_message_id = ? AND state IN (${placeholders})
+      `);
+      records = [...evidenceIds].map(id => recordFromRow(find.get(id, ...ACTIVE_STATES))).filter(Boolean);
+    }
     if (!records.length) return { scanned: 0, changed: 0 };
     const update = this.#database.prepare(`
       UPDATE message_commands
@@ -1299,11 +1338,25 @@ export class MessageCommandLedgerStore {
   }
 
   withoutOwnedProjections(value) {
-    return withoutOwnedProjectionRecords(value, this.#recordsForSnapshot(value, { referencedOnly: true }));
+    if (!value || typeof value !== "object") return value;
+    const projectionKeys = ["pendingInputs", "queuedInputs", "desktopMessageReceipts"];
+    const ids = new Set(projectionKeys.flatMap(key => (
+      Array.isArray(value[key]) ? value[key].map(clientMessageId).filter(Boolean) : []
+    )));
+    if (!ids.size) return value;
+    const owns = this.#database.prepare("SELECT 1 FROM message_commands WHERE client_user_message_id = ?");
+    const owned = new Set([...ids].filter(id => owns.get(id)));
+    if (!owned.size) return value;
+    const compacted = { ...value };
+    for (const key of projectionKeys) {
+      compacted[key] = Array.isArray(value[key])
+        ? value[key].filter(item => !owned.has(clientMessageId(item))) : value[key];
+    }
+    return compacted;
   }
 
-  #recordsForSnapshot(value, { referencedOnly = false } = {}) {
-    const records = new Map((referencedOnly ? [] : this.projectionRecords())
+  #recordsForSnapshot(value) {
+    const records = new Map(this.projectionRecords()
       .map((record) => [record.clientUserMessageId, record]));
     // A stale snapshot can still reference a command whose payload was archived.
     // Resolve only those exact IDs; tombstones remain authority beyond hot retention.
@@ -1311,8 +1364,8 @@ export class MessageCommandLedgerStore {
       ...(Array.isArray(value?.pendingInputs) ? value.pendingInputs : []),
       ...(Array.isArray(value?.queuedInputs) ? value.queuedInputs : []),
       ...(Array.isArray(value?.desktopMessageReceipts) ? value.desktopMessageReceipts : []),
-      ...(!referencedOnly && Array.isArray(value?.activeRuns) ? value.activeRuns : []),
-      ...(!referencedOnly && value?.activeRun ? [value.activeRun] : []),
+      ...(Array.isArray(value?.activeRuns) ? value.activeRuns : []),
+      ...(value?.activeRun ? [value.activeRun] : []),
     ]) {
       const id = clientMessageId(item);
       if (!id || records.has(id)) continue;
@@ -1331,12 +1384,13 @@ export class MessageCommandLedgerStore {
       UPDATE message_commands
       SET terminal_at_ms = COALESCE(updated_at_ms, accepted_at_ms)
       WHERE client_user_message_id IN (
-        SELECT client_user_message_id FROM message_commands
-        WHERE state IN (${placeholders}) AND terminal_at_ms IS NULL
+        SELECT client_user_message_id
+        FROM message_commands INDEXED BY message_commands_missing_terminal_time_idx
+        WHERE terminal_at_ms IS NULL AND state IN (${TERMINAL_STATES_SQL})
         ORDER BY updated_at_ms, client_user_message_id
         LIMIT ?
       )
-    `).run(...terminalStates, this.#terminalArchiveBatch);
+    `).run(this.#terminalArchiveBatch);
     const hotCount = Number(this.#database.prepare(`
       SELECT COUNT(*) AS count FROM message_commands
       WHERE state IN (${placeholders}) AND archived_at_ms IS NULL

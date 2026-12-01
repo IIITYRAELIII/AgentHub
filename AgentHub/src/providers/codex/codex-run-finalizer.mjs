@@ -1,5 +1,5 @@
 import { emptyTokenUsage, formatTurnTokenUsage } from "../../domain/token-usage.mjs";
-import { turnEndKey } from "../../application/turn-end-notifications.mjs";
+import { normalizedCompletion, turnEndKey } from "../../application/turn-end-notifications.mjs";
 import { conciseTurnTitle } from "../../application/turn-title.mjs";
 
 function exactRunChangedFiles(run) {
@@ -43,6 +43,7 @@ export class CodexRunFinalizer {
     deliverTerminal,
     markRunCompleted,
     completeRun,
+    commandTrace = null,
     resolveTerminalAttachments = async () => [],
     formatUsage = formatTurnTokenUsage,
     titleForAnswer = conciseTurnTitle,
@@ -61,6 +62,7 @@ export class CodexRunFinalizer {
     this.deliverTerminal = deliverTerminal;
     this.markRunCompleted = markRunCompleted;
     this.completeRun = completeRun;
+    this.commandTrace = commandTrace;
     this.resolveTerminalAttachments = resolveTerminalAttachments;
     this.formatUsage = formatUsage;
     this.titleForAnswer = titleForAnswer;
@@ -148,7 +150,10 @@ export class CodexRunFinalizer {
       toolMetricsKnown: tracker.toolMetricsKnown === true || run.toolMetricsKnown === true,
     };
     const completion = this.notifications.recordCompletion(completionInput)
-      ?? exactTerminalCompletion(existingCompletion, completionInput);
+      ?? normalizedCompletion({
+        ...exactTerminalCompletion(existingCompletion, completionInput),
+        completedAt: existingCompletion?.completedAt ?? "",
+      });
     const visibleAnswer = String(completion.finalAnswer ?? answer ?? "").trim();
     const resolvedTracker = {
       usage: completion.usage,
@@ -160,7 +165,7 @@ export class CodexRunFinalizer {
     };
     const shouldDeliver = deliver ?? (run.telegramDeliveryRequested !== false);
     const message = [visibleAnswer, this.formatUsage(resolvedTracker)].filter(Boolean).join("\n\n");
-    const telegramRequested = shouldDeliver && Number.isSafeInteger(completion.chatId);
+    const telegramRequested = shouldDeliver && Number.isSafeInteger(completion.chatId) && completion.chatId !== 0;
     let committed;
     try {
       committed = await this.commitTerminal(completion, {
@@ -216,11 +221,17 @@ export class CodexRunFinalizer {
       ),
     );
     run.terminalRevision = Number(committed.terminal?.terminalRevision) || null;
-    await this.markRunCompleted(run);
+    const measureCompletion = (stage, operation) => this.commandTrace?.measureBestEffort?.({
+      commandId: completion.clientUserMessageId,
+      stage,
+      transport: "server-runtime",
+      metadata: { provider: "codex", threadId: run.threadId, turnId: completedTurnId },
+    }, operation) ?? operation();
+    await measureCompletion("terminal-prepare-admission-release", () => this.markRunCompleted(run));
     this.turnStarts.delete(startKey);
     // The durable terminal owns delivery retries. Release admission and start
     // reserved post-turn maintenance before optional outbox materialization.
-    await this.completeRun(run);
+    await measureCompletion("terminal-admission-release", () => this.completeRun(run));
     let deliveryResult = null;
     try {
       deliveryResult = await this.deliverTerminal(committed.outbox);

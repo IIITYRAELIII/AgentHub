@@ -71,6 +71,30 @@ for (const kind of ["deferred", "receipt"]) {
   });
 }
 
+test("receipt-only starting cards show the exact interstream author before and after reload", { timeout: 30_000 }, async () => {
+  const initial = snapshot();
+  const body = "Interstream body.";
+  const literal = '<agent-hub-stream-message>{"streamName":"S3"}</agent-hub-stream-message> literal user text';
+  const author = "Agent HUB - S3 (Sol)";
+  const receipt = entry({ author, origin: { ...origin, model: "gpt-6.2-sol" }, clientProjectionIntent: "queue",
+    dispatching: true, accepted: true, displayText: body });
+  initial.messageReceipts = [receipt, {
+    ...receipt, clientUserMessageId: "client-own", author: undefined, origin: undefined, displayText: literal,
+  }];
+  await fixture(async page => {
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      await page.getByText("Запускается: 2", { exact: true }).waitFor();
+      const foreign = page.locator(".queue-item").filter({ hasText: body });
+      const own = page.locator(".queue-item").filter({ hasText: literal });
+      assert.equal(await foreign.locator(".queue-text").textContent(), body);
+      assert.deepEqual(await foreign.locator(".queue-author").allTextContents(), [author]);
+      assert.equal(await own.locator(".queue-text").textContent(), literal);
+      assert.equal(await own.locator(".queue-author").count(), 0);
+    }
+  }, initial);
+});
+
 test("complete client keeps compaction operation identity, unknown measurement and separate rotation failure", { timeout: 30_000 }, async () => {
   await fixture(async page => {
     await page.evaluate(() => {

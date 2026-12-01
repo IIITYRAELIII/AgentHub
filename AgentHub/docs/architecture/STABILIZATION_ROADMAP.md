@@ -61,5 +61,5 @@ enter the release; compatible hunks are integrated by Git evidence.
 - Exercise burst, large state, SQLite lock, crash boundary, lost response,
   duplicate/reorder and restart sweeps.
 
-Exit: PERF-001 budgets pass in Test Contour and the same-ID correctness matrix
+Exit: PERF-001 budgets pass on the installed runtime and the same-ID correctness matrix
 reports zero duplicate effects and zero lost acknowledged commands.

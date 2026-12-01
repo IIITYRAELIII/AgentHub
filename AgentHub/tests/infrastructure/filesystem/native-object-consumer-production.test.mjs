@@ -101,6 +101,29 @@ test("new native consumer links only its input closure, preserving shared pool a
     assert.equal(consumer.ino, pool.ino); assert.equal(consumer.dev, pool.dev);
     assert.ok(consumer.nlink >= 2n);
   }
+  // A repack can mix both histories with an archive-only object. The first
+  // exact projection must stay private and be shared by subsequent consumers.
+  await gitAt(objects.repository, ["update-ref", "refs/agent-hub/archive-fixture", loose]);
+  await gitAt(objects.repository, ["gc", "--prune=now"]);
+  const mixed = path.join(root, "mixed"), repeated = path.join(root, "repeated");
+  await objects.provision({ sourceRoot: source, repository: mixed, inputs: [selected], identityHash: hash("projection") });
+  await objects.provision({ sourceRoot: source, repository: repeated, inputs: [selected], identityHash: hash("projection again") });
+  const firstProjection = path.join(mixed, ".git", "objects", "pack");
+  const secondProjection = path.join(repeated, ".git", "objects", "pack");
+  const projectedFiles = await readdir(firstProjection);
+  assert.equal(projectedFiles.length, 2);
+  assert.deepEqual(await readdir(secondProjection), projectedFiles);
+  for (const file of projectedFiles) {
+    const [before, after] = await Promise.all([firstProjection, secondProjection]
+      .map(root => lstat(path.join(root, file), { bigint: true })));
+    assert.equal(before.ino, after.ino);
+    assert.equal(before.dev, after.dev);
+  }
+  for (const root of [mixed, repeated]) {
+    await assert.rejects(gitAt(root, ["cat-file", "-e", loose]));
+    await assert.rejects(gitAt(root, ["cat-file", "-e", unrelated]));
+    await gitAt(root, ["fsck", "--full", selected]);
+  }
   // An unpaired foreign pack cannot turn an incomplete new consumer into a
   // success, and clearing that fixture obstruction does not replay its intent.
   const broken = path.join(objects.repository, "objects", "pack", "pack-" + "a".repeat(40) + ".pack");

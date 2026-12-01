@@ -33,6 +33,7 @@ function summary() {
 // No filesystem sweep or deletion authority lives in this service.
 export class StorageRetentionService {
   #flight = null;
+  #activity = null;
   #stopped = true;
   #closed = false;
   #last = { state: "not-run" };
@@ -74,18 +75,46 @@ export class StorageRetentionService {
       void this.runOnce().catch(() => {
         this.#last = { state: "deferred", reason: "owner-unavailable", retry: true };
         this.logger.warn?.("Storage retention deferred; original owner intents are retained.");
-      }).finally(() => this.#schedule(this.#last.more ? 10_000 : this.#last.pending || this.#last.retry ? 60_000 : this.intervalMs));
+      }).finally(() => {
+        const pending = (this.#last.pending ?? 0) - (this.#last.retainedPending ?? 0);
+        this.#schedule(this.#last.more ? 10_000 : pending || this.#last.retry ? 60_000 : this.intervalMs);
+      });
     }, delay);
   }
 
   stop() { this.#closed = true; this.#stopped = true; this.timers?.clear?.(TIMER); }
   async close() { this.stop(); await this.#flight; }
 
-  runOnce() {
-    if (this.#flight) return this.#flight;
-    this.#flight = Promise.resolve().then(() => this.withLease(lease => this.#run(lease)))
-      .finally(() => { this.#flight = null; });
+  restartActivity() {
+    if (!this.#flight) return null;
+    const { startedAt, ...activity } = this.#activity;
+    return { ...activity, elapsedMs: Math.max(0, this.clock() - startedAt) };
+  }
+
+  async #during(phase, action, identity = {}) {
+    const previous = this.#activity;
+    this.#activity = { phase, ...identity, startedAt: this.clock() };
+    try { return await action(); }
+    finally { this.#activity = previous; }
+  }
+
+  #startPass(approved = null) {
+    if (this.#closed || this.isStopping()) {
+      return Promise.resolve({ state: "deferred", reason: "runtime-not-ready-or-isolated", retry: true });
+    }
+    this.#activity = { phase: "lease", startedAt: this.clock() };
+    this.#flight = Promise.resolve().then(() => this.withLease(async lease => {
+      try { return await this.#during("pass", () => this.#run(lease, approved)); }
+      finally { this.#activity = { phase: "lease-release", startedAt: this.clock() }; }
+    })).finally(() => {
+      this.#flight = null;
+      this.#activity = null;
+    });
     return this.#flight;
+  }
+
+  runOnce() {
+    return this.#flight ?? this.#startPass();
   }
 
   // An explicit operational consumer may confirm only exact owner previews.
@@ -106,18 +135,16 @@ export class StorageRetentionService {
       identities.add(key);
     }
     if (this.#flight) throw new Error("Retention owner is already running");
-    this.#flight = Promise.resolve().then(() => this.withLease(lease => this.#run(lease, approved)))
-      .finally(() => { this.#flight = null; });
-    return this.#flight;
+    return this.#startPass(approved);
   }
 
   // Retry only canonical SQL bookkeeping, never owner preview/effect/reconcile.
   // A contended create keeps its original identity throughout the bounded wait.
   #write(lease, operation, requestId) {
-    return this.store.runMaintenanceMutation(async () => {
+    return this.#during("checkpoint", () => this.store.runMaintenanceMutation(async () => {
       await lease.assertOwned();
       return operation();
-    }, { requestId });
+    }, { requestId }), { retentionOperationId: requestId });
   }
 
   #create(lease, input) {
@@ -147,8 +174,9 @@ export class StorageRetentionService {
         await lease.assertOwned();
         let result;
         try {
-          result = await owner.reconcile({ candidate: child.metadata.candidate, binding: child.metadata.binding,
-            operationId: child.operationId, context });
+          result = await this.#during("reconcile", () => owner.reconcile({
+            candidate: child.metadata.candidate, binding: child.metadata.binding, operationId: child.operationId, context,
+          }), { owner: owner.id, retentionOperationId: child.operationId });
         } catch { result = { status: "unknown", reason: "owner-outcome-unknown" }; }
         return { child, result: bounded(result) };
       }
@@ -162,7 +190,7 @@ export class StorageRetentionService {
         return { child, prepared: { candidate: child.metadata.candidate, binding: child.metadata.binding, scope } };
       }
     }
-    const preview = await owner.preview({ candidate, context });
+    const preview = await this.#during("preview", () => owner.preview({ candidate, context }), { owner: owner.id });
     if (preview?.status !== "eligible") return { child, result: { status: "retained", reason: reason(preview?.reason) } };
     const binding = bounded(preview.binding);
     if (approvedBinding && JSON.stringify(approvedBinding) !== JSON.stringify(binding)) {
@@ -177,31 +205,63 @@ export class StorageRetentionService {
   async #run(lease, approved = null) {
     const started = this.clock();
     let used = 0;
-    const context = structuredClone(await this.readContext());
+    const context = structuredClone(await this.#during("context", () => this.readContext()));
     if (!context?.ready || !context?.releaseId || context?.isolated || context?.busy || (this.#closed || this.isStopping())) {
       return this.#last = { state: "deferred", reason: "runtime-not-ready-or-isolated", retry: Boolean(context?.releaseId && !context?.isolated) };
     }
     await lease.assertOwned();
     let parent = this.store.get(ROOT_ID) ?? await this.#create(lease, { operationId: ROOT_ID, kind: KIND, ...SCOPE,
-      metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id), pending: [], summary: summary() } });
+      metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id),
+        pending: [], retainedHistoricalPending: [], summary: summary() } });
     const ownerIds = this.owners.map(o => o.id);
     const approvedSubset = approved && Array.isArray(parent.metadata.ownerIds) && ownerIds.every(id => parent.metadata.ownerIds.includes(id));
     const ownerListChanged = !approvedSubset && JSON.stringify(parent.metadata.ownerIds) !== JSON.stringify(ownerIds);
+    if (approvedSubset && JSON.stringify(parent.metadata.ownerIds.filter(id => ownerIds.includes(id))) !== JSON.stringify(ownerIds)) {
+      return this.#last = { state: "deferred", reason: "retention-policy-incompatible" };
+    }
     const oldOwners = ["native-merge-transport", "runtime-release", "release-generation-transport"];
+    const installedOwners = ["runtime-update-backup", ...oldOwners.slice(0, 2)];
+    const generationOwners = ["runtime-update-backup", ...oldOwners];
+    const selectedOwners = [...generationOwners, "release-selected-repository"];
+    const artifactOwners = [...selectedOwners, "task-git-artifact"];
     const prior = parent.metadata.ownerIds;
-    const knownUpgrade = JSON.stringify(prior) === JSON.stringify(["runtime-update-backup"])
+    const historicalUpgrade = JSON.stringify(prior) === JSON.stringify(["runtime-update-backup"])
       && JSON.stringify(ownerIds) === JSON.stringify(["runtime-update-backup", "native-merge-transport", "runtime-release"])
       || Array.isArray(prior) && prior.length >= 1 && prior.length <= 3
       && JSON.stringify(prior) === JSON.stringify(oldOwners.slice(0, prior.length))
       && (JSON.stringify(ownerIds) === JSON.stringify(oldOwners)
-        || JSON.stringify(ownerIds) === JSON.stringify(["runtime-update-backup", ...oldOwners]));
+        || JSON.stringify(ownerIds) === JSON.stringify(generationOwners)
+        || JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
+        || JSON.stringify(ownerIds) === JSON.stringify(artifactOwners));
+    const selectedAppend = JSON.stringify(prior) === JSON.stringify(["runtime-update-backup", "native-merge-transport", "runtime-release"])
+      && JSON.stringify(ownerIds) === JSON.stringify(artifactOwners)
+      || JSON.stringify(prior) === JSON.stringify(generationOwners)
+      && (JSON.stringify(ownerIds) === JSON.stringify(selectedOwners)
+        || JSON.stringify(ownerIds) === JSON.stringify(artifactOwners))
+      || JSON.stringify(prior) === JSON.stringify(selectedOwners)
+        && JSON.stringify(ownerIds) === JSON.stringify(artifactOwners);
+    const knownUpgrade = historicalUpgrade || selectedAppend;
+    // Retain historical v4 pending originals. A reduced installed owner set
+    // can work against that canonical registry without rewriting its owners.
+    // The full composition keeps its established migration paths.
+    const historicalRegistry = parent.metadata.policyVersion === STORAGE_RETENTION_POLICY_VERSION
+      && [generationOwners, selectedOwners, artifactOwners].some(ids => JSON.stringify(prior) === JSON.stringify(ids));
+    const installedSubset = historicalRegistry && JSON.stringify(ownerIds) === JSON.stringify(installedOwners);
     if (TERMINAL.has(parent.status) || parent.metadata.version !== STORAGE_RETENTION_VERSION
         || ![undefined, 1, 2, 3, STORAGE_RETENTION_POLICY_VERSION].includes(parent.metadata.policyVersion)
-        || (ownerListChanged && !knownUpgrade)) {
+        || (ownerListChanged && !knownUpgrade && !installedSubset)) {
       return this.#last = { state: "deferred", reason: "retention-policy-incompatible" };
     }
     let state = bounded(parent.metadata);
     if (knownUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
+    if (selectedAppend && !historicalUpgrade) {
+      Object.assign(state, { ownerIndex: parent.metadata.ownerIndex, cursor: parent.metadata.cursor });
+    }
+    if (historicalRegistry && !approved && state.retainedHistoricalPending === undefined) {
+      state.retainedHistoricalPending = state.pending.map(record => record.operationId);
+    }
+    const retained = new Set(state.retainedHistoricalPending ?? []);
+    const canContinue = record => !retained.has(record.operationId) && (!installedSubset || ownerIds.includes(record.owner));
     state.policyVersion = STORAGE_RETENTION_POLICY_VERSION;
     const cycle = `${context.releaseId}:${Math.floor(this.now().getTime() / this.intervalMs)}`;
     if (!approved && state.cycle !== cycle) Object.assign(state, { cycle, ownerIndex: 0, cursor: null, summary: summary() });
@@ -228,14 +288,17 @@ export class StorageRetentionService {
     };
     const settle = async (owner, candidate, record = null, approvedBinding = null) => {
       used += 1;
-      const fresh = await this.readContext();
+      const fresh = await this.#during("context", () => this.readContext(), { owner: owner.id });
       if (!fresh?.ready || fresh.isolated || fresh.busy || fresh.releaseId !== context.releaseId || (this.#closed || this.isStopping())) return false;
+      if (!approved && state.pending.some(p => retained.has(p.operationId) && p.owner === owner.id && p.candidate.id === candidate.id)) {
+        return true;
+      }
       let step = await this.#unit(owner, candidate, fresh, lease, record, approvedBinding);
       if (step.prepared) {
-        const admission = await this.readContext();
+        const admission = await this.#during("context", () => this.readContext(), { owner: owner.id });
         if (!admission?.ready || admission.isolated || admission.busy || admission.releaseId !== context.releaseId
             || (this.#closed || this.isStopping())) return false;
-        if (state.pending.length >= 8 && !state.pending.some(p => p.operationId === step.child?.operationId)) {
+        if (state.pending.filter(canContinue).length >= 8 && !state.pending.some(p => p.operationId === step.child?.operationId)) {
           account({ status: "retained", reason: "pending-owner-budget" }); return true;
         }
         let child = step.child ?? await this.#create(lease, { kind: KIND, ...SCOPE, threadId: step.prepared.scope,
@@ -254,13 +317,17 @@ export class StorageRetentionService {
         if (this.clock() - started >= this.budgetMs) return false;
         await lease.assertOwned();
         child = await this.#update(child, { status: running(child), phase: "pruning", metadata: { admitted: true } }, lease);
-        const effectContext = await this.readContext();
+        const effectContext = await this.#during("context", () => this.readContext(),
+          { owner: owner.id, retentionOperationId: child.operationId });
         if (!effectContext?.ready || effectContext.isolated || effectContext.busy
             || effectContext.releaseId !== context.releaseId || (this.#closed || this.isStopping())) return false;
         await lease.assertOwned();
         try {
-          step = { child, result: bounded(await owner.prune({ candidate: child.metadata.candidate,
-            binding: child.metadata.binding, operationId: child.operationId, context: admission })) };
+          const result = await this.#during("prune", () => owner.prune({
+            candidate: child.metadata.candidate, binding: child.metadata.binding,
+            operationId: child.operationId, context: admission,
+          }), { owner: owner.id, retentionOperationId: child.operationId });
+          step = { child, result: bounded(result) };
         } catch {
           step = { child, result: { status: "unknown", reason: "owner-outcome-unknown" } };
         }
@@ -286,6 +353,7 @@ export class StorageRetentionService {
           await this.#write(lease, () => this.store.settle(step.child.operationId,
             { succeeded: true, phase: result.status, metadata: { result } }), step.child.operationId);
           state.pending = state.pending.filter(p => p.operationId !== step.child.operationId);
+          if (retained.delete(step.child.operationId)) state.retainedHistoricalPending = [...retained];
         }
       }
       account(result);
@@ -304,18 +372,22 @@ export class StorageRetentionService {
     }
     // One uncertain resource cannot starve all other artifact owners. Its SAME
     // original operation is reconciled; it is never submitted as a fresh effect.
-    if (state.pending.length && used < this.maxUnits && !(this.#closed || this.isStopping())) {
-      const record = state.pending.shift(); state.pending.push(record);
+    const nextPending = state.pending.findIndex(canContinue);
+    if (nextPending >= 0 && used < this.maxUnits && !(this.#closed || this.isStopping())) {
+      const [record] = state.pending.splice(nextPending, 1);
+      state.pending.push(record);
       const owner = this.owners.find(o => o.id === record.owner);
       if (!owner) throw new Error("retention-owner-missing");
-      if (!await settle(owner, record.candidate, record)) return this.#last = { state: "deferred", more: true };
+      if (owner.reconcileInBackground !== false
+          && !await settle(owner, record.candidate, record)) return this.#last = { state: "deferred", more: true };
       await save();
     }
     let deferred = false, retry = false;
     while (state.ownerIndex < this.owners.length && used < this.maxUnits
         && this.clock() - started < this.budgetMs && !(this.#closed || this.isStopping())) {
       const owner = this.owners[state.ownerIndex];
-      const page = await owner.list({ after: state.cursor, limit: this.maxUnits - used, context });
+      const page = await this.#during("list", () => owner.list({ after: state.cursor, limit: this.maxUnits - used, context }),
+        { owner: owner.id });
       retry ||= page.retry === true;
       if (!Array.isArray(page?.items) || page.items.length > this.maxUnits - used || typeof page.done !== "boolean") throw new Error("retention-discovery-budget");
       if (!page.items.length && !page.done) throw new Error("retention-discovery-no-progress");
@@ -334,7 +406,7 @@ export class StorageRetentionService {
     const more = state.ownerIndex < this.owners.length;
     if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
-      more, retry, pending: state.pending.length, ...state.summary };
+      more, retry, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
     return this.status();
   }
 }

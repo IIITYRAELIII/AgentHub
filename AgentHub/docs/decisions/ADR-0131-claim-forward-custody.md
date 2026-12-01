@@ -143,8 +143,7 @@ Ordinary subsequent prepare/snapshot/Test/result-ref/Await use only the new
 physical source and epoch refs while retaining the registered logical repository
 and publication identity. Native Test imports immutable objects from the private
 repository under the existing dev lease; canonical composition does not take
-old shared Task result refs as current authority. Contour database copies retain
-history but do not gain the production data-root capability. An isolated source
+old shared Task result refs as current authority. Database copies retain history but do not gain the production data-root capability. An isolated source
 and its retained WIP are not implicitly retired by generic Task cleanup; artifact
 retirement remains a separate, explicit owning prerequisite.
 

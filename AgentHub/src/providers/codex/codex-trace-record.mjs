@@ -1,4 +1,4 @@
-// Compaction snapshots, user input and tool results are not agent trace items. Validate their
+// Compaction snapshots, user input, tool results and item completion events are not trace items. Validate their
 // complete JSON structure without materializing large input/history strings.
 // No projected record may supply trace content, lifecycle state or identity.
 export class IgnoredTraceRecord {
@@ -82,6 +82,7 @@ export class IgnoredTraceRecord {
     try { entry = JSON.parse(this.#output.subarray(0, this.#length).toString("utf8")); }
     catch { throw new Error("Trace source contains an invalid record"); }
     const ignored = entry?.type === "compacted"
+      || entry?.type === "event_msg" && entry.payload?.type === "item_completed"
       || entry?.type === "response_item" && (entry.payload?.type === "message" && entry.payload.role === "user"
         || ["custom_tool_call_output", "customToolCallOutput", "function_call_output", "functionCallOutput"]
           .includes(entry.payload?.type));

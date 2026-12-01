@@ -39,9 +39,9 @@ test("extension maintenance uses only its pinned independent Python installer an
     child.once("close", code => resolve({ code, stdout, stderr }));
   });
   for (const action of ["extension-install", "extension-remove"]) {
-    const output = await run(action, { profile: "test-contour", source_revision: "a".repeat(40) });
+    const output = await run(action, { profile: "production", source_revision: "a".repeat(40) });
     assert.equal(output.code, 0, output.stderr);
-    assert.deepEqual(JSON.parse(output.stdout).result, { action, profile: "test-contour",
+    assert.deepEqual(JSON.parse(output.stdout).result, { action, profile: "production",
       source_revision: "a".repeat(40), sourceRoot: source });
   }
   const drift = await run("extension-install", {}, { ...env, AGENT_HUB_RELEASE_TOOLS_SHA256: "0".repeat(64) });

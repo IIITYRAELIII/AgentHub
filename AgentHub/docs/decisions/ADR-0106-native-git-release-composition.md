@@ -127,11 +127,7 @@ outside source implementation authorization.
 
 ## Evidence required for implementation acceptance
 
-Native admission, pending-intent readback and terminal validators retain the
-existing recording-contour exclusion at every public Git-owner entry, before
-argument, lease or source processing. Read-only validation of a real referenced
-repository is also excluded in that literal recording contour; the ordinary
-owner retains its existing native validation and terminal fences.
+The native Git owner retains its existing native validation and terminal fences.
 
 Real isolated Git/SQLite public Test/Await, complete multi-commit correction,
 native shared-file conflict and resume, selection removal/Test-only exclusion,

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 
 // Read-only projection of EXISTING Task/MCP lifecycle ownership, never a new
 // registry, migration, terminal repair or inference from a missing process.
-export function nativeCaptureRetirementEvidence(dataDir, taskId, requiredOriginalId) {
+export function nativeCaptureRetirementEvidence(dataDir, taskId, requiredOriginalId, { retainStoppedUnknown = false } = {}) {
   const db = new DatabaseSync(path.join(dataDir, "journal.sqlite"), { readOnly: true });
   try {
     db.exec("PRAGMA query_only=ON");
@@ -24,9 +24,13 @@ export function nativeCaptureRetirementEvidence(dataDir, taskId, requiredOrigina
         UNION SELECT operation_id FROM hub_task_lifecycle_outcomes WHERE task_id=?)
       ORDER BY request_id`).all(taskId, taskId, taskId, taskId);
     if (!originals.some(row => row.request_id === requiredOriginalId)) throw new Error("Original native capture lacks canonical Task custody");
-    const unresolved = originals.filter(row => !["succeeded", "failed"].includes(row.status)
-      || !["succeeded", "failed"].includes(row.receipt_state)
-      || JSON.parse(row.task_execution_json || "null")?.cancellation?.phase === "requested");
+    const unresolved = originals.filter(row => {
+      const cancellation = JSON.parse(row.task_execution_json || "null")?.cancellation;
+      return !["succeeded", "failed"].includes(row.status)
+        || !["succeeded", "failed"].includes(row.receipt_state)
+        || cancellation?.phase === "requested"
+        || retainStoppedUnknown && cancellation?.effects === "retained_unknown";
+    });
     const pending = transitions.filter(row => ["pending_git", "cleanup"].includes(row.phase));
     if (pending.length || unresolved.length) throw Object.assign(new Error("Canonical Task original remains unresolved"), {
       originalIds: [...pending.map(r => r.operation_id), ...unresolved.map(r => r.request_id)] });

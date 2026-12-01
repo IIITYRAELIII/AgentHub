@@ -15,12 +15,24 @@ import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { packageBindingDigest } from "../../domain/runtime-package-identity.mjs";
 
+const BACKUP_ORIGIN_INDEX = "maintenance_operations_backup_origin_idx";
+const INSTALLER_EVIDENCE_INDEX = "maintenance_operations_installer_evidence_idx";
+const BACKUP_ORIGIN_SCOPE = `kind='restart' AND CASE WHEN json_valid(operation_json)
+  THEN (json_type(operation_json, '$.metadata.packageBackup') IS NOT NULL
+    OR json_type(operation_json, '$.metadata.autonomousInstaller') IS NOT NULL) ELSE 1 END`;
+const INSTALLER_EVIDENCE_SCOPE = `kind='storage-retention' AND stream_id='agent-hub-runtime'
+  AND CASE WHEN json_valid(operation_json)
+    THEN json_type(operation_json, '$.metadata.installerStorageEvidence') IS NOT NULL ELSE 0 END`;
 const LEGACY_RESTART_MIGRATION_KEY = "maintenance-operations:legacy-restart:v1";
+const ACTIVE_OPERATION_ORDER = `updated_at DESC, revision DESC, operation_id ASC`;
+const ACTIVE_OPERATION_STATUS = `status NOT IN ('succeeded', 'failed')`;
 
-function operationFromRow(row) {
+function operationFromRow(row, matchesMetadata) {
   if (!row?.operation_json) return null;
   try {
-    return restoreMaintenanceOperation(JSON.parse(row.operation_json));
+    const operation = JSON.parse(row.operation_json);
+    if (matchesMetadata && !matchesMetadata(operation?.metadata)) return null;
+    return restoreMaintenanceOperation(operation);
   } catch {
     return null;
   }
@@ -40,13 +52,32 @@ function configure(database) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS ${BACKUP_ORIGIN_INDEX}
+      ON maintenance_operations(operation_id) WHERE ${BACKUP_ORIGIN_SCOPE};
+    CREATE INDEX IF NOT EXISTS ${INSTALLER_EVIDENCE_INDEX}
+      ON maintenance_operations(operation_id) WHERE ${INSTALLER_EVIDENCE_SCOPE};
     CREATE INDEX IF NOT EXISTS maintenance_operations_scope_idx
       ON maintenance_operations(kind, stream_id, thread_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS maintenance_operations_active_scope_idx
+      ON maintenance_operations(kind, stream_id, thread_id, ${ACTIVE_OPERATION_ORDER})
+      WHERE ${ACTIVE_OPERATION_STATUS};
     CREATE INDEX IF NOT EXISTS maintenance_operations_status_idx
       ON maintenance_operations(status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS maintenance_operations_provider_turn_idx
       ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS maintenance_operations_settled_restart_idx
+      ON maintenance_operations(updated_at DESC, revision DESC, status ASC, operation_id ASC)
+      WHERE kind = 'restart' AND status IN ('succeeded', 'failed');
   `);
+}
+
+function readActiveOperation(database, { kind, streamId, threadId }) {
+  return operationFromRow(database.prepare(`
+    SELECT operation_json FROM maintenance_operations
+    WHERE kind = ? AND stream_id = ? AND thread_id = ?
+      AND ${ACTIVE_OPERATION_STATUS}
+    ORDER BY ${ACTIVE_OPERATION_ORDER} LIMIT 1
+  `).get(String(kind ?? ""), String(streamId ?? ""), String(threadId ?? "")));
 }
 
 function writeOperation(database, operation) {
@@ -67,6 +98,19 @@ function writeOperation(database, operation) {
     operation.createdAt,
     operation.updatedAt,
   );
+}
+
+function readStorageDiscoveryPage(database, { index, scope, after, limit, cooperative }) {
+  // A read-only consumer of a legacy database may run before writable schema
+  // initialization. Once present, force the exact index to avoid a full sort
+  // and repeated JSON predicates through the broader scope index.
+  const exists = database.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(index);
+  const count = Math.min(exists && cooperative ? 4 : 32, Math.max(1, Math.trunc(limit) || 32));
+  const rows = database.prepare(`SELECT operation_id, operation_json FROM maintenance_operations
+    ${exists ? `INDEXED BY ${index}` : ""}
+    WHERE ${scope} AND operation_id > ? ORDER BY operation_id LIMIT ?`).all(after, count + 1);
+  const page = rows.slice(0, count);
+  return { page, cursor: page.at(-1)?.operation_id ?? after, done: rows.length <= count };
 }
 
 export class MaintenanceOperationStore {
@@ -149,54 +193,45 @@ export class MaintenanceOperationStore {
   }
 
   // Bounded original discovery, never a filesystem/scratch-directory sweep.
-  listPackageBackupOriginsReadonly({ after = "", limit = 32 } = {}) {
-    const count = Math.min(32, Math.max(1, Math.trunc(limit) || 32));
+  listPackageBackupOriginsReadonly({ after = "", limit = 32, cooperative = false } = {}) {
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
-      const rows = database.prepare(`SELECT operation_id, operation_json FROM maintenance_operations
-        WHERE kind='restart' AND operation_id > ? AND CASE WHEN json_valid(operation_json)
-          THEN (json_type(operation_json, '$.metadata.packageBackup') IS NOT NULL
-            OR json_type(operation_json, '$.metadata.autonomousInstaller') IS NOT NULL) ELSE 1 END
-        ORDER BY operation_id LIMIT ?`).all(after, count + 1);
-      const page = rows.slice(0, count);
+      const { page, cursor, done } = readStorageDiscoveryPage(database, {
+        index: BACKUP_ORIGIN_INDEX, scope: BACKUP_ORIGIN_SCOPE, after, limit, cooperative,
+      });
       return { items: page.map(row => operationFromRow(row) ?? { operationId: row.operation_id, invalid: true }),
-        cursor: page.at(-1)?.operation_id ?? after, done: rows.length <= count };
+        cursor, done };
     } finally { database.close(); }
   }
 
-  listInstallerStorageEvidenceReadonly({ after = "", limit = 32 } = {}) {
-    const count = Math.min(32, Math.max(1, Math.trunc(limit) || 32));
+  listInstallerStorageEvidenceReadonly({ after = "", limit = 32, cooperative = false } = {}) {
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
-      const rows = database.prepare(`SELECT operation_id, operation_json FROM maintenance_operations
-        WHERE kind='storage-retention' AND stream_id='agent-hub-runtime'
-          AND CASE WHEN json_valid(operation_json) THEN json_type(operation_json, '$.metadata.installerStorageEvidence') IS NOT NULL ELSE 0 END
-          AND operation_id > ? ORDER BY operation_id LIMIT ?`).all(after, count + 1);
-      const page = rows.slice(0, count);
-      return { items: page.map(operationFromRow).filter(Boolean), cursor: page.at(-1)?.operation_id ?? after, done: rows.length <= count };
+      const { page, cursor, done } = readStorageDiscoveryPage(database, {
+        index: INSTALLER_EVIDENCE_INDEX, scope: INSTALLER_EVIDENCE_SCOPE, after, limit, cooperative,
+      });
+      return { items: page.map(row => operationFromRow(row)).filter(Boolean), cursor, done };
     } finally { database.close(); }
   }
 
-  latestStorageArtifactReadonly(owner, candidateId) {
+  latestStorageArtifactReadonly(owner, candidateId, { matchesMetadata } = {}) {
     const thread = `${owner}:${createHash("sha256").update(candidateId).digest("hex")}`;
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
       // A cold legacy Task has no archive owner before maintenance first
       // initializes. Observation must not migrate/create that optional state.
       if (!database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_operations'").get()) return null;
+      // Sort only identities. A metadata filter may reject the newest receipt
+      // before restoration clones it, but must never select an older receipt.
       return operationFromRow(database.prepare(`SELECT operation_json FROM maintenance_operations
-        WHERE kind='storage-retention' AND stream_id='agent-hub-runtime' AND thread_id=?
-        ORDER BY created_at DESC, operation_id DESC LIMIT 1`).get(thread));
+        WHERE operation_id = (SELECT operation_id FROM maintenance_operations
+          WHERE kind='storage-retention' AND stream_id='agent-hub-runtime' AND thread_id=?
+          ORDER BY created_at DESC, operation_id DESC LIMIT 1)`).get(thread), matchesMetadata);
     } finally { database.close(); }
   }
 
-  activeFor({ kind, streamId, threadId } = {}) {
-    return this.#withDatabase((database) => operationFromRow(database.prepare(`
-      SELECT operation_json FROM maintenance_operations
-      WHERE kind = ? AND stream_id = ? AND thread_id = ?
-        AND status NOT IN ('succeeded', 'failed')
-      ORDER BY updated_at DESC, revision DESC LIMIT 1
-    `).get(String(kind ?? ""), String(streamId ?? ""), String(threadId ?? ""))));
+  activeFor(scope = {}) {
+    return this.#withDatabase((database) => readActiveOperation(database, scope));
   }
 
   activeForReadonly({ kind, streamId, threadId, allowMissingTable = false } = {}) {
@@ -207,12 +242,7 @@ export class MaintenanceOperationStore {
         if (!schema) return null;
         if (schema.type !== "table") throw new Error("Invalid maintenance operation schema type");
       }
-      return operationFromRow(database.prepare(`
-        SELECT operation_json FROM maintenance_operations
-        WHERE kind = ? AND stream_id = ? AND thread_id = ?
-          AND status NOT IN ('succeeded', 'failed')
-        ORDER BY updated_at DESC, revision DESC LIMIT 1
-      `).get(String(kind ?? ""), String(streamId ?? ""), String(threadId ?? "")));
+      return readActiveOperation(database, { kind, streamId, threadId });
     } finally { database.close(); }
   }
 
@@ -441,25 +471,19 @@ export class MaintenanceOperationStore {
     const exactStreamId = String(streamId ?? "").trim();
     const exactThreadId = String(threadId ?? "").trim();
     if (!exactStreamId || !exactThreadId) return null;
-    return this.#withDatabase((database) => operationFromRow(database.prepare(`
-      SELECT operation_json FROM maintenance_operations
-      WHERE kind = ? AND stream_id = ? AND thread_id = ?
-        AND status NOT IN ('succeeded', 'failed')
-      ORDER BY updated_at DESC, revision DESC LIMIT 1
-    `).get(MAINTENANCE_OPERATION_KINDS.RESTART, exactStreamId, exactThreadId)));
+    return this.activeFor({ kind: MAINTENANCE_OPERATION_KINDS.RESTART,
+      streamId: exactStreamId, threadId: exactThreadId });
   }
 
   latestSettledRestart({ since = "" } = {}) {
+    // SQLite otherwise can choose the global status index and sort unrelated operations.
+    // Preserve its failure-first and primary-key order when time and revision tie.
     return this.#withDatabase((database) => operationFromRow(database.prepare(`
       SELECT operation_json FROM maintenance_operations
-      WHERE kind = ? AND status IN (?, ?) AND updated_at >= ?
-      ORDER BY updated_at DESC, revision DESC LIMIT 1
-    `).get(
-      MAINTENANCE_OPERATION_KINDS.RESTART,
-      MAINTENANCE_OPERATION_STATUSES.SUCCEEDED,
-      MAINTENANCE_OPERATION_STATUSES.FAILED,
-      String(since ?? ""),
-    )));
+      INDEXED BY maintenance_operations_settled_restart_idx
+      WHERE kind = 'restart' AND status IN ('succeeded', 'failed') AND updated_at >= ?
+      ORDER BY updated_at DESC, revision DESC, status ASC, operation_id ASC LIMIT 1
+    `).get(String(since ?? ""))));
   }
 
   settle(operationId, { succeeded, phase, metadata = {} } = {}) {

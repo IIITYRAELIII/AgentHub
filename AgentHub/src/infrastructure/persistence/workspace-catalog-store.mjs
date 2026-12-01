@@ -3,13 +3,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { archivedArtifactCapsule, cleanupConfirmationCapsule, cleanupConfirmationOriginal } from "../../domain/task-cleanup-confirmation.mjs";
+import { archivedArtifactCapsule, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../../domain/task-cleanup-confirmation.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { McpAdmissionContentionError } from "../../domain/mcp-admission-contention.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../../domain/claim-forward-custody.mjs";
 import { readClaimCustodyFence, readClaimCustodySuccessor, configureClaimCustodyBindingFences, configureClaimCustodyNamespaceFences,
   claimCustodyNamespaces, claimCustodyTaskSnapshot, assertNoPendingClaimCustodyWriters } from "./claim-custody-fence.mjs";
 import { claimAdmissionNoEffectEvidence } from "../../domain/task-board-task.mjs";
+import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 
 import { normalizeInterstreamOrigin } from "../../domain/interstream-message.mjs";
 
@@ -1046,8 +1047,7 @@ export class WorkspaceCatalogStore {
     }
     const successor = readClaimCustodySuccessor(this.#database, id);
     if (successor && (successor.phase !== "fenced" || tool !== "hub_task_claim"
-        || successor.workspaceId !== workspace || successor.original.streamId !== stream
-        || successor.original.provider !== normalizedProvider || successor.original.threadId !== normalizedThreadId
+        || successor.workspaceId !== workspace
         || successor.successorArgumentsHash !== hash)) {
       throw new TaskClaimCustodyRejectedError("MCP request_id was already used for another operation: declared successor authority");
     }
@@ -1213,8 +1213,8 @@ export class WorkspaceCatalogStore {
         return receipt;
       }
       const actor = this.stream(receipt.streamId);
-      if (actor?.settings?.releaseManager !== true || actor.workspaceId !== state.workspaceId
-          || !["pending", "unknown"].includes(receipt.status) || receipt.operationStatus !== "pending") throw new TaskClaimCustodyRejectedError("Exact Release Manager intake required");
+      if (!actor || actor.workspaceId !== state.workspaceId
+          || !["pending", "unknown"].includes(receipt.status) || receipt.operationStatus !== "pending") throw new TaskClaimCustodyRejectedError("Exact custody intake required");
       const original = this.mcpOperation(state.original.requestId);
       assertClaimCustodyOriginal(original, state.envelope, state.taskId, state.original.requestId);
       if (claimCustodyHash(original) !== state.originalHash) throw new TaskClaimCustodyRejectedError("Historical original changed");
@@ -1317,9 +1317,20 @@ export class WorkspaceCatalogStore {
     });
   }
 
-  failMcpOperation(requestId, error, evidence = null) {
+  failMcpOperation(requestId, error, evidence = null, unenteredWorkflowOwner = null) {
     const id = safeIdentifier(requestId, "MCP request id");
+    if (unenteredWorkflowOwner) {
+      return this.#transaction(() => {
+        const row = this.#ownedCompletionReceipt(id, unenteredWorkflowOwner);
+        if (!this.#unenteredWorkflowReceipt(row)) return row;
+        return this.#writeMcpFailure(id, error, evidence);
+      });
+    }
     if (this.claimCustodyForOriginal(id)) throw new TaskClaimContinuationWithdrawnError();
+    return this.#writeMcpFailure(id, error, evidence);
+  }
+
+  #writeMcpFailure(id, error, evidence) {
     const updated = this.#database.prepare(`
       UPDATE hub_mcp_operations
       SET status = 'failed', receipt_state = 'failed', result_json = ?, error_text = ?, completed_at_ms = ?
@@ -1394,15 +1405,30 @@ export class WorkspaceCatalogStore {
     ).get(id));
   }
 
-  recordMcpOperationCompletionFailure(requestId, { identity, ownerId, diagnostic } = {}) {
+  #ownedCompletionReceipt(requestId, { identity, ownerId }) {
+    const row = this.mcpOperation(requestId);
+    if (!row || Object.entries(identity ?? {}).length !== 8 || identity.actorKind !== (row.actorKind ?? "provider")
+        || !["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
+          .every(key => identity[key] === row[key])) throw new Error("Completion diagnostic receipt identity differs");
+    if (["succeeded", "failed"].includes(row.status) || row.taskExecution?.cancellation) return row;
+    if (this.claimCustodyForOriginal(requestId) || row.taskExecution?.protocol !== "task-operation-interruption-v1"
+        || !ownerId || row.taskExecution.ownerId !== ownerId) throw new Error("Completion diagnostic execution owner differs");
+    return row;
+  }
+
+  #unenteredWorkflowReceipt(row) {
+    // Both receipt writers inspect the winning lifecycle state under their
+    // transaction's write reservation before changing the receipt.
+    return row.toolName === "hub_task_status_update" && row.receiptState === "pending"
+      && !row.taskExecution?.cancellation
+      && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE operation_id = ?").get(row.requestId)
+      && !this.#database.prepare("SELECT 1 FROM hub_task_lifecycle_outcomes WHERE operation_id = ?").get(row.requestId);
+  }
+
+  recordMcpOperationCompletionFailure(requestId, { identity, ownerId, diagnostic, settlement = null } = {}) {
     return this.#transaction(() => {
-      const row = this.mcpOperation(requestId);
-      if (!row || Object.entries(identity ?? {}).length !== 8 || identity.actorKind !== (row.actorKind ?? "provider")
-          || !["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
-            .every(key => identity[key] === row[key])) throw new Error("Completion diagnostic receipt identity differs");
+      const row = this.#ownedCompletionReceipt(requestId, { identity, ownerId });
       if (["succeeded", "failed"].includes(row.status) || row.taskExecution?.cancellation) return row;
-      if (this.claimCustodyForOriginal(requestId) || row.taskExecution?.protocol !== "task-operation-interruption-v1"
-          || !ownerId || row.taskExecution.ownerId !== ownerId) throw new Error("Completion diagnostic execution owner differs");
       if (diagnostic?.version !== 1 || diagnostic.kind !== "mcp-completion-failure-v1"
           || diagnostic.effects !== "retained_unknown" || typeof diagnostic.effectCompleted !== "boolean"
           || ![diagnostic.originalError, diagnostic.persistenceError].every(error => error
@@ -1412,9 +1438,20 @@ export class WorkspaceCatalogStore {
           || Buffer.byteLength(JSON.stringify(diagnostic), "utf8") > 32_768) throw new Error("Invalid bounded completion diagnostic");
       if (row.taskExecution.completionFailure) return row;
       const completionFailure = { ...diagnostic, ownerId, argumentsHash: row.argumentsHash, observedAtMs: this.#nowMs() };
-      const changed = this.#database.prepare(`UPDATE hub_mcp_operations SET task_execution_json=?
-        WHERE request_id=? AND task_execution_json=? AND receipt_state IN ('pending','reconciling','unknown')`)
-        .run(JSON.stringify({ ...row.taskExecution, completionFailure }), requestId, JSON.stringify(row.taskExecution));
+      // After a contended receipt write, the existing diagnostic transaction
+      // can settle that exact receipt without re-entering the Task or Git owner.
+      const pendingWorkflow = row.toolName === "hub_task_status_update" && row.receiptState === "pending";
+      const unentered = settlement === "failed" && !diagnostic.effectCompleted
+        && diagnostic.originalError.code === "TASK_LIFECYCLE_BEGIN_REJECTED"
+        && this.#unenteredWorkflowReceipt(row);
+      const disposition = unentered ? "failed" : pendingWorkflow && settlement === "unknown" ? "unknown" : null;
+      const changed = this.#database.prepare(`UPDATE hub_mcp_operations SET task_execution_json=?,
+        receipt_state=COALESCE(?,receipt_state), status=COALESCE(?,status),
+        error_text=COALESCE(?,error_text), completed_at_ms=COALESCE(?,completed_at_ms)
+        WHERE request_id=? AND task_execution_json=? AND receipt_state=?`)
+        .run(JSON.stringify({ ...row.taskExecution, completionFailure }), disposition, unentered ? "failed" : null,
+          disposition ? diagnostic.originalError.message : null, disposition ? completionFailure.observedAtMs : null,
+          requestId, JSON.stringify(row.taskExecution), row.receiptState);
       if (Number(changed.changes) !== 1) throw new Error("Completion diagnostic owner CAS changed");
       return this.mcpOperation(requestId);
     });
@@ -1576,6 +1613,22 @@ export class WorkspaceCatalogStore {
     return mcpOperationFromRow(this.#database.prepare(
       "SELECT * FROM hub_mcp_operations WHERE request_id = ?",
     ).get(id));
+  }
+
+  findDeletePreviewForOriginal(original, taskId) {
+    const args = original.taskExecution?.arguments;
+    if (!args || args.task_id !== taskId || !taskCleanupIsConfirmed(args)
+        || typeof args.expected_cleanup_token !== "string" || mcpArgumentsHash(args) !== original.argumentsHash) return null;
+    const rows = this.#database.prepare(`
+      SELECT request_id FROM hub_mcp_operations
+      WHERE workspace_id = ? AND tool_name = 'hub_task_delete' AND status = 'succeeded'
+        AND json_extract(result_json, '$.task.id') = ?
+        AND json_extract(result_json, '$.cleanupToken') = ?
+        AND json_extract(result_json, '$.action') = 'delete'
+        AND json_extract(result_json, '$.confirmationRequired') = 1
+      LIMIT 2
+    `).all(original.workspaceId, taskId, args.expected_cleanup_token);
+    return rows.length === 1 ? rows[0].request_id : null;
   }
 
   // Exact persisted receipt for release recovery evidence: the parsed

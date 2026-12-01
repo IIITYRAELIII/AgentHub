@@ -20,7 +20,7 @@ attachments directory is readable only with native successful creation in the
 same turn and a modification time inside that turn. Canonical containment,
 file identity, single-link and size checks apply to both. The legacy path is
 read-only compatibility for older turns and only useful while those direct
-files are present. Recording contours do not read captured production rollouts.
+files are present.
 The normal Codex launch prepares that exact directory and announces it in its
 current application context. Workspace-write grants the project and that one
 output directory. The shared parent and other Thread directories are outside

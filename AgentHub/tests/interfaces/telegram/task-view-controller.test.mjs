@@ -119,7 +119,7 @@ test("cached task history does not wait for the provider", async () => {
   assert.equal(providerReads, 0);
 });
 
-test("detached Test Contour history never probes the provider", async () => {
+test("detached history never probes the provider", async () => {
   const cached = [{
     id: "turn-cached",
     prompt: "Запрос",

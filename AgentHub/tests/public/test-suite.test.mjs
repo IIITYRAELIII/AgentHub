@@ -425,7 +425,6 @@ test("every default-lock validation suite uses a fixture root while the publishe
       "tests/infrastructure/persistence/github-publication-baseline.test.mjs",
       "tests/infrastructure/persistence/local-publication-receipt-baseline.test.mjs",
       "tests/application/request-safe-restart.test.mjs",
-      "tests/public/release-candidate-contour.test.mjs",
       "tests/runtime/runtime-publication-completion.test.mjs",
     ];
     await withPublicationLock(async () => {
@@ -496,7 +495,7 @@ test("sequential and bounded isolated runners execute the same declared file set
   assert.equal(bounded.maximumActive, 2);
 });
 
-test("fingerprints cover locks, declared fixtures, environment and toolchain without unrelated contour input", async () => {
+test("fingerprints cover locks, declared fixtures, environment and toolchain without unrelated documentation input", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-inputs-"));
   try {
     await mkdir(path.join(root, "fixtures"));
@@ -511,7 +510,7 @@ test("fingerprints cover locks, declared fixtures, environment and toolchain wit
     };
     const initial = await testFingerprint("test.mjs", options);
     assert.match(initial, /^[a-f0-9]{64}$/u);
-    await writeFile(path.join(root, "test-contour.mjs"), "unrelated smoke correction");
+    await writeFile(path.join(root, "unrelated.md"), "unrelated smoke correction");
     assert.equal(await testFingerprint("test.mjs", options), initial);
     for (const [file, next] of [["fixtures/value.json", "2"], ["package-lock.json", '{"lockfileVersion":3}']]) {
       const before = await testFingerprint("test.mjs", options);

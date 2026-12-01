@@ -12,9 +12,8 @@ alternate cleanup database or generic pathname-delete API is added.
 
 Normal installed Hub startup schedules policy v3 after readiness and periodically
 every six hours. The installer does not start the application to run cleanup.
-No per-user external scheduled task or Codex automation is required. Test Contour,
-recording, release acceptance and development runtimes do not run production
-cleanup. Active user turns defer admission.
+No per-user external scheduled task or Codex automation is required. Cleanup runs
+in ordinary installed runtimes. Release acceptance uses isolated storage. Active user turns defer admission.
 
 The production composition passes the existing Task board, Task/Release Git
 services and release-operation proof owner into the provider application, then
@@ -41,6 +40,13 @@ connected and free of borrowed objects. The bundle's advertised heads are retain
 in the original maintenance intent. Repositories, refs, merge journals, WIP,
 attachments and historical results are preserved. An open, dirty, unpublished,
 unknown, changed, oversized or unsupported artifact is retained with a reason.
+
+When the adjacent Task-native checkout is already absent, the same transport
+owner uses the original terminal native integration record and the canonical
+Task repository. Only the published commit and the owned dev ref anchor captured
+commits; original tags must retain their exact ref, and prerequisites and local
+object connectivity must verify. The native single-file effect uses the same
+sealed hash and original receipt. No repository is rebuilt to check the bundle.
 
 The publication preview resolves the exact repository entry in a multi-repository
 publication. If origin/main later advances, the recorded publication must remain
