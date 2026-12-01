@@ -262,10 +262,13 @@ export class TaskIntegrationService {
     if (!operation) throw new TypeError("operationId is required");
     // Lifecycle owns Workspace Await and the accepting Task. The committed
     // dev ref supplies integration history; original recovery keeps its repository lease.
+    const reviewedAwaitContinuation = !nativeAwaitRecovery && !committedDev
+      ? await this.releaseGitWorkspaces.readReviewedAwaitContinuation?.({ projectRoot: root, workspaceId, operationId: operation })
+      : null;
     try {
       return await this.#prepareAwaitSet({
         workspaceId, acceptingTask, lease, nativeAwaitRecovery, awaitOperationId: operation, acceptingProjectRoot: root,
-        validateAwaitOriginal, admitAwaitPromotion, readAcceptedAwaitOutcome, committedDev,
+        validateAwaitOriginal, admitAwaitPromotion, readAcceptedAwaitOutcome, committedDev, reviewedAwaitContinuation,
         commitPrepared: async (prepared) => {
           const matches = prepared.releaseCandidates.flatMap((candidate) => (
             canonicalRoot(candidate.repositoryRoot) === canonicalRoot(root)
@@ -289,7 +292,9 @@ export class TaskIntegrationService {
     } catch (error) {
       // A refused continuation does not establish that the prior Git effect
       // went away. Leave its original lifecycle transition pending.
-      if (nativeAwaitRecovery?.preparedPromotion && error?.code !== "AWAIT_PREPARATION_UNKNOWN") {
+      if ((nativeAwaitRecovery?.preparedPromotion
+          || reviewedAwaitContinuation && error?.code !== "AWAIT_ACCEPTANCE_UNKNOWN")
+          && error?.code !== "AWAIT_PREPARATION_UNKNOWN") {
         throw Object.assign(new Error(error.message, { cause: error }), { code: "AWAIT_PREPARATION_UNKNOWN" });
       }
       throw error;
@@ -318,7 +323,7 @@ export class TaskIntegrationService {
     prospectiveOnly = false,
     previousSelectedResults = [], nativeAwaitRecovery = null, awaitOperationId = null, committedDev = false,
     validateAwaitOriginal = null, admitAwaitPromotion = null, readAcceptedAwaitOutcome = null,
-    acceptingProjectRoot = null,
+    acceptingProjectRoot = null, reviewedAwaitContinuation = null,
   } = {}) {
     if (validateOnly && commitPrepared) throw new Error("Composition validation cannot commit Task acceptance");
     if (validateOnly) requiredMethod(this.releaseGitWorkspaces, "validateCandidate");
@@ -381,6 +386,28 @@ export class TaskIntegrationService {
     const releaseCandidates = [];
     const onlyRepository = selectedRepositories.length === 1 ? selectedRepositories[0] : null;
     const incoming = onlyRepository?.frozenTasks.find(task => task.taskId === String(acceptingTask?.id));
+    if (reviewedAwaitContinuation) {
+      if (!incoming || canonicalRoot(onlyRepository.projectRoot) !== canonicalRoot(acceptingProjectRoot)) {
+        throw new Error("Original reviewed Accept repository or selected Task changed");
+      }
+      let accepted;
+      await this.measureOperation("task:compose-await", () => this.releaseGitWorkspaces.prepareCandidate({
+        planRevision: plan.revision, workspaceId, projectRoot: acceptingProjectRoot,
+        frozenTasks: onlyRepository.frozenTasks, preserveFrozen,
+        approvedBaseCommit: reviewedAwaitContinuation.baseCommit, baseProvenance: reviewedAwaitContinuation.baseProvenance,
+        awaitOperationId, appendTaskId: incoming.taskId, reviewedAwaitContinuation,
+        readAcceptedAwaitOutcome,
+        validateBeforeCommit: async () => {
+          await validatePlan();
+          await validateAwaitOriginal?.();
+        },
+        commitPrepared: async prepared => {
+          accepted = await commitPrepared({ workspaceId: String(workspaceId), planRevision: plan.revision,
+            taskIds: onlyRepository.taskIds, overlaps: plan.conflicts, releaseCandidates: [prepared] });
+        },
+      }));
+      return accepted;
+    }
     const prior = integrateReceipts && onlyRepository && incoming?.integrateReceipt && readAcceptedAwaitOutcome
       && canonicalRoot(onlyRepository.projectRoot) === canonicalRoot(acceptingProjectRoot)
       ? await this.releaseGitWorkspaces.readConfirmedAwaitPrefix?.({

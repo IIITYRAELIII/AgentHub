@@ -1628,6 +1628,31 @@ export class TaskIntegrationGitService {
     });
   }
 
+  async readReviewedAwaitContinuation({ projectRoot, workspaceId, operationId }) {
+    const layout = await this.#layout(projectRoot);
+    if (!layout.shared || layout.receipt.plan.workspaceId !== workspaceId) return null;
+    const bytes = await awaitEvidenceBytes(path.join(layout.root, "native-preparation.json"), { optional: true });
+    const journal = bytes && JSON.parse(bytes);
+    const reviewedHistoryBase = journal?.commonGitAppend?.reviewedHistoryBase;
+    if (journal?.phase !== "prepared" || journal.requestId !== operationId || !reviewedHistoryBase) return null;
+    try {
+      if (!/^[a-f0-9]{64}$/u.test(journal.authorityHash ?? "")) {
+        throw interruptedAwaitRefusal("original reviewed preparation authority is missing");
+      }
+      const manifest = await readSharedReleaseEvidence(layout.evidenceRoot, journal.manifestHash);
+      if (manifest.workspaceId !== workspaceId || !samePath(manifest.primaryRoot, projectRoot)
+          || manifest.baseProvenance?.kind !== NATIVE_MAIN_PROVENANCE
+          || stableManifest(manifest.commonGitAppend) !== stableManifest(journal.commonGitAppend)) {
+        throw interruptedAwaitRefusal("original reviewed manifest owner changed");
+      }
+      return { journalHash: sha256(bytes), reviewedHistoryBase, baseCommit: manifest.baseCommit,
+        baseProvenance: manifest.baseProvenance };
+    } catch (error) {
+      if (error?.code === "AWAIT_PREPARATION_UNKNOWN") throw error;
+      throw interruptedAwaitRefusal(error.message);
+    }
+  }
+
   // Read-only until the existing promotion owner has matched the complete
   // prepared identity against the current plan and native merge evidence.
   async #readInterruptedAwait(layout, primary, original, journalHash) {
@@ -1834,7 +1859,7 @@ export class TaskIntegrationGitService {
     frozenTasks = [], approvedBaseCommit = null, baseProvenance = null,
     validateBeforeCommit = null, preserveFrozen = false, commitPrepared = null, preparationGuard = null,
     nativeAwaitRecovery = null, forwardPreparation = null, awaitOperationId = null, admitAwaitPromotion = null,
-    readAcceptedAwaitOutcome = null, appendTaskId = null, confirmedAwaitPrefix = null,
+    readAcceptedAwaitOutcome = null, appendTaskId = null, confirmedAwaitPrefix = null, reviewedAwaitContinuation = null,
   } = {}) {
     if (!preparationObjectStore()) {
       const sourceRoot = await repositoryRoot(projectRoot);
@@ -1844,7 +1869,7 @@ export class TaskIntegrationGitService {
           planRevision, projectRoot, workspaceId, preflightRequestId, frozenTasks, approvedBaseCommit, baseProvenance,
           validateBeforeCommit, preserveFrozen, commitPrepared, preparationGuard,
           nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome,
-          appendTaskId, confirmedAwaitPrefix }), lease, objects));
+          appendTaskId, confirmedAwaitPrefix, reviewedAwaitContinuation }), lease, objects));
     }
     const isolation = forwardPreparation?.readIsolation?.();
     if (isolation && !this.#isolationContext) return this.#prepareIsolatedCandidate({
@@ -1856,7 +1881,7 @@ export class TaskIntegrationGitService {
       () => this.prepareCandidate({ planRevision, projectRoot, workspaceId, preflightRequestId, frozenTasks,
         approvedBaseCommit, baseProvenance, validateBeforeCommit, preserveFrozen, commitPrepared, preparationGuard,
         nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome,
-        appendTaskId, confirmedAwaitPrefix }));
+        appendTaskId, confirmedAwaitPrefix, reviewedAwaitContinuation }));
     if (authority && authority.phase !== "completed" && preflightRequestId !== authority.requestId) {
       throw new Error("Isolated original preparation still owns this candidate");
     }
@@ -1874,13 +1899,14 @@ export class TaskIntegrationGitService {
       throw new Error("Confirmed PreRelease append requires its ordinary Accept owner");
     }
     const primaryOptions = { includeDirty: !ordinaryAwait };
-    const initial = confirmedAwaitPrefix ? await repositoryDirectories(projectRoot) : await primarySnapshot(projectRoot, primaryOptions);
-    if (!confirmedAwaitPrefix) assertPrimarySnapshot(initial, "native release preparation");
+    const usesCommittedAuthority = confirmedAwaitPrefix || reviewedAwaitContinuation;
+    const initial = usesCommittedAuthority ? await repositoryDirectories(projectRoot) : await primarySnapshot(projectRoot, primaryOptions);
+    if (!usesCommittedAuthority) assertPrimarySnapshot(initial, "native release preparation");
     if (!revision || !/^[a-f0-9]{40}$/u.test(baseCommit)
-        || (!confirmedAwaitPrefix && ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) !== initial.mainCommit)) {
+        || (!usesCommittedAuthority && ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) !== initial.mainCommit)) {
       throw new Error("native release requires the exact agreed local main and plan revision");
     }
-    const published = confirmedAwaitPrefix ? nativeSource?.publishedBaseCommit ?? null
+    const published = usesCommittedAuthority ? nativeSource?.publishedBaseCommit ?? null
       : await durablePublishedRevision(this.#environment, initial.root);
     const provenance = normalizedBaseProvenance(baseProvenance ?? (published ? {
       schemaVersion: 1, kind: NATIVE_MAIN_PROVENANCE,
@@ -1943,6 +1969,11 @@ export class TaskIntegrationGitService {
       const preparedPromotion = interrupted
         ? await this.#readInterruptedAwait(layout, initial, original, interrupted.journalHash)
         : null;
+      if (reviewedAwaitContinuation && (!samePromotedOriginal
+          || interrupted.journalHash !== reviewedAwaitContinuation.journalHash
+          || originalJournal.commonGitAppend?.reviewedHistoryBase !== reviewedAwaitContinuation.reviewedHistoryBase)) {
+        throw interruptedAwaitRefusal("original reviewed preparation changed");
+      }
       if (samePromotedOriginal && (preparedPromotion.oldCheckpoint || preparedPromotion.branch !== originalJournal.target
           || preparedPromotion.checkout !== PRERELEASE_REF)) {
         throw interruptedAwaitRefusal("original still requires promotion admission");
@@ -2191,6 +2222,7 @@ export class TaskIntegrationGitService {
       const verifyReviewedHistoryBase = async () => {
         if (reviewedHistoryBase && await this.#reviewedAppendMain(initial.root, await this.#layout(initial.root),
           workspaceId, provenance?.publishedBaseCommit) !== reviewedHistoryBase) {
+          if (reviewedAwaitContinuation) throw interruptedAwaitRefusal("reviewed main or publication changed before the original Accept");
           throw new Error("Confirmed PreRelease reviewed main changed before Accept");
         }
       };
@@ -2550,6 +2582,12 @@ export class TaskIntegrationGitService {
         }
         await validatePreparationMain();
         await verifyReviewedHistoryBase();
+        if (reviewedAwaitContinuation) {
+          await promotionLease.assertOwned();
+          await assertPreparationProcessOwned();
+          if (assertLegacyMetadataCurrent) await assertLegacyMetadataCurrent();
+          return;
+        }
         if (prefix) {
           await promotionLease.assertOwned();
           await assertPreparationProcessOwned();
