@@ -252,25 +252,55 @@ test("live tools keep the exact predecessor of their first native occurrence", a
   const notify = (method, params) => service.handle({ method, params: { threadId, turnId, ...params } });
   const user = (id) => ({ id, type: "userMessage", content: [{ type: "text", text: id }] });
   const tool = (id) => ({ id, type: "commandExecution", command: id });
+  const reasoning = { id: "reasoning", type: "reasoning", summary: [] };
   await notify("item/started", { item: user("root") });
+  await notify("item/started", { item: reasoning });
   await notify("item/started", { item: tool("first-tool") });
   await notify("item/started", { item: user("steer") });
   await notify("item/completed", { item: tool("first-tool") });
   await notify("item/started", { item: tool("second-tool") });
   await notify("item/reasoning/summaryTextDelta", { itemId: "reasoning", delta: "Visible summary" });
   await notify("item/completed", { item: tool("completion-without-start") });
-  const activities = new Map(run.activityGroups.flatMap(group => group.activities).map(activity => [activity.id, activity]));
+  const positions = (groups) => new Map(groups.flatMap(group => group.activities).map(activity => [activity.id, activity]));
+  const activities = positions(run.activityGroups);
   assert.equal(activities.get("item:first-tool").status, "completed");
   assert.deepEqual(activities.get("item:first-tool").exchangeAfterUser, { itemId: "root" });
   assert.deepEqual(activities.get("item:second-tool").exchangeAfterUser, { itemId: "steer" });
   assert.equal(activities.get("item:completion-without-start").exchangeAfterUser, undefined);
-  assert.deepEqual(run.activityGroups.find(group => group.sourceItemId === "reasoning").exchangeAfterUser, { itemId: "steer" });
+  const summary = run.activityGroups.find(group => group.sourceItemId === reasoning.id);
+  assert.deepEqual(summary.exchangeAfterUser, { itemId: "root" });
+  assert.equal(summary.nativeOrder.sequence, activities.get("item:second-tool").nativeOrder.sequence);
+  assert.ok(summary.nativeOrder.index < activities.get("item:first-tool").nativeOrder.index);
+  assert.ok(activities.get("item:first-tool").nativeOrder.index < activities.get("item:second-tool").nativeOrder.index);
+  assert.equal(activities.get("item:completion-without-start").nativeOrder, undefined);
 
   const retained = codexTurnActivityGroups({ id: turnId, items: [
     user("root"), tool("first-tool"), user("steer"), tool("second-tool"),
   ] });
   assert.deepEqual(retained.flatMap(group => group.activities).map(activity => activity.exchangeAfterUser?.itemId),
     ["root", "steer"]);
+
+  const restored = {};
+  replaceRunActivityGroups(restored, run.activityGroups);
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-native-trace-order-"));
+  const filePath = path.join(directory, "task-sync.json");
+  const databaseFile = path.join(directory, "task-sync.sqlite");
+  const task = { provider: run.provider, threadId, projectRoot: directory };
+  let store = new LocalTaskSyncStore({ filePath, databaseFile });
+  try {
+    await store.load();
+    await store.recordHistory(task, [{ id: turnId, prompt: "Root", answer: "Final",
+      activityGroups: restored.activityGroups }]);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath, databaseFile });
+    await store.load();
+    const groups = store.history(task)[0].activityGroups;
+    assert.deepEqual(groups.find(group => group.sourceItemId === reasoning.id).nativeOrder, summary.nativeOrder);
+    assert.deepEqual(positions(groups).get("item:second-tool").nativeOrder, activities.get("item:second-tool").nativeOrder);
+  } finally {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("live reply keeps unknown placement after an unanchored first occurrence", async () => {

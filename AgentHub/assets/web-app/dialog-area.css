@@ -824,19 +824,19 @@ html[data-view="chat"][data-surface][data-theme] {
   width: 100%;
 }
 
-&:not([data-surface="mobile"]) .chat-log .msg-stack-user {
+&:not([data-surface="mobile"]) .chat-log > .msg-stack-user {
   align-items: stretch;
   align-self: flex-end;
   max-width: min(35.75rem, 78%) !important;
   width: min(35.75rem, 78%) !important;
 }
 
-&:not([data-surface="mobile"]) .chat-log .msg-stack-user > .msg-user {
+&:not([data-surface="mobile"]) .chat-log > .msg-stack-user > .msg-user {
   align-self: stretch;
   width: 100% !important;
 }
 
-&:not([data-surface="mobile"]) .chat-log .msg-stack-user > .msg-actions {
+&:not([data-surface="mobile"]) .chat-log > .msg-stack-user > .msg-actions {
   left: 0;
   right: auto;
   width: 100% !important;
@@ -1035,6 +1035,21 @@ html[data-view="chat"][data-surface][data-theme] {
   gap: 6px;
   height: 26px;
   padding: 0 9px;
+}
+
+.turn-history-items > .turn-history-user {
+  margin-inline-start: auto;
+  min-width: 0;
+  width: min(35.75rem, 78%);
+}
+
+&[data-surface="mobile"] .turn-history-items > .turn-history-user {
+  width: 88%;
+}
+
+.turn-history-items > .turn-history-user .msg-user-bubble {
+  margin-inline-start: auto;
+  max-width: 100%;
 }
 
 .turn-history-items .msg-stack > .msg-actions {
@@ -1731,7 +1746,7 @@ html[data-view="chat"][data-surface][data-theme] {
   border-radius: 0;
 }
 
-&[data-theme="pulsar"]:not([data-surface="mobile"]) .chat-log .msg-stack-user {
+&[data-theme="pulsar"]:not([data-surface="mobile"]) .chat-log > .msg-stack-user {
   align-self: flex-end;
 }
 

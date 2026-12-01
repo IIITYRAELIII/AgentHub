@@ -390,6 +390,59 @@ test("a stage-only live card keeps the theme surface before an exchange", { time
   } finally { await browser.close(); }
 });
 
+test("late visible native reasoning stays before the tools and clarification that followed its start", { timeout: 20_000 }, async () => {
+  const identity = { provider: "codex", threadId: "thread-a", turnId };
+  const streamId = "stream-a";
+  const sequence = "97a2d709-bb56-4fdc-8dcb-ffd31d7442ae";
+  const root = { ...identity, id: "native-root", role: "user", text: "Initial prompt", turnUserSlot: "root" };
+  const steer = { ...identity, id: "native-steer", role: "user", text: "Follow-up", turnUserSlot: "steer" };
+  const users = [root, steer].map(user => ({ ...user, itemId: user.id, providerAccepted: true }));
+  const tool = (id, detail, index, itemId) => ({
+    id, detail, type: "command", label: "Tool", status: "completed",
+    ...(Number.isInteger(index) ? { nativeOrder: { sequence, index }, exchangeAfterUser: { itemId } } : {}),
+  });
+  const first = tool("first", "Tool before follow-up", 1, root.id);
+  const last = tool("last", "Tool after follow-up", 2, steer.id);
+  const legacyFirst = tool("legacy-first", "Legacy entry one");
+  const legacySecond = tool("legacy-second", "Legacy entry two");
+  const summary = { id: "reasoning:late", sourceItemId: "late", reasoning: "Earlier reasoning received late",
+    nativeOrder: { sequence, index: 0 }, exchangeAfterUser: { itemId: root.id }, activities: [] };
+  const activities = entries => ({ id: "tool-group", reasoning: "", activities: entries });
+  const raw = [activities([first, legacyFirst, last, legacySecond]), summary];
+  const canonical = [{ ...summary, activities: [legacyFirst, first, legacySecond, last] }];
+  const expected = [summary.reasoning, legacyFirst.detail, first.detail, legacySecond.detail, steer.text, last.detail];
+  const readOrder = (panel) => panel.locator(".turn-trace-reasoning, .turn-history-user .msg-body, .activity-detail")
+    .evaluateAll(entries => entries.map(entry => entry.innerText.trim()));
+  const history = { ...identity, streamId, start: 0, end: 1, total: 1, messageTotal: 2,
+    version: "native-order", items: [{ id: turnId, active: true, prompt: root.text, messages: users }] };
+  const active = snapshot();
+  Object.assign(active.tasks[0], { running: true, run: { ...identity, operationKind: "user-turn",
+    projectionState: "active", stage: "Ход выполняется", activityGroups: raw, userMessages: users } });
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = await openFixture(page, { fixtureSnapshot: active, fixtureHistory: history });
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    const live = page.locator("[data-chat-live] [data-turn-history]");
+    await live.getByText(summary.reasoning, { exact: true }).waitFor();
+    await live.getByText(steer.text, { exact: true }).waitFor();
+    assert.deepEqual(await readOrder(live), expected);
+    await page.close();
+    const cold = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const retainedErrors = await openFixture(cold, { fixtureHistory: {
+      ...history, version: "native-order-saved", messageTotal: 3, items: [{ id: turnId, completed: true,
+        prompt: root.text, answer: "A completed final", activityGroups: canonical,
+        messages: [...users, { role: "agent", itemId: "saved", text: "A completed final" }] }],
+    } });
+    await cold.locator("[data-stream-task-id='stream-a']").first().click();
+    const saved = cold.locator("details[data-turn-history]");
+    await saved.locator("summary").click();
+    assert.deepEqual(await readOrder(saved), expected);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(retainedErrors, []);
+  } finally { await browser.close(); }
+});
+
 test("phased Codex output stays ordered through tools, final delivery and interrupted history", { timeout: 45_000 }, async () => {
   const shared = "Equal text in separate provider items.";
   const browserControl = '::browser-complete{title="Проверил доступ к браузеру"}';
@@ -415,6 +468,20 @@ test("phased Codex output stays ordered through tools, final delivery and interr
   const exchangeOrder = [...commentaryOrder, "steer-one", "phase-part-one", "steer-two", "phase-part-two"];
   const exchangeIds = (panel) => panel.locator("[data-turn-history-item]")
     .evaluateAll(nodes => nodes.map(node => node.dataset.turnHistoryItem));
+  const assertRightAlignedFollowups = async (panel) => {
+    const bounds = await panel.evaluate((node) => {
+      const { x, width } = (node.querySelector(".turn-history-items") ?? node).getBoundingClientRect();
+      return { x, width };
+    });
+    assert.ok(bounds);
+    for (const id of ["steer-one", "steer-two"]) {
+      const bubble = await panel.locator(`[data-turn-history-item="${id}"] .msg-user-bubble`).boundingBox();
+      assert.ok(bubble, `${id} is visible`);
+      assert.ok(bubble.x > bounds.x + 12, `${id} is inset from the left of the timeline`);
+      assert.ok(Math.abs(bubble.x + bubble.width - bounds.x - bounds.width) <= 2,
+        `${id} is aligned to the right of the timeline (bubble: ${bubble.x + bubble.width}, timeline: ${bounds.x + bounds.width})`);
+    }
+  };
   const assertToolOrder = async (panel) => {
     const chronological = await panel.innerText();
     for (const [first, second] of [
@@ -517,6 +584,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       "partial_answer:phase-part-one", "partial_answer:phase-part-two",
     ]);
     await assertToolOrder(exchange);
+    await assertRightAlignedFollowups(exchange);
 
     await applyFixtureSnapshot(page, await project(final, "phase-final"));
     await card.locator("[data-live-body]").getByText("A separate final.").waitFor();
@@ -584,6 +652,10 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         )), 0, "nested follow-up bodies cannot change the final answer citation locator");
         assert.deepEqual(await exchangeIds(historyPanel), exchangeOrder);
         await assertToolOrder(historyPanel);
+        await assertRightAlignedFollowups(historyPanel);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "right-followups-history.png"),
+        });
       }
       const saved = await browser.newPage({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
       saved.setDefaultTimeout(4_000);
@@ -606,6 +678,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         assert.deepEqual(await exchangeIds(panel), partialCount ? exchangeOrder : commentaryOrder);
         if (partialCount) {
           await assertToolOrder(panel);
+          await assertRightAlignedFollowups(panel);
           const actions = await panel.locator('[data-turn-history-item="steer-one"] .msg-actions').boundingBox();
           const following = await panel.locator('[data-turn-history-item="phase-part-one"]').boundingBox();
           assert.ok(actions.y + actions.height <= following.y, "input actions cannot cover the following answer");

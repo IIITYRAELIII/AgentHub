@@ -330,7 +330,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
     .task-workspace-name,
     .stream-tabs-track .stream-tab { font-size: 15px; }
     .task-search input { font-size: 14px; }
-    .chat-log .msg-stack.msg-stack-user {
+    .chat-log > .msg-stack.msg-stack-user {
       align-self: flex-end;
       max-width: calc(100% - 40px) !important;
       width: calc(100% - 40px) !important;
