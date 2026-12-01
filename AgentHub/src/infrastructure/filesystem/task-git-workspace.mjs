@@ -399,12 +399,14 @@ function combinedLease(primary, secondary, { repositoryKey = null } = {}) {
 }
 
 export async function runOwnedGit(args, { lease = null, ...options } = {}) {
-  const nativeRepositoryGuard = nativeRepositoryGuards.has(lease?.beginProcessTreeGuard);
+  const native = process.platform === "win32" && !options.spawnProcess;
+  // Only the native launcher checks ownership again after preparing the job.
+  const joinGuardFence = native && nativeRepositoryGuards.has(lease?.beginProcessTreeGuard);
   const owner = interruptibleTaskLease(requiredGuardLease(lease));
-  if (!nativeRepositoryGuard) await owner.assertOwned();
+  if (!joinGuardFence) await owner.assertOwned();
   const guard = await owner.beginProcessTreeGuard({ args, cwd: options.cwd,
-    ...(nativeRepositoryGuard ? { [commandGuardOwnership]: owner } : {}),
-    native: process.platform === "win32" && !options.spawnProcess });
+    ...(joinGuardFence ? { [commandGuardOwnership]: owner } : {}),
+    native });
   try {
     const result = await runGit(args, { ...options, signal: owner.signal ?? null,
       nativeJob: guard.nativeJob, assertOwned: () => owner.assertOwned() });
