@@ -585,6 +585,51 @@ test("retained delta requires the exact Git tree and still detects removal throu
   });
 });
 
+test("retained delta discounts proven retired insertions but refuses a lost live edit in the same file", async t => {
+  const f = await fixture(t);
+  const check = (args, options) => runTaskGitCommand(args, { ...options, cwd: f.primary });
+  const file = "reviewed.txt";
+  const pad = label => Array.from({ length: 10 }, (_, index) => `${label} ${index}\n`).join("");
+  const first = pad("early");
+  const second = pad("middle");
+  const third = pad("late");
+  const fourth = pad("end");
+  const base = `base conflict\n${first}retired anchor\n${second}live anchor\n${third}neighbor\n${fourth}`;
+  const selected = base.replace("base conflict", "task conflict")
+    .replace("retired anchor\n", "retired anchor\nretired selection\n")
+    .replace("live anchor\n", "live anchor\nlive selection\n");
+  const accepted = base.replace("base conflict", "accepted resolution")
+    .replace("live anchor\n", "live anchor\nlive selection\n");
+  const makeTree = async value => {
+    await writeFile(path.join(f.primary, file), value);
+    await check(["add", "--", file]);
+    return check(["write-tree"]);
+  };
+  const makeCommit = (tree, ...parents) => check(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", tree, ...parents.flatMap(parent => ["-p", parent]), "-m", "Retained composition"]);
+  const baseCommit = await makeCommit(await makeTree(base), await check(["rev-parse", "HEAD"]));
+  const resultCommit = await makeCommit(await makeTree(selected), baseCommit);
+  const prefixTree = await makeTree(accepted);
+  const prefixHead = await makeCommit(prefixTree, baseCommit, resultCommit);
+  const changed = accepted.replace("neighbor\n", "new neighbor\n");
+  const candidateTree = await makeTree(changed);
+  const incoming = await makeCommit(await makeTree(base.replace("neighbor\n", "new neighbor\n")), baseCommit);
+  const candidateHead = await makeCommit(candidateTree, prefixHead, incoming);
+  const lostTree = await makeTree(changed.replace("live selection\n", ""));
+  const lostHead = await makeCommit(lostTree, prefixHead, incoming);
+  const input = { git: check, tasks: [{ taskId: "retained", baseCommit, resultCommit }],
+    contentBase: baseCommit, paths: [file] };
+  const prefix = { head: prefixHead, tree: prefixTree };
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: prefixHead, tree: prefixTree }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
+  await assertRetainedReleasePathDelta({ ...input, head: prefixHead, tree: prefixTree, prefix });
+  await assertRetainedReleasePathDelta({ ...input, head: candidateHead, tree: candidateTree, prefix });
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: candidateHead, tree: candidateTree,
+    prefix: { ...prefix, tree: candidateTree } }), /Confirmed retained prefix tree changed/u);
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: lostHead, tree: lostTree, prefix }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
+});
+
 test("retained delta still refuses a selected path whose bytes cannot be passed as a literal argument", async t => {
   const f = await fixture(t);
   const check = (args, options) => runTaskGitCommand(args, { ...options, cwd: f.primary });
