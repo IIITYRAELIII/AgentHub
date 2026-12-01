@@ -10,6 +10,14 @@ ancestors. The existing selected-content verifier checks all accepted results
 against the transferred tree. Neither the committed dev tree nor a branch
 name by itself proves the accepted composition.
 
+The verified ordered preparation establishes the historical base for
+retained-content replay, even when the amended head already contains the
+selected result. This lets the owner validate the selected delta without
+reintroducing inherited content retired by a later commit. Migration may
+also record an explicit agreement on the exact local and remote main. This
+receipt authorizes new Accept history checks at the agreed main and retains
+the earlier publication and ordered preparation as separate evidence.
+
 The same owner persists the original migration intent before allocating the
 shared checkout. It imports the exact committed PreRelease closure into the
 registered common directory, verifies it, and creates the canonical and
