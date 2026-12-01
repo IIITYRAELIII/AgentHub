@@ -359,7 +359,8 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   positive safe-integer indices in the provider annotation range `1..20`,
   never as service markup. One trusted assistant parser consumes both
   `:agent-annotation{index="N"}` and legacy `:codex-annotation{index="N"}`
-  with the same index identity, including mixed aliases without duplicate
+  with the same index identity. Both names also accept square brackets
+  around the marker attributes. Mixed names and delimiters do not duplicate
   references. New annotated submissions tell the provider to include
   `batch="<clientUserMessageId>"` in the marker. An explicit batch addresses
   only that exact annotated user command in the same provider, Thread and

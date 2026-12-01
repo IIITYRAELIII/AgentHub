@@ -40,14 +40,49 @@ test('inline provider annotation becomes a reference without losing surrounding 
 test('batch-addressed annotation remains hidden while streaming and keeps both exact targets', () => {
   const first = ':agent-annotation{index="1" batch="client-a"}';
   const second = ':codex-annotation{index="1" batch="client-b"}';
-  for (let end = ':agent'.length; end < first.length; end++) {
-    assert.deepEqual(project('Answer ' + first.slice(0, end)), { text: 'Answer ', responseAnnotationReferences: [] });
+  const square = ':agent-annotation[index="1" batch="client-a"]';
+  for (const marker of [first, square]) {
+    for (let end = ':agent'.length; end < marker.length; end++) {
+      assert.deepEqual(project('Answer ' + marker.slice(0, end)), { text: 'Answer ', responseAnnotationReferences: [] });
+    }
+    const result = project(marker + ' Alpha ' + second + ' Beta ' + first);
+    assert.deepEqual(references(result), [{ index: 1 }, { index: 1 }]);
+    assert.deepEqual(result.responseAnnotationReferences.map(ref => ref.target.clientUserMessageId), ['client-a', 'client-b']);
   }
-  const result = project(first + ' Alpha ' + second + ' Beta ' + first);
-  assert.deepEqual(references(result), [{ index: 1 }, { index: 1 }]);
-  assert.deepEqual(result.responseAnnotationReferences.map(ref => ref.target.clientUserMessageId), ['client-a', 'client-b']);
   const invalid = project(':agent-annotation{index="1" batch="invalid id"}');
   assert.deepEqual(invalid.responseAnnotationReferences[0].target, { unresolved: true, explicitBatch: true });
+});
+
+test('square-bracket markers use the same positions and targets as brace markers',()=>{
+  const braces=':agent-annotation{index="1"} Первый.\r\nДальше :codex-annotation{index="2"} конец.';
+  const brackets=':agent-annotation[index="1"] Первый.\r\nДальше :codex-annotation[index="2"] конец.';
+  const expected=project(braces);
+  assert.deepEqual(references(expected),[{index:1},{index:2}]);
+  const supplied=expected.responseAnnotationReferences.map(ref=>({
+    ...ref,target:{itemId:'user-'+ref.index,origin:'native-item'},
+  }));
+  const addressed=project(brackets,supplied);
+  assert.deepEqual(addressed,project(braces,supplied));
+  assert.deepEqual(addressed.responseAnnotationReferences.map(ref=>ref.target.itemId),['user-1','user-2']);
+
+  const mixed=project(':agent-annotation[index="1"] Первый :codex-annotation{index="1"} повтор');
+  assert.deepEqual(references(mixed),[{index:1}]);
+  assert.match(mixed.text,/Первый.*повтор/u);
+});
+
+test('square-bracket fragments, invalid indices and literals follow the existing rules',()=>{
+  for(const alias of ['agent','codex']) {
+    const head=':'+alias+'-annotation';
+    const marker=head+'[index="2"]';
+    for(let i=alias.length+1;i<marker.length;i++) {
+      assert.deepEqual(project('Ответ '+marker.slice(0,i)),{text:'Ответ ',responseAnnotationReferences:[]});
+    }
+    for(const text of ['`'+marker+'`','```text\n'+marker+'\n```','\\'+marker,
+      head+'[index="2"}',head+'{index="2"]']) {
+      assert.deepEqual(project(text),{text,responseAnnotationReferences:[]});
+    }
+    assert.deepEqual(project(head+'[index="21"]'),{text:'Цитата',responseAnnotationReferences:[]});
+  }
 });
 test('split inline marker stays hidden until complete and duplicate references collapse',()=>{
   assert.equal(project('Ответ. :codex-annotation{index="').text,'Ответ. ');
