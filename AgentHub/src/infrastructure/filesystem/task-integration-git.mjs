@@ -1,5 +1,5 @@
 import { TaskGenerationTransportRetention } from "./task-generation-transport-retention.mjs";
-import { ReleaseSelectedRepositoryRetention } from "./release-selected-repository-retention.mjs";
+import { planSharedReleaseCopiesForClose, ReleaseSelectedRepositoryRetention, retireSharedReleaseCopyForClose } from "./release-selected-repository-retention.mjs";
 import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
 import { withRuntimeInstallationLease } from "./runtime-installation-custody.mjs";
 import { spawn } from "node:child_process";
@@ -663,6 +663,77 @@ export class TaskIntegrationGitService {
         }), { timeoutMs: 250 }));
       }, { timeoutMs: 250 }),
     });
+  }
+
+
+  async #withSharedCloseRepository(task, repository, taskLease, action) {
+    await taskLease.assertOwned();
+    const primaryRoot = await repositoryRoot(repository);
+    if (!samePath(primaryRoot, repository) || this.#isolationContext || this.#readPreparationAuthority(primaryRoot)) return null;
+    const active = await activeReleaseWorktree(this.dataDir, primaryRoot);
+    if (!active || active.receipt.phase !== "succeeded" || active.receipt.plan.workspaceId !== task.workspaceId) return null;
+    const timeout = { timeoutMs: 250, localWaitTimeoutMs: 250 };
+    const legacy = this.#legacyLayout(primaryRoot);
+    const runtimeRoot = path.dirname(this.dataDir);
+    return this.#repositoryOwner.withNativeRepositoryOwner({
+      sourceRoot: primaryRoot, repositoryRoot: legacy.releaseRoot, ...timeout,
+    }, scope => withInterprocessLocks([path.join(this.dataDir, "locks", "release-git-" + legacy.repositoryKey)], async releaseLease => {
+      const assertCurrent = async () => {
+        await taskLease.assertOwned();
+        await scope.lease.assertOwned();
+        await releaseLease.assertOwned();
+        const layout = await activeReleaseWorktree(this.dataDir, primaryRoot);
+        if (layout?.receipt.phase !== "succeeded" || layout.receipt.digest !== active.receipt.digest) {
+          throw Error("Shared release migration changed during Close");
+        }
+      };
+      return withPreparationGitIsolation(this.dataDir, async () => {
+        const gitAt = (cwd, args, options) => runGit(["--no-optional-locks", ...args], { ...options, cwd });
+        await assertCurrent();
+        await assertSharedReleaseWorktree(active, gitAt);
+        return action({ layout: active, primaryRoot, gitAt, assertCurrent,
+          retire: consume => withRuntimeInstallationLease(runtimeRoot, async installation => {
+            const assertRetirement = async () => {
+              await assertCurrent();
+              await installation.assertOwned();
+              const state = await readReleaseWorktreeRecord(path.join(active.root, "native-preparation.json"));
+              if (state && state.phase !== "completed") throw Error("Shared release preparation is still active");
+            };
+            await assertRetirement();
+            return consume({ assertCurrent: assertRetirement,
+              assertUnpinned: root => assertNativeCaptureNotSourcePinned(runtimeRoot, root) });
+          }, timeout) });
+      }, scope.lease, scope.objects);
+    }, timeout));
+  }
+
+  async planCloseReleaseCopies(task, { targets, lease }) {
+    const copies = [], retained = [];
+    for (const repository of targets.repositories) {
+      try {
+        const selected = await this.#withSharedCloseRepository(task, repository, lease, ({ layout, primaryRoot }) =>
+          planSharedReleaseCopiesForClose({ layout, task, repositoryRoot: primaryRoot }));
+        if (selected) copies.push(...selected);
+      } catch (error) {
+        retained.push({ repositoryRoot: repository, reason: error.message });
+      }
+    }
+    return { copies, retained };
+  }
+
+  async removeCloseReleaseCopies(task, { targets, lease }) {
+    const results = [...(targets.releaseCopies?.retained ?? [])].map(entry => ({ ...entry, status: "retained" }));
+    for (const target of targets.releaseCopies?.copies ?? []) {
+      try {
+        const status = await this.#withSharedCloseRepository(task, target.repositoryRoot, lease, ({ layout, gitAt, retire }) =>
+          retire(ports => retireSharedReleaseCopyForClose({ layout, task, target, gitAt, ...ports })));
+        if (!status) throw Error("Shared release worktree is no longer active");
+        results.push({ captureId: target.captureId, status });
+      } catch (error) {
+        results.push({ captureId: target.captureId, status: "retained", reason: error.message });
+      }
+    }
+    return results;
   }
 
   async assertPrimaryInvariant(projectRoot, { phase = "release", includeDirty = true } = {}) {

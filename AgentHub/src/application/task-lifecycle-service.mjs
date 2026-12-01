@@ -2411,6 +2411,8 @@ export class TaskLifecycleService {
         const targets = await this.taskGitWorkspaces.planCloseArtifactsOwned(task, {
           registeredProjectRoot: this.#projectRoot(task), lease,
         });
+        const releaseCopies = await this.releasePreflight?.planCloseReleaseCopies?.(task, { targets, lease });
+        if (releaseCopies) targets.releaseCopies = releaseCopies;
         evidence = { directClose: true, originalArguments, targets };
         await this.#assertOwned(lease);
         await this.#mutation(() => this.taskBoard.beginLifecycleTransition({
@@ -2420,9 +2422,11 @@ export class TaskLifecycleService {
       const removed = await this.taskGitWorkspaces.removeClosedTaskArtifactsOwned(task, {
         targets: evidence.targets, lease,
       });
+      const releaseCopies = await this.releasePreflight?.removeCloseReleaseCopies?.(task, { targets: evidence.targets, lease });
       await this.#assertOwned(lease);
       return this.#mutation(() => this.taskBoard.finalizeCleanupTransition(operationId, {
-        preserveCompletedTask: true, receiptEvidence: { ...evidence, removed },
+        preserveCompletedTask: true, receiptEvidence: { ...evidence, removed,
+          ...(releaseCopies?.length ? { releaseCopies } : {}) },
       }), operationId);
     });
   }

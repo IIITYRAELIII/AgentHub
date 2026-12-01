@@ -1585,7 +1585,7 @@ export class TaskGitWorkspaceService {
   }
 
   async withNativeRepositoryOwner(input, operation) {
-    const { sourceRoot, repositoryRoot } = input;
+    const { sourceRoot, repositoryRoot, timeoutMs, localWaitTimeoutMs } = input;
     if (typeof operation !== "function") throw new TypeError("Native repository operation is required");
     const source = canonicalPath(sourceRoot), target = canonicalPath(repositoryRoot);
     if (samePath(source, target)) throw new Error("Native consumer must own an independent repository");
@@ -1604,7 +1604,7 @@ export class TaskGitWorkspaceService {
         gitAt: (cwd, args, options = {}) => this.#runOwned(args, { ...options, cwd,
           lease, guardRepositoryRoot: target }),
       });
-    }, { signal: taskOperationExecution()?.signal });
+    }, { timeoutMs, localWaitTimeoutMs, signal: taskOperationExecution()?.signal });
   }
 
   storageRetentionOwner({ taskBoard, isStopping, readGeneration } = {}) {
