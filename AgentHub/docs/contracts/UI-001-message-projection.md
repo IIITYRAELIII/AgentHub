@@ -353,6 +353,10 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   as images from their origin. Native decoding limitations, missing files,
   authorization failures and invalid image responses leave a visible error
   in the viewer. See [ADR-HUB-519](../decisions/ADR-HUB-519-image-links.md).
+- On the Hub domain, a recognized server file link in current or retained
+  chat history opens in the same viewer using the browser's same-origin
+  HttpOnly trusted-device session. The viewer needs neither a JavaScript
+  credential nor a transfer ticket. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
 - Current Codex limits expose every available provider window separately. A
   healthy short window cannot hide an exhausted longer window for the same model.
 - Agent response-annotation locators cross either provider boundary as unique
