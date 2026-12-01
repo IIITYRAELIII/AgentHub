@@ -1423,9 +1423,9 @@ export class MiniAppServer {
           timing, headers: traceHeaders,
           coldHistory: action === "task-history" && params.coldHistory === true
             && (params.limit === 30 || params.limit === 2) && params.before == null
-            && params.refreshSource !== true && !params.tracePage,
+            && params.refreshSource !== true && !params.tracePage && !params.activityPage,
           interactive: (action === "task-history" && params.before == null
-            && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
+            && !params.activityPage && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
             || action === "open-task" || action === "open-turn" || action === "runtime-health"
             || (action === "snapshot" && params.compactSnapshot === true),
           loopback,

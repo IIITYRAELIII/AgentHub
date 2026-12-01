@@ -1036,8 +1036,8 @@ test("desktopRunSnapshot preserves run fields and nested context", () => {
     startedAt: "2026-07-30T10:00:00.000Z",
     providerConnection: null,
     lastActivityAt: "2026-07-30T10:01:00.000Z",
-    activities: [{ id: 1 }, { id: 2 }],
-    activityGroups: [{ id: "commentary-1", reasoning: "Ход работы", activities: [{ id: 1 }] }],
+    activityCount: 2,
+    activityGroups: [{ id: "commentary-1", reasoning: "Ход работы", activityCount: 1 }],
     context: {
       usedTokens: 250,
       modelContextWindow: 1_000,
@@ -2127,7 +2127,7 @@ test("compact remote snapshot omits answer text when the turn id is sufficient",
   assert.equal(snapshot.tasks[0].lastAnswerTurnId, "turn-previous");
 });
 
-test("compact remote snapshot keeps one bounded live activity representation", async () => {
+test("compact remote snapshot omits live activity bodies while retaining their count and reasoning", async () => {
   const activities = Array.from({ length: 50 }, (_, index) => ({
     id: `activity-${index}`,
     type: "command",
@@ -2140,9 +2140,11 @@ test("compact remote snapshot keeps one bounded live activity representation", a
 
   const snapshot = await desktopSnapshot({ compactSnapshot: true });
 
-  assert.deepEqual(snapshot.tasks[0].run.activities, []);
-  assert.equal(snapshot.tasks[0].run.activityGroups[0].activities.length, 50);
-  assert.equal(snapshot.tasks[0].run.activityGroups[0].activities[0].detail.length, 1_201);
+  assert.equal(snapshot.tasks[0].run.activities, undefined);
+  assert.equal(snapshot.tasks[0].run.activityCount, 50);
+  assert.equal(snapshot.tasks[0].run.activityGroups[0].activities, undefined);
+  assert.equal(snapshot.tasks[0].run.activityGroups[0].activityCount, 50);
+  assert.equal(snapshot.tasks[0].run.activityGroups[0].reasoning, "Проверяю");
   assert.ok(Buffer.byteLength(JSON.stringify(snapshot), "utf8") < 100_000);
 });
 

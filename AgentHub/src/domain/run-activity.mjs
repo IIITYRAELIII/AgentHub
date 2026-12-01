@@ -1,6 +1,6 @@
 import { normalizedResponseAnnotationItemId } from "./response-annotation-source.mjs";
 import { boundedTraceId } from "./codex-trace-budget.mjs";
-import { normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
+import { assistantTraceAnnotationPresentation, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
 
 const MAX_RUN_ACTIVITY_BYTES = 2_500_000;
 
@@ -307,4 +307,18 @@ export function codexItemActivity(item, completed) {
   const subagent = codexSubagentActivity(item, completed);
   if (subagent) return { ...base, ...subagent };
   return null;
+}
+
+/** Details stay on the run/turn. Chat projections carry only their disclosure counts. */
+export function turnActivityPreview({ activities, activityGroups } = {}) {
+  const activityCount = Array.isArray(activities) ? activities.length : 0;
+  return {
+    ...(activityCount ? { activityCount } : {}),
+    ...(Array.isArray(activityGroups) && activityGroups.length ? {
+      activityGroups: activityGroups.map(({ activities: entries, ...group }) => assistantTraceAnnotationPresentation({
+        ...structuredClone(group),
+        ...(entries?.length ? { activityCount: entries.length } : {}),
+      })),
+    } : {}),
+  };
 }

@@ -156,6 +156,7 @@ function completedLiveAgentMessage(previous, selected) {
       : [],
     time: completionTime,
     activities: Array.isArray(previous.activities) ? previous.activities : [],
+    activityCount: previous.activityCount,
     activityGroups: Array.isArray(previous.activityGroups) ? previous.activityGroups : [],
     turnStartedAt: previous.turnStartedAt ?? null,
     turnCompletedAt: completionTime,
@@ -1641,7 +1642,9 @@ function historicalMessagesForDisplay(item) {
     });
   }
   if (!visibleAgent && historicalAgentResponseVisible(item) && (String(item?.answer ?? "").trim()
-    || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) {
+    || item.activityCount > 0
+    || phaseGroups.some(group => group.activityCount > 0
+      || (["commentary", "partial_answer"].includes(group.phase) && group.reasoning)))) {
     visible.push({
       itemId: `${item.id}:answer`,
       role: "agent",
@@ -1883,6 +1886,7 @@ function createHistoryMessageProjection({
       activities: messageIndex === traceMessageIndex && Array.isArray(item.activities)
         ? item.activities
         : [],
+      ...(messageIndex === traceMessageIndex && item.activityCount != null ? { activityCount: item.activityCount } : {}),
       activityGroups: messageIndex === traceMessageIndex && Array.isArray(item.activityGroups)
         ? item.activityGroups
         : [],
@@ -1951,6 +1955,7 @@ function createHistoryMessageProjection({
         activities: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activities)
           ? focusedTurn.activities
           : [],
+        ...(itemId === focusedTraceItemId && focusedTurn.activityCount != null ? { activityCount: focusedTurn.activityCount } : {}),
         activityGroups: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activityGroups)
           ? focusedTurn.activityGroups
           : [],
@@ -2008,6 +2013,7 @@ function createHistoryMessageProjection({
         focusedTurn.responseAnnotationReferences,
       ),
       activities: Array.isArray(focusedTurn.activities) ? focusedTurn.activities : [],
+      activityCount: focusedTurn.activityCount,
       activityGroups: Array.isArray(focusedTurn.activityGroups) ? focusedTurn.activityGroups : [],
       time: focusedTurn.completedAt,
       turnStartedAt: focusedTurn.startedAt ?? null,

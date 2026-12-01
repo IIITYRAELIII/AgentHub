@@ -194,6 +194,12 @@ animation or an active claim in Stream history.
 
 ## Explicit Codex trace details
 
+Chat history, live snapshots and reasoning pages carry counts for completed
+actions. The action bodies come from an addressed read for the same Stream,
+provider, Thread and turn when "Выполненные действия" opens. Per-phase action
+disclosures keep their original group. Reasoning renders independently of any
+pending action page, and the action disclosure displays dots until its reply.
+
 A shortened rollout preview exposes “All stages” only on explicit expansion.
 Detail pages do not replace canonical messages or turn identity. For new trace
 quotes, the existing version-1 source locator may carry an exact traceGroupId;

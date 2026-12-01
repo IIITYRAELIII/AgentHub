@@ -6,17 +6,19 @@
     standaloneReasoning = "",
     traceGroups = [],
     activities = [],
+    activityCount,
     stageDetail = "",
     fileContext = null,
     bodyState = null,
   } = {}) {
     const groups = Array.isArray(traceGroups) ? traceGroups : [];
     const activityValues = Array.isArray(activities) ? activities : [];
-    const activityFeedVisible = groups.length === 0 && activityValues.length > 0;
+    const count = activityCount ?? activityValues.length;
     const traceActivityCount = groups.reduce(
-      (total, group) => total + (Array.isArray(group?.activities) ? group.activities.length : 0),
+      (total, group) => total + (group?.activityCount ?? group?.activities?.length ?? 0),
       0,
     );
+    const activityFeedVisible = traceActivityCount === 0 && count > 0;
     return {
       reasoning: { text: String(standaloneReasoning ?? ""), fileContext },
       trace: { groups },
@@ -34,7 +36,7 @@
       },
       activityFeedSummary: {
         visible: activityFeedVisible,
-        count: activityFeedVisible ? activityValues.length : 0,
+        count: activityFeedVisible ? count : 0,
         stageDetail: activityFeedVisible ? String(stageDetail ?? "") : "",
       },
     };
