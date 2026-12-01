@@ -588,6 +588,11 @@ test("ordinary Test uses agreed main for inherited metadata and repeated Task re
   const before = await git(root, "rev-parse", "dev");
   await assert.rejects(integrate(legacy, "edited-version", legacyResult), /release-owned package-version metadata/u);
   assert.equal(await git(root, "rev-parse", "dev"), before);
+
+  await save(legacy.projectRoot, "package.json", manifest("1.0.0"));
+  await assert.rejects(integrate(legacy, "reverted-to-claim-version", legacyResult), /release-owned package-version metadata/u);
+  assert.equal(await git(root, "rev-parse", "dev"), before);
+  assert.equal(await git(root, "show", "dev:package.json"), manifest("2.0.0"));
 });
 
 test("Task Git preview includes committed, staged and untracked work without changing refs or index", async (context) => {

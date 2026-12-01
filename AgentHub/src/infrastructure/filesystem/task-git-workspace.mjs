@@ -4888,7 +4888,8 @@ export class TaskGitWorkspaceService {
       if (adoptions.length || (expected && JSON.stringify(binding) !== JSON.stringify(expected))) {
         throw new Error("Ordinary Test Claim base or adoption changed");
       }
-      return { binding, bases: [dev.headCommit], metadataBases: inheritedMain ? [dev.mainCommit] : [], adoptions: [] };
+      return { binding, bases: [dev.headCommit],
+        ...(inheritedMain ? { agreedMainMetadataBase: dev.mainCommit } : {}), adoptions: [] };
     };
     if (expected?.claimBase) {
       if (!await belongsToAgreedMain()) throw new Error("Ordinary Test Claim base or adoption changed");
