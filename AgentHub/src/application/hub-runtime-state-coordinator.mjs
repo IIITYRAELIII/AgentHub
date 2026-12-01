@@ -60,6 +60,9 @@ export class HubRuntimeStateCoordinator {
         this.draining = false;
         if (this.pendingSave) this.#startDrain();
       });
+    // The drain can fail before any restart/flush observer attaches. Each save
+    // and the flush fence still reject with the actual persistence failure.
+    void this.writeQueue.catch(() => {});
   }
 
   async #drain() {

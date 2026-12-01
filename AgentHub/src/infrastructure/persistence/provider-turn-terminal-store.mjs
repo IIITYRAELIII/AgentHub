@@ -4,6 +4,7 @@ import path from "node:path";
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
+import { terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
@@ -622,8 +623,27 @@ export class ProviderTurnTerminalStore {
           ...revisionIdentity,
           identity: `${key.provider}\0${key.threadId}\0${key.turnId}\0${terminalRevision}`,
         } : null;
+        const incomingCommand = terminalMessageCommandEvidence(basePayload, key);
+        const previousCommand = terminalMessageCommandEvidence(current?.payload, key);
+        const earlierRunId = current?.payload?.history?.id ?? current?.payload?.completion?.runId;
+        const incomingRunId = basePayload?.history?.id ?? basePayload?.completion?.runId;
+        const kind = basePayload?.history?.operationKind ?? basePayload?.completion?.operationKind;
+        const priorKind = current?.payload?.history?.operationKind ?? current?.payload?.completion?.operationKind;
+        const incompatibleCommand = previousCommand.id && (
+          (incomingCommand.id && incomingCommand.id !== previousCommand.id)
+          || (incomingRunId && earlierRunId && incomingRunId !== earlierRunId)
+          || (kind && priorKind && kind !== priorKind));
+        const retainStart = !incomingCommand.conflicted && !previousCommand.conflicted && !incompatibleCommand
+          && !basePayload?.history?.providerStart && previousCommand.start
+          && (!incomingCommand.id || incomingCommand.id === previousCommand.id)
+          && (!incomingRunId || incomingRunId === earlierRunId)
+          && (!kind || kind === "user-turn") && (!priorKind || priorKind === "user-turn");
         const payload = {
           ...basePayload,
+          ...(incompatibleCommand ? { commandIdentityConflicted: true } : {}),
+          ...(retainStart ? { history: { ...basePayload.history, provider: key.provider,
+            threadId: key.threadId, turnId: key.turnId, providerStart: previousCommand.start,
+            ...(earlierRunId ? { id: earlierRunId } : {}) } } : {}),
           identity: revisionIdentity,
           terminalRevision,
           lastMessage: revisionLastMessage,
@@ -634,9 +654,7 @@ export class ProviderTurnTerminalStore {
           identity: revisionIdentity,
           channel: "telegram",
         } : null;
-        const commandClientUserMessageId = boundedClientUserMessageId(
-          basePayload?.history?.clientUserMessageId ?? basePayload?.completion?.clientUserMessageId,
-        );
+        const commandClientUserMessageId = terminalMessageCommandEvidence(payload, key).id;
         const payloadJson = JSON.stringify(payload);
         database.prepare(`
           INSERT INTO provider_turn_terminals (
@@ -748,13 +766,14 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  readRevision(value) {
+  readRevision(value, { includeCommandId = false } = {}) {
     const key = identity(value);
     return this.#enqueue(() => {
       const database = this.#database();
       try {
         const row = database.prepare(`
-          SELECT terminal.terminal_revision AS revision, outbox.command_state, outbox.command_last_error
+          SELECT terminal.terminal_revision AS revision, outbox.command_state, outbox.command_last_error,
+                 outbox.command_client_user_message_id AS command_id
           FROM provider_turn_terminals AS terminal
           LEFT JOIN provider_turn_terminal_outbox AS outbox
             ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
@@ -764,7 +783,81 @@ export class ProviderTurnTerminalStore {
         return row ? {
           terminalRevision: Number(row.revision),
           commandAcknowledged: row.command_state === "acked" && !row.command_last_error,
+          ...(includeCommandId ? { commandId: row.command_id ?? "" } : {}),
         } : null;
+      } finally { database.close(); }
+    });
+  }
+
+  withCurrentCommandRevision(value, commandId, operation) {
+    const key = identity(value);
+    return this.#enqueue(async () => {
+      const database = this.#database();
+      try {
+        // The ledger uses a separate SQLite file. Hold the terminal writer
+        // through its command CAS so a new revision cannot invalidate the proof.
+        database.exec("BEGIN IMMEDIATE");
+        const row = database.prepare(`
+          SELECT terminal.terminal_revision AS revision, outbox.command_client_user_message_id AS command_id
+          FROM provider_turn_terminals AS terminal
+          LEFT JOIN provider_turn_terminal_outbox AS outbox
+            ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
+            AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
+          WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
+        `).get(key.provider, key.threadId, key.turnId);
+        const current = row?.revision === value.terminalRevision && (!row.command_id || row.command_id === commandId);
+        const outcome = current ? await operation() : null;
+        database.exec("COMMIT");
+        return outcome;
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
+      } finally {
+        database.close();
+      }
+    }, commandId);
+  }
+
+  commandRecoveryEvidence(value, terminalRevision) {
+    const key = identity(value);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        const row = database.prepare(`
+          SELECT
+            json_extract(payload_json, '$.commandIdentityConflicted') AS conflict,
+            json_extract(payload_json, '$.identity.provider') AS provider,
+            json_extract(payload_json, '$.identity.threadId') AS thread_id,
+            json_extract(payload_json, '$.identity.turnId') AS turn_id,
+            json_extract(payload_json, '$.terminalRevision') AS revision,
+            json_extract(payload_json, '$.completion.clientUserMessageId') AS completion_id,
+            json_extract(payload_json, '$.completion.runId') AS run_id,
+            json_extract(payload_json, '$.history.commandIdentityConflicted') AS history_conflict,
+            json_extract(payload_json, '$.history.clientUserMessageId') AS history_id,
+            json_extract(payload_json, '$.history.id') AS history_run_id,
+            json_extract(payload_json, '$.history.provider') AS history_provider,
+            json_extract(payload_json, '$.history.threadId') AS history_thread_id,
+            json_extract(payload_json, '$.history.turnId') AS history_turn_id,
+            json_extract(payload_json, '$.history.providerStart') AS provider_start
+          FROM provider_turn_terminal_outbox
+          WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+            AND json_valid(payload_json)
+        `).get(key.provider, key.threadId, key.turnId, terminalRevision);
+        if (!row) return null;
+        if (row.provider !== key.provider || row.thread_id !== key.threadId || row.turn_id !== key.turnId
+          || row.revision !== terminalRevision || (row.run_id && row.history_run_id && row.run_id !== row.history_run_id)) {
+          return { conflicted: true };
+        }
+        const { id, conflicted } = terminalMessageCommandEvidence({
+          commandIdentityConflicted: row.conflict === 1,
+          completion: { clientUserMessageId: row.completion_id },
+          history: {
+            commandIdentityConflicted: row.history_conflict === 1,
+            clientUserMessageId: row.history_id, provider: row.history_provider,
+            threadId: row.history_thread_id, turnId: row.history_turn_id, providerStart: parseJson(row.provider_start),
+          },
+        }, key);
+        return { id, conflicted, runId: row.run_id ?? row.history_run_id };
       } finally { database.close(); }
     });
   }
@@ -828,7 +921,7 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  startupPendingCommands() {
+  startupPendingCommands({ after = null } = {}) {
     return this.#enqueue(() => {
       const database = this.#database();
       try {
@@ -836,9 +929,10 @@ export class ProviderTurnTerminalStore {
           SELECT outbox.* FROM provider_turn_terminal_outbox AS outbox
           JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
           WHERE command_state = 'intent'
+            ${after ? "AND (outbox.provider, outbox.thread_id, outbox.turn_id) > (?, ?, ?)" : ""}
           ORDER BY provider, thread_id, turn_id, terminal_revision
           LIMIT 100
-        `).all().map(outboxRow);
+        `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
       } finally {
         database.close();
       }
@@ -970,7 +1064,7 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  acknowledgeCommand(value, { error = "" } = {}) {
+  acknowledgeCommand(value, { error = "", recoveredClientUserMessageId = "", readback = true } = {}) {
     const key = { ...identity(value), terminalRevision: Number(value?.terminalRevision) };
     if (!Number.isSafeInteger(key.terminalRevision) || key.terminalRevision < 1) {
       throw new Error("terminal command acknowledgement requires terminalRevision");
@@ -981,14 +1075,15 @@ export class ProviderTurnTerminalStore {
         const now = new Date().toISOString();
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
-          SET command_state = 'acked', command_last_error = ?, command_updated_at = ?, updated_at = ?
+          SET command_state = 'acked', command_last_error = ?, command_updated_at = ?, updated_at = ?,
+              command_client_user_message_id = COALESCE(command_client_user_message_id, NULLIF(?, ''))
           WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
-            AND command_state IN ('intent', 'acked')
+            AND (command_state IN ('intent', 'acked') OR (command_state = 'not-required' AND ? <> ''))
         `).run(
-          error || null, now, now,
-          key.provider, key.threadId, key.turnId, key.terminalRevision,
+          error || null, now, now, recoveredClientUserMessageId,
+          key.provider, key.threadId, key.turnId, key.terminalRevision, recoveredClientUserMessageId,
         );
-        return selectOutbox(database, key);
+        return readback ? selectOutbox(database, key) : null;
       } finally {
         database.close();
       }
