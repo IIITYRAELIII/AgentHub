@@ -523,8 +523,8 @@ test("owned CRLF conflict accepts the resolution and still refuses loss of clean
   const retained = "unique selected implementation\r\n";
   await writeFile(path.join(f.sourceRoot, "selection.txt"), body("base clean\r\n", "base shared"));
   const base = await commit(f.sourceRoot, "CRLF base");
-  const before = await f.create("left", body(retained, "selected left"), base);
-  const result = await f.create("right", body("base clean\r\n", "selected right"), base);
+  const before = await f.create("left", body("base clean\r\n", "selected left"), base);
+  const result = await f.create("right", body(retained, "selected right"), base);
   const tasks = [{ taskId: "selected", baseCommit: base, resultCommit: result }];
   let repository;
   await assert.rejects(f.compose(before, tasks), error => {
