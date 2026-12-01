@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import os from "node:os";
@@ -10,8 +10,11 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
+import { TaskCommandService } from "../../src/application/task-command-service.mjs";
 import { createManualLockRoutes } from "../../src/composition/local-window-web/manual-lock-api.mjs";
+import { DesktopControlServer } from "../../src/infrastructure/process/desktop-control.mjs";
 import { withInterprocessLocks } from "../../src/infrastructure/process/interprocess-lock.mjs";
+import { createDesktopApplicationRouter } from "../../src/interfaces/desktop/desktop-application-router.mjs";
 
 const execute = promisify(execFile);
 
@@ -100,4 +103,99 @@ test("the local panel can retire an exact lock in a real browser while Hub IPC i
   await page.getByRole("button", { name: /Check Release stopped lock/u }).click();
   await page.getByText("The original lock was released.").waitFor();
   await page.getByText(/stopped-journal/u).waitFor({ state: "detached" });
+});
+
+test("manual stop keeps Desktop custody on failed local persistence and survives lost HTTP after ACK", { timeout: 15_000 }, async () => {
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-stop-"));
+  const data = path.join(runtimeRoot, "data");
+  await mkdir(data);
+  const resultFile = path.join(data, "local-window", "lock-action-receipts.json");
+  const run = { id: randomUUID(), provider: "codex", threadId: randomUUID(), turnId: randomUUID(), projectRoot: runtimeRoot };
+  const stopResult = { accepted: true, stopRequested: true };
+  let calls = 0;
+  const service = new TaskCommandService({
+    resolveTarget: async params => params,
+    runForTask: () => run,
+    providerCancel: async current => {
+      assert.equal(current.turnId, run.turnId);
+      if (++calls === 1) await mkdir(resultFile);
+      return stopResult;
+    },
+  });
+  const router = createDesktopApplicationRouter({
+    handlers: new Proxy({}, { get: () => () => null }),
+    commands: { settingTarget: () => null, dispatch: (type, payload) => {
+      assert.equal(type, "run.cancel");
+      return service.cancel(payload);
+    } },
+    receiptFile: path.join(data, "control-receipts.json"),
+  });
+  const acknowledged = Promise.withResolvers();
+  const acknowledgements = [];
+  const pipe = new DesktopControlServer({
+    runtimeRoot,
+    protectSecret: async () => {},
+    handler: router.handleDesktopControl,
+    onResultDelivered: async ({ id }) => {
+      const retired = await router.forgetDesktopControl(id);
+      acknowledgements.push({ id, retired });
+      acknowledged.resolve();
+      return retired;
+    },
+  });
+  const command = { action: "cancel-run", original: run, requestId: randomUUID() };
+  const token = randomUUID();
+  let dispatch;
+  let loseReply = false;
+  const server = createServer(async (request, response) => {
+    if (loseReply) {
+      loseReply = false;
+      response.end = () => {
+        request.socket.destroy();
+        return response;
+      };
+    }
+    await dispatch(request, response);
+  });
+  try {
+    await pipe.start();
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const open = () => createManualLockRoutes({ runtimeRoot, origin, token });
+    const submit = (body = command) => fetch(origin + "/api/locks", {
+      method: "POST",
+      headers: { origin, "x-panel-token": token, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    dispatch = open();
+    assert.equal((await submit()).status, 503);
+    assert.equal(calls, 1);
+    assert.deepEqual(acknowledgements, []);
+    await rmdir(resultFile);
+    loseReply = true;
+    await assert.rejects(submit(), TypeError);
+    await Promise.race([
+      acknowledged.promise,
+      new Promise((_, reject) => {
+        setTimeout(() => reject(new Error("Desktop did not acknowledge the original result")), 5_000).unref();
+      }),
+    ]);
+    assert.deepEqual(acknowledgements, [{ id: command.requestId, retired: true }]);
+    dispatch = open();
+    const replies = await Promise.all([submit(), submit()]);
+    for (const response of replies) {
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), stopResult);
+    }
+    const changed = await submit({ ...command, original: { ...run, turnId: randomUUID() } });
+    assert.equal(changed.status, 503);
+    assert.match((await changed.json()).error, /fingerprint conflict/u);
+    assert.equal(calls, 1);
+  } finally {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    await pipe.close();
+    await rm(runtimeRoot, { recursive: true, force: true });
+  }
 });

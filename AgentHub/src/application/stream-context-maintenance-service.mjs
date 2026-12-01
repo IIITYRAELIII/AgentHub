@@ -185,6 +185,7 @@ export class StreamContextMaintenanceService {
         compactionId = this.#completedTurnCompaction(run)?.id ?? null;
         if (!compactionId) throw new Error("Завершённая свёртка текущего хода больше недоступна");
         await this.#estimatedContextAfterCompaction(run, compactionId);
+        if (!this.registry.entry(reservation)) return { compacted: true, cancelled: true };
         const compaction = this.#completedTurnCompaction(run);
         if (!compaction) throw new Error("Завершённая свёртка текущего хода больше недоступна");
         compactionId = compaction.id;
@@ -211,7 +212,9 @@ export class StreamContextMaintenanceService {
             afterPercent,
           };
         }
-        this.registry.update?.(reservation, { reason: "automatic-rotation", phase: "starting" });
+        if (!this.registry.update(reservation, { reason: "automatic-rotation", phase: "starting" })) {
+          return { compacted: true, cancelled: true };
+        }
         const rotated = await this.#traceStep(compaction.id, "context-rotation-execute", () => this.provider.rotateCompacted(run, {
           compactionId: compaction.id,
           settlement: compaction,
@@ -225,7 +228,9 @@ export class StreamContextMaintenanceService {
       if (beforePercent === null || beforePercent <= Number(this.autoCompactThreshold())) {
         return { compacted: false, beforePercent };
       }
-      this.registry.update?.(reservation, { phase: "starting" });
+      if (!this.registry.update(reservation, { phase: "starting" })) {
+        return { compacted: false, cancelled: true };
+      }
       const started = await this.#traceStep(run.clientUserMessageId, "context-compaction-start-request", () => (
         this.provider.start(run, { captureRawItem: true, origin: "automatic", beforePercent })
       ));
@@ -256,7 +261,9 @@ export class StreamContextMaintenanceService {
         compactionId = null;
         return { compacted: true, rotated: false, beforePercent, afterPercent };
       }
-      this.registry.update?.(reservation, { reason: "automatic-rotation", phase: "starting" });
+      if (!this.registry.update(reservation, { reason: "automatic-rotation", phase: "starting" })) {
+        return { compacted: true, cancelled: true };
+      }
       this.#traceDecision(started.compactionId, run, afterPercent);
       const rotated = await this.#traceStep(started.compactionId, "context-rotation-execute", () => this.provider.rotateCompacted(run, {
         compactionId: started.compactionId,
@@ -275,7 +282,9 @@ export class StreamContextMaintenanceService {
       }
       return { compacted, rotated: false, error: error.message };
     } finally {
-      if (compactionId) this.provider.discardCompactionTransfer(run.threadId, compactionId);
+      if (compactionId && this.registry.entry(reservation)) {
+        this.provider.discardCompactionTransfer(run.threadId, compactionId);
+      }
       if (this.registry.end(reservation)) this.#wakeQueue(queueTarget);
     }
   }

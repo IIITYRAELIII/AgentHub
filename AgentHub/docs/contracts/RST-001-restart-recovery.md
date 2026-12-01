@@ -34,6 +34,11 @@ The local command receipt records the effect and returns a fresh read of
 the resource on repeat. Loss of the action reply never reruns a Task,
 Git operation, installer, or input.
 
+The local caller saves the exact manual stop result before acknowledging it
+to Desktop IPC. Retrying the same panel command after a lost reply reads that
+receipt. A cancelled context reservation cannot start compaction or rotation
+after a wait. The exact reservation enters starting before the provider call.
+
 An installer wait can be refused through its maintenance original while the
 verified v2 waiter is still in the open wait phase. The request binds the
 original and revision. Native-stop admission and wait cancellation contend

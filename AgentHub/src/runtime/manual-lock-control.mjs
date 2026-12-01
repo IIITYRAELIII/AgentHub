@@ -13,7 +13,7 @@ import { MaintenanceOperationStore } from "../infrastructure/persistence/mainten
 import { TaskBoardStore } from "../infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../infrastructure/persistence/workspace-catalog-store.mjs";
 import { callDesktopControl } from "../infrastructure/process/desktop-control.mjs";
-import { inspectManualInterprocessLock, retireManualInterprocessLock } from "../infrastructure/process/interprocess-lock.mjs";
+import { inspectManualInterprocessLock, retireManualInterprocessLock, withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
 import { publicationLockTarget } from "../infrastructure/process/publication-lock.mjs";
 import { runtimeCommandReceiptFile } from "../infrastructure/process/runtime-command.mjs";
 import { cancelStoppedTaskOperation, recoverStoppedGitGuard, stoppedTaskOwner } from "./manual-lock-task-owner.mjs";
@@ -47,14 +47,15 @@ async function physicalDirectory(directory) {
 
 export class ManualLockControl {
   constructor({ runtimeRoot, inspect = inspectManualInterprocessLock, retire = retireManualInterprocessLock,
-    desktop = callDesktopControl } = {}) {
+    desktop } = {}) {
     if (typeof runtimeRoot !== "string" || !path.isAbsolute(runtimeRoot)) throw new TypeError("An absolute runtime root is required");
     const layout = runtimeLayout(runtimeRoot);
     this.root = layout.root;
     this.dataDir = layout.dataDir;
     this.inspect = inspect;
     this.retire = retire;
-    this.desktop = desktop;
+    this.desktop = desktop ?? callDesktopControl;
+    this.stopDesktop = desktop ?? ((action, params, options) => this.#sendDesktopStop(action, params, options));
     this.maintenance = new MaintenanceOperationStore({ dataDir: this.dataDir });
     this.receipts = new DurableCommandReceipts({ file: path.join(this.dataDir, "local-window", "lock-action-receipts.json") });
   }
@@ -78,7 +79,15 @@ export class ManualLockControl {
         }
       }
       const panel = path.join(this.dataDir, "local-window");
-      if (await physicalDirectory(panel)) add("Emergency panel command", path.join(panel, "dispatch"));
+      if (await physicalDirectory(panel)) {
+        add("Emergency panel command", path.join(panel, "dispatch"));
+        add("Manual lock action receipts", path.join(panel, "lock-action-receipts.json"));
+        for (const leaf of await readdir(panel)) {
+          if (leaf.startsWith("stop-") && leaf.endsWith(".lock") && uuid.test(leaf.slice(5, -5))) {
+            add("Manual stop delivery", path.join(panel, leaf.slice(0, -5)));
+          }
+        }
+      }
     }
     const commandReceipt = runtimeCommandReceiptFile(this.root);
     if (await physicalDirectory(path.dirname(commandReceipt))) add("Runtime command receipts", commandReceipt);
@@ -207,13 +216,13 @@ export class ManualLockControl {
       }, options);
     }
     if (action === "cancel-run" && original?.id && original?.provider && original?.threadId) {
-      return this.desktop("cancel-run", {
+      return this.stopDesktop("cancel-run", {
         expectedRunId: original.id, expectedTurnId: original.turnId ?? null,
         streamId: original.streamId, provider: original.provider, threadId: original.threadId, projectRoot: original.projectRoot,
       }, options);
     }
     if (action === "cancel-context" && original?.reservationId && original?.threadId) {
-      return this.desktop("cancel-run", {
+      return this.stopDesktop("cancel-run", {
         expectedMaintenanceReservationId: original.reservationId,
         streamId: original.streamId, provider: original.provider, threadId: original.threadId, projectRoot: original.projectRoot,
       }, options);
@@ -221,15 +230,45 @@ export class ManualLockControl {
     throw new TypeError("Unsupported lock action or incomplete original");
   }
 
-  async release({ requestId, resourceId, selection }) {
-    if (!uuid.test(requestId ?? "") || !digest.test(resourceId ?? "") || !digest.test(selection ?? "")) {
-      throw new TypeError("An original command and exact lock selection are required");
-    }
+  async #receiptDirectory() {
     if (!await physicalDirectory(this.dataDir)) throw new Error("Runtime data directory is unavailable");
     const panel = path.join(this.dataDir, "local-window");
     if (await optional(() => lstat(panel)) && !await physicalDirectory(panel)) {
       throw new Error("Local lock action receipt directory changed");
     }
+    return panel;
+  }
+
+  async #sendDesktopStop(action, params, options) {
+    const panel = await this.#receiptDirectory();
+    const id = options.commandId;
+    const fingerprint = commandFingerprint({ action: "manual-lock-desktop-stop", params });
+    const receipt = { id, fingerprint, action: "manual-lock-desktop-stop" };
+    // The local caller can acknowledge Desktop only after the panel's own
+    // receipt is durable. Serialize the read and handoff for this original ID.
+    return withInterprocessLocks([path.join(panel, `stop-${id}`)], async lease => {
+      const terminal = await this.receipts.readTerminal(receipt);
+      if (terminal) return terminal.result;
+      await lease.assertOwned();
+      return this.desktop(action, params, {
+        ...options,
+        persistResult: async result => {
+          await this.receipts.execute({
+            ...receipt,
+            effect: () => result,
+            reconcile: () => ({ resolved: true, result }),
+          });
+          await lease.assertOwned();
+        },
+      });
+    });
+  }
+
+  async release({ requestId, resourceId, selection }) {
+    if (!uuid.test(requestId ?? "") || !digest.test(resourceId ?? "") || !digest.test(selection ?? "")) {
+      throw new TypeError("An original command and exact lock selection are required");
+    }
+    await this.#receiptDirectory();
     const fingerprint = commandFingerprint({ action: "manual-lock-retire", resourceId, selection });
     const current = async () => (await this.#resources()).get(resourceId) ?? null;
     const missing = { disposition: "original-not-observed", lock: null };
