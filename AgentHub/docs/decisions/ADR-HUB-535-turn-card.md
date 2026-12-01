@@ -1,0 +1,17 @@
+# ADR-HUB-535-turn-card — A single card for a turn
+
+Status: Accepted
+Contracts: UI-001, TURN-001
+
+Keep the initial user message in the conversation. Show visible progress,
+reasoning, intermediate replies, tool steps and user follow-ups in the main
+card as they arrive. When the turn ends, render its timeline under one
+"Выполненные действия" disclosure above the final message in the same card.
+Retained interrupted turns keep a reopenable timeline and their actual
+terminal state. The body and its citations retain separate message ownership.
+
+The provider readers retain a tool or reasoning item's observed user
+predecessor when available. They retain the tool's first binding when the
+status changes. Older records without that binding remain readable in their
+retained group order. The existing terminal, ready and read owners remain
+responsible for their respective state.

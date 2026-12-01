@@ -389,7 +389,7 @@ export function codexTurnActivityGroups(turn) {
       current = {
         id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
         ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
-        ...(["commentary", "partial_answer"].includes(phase) && exchangeAfterUser ? { exchangeAfterUser } : {}),
+        ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
         ...(normalizedResponseAnnotationItemId(item.id) ? { sourceItemId: normalizedResponseAnnotationItemId(item.id) } : {}),
         reasoning,
         ...(target ? { responseAnnotationTarget: target } : {}),
@@ -404,7 +404,7 @@ export function codexTurnActivityGroups(turn) {
       current = { id: `activity:${String(item?.id ?? index)}`, reasoning: "", activities: [] };
       groups.push(current);
     }
-    current.activities.push(activity);
+    current.activities.push(exchangeAfterUser ? { ...activity, exchangeAfterUser } : activity);
   }
   return groups;
 }

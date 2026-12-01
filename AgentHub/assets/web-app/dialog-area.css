@@ -868,12 +868,7 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 12px 16px;
 }
 
-.turn-exchange-layout > .msg-live,
-.turn-exchange-layout > .msg-stack-agent {
-  align-self: start;
-}
-
-.chat-scroll > .live-turn-layout:not(.turn-exchange-layout) > .msg-live {
+.chat-scroll > .live-turn-layout > .msg-live {
   margin-left: auto;
   margin-right: auto;
   margin-top: 28px;
@@ -1042,12 +1037,12 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 0 9px;
 }
 
-.turn-exchange-items .msg-stack > .msg-actions {
+.turn-history-items .msg-stack > .msg-actions {
   flex-wrap: wrap;
   position: static;
 }
 
-.turn-exchange-items .msg-action {
+.turn-history-items .msg-action {
   padding-inline: 5px;
   white-space: nowrap;
 }
@@ -1558,7 +1553,8 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .activity-feed > .activity-list,
 .turn-trace-activities > .activity-list,
-.turn-trace > .turn-trace-groups > .activity-list {
+.turn-trace > .turn-trace-groups > .activity-list,
+.turn-history-items > .activity-list {
   background: var(--dialog-sunken);
   border-radius: 10px;
   display: grid;
@@ -2421,7 +2417,7 @@ html[data-view="chat"][data-surface][data-theme] {
   }
 
   .chat-log,
-  .chat-scroll > .live-turn-layout:not(.turn-exchange-layout) > .msg-live,
+  .chat-scroll > .live-turn-layout > .msg-live,
   .queue {
     width: calc(100% - 24px);
   }

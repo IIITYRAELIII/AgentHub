@@ -235,7 +235,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
     box-shadow: var(--card-shadow), -4px 0 22px rgba(0, 181, 232, 0.08);
   }
 
-  .chat-log .turn-exchange-layout .msg-agent:not(.msg-live),
+  .chat-log .msg-agent:has(> [data-turn-history]):not(.msg-live),
   .chat-scroll > :where(.live-turn-layout) > .msg-live {
     background-color: var(--bg);
   }
@@ -339,7 +339,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
       align-self: flex-start;
       width: calc(100% - 40px);
     }
-    .chat-scroll > .live-turn-layout:not(.turn-exchange-layout) > .msg-live {
+    .chat-scroll > .live-turn-layout > .msg-live {
       margin-left: max(16px, calc((100% - var(--dialog-column-width)) / 2));
       width: calc(min(var(--dialog-column-width), 100% - 32px) - 40px);
     }

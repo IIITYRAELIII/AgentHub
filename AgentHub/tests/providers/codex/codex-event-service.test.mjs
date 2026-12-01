@@ -3,7 +3,7 @@ import test from "node:test";
 import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-tracker.mjs";
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
 import { ContextCompactionTracker, isContextCompactionItem } from "../../../src/providers/codex/context-compaction-tracker.mjs";
-import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
+import { appendRunActivity, codexItemActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
 import { responseAnnotationTargetAtIndex } from "../../../src/domain/codex-response-annotation.mjs";
 import { codexTraceEntry, parseCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexThreadHistory, codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
@@ -240,6 +240,37 @@ test("live reply placement follows first native occurrences independently of pha
   ].join("\n") + "\n");
   const placement = groups => groups.map(group => [group.sourceItemId, group.exchangeAfterUser?.itemId]);
   assert.deepEqual(placement(run.activityGroups), placement(rollout.activityGroups[turnId]));
+});
+
+test("live tools keep the exact predecessor of their first native occurrence", async () => {
+  const threadId = "thread-timeline";
+  const turnId = "turn-timeline";
+  const run = { provider: "codex", threadId, turnId, status: "running" };
+  const service = createService(run, {
+    appendActivity: appendRunActivity, upsertReasoningBlock: upsertRunReasoningBlock, itemActivity: codexItemActivity,
+  });
+  const notify = (method, params) => service.handle({ method, params: { threadId, turnId, ...params } });
+  const user = (id) => ({ id, type: "userMessage", content: [{ type: "text", text: id }] });
+  const tool = (id) => ({ id, type: "commandExecution", command: id });
+  await notify("item/started", { item: user("root") });
+  await notify("item/started", { item: tool("first-tool") });
+  await notify("item/started", { item: user("steer") });
+  await notify("item/completed", { item: tool("first-tool") });
+  await notify("item/started", { item: tool("second-tool") });
+  await notify("item/reasoning/summaryTextDelta", { itemId: "reasoning", delta: "Visible summary" });
+  await notify("item/completed", { item: tool("completion-without-start") });
+  const activities = new Map(run.activityGroups.flatMap(group => group.activities).map(activity => [activity.id, activity]));
+  assert.equal(activities.get("item:first-tool").status, "completed");
+  assert.deepEqual(activities.get("item:first-tool").exchangeAfterUser, { itemId: "root" });
+  assert.deepEqual(activities.get("item:second-tool").exchangeAfterUser, { itemId: "steer" });
+  assert.equal(activities.get("item:completion-without-start").exchangeAfterUser, undefined);
+  assert.deepEqual(run.activityGroups.find(group => group.sourceItemId === "reasoning").exchangeAfterUser, { itemId: "steer" });
+
+  const retained = codexTurnActivityGroups({ id: turnId, items: [
+    user("root"), tool("first-tool"), user("steer"), tool("second-tool"),
+  ] });
+  assert.deepEqual(retained.flatMap(group => group.activities).map(activity => activity.exchangeAfterUser?.itemId),
+    ["root", "steer"]);
 });
 
 test("live reply keeps unknown placement after an unanchored first occurrence", async () => {

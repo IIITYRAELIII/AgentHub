@@ -54,7 +54,6 @@ const JournalView = window.AgentHubJournalView;
 const JournalAccountPanel = window.AgentHubJournalAccountPanel;
 const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
-const liveExchangeDisclosure = new Map();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
 let activeSourceCitationCleanup = null;
@@ -6874,7 +6873,7 @@ function renderedMessageTarget(identity) {
 function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   const target = renderedMessageTarget(identity);
   if (!target) return false;
-  const exchange = target.closest("[data-turn-exchange]");
+  const exchange = target.closest("details[data-turn-history]");
   if (exchange) exchange.open = true;
   chatLog.querySelectorAll("[data-search-match], [data-pin-highlight]").forEach((node) => {
     node.removeAttribute("data-search-match");
@@ -7115,7 +7114,7 @@ function patchRenderedMessage(node, message) {
   }
 }
 
-function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = [], exchange) {
+function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = [], history) {
   const withDiff = index === lastAgentIndex && Boolean(taskDiff);
   let renderedMessage = citationPresentations.length
     ? { ...message, responseCitationPresentations: citationPresentations }
@@ -7125,16 +7124,13 @@ function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPre
       activityGroups: message.activityGroups.map((group) => traceCitationPresentation(group, message)),
     };
   }
-  if (exchange?.items.length) {
-    exchange = exchangeWithCitations(exchange, message);
-    renderedMessage = { ...renderedMessage, exchange };
-  }
+  if (history) renderedMessage = { ...renderedMessage, turnHistory: history };
   return {
     key: MessageView.messageKey(message, index),
     signature: MessageView.messageContentSignature(renderedMessage, {
       withDiff,
       diffText: taskDiff?.text ?? "",
-    }) + (exchange?.items.length ? JSON.stringify(exchange.items) : ""),
+    }) + (history ? JSON.stringify(history.items.flatMap(({ user }) => user ? [user] : [])) : ""),
     message: renderedMessage,
     withDiff,
     taskDiff,
@@ -7237,22 +7233,24 @@ function renderMessagesContent({
   const messageOffset = Math.max(0, allMessages.length - messages.length);
   const exchangeUsers = turnExchangeUsers(messages);
   const inlineUsers = new Set();
-  const exchanges = new Map();
+  const turnHistories = new Map();
   const live = state.live.get(taskId);
   const liveTurn = turnExchangeKey(live);
   const hasLive = liveTurn && liveCardHasContent(live);
-  const takeExchange = (owner) => {
-    const exchange = turnExchangePlan(owner, exchangeUsers);
-    for (const item of exchange.items) if (item.user) inlineUsers.add(item.user);
-    return exchange;
+  const takeTurnHistory = (owner) => {
+    const history = turnHistoryPlan(owner, exchangeUsers);
+    for (const item of history.items) if (item.user) inlineUsers.add(item.user);
+    return history;
   };
-  if (hasLive) takeExchange(live);
+  if (hasLive) takeTurnHistory(live);
+  const lastAgentByTurn = new Map();
   for (const message of messages) {
     const turn = turnExchangeKey(message);
     if (message.role === "agent" && message.kind !== "subagent" && turn && (!hasLive || turn !== liveTurn)) {
-      exchanges.set(message, takeExchange(message));
+      lastAgentByTurn.set(turn, message);
     }
   }
+  for (const message of lastAgentByTurn.values()) turnHistories.set(message, takeTurnHistory(message));
   const citationsFor = (index) => MessageView.responseCitationPresentations(
     allMessages,
     messageOffset + index,
@@ -7262,7 +7260,7 @@ function renderMessagesContent({
   const added = Math.min(messages.length, Math.max(0, Number(prependedCount) || 0));
   if (!ownerChanged && inlineUsers.size === 0 && added > 0 && added < messages.length) {
     const prefixSpecs = messages.slice(0, added).map((message, index) => (
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), exchanges.get(message))
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), turnHistories.get(message))
     ));
     const expectedExistingKeys = messages.slice(added).map((message, index) => (
       MessageView.messageKey(message, added + index)
@@ -7276,7 +7274,7 @@ function renderMessagesContent({
   }
   if (prependedNodes == null) {
     const specs = messages.flatMap((message, index) => inlineUsers.has(message) ? [] : [
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), exchanges.get(message)),
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), turnHistories.get(message)),
     ]);
     newTailMessages = !ownerChanged && !tailLimit && !incrementalPrepend && !stickToBottom
       ? specs.filter((spec, index) => index >= previousMessageKeys.size
@@ -8066,45 +8064,63 @@ function turnExchangeUsers(messages) {
   return users;
 }
 
-function turnExchangePlan(owner, exchangeUsers) {
+function turnHistoryPlan(owner, exchangeUsers) {
   const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
   const steers = users.filter(message => message.turnUserSlot === "steer");
-  const slots = Array.from({ length: steers.length + 1 }, () => []);
-  const groups = new Set();
-  for (const group of owner.activityGroups ?? []) {
-    if (!["commentary", "partial_answer"].includes(group.phase) || !String(group.reasoning ?? "").trim()) continue;
-    const anchor = group.exchangeAfterUser;
-    const matches = anchor ? users.filter(user => ["clientUserMessageId", "itemId", "sourceOccurrenceId"]
-      .some(key => anchor[key] && user[key] === anchor[key])) : [];
-    if (anchor ? matches.length !== 1 : steers.length > 0) continue;
-    slots[steers.indexOf(matches[0]) + 1].push({ group });
-    groups.add(group.id);
+  const groups = visibleTurnTraceGroups(owner.activityGroups);
+  const items = [];
+  let placedSteers = 0;
+  function place(item, anchor) {
+    if (anchor) {
+      const matches = users.filter(user => ["clientUserMessageId", "itemId", "sourceOccurrenceId"]
+        .some(key => anchor[key] && user[key] === anchor[key]));
+      if (matches.length === 1) {
+        const slot = steers.indexOf(matches[0]) + 1;
+        while (placedSteers < slot) items.push({ user: steers[placedSteers++] });
+      }
+    }
+    items.push(item);
   }
-  const items = slots.flatMap((slot, index) => index ? [{ user: steers[index - 1] }, ...slot] : slot);
+  for (const group of groups) {
+    if (String(group.reasoning ?? "").trim()) place({ group }, group.exchangeAfterUser);
+    for (const activity of group.activities ?? []) place({ activity }, activity.exchangeAfterUser);
+  }
+  if (!groups.length) {
+    for (const activity of owner.activities ?? []) place({ activity }, activity.exchangeAfterUser);
+  }
+  while (placedSteers < steers.length) items.push({ user: steers[placedSteers++] });
   return { items, groups };
 }
 
-function withoutExchangeContents(groups, exchange) {
-  return (groups ?? []).map(group => exchange?.groups.has(group.id)
-    ? { ...group, reasoning: "", responseAnnotationPresentation: undefined } : group);
+function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask() } = {}) {
+  const omission = traceOmissionNode(history.groups, owner);
+  const nodes = history.items.map(({ user, group, activity }) => {
+    if (activity) return el("div", { class: "activity-list" }, [activityItemNode(activity)]);
+    if (group) return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId },
+      traceOutputNodes(group, owner));
+    const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
+    return el("section", { "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
+  });
+  return omission ? [omission, ...nodes] : nodes;
 }
 
-function exchangeWithCitations(exchange, owner) {
-  return { ...exchange, items: exchange.items.map(item => item.group
-    ? { group: traceCitationPresentation(item.group, owner) } : item) };
-}
-
-function turnExchangeNode(exchange, owner, { open = false } = {}) {
-  if (!exchange?.items.length) return null;
-  return el("details", { class: "turn-exchange", "data-turn-exchange": "", open }, [
-    el("summary", { text: "По ходу" }),
-    el("div", { class: "turn-exchange-items" }, exchange.items.map(({ user, group }) => {
-      if (!user) return el("section", { "data-role": "agent", "data-turn-exchange-item": group.sourceItemId },
-        traceOutputNodes(group, owner));
-      const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) });
-      return el("section", { "data-turn-exchange-item": user.itemId || user.clientUserMessageId }, [node]);
-    })),
+function savedTurnHistoryNode(history, owner, options) {
+  if (!history.items.length && !history.groups.length) return null;
+  const content = el("div", { class: "turn-history-items turn-trace-groups", "data-deferred-disclosure-content": "" });
+  const details = el("details", { class: "turn-trace", "data-turn-history": "" }, [
+    activityDisclosureSummary({ count: history.items.length }),
+    content,
   ]);
+  if (history.items.some(item => item.user)) {
+    // Exact user messages must be addressable by pins, search and citations
+    // while the completed turn's history is closed.
+    content.replaceChildren(...turnHistoryEntries(history, owner, options));
+  } else {
+    configureDeferredDisclosure(details, content, (target) => {
+      target.replaceChildren(...turnHistoryEntries(history, owner, options));
+    });
+  }
+  return details;
 }
 
 function requestTracePage(identity, tracePage, commandId) {
@@ -8439,7 +8455,9 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
 
   if (maintenance) article.append(body);
   else { article.append(head); if (!readOnly) syncMessageUploadActions(head, message); }
-  const trace = turnTraceNode(withoutExchangeContents(message.activityGroups, message.exchange), message);
+  const trace = message.turnHistory
+    ? savedTurnHistoryNode(message.turnHistory, message, { readOnly, task })
+    : turnTraceNode(message.activityGroups, message);
   const activity = trace ? null : activityFeedNode(message.activities);
   if (trace) article.append(trace);
   else if (activity) article.append(activity);
@@ -8457,9 +8475,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     if (actions) article.append(actions);
     return article;
   }
-  const main = !actions ? article : el("div", { class: `msg-stack msg-stack-${role}` }, [article, actions]);
-  const exchange = turnExchangeNode(message.exchange, message, { open: message.traceOnly === true });
-  return exchange ? el("div", { class: "turn-exchange-layout", "data-turn-layout": "" }, [main, exchange]) : main;
+  return !actions ? article : el("div", { class: `msg-stack msg-stack-${role}` }, [article, actions]);
 }
 
 function subagentResponseTitle(message) {
@@ -8703,7 +8719,7 @@ function focusResponseAnnotationCard(button) {
   );
   if (!target) return false;
   const article = target.closest(".msg-user");
-  const exchange = article?.closest("[data-turn-exchange]");
+  const exchange = article?.closest("details[data-turn-history]");
   if (exchange) exchange.open = true;
   const body = article?.querySelector(".msg-body[data-user-message-disclosure]");
   if (body?.classList.contains("is-collapsed")) {
@@ -8774,7 +8790,8 @@ function revealResponseCitationSource(article, surface) {
 
 function materializeDeferredCitationSource(article, surfaceKind) {
   if (!article || surfaceKind !== "message-body") return;
-  const body = article.querySelector(".msg-body[data-deferred-message-body]");
+  const body = [...article.querySelectorAll(".msg-body[data-deferred-message-body]")]
+    .find(node => node.closest("[data-role]") === article);
   if (!body || !deferredUserMessageBodyRenderers.has(body)) return;
   const disclosure = article.querySelector("[data-message-disclosure]");
   if (body.classList.contains("is-collapsed") && disclosure) disclosure.click();
@@ -8800,9 +8817,7 @@ async function focusResponseCitationSource(button) {
     }
   }
   let recoveredTraceSurface = null;
-  const exchange = article?.closest("[data-turn-layout]")?.querySelector("[data-turn-exchange]");
-  const findSourceSurface = () => responseAnnotationSourceSurface(article, source)
-    ?? (source.traceGroupId ? responseAnnotationSourceSurface(exchange, source) : null);
+  const findSourceSurface = () => responseAnnotationSourceSurface(article, source);
   if (source.traceGroupId && article) {
     const surface = findSourceSurface();
     let group = surface && traceDetailSources.get(surface);
@@ -8843,7 +8858,7 @@ async function focusResponseCitationSource(button) {
   surface.tabIndex = -1;
   surface.dataset.responseCitationSourceFocus = "";
   surface.setAttribute("aria-label", `Цитируемый фрагмент: ${target.quote}`);
-  const surfaceExchange = surface.closest("[data-turn-exchange]");
+  const surfaceExchange = surface.closest("details[data-turn-history]");
   if (surfaceExchange) surfaceExchange.open = true;
   revealResponseCitationSource(article, surface);
   highlight.first.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -8892,7 +8907,7 @@ function liveCardHasContent(live) {
   ));
 }
 
-function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask(), exchange) {
+function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask(), history) {
   if (!node || !liveCardHasContent(live)) return false;
   const visibleText = liveTextAfterMessages(live);
   node.querySelector("[data-live-author]").textContent = live.author || fallbackAuthor;
@@ -8912,8 +8927,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     durationNode.hidden = !durationLabel;
   }
   const visibleGroups = visibleTurnTraceGroups(live.activityGroups);
-  const groups = visibleTurnTraceGroups(withoutExchangeContents(visibleGroups, exchange))
-    .map((group) => traceCitationPresentation(group, live));
+  const groups = history ? [] : visibleGroups.map((group) => traceCitationPresentation(group, live));
   const stageDetail = node.querySelector("[data-live-stage-detail]");
   const standaloneStageDetail = standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
   stageDetail.textContent = standaloneStageDetail;
@@ -8921,7 +8935,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const reasoning = node.querySelector("[data-live-reasoning]");
   const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
   const fileContext = currentFileLinkContext(task);
-  const activities = Array.isArray(live.activities) ? live.activities : [];
+  const activities = !history && Array.isArray(live.activities) ? live.activities : [];
   const historyMessages = state.messages.get(state.selectedId) ?? [];
   const liveMessage = {
     ...live,
@@ -8953,7 +8967,17 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   });
   reasoning.hidden = !standaloneReasoning;
   const liveTrace = node.querySelector("[data-live-trace]");
-  liveCardRenderController.reconcile(node, "trace", renderParts.trace, () => {
+  const historyItems = history?.items.map(item => item.group
+    ? { group: traceCitationPresentation(item.group, liveMessage) } : item);
+  liveCardRenderController.reconcile(node, "trace",
+    history ? [state.selectedId, turnExchangeKey(live), historyItems, history.groups[0]?.omittedGroupsBefore,
+      history.groups.some(group => group.omittedActivities)] : renderParts.trace, () => {
+    if (history) {
+      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage);
+      liveTrace.replaceChildren(...(entries.length
+        ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []));
+      return;
+    }
     const openGroupIds = new Set(Array.from(
       liveTrace.querySelectorAll("details[data-trace-group-id][open]"),
       (details) => details.dataset.traceGroupId,
@@ -8973,7 +8997,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       stage: renderParts.traceSummary.stageDetail,
     });
   });
-  liveTrace.hidden = groups.length === 0;
+  liveTrace.hidden = history ? !liveTrace.firstElementChild : groups.length === 0;
   const body = node.querySelector("[data-live-body]");
   liveCardRenderController.reconcile(node, "body", renderParts.body, () => {
     if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
@@ -8993,6 +9017,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     });
     attachmentStrip.hidden = liveAttachments.length === 0;
   }
+  if (history) return true;
   const activityFeed = node.querySelector("[data-activity-feed]");
   liveCardRenderController.reconcile(node, "activity-feed", renderParts.activityFeed, () => {
     activityFeed.open = liveActivityDisclosureOpen({
@@ -9030,17 +9055,9 @@ function renderLive() {
   const stickToBottom = scrollSnapshot?.pinned || chatIsNearBottom();
   const live = state.live.get(state.selectedId);
   const layout = chatLive.parentElement;
-  const side = layout.querySelector("[data-live-turn-exchange]");
-  const previous = side.firstElementChild;
-  const previousTask = previous?.dataset.exchangeTask;
-  const previousTurn = previous?.dataset.exchangeTurn;
-  if (previousTask && previousTurn && turnExchangeKey(state.live.get(previousTask)) === previousTurn) {
-    liveExchangeDisclosure.set(previousTask, previous.open);
-  }
   if (!liveCardHasContent(live)) {
     chatLive.hidden = true;
     layout.hidden = true;
-    liveCardRenderController.reconcile(chatLive, "exchange", null, () => side.replaceChildren());
     if (stickToBottom) pinChatToBottom();
     else window.requestAnimationFrame(restoreScroll);
     scheduleUnderfilledHistoryLoad();
@@ -9049,22 +9066,8 @@ function renderLive() {
   chatLive.hidden = false;
   layout.hidden = false;
   const messages = MessageView.conversationSurfaceMessages(state.messages.get(state.selectedId) ?? []);
-  const exchange = exchangeWithCitations(turnExchangePlan(live, turnExchangeUsers(messages)), live);
-  const turn = turnExchangeKey(live);
-  const exchangeTask = state.selectedId;
-  liveCardRenderController.reconcile(chatLive, "exchange", [exchangeTask, turn, exchange.items], () => {
-    if (!exchange.items.length) {
-      side.replaceChildren();
-      return;
-    }
-    const open = turn ? liveExchangeDisclosure.get(exchangeTask) ?? true : true;
-    const panel = turnExchangeNode(exchange, live, { open });
-    panel.dataset.exchangeTask = exchangeTask;
-    panel.dataset.exchangeTurn = turn;
-    side.replaceChildren(panel);
-  });
-  layout.classList.toggle("turn-exchange-layout", exchange.items.length > 0);
-  populateLiveCard(chatLive, live, undefined, undefined, exchange);
+  const history = turnHistoryPlan(live, turnExchangeUsers(messages));
+  populateLiveCard(chatLive, live, undefined, undefined, history);
   syncMessagePinActions();
   if (stickToBottom) pinChatToBottom();
   else window.requestAnimationFrame(restoreScroll);
@@ -10409,12 +10412,8 @@ document.addEventListener("selectionchange", () => {
 });
 
 function sourceMessageForSelection(selection) {
-  const exchange = selection?.message?.closest("[data-turn-exchange]");
   const group = traceDetailSources.get(selection?.surface);
-  let renderedRoot = exchange && group
-    ? exchange.closest("[data-turn-layout]")
-    : selection?.message ?? null;
-  if (renderedRoot?.hasAttribute("data-live-turn-layout")) renderedRoot = chatLive;
+  let renderedRoot = selection?.message ?? null;
   while (renderedRoot && !renderedRoot.dataset?.messageKey
     && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
     renderedRoot = renderedRoot.parentElement;
@@ -12850,7 +12849,6 @@ const AgentHub = {
     const previous = state.live.get(taskId) ?? null;
     if (sameData(previous, next)) return;
     const turnChanged = turnExchangeKey(previous) !== turnExchangeKey(next);
-    if (turnChanged) liveExchangeDisclosure.delete(taskId);
     state.live.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {

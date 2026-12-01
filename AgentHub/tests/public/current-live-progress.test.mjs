@@ -56,8 +56,7 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     const visibleMs = performance.now() - applyAt;
     assert.match(await live.innerText(), /Current progress continues/u);
     const command = live.getByText("shell_command", { exact: true });
-    // Activity bodies are lazy until their real disclosure opens.
-    await live.locator(".turn-trace-activities > summary").click();
+    assert.equal(await live.locator("summary").count(), 0);
     await command.waitFor({ state: "visible" });
     assert.equal(await command.isVisible(), true);
     assert.equal(await live.count(), 1);

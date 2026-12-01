@@ -17,32 +17,19 @@ import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./co
 
 const { loadThemeRegistry } = createRequire(import.meta.url)("../../theme-registry.cjs");
 
-async function checkExchangeLayout(card, { narrow = false } = {}) {
+async function checkTurnCard(card) {
   const view = await card.evaluate((article) => {
-    const layout = article.closest("[data-turn-layout]");
-    const panel = layout.querySelector("[data-turn-exchange]");
-    const bounds = node => {
-      const { x, y, right, bottom } = node.getBoundingClientRect();
-      return { x, y, right, bottom };
-    };
+    const history = article.querySelector(":scope > details[data-turn-history], :scope > [data-live-trace] > [data-turn-history]");
+    const body = article.querySelector(":scope > .msg-body");
     const { backgroundColor, backgroundImage, borderTopWidth } = getComputedStyle(article);
-    return { card: bounds(article), panel: bounds(panel), layout: bounds(layout),
+    return { historyInside: Boolean(history), bodyAfter: Boolean(history?.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING),
       backgroundColor, backgroundImage, borderTopWidth };
   });
-  const { card: main, panel, layout, backgroundColor, backgroundImage, borderTopWidth } = view;
-  if (narrow) {
-    assert.ok(main.bottom <= panel.y + 1, "the narrow layout keeps the main answer above the disclosure");
-  } else {
-    assert.ok(panel.right <= main.x + 1, "the disclosure fits left of the main answer");
-    assert.ok(Math.abs(panel.y - main.y) <= 1, "the two desktop columns start on the same row");
-  }
-  for (const rect of [main, panel]) {
-    assert.ok(rect.x >= layout.x - 1 && rect.right <= layout.right + 1,
-      "the answer and disclosure both fit inside the turn");
-  }
-  assert.ok(backgroundImage !== "none" || backgroundColor !== "rgba(0, 0, 0, 0)",
+  assert.equal(view.historyInside, true);
+  assert.equal(view.bodyAfter, true);
+  assert.ok(view.backgroundImage !== "none" || view.backgroundColor !== "rgba(0, 0, 0, 0)",
     "the themed answer card has a visible background");
-  assert.notEqual(borderTopWidth, "0px", "the answer keeps its themed border");
+  assert.notEqual(view.borderTopWidth, "0px", "the answer keeps its themed border");
   return view;
 }
 
@@ -153,9 +140,9 @@ test("commentary citation reaches the quoted user through live and streaming fin
         const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: history });
         if (width === 390) await page.evaluate(() => window.AgentHub.showSelectedTask());
         else await page.locator("[data-stream-task-id='stream-a']").first().click();
-        const trace = page.locator('[data-live-turn-layout] [data-turn-exchange] .turn-trace-reasoning');
+        const trace = page.locator('[data-live-turn-layout] [data-turn-history] .turn-trace-reasoning');
         await trace.waitFor({ state: 'visible' });
-        await checkExchangeLayout(page.locator("[data-chat-live]"), { narrow: width === 390 });
+        await checkTurnCard(page.locator("[data-chat-live]"));
         assert.equal((await trace.innerText()).includes(':agent-annotation'), false);
         assert.equal(await trace.locator('[data-response-citation-index="1"]').count(), 0);
         value.version = 'quoted-full-commentary';
@@ -234,7 +221,7 @@ test("commentary citations survive SQLite history and addressed trace pages with
           if (reload) await view.reload({ waitUntil: 'load' });
           if (width === 390) await view.evaluate(() => window.AgentHub.showSelectedTask());
           else await view.locator("[data-stream-task-id='stream-a']").first().click();
-          const disclosure = view.locator('details[data-turn-exchange]');
+          const disclosure = view.locator('details[data-turn-history]');
           await disclosure.locator('summary').click();
           const trace = disclosure.locator('.turn-trace-reasoning');
           const control = trace.locator('[data-response-citation-index="1"]');
@@ -382,7 +369,7 @@ test("a stage-only live card keeps the theme surface before an exchange", { time
         await card.getByText("Этап завершён.", { exact: true }).waitFor();
         assert.equal(await card.locator("[data-live-stage]").textContent(), "Готовит ответ");
         assert.equal(await card.locator("[data-live-body]").isVisible(), false);
-        assert.equal(await page.locator("[data-live-turn-layout] [data-turn-exchange]").count(), 0);
+        assert.equal(await page.locator("[data-live-turn-layout] [data-turn-history]").count(), 0);
         const metrics = await card.evaluate((node) => {
           const { backgroundColor, backgroundImage, borderTopWidth, paddingLeft } = getComputedStyle(node);
           return { backgroundColor, backgroundImage, borderTopWidth, paddingLeft,
@@ -422,11 +409,24 @@ test("phased Codex output stays ordered through tools, final delivery and interr
   const partial = commentary + user("steer-one", "First follow-up.")
     + message("phase-part-one", "partial_answer", shared)
     + tool("phase-tool-b", "second_check") + user("steer-two", "Second follow-up.")
+    + tool("phase-tool-c", "check_after_steer")
     + message("phase-part-two", "partial_answer", shared);
   const commentaryOrder = ["phase-comment", "phase-browser-control"];
   const exchangeOrder = [...commentaryOrder, "steer-one", "phase-part-one", "steer-two", "phase-part-two"];
-  const exchangeIds = (panel) => panel.locator("[data-turn-exchange-item]")
-    .evaluateAll(nodes => nodes.map(node => node.dataset.turnExchangeItem));
+  const exchangeIds = (panel) => panel.locator("[data-turn-history-item]")
+    .evaluateAll(nodes => nodes.map(node => node.dataset.turnHistoryItem));
+  const assertToolOrder = async (panel) => {
+    const chronological = await panel.innerText();
+    for (const [first, second] of [
+      ["first_check", "First follow-up."],
+      ["First follow-up.", "second_check"],
+      ["second_check", "Second follow-up."],
+      ["Second follow-up.", "check_after_steer"],
+    ]) {
+      assert.ok(chronological.includes(first) && chronological.indexOf(first) < chronological.indexOf(second),
+        `${first} must precede ${second}`);
+    }
+  };
   const final = partial + message("phase-final", "final_answer", "A separate final.");
   let activity = parseCodexRolloutActivity(commentary);
   const service = observer(async () => activity);
@@ -484,29 +484,25 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       fixtureHistory: { ...binding, start: 0, end: 1, total: 1, version: "phase-history", items: codexRolloutHistory(activity) } });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
-    const exchange = page.locator("[data-live-turn-layout] [data-turn-exchange]");
+    const exchange = page.locator("[data-live-turn-layout] [data-turn-history]");
     await exchange.getByText(shared, { exact: true }).waitFor();
     await exchange.getByText(browserControl, { exact: true }).waitFor();
     assert.equal(await page.getByText(browserControl, { exact: true }).count(), 1);
     assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 0);
     assert.equal(await page.locator("html").getAttribute("data-theme"), "nexus");
-    const waiting = await checkExchangeLayout(card);
+    const waiting = await checkTurnCard(card);
     assert.match(waiting.backgroundImage, /^linear-gradient\(/u);
     assert.match(waiting.backgroundColor, /^rgb\(/u, "Nexus has a solid base");
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
 
-    await exchange.locator("summary").click();
+    assert.equal(await card.locator("summary").count(), 0, "live history has no disclosure");
     await applyFixtureSnapshot(page, await twoActiveTurns(partial, "phase-partial"));
-    await exchange.locator('[data-turn-exchange-item="steer-two"]').waitFor({ state: "attached" });
-    assert.equal(await exchange.evaluate(node => node.open), false);
+    await exchange.locator('[data-turn-history-item="steer-two"]').waitFor();
     await page.locator("[data-stream-task-id='stream-b']").first().click();
     await exchange.getByText("Progress in the other turn.", { exact: true }).waitFor();
-    assert.equal(await exchange.evaluate(node => node.open), true);
+    assert.equal(await exchange.getByText("Second follow-up.", { exact: true }).count(), 0);
     await page.locator("[data-stream-task-id='stream-a']").first().click();
-    await exchange.locator('[data-turn-exchange-item="steer-two"]').waitFor({ state: "attached" });
-    assert.equal(await exchange.evaluate(node => node.open), false);
-    await exchange.locator("summary").click();
-    await exchange.locator('[data-turn-exchange-item="steer-two"]').waitFor();
+    await exchange.locator('[data-turn-history-item="steer-two"]').waitFor();
     await exchange.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
     assert.deepEqual(await exchangeIds(exchange), exchangeOrder);
     assert.equal(await page.getByText("Show your progress.", { exact: true }).count(), 1);
@@ -520,18 +516,15 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       "commentary:phase-comment", "commentary:phase-browser-control",
       "partial_answer:phase-part-one", "partial_answer:phase-part-two",
     ]);
-    const blocks = card.locator(".turn-trace-block");
-    await blocks.nth(1).locator("summary").click();
-    await blocks.nth(1).getByText("second_check", { exact: false }).first().waitFor();
+    await assertToolOrder(exchange);
 
     await applyFixtureSnapshot(page, await project(final, "phase-final"));
     await card.locator("[data-live-body]").getByText("A separate final.").waitFor();
-    const streaming = await checkExchangeLayout(card);
+    const streaming = await checkTurnCard(card);
     assert.equal(streaming.backgroundImage, waiting.backgroundImage);
     assert.equal(streaming.backgroundColor, waiting.backgroundColor);
-    assert.ok(streaming.card.bottom < streaming.panel.bottom, "the answer does not stretch to the height of the disclosure");
     assert.equal(await exchange.getByText(shared, { exact: true }).count(), 3);
-    assert.equal(await exchange.evaluate(node => node.open), true);
+    assert.equal(await card.locator("summary").count(), 0);
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
     assert.deepEqual(errors, []);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
@@ -571,19 +564,26 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         settled.tasks[0].run = null;
         await applyFixtureSnapshot(page, settled);
         await page.locator("[data-chat-stop]").filter({ visible: true }).waitFor({ state: "detached" });
-        const historyPanel = page.locator("[data-chat-log] [data-turn-exchange]");
+        const historyPanel = page.locator("[data-chat-log] [data-turn-history]");
         await historyPanel.waitFor();
         assert.equal(await historyPanel.evaluate(node => node.open), false);
-        const settledCard = page.locator("[data-chat-log] [data-turn-layout] article[data-role='agent']")
+        const settledCard = page.locator("[data-chat-log] article[data-role='agent']")
           .filter({ hasText: "A separate final." });
-        const retained = await checkExchangeLayout(settledCard);
+        const retained = await checkTurnCard(settledCard);
         assert.equal(retained.backgroundImage, streaming.backgroundImage);
         assert.equal(retained.backgroundColor, streaming.backgroundColor);
         if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
           path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-settled.png"),
         });
         await historyPanel.locator("summary").click();
+        assert.match((await historyPanel.locator("summary").innerText()).replace(/\s+/gu, " "), /^Выполненные действия \(9\)$/u);
+        assert.equal(await settledCard.locator(":scope > .msg-body").isVisible(), true);
+        assert.equal(await settledCard.locator("details[data-turn-history]").count(), 1);
+        assert.equal(await settledCard.locator(":scope > .msg-body").evaluate((body) => (
+          window.AgentHubMessageDisclosure.responseAnnotationSurfaceLocator(body.parentElement, body).surfaceIndex
+        )), 0, "nested follow-up bodies cannot change the final answer citation locator");
         assert.deepEqual(await exchangeIds(historyPanel), exchangeOrder);
+        await assertToolOrder(historyPanel);
       }
       const saved = await browser.newPage({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
       saved.setDefaultTimeout(4_000);
@@ -591,20 +591,23 @@ test("phased Codex output stays ordered through tools, final delivery and interr
       for (const reload of [false, true]) {
         if (reload) await saved.reload({ waitUntil: "load" });
         await saved.evaluate(() => window.AgentHub.showSelectedTask());
-        const panel = saved.locator("[data-chat-log] [data-turn-exchange]");
+        const panel = saved.locator("[data-chat-log] [data-turn-history]");
         await panel.waitFor();
-        assert.equal(await panel.evaluate(node => node.open), !expectedFinal);
+        assert.equal(await panel.evaluate(node => node.open), false);
         if (expectedFinal) {
-          const savedCard = saved.locator("[data-chat-log] [data-turn-layout] article[data-role='agent']")
+          const savedCard = saved.locator("[data-chat-log] article[data-role='agent']")
             .filter({ hasText: "A separate final." });
-          const mobile = await checkExchangeLayout(savedCard, { narrow: true });
+          const mobile = await checkTurnCard(savedCard);
           assert.equal(mobile.backgroundImage, streaming.backgroundImage);
-          await panel.locator("summary").click();
+          assert.equal(await savedCard.locator(":scope > .msg-body").isVisible(), true);
         }
+        await panel.locator("summary").click();
+        await panel.locator('[data-turn-history-item="phase-comment"]').waitFor();
         assert.deepEqual(await exchangeIds(panel), partialCount ? exchangeOrder : commentaryOrder);
         if (partialCount) {
-          const actions = await panel.locator('[data-turn-exchange-item="steer-one"] .msg-actions').boundingBox();
-          const following = await panel.locator('[data-turn-exchange-item="phase-part-one"]').boundingBox();
+          await assertToolOrder(panel);
+          const actions = await panel.locator('[data-turn-history-item="steer-one"] .msg-actions').boundingBox();
+          const following = await panel.locator('[data-turn-history-item="phase-part-one"]').boundingBox();
           assert.ok(actions.y + actions.height <= following.y, "input actions cannot cover the following answer");
         }
         assert.equal(await panel.getByText("По ходу работы", { exact: true }).count(), 0);

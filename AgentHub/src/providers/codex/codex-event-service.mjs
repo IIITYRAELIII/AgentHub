@@ -117,16 +117,16 @@ export class CodexEventService {
     }
     const itemEvent = method === "item/started" || method === "item/completed";
     const user = itemEvent && params.item?.type === "userMessage";
-    const agent = (itemEvent && params.item?.type === "agentMessage") || method === "item/agentMessage/delta";
-    if (!user && !agent) return undefined;
-    const id = String(itemEvent ? params.item.id ?? "" : params.itemId ?? "").trim();
+    const itemDelta = ["item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/plan/delta"].includes(method);
+    if (!itemEvent && !itemDelta) return undefined;
+    const id = String(itemEvent ? params.item?.id ?? "" : params.itemId ?? "").trim();
     if (!id) return undefined;
     if (message.agentHubHydratedNotification) {
-      return sameOrder && agent ? order.agents.get(id) : undefined;
+      return sameOrder && !user ? order.items.get(id) : undefined;
     }
     if (params.agentHubHydrationReplay === true && !message.agentHubLiveDelta) return undefined;
     if (!sameOrder) {
-      order = { turnId, threadId: params.threadId, users: new Map(), agents: new Map(), latestUser: null };
+      order = { turnId, threadId: params.threadId, users: new Map(), items: new Map(), latestUser: null };
       this.#exchangeOrder.set(run, order);
     }
     if (user) {
@@ -146,12 +146,13 @@ export class CodexEventService {
     }
     // A late phase belongs to the first native occurrence, including an
     // occurrence whose predecessor was unavailable at the time.
-    if (!order.agents.has(id) && order.agents.size < MAX_EXCHANGE_OCCURRENCES) {
-      const earlierItem = run.responseItems?.some(item => item.id === id && item.turnId === turnId);
+    if (!order.items.has(id) && order.items.size < MAX_EXCHANGE_OCCURRENCES) {
+      const earlierItem = run.responseItems?.some(item => item.id === id && item.turnId === turnId)
+        || run.activities?.some(item => item.id === `item:${id}`);
       const predecessor = method === "item/completed" || earlierItem ? undefined : order.latestUser?.target;
-      order.agents.set(id, predecessor);
+      order.items.set(id, predecessor);
     }
-    return order.agents.get(id);
+    return order.items.get(id);
   }
 
   constructor(dependencies = {}) {
@@ -374,7 +375,7 @@ export class CodexEventService {
     }
     if ((method === "item/reasoning/summaryTextDelta" || method === "item/plan/delta") && run) {
       d.appendReasoning(run, params.delta);
-      d.upsertReasoningBlock(run, { id: params.itemId, delta: params.delta });
+      d.upsertReasoningBlock(run, { id: params.itemId, delta: params.delta, exchangeAfterUser });
       if (params.delta && params.agentHubHydrationReplay !== true) {
         markProviderTurnContent(run, { turnId: eventTurnId, kind: "reasoning" });
       }
@@ -408,7 +409,7 @@ export class CodexEventService {
         d.startLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, false));
         const activity = d.itemActivity(params.item, false);
-        if (activity) d.appendActivity(run, activity);
+        if (activity) d.appendActivity(run, exchangeAfterUser ? { ...activity, exchangeAfterUser } : activity);
       }
     }
     if (method === "item/completed") {
@@ -428,7 +429,7 @@ export class CodexEventService {
         d.completeLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, true));
         const activity = d.itemActivity(params.item, true);
-        if (activity) d.appendActivity(run, activity);
+        if (activity) d.appendActivity(run, exchangeAfterUser ? { ...activity, exchangeAfterUser } : activity);
         if (params.item?.type === "mcpToolCall") {
           const call = {
             id: String(params.item.id ?? "").trim(),
