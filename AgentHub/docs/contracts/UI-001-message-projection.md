@@ -220,6 +220,15 @@ Refusal, dismissal or a Stream/binding change removes the provisional card
 without adding an annotation. All three hashes remain mandatory on navigation.
 Legacy citations already bound to shortened content are not rewritten.
 
+For a user or agent message body, the renderer binds the selected surface to
+its Stream and exact citation identity. Pin and render keys serve their own
+roles. Live and retained aliases can share that citation identity, and a
+selection can survive replacement when the same canonical item owns the body
+and the selected UTF-16 range agrees. Reuse of the same DOM node by another
+item cannot supply the source surface. A missing render binding and a missing
+canonical projection produce distinct content-free trace decisions. Content,
+surface and selection hashes remain mandatory for source navigation.
+
 Large compaction snapshots and user-input records do not become agent trace
 items. Exact source reads validate their complete JSON structure with bounded
 memory while retaining their original bytes in the source hash. Agent trace
@@ -405,9 +414,13 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   positive safe-integer indices in the provider annotation range `1..20`,
   never as service markup. One trusted assistant parser consumes both
   `:agent-annotation{index="N"}` and legacy `:codex-annotation{index="N"}`
-  with the same index identity. Both names also accept square brackets
-  around `index="N"`. Mixed names and delimiters do not duplicate references.
-  Codex and Claude live, replay, history, terminal and notification
+  with the same index identity. Both names also accept square brackets.
+  Mixed names and delimiters do not duplicate references to the same target.
+  New annotated submissions tell the provider to include
+  `batch="<clientUserMessageId>"` in the marker. In either delimiter form, an
+  explicit batch addresses only that exact annotated user command in the same
+  provider, Thread and turn, even when several commands share the same local
+  index. Codex and Claude live, replay, history, terminal and notification
   projections share this parser. It consumes every complete
   marker outside Markdown code with a quoted index payload, including after
   ordinary prose, before validating the payload (ADR-0036);
@@ -427,10 +440,14 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   response body must not create a second detached citation.
   Legacy references without target metadata retain the nearest preceding
   annotated-user compatibility mapping by canonical message key. The renderer
-  renders the user's annotation/comment text and exposes a keyboard-operable
-  jump to that exact annotation card only when the target annotation exists.
+  displays the user's comment on the addressed annotation, or the body of
+  that exact user command when the comment is empty. With neither text it
+  displays only `Цитата N`. The user annotation retains the original selected
+  fragment. The response exposes a keyboard-operable jump to that exact
+  annotation card only when the target annotation exists.
   Missing mappings render non-interactive
-  `Цитата N`. User-authored marker-like literals and code remain ordinary user
+  `Цитата N`. An ambiguous retained index or a failed explicit batch lookup
+  explains why there is no link. User-authored marker-like literals and code remain ordinary user
   content.
 - The same trusted assistant parser retains each first valid marker's UTF-16
   range in its LF-normalized, boundary-trimmed projected text. Live, observed,
@@ -470,6 +487,20 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   locator. Legacy annotations
   without a locator keep the annotation-card jump and are never backfilled by
   text, time or display order.
+
+  If the original agent body is absent from the current page or differs from
+  the visible projection, the history owner can read the exact retained item
+  by provider, Thread, turn and item within the selected Stream. The browser
+  reveals it only after the same three hashes pass. A missing or unconfirmed
+  source gives an explicit result, including after reload. Existing locators
+  bound to the earlier response-card text can still reveal the verified
+  original rendering. The addressed read
+  neither refreshes the provider nor repairs retained history. See
+  ADR-HUB-598.
+  New agent body locators use version 2. Their canonical hash binds the
+  message identity and body, independently of the adjacent reasoning and
+  activity groups. The rendered surface and selected range hashes are still
+  required. Version-1 locators retain their original canonical hash.
 
   Active trace groups carry their actual provider `sourceItemId` independently
   of the current answer item. Native event, rollout, history and persisted

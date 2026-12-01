@@ -557,8 +557,8 @@ test("explicit citation targets refuse foreign, missing and ambiguous users inst
 test("same local index can name two batches while aliases of one batch render once", async () => {
   const api = await messageViewApi();
   const scope = { provider: "codex", threadId: "thread", turnId: "turn" };
-  const batch = (itemId, text) => ({ ...scope, role: "user", itemId,
-    clientUserMessageId: `client-${itemId}`, responseAnnotations: [{ text }] });
+  const batch = (itemId, text) => ({ ...scope, role: "user", itemId, text,
+    clientUserMessageId: `client-${itemId}`, responseAnnotations: [{ text: "Selected assistant fragment" }] });
   const refs = ["a", "b", "a"].map((itemId, index) => ({ index: 1,
     target: index === 2 ? { clientUserMessageId: "client-a", batchScoped: true } : { itemId, batchScoped: true },
   }));
@@ -566,6 +566,12 @@ test("same local index can name two batches while aliases of one batch render on
   const results = api.responseCitationPresentations([batch("a", "First"), batch("b", "Second"), response], 2);
   assert.equal(results.length, 2);
   assert.deepEqual(Array.from(results, item => [item.index, item.quote]), [[1, "First"], [1, "Second"]]);
+  const [empty] = api.responseCitationPresentations([batch("a", "  "), {
+    ...response, responseAnnotationReferences: [refs[0]],
+  }], 1);
+  assert.equal(empty.quote, "");
+  assert.equal(empty.interactive, true);
+  assert.equal(empty.label, "Цитата 1");
 });
 
 test("agent citation displays the user comment and targets its annotation card by canonical identity", async () => {
