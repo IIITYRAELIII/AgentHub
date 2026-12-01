@@ -617,6 +617,8 @@ test("retained delta discounts proven retired insertions but refuses a lost live
   const candidateHead = await makeCommit(candidateTree, prefixHead, incoming);
   const lostTree = await makeTree(changed.replace("live selection\n", ""));
   const lostHead = await makeCommit(lostTree, prefixHead, incoming);
+  const replacedTree = await makeTree(changed.replace("accepted resolution", "replaced old resolution"));
+  const replacedHead = await makeCommit(replacedTree, prefixHead, incoming);
   const input = { git: check, tasks: [{ taskId: "retained", baseCommit, resultCommit }],
     contentBase: baseCommit, paths: [file] };
   const prefix = { head: prefixHead, tree: prefixTree };
@@ -627,6 +629,8 @@ test("retained delta discounts proven retired insertions but refuses a lost live
   await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: candidateHead, tree: candidateTree,
     prefix: { ...prefix, tree: candidateTree } }), /Confirmed retained prefix tree changed/u);
   await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: lostHead, tree: lostTree, prefix }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
+  await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: replacedHead, tree: replacedTree, prefix }),
     { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
 });
 

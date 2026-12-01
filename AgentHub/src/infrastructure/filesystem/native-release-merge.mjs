@@ -871,19 +871,21 @@ function unchangedLineAt(line, ranges) {
   return line + shift;
 }
 
-async function retainsLiveSelectedLines(git, { prefixBlob, candidateBlob, baseBlob, selectedBlob, incomingBlobs }) {
-  const ranges = [];
-  for (const pair of [[baseBlob, selectedBlob], [selectedBlob, prefixBlob],
-    [prefixBlob, candidateBlob], ...incomingBlobs.map(blob => [prefixBlob, blob])]) {
-    ranges.push(await retainedLineRanges(git, ...pair));
+async function retainsConfirmedPrefixLines(git, { prefixBlob, candidateBlob, incomingBlobs }) {
+  const candidate = await retainedLineRanges(git, prefixBlob, candidateBlob);
+  if (!candidate) return false;
+  if (candidate.every(({ oldCount }) => oldCount === 0)) return true;
+  const incoming = [];
+  for (const blob of incomingBlobs) {
+    const ranges = await retainedLineRanges(git, prefixBlob, blob);
+    if (!ranges) return false;
+    incoming.push(ranges);
   }
-  if (ranges.some(value => value === null)) return false;
-  const [selected, onPrefix, candidate, ...incoming] = ranges;
-  for (const { newStart, newCount } of selected) {
-    for (let line = newStart; line < newStart + newCount; line++) {
-      const live = unchangedLineAt(line, onPrefix);
-      if (live !== null && unchangedLineAt(live, candidate) === null
-          && incoming.every(side => unchangedLineAt(live, side) !== null)) return false;
+  // The confirmed prefix includes earlier conflict resolutions. A line
+  // preserved by both choices of the incoming merge must survive here too.
+  for (const { oldStart, oldCount } of candidate) {
+    for (let line = oldStart; line < oldStart + oldCount; line++) {
+      if (incoming.every(side => unchangedLineAt(line, side) !== null)) return false;
     }
   }
   return true;
@@ -922,18 +924,17 @@ async function retainedLegacyInsertions(git, { prefixReplay, replay, missing }) 
   const proven = new Set();
   for (const file of paths) {
     const entries = [];
-    for (const ref of [oldHead, newHead, oldReplay, newReplay, replay.replayBase, replay.replayInput, ...incomingTrees]) {
+    for (const ref of [replay.replayBase, replay.replayInput, oldHead, newHead, oldReplay, newReplay, ...incomingTrees]) {
       entries.push(await metadataEntry(git, ref, file));
     }
     if (entries.some(value => !/^100(?:644|755) [a-f0-9]{40}$/u.test(value ?? ""))
         || !entries.every(value => value.slice(0, 6) === entries[0].slice(0, 6))) continue;
-    const [prefixBlob, candidateBlob, oldWanted, newWanted, baseBlob, selectedBlob, ...incomingBlobs] =
-      entries.map(value => value.slice(7));
+    const [prefixBlob, candidateBlob, oldWanted, newWanted, ...incomingBlobs] = entries.slice(2).map(value => value.slice(7));
     if (!await additionsOnly(prefixBlob, oldWanted) || !await additionsOnly(candidateBlob, newWanted)) continue;
     const allowed = await merge(candidateBlob, prefixBlob, oldWanted);
     if (!/^[a-f0-9]{40}$/u.test(allowed ?? "") || !await additionsOnly(candidateBlob, allowed)) continue;
     if (await merge(newWanted, candidateBlob, allowed) === allowed
-        && await retainsLiveSelectedLines(git, { prefixBlob, candidateBlob, baseBlob, selectedBlob, incomingBlobs })) {
+        && await retainsConfirmedPrefixLines(git, { prefixBlob, candidateBlob, incomingBlobs })) {
       proven.add(file);
     }
   }
