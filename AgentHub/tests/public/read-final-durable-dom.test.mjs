@@ -8,7 +8,7 @@ import { TaskReadStateStore, taskHasUnreadAnswer } from '../../src/infrastructur
 import { DesktopReadModelService } from '../../src/interfaces/desktop/desktop-read-model-service.mjs';
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot } from './composer-production.fixture.mjs';
 
-test('real durable ACK keeps both rendered ready markers clear after final time enrichment and reopen', { timeout: 45000 }, async () => {
+test('real manual ACK keeps both rendered ready markers clear after final time enrichment and reopen', { timeout: 45000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'hub-read-dom-'));
   const store = new TaskReadStateStore({ dataDir: directory });
   const browser = await launchBrowser();
@@ -32,6 +32,7 @@ test('real durable ACK keeps both rendered ready markers clear after final time 
     card: document.querySelector('[data-activity-task-id="stream-b"]')?.hasAttribute('data-answer-ready') ?? false,
   }));
   async function open(page) {
+    await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
     const initial = await service.snapshot();
     const errors = await openFixture(page, { fixtureSnapshot: initial });
     // Optional exact installed-assets compatibility run. Serve bytes, never

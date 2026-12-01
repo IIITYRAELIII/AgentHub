@@ -96,7 +96,7 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
-test("cached navigation paints before selection; only an explicit queue click clears the painted SQLite revision", { timeout: 30000 }, async (t) => {
+test("cached navigation paints before selection; manual mode waits for the explicit queue click", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });
   let revision = 1;
@@ -121,6 +121,7 @@ test("cached navigation paints before selection; only an explicit queue click cl
   try {
     await store.initialize();
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
     page.setDefaultTimeout(5000);
     const traceBatches = [];
     await page.exposeFunction("__retainedReadAck", async params => {

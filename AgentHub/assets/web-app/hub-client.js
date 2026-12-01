@@ -3842,7 +3842,7 @@ agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () 
 
 function considerDisplayedFinal(id) {
   const task = snapshotTask(lastSnapshot, id);
-  if (Array.isArray(task?.readyAnswers)) return; // Queue reads require an explicit action.
+  if (Array.isArray(task?.readyAnswers)) return; // Queue entries use their exact read action.
   const final = readyFinal(task);
   const identity = readMarker.finalIdentity(final);
   if (!identity || task.unread !== true || !displayedReadCard(id, final)
@@ -4250,6 +4250,7 @@ function enqueueTaskHistoryLoad(id, identity, {
         if (history?.notModified === true) {
           const page = historyPageByTask.get(id);
           if (page) page.version = history.version;
+          agentHub.settleChatReadingPosition(id, history);
           continue;
         }
         let preparedHistory = null;
@@ -4279,6 +4280,7 @@ function enqueueTaskHistoryLoad(id, identity, {
           selectTask: false,
           preparedHistory,
         });
+        agentHub.settleChatReadingPosition(id, history);
         const paintedPage = historyPageByTask.get(id);
         if (paintedPage && sameIdentity(paintedPage.identity, history)) {
           paintedPage.sourceRefreshId = history.sourceRefreshId;
@@ -4920,7 +4922,7 @@ agentHub.on("message-pin:open", ({ pin }) => runAction(async () => {
   });
 }));
 
-function acknowledgeQueueThrough(id, final) {
+function acknowledgeQueueThrough(id, final, trigger = "explicit") {
   const identity = readMarker.finalIdentity(final);
   let entry = explicitReadRequests.get(identity);
   if (!entry) {
@@ -4929,13 +4931,19 @@ function acknowledgeQueueThrough(id, final) {
   }
   if (entry.pending) return entry.pending;
   commandTrace.record("ui-render", "read-marker-view", 0, entry.commandId,
-    { ...readMarkerMetadata(id, final), render: "explicit" });
+    { ...readMarkerMetadata(id, final), render: trigger });
   entry.pending = acknowledgeTaskFinal(id, entry).then(result => {
     if (entry.phase === "confirmed" && explicitReadRequests.get(identity) === entry) explicitReadRequests.delete(identity);
     return result;
   }).finally(() => { entry.pending = null; });
   return entry.pending;
 }
+
+agentHub.on("answer:seen", ({ id, final }) => {
+  const current = snapshotTask(lastSnapshot, id);
+  if (!unreadAnswerQueue(current)?.some(answer => readMarker.finalIdentity(answer) === readMarker.finalIdentity(final))) return;
+  void acknowledgeQueueThrough(id, final, "visible-end").catch(() => {});
+});
 
 agentHub.on("answer:open", ({ id, final }) => runAction(async () => {
   const task = snapshotTask(lastSnapshot, id);

@@ -11,6 +11,43 @@ export function configureTerminalReadIndexes(database) {
       ON provider_turn_terminal_outbox(provider,thread_id,turn_id,terminal_revision,state)
       WHERE state IN ('pending','projecting');
   `);
+  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='stale_ready_answer'").get()) return;
+  database.exec("SAVEPOINT stale_ready_schema");
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS stale_ready_answer (
+        provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+        PRIMARY KEY(provider,thread_id,turn_id)
+      ) WITHOUT ROWID;
+      INSERT OR IGNORE INTO stale_ready_answer
+        SELECT i.provider,i.thread_id,i.turn_id FROM ready_answer_index i
+        CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+        WHERE t.provider=i.provider AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id
+          AND t.terminal_revision>i.revision;
+      CREATE TRIGGER IF NOT EXISTS stale_ready_terminal_update AFTER UPDATE OF terminal_revision ON provider_turn_terminals
+        WHEN NEW.terminal_revision>OLD.terminal_revision AND EXISTS (SELECT 1 FROM ready_answer_index
+          WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id AND revision<NEW.terminal_revision)
+        BEGIN
+          INSERT OR IGNORE INTO stale_ready_answer VALUES (NEW.provider,NEW.thread_id,NEW.turn_id);
+          UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1;
+        END;
+      CREATE TRIGGER IF NOT EXISTS stale_ready_index_delete AFTER DELETE ON ready_answer_index BEGIN
+        DELETE FROM stale_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
+      END;
+    `);
+    for (const [name, event] of [["insert", "INSERT"], ["update", "UPDATE OF revision"]]) {
+      database.exec(`CREATE TRIGGER IF NOT EXISTS stale_ready_index_${name} AFTER ${event} ON ready_answer_index BEGIN
+        DELETE FROM stale_ready_answer WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id;
+        INSERT INTO stale_ready_answer SELECT NEW.provider,NEW.thread_id,NEW.turn_id
+          FROM provider_turn_terminals INDEXED BY terminal_current_revision WHERE provider=NEW.provider
+            AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id AND terminal_revision>NEW.revision;
+      END;`);
+    }
+    database.exec("RELEASE stale_ready_schema");
+  } catch (error) {
+    database.exec("ROLLBACK TO stale_ready_schema; RELEASE stale_ready_schema");
+    throw error;
+  }
 }
 
 // Scalar projection of a committed terminal. Written in the terminal transaction.
@@ -116,8 +153,31 @@ export function readyAnswerFields(database, key, lastMessage, payload, lookupOri
     || completion.aggregateOnly || completion.serviceUsageKind) {
     return null;
   }
-  const interstream = readyAnswerIsInterstream(key, payload, lookupOrigin);
+  const interstream = readyAnswerIsInterstream(key, payload, lookupOrigin)
+    || retainedInterstreamOrigin(database, key, payload, lookupOrigin);
   return { completed_ms: completed, interstream: Number(interstream) };
+}
+
+// A sparse correction can drop the accepted inputs of a previously classified turn.
+// Keep that classification only with the same prompt and its original verified inputs.
+function retainedInterstreamOrigin(database, key, payload, lookupOrigin) {
+  const prompt = payload.history?.promptPreview || payload.completion?.prompt;
+  const hasInput = value => [value.history, value.completion].some(part => part?.providerStart?.clientUserMessageId
+    || part?.clientUserMessageId || part?.messageOrigin || part?.userMessages?.length);
+  if (!lookupOrigin || key.provider !== "codex" || key.terminalRevision <= 1 || !prompt || hasInput(payload)) return false;
+  const address = [key.provider, key.threadId, key.turnId];
+  if (!database.prepare(`SELECT 1 FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?
+    AND interstream=1 AND revision<=?`).get(...address, key.terminalRevision)) return false;
+  const earlier = database.prepare(`SELECT terminal_revision,payload_json FROM provider_turn_terminal_outbox
+    WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision<? ORDER BY terminal_revision DESC`);
+  let expected = key.terminalRevision - 1;
+  for (const row of earlier.iterate(...address, key.terminalRevision)) {
+    const previous = JSON.parse(row.payload_json);
+    if (row.terminal_revision !== expected || (previous.history?.promptPreview || previous.completion?.prompt) !== prompt) break;
+    if (hasInput(previous)) return readyAnswerIsInterstream(key, previous, lookupOrigin);
+    expected -= 1;
+  }
+  return false;
 }
 
 export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false, lookupOrigin } = {}) {

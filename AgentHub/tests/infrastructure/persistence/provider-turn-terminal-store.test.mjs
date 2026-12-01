@@ -87,6 +87,17 @@ test("queued observed Codex answers restore the audited root for new and migrate
     await service.retryPendingProjections();
     assert.equal(reader.readyAnswerRevision, version);
     assert.equal(attempts, 2);
+    const sparse = (turnId, nextPrompt) => store.commit({
+      ...completion({ turnId, finalAnswer: "Revised" }), lastMessage: { text: "Revised", updatedAt: completion().completedAt },
+      payload: { history: { promptPreview: nextPrompt } },
+    });
+    await sparse("observed", prompt);
+    await sparse("mixed", prompt);
+    assert.equal(labels().observed, true);
+    assert.equal(labels().mixed, "Revised");
+    await store.commit({ ...completion({ turnId: "observed", finalAnswer: "Other" }),
+      lastMessage: { text: "Other", updatedAt: completion().completedAt }, payload: { history: { promptPreview: "Other input" } } });
+    assert.equal(labels().observed, "Other");
   } finally { db.close(); }
 });
 
@@ -1556,6 +1567,48 @@ test("pre-title ready entries retain their addresses until background recovery f
     await reader.close();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("a delivered replacement opens and acknowledges the same revision even when an older writer left a stale ready entry", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-stale-ready-"));
+  const reader = new TaskReadStateStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  await reader.initialize();
+  const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  t.after(async () => { db.close(); await reader.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const original = completion();
+  const account = { accountId: "owner", provider: original.provider, threadId: original.threadId };
+  await terminal.commit(original);
+  const marker = { ...account, answerAt: original.completedAt, answerTurnId: original.turnId };
+  const previous = await reader.markRead({ ...marker, answerRevision: 1 });
+  const replacement = await terminal.commit({ ...original, finalAnswer: "Replacement" });
+  await terminal.acknowledge(await terminal.claim(replacement.outbox));
+  const withdrawn = { ...original, turnId: "withdrawn" };
+  await terminal.commit(withdrawn);
+  const empty = await terminal.commit({ ...withdrawn, finalAnswer: "", status: "failed" });
+  await terminal.acknowledge(await terminal.claim(empty.outbox));
+  db.prepare("INSERT INTO ready_answer_index VALUES (?, ?, ?, 1, ?, 0)")
+    .run(original.provider, original.threadId, withdrawn.turnId, Date.parse(original.completedAt));
+  db.exec("UPDATE ready_answer_index SET revision=1");
+  // Reopen a database produced before the discrepancy index existed. The obsolete
+  // time is before this cursor even though the replacement belongs after it.
+  await reader.close();
+  db.exec(`DROP TRIGGER stale_ready_terminal_update; DROP TRIGGER stale_ready_index_delete;
+    DROP TRIGGER stale_ready_index_insert; DROP TRIGGER stale_ready_index_update; DROP TABLE stale_ready_answer;
+    UPDATE ready_answer_index SET completed_ms=1`);
+  await reader.initialize();
+  const queue = () => reader.readyAnswers(account.provider, account.threadId, previous);
+  const current = reader.committedAnswer(original);
+  assert.equal(current.terminalRevision, 2);
+  assert.deepEqual(queue().map(item => [item.revision, item.title]), [[2, current.text]]);
+  const otherCursor = { ...previous, answerTurnId: "earlier", answerAtMs: previous.answerAtMs - 1 };
+  assert.deepEqual(reader.readyAnswers(account.provider, account.threadId, otherCursor).map(item => item.turnId), [original.turnId]);
+  assert.equal(await reader.markRead({ ...marker, answerRevision: 1 }), null);
+  await terminal.backfillReadyAnswerTitles();
+  assert.deepEqual(db.prepare("SELECT turn_id,revision FROM ready_answer_index").all().map(row => [row.turn_id, row.revision]),
+    [[original.turnId, current.terminalRevision]]);
+  assert.deepEqual(reader.get(account), previous);
+  assert.equal((await reader.markRead({ ...marker, answerRevision: current.terminalRevision })).answerRevision, 2);
 });
 
 test("legacy sparse revision opens at its proven time before recovery and survives exact ACK", async t => {

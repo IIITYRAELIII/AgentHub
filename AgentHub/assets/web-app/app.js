@@ -75,6 +75,96 @@ const themeSelect = document.querySelector("[data-theme-select]");
 const backgroundSelect = document.querySelector("[data-background-select]");
 const backgroundMotionToggle = document.querySelector("[data-background-motion-toggle]");
 const chatBackgroundToggle = document.querySelector("[data-chat-background-toggle]");
+const readyReadButtons = document.querySelectorAll("[data-ready-read-mode]");
+const readyReadModeKey = "agent-hub.ready-read-mode";
+let readyReadMode = "auto";
+try {
+  if (localStorage.getItem(readyReadModeKey) === "manual") readyReadMode = "manual";
+} catch { /* WebView session only. */ }
+
+function renderReadyReadMode() {
+  for (const button of readyReadButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.readyReadMode === readyReadMode));
+  }
+}
+renderReadyReadMode();
+const observedReadyEnds = new Map();
+const readyEndsByQueue = new WeakMap();
+let readyEndFrame = null;
+const readyEndObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
+  const visible = new Map();
+  for (const { target, isIntersecting, intersectionRatio } of entries) {
+    if (!isIntersecting || intersectionRatio < 1 || !target.isConnected || document.hidden
+      || readyReadMode !== "auto" || root.dataset.view !== "chat") continue;
+    const observed = observedReadyEnds.get(target);
+    const card = target.parentElement;
+    if (!observed || card.dataset.turnId !== observed.final.turnId
+      || Number(card.dataset.terminalRevision) !== observed.final.revision
+      || target.closest("[data-stream-chat-task-id]")?.dataset.streamChatTaskId !== observed.id) continue;
+    const rect = target.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    if (card.contains(hit) && (!visible.has(observed.id) || observed.index > visible.get(observed.id).index)) {
+      visible.set(observed.id, observed);
+    }
+  }
+  for (const observed of visible.values()) emit("answer:seen", observed);
+}, { threshold: 1 }) : null;
+
+function syncReadyEnds() {
+  if (!readyEndObserver || readyEndFrame !== null || readyReadMode !== "auto") return;
+  readyEndFrame = requestAnimationFrame(() => {
+    readyEndFrame = null;
+    const next = new Set();
+    if (readyReadMode === "auto" && !document.hidden && root.dataset.view === "chat") {
+      for (const pane of document.querySelectorAll("[data-stream-chat-task-id]")) {
+        const id = pane.dataset.streamChatTaskId;
+        const task = state.tasks.find(item => item.id === id);
+        if (!task?.readyAnswers?.length) continue;
+        let finals = readyEndsByQueue.get(task.readyAnswers);
+        if (!finals) {
+          finals = new Map(task.readyAnswers.map((final, index) => [final.turnId, { id, final, index }]));
+          readyEndsByQueue.set(task.readyAnswers, finals);
+        }
+        for (const end of pane.querySelectorAll("[data-answer-end]")) {
+          const card = end.parentElement.dataset;
+          const record = finals.get(card.turnId);
+          const final = record?.final;
+          if (!final || card.provider !== final.provider || card.threadId !== final.threadId
+            || Number(card.terminalRevision) !== final.revision) continue;
+          next.add(end);
+          const previous = observedReadyEnds.get(end);
+          observedReadyEnds.set(end, record);
+          if (previous?.id === id && previous.final.turnId === final.turnId
+            && previous.final.threadId === final.threadId && previous.final.provider === final.provider
+            && previous.final.revision === final.revision) continue;
+          readyEndObserver.unobserve(end);
+          readyEndObserver.observe(end);
+        }
+      }
+    }
+    for (const end of observedReadyEnds.keys()) if (!next.has(end)) {
+      readyEndObserver.unobserve(end);
+      observedReadyEnds.delete(end);
+    }
+  });
+}
+
+function resetReadyEnds() {
+  readyEndObserver?.disconnect();
+  observedReadyEnds.clear();
+  syncReadyEnds();
+}
+for (const button of readyReadButtons) {
+  button.addEventListener("click", () => {
+    if (readyReadMode === button.dataset.readyReadMode) return;
+    readyReadMode = button.dataset.readyReadMode;
+    renderReadyReadMode();
+    try { localStorage.setItem(readyReadModeKey, readyReadMode); } catch { /* WebView session only. */ }
+    resetReadyEnds();
+  });
+}
+document.addEventListener("visibilitychange", resetReadyEnds);
+document.addEventListener("close", resetReadyEnds, true);
 const journalGroupingButtons = [...document.querySelectorAll("[data-journal-grouping]")];
 const journalStreamGroupToggle = document.querySelector("[data-journal-stream-group-toggle]");
 const journalPrimaryColumn = document.querySelector("[data-journal-primary-column]");
@@ -3751,6 +3841,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   const enteringChat = next === "chat" && root.dataset.view !== "chat";
   if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   root.dataset.view = next;
+  resetReadyEnds();
   for (const button of document.querySelectorAll("[data-view-button]")) {
     button.setAttribute("aria-pressed", String(button.dataset.viewButton === next));
   }
@@ -4665,6 +4756,7 @@ function renderAnswerQueue(list, task) {
   if (previous && previous.id === task?.id && previous.answers.length === answers.length
     && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
   answerQueueLists.set(list, { id: task?.id, answers });
+  syncReadyEnds();
   list.replaceChildren();
   list.scrollTop = 0;
   let count = 0;
@@ -4848,6 +4940,7 @@ function renderStreamChatDeck() {
       const preview = renderStreamChatPreview(shown[index]);
       preview.style.order = String(index);
       existing.replaceWith(preview);
+      syncReadyEnds();
       return;
     }
   }
@@ -4870,6 +4963,7 @@ function renderStreamChatDeck() {
   streamChatColumns.toggleAttribute("data-multi-stream", shown.length > 1);
   streamChatColumns.style.setProperty("--stream-chat-count", String(Math.max(1, shown.length)));
   renderedStreamChatDeckKey = deckKey;
+  syncReadyEnds();
 }
 
 function refreshSupplementaryStreamChat(taskId) {
@@ -6255,8 +6349,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     activeChatId = task.id;
     activeChatHistoryBinding = historyBinding;
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
-    const savedScroll = state.messageScrollStates.get(task.id);
-    restoredScroll = savedScroll?.binding === historyBinding ? savedScroll : null;
+    restoredScroll = savedChatPosition(task);
     renderMessages({ forceBottom: !restoredScroll, restoredScroll });
   }
   renderLive();
@@ -6406,7 +6499,7 @@ function positionContextUsage() {
 }
 
 function chatIsNearBottom() {
-  return scrollContainerIsNearBottom(chatScroll);
+  return !chatScrollControllers.get(chatScroll)?.holdReadingPosition && scrollContainerIsNearBottom(chatScroll);
 }
 
 function pinChatToBottom() {
@@ -6806,7 +6899,10 @@ function chatBinding(task) {
 
 function savedChatPosition(task) {
   const saved = state.messageScrollStates.get(task?.id);
-  return saved && saved.binding === chatBinding(task) ? saved : null;
+  if (!saved || saved.binding !== chatBinding(task)) return null;
+  // Follow the tail while reading. On return, keep the old reading position
+  // when new answers have accumulated below it.
+  return saved.pinned && Array.isArray(task.readyAnswers) ? { ...saved, pinned: false, holdReadingPosition: true } : saved;
 }
 
 function rememberChatPosition() {
@@ -6888,6 +6984,7 @@ function restoreChatAnchor(anchor) {
 function restoreRetainedChatScroll(snapshot) {
   const controller = chatScrollControllers.get(chatScroll);
   controller?.noteUserIntent();
+  if (controller) controller.holdReadingPosition = snapshot.holdReadingPosition === true;
   const owner = chatLog.dataset.messageOwnerKey;
   const generation = controller?.animationGeneration;
   if (snapshot.anchor?.bodyOffset != null && !snapshot.pinned
@@ -7141,6 +7238,7 @@ function patchRenderedMessage(node, message) {
   article.dataset.provider = message.provider ?? article.dataset.provider ?? "";
   article.dataset.threadId = message.threadId ?? "";
   article.dataset.terminalRevision = String(Number(message.terminalRevision) || 0);
+  syncAnswerEnd(article, message);
   article.dataset.itemId = message.itemId ?? "";
   article.dataset.deliveryState = message.deliveryState ?? "";
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
@@ -7222,7 +7320,8 @@ function createRenderedMessage(spec) {
 }
 
 function renderMessages(options = {}) {
-  return window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options));
+  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options));
+  syncReadyEnds();
 }
 
 function renderMessagesContent({
@@ -8344,6 +8443,15 @@ function syncMessagePinActions() {
   }
 }
 
+function syncAnswerEnd(article, message) {
+  const isFinal = message.role === "agent" && message.kind !== "subagent" && message.terminalRevision > 0
+    && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+      || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
+  const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
+  if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
+  else if (!isFinal) end?.remove();
+}
+
 function renderMessage(message, { readOnly = false, task = currentTask() } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
@@ -8459,6 +8567,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     if (actions) article.append(actions);
     return article;
   }
+  syncAnswerEnd(article, message);
   if (!actions) return article;
   return el("div", { class: `msg-stack msg-stack-${role}` }, [article, actions]);
 }
@@ -11481,6 +11590,7 @@ function closePanel() {
   window.setTimeout(() => {
     settingsPanel.hidden = true;
     panelScrim.hidden = true;
+    resetReadyEnds();
   }, 220);
   if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
 }
@@ -12656,6 +12766,7 @@ const AgentHub = {
     const unchanged = state.connection === value && state.connectionBlockingCount === blockingCount;
     if (unchanged) return;
     state.connection = value;
+    if (value === "online") resetReadyEnds();
     state.connectionBlockingCount = blockingCount;
     window.dispatchEvent(new CustomEvent("agenthub:connection-state", {
       detail: { status: value, blockingCount },
@@ -12841,6 +12952,19 @@ const AgentHub = {
   },
   savedChatPosition(id) {
     return savedChatPosition(state.tasks.find(task => task.id === id));
+  },
+  settleChatReadingPosition(id, { sourceFresh }) {
+    const controller = chatScrollControllers.get(chatScroll);
+    if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
+    const queued = currentTask()?.readyAnswers?.at(-1);
+    // A cached page (including notModified) and the pre-navigation snapshot
+    // can both describe the old tail while completed answers are catching up.
+    if (sourceFresh !== true && (!queued || controller.isNearBottom())) return;
+    if (queued && !state.messages.get(id)?.some(message => message.role === "agent"
+      && message.threadId === queued.threadId && message.turnId === queued.turnId
+      && message.terminalRevision === queued.revision)) return;
+    controller.holdReadingPosition = false;
+    controller.sync();
   },
   focusLoadedAnswer(exact, itemId) {
     return focusRenderedMessage({ ...exact, itemId }, { behavior: "instant" });

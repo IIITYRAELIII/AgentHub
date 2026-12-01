@@ -116,7 +116,20 @@ test("cached task history does not wait for the provider", async () => {
 
   assert.deepEqual(result.history, cached);
   assert.deepEqual(result.snapshot, { active: false });
+  assert.equal(result.sourceFresh, false);
   assert.equal(providerReads, 0);
+});
+
+test("failed provider history retains cached turns without confirming a fresh source", async () => {
+  const cached = [{ id: "old-turn", completed: true, messages: [] }];
+  const view = controller({
+    ensureCodex: async () => { throw new Error("provider unavailable"); },
+    taskSyncStore: { history: () => cached, snapshot: () => null },
+    logger: { warn() {} },
+  });
+  const result = await view.readHistory({ provider: "codex", threadId: "thread-cached" });
+  assert.deepEqual(result.history, cached);
+  assert.equal(result.sourceFresh, false);
 });
 
 test("detached history never probes the provider", async () => {
@@ -210,6 +223,7 @@ test("Codex history refresh reads the rollout directly without blocking App Serv
   });
   assert.equal(providerReads, 0);
   assert.equal(snapshotInput.rolloutPath, "C:/rollout.jsonl");
+  assert.equal(result.sourceFresh, true);
   assert.equal(rolloutOptions.tailBytes, 16 * 1024 * 1024);
   assert.deepEqual(result.history.map((item) => item.id), ["turn-old", "turn-live"]);
   assert.equal(result.history[1].prompt, "Новый запрос");
