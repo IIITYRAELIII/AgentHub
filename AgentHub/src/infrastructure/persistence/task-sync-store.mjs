@@ -7,7 +7,7 @@ import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
-import { normalizedNativeTraceOrder, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
+import { normalizedNativeTraceOrder, preserveRunActivityNativeOrder, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
@@ -108,6 +108,8 @@ function cleanActivities(activities) {
       detail: cleanText(activity?.detail, 4_000),
       status: cleanText(activity?.status, 40),
       ...(activity?.time ? { time: cleanText(activity.time, 80) } : {}),
+      ...(normalizedResponseAnnotationItemId(activity?.sourceItemId)
+        ? { sourceItemId: normalizedResponseAnnotationItemId(activity.sourceItemId) } : {}),
       ...(normalizedResponseAnnotationTarget(activity?.exchangeAfterUser)
         ? { exchangeAfterUser: normalizedResponseAnnotationTarget(activity.exchangeAfterUser) } : {}),
       ...(normalizedNativeTraceOrder(activity?.nativeOrder)
@@ -405,7 +407,8 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       if (itemId) byItemId.set(itemId, message);
     }
     const next = { ...turn };
-    const groups = retainPartialAnswerGroups(existingTurn.activityGroups, turn.activityGroups ?? []);
+    const projectedGroups = preserveRunActivityNativeOrder(existingTurn.activityGroups, turn.activityGroups ?? []);
+    const groups = retainPartialAnswerGroups(existingTurn.activityGroups, projectedGroups);
     if (groups.length) next.activityGroups = groups.map((group) => {
       const nativeId = normalizedResponseAnnotationItemId(group?.sourceItemId);
       const matches = nativeId ? (existingTurn.activityGroups ?? []).filter(previous => (
@@ -413,7 +416,8 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       )) : [];
       const target = preferredResponseAnnotationTarget(matches.length === 1 ? matches[0].responseAnnotationTarget : null,
         group.responseAnnotationTarget);
-      const exchangeAfterUser = group.exchangeAfterUser ?? (matches.length === 1 ? matches[0].exchangeAfterUser : null);
+      const previousGroup = matches.length === 1 ? matches[0] : null;
+      const exchangeAfterUser = group.exchangeAfterUser ?? (!previousGroup?.nativeOrder ? previousGroup?.exchangeAfterUser : null);
       return { ...group, ...(target ? { responseAnnotationTarget: target } : {}),
         ...(exchangeAfterUser ? { exchangeAfterUser } : {}) };
     });

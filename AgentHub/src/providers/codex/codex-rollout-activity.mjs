@@ -808,8 +808,10 @@ function rolloutToolActivity(entry) {
     tool: completed ? "Инструмент завершён" : "Используется инструмент",
   };
   const id = boundedTraceId(payload.id ?? payload.call_id ?? `${payloadType}:${tool}`);
+  const sourceItemId = normalizedResponseAnnotationItemId(payload.id);
   return {
     id: `item:${id}`,
+    ...(sourceItemId ? { sourceItemId } : {}),
     type,
     label: labels[type],
     detail: tool,
