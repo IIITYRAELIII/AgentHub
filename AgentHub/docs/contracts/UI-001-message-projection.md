@@ -359,8 +359,9 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   positive safe-integer indices in the provider annotation range `1..20`,
   never as service markup. One trusted assistant parser consumes both
   `:agent-annotation{index="N"}` and legacy `:codex-annotation{index="N"}`
-  with the same index identity, including mixed aliases without duplicate
-  references. Codex and Claude live, replay, history, terminal and notification
+  with the same index identity. Both names also accept square brackets
+  around `index="N"`. Mixed names and delimiters do not duplicate references.
+  Codex and Claude live, replay, history, terminal and notification
   projections share this parser. It consumes every complete
   marker outside Markdown code with a quoted index payload, including after
   ordinary prose, before validating the payload (ADR-0036);
