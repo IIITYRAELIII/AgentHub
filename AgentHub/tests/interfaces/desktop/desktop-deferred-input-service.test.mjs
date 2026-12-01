@@ -789,6 +789,23 @@ test("Desktop deferred cancel removes attachments only after durable commit", as
   assert.deepEqual(events, ["save", "receipt", "cleanup", "message"]);
 });
 
+test("manual lock cancellation of a queued original does not request another dispatch", async () => {
+  const item = { id: "selected-input", clientUserMessageId: "selected-message", input: "later" };
+  const pendingInputs = new Map([[item.id, item]]);
+  let persisted = 0, scheduled = 0;
+  const service = createService(item, {
+    pendingInputs,
+    persistCancellation: async value => { assert.equal(value, item); persisted++; return { owned: true }; },
+    scheduleNext: () => { scheduled++; },
+  });
+  const command = { id: item.id, action: "cancel", clientUserMessageId: item.clientUserMessageId, manualLockRelease: true };
+  await assert.rejects(service.handle({ ...command, clientUserMessageId: "other-original" }, { source: "desktop-control" }));
+  assert.equal(persisted, 0);
+  assert.equal((await service.handle(command, { source: "desktop-control" })).cancelled, true);
+  assert.equal(persisted, 1);
+  assert.equal(scheduled, 0);
+});
+
 test("Desktop deferred cancel never reports success after dispatch has started", async () => {
   for (const overrides of [
     { isProcessing: () => true },
