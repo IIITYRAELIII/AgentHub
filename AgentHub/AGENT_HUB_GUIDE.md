@@ -56,6 +56,12 @@ When answering a comment from <response-annotations>, add :agent-annotation{inde
 - Do not use OpenAI's built-in browser or the `browser` / `unified-computer-use` plugins, including `cua_repl`: these tools do not work in the user's environment. This prohibition concerns those tools, not the browser brand.
 - Reuse an available agent-owned tab in the selected browser. Create one only when needed; do not create duplicate tabs or windows.
 
+## Final responses
+
+Start every final response with a descriptive plain-text title of no more than 70 characters on the first line, followed by one blank line and then the response body.
+
+Prefer concise final responses and use clickable links to relevant local files.
+
 ## File links
 
 - Show only the file name as link text, but always use the full absolute path as the link target.
