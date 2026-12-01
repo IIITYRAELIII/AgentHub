@@ -82,8 +82,14 @@ async function checkTerminalRollback(t, localWindowEntry) {
   await installPreparedRuntime({ runtimeRoot, releaseId: "old" });
   await installPreparedRuntime({ runtimeRoot, releaseId: "new" });
   assert.equal((await installPreparedRuntime({ runtimeRoot, releaseId: "new" })).reused, true);
+  // Panel installation has its own tests. Start this rollback scenario with
+  // a known pin, including on runtimes that do not create one for this entry.
+  const pinnedLocalWindowRelease = "new";
+  const installedPointer = JSON.parse(await readFile(pointerFile, "utf8"));
+  await writeFile(pointerFile, JSON.stringify({ ...installedPointer, localWindowRelease: pinnedLocalWindowRelease }));
   const committedPointer = await readFile(pointerFile, "utf8");
   const pointer = JSON.parse(committedPointer);
+  assert.equal(pointer.localWindowRelease, pinnedLocalWindowRelease);
   assert.equal(pointer.previous, null);
   assert.equal(pointer.guardedPrevious, "old");
   assert.equal(pointer.runtimeRetention.previous.releaseId, "old");
@@ -123,7 +129,7 @@ async function checkTerminalRollback(t, localWindowEntry) {
   assert.equal(rolledBack.previous, null);
   assert.equal(rolledBack.guardedPrevious, "new");
   assert.equal(rolledBack.runtimeRetention.previous.releaseId, "new");
-  assert.equal(rolledBack.localWindowRelease, pointer.localWindowRelease);
+  assert.equal(rolledBack.localWindowRelease, pinnedLocalWindowRelease);
   assert.equal((await installPreparedRuntime({ runtimeRoot, releaseId: "old" })).reused, true);
 
   assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "new", previous: "old" });
@@ -131,7 +137,7 @@ async function checkTerminalRollback(t, localWindowEntry) {
   const reactivatedPointer = JSON.parse(reactivated);
   assert.equal(reactivatedPointer.previous, null);
   assert.equal(reactivatedPointer.guardedPrevious, "old");
-  assert.equal(reactivatedPointer.localWindowRelease, pointer.localWindowRelease);
+  assert.equal(reactivatedPointer.localWindowRelease, pinnedLocalWindowRelease);
   await store.commit({ ...identity, status: "completed", finalAnswer: "correction",
     payload: { ...payload, history: { ...payload.history, sample: "second revision" } } });
   const pending = await store.pendingProjections();
