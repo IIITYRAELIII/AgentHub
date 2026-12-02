@@ -281,6 +281,9 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
         const menuItem = page.getByRole("menuitem", { name: "Показать в Проводнике" });
         const reveal = async () => {
           assert.equal(await fileAnchor.getAttribute("data-agent-hub-local-link"), localPath);
+          await fileAnchor.scrollIntoViewIfNeeded();
+          // Let scroll events settle before opening the menu, which closes on scroll.
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           await fileAnchor.click();
           const response = page.waitForResponse((response) => response.url().endsWith("/api/workspace-file/reveal"));
           await menuItem.click();
