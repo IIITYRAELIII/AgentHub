@@ -47,7 +47,7 @@ export class ProviderTaskCatalogBuilder {
     this.onSourceError = onSourceError;
   }
 
-  async build() {
+  async build(context = {}) {
     const discoveries = await Promise.allSettled(
       this.#sources.map((source) => Promise.resolve().then(() => source.discover())),
     );
@@ -87,6 +87,6 @@ export class ProviderTaskCatalogBuilder {
     }
     const runs = requireEntries(await this.managedRuns(), "managedRuns");
     const merged = requireEntries(await this.merge(entries, runs), "merge");
-    return requireEntries(await this.finalize(merged, { sourceResults }), "finalize");
+    return requireEntries(await this.finalize(merged, { ...context, sourceResults }), "finalize");
   }
 }

@@ -77,6 +77,7 @@ export function createProviderCatalogComposition({
   taskCatalogCacheMs,
   runProject,
   finalizeTaskCatalog,
+  reconcileTaskCatalogTitles,
   findProject,
   saveState,
   codexProviderTasks,
@@ -257,7 +258,9 @@ export function createProviderCatalogComposition({
   const taskCatalogService = new TaskCatalogService({
     initialEntries: currentStreamEntries([...initialEntries, ...currentWorkspaceEntries]),
     cacheMs: taskCatalogCacheMs,
-    build: () => providerTaskCatalogBuilder.build(),
+    build: (context) => providerTaskCatalogBuilder.build(context),
+    onPublished: reconcileTaskCatalogTitles,
+    commandTrace,
   });
   return {
     managedRunHistory,

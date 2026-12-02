@@ -1044,6 +1044,16 @@ export class JournalDatabase {
     `).all(provider, threadId);
   }
 
+  async taskTitleMetadataSince(afterRevision, throughRevision) {
+    return (await this.#open()).prepare(`
+      SELECT provider, thread_id AS threadId, turn_id AS turnId, task_thread_id AS taskThreadId,
+        project_root AS projectRoot, changed_revision AS changedRevision,
+        CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.taskTitle') END AS taskTitle
+      FROM journal_records INDEXED BY journal_records_changed_idx
+      WHERE changed_revision > ? AND changed_revision <= ?
+    `).all(afterRevision, throughRevision);
+  }
+
   async projectionSource() {
     const value = (await this.#open()).prepare(
       "SELECT value FROM journal_store_meta WHERE key = 'journal_projection_source'",
