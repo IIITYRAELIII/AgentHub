@@ -10,6 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { existingNativeMergeCapture } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { OwnedNativeObjectStore } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
 import { nativeCaptureCandidate } from "../../../src/infrastructure/filesystem/native-capture-retirement.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
@@ -120,6 +121,8 @@ async function fixture(t, { legacyOriginal = false, selectedFiles = 75,
     await writeFile(file, JSON.stringify(record), "utf8");
   }
   const state = JSON.parse(await readFile(path.join(capture, "merge.json"), "utf8"));
+  assert.equal(await existingNativeMergeCapture(capture, state.identity), true);
+  assert.equal(await existingNativeMergeCapture(capture, { ...state.identity, taskId: "foreign" }), false);
   const store = new MaintenanceOperationStore({ dataDir });
   const consumer = store.getReadonly(state.objectStorage.operationId);
   const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));

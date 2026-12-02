@@ -28,7 +28,7 @@ import { canonicalPath } from "./config.mjs";
 import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../process/interprocess-lock.mjs";
 import { measureTaskOperation, recordTaskOperationTiming, taskOperationGitCommandClass } from "../process/task-operation-timing.mjs";
 import { publicationStateFile, publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
-import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
+import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, existingNativeMergeCapture, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -2364,10 +2364,7 @@ export class TaskIntegrationGitService {
       const mergeKey = sha256(stableManifest(identity));
       const captureId = mergeKey.slice(0, 24);
       const legacyMergeRoot = path.join(layout.root, "native-merges", captureId);
-      const legacyCapture = appendTaskId && await lstat(legacyMergeRoot).catch(error => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      });
+      const legacyCapture = appendTaskId && await existingNativeMergeCapture(legacyMergeRoot, identity);
       // Reopen an issued capture in place. New Accept scratch belongs to its
       // incoming Task, even while the authoritative PreRelease is standalone.
       const mergeRoot = appendTaskId && !legacyCapture

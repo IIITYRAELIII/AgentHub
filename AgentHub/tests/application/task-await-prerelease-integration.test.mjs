@@ -274,6 +274,12 @@ test("PreRelease can start without a clone and issues conflicts in the shared Gi
   const staging = path.join(taskRoot, "accept", taskRepositoryKey(f.primary));
   const [capture] = await readdir(staging);
   const conflictRoot = path.join(staging, capture, "repository");
+  const emptyLegacy = path.join(path.dirname(shared.releaseRoot), "native-merges", capture);
+  await mkdir(emptyLegacy, { recursive: true });
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation",
+    operationId: "shared-conflict-with-empty-legacy" }), error =>
+    error.cause?.code === "RELEASE_NATIVE_MERGE_CONFLICT" && error.cause.conflictRoot === conflictRoot);
+  await assert.rejects(lstat(path.join(emptyLegacy, "merge.json")), { code: "ENOENT" });
   assert.equal(await git(conflictRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"),
     await git(f.primary, "rev-parse", "--path-format=absolute", "--git-common-dir"));
   assert.match(await git(conflictRoot, "ls-files", "-u", "--", "app.txt"), /app\.txt/u);

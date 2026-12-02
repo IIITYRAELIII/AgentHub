@@ -21,7 +21,7 @@ import { canonicalPath } from "./config.mjs";
 import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
-import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile } from "./native-release-merge.mjs";
+import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture } from "./native-release-merge.mjs";
 import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
 import { sharedReleaseLayout } from "./release-worktree.mjs";
@@ -5152,10 +5152,8 @@ export class TaskGitWorkspaceService {
         ...(nativeAbsorptionInput ? { nativeAbsorptionInput } : {}),
         ...(nativeAbsorptionHistory ? { nativeAbsorptionHistory } : {}) } : {}) };
     // A retry can use the resolution already issued at its pre-upgrade path.
-    const legacy = await lstat(this.#nativeIntegrationStaging(record).root).catch(error => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
+    const { root, identity } = this.#nativeIntegrationStaging(record);
+    const legacy = await existingNativeMergeCapture(root, identity);
     return legacy ? record : { ...record, taskScopedCapture: true };
   }
 

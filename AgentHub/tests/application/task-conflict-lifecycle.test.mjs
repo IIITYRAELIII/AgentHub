@@ -155,6 +155,11 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(await git(conflictRoot, "rev-parse", "MERGE_HEAD"), await git(b.root, "rev-parse", "HEAD"));
   const taskRoot = path.dirname(b.root);
   assert.equal(path.dirname(path.dirname(path.dirname(conflictRoot))), taskRoot);
+  const oldCapture = path.join(f.root, "data", "task-native-merges", path.basename(path.dirname(conflictRoot)));
+  await mkdir(oldCapture, { recursive: true });
+  await assert.rejects(f.status(b.task.id, "testing", "retry-test-with-empty-legacy"), error =>
+    error instanceof TaskIntegrationConflictError && error.details.nativeConflictRoot === conflictRoot);
+  await assert.rejects(lstat(path.join(oldCapture, "merge.json")), { code: "ENOENT" });
   const [prepared] = await f.taskGitWorkspaces.describe(b.task.id);
   await writeFile(path.join(b.root, "WIP", "scratch.txt"), "temporary work");
   await git(b.root, "add", "-A");
