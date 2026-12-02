@@ -144,7 +144,10 @@ test("PreRelease maintenance CLI uses the selected Workspace directory outside t
 });
 
 test("PreRelease migration preserves its actual history and ordinary Accept, with a pinned build and separate dev", async t => {
-  const f = await fixture(t, { maintenance: true });
+  const f = await fixture(t, { maintenance: true, isolatePublication: true });
+  const publishedFile = publicationStateFile(f.environment);
+  await mkdir(path.dirname(publishedFile), { recursive: true });
+  await writeFile(publishedFile, JSON.stringify({ ...f.publication, generationId: "build-pin-fixture" }), { flag: "wx" });
   const first = await f.testedTask("First", "first.txt", "selected first\n");
   await f.lifecycle.updateWorkflowStatus({
     taskId: first.id, status: "awaiting_implementation", operationId: "legacy-first",
