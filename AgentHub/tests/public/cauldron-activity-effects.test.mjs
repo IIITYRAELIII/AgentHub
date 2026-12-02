@@ -122,12 +122,12 @@ test("The inner rail frame follows the selected stream when both streams are run
       for (const [index, card] of cards.entries()) {
         assert.equal(await card.locator(".activity-run-frame-inner").isVisible(), index === selected);
         assert.equal(await card.getAttribute("aria-pressed"), String(index === selected));
-        assert.ok(await card.locator(".stream-run-track").isVisible());
+        assert.equal(await card.locator(":is(.stream-run-track, .stream-run-compositor):visible").count(), 1);
       }
     }
     await publish(page, { running: false, otherRunning: true });
     assert.ok(await cards[0].locator(".activity-run-frame-inner").isVisible());
-    assert.equal(await cards[0].locator(".stream-run-track").isVisible(), false);
+    assert.equal(await cards[0].locator(":is(.stream-run-track, .stream-run-compositor):visible").count(), 0);
     await page.evaluate(() => {
       const stream = { workspaceId: "workspace-0", streamId: "stream-0", provider: "codex" };
       window.AgentHub.setTasks([
@@ -393,6 +393,56 @@ test("The head leads a fading trail and the lower ready line fades at both ends"
     const [tail, body, head, left, center, right] = samples;
     assert.ok(tail < body && body < head, `trail intensity: ${samples}`);
     assert.ok(center > 2 * Math.max(left, right) && center > 10, `ready intensity: ${samples}`);
+  } finally { await browser.close(); }
+});
+
+test("Nexus: the running highlight follows the full frame without resetting on snapshots", async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await open(page);
+    await page.locator("[data-theme-select]").selectOption("nexus", { force: true });
+    await setting(page, "streamStatusEffect", "dynamic");
+    const cards = [TAB, RAIL, ".task-workspace-item[data-running]"];
+    for (const selector of cards) {
+      const card = page.locator(selector).first();
+      const moving = card.locator(".stream-run-compositor");
+      await moving.waitFor();
+      assert.equal(await card.locator(".stream-run-track").isVisible(), false);
+      const [frame, ring] = await Promise.all([card.boundingBox(), moving.boundingBox()]);
+      for (const key of ["x", "y", "width", "height"]) {
+        assert.ok(Math.abs(frame[key] - ring[key]) < .2, `${selector}: ${key}`);
+      }
+      assert.equal(await moving.evaluate(node => getComputedStyle(node).pointerEvents), "none");
+      const positions = await moving.evaluate(node => {
+        const [animation] = node.getAnimations({ subtree: true });
+        animation.currentTime = 5000;
+        const angles = [];
+        for (const time of [5000, 5500, 6000, 6500]) {
+          animation.currentTime = time;
+          angles.push(getComputedStyle(node.firstElementChild, "::before").transform);
+        }
+        return angles;
+      });
+      assert.equal(new Set(positions).size, 4, selector);
+    }
+
+    await publish(page, { tick: 1 });
+    for (const selector of cards) {
+      assert.ok(await page.locator(selector).first().locator(".stream-run-compositor").evaluate(node =>
+        node.getAnimations({ subtree: true })[0]?.currentTime >= 6500));
+    }
+    await evidence("nexus-dynamic-full.png", await page.screenshot());
+
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await frames(page);
+    const rail = page.locator(RAIL);
+    assert.ok(await rail.locator(".stream-run-compositor").isVisible());
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await frames(page);
+    assert.equal(await rail.locator(".stream-run-compositor").isVisible(), false);
+    assert.ok(await rail.locator(".stream-run-track").isVisible());
+    assert.equal(await rail.evaluate(node => node.getAnimations({ subtree: true }).length), 0);
   } finally { await browser.close(); }
 });
 

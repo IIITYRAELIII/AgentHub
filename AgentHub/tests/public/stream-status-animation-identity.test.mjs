@@ -320,16 +320,16 @@ const STATUS_SURFACES = [
 async function motionState(page) {
   return page.evaluate((selectors) => selectors.map((selector) => {
     const node = document.querySelector(selector);
-    const target = node?.querySelector(".stream-effect-layer") ?? node;
-    const animation = target?.getAnimations({ subtree: true })
+    const animation = node?.getAnimations({ subtree: true })
       .find((item) => item.animationName?.startsWith("stream-"));
-    const style = animation?.effect?.target ? getComputedStyle(animation.effect.target) : null;
+    const effect = animation?.effect;
+    const style = effect?.target ? getComputedStyle(effect.target, effect.pseudoElement) : null;
     return {
       selector,
       kept: window.statusSurfaceNodes?.get(selector) === node,
       time: animation ? Number(animation.currentTime) : null,
       playState: animation?.playState ?? null,
-      transform: style?.strokeDashoffset ?? null,
+      transform: (effect?.pseudoElement ? style?.transform : style?.strokeDashoffset) ?? null,
       opacity: style?.opacity ?? null,
       running: node?.hasAttribute("data-running") ?? false,
       unread: (node?.hasAttribute("data-unread") || node?.hasAttribute("data-answer-ready")) ?? false,
@@ -347,8 +347,7 @@ async function rememberStatusSurfaces(page) {
 async function waitForMotionProgress(page, before, delta = 100) {
   await page.waitForFunction(({ selectors, before, delta }) => selectors.every((selector, index) => {
     const node = document.querySelector(selector);
-    const target = node?.querySelector(".stream-effect-layer") ?? node;
-    const animation = target?.getAnimations({ subtree: true })
+    const animation = node?.getAnimations({ subtree: true })
       .find((item) => item.animationName?.startsWith("stream-"));
     return animation && Number(animation.currentTime) > before[index].time + delta;
   }), { selectors: STATUS_SURFACES, before, delta }, { timeout: 5000 });

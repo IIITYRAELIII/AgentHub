@@ -81,6 +81,24 @@ function fitContour(card) {
     if (path.getAttribute("transform") !== transform) path.setAttribute("transform", transform);
     if (path.getAttribute("d") !== d) path.setAttribute("d", d);
   }
+
+  const compositor = card.querySelector(":scope > .stream-run-compositor");
+  if (!compositor) return;
+  // The CSS ring follows the card border box. A separate painted tile or a
+  // bevel still needs the exact SVG path above.
+  const fitted = document.documentElement.dataset.theme === "nexus"
+    && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
+  if (fitted) {
+    const side = Math.max(frame.width, frame.height);
+    compositor.style.setProperty("--stream-run-left", `${frame.x}px`);
+    compositor.style.setProperty("--stream-run-top", `${frame.y}px`);
+    compositor.style.setProperty("--stream-run-width", `${frame.width}px`);
+    compositor.style.setProperty("--stream-run-height", `${frame.height}px`);
+    compositor.style.setProperty("--stream-run-side", `${side}px`);
+    compositor.style.setProperty("--stream-run-scale-x", frame.width / side);
+    compositor.style.setProperty("--stream-run-scale-y", frame.height / side);
+  }
+  compositor.toggleAttribute("data-fitted", fitted);
 }
 
 function forCards(root, visit) {

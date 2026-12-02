@@ -125,8 +125,11 @@ html[data-theme="nexus"] .activity-stream-item:is([data-running], [data-current]
 html[data-theme="nexus"] .activity-run-frame {
   stroke: #15c8f5;
 }
+html[data-theme="nexus"] .activity-stream-item[data-running] {
+  --stream-run-color: #19e1fb;
+}
 html[data-theme="nexus"] .activity-stream-item[data-running] .stream-run-track {
-  stroke: #19e1fb;
+  stroke: var(--stream-run-color);
 }
 
 /* Small glints travel on traced edges, clipped to those same narrow paths.
