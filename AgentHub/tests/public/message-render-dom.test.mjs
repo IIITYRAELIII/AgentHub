@@ -457,6 +457,7 @@ test("bounded trace archive loads only on demand and citations recover an evicte
     await seedMessages(page, [message]);
     await page.evaluate(() => {
       window.__traceRequests = [];
+      window.__archiveActionRequests = [];
       window.__tracePaints = [];
       window.AgentHubCommandTrace.bindReporter(({ events }) => window.__tracePaints.push(...events));
       window.__archiveActionRequests = [];
