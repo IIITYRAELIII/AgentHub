@@ -2395,6 +2395,7 @@ export class TaskIntegrationGitService {
           throw new Error("Shared PreRelease prior selection changed before append");
         }
       }
+      // A full composition never inherits the previous PreRelease tree.
       const mergeBase = commonGitAppend?.before ?? baseCommit;
       const mergeTasks = commonGitAppend ? tasks.filter(task => task.taskId === commonGitAppend.taskId) : tasks;
       if (commonGitAppend && mergeTasks.length !== 1) throw new Error("Shared PreRelease requires one exact Test result");
