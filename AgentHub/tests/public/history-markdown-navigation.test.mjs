@@ -236,3 +236,106 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
     });
   }
 });
+
+test("Inter-Stream local file links work in compact and expanded cards", { timeout: 35_000 }, async (t) => {
+  const file = "/D:/Synthetic/audits/dev-review/INSTALL-VERIFY-FAILED.json";
+  const localPath = file.slice(1);
+  const fileLink = "[INSTALL-VERIFY-FAILED.json](" + file + ")";
+  const literals = ["`" + fileLink + "`", "\\" + fileLink, "!" + fileLink, "[Unsafe](javascript:void(0))",
+    "[FTP](ftp://example.invalid/report.pdf)", "[Email](mailto:report@example.invalid.txt)",
+    "[FTP with port](ftp://example.invalid/report.pdf:42)", "[Number](tel:42:7)"].join(" ");
+  const codeSpan = "example ` before " + fileLink;
+  const doubleTickCode = "``" + codeSpan + "``";
+  const clipped = "``" + codeSpan + " " + "x".repeat(1650) + "``";
+  const fileUri = "[File URI](file://" + file + ")";
+  const positionedFiles = ["README.md:42", "app.js:42:7", "src/app.js:42:7"];
+  const messages = [["report", fileLink + "\n\nFull report"], ["literals", literals],
+    ["double-tick", doubleTickCode], ["clipped-code", clipped], ["file-uri", fileUri],
+    ...positionedFiles.map((target, index) => ["positioned-" + index, "[Source](" + target + ")"])];
+  const history = {
+    provider: "codex", streamId: "stream-a", threadId: "thread-a",
+    start: 0, end: messages.length, total: messages.length, messageTotal: messages.length, version: "compact-files",
+    items: messages.map(([id, text]) => ({
+      id, completed: true, status: "completed", terminalRevision: 1,
+      messages: [{ itemId: id + "-user", role: "user", kind: "interstream", author: "S8", text }],
+    })),
+  };
+  const initial = snapshot();
+  for (const task of initial.tasks) task.projectRoot = "D:/Synthetic/audits/dev-review";
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const width of [1280, 390]) {
+    await t.test(String(width), async () => {
+      const mobile = width === 390;
+      const page = await browser.newPage({ viewport: { width, height: 800 }, isMobile: mobile, hasTouch: mobile });
+      page.setDefaultTimeout(5000);
+      try {
+        const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot: initial, fixtureHistory: history,
+          initialHash: "#/chat/codex/thread-a" });
+        const revealed = [];
+        await page.route("**/api/workspace-file/reveal", async (route) => {
+          revealed.push(route.request().postDataJSON().path);
+          await route.fulfill({ json: { ok: true } });
+        });
+        await page.evaluate(() => window.AgentHub.showSelectedTask());
+        const card = (id) => page.locator('[data-chat-log] [data-turn-id="' + id + '"][data-role="user"]');
+        const report = card("report");
+        const fileAnchor = report.getByRole("link", { name: "INSTALL-VERIFY-FAILED.json", exact: true });
+        const menuItem = page.getByRole("menuitem", { name: "Показать в Проводнике" });
+        const reveal = async () => {
+          assert.equal(await fileAnchor.getAttribute("data-agent-hub-local-link"), localPath);
+          await fileAnchor.scrollIntoViewIfNeeded();
+          // Let scroll events settle before opening the menu, which closes on scroll.
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          await fileAnchor.click();
+          const response = page.waitForResponse((response) => response.url().endsWith("/api/workspace-file/reveal"));
+          await menuItem.click();
+          assert.equal((await response).status(), 200);
+        };
+        const preview = report.locator(".msg-deferred-preview");
+        await preview.waitFor();
+        assert.equal(await preview.textContent(), "INSTALL-VERIFY-FAILED.json");
+        assert.equal(await fileAnchor.count(), 1);
+        const geometry = await preview.evaluate((node) => {
+          const previewBounds = node.getBoundingClientRect();
+          const linkBounds = node.querySelector("a").getBoundingClientRect();
+          return {
+            linkFits: linkBounds.width > 0 && linkBounds.right <= previewBounds.right,
+            oneLine: Math.abs(previewBounds.height - parseFloat(getComputedStyle(node).lineHeight)) <= 1,
+          };
+        });
+        assert.deepEqual(geometry, { linkFits: true, oneLine: true });
+        const screenshotDir = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
+        if (screenshotDir) await report.screenshot({ path: screenshotDir + "/compact-local-file-" + width + ".png" });
+        await reveal();
+        const disclosure = report.getByRole("button", { name: "Показать ещё", exact: true });
+        assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+        await disclosure.click();
+        await report.getByText("Full report", { exact: true }).waitFor();
+        if (screenshotDir) await report.screenshot({ path: screenshotDir + "/expanded-local-file-" + width + ".png" });
+        await reveal();
+        assert.deepEqual(revealed, [localPath, localPath]);
+        for (const [id, text] of [["literals", literals], ["double-tick", doubleTickCode], ["clipped-code", clipped]]) {
+          assert.equal(await card(id).locator(".msg-deferred-preview").textContent(), text.slice(0, 1600));
+          assert.equal(await card(id).getByRole("link").count(), 0);
+        }
+        assert.equal(await card("file-uri").getByRole("link", { name: "File URI" })
+          .getAttribute("data-agent-hub-local-link"), localPath);
+        for (const [index, target] of positionedFiles.entries()) {
+          const positioned = card("positioned-" + index);
+          const expected = initial.tasks[0].projectRoot + "/" + target;
+          const anchor = (scope) => positioned.locator(scope).getByRole("link", { name: "Source" });
+          assert.equal(await anchor(".msg-deferred-preview").getAttribute("data-agent-hub-local-link"), expected);
+          await positioned.getByRole("button", { name: "Показать ещё", exact: true }).click();
+          assert.equal(await anchor(".msg-body").getAttribute("data-agent-hub-local-link"), expected);
+        }
+        await card("double-tick").getByRole("button", { name: "Показать ещё", exact: true }).click();
+        assert.equal(await card("double-tick").locator(".msg-body code").textContent(), codeSpan);
+        assert.equal(await card("double-tick").getByRole("link").count(), 0);
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
