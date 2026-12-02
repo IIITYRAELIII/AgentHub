@@ -398,3 +398,92 @@ test("whole history projection retains attachment identity and time and the actu
       messages: [{ role: "user", itemId: "image-user", text: "Synthetic attached image", submittedAt,
         attachments: [image, { id: "missing-file", name: "missing.txt", missing: true }] }] }] } });
 });
+
+test("compact Inter-Stream attribution survives prompt fallback and origin-only refresh", { timeout: 30_000 }, async () => {
+  const author = "Agent HUB - Source (Sol)";
+  const prompt = "Review report.\n\nThe full body belongs behind the disclosure.";
+  const serviceOrigin = { ...origin, kind: "interstream" };
+  const id = "mcp:" + origin.requestId;
+  const initial = snapshot();
+  initial.tasks[0] = { ...initial.tasks[0], running: true, run: {
+    turnId: "service-live", clientUserMessageId: id, operationKind: "user-turn", projectionState: "active",
+    stage: "working", prompt, promptAuthor: author, promptOrigin: serviceOrigin,
+  } };
+  const history = {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    start: 0, end: 2, total: 2, messageTotal: 2, version: "retained-service-prompts",
+    items: [
+      { id: "service-history", completed: true, prompt, promptAuthor: author, promptOrigin: {
+        ...serviceOrigin, requestId: "retained-report",
+      } },
+      { id: "ordinary-history", completed: true, prompt, promptAuthor: author },
+    ],
+  };
+  await fixture(async page => {
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    const card = turn => page.locator('[data-role="user"][data-turn-id="' + turn + '"]');
+    const expectCompact = async (target) => {
+      await target.getByText("Служебное · " + author, { exact: true }).waitFor({ timeout: 4_000 });
+      assert.equal(await target.locator("[data-message-disclosure]").getAttribute("aria-expanded"), "false");
+      assert.equal(await target.locator(".msg-deferred-preview").textContent(), "Review report.");
+      assert.equal(await target.count(), 1);
+    };
+    await expectCompact(card("service-live"));
+    await expectCompact(card("service-history"));
+    assert.equal(await card("ordinary-history").locator(".msg-author").textContent(), author);
+    assert.equal(await card("ordinary-history").locator("[data-message-disclosure]").count(), 0);
+
+    const late = structuredClone(initial);
+    late.version = "service-origin-pending";
+    const run = late.tasks[0].run;
+    Object.assign(run, {
+      turnId: "service-late", clientUserMessageId: "mcp:late-report", promptOrigin: null,
+      userMessages: [{ role: "user", itemId: "late-item", clientUserMessageId: "mcp:late-report", text: prompt, author }],
+    });
+    await apply(page, late);
+    const lateCard = card("service-late");
+    await lateCard.getByText(author, { exact: true }).waitFor({ timeout: 4_000 });
+    assert.equal(await lateCard.locator("[data-message-disclosure]").count(), 0);
+
+    const enriched = structuredClone(late);
+    enriched.version = "service-origin-confirmed";
+    Object.assign(enriched.tasks[0].run.userMessages[0], {
+      kind: "interstream",
+      origin: { ...serviceOrigin, requestId: "late-report" },
+    });
+    await apply(page, enriched);
+    await expectCompact(lateCard);
+
+  }, initial, { fixtureHistory: history, followSelection: true });
+});
+
+test("live inter-Stream prompt binds to the canonical native root without absorbing an identical steer", { timeout: 30_000 }, async () => {
+  const author = "Agent HUB - Source (Sol)";
+  const prompt = "Review report.\n\nThe full body belongs behind the disclosure.";
+  const turnId = "overlap-turn";
+  const initial = snapshot();
+  initial.tasks[0] = { ...initial.tasks[0], running: true, run: {
+    turnId, clientUserMessageId: "mcp:" + origin.requestId, operationKind: "user-turn", projectionState: "active",
+    stage: "working", prompt, promptAuthor: author, promptOrigin: { ...origin, kind: "interstream" },
+  } };
+  const history = {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    start: 0, end: 1, total: 1, messageTotal: 2, version: "native-overlap",
+    items: [{ id: turnId, active: true, prompt, messages: [
+      { role: "user", itemId: "native-root", turnUserSlot: "root", text: prompt },
+      { role: "user", itemId: "native-steer", turnUserSlot: "steer", clientUserMessageId: "ordinary-steer", text: prompt },
+    ] }],
+  };
+  await fixture(async page => {
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    const turn = page.locator('article[data-role="user"][data-turn-id="overlap-turn"]');
+    const root = turn.filter({ has: page.getByText("Служебное · " + author, { exact: true }) });
+    const steer = page.locator('article[data-role="user"][data-turn-id="overlap-turn"][data-item-id="native-steer"]');
+    await steer.waitFor({ timeout: 5_000 });
+    assert.equal(await turn.count(), 2);
+    assert.equal(await root.getAttribute("data-item-id"), "native-root");
+    assert.equal(await root.locator("[data-message-disclosure]").getAttribute("aria-expanded"), "false");
+    assert.equal(await steer.locator(".msg-author").textContent(), "Вы");
+    assert.equal(await steer.locator("[data-message-disclosure]").count(), 0);
+  }, initial, { fixtureHistory: history, followSelection: true });
+});

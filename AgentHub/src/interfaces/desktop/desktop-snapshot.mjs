@@ -502,7 +502,10 @@ export function createDesktopSnapshotFactory({
         // authoritative source, so the first frame already names its author and
         // renders the body instead of the raw transport envelope.
         const observedOrigin = message?.origin ?? message?.messageOrigin;
-        const directOrigin = observedOrigin ?? receiptUserOrigin(receipt, displayIdentity);
+        const rootUserMessage = role === "user"
+          && clientUserMessageId === String(run.clientUserMessageId ?? "").trim();
+        const directOrigin = observedOrigin ?? receiptUserOrigin(receipt, displayIdentity)
+          ?? (rootUserMessage && clientUserMessageId ? promptOrigin : null);
         const display = receiptUserDisplay(receipt, displayIdentity);
         const body = liveReceiptBody(receipt, display, displayIdentity, observedOrigin, rawText);
         const displayText = role === "user"
@@ -517,8 +520,7 @@ export function createDesktopSnapshotFactory({
         const text = role === "user"
           ? body?.text ?? displayUserPrompt(interstream?.text ?? displayText)
           : rawText.trim();
-        const rootUserMessage = role === "user"
-          && clientUserMessageId === String(run.clientUserMessageId ?? "").trim();
+
         const receiptAttachments = Array.isArray(receipt?.result?.attachments)
           ? receipt.result.attachments
           : [];

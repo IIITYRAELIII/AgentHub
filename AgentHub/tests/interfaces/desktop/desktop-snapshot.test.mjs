@@ -1964,6 +1964,19 @@ test("desktopRunSnapshot attributes a live inter-Stream message to its source ag
   assert.equal(snapshot.userMessages[0].clientUserMessageId, "mcp:live-interstream-1");
   assert.equal(snapshot.userMessages[0].author, "Agent HUB - Release Manager (Codex)");
   assert.deepEqual(snapshot.userMessages[0].origin, { kind: "interstream", ...messageOrigin });
+
+  // The provider may echo the body and alias before it supplies an origin on the item.
+  run.userMessages[0].text = "MCP smoke test.";
+  delete run.userMessages[0].origin;
+  run.userMessages.push({
+    role: "user", itemId: "ordinary-steer", clientUserMessageId: "client-own", text: "MCP smoke test.",
+  });
+  const firstFrame = desktopRunSnapshot(run);
+  assert.deepEqual(firstFrame.promptOrigin, snapshot.userMessages[0].origin);
+  assert.deepEqual(firstFrame.userMessages[0].origin, firstFrame.promptOrigin);
+  assert.equal(firstFrame.userMessages[0].kind, "interstream");
+  assert.equal(firstFrame.userMessages[1].origin, undefined);
+  assert.equal(firstFrame.userMessages[1].kind, undefined);
 });
 
 test("desktop projections preserve an interstream-shaped user literal", async () => {

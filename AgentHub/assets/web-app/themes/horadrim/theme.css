@@ -158,7 +158,7 @@ html[data-theme="horadrim"] .msg-user:not(.msg-system) {
   border-color: #77452e;
 }
 html[data-theme="horadrim"][data-view="chat"][data-surface] .chat-log .msg.msg-agent:not(.msg-live),
-html[data-theme="horadrim"][data-view="chat"][data-surface] .chat-scroll > .msg.msg-live {
+html[data-theme="horadrim"][data-view="chat"][data-surface] .chat-scroll > :where(.live-turn-layout) > .msg.msg-live {
   background-image: url("./stone-grain.svg");
 }
 html[data-theme="horadrim"][data-view="chat"][data-surface] .msg-user .msg-user-bubble {

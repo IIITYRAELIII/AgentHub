@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import {
   codexTerminalTraceInput,
@@ -5,6 +6,7 @@ import {
   measureCodexTerminalQueue,
 } from "./codex-terminal-trace.mjs";
 import { emptyTokenUsage, isGpt62UsageModel } from "../../domain/token-usage.mjs";
+import { codexNativeExchangeUser } from "../../application/task-history.mjs";
 import {
   appendCodexAgentMessageDelta,
   completeCodexAgentMessage,
@@ -21,7 +23,9 @@ import {
   markProviderTurnEvent,
 } from "../../domain/task-runs.mjs";
 
-function projectAgentTraceItem(dependencies, run, item, sourceItemId) {
+const MAX_EXCHANGE_OCCURRENCES = 5000;
+
+function projectAgentTraceItem(dependencies, run, item, sourceItemId, exchangePosition) {
   const phase = String(item?.phase ?? "");
   if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return;
   const block = {
@@ -30,6 +34,7 @@ function projectAgentTraceItem(dependencies, run, item, sourceItemId) {
     kind: "commentary",
     phase,
     text: codexAgentMessageSourceText(item),
+    ...exchangePosition,
   };
   if (item.responseAnnotationTarget) block.responseAnnotationTarget = item.responseAnnotationTarget;
   dependencies.upsertReasoningBlock(run, block);
@@ -104,6 +109,68 @@ function contextUsagePercent(context) {
 
 export class CodexEventService {
   #d;
+  #exchangeOrder = new WeakMap();
+
+  #observeExchangeOrder(run, message, turnId) {
+    const { method, params = {} } = message;
+    if (!turnId || run.turnId !== turnId || !params.threadId || run.threadId !== params.threadId) return undefined;
+    let order = this.#exchangeOrder.get(run);
+    const sameOrder = order?.turnId === turnId && order.threadId === params.threadId;
+    if (message.agentHubHydratedNotification && sameOrder) {
+      // Replay can bridge unobserved users. Keep established item bindings,
+      // but require new wire evidence for the next first occurrence.
+      order.latestUser = null;
+      order.sequence = null;
+    }
+    const itemEvent = method === "item/started" || method === "item/completed";
+    const user = itemEvent && params.item?.type === "userMessage";
+    const itemDelta = ["item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/plan/delta"].includes(method);
+    if (!itemEvent && !itemDelta) return undefined;
+    const id = String(itemEvent ? params.item?.id ?? "" : params.itemId ?? "").trim();
+    if (!id) return undefined;
+    if (message.agentHubHydratedNotification) {
+      return sameOrder && !user ? order.items.get(id) : undefined;
+    }
+    if (params.agentHubHydrationReplay === true && !message.agentHubLiveDelta) return undefined;
+    if (!sameOrder) {
+      order = { turnId, threadId: params.threadId, users: new Map(), items: new Map(),
+        latestUser: null, sequence: null };
+      this.#exchangeOrder.set(run, order);
+    }
+    if (user) {
+      const target = codexNativeExchangeUser(params.item);
+      if (target === null) return undefined;
+      if (!order.users.has(id)) {
+        if (order.users.size >= MAX_EXCHANGE_OCCURRENCES) {
+          order.latestUser = null;
+          return undefined;
+        }
+        order.users.set(id, { target });
+        order.latestUser = order.users.get(id);
+      } else if (target) {
+        order.users.get(id).target = target;
+      }
+      return undefined;
+    }
+    // A late phase belongs to the first native occurrence, including an
+    // occurrence whose predecessor was unavailable at the time.
+    if (!order.items.has(id) && order.items.size < MAX_EXCHANGE_OCCURRENCES) {
+      const earlierItem = run.responseItems?.some(item => item.id === id && item.turnId === turnId)
+        || run.activities?.some(item => item.id === `item:${id}`)
+        || run.activityGroups?.some(group => group.sourceItemId === id);
+      const predecessor = method === "item/completed" || earlierItem ? undefined : order.latestUser?.target;
+      if (predecessor) {
+        order.sequence ??= randomUUID();
+        order.items.set(id, {
+          exchangeAfterUser: predecessor,
+          nativeOrder: { sequence: order.sequence, index: order.items.size },
+        });
+      } else {
+        order.items.set(id, undefined);
+      }
+    }
+    return order.items.get(id);
+  }
 
   constructor(dependencies = {}) {
     for (const name of [
@@ -128,7 +195,7 @@ export class CodexEventService {
     const d = this.#d;
     const receivedAt = Date.now();
     const { method, params = {}, id } = message;
-    if (params.threadId) d.invalidateThreadRead(params.threadId);
+    if (params.threadId && !message.agentHubOccurrenceOnly) d.invalidateThreadRead(params.threadId);
     if (method === "rawResponseItem/completed") {
       d.rememberRawCompactionItem(params.threadId, {
         turnId: params.turnId,
@@ -155,6 +222,8 @@ export class CodexEventService {
       // A late task_started from a stopped turn cannot adopt a new unbound
       // input by Thread alone. The new RPC receipt/exact command readback can.
     }
+    const exchangePosition = run ? this.#observeExchangeOrder(run, message, eventTurnId) : undefined;
+    if (message.agentHubOccurrenceOnly) return;
     const terminalTrace = method === "turn/completed" && d.commandTrace && run?.status === "running"
       ? codexTerminalTraceInput(run, eventTurnId, "codex-terminal-event-received")
       : null;
@@ -318,7 +387,7 @@ export class CodexEventService {
         delta,
         hydrationReplay: params.agentHubHydrationReplay === true,
       });
-      projectAgentTraceItem(d, run, item, params.itemId ?? "");
+      projectAgentTraceItem(d, run, item, params.itemId ?? "", exchangePosition);
       if (delta && params.agentHubHydrationReplay !== true) {
         const reasoning = ["analysis", "commentary", "reasoning"].includes(String(item?.phase ?? ""));
         markProviderTurnContent(run, {
@@ -332,7 +401,7 @@ export class CodexEventService {
     }
     if ((method === "item/reasoning/summaryTextDelta" || method === "item/plan/delta") && run) {
       d.appendReasoning(run, params.delta);
-      d.upsertReasoningBlock(run, { id: params.itemId, delta: params.delta });
+      d.upsertReasoningBlock(run, { id: params.itemId, delta: params.delta, ...exchangePosition });
       if (params.delta && params.agentHubHydrationReplay !== true) {
         markProviderTurnContent(run, { turnId: eventTurnId, kind: "reasoning" });
       }
@@ -362,11 +431,11 @@ export class CodexEventService {
       }
       if (run) {
         const item = startCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        projectAgentTraceItem(d, run, item, params.item?.id ?? "");
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangePosition);
         d.startLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, false));
         const activity = d.itemActivity(params.item, false);
-        if (activity) d.appendActivity(run, activity);
+        if (activity) d.appendActivity(run, { ...activity, ...exchangePosition });
       }
     }
     if (method === "item/completed") {
@@ -382,11 +451,11 @@ export class CodexEventService {
       }
       if (run) {
         const item = completeCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
-        projectAgentTraceItem(d, run, item, params.item?.id ?? "");
+        projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangePosition);
         d.completeLiveItem(run, params.item);
         d.setStage(run, d.describeItem(params.item, true));
         const activity = d.itemActivity(params.item, true);
-        if (activity) d.appendActivity(run, activity);
+        if (activity) d.appendActivity(run, { ...activity, ...exchangePosition });
         if (params.item?.type === "mcpToolCall") {
           const call = {
             id: String(params.item.id ?? "").trim(),

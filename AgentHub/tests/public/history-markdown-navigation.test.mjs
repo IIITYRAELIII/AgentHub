@@ -100,39 +100,31 @@ test("stored Markdown links render escaped quotes and recover after a malformed 
   }
 });
 
-test("collapsed Inter-Stream reports open complete Task links and keep their full bodies deferred", { timeout: 35_000 }, async (t) => {
+test("Inter-Stream reports start at two lines and keep their full bodies deferred", { timeout: 35_000 }, async (t) => {
   const taskId = "11111111-1111-4111-8111-111111111111";
   const uri = "agent-hub://task/" + taskId;
-  const ordinary = '[Task](' + uri + ' "Plain title")';
-  const quoted = '[Quoted](' + uri + ' "With \\"quotes\\"")';
-  const escaped = '\\[Escaped](' + uri + ')';
-  const image = '![Image](' + uri + ')';
-  const inlineCode = '\x60[Code](' + uri + ')\x60';
-  const fencedCode = '~~~text\n[Fenced](' + uri + ')\n~~~';
-  const external = "[External](https://example.com/)";
-  const prefix = [
-    'Before  ' + ordinary + ' and **' + quoted + '**  after.',
-    escaped + ' ' + image + ' ' + inlineCode + ' ' + external,
-    fencedCode,
-    "",
-  ].join("\n");
-  const cut = '[Cut](' + uri + ' "' + "title".repeat(50) + '")';
-  const full = prefix + "Additional context. ".repeat(80).slice(0, 1480 - prefix.length) + " " + cut + "\n"
-    + "full body ".repeat(500) + "\n\n~~~text\nFULL-REPORT-TAIL\n~~~";
-  const insideCode = "[In code](agent-hub://task/22222222-2222-4222-8222-222222222222)";
-  const crReport = [
-    ordinary, "", "~~~text", insideCode, "~~~", "", "original ".repeat(540), "CR-REPORT-TAIL",
-  ].join("\r");
-  const turn = (id, text, kind = "interstream") => ({
+  const taskLink = '[Task](' + uri + ' "With \\"quotes\\"")';
+  const inlineTaskLink = '[HUB-123](' + uri + ' "Review task")';
+  const codeLink = "[Literal](" + uri + ")";
+  const titleTail = " · " + "with extra detail ".repeat(30).trimEnd();
+  const full = ["SOURCE ACCEPT · " + inlineTaskLink + titleTail, "", taskLink, "", "~~~text", codeLink, "~~~", "", "full body ".repeat(500),
+    "", "FULL-REPORT-TAIL"].join("\n");
+  const short = ["Short report", "", taskLink].join("\r");
+  const literalPreview = ["\x60" + codeLink + "\x60", "\\" + codeLink, "!" + codeLink, "[Other](https://example.com/)"].join(" ");
+  const longCode = codeLink + " " + "x".repeat(1650);
+  const clippedCode = "\x60" + longCode + "\x60";
+  const attachment = { id: "missing-file", name: "missing.txt", missing: true };
+  const turn = (id, text, kind = "interstream", attachments = []) => ({
     id, completed: true, status: "completed", terminalRevision: 1,
-    messages: [{ itemId: id + "-user", role: "user", kind, author: "S8", text }],
+    messages: [{ itemId: id + "-user", role: "user", kind, author: kind ? "S8" : "Вы", text, attachments }],
   });
   const history = {
     provider: "codex", streamId: "stream-a", threadId: "thread-a",
-    start: 0, end: 4, total: 4, messageTotal: 4, version: "collapsed-report-links",
+    start: 0, end: 6, total: 6, messageTotal: 6, version: "compact-reports",
     items: [
       turn("long-report", full), turn("ordinary-user", full, ""),
-      turn("short-report", ordinary), turn("cr-report", crReport),
+      turn("short-report", short, "interstream", [attachment]), turn("short-user", short, ""),
+      turn("literal-report", literalPreview), turn("clipped-code", clippedCode),
     ],
   };
   const browser = await launchBrowser();
@@ -157,64 +149,86 @@ test("collapsed Inter-Stream reports open complete Task links and keep their ful
         const errors = await openFixture(page, { surface: "web", fixtureHistory: history,
           initialHash: "#/chat/codex/thread-a" });
         await page.evaluate(() => window.AgentHub.showSelectedTask());
-        const report = page.locator('[data-chat-log] [data-turn-id="long-report"][data-role="user"]');
+        assert.match(await page.title(), /Agent Hub/u);
+        const card = id => page.locator('[data-chat-log] [data-turn-id="' + id + '"][data-role="user"]');
+        const report = card("long-report");
         const preview = report.locator(".msg-deferred-preview");
-        const disclosure = report.locator("[data-message-disclosure]");
+        const disclosure = report.getByRole("button", { name: "Показать ещё", exact: true });
+        const compactLink = preview.getByRole("link", { name: "HUB-123", exact: true });
         await preview.waitFor();
         const assertCollapsed = async () => {
           assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
-          assert.deepEqual(await preview.locator("a").allTextContents(), ["Task", "Quoted"]);
-          assert.equal(await preview.getByRole("link", { name: "Task", exact: true }).getAttribute("title"), "Plain title");
-          assert.equal(await preview.getByRole("link", { name: "Quoted", exact: true }).getAttribute("title"), 'With "quotes"');
-          const text = await preview.textContent();
-          assert.ok(text.startsWith("Before  Task and **Quoted**  after.\n"));
-          for (const literal of [escaped, image, inlineCode, fencedCode, external, "[Cut]("]) assert.ok(text.includes(literal));
-          assert.ok(text.length <= 1602 && text.endsWith("\n…"));
+          assert.equal(await preview.textContent(), "SOURCE ACCEPT · HUB-123" + titleTail);
+          assert.equal(await report.locator(".msg-author").textContent(), "Служебное · S8");
+          assert.equal(await report.getByRole("link").count(), 1);
+          assert.equal(await compactLink.getAttribute("href"), uri);
+          assert.equal(await compactLink.getAttribute("title"), "Review task");
           assert.equal(await report.getByText("FULL-REPORT-TAIL", { exact: true }).count(), 0);
         };
         await assertCollapsed();
-        assert.match(await page.title(), /Agent Hub/u);
-        const taskLink = preview.getByRole("link", { name: "Task", exact: true });
+        const geometry = await preview.evaluate(node => {
+          const previewBounds = node.getBoundingClientRect();
+          const buttonBounds = node.closest("article").querySelector("[data-message-disclosure]").getBoundingClientRect();
+          const linkBounds = node.querySelector("a").getBoundingClientRect();
+          return {
+            line: parseFloat(getComputedStyle(node).lineHeight), height: previewBounds.height,
+            previewRight: previewBounds.right, buttonLeft: buttonBounds.left,
+            linkFits: linkBounds.width > 0 && linkBounds.right <= previewBounds.right - parseFloat(getComputedStyle(node).fontSize),
+            sameRow: previewBounds.top < buttonBounds.bottom && buttonBounds.top < previewBounds.bottom,
+          };
+        });
+        assert.ok(Math.abs(geometry.line - geometry.height) <= 1, JSON.stringify(geometry));
+        assert.ok(geometry.linkFits, JSON.stringify(geometry));
+        assert.ok(geometry.sameRow && geometry.previewRight <= geometry.buttonLeft, JSON.stringify(geometry));
         const screenshotDir = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
         if (screenshotDir) {
-          await taskLink.scrollIntoViewIfNeeded();
-          await page.screenshot({ path: screenshotDir + "/collapsed-report-" + width + ".png" });
+          await report.scrollIntoViewIfNeeded();
+          await report.screenshot({ path: screenshotDir + "/collapsed-report-" + width + ".png" });
         }
-        const ordinaryUser = page.locator('[data-chat-log] [data-turn-id="ordinary-user"][data-role="user"]');
-        assert.equal(await ordinaryUser.locator(".msg-deferred-preview a").count(), 0);
-        assert.ok((await ordinaryUser.locator(".msg-deferred-preview").textContent()).includes(ordinary));
-        const short = page.locator('[data-chat-log] [data-turn-id="short-report"][data-role="user"]');
-        assert.equal(await short.locator(".msg-deferred-preview").count(), 0);
-        assert.equal(await short.getByRole("link", { name: "Task", exact: true }).getAttribute("href"), uri);
 
-        await report.locator("..").locator("[data-message-copy]").dispatchEvent("click");
-        await page.waitForFunction(text => window.__reportCopies.length === 1 && window.__reportCopies[0] === text, full);
-        await disclosure.click();
-        assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
-        assert.equal(await report.getByRole("link", { name: "Cut", exact: true }).count(), 1);
-        assert.equal(await report.getByText("FULL-REPORT-TAIL", { exact: true }).count(), 1);
-        await disclosure.click();
-        await assertCollapsed();
-
-        const crCard = page.locator('[data-chat-log] [data-turn-id="cr-report"][data-role="user"]');
-        const crPreview = crCard.locator(".msg-deferred-preview");
-        const crLinkIds = () => crCard.locator("a[data-agent-hub-task-reference]").evaluateAll(
-          links => links.map(link => link.dataset.agentHubTaskReference),
-        );
-        assert.deepEqual(await crLinkIds(), [taskId]);
-        const crPreviewText = await crPreview.textContent();
-        assert.ok(crPreviewText.startsWith("Task\r\r~~~text\r" + insideCode + "\r~~~"));
-        assert.ok(crPreviewText.length <= 1602 && crPreviewText.endsWith("\n…"));
-        assert.equal(await crCard.getByText("CR-REPORT-TAIL", { exact: false }).count(), 0);
-        await crCard.locator("..").locator("[data-message-copy]").dispatchEvent("click");
-        await page.waitForFunction(text => window.__reportCopies[1] === text, crReport);
-        await crCard.locator("[data-message-disclosure]").click();
-        assert.deepEqual(await crLinkIds(), [taskId]);
-        assert.equal(await crCard.locator("pre code").textContent(), insideCode);
-
-        await taskLink.click();
+        await compactLink.click();
         assert.deepEqual(await page.evaluate(() => window.__openedReportTasks), [taskId]);
-        assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+        await assertCollapsed();
+        assert.equal(await card("literal-report").locator(".msg-deferred-preview").textContent(), literalPreview);
+        assert.equal(await card("literal-report").getByRole("link").count(), 0);
+
+        const codeReport = card("clipped-code");
+        assert.equal(await codeReport.locator(".msg-deferred-preview").textContent(), clippedCode.slice(0, 1600));
+        assert.equal(await codeReport.getByRole("link").count(), 0);
+        await codeReport.getByRole("button", { name: "Показать ещё", exact: true }).click();
+        assert.equal(await codeReport.locator(".msg-body code").textContent(), longCode);
+        assert.equal(await codeReport.getByRole("link").count(), 0);
+
+        const ordinaryUser = card("ordinary-user");
+        assert.ok((await ordinaryUser.locator(".msg-deferred-preview").textContent()).includes(taskLink));
+        assert.ok((await ordinaryUser.locator(".msg-deferred-preview").boundingBox()).height > geometry.height);
+        assert.equal(await card("short-user").locator("[data-message-disclosure]").count(), 0);
+        assert.equal(await card("short-user").getByRole("link", { name: "Task" }).getAttribute("href"), uri);
+
+        const shortReport = card("short-report");
+        assert.equal(await shortReport.locator(".msg-deferred-preview").textContent(), "Short report");
+        assert.equal(await shortReport.getByRole("link").count(), 0);
+        assert.equal(await shortReport.locator(".attachment-missing").isVisible(), false);
+        await shortReport.getByRole("button", { name: "Показать ещё", exact: true }).click();
+        assert.equal(await shortReport.locator(".attachment-missing").isVisible(), true);
+        assert.equal(await shortReport.getByRole("link", { name: "Task" }).getAttribute("href"), uri);
+
+        await disclosure.click();
+        const collapse = report.getByRole("button", { name: "Свернуть", exact: true });
+        assert.equal(await collapse.getAttribute("aria-expanded"), "true");
+        const link = report.getByRole("link", { name: "Task", exact: true });
+        assert.equal(await link.getAttribute("title"), 'With "quotes"');
+        assert.equal(await report.locator("pre code").textContent(), codeLink);
+        assert.equal(await report.getByText("FULL-REPORT-TAIL", { exact: true }).count(), 1);
+        await link.click();
+        assert.deepEqual(await page.evaluate(() => window.__openedReportTasks), [taskId, taskId]);
+        await report.locator("..").locator("[data-message-copy]").dispatchEvent("click");
+        await page.waitForFunction(text => window.__reportCopies[0] === text, full);
+        await collapse.click();
+        await assertCollapsed();
+        await page.reload();
+        await report.locator(".msg-deferred-preview").waitFor();
+        await assertCollapsed();
         assert.deepEqual(errors, []);
       } finally {
         await page.close();

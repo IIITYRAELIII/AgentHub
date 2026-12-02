@@ -403,7 +403,7 @@ export class DesktopTaskService {
       turnId,
       title: String(record?.title ?? ""),
       prompt: displayUserPrompt(interstream?.text ?? rawPrompt),
-      ...(interstream ? { promptAuthor: interstream.author } : {}),
+      ...(interstream ? { promptAuthor: interstream.author, promptOrigin: interstream.origin } : {}),
       answer: String(record?.body ?? record?.text ?? "").slice(
         0,
         Math.max(1_000, Math.min(Number(params.maxAnswerChars) || 200_000, 200_000)),

@@ -240,10 +240,14 @@ to truncate or infer an annotation source.
 
 ## Invariants
 
-- Collapsed long Inter-Stream reports activate only complete Task links in the
-  existing bounded preview. Other text stays literal, including link-shaped
-  code and truncated tokens. The full body renders on disclosure, and message
-  copy uses the original full text.
+- Inter-Stream user messages start collapsed in the chat and in the active or
+  retained turn timeline. The collapsed card shows its service heading and one
+  preview line next to "Показать ещё". Complete Task links on that line render
+  with their labels and open the exact Task. Other preview text stays literal,
+  including link-shaped code and truncated tokens. The full body and attachments
+  render on disclosure, while copy uses the original full text.
+  Ordinary user messages keep the existing height-based disclosure and
+  authorship still comes from the canonical projection (ADR-HUB-535).
 
 - Copying a selected ordered list inside one message preserves its visible
   ordinals in plain text, including a non-one start, selected item values,
@@ -601,10 +605,18 @@ generation fence. Pending sends, drafts, queue/live authority and exact read
 receipts are independent and are not evicted with history (ADR-HUB-343).
 
 Known phased Codex rollout items retain their native item identity and phase
-through observation and active-history projection. Commentary remains in its
-trace group and is displayed without a phase heading. A native partial answer
-occupies an individually labelled block in the same ordered trace, with the
-following tool steps attached to that block. The explicit streaming final keeps
+through observation and active-history projection. The root prompt stays in
+the conversation above a single themed turn card on desktop and mobile. The
+card is visible as soon as the stage is visible. During the turn, user
+follow-ups, visible reasoning and commentary, and intermediate answers appear
+once in the card's visible timeline. A known current action appears as one
+line at the bottom of the card. At terminal delivery the full timeline,
+including tool steps, is collapsed under "Выполненные действия" and can be reopened
+in retained history. The final body stays below the timeline and remains
+visible when it is closed. Exact provider item identities and observed
+preceding user items establish interleaving. Retained entries without that
+evidence keep their existing trace order and tool group.
+The explicit streaming final keeps
 its own answer body and citations even when text repeats across distinct native
 items. Partial answers survive interrupted history and remain addressable by
 their original item identity. Only turn-level evidence controls occupancy,
