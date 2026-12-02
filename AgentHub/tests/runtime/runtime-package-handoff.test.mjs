@@ -244,16 +244,27 @@ test("new package preparation keeps only manifest scratch and reuses the admitte
   assert.deepEqual(envelope.binding.scratch, await packageDirectory(envelope.binding.scratchRoot));
   f.store.transition(f.binding.operationId, { metadata: { packageHandoff: envelope } });
   await preflightPackageRestart(f.store.getReadonly(f.binding.operationId));
-  const originalDatabase = await readFile(path.join(f.dataDir, "runtime.sqlite"));
-  await continuePackageRestart({ store: f.store, operationId: f.binding.operationId, assertRetired: noop,
+  const journal = path.join(f.dataDir, "journal.sqlite");
+  const journalDb = new DatabaseSync(journal);
+  try { journalDb.exec("CREATE TABLE probe(value); INSERT INTO probe VALUES(71)"); }
+  finally { journalDb.close(); }
+  const journalBytes = await readFile(journal);
+  const database = path.join(f.dataDir, "runtime.sqlite");
+  const runtimeIdentity = await fs.stat(database, { bigint: true });
+  const assertNoBackup = () => assert.rejects(fs.stat(path.join(envelope.binding.scratchRoot, "backup")), { code: "ENOENT" });
+  const result = await continuePackageRestart({ store: f.store, operationId: f.binding.operationId, assertRetired: noop,
     backup: async () => assert.fail("fresh admissions cannot produce a backup"),
     install: async () => {
       assert.equal(envelope.binding.hostCopy, path.join(f.root, "releases", "old", "AgentHub.RuntimeHost.exe"));
-      await assert.rejects(readFile(path.join(envelope.binding.scratchRoot, "backup", "data", "runtime.sqlite")), { code: "ENOENT" });
-      assert.ok(originalDatabase.length > 0);
+      await assertNoBackup();
     }, verifyInstalled: noop, launch: async () => ({ pid: 900 }),
     ready: async () => { f.store.settle(f.binding.operationId, { succeeded: true, phase: "completed" }); },
   });
+  assert.equal(result.status, "replaced");
+  assert.equal(f.store.getReadonly(f.binding.operationId).metadata.packageBackup, undefined);
+  await assertNoBackup();
+  assert.deepEqual(await readFile(journal), journalBytes);
+  assert.equal((await fs.stat(database, { bigint: true })).ino, runtimeIdentity.ino);
 });
 
 test("pre-stop package preflight refuses runtime-local, replaced and occupied backup destinations", async t => {
