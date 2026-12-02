@@ -156,11 +156,11 @@ export class DeferredComposerTransferRegistry {
     if (stored && stored.id === value.id) delete stored.ownershipPending;
   }
 
-  forget(value) {
+  forget(value, { onlyPending = false } = {}) {
     const token = String(value?.token ?? "").trim();
     const id = String(value?.id ?? "").trim();
     const stored = token ? this.#values.get(token) : null;
-    if (!stored || stored.id !== id) return false;
+    if (!stored || stored.id !== id || (onlyPending && stored.ownershipPending !== true)) return false;
     this.#values.delete(token);
     return true;
   }

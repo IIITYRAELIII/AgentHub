@@ -474,11 +474,19 @@ export class DesktopDeferredInputService {
 
   async #finishComposerTransfer(item, measure, { retry = false } = {}) {
     const d = this.#d;
-    // The durable grant owns the draft and files before the ledger retires the original.
-    const outcome = await measure("composer-ledger", () => d.persistCancellation?.(item, {
-      composerToken: item.composerTransfer?.token,
-    }));
-    d.composerTransfers.confirm({ id: item.id, token: item.composerTransfer?.token });
+    const grant = { id: item.id, token: item.composerTransfer?.token };
+    let outcome;
+    try {
+      outcome = await measure("composer-ledger", () => d.persistCancellation?.(item, { composerToken: grant.token }));
+    } catch (error) {
+      // Canonical provider acceptance leaves the files with the original. Other
+      // failures retain the pending grant for retry or recovery.
+      if (error?.code === "ERR_DEFERRED_CANCEL_UNCONFIRMED" && error.composerOwnershipLost === true) {
+        d.composerTransfers.forget(grant, { onlyPending: true });
+      }
+      throw error;
+    }
+    d.composerTransfers.confirm(grant);
     d.updateReceipt(item, "cancelled");
     if (!retry || (outcome?.owned && !outcome.duplicate)) {
       await measure("presentation", () => d.updateMessage(item, "✏️ Сообщение возвращено в основной композер."));

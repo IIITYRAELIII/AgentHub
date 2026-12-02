@@ -1149,15 +1149,25 @@ export class MessageCommandLedgerStore {
   cancelQueuedInput(item, { composerToken, checkComposer = false, legacyComposerGrant = false } = {}) {
     const record = this.get(item?.clientUserMessageId);
     if (!record) return { owned: false }; // Existing raw legacy snapshot owner.
-    const storedId = record.item?.id ?? record.result?.id ?? record.receipt?.result?.id;
-    const refuse = (message = "Сообщение уже отправляется; отмена не подтверждена") => {
-      throw Object.assign(new Error(message), {
+    const storedItemId = (owner) => owner.item?.id ?? owner.result?.id ?? owner.receipt?.result?.id;
+    const hasProviderAcceptance = (owner) => [owner.result, owner.receipt?.result]
+      .some(result => result?.providerAccepted === true || result?.steered === true);
+    const refuse = (message = "Сообщение уже отправляется; отмена не подтверждена", owner = record) => {
+      const error = Object.assign(new Error(message), {
         code: "ERR_DEFERRED_CANCEL_UNCONFIRMED",
       });
+      if (composerToken && !checkComposer && owner && owner.clientUserMessageId === record.clientUserMessageId
+        && storedItemId(owner) === item.id && hasProviderAcceptance(owner)) {
+        const identity = taskOccupancyIdentity(item);
+        if (sameComposerItem(owner.item, item) || (!owner.item && identity?.binding === "exact"
+          && owner.occupancyBinding === "exact" && owner.occupancyKey === identity.key)) {
+          error.composerOwnershipLost = true;
+        }
+      }
+      throw error;
     };
-    if (storedId !== item.id) return refuse();
-    const providerAccepted = [record.result, record.receipt?.result]
-      .some(result => result?.providerAccepted === true || result?.steered === true);
+    if (storedItemId(record) !== item.id) return refuse();
+    const providerAccepted = hasProviderAcceptance(record);
     if (record.state === "cancelled" && !checkComposer) {
       if (composerToken) {
         if (providerAccepted || record.result?.turnId || record.receipt?.result?.turnId
@@ -1185,7 +1195,7 @@ export class MessageCommandLedgerStore {
         cancelled: true, deferred: false, queued: false, dispatching: false,
         cancellationScope: "future-hub-dispatch", providerEffectOutcome: "unknown" },
     });
-    if (outcome.conflict || (!outcome.changed && !outcome.idempotent)) return refuse();
+    if (outcome.conflict || (!outcome.changed && !outcome.idempotent)) return refuse(undefined, outcome.record);
     return { owned: true, record: outcome.record };
   }
 
