@@ -86,6 +86,7 @@
   <script src="/messages/projection.js" defer></script>
   <script src="/messages/lifecycle.js" defer></script>
   <script src="/messages/read-marker.js" defer></script>
+  <script src="/answer-notifications.js" defer></script>
   <script src="/messages/send-transaction.js" defer></script>
   <script src="/background-http-scheduler.js" defer></script>
   <script src="/hub-client.js" defer></script>
@@ -2072,6 +2073,11 @@
               <button type="button" data-ready-read-mode="manual" aria-pressed="false">Ручное</button>
             </span>
           </div>
+          <div class="setting-row" data-answer-notification-setting hidden>
+            <span class="setting-name">Уведомления о готовых ответах</span>
+            <button type="button" class="chip-button" data-answer-notification-permission>Разрешить</button>
+          </div>
+          <audio data-answer-notification-sound preload="none" src="/reply-ready.wav"></audio>
         </div>
       </section>
       <section class="settings-section">

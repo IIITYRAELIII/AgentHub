@@ -238,6 +238,40 @@ const acknowledgedFinalByTask = new Map();
 const explicitReadRequests = new Map();
 const confirmedReadCursorByThread = new Map();
 const readMarker = window.AgentHubReadMarker;
+const answerNoticesEnabled = !telegramInitData && !window.AgentHubAndroid;
+const permissionRow = document.querySelector("[data-answer-notification-setting]");
+const permissionButton = permissionRow?.querySelector("button");
+const notifications = window.Notification;
+function syncAnswerPermission() {
+  if (!permissionRow) return;
+  permissionRow.hidden = !answerNoticesEnabled || Boolean(vscode) || !notifications || notifications.permission === "granted";
+  permissionButton.disabled = notifications?.permission === "denied";
+  permissionButton.textContent = permissionButton.disabled ? "Заблокировано браузером" : "Разрешить";
+}
+syncAnswerPermission();
+permissionButton?.addEventListener("click", async () => {
+  try { await notifications.requestPermission(); }
+  catch { agentHub.toast("Браузер не разрешил уведомления"); }
+  syncAnswerPermission();
+});
+const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
+  finalIdentity: readMarker.finalIdentity,
+  notify(task, final) {
+    const stream = [task.workspaceName, task.streamName].filter(Boolean).join(" - ") || taskDisplayTitle(task);
+    const label = `Ответ готов · ${stream}`;
+    const sound = document.querySelector("[data-answer-notification-sound]");
+    const canPlay = sound && navigator.userActivation?.hasBeenActive !== false;
+    if (canPlay) {
+      sound.currentTime = 0;
+      void sound.play().catch(() => {});
+    }
+    if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream });
+    else if (notifications?.permission === "granted") {
+      try { new notifications(label, { silent: Boolean(canPlay), tag: readMarker.finalIdentity(final) }); }
+      catch { agentHub.toast(label); }
+    } else agentHub.toast(label);
+  },
+});
 const READ_MARKER_CODE = "hub500.read-marker.1";
 function retainReadMarker(map, key, value) {
   const replaced = map.get(key);
@@ -3063,6 +3097,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       appliedSnapshotGeneration += 1;
     }
     lastSnapshot = snapshot;
+    if (answerNoticesEnabled && snapshot.tasks !== previousSnapshot?.tasks) observeReadyAnswers(snapshot);
     if (acknowledgedQueueRemovals.size && Array.isArray(snapshot.deferredInputs)) {
       const currentQueueIds = new Set(snapshot.deferredInputs.map((item) => String(item.id ?? "").trim()));
       for (const receipt of snapshot.messageReceipts ?? []) {

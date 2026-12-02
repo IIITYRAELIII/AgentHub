@@ -52,6 +52,7 @@ const STATIC_CONTENT_TYPES = new Map([
   [".svg", "image/svg+xml; charset=utf-8"],
   [".ttf", "font/ttf"],
   [".webp", "image/webp"],
+  [".wav", "audio/wav"],
   [".woff", "font/woff"],
   [".woff2", "font/woff2"],
 ]);
