@@ -13093,10 +13093,12 @@ const AgentHub = {
     const next = Array.isArray(messages) ? messages.slice() : [];
     const previous = state.messages.get(taskId) ?? [];
     const sameMessages = state.messages.has(taskId) && sameData(previous, next);
-    const prependedCount = sameMessages ? 0 : MessageView.prependedMessageCount(previous, next);
+    const visibleLimit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+    const prependedCount = sameMessages || previous.length === 0
+      ? 0 : MessageView.prependedMessageCount(previous, next);
     const previousTail = MessageView.messageTailPagination(
       previous.length,
-      state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT,
+      visibleLimit,
       MESSAGE_RENDER_PAGE_SIZE,
     );
     const selectedSurfaceOwned = taskId === state.selectedId
@@ -13107,7 +13109,7 @@ const AgentHub = {
     if (prependedCount > 0 && previousTail.hiddenCount === 0) {
       state.messageRenderLimits.set(
         taskId,
-        previousTail.visibleCount + Math.min(prependedCount, MESSAGE_RENDER_PAGE_SIZE),
+        Math.max(visibleLimit, previousTail.visibleCount + Math.min(prependedCount, MESSAGE_RENDER_PAGE_SIZE)),
       );
     }
     if (taskId === state.selectedId) {
