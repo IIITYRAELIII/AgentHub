@@ -377,6 +377,10 @@ export class TaskBoardService {
     return this.store.beginLifecycleTransition(id, payload);
   }
 
+  assertTaskWorkOpen(id) {
+    return this.store.assertTaskWorkOpen?.(id);
+  }
+
   lifecycleTransition(operationId) {
     requiredMethod(this.store, "lifecycleTransition");
     return this.store.lifecycleTransition(operationId);

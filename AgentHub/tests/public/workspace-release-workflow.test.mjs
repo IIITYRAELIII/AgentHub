@@ -31,6 +31,8 @@ test("Task workflow renders every rule as a visible tooltip paragraph", async ()
   const help = children.map(item => item.textContent).join("\n");
   assert.match(help, /Integrate[^.]+dev[^.]+Test/u);
   assert.match(help, /Accept[^.]+PreRelease[^.]+Await/u);
+  assert.match(help, /WIP\/.*data\/task-artifacts\/.*README\.md/u);
+  assert.match(help, /Задачу можно закрыть в любой момент/u);
   assert.match(help, /один репозиторий[^\n]+git worktree/u);
   assert.match(help, /закреплённого SHA PreRelease[^.]+worktree/u);
   assert.equal(workflow.renderTooltip(container), true);

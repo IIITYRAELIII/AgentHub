@@ -2000,6 +2000,8 @@ export class HubMcpService {
       return this.taskGitWorkspaces.withTaskLock(task.id, async lease => {
         const guarded = this.#claimLease(lease, task.id, operationId);
         await guarded.assertOwned();
+        if (this.#task(context, taskId).status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
+        this.taskBoard.assertTaskWorkOpen?.(taskId);
         // An ordinary claim may have become the executor while this one waited.
         if (namespace) await this.#requireClaimExecutorIdle(context, args, this.#task(context, taskId));
         let workspace;
