@@ -253,6 +253,14 @@ const noticeSection = document.querySelector("[data-notice-section]");
 const volumeInput = noticeSection.querySelector("[data-notice-volume]");
 const bankSelect = noticeSection.querySelector("[data-notice-bank]");
 const volumeLevel = noticeSection.querySelector("[data-notice-level]");
+function renderNoticeVolume(volume) {
+  volumeInput.value = String(volume);
+  volumeLevel.value = volume + "%";
+  volumeInput.setAttribute("aria-valuetext", volumeLevel.value);
+  for (const sound of noticeSection.querySelectorAll("[data-answer-notification-sound]")) {
+    sound.volume = volume / 100;
+  }
+}
 function renderNoticeSettings() {
   const settings = noticePreferences.get();
   noticeSection.hidden = !answerNoticesEnabled;
@@ -261,9 +269,7 @@ function renderNoticeSettings() {
   }
   bankSelect.value = settings.bank;
   bankSelect.__themedSelect?.render();
-  volumeInput.value = String(settings.volume);
-  volumeLevel.value = settings.volume + "%";
-  volumeInput.setAttribute("aria-valuetext", volumeLevel.value);
+  renderNoticeVolume(settings.volume);
 }
 renderNoticeSettings();
 syncAnswerPermission();
@@ -273,8 +279,7 @@ noticeSection.addEventListener("change", ({ target }) => {
 });
 volumeInput.addEventListener("input", () => {
   noticePreferences.update("volume", volumeInput.valueAsNumber);
-  volumeLevel.value = volumeInput.value + "%";
-  volumeInput.setAttribute("aria-valuetext", volumeLevel.value);
+  renderNoticeVolume(volumeInput.valueAsNumber);
 });
 window.addEventListener("storage", event => {
   if (event.key === window.AgentHubAnswerNotifications.storageKey || event.key === null) {
@@ -298,7 +303,6 @@ async function playAnswerSound(kind, settings) {
   if (!sound) return false;
   let deadline;
   try {
-    sound.volume = settings.volume / 100;
     sound.currentTime = 0;
     const playing = sound.play().then(() => true);
     chimeAttempts.set(sound, playing);
@@ -329,7 +333,8 @@ const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
     const playing = playAnswerSound(kind, settings);
     if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind });
     else if (notifications?.permission === "granted") {
-      try { new notifications(label, { silent: settings.volume === 0 || await playing, tag: key }); }
+      const started = await playing;
+      try { new notifications(label, { silent: started || noticePreferences.get().volume === 0, tag: key }); }
       catch { agentHub.toast(label); }
     } else agentHub.toast(label);
   },

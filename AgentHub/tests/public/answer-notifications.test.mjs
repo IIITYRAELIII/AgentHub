@@ -148,6 +148,65 @@ test("notification settings remember event choices, preview sounds and mute visu
   assert.deepEqual(errors, []);
 });
 
+for (const outcome of ["playing", "timeout"]) {
+  test(`muting a pending WAV silences the media and the ${outcome} notification`, async t => {
+    const browser = await launchBrowser();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.context().grantPermissions(["notifications"]);
+    await page.addInitScript(() => {
+      window.observedVolumes = [];
+      window.observedNotices = [];
+      document.addEventListener("playing", ({ target }) => {
+        if (target.matches("[data-answer-notification-sound]")) window.observedVolumes.push(target.volume);
+      }, true);
+      window.Notification = new Proxy(window.Notification, {
+        construct(target, args) {
+          const notice = Reflect.construct(target, args);
+          window.observedNotices.push([notice.title, notice.silent]);
+          return notice;
+        },
+      });
+    });
+    const initial = snapshot();
+    initial.generatedAt = new Date().toISOString();
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: initial, localWeb: true });
+    await page.locator('[data-panel-open="settings"]:visible').first().click();
+    const slider = page.locator("[data-notice-volume]");
+    await slider.focus();
+    const held = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    await page.route("**/sounds/contour-reply.wav", async route => {
+      held.resolve();
+      await release.promise;
+      await route.fallback().catch(() => {});
+    });
+    try {
+      const task = initial.tasks[0];
+      task.latestFinal = { provider: task.provider, threadId: task.threadId, turnId: "pending",
+        revision: 1, completedAt: initial.generatedAt };
+      initial.version = "pending-reply";
+      await page.evaluate(value => {
+        window.__agentHubFixture.snapshot = value;
+        document.querySelector("[data-provider-connection-retry]").click();
+      }, initial);
+      await Promise.race([held.promise, new Promise((_, reject) => {
+        setTimeout(() => reject(new Error("Missing WAV request")), 5000).unref();
+      })]);
+      await slider.press("Home");
+      assert.equal(await slider.inputValue(), "0");
+      assert.deepEqual(await page.evaluate(() => window.observedNotices), []);
+      if (outcome === "playing") release.resolve();
+      await page.waitForFunction(() => window.observedNotices.length > 0);
+      assert.deepEqual(await page.evaluate(() => window.observedNotices), [["Ответ готов · Workspace - Stream A", true]]);
+      assert.deepEqual(await page.evaluate(() => window.observedVolumes), outcome === "playing" ? [0] : []);
+      assert.deepEqual(errors, []);
+    } finally {
+      release.resolve();
+    }
+  });
+}
+
 for (const outcome of ["denied", "deferred"]) {
   test(`system notification keeps its sound when WAV playback is ${outcome}`, async t => {
     const browser = await launchBrowser();
