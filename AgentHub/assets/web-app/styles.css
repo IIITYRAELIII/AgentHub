@@ -6156,7 +6156,13 @@ html[data-surface="mobile"]
 }
 
 .workspace-archive-open {
-  position: relative;
+  text-align: start;
+  width: 100%;
+}
+
+.task-workspace-item.workspace-archive-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .workspace-archive-count {
@@ -6172,9 +6178,6 @@ html[data-surface="mobile"]
   justify-content: center;
   min-width: 1rem;
   padding: 0 0.18rem;
-  position: absolute;
-  right: -0.22rem;
-  top: -0.22rem;
 }
 
 .task-workspace-folder {

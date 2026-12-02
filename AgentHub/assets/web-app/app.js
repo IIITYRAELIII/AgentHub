@@ -185,7 +185,7 @@ const taskList = document.querySelector("[data-task-list]");
 const taskEmpty = document.querySelector("[data-task-empty]");
 const taskCount = document.querySelector("[data-task-count]");
 const taskFilter = document.querySelector("[data-task-filter]");
-const workspaceArchiveOpen = document.querySelector("[data-action='workspace-archive-open']");
+const workspaceArchiveRow = taskList.querySelector("[data-workspace-archive-row]");
 const workspaceArchiveCount = document.querySelector("[data-workspace-archive-count]");
 const workspaceArchiveModal = document.querySelector("[data-workspace-archive-modal]");
 const workspaceArchiveList = document.querySelector("[data-workspace-archive-list]");
@@ -2650,8 +2650,10 @@ function workspaceCardFolderTarget() {
 
 function renderWorkspaceArchive() {
   const items = window.AgentHubStreamTabs.workspaceArchivePresentation(state.archivedWorkspaces);
-  if (workspaceArchiveOpen) workspaceArchiveOpen.hidden = items.length === 0;
-  if (workspaceArchiveCount) workspaceArchiveCount.textContent = String(items.length);
+  if (workspaceArchiveCount) {
+    workspaceArchiveCount.hidden = items.length === 0;
+    workspaceArchiveCount.textContent = items.length ? String(items.length) : "";
+  }
   if (workspaceArchiveEmpty) workspaceArchiveEmpty.hidden = items.length > 0;
   if (!workspaceArchiveList) return;
   workspaceArchiveList.hidden = items.length === 0;
@@ -4011,7 +4013,10 @@ function renderTasksContent() {
     return local || state.searchResults.has(task.id);
   });
   reusableWorkspaceCards = indexRenderedCards(taskList, ".task-workspace-item", "data-workspace-id");
-  taskList.replaceChildren();
+  for (const row of [...taskList.children]) {
+    if (row !== workspaceArchiveRow) row.remove();
+  }
+  const rows = document.createDocumentFragment();
   let visibleCount = visible.length;
   const { workspaceTasks, unassignedTasks } = window.AgentHubStreamTabs.taskListSections(visible);
   const hasWorkspace = workspaceTasks.length > 0
@@ -4026,25 +4031,26 @@ function renderTasksContent() {
        и каталог только мешает: показываем плоский результат. */
     if (filter) {
       for (const group of window.AgentHubStreamTabs.orderWorkspaceGroups(groups.values())) {
-        taskList.append(renderTaskWorkspaceItem(group));
+        rows.append(renderTaskWorkspaceItem(group));
       }
     } else {
       const sections = window.AgentHubStreamTabs.workspaceSections(groups.values(), {
         folderNames: workspaceFolderCatalogNames(),
       });
-      for (const group of sections.active) taskList.append(renderTaskWorkspaceItem(group));
+      for (const group of sections.active) rows.append(renderTaskWorkspaceItem(group));
       for (const entry of sections.catalog) {
         if (entry.type === "workspace") {
-          taskList.append(renderTaskWorkspaceItem(entry.group));
+          rows.append(renderTaskWorkspaceItem(entry.group));
           continue;
         }
-        taskList.append(renderTaskWorkspaceFolder(entry));
+        rows.append(renderTaskWorkspaceFolder(entry));
       }
     }
-    for (const task of unassignedTasks) taskList.append(renderTaskItem(task));
+    for (const task of unassignedTasks) rows.append(renderTaskItem(task));
   } else {
-    for (const task of visible) taskList.append(renderTaskItem(task));
+    for (const task of visible) rows.append(renderTaskItem(task));
   }
+  taskList.insertBefore(rows, workspaceArchiveRow);
 
   const hasTasks = state.tasks.length > 0;
   taskEmpty.hidden = hasTasks;
