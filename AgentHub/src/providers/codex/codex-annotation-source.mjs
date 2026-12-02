@@ -1,6 +1,6 @@
 import { open, stat } from "node:fs/promises";
 import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
-import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
+import { IgnoredTraceRecord, isIgnoredTraceRecord } from "./codex-trace-record.mjs";
 
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
 const READ_BYTES = 1024 * 1024;
@@ -8,7 +8,24 @@ const EVENT = Buffer.from('"event_msg"');
 const SESSION = Buffer.from('"session_meta"');
 const ESCAPE = Buffer.from("\\u");
 
-async function* addressedRecords(file, size, turnId) {
+function canIgnoreOversizedRecord(entry, { threadId, turnId }) {
+  if (entry?.type !== "event_msg") return isIgnoredTraceRecord(entry);
+  const { payload } = entry;
+  const recordTurn = payload?.turn_id;
+  // The bounded parser elides long strings to empty strings. Missing or
+  // elided address fields cannot prove that a record belongs elsewhere.
+  if (typeof recordTurn !== "string" || !recordTurn || recordTurn.trim() !== recordTurn) return false;
+  if (recordTurn !== turnId) {
+    return ["task_started", "task_complete", "turn_aborted", "item_completed"].includes(payload.type);
+  }
+  if (payload.thread_id != null && payload.thread_id !== threadId || payload.type !== "item_completed") return false;
+  const { type, phase } = payload.item ?? {};
+  return typeof type === "string" && /^[A-Za-z][A-Za-z0-9_]*$/u.test(type)
+    && (type !== "AgentMessage" || phase === "commentary");
+}
+
+async function* addressedRecords(file, size, identity) {
+  const { turnId } = identity;
   const turn = Buffer.from(turnId);
   let first = true;
   let parts = [];
@@ -28,10 +45,7 @@ async function* addressedRecords(file, size, turnId) {
       else if (part.length) { parts.push(part); bytes += part.length; }
       if (newline < 0) continue;
       if (oversized) {
-        const entry = oversized.finish();
-        if (first || entry.payload?.turn_id === turnId && entry.payload?.item?.type === "AgentMessage") {
-          throw new Error("Citation record exceeds read budget");
-        }
+        oversized.finish(entry => !first && canIgnoreOversizedRecord(entry, identity));
       } else if (bytes || first) {
         const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
         if (first || line.includes(SESSION) || line.includes(EVENT) && line.includes(turn) || line.includes(ESCAPE)) {
@@ -71,7 +85,7 @@ export async function readCodexAnnotationSource(rolloutPath, { threadId, turnId,
     let started = false;
     let final = null;
     let completed = false;
-    for await (const entry of addressedRecords(file, before.size, turnId)) {
+    for await (const entry of addressedRecords(file, before.size, { threadId, turnId })) {
       const { type, payload } = entry ?? {};
       if (!session) {
         if (type !== "session_meta" || (payload?.id ?? payload?.session_id) !== threadId
