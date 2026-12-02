@@ -18,6 +18,8 @@ to validate all three SHA-256 digests and the exact range before highlighting.
 
 The worker reads only on this explicit path, in bounded chunks with a bounded
 record buffer. It decodes only possible lifecycle records and uses no provider
-calls, writes, or alias registry. A missing, conflicting, stale or oversized
-proof fails closed. The compatibility path can be removed once retained
+calls, writes, or alias registry. Complete oversized records may be skipped
+only when bounded metadata proves they cannot supply or contradict the
+requested final. Oversized evidence for that final and unclassifiable
+records fail closed. The compatibility path can be removed once retained
 histories addressed by saved locators no longer depend on synthetic final IDs.
