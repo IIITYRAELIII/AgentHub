@@ -95,7 +95,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   :root[data-stream-status-effect="dynamic"] [data-running] > .stream-effect-layer > .stream-run-track {
-    animation: stream-track-clockwise 2s linear infinite;
+    animation: stream-track-clockwise 2s steps(60, end) infinite;
   }
   :root[data-stream-status-effect="dynamic"] [data-maintenance] > .stream-effect-layer > .stream-maintenance-track {
     animation: stream-track-clockwise 10s linear infinite reverse;

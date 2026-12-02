@@ -417,6 +417,18 @@ test("Inter-stream dots stay separated through a full lap under the server style
         }, time);
         assert.equal(new Set(offsets).size, 6, selector + " at " + time + " ms: " + offsets);
       }
+      const positions = await card.evaluate(node => {
+        const track = node.querySelector(".stream-run-track");
+        const [animation] = track.getAnimations();
+        const dot = track.querySelector(".stream-run-dot");
+        return [404, 418, 440].map(time => {
+          animation.currentTime = time;
+          return [track, dot].map(part => parseFloat(getComputedStyle(part).strokeDashoffset));
+        });
+      });
+      assert.deepEqual(positions[0], positions[1], selector + " holds the trail within a 30 Hz paint step");
+      assert.ok(positions[2].every((position, index) => position < positions[1][index]),
+        selector + " advances the entire trail on the next step");
     }
   } finally { await browser.close(); }
 });
