@@ -32,6 +32,7 @@ export async function createRuntimeDataComposition({
   const taskSyncStore = new LocalTaskSyncStore({
     filePath: taskSyncFile,
     databaseFile: path.join(config.dataDir, "journal.sqlite"),
+    writeHistoryInWorker: true,
     canonicalizeProjectRoot: (projectRoot) => findProject(projectRoot)?.path ?? projectRoot,
     canonicalizeValue: (value) => canonicalizeProjectRoots(value, projects),
   });

@@ -6,6 +6,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 
 import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
@@ -1454,6 +1455,8 @@ export class LocalTaskSyncStore {
   #canonicalizeProjectRoot;
   #canonicalizeValue;
   #mutations = new AsyncSqliteMutationQueue();
+  #writeHistoryInWorker;
+  #historyWriter;
   #mutationTimeoutMs;
   #revision = 0;
 
@@ -1467,6 +1470,7 @@ export class LocalTaskSyncStore {
     canonicalizeProjectRoot = (projectRoot) => projectRoot,
     canonicalizeValue = (value) => value,
     mutationTimeoutMs = 2_000,
+    writeHistoryInWorker = false,
   }) {
     this.#filePath = path.resolve(filePath);
     this.#databaseFile = path.resolve(databaseFile);
@@ -1477,6 +1481,38 @@ export class LocalTaskSyncStore {
     this.#canonicalizeProjectRoot = canonicalizeProjectRoot;
     this.#canonicalizeValue = canonicalizeValue;
     this.#mutationTimeoutMs = mutationTimeoutMs;
+    this.#writeHistoryInWorker = writeHistoryInWorker;
+  }
+
+  static serveHistoryWriter(port, options) {
+    const store = new LocalTaskSyncStore(options);
+    // Schema and migrations are owned by load() on the main connection.
+    store.#database = new DatabaseSync(store.#databaseFile);
+    store.#database.exec("PRAGMA busy_timeout = 0; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON");
+    port.on("message", (request) => {
+      if (request === null) {
+        store.#database.close();
+        port.close();
+        return;
+      }
+      const { task, history, snapshot, nowMs, trace } = request;
+      const timing = trace ? { transactionMs: 0, committedAt: null } : null;
+      const started = timing ? performance.now() : 0;
+      const previousRevision = store.revision;
+      try {
+        const changed = store.#recordHistory(task, history, snapshot, nowMs, timing);
+        port.postMessage({ value: {
+          changed, wrote: store.revision !== previousRevision,
+          ...(timing ? { timing: { ...timing, workerExecutionMs: performance.now() - started } } : {}),
+        } });
+      } catch (error) {
+        const { message, code, errcode } = error;
+        port.postMessage({ error: {
+          message, code, errcode,
+          ...(timing ? { historyTiming: { ...timing, workerExecutionMs: performance.now() - started } } : {}),
+        } });
+      }
+    });
   }
 
   async #open() {
@@ -2680,14 +2716,67 @@ export class LocalTaskSyncStore {
       transactionMs: 0,
       committedAt: null,
     } : null;
-    return this.#mutations.run(() => this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
+    return this.#mutations.run(() => this.#writeHistoryInWorker
+      ? this.#persistHistoryInWorker(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing)
+      : this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
-      // Replaying many terminal histories must leave a turn for control I/O
-      // without changing the order in which the captured writes commit.
-      yieldBeforeExecute: true,
+      yieldBeforeExecute: !this.#writeHistoryInWorker,
       ...(timing ? { onTiming: (queueTiming) => onTiming({ ...queueTiming, ...timing }) } : {}),
     });
+  }
+
+  async #persistHistoryInWorker(task, history, snapshot, nowMs, timing) {
+    if (!this.#database) throw new Error("Task history store is not open");
+    if (!this.#historyWriter || this.#historyWriter.exited) {
+      this.#historyWriter = new TaskSyncHistoryWriter({
+        filePath: this.#filePath,
+        databaseFile: this.#databaseFile,
+        terminalDatabaseFile: this.#terminalDatabaseFile,
+        messageCommandDatabaseFile: this.#messageCommandDatabaseFile,
+        historyLimit: this.#historyLimit,
+        taskLimit: this.#taskLimit,
+      });
+    }
+    // The run can carry process-local handles. Send just the model fields
+    // the writer uses. Resolve a missing root against the ordered saved row.
+    const entry = Object.fromEntries([
+      "provider", "threadId", "projectName", "sessionCwd", "title", "taskTitle", "model", "modelLabel", "updatedAtMs",
+    ].filter(key => Object.hasOwn(task, key)).map(key => [key, task[key]]));
+    const previousRoot = Object.hasOwn(task, "projectRoot") ? task.projectRoot : this.#taskRow(task)?.project_root;
+    entry.projectRoot = this.#canonicalizeProjectRoot(cleanText(previousRoot, 2_000));
+    const projection = snapshot && Object.fromEntries([
+      "model", "active", "executionOwner", "turnId", "activityAtMs", "stage", "answer",
+    ].map(key => [key, snapshot[key]]));
+    const sentAt = timing ? performance.now() : 0;
+    const record = (attempt) => {
+      if (!timing || !attempt) return;
+      timing.workerExecutionMs = (timing.workerExecutionMs ?? 0) + attempt.workerExecutionMs;
+      timing.transactionMs += attempt.transactionMs;
+      timing.committedAt = attempt.committedAt;
+    };
+    try {
+      const reply = await this.#historyWriter.write({ task: entry, history, snapshot: projection, nowMs, trace: Boolean(timing) });
+      if (reply.wrote) this.#revision++;
+      record(reply.timing);
+      return reply.changed;
+    } catch (error) {
+      if (error.code === "ERR_TASK_HISTORY_WRITER_EXITED") this.#revision++;
+      record(error.historyTiming);
+      throw error;
+    } finally {
+      if (timing) timing.workerRoundTripMs = (timing.workerRoundTripMs ?? 0) + performance.now() - sentAt;
+    }
+  }
+
+  #readSnapshot(operation) {
+    if (!this.#writeHistoryInWorker) return operation();
+    this.#database.exec("SAVEPOINT task_sync_read");
+    try {
+      return operation();
+    } finally {
+      this.#database.exec("RELEASE task_sync_read");
+    }
   }
 
   #recordHistory(task, history, snapshot, nowMs, timing) {
@@ -2757,13 +2846,15 @@ export class LocalTaskSyncStore {
       JOIN task_message_search_documents AS d ON d.id = f.rowid
       WHERE task_message_search_fts MATCH ? AND (${identitySql})
     `;
-    const total = Number(this.#database.prepare(`SELECT COUNT(*) AS count ${fromSql}`)
-      .get(match, ...identityParams)?.count ?? 0);
-    const rows = this.#database.prepare(`
-      SELECT d.* ${fromSql}
-      ORDER BY d.occurred_at_ms DESC, d.document_key
-      LIMIT ? OFFSET ?
-    `).all(match, ...identityParams, safeLimit, safeOffset);
+    const { total, rows } = this.#readSnapshot(() => ({
+      total: Number(this.#database.prepare(`SELECT COUNT(*) AS count ${fromSql}`)
+        .get(match, ...identityParams)?.count ?? 0),
+      rows: this.#database.prepare(`
+        SELECT d.* ${fromSql}
+        ORDER BY d.occurred_at_ms DESC, d.document_key
+        LIMIT ? OFFSET ?
+      `).all(match, ...identityParams, safeLimit, safeOffset),
+    }));
     return {
       total,
       results: rows.map((row) => {
@@ -2826,7 +2917,11 @@ export class LocalTaskSyncStore {
     };
   }
 
-  durableMessageCandidate({
+  durableMessageCandidate(identity = {}) {
+    return this.#readSnapshot(() => this.#durableMessageCandidate(identity));
+  }
+
+  #durableMessageCandidate({
     provider,
     threadId,
     turnId,
@@ -2915,23 +3010,33 @@ export class LocalTaskSyncStore {
     const threadId = cleanText(reference?.threadId, 100);
     if (!provider || !threadId) return false;
     const lastError = cleanText(error, 2_000);
-    this.#database.prepare(`
-      INSERT INTO task_message_search_threads (
-        provider, thread_id, state, completed_at_ms, last_error
-      ) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(provider, thread_id) DO UPDATE SET
-        state = excluded.state,
-        completed_at_ms = excluded.completed_at_ms,
-        last_error = excluded.last_error
-    `).run(provider, threadId, lastError ? "failed" : "ready", Number(nowMs) || Date.now(), lastError);
-    return true;
+    const write = () => {
+      this.#database.prepare(`
+        INSERT INTO task_message_search_threads (
+          provider, thread_id, state, completed_at_ms, last_error
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(provider, thread_id) DO UPDATE SET
+          state = excluded.state,
+          completed_at_ms = excluded.completed_at_ms,
+          last_error = excluded.last_error
+      `).run(provider, threadId, lastError ? "failed" : "ready", Number(nowMs) || Date.now(), lastError);
+      return true;
+    };
+    return this.#writeHistoryInWorker
+      ? this.#mutations.run(write, { timeoutMs: this.#mutationTimeoutMs, requestId: "task-sync:search-thread" })
+      : write();
   }
 
   history(task, { limit = this.#historyLimit } = {}) {
-    return cleanHistory(this.#readHistory(task, limit), limit, { provider: task.provider });
+    const history = this.#readSnapshot(() => this.#readHistory(task, limit));
+    return cleanHistory(history, limit, { provider: task.provider });
   }
 
-  historyTurn({ provider, threadId, turnId, requireUnique = false } = {}) {
+  historyTurn(identity = {}) {
+    return this.#readSnapshot(() => this.#historyTurn(identity));
+  }
+
+  #historyTurn({ provider, threadId, turnId, requireUnique = false }) {
     const exactProvider = cleanText(provider, 20).toLowerCase();
     const exactThreadId = cleanText(threadId, 100);
     const exactTurnId = cleanText(turnId, 200);
@@ -2976,7 +3081,11 @@ export class LocalTaskSyncStore {
     return timing ? timing.sync("history-sqlite-reread", read) : read();
   }
 
-  historyPage(references, {
+  historyPage(references, options) {
+    return this.#readSnapshot(() => this.#historyPage(references, options));
+  }
+
+  #historyPage(references, {
     before,
     limit = 10,
     timing,
@@ -3080,5 +3189,8 @@ export class LocalTaskSyncStore {
     if (this.#mutations.diagnostics().queued > 0) return this.#mutations.idle().then(() => this.close());
     this.#database?.close();
     this.#database = null;
+    const writer = this.#historyWriter;
+    this.#historyWriter = null;
+    return writer?.close();
   }
 }
