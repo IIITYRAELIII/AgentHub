@@ -7654,8 +7654,8 @@ function currentFileLinkContext(task = currentTask()) {
   };
 }
 
-function desktopFileLink(raw, fileContext = currentFileLinkContext()) {
-  const resolved = resourceInteractions.resolveFileReference(raw, fileContext);
+function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
+  const resolved = resourceInteractions.resolveFileReference(raw, fileContext, options);
   if (!resolved?.localPath) return null;
   return {
     candidates: resolved.candidates,
@@ -7735,7 +7735,7 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
-function appendMarkdownLinkToken(target, token, resolveLink) {
+function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true } = {}) {
   const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
   const destination = parts?.[2] ?? "";
   const title = destination.endsWith('"')
@@ -7758,7 +7758,7 @@ function appendMarkdownLinkToken(target, token, resolveLink) {
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
   if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
   target.append(link);
-  appendLocalResourceOverflow(target, link, targetLink, parts[1]);
+  if (showLocalActions) appendLocalResourceOverflow(target, link, targetLink, parts[1]);
 }
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
@@ -7790,8 +7790,9 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
         target.append(el("span", attributes));
       }
     } else if (token.startsWith("`")) {
-      const value = token.slice(1, -1);
-      const targetLink = desktopFileLink(value, fileContext);
+      const width = token.match(/^`+/u)[0].length;
+      const value = token.slice(width, -width);
+      const targetLink = width === 1 ? desktopFileLink(value, fileContext) : null;
       const code = el("code", { text: value });
       if (targetLink) {
         const link = el("a", {
@@ -7823,7 +7824,7 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
   target.append(document.createTextNode(text.slice(cursor)));
 }
 
-function appendReportPreviewLine(target, line, end = line.length) {
+function appendReportPreviewLine(target, line, end, resolveLink) {
   let cursor = 0;
   for (const { index, token } of MessageView.inlineMarkdownTokens(line, end)) {
     const before = line.slice(0, index);
@@ -7831,11 +7832,12 @@ function appendReportPreviewLine(target, line, end = line.length) {
     if (token.startsWith("*")) {
       const width = token.startsWith("**") ? 2 : 1;
       target.append(line.slice(cursor, index + width));
-      appendReportPreviewLine(target, token.slice(width, -width));
+      const content = token.slice(width, -width);
+      appendReportPreviewLine(target, content, content.length, resolveLink);
       target.append(token.slice(-width));
     } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
       target.append(line.slice(cursor, index));
-      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+      appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions: false });
     } else {
       continue;
     }
@@ -8667,9 +8669,14 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
       renderPreview: (target) => {
         const { text, sourceLine } = deferredPreview;
         const preview = el("p", { class: "msg-deferred-preview" });
-        if (sourceLine && /agent-hub:\/\/task\//iu.test(text)
-          && !MessageView.markdownFenceStart(sourceLine)) {
-          appendReportPreviewLine(preview, sourceLine, text.length);
+        if (sourceLine && text.includes("](") && !MessageView.markdownFenceStart(sourceLine)) {
+          let fileContext;
+          appendReportPreviewLine(preview, sourceLine, text.length, (raw) => {
+            const value = markdownLinkValue(raw);
+            const taskLink = TaskReferences.link(value);
+            if (taskLink) return taskLink;
+            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task), { rejectExternalUris: true });
+          });
         } else {
           preview.textContent = text;
         }

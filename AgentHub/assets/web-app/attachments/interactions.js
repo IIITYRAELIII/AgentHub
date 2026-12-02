@@ -129,8 +129,8 @@
     return homeRelativeFolders.has(first);
   }
 
-  function resolveFileReference(raw, context = {}) {
-    const reference = fileReferenceParts(raw);
+  function resolveFileReference(raw, context = {}, { rejectExternalUris = false } = {}) {
+    const reference = fileReferenceParts(raw, rejectExternalUris);
     if (!reference) return null;
     const absolute = windowsPathAbsolute(reference.file);
     const candidates = [];
@@ -157,7 +157,7 @@
     };
   }
 
-  function fileReferenceParts(raw) {
+  function fileReferenceParts(raw, rejectExternalUris) {
     const value = normalizeFileReferenceValue(raw);
     if (!value || /^(?:https?|vscode):/iu.test(value)) return null;
     const positioned = value.match(/^(?<file>.+):(?<line>[1-9][0-9]*):(?<column>[1-9][0-9]*)$/u)
@@ -168,6 +168,9 @@
     const name = file.replaceAll("\\", "/").split("/").at(-1) ?? "";
     const extension = name.match(/\.([^./\\\s:]+)$/u)?.[1]?.toLowerCase() ?? "";
     const recognizableFile = knownFileExtensions.has(extension);
+    const scheme = rejectExternalUris ? value.match(/^([a-z][a-z0-9+.-]*):/iu)?.[1] : null;
+    // A filename can look like a scheme when a line or column immediately follows it.
+    if (scheme && !absolute && (scheme !== file || !recognizableFile)) return null;
     if (!file || (!absolute && !explicitlyRelative && !positioned && !recognizableFile)) return null;
     return {
       file,
