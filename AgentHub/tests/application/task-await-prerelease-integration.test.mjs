@@ -279,7 +279,7 @@ test("PreRelease can start without a clone and issues conflicts in the shared Gi
 });
 
 
-test("ordinary Close retires only its completed shared Accept worktree and resumes the same original", async t => {
+test("ordinary Close removes its shared Accept worktrees and resumes the same original", async t => {
   const f = await fixture(t, { maintenance: true });
   const primary = await realpath(f.primary);
   const base = await git(primary, "rev-parse", "HEAD");
@@ -300,7 +300,7 @@ test("ordinary Close retires only its completed shared Accept worktree and resum
 
   const task = f.store.create({ text: "Close completed work", bucket: "workspace", workspaceId: f.workspace.id });
   const foreign = f.store.create({ text: "Keep foreign work", bucket: "workspace", workspaceId: f.workspace.id });
-  const capture = async (label, owner = task, { conflict = false, change = null } = {}) => {
+  const capture = async (label, owner = task, { conflict = false, provisioning = false, change = null } = {}) => {
     const identity = { policy: "main-selected-git-merge-v1", workspaceId: f.workspace.id,
       planRevision: label, baseCommit: base, tasks: [{ taskId: owner.id, taskRevision: owner.revision,
         baseCommit: base, resultCommit: base }],
@@ -319,7 +319,7 @@ test("ordinary Close retires only its completed shared Accept worktree and resum
       version: 1, identity, next: conflict ? 0 : 1, head, merging: conflict,
       conflict: conflict ? { paths: ["app.txt"] } : null,
       merges: conflict ? [] : [{ taskId: owner.id, resultCommit: base, commit: head, resolved: true }],
-      objectStorage: { kind: RELEASE_WORKTREE_KIND, gitDir },
+      ...(provisioning ? { provisioningObjects: true } : { objectStorage: { kind: RELEASE_WORKTREE_KIND, gitDir } }),
     }));
     return { repository, gitDir, journal };
   };
@@ -328,7 +328,17 @@ test("ordinary Close retires only its completed shared Accept worktree and resum
   await writeFile(path.join(f.root, "current.json"), JSON.stringify({ current: "fixture" }));
   await writeFile(path.join(installed, "runtime-manifest.json"), JSON.stringify({ releaseId: "fixture", sourceRoot: primary, files: [] }));
   const complete = await capture("retired");
-  const active = await capture("active", task, { conflict: true, change: root => writeFile(path.join(root, "app.txt"), "active") });
+  const unfinished = await capture("unfinished", task, { conflict: true, change: async root => {
+    await writeFile(path.join(root, "app.txt"), "first conflict side");
+    await commit(root, "First conflict side");
+    const side = await git(root, "rev-parse", "HEAD");
+    await git(root, "checkout", "--detach", base);
+    await writeFile(path.join(root, "app.txt"), "second conflict side");
+    await commit(root, "Second conflict side");
+    await assert.rejects(git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge", "--no-edit", side));
+    assert.match(await git(root, "ls-files", "-u", "--", "app.txt"), /app\.txt/u);
+  } });
+  const provisioning = await capture("provisioning", task, { provisioning: true });
   const unique = await capture("unique", task, { change: async root => {
     await writeFile(path.join(root, "app.txt"), "unique commit");
     await commit(root, "Unpublished resolution");
@@ -336,8 +346,21 @@ test("ordinary Close retires only its completed shared Accept worktree and resum
   const borrowed = await capture("borrowed", task, {
     change: root => git(root, "update-ref", "refs/worktree/keep", base),
   });
+  const concealed = [];
+  for (const [flag, indexTag] of [["assume-unchanged", "h"], ["skip-worktree", "S"]]) {
+    const bytes = Buffer.from("unique " + flag + "\n");
+    const worktree = await capture(flag, task, { change: async root => {
+      await writeFile(path.join(root, "app.txt"), bytes);
+      await git(root, "update-index", "--" + flag, "--", "app.txt");
+      assert.equal(await git(root, "ls-files", "-v", "--", "app.txt"), indexTag + " app.txt");
+      assert.equal(await git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"), "");
+    } });
+    concealed.push(worktree);
+  }
   const other = await capture("foreign", foreign);
-  const journals = await Promise.all([complete, active, unique, borrowed, other].map(item => readFile(item.journal)));
+  const owned = [complete, unfinished, provisioning, unique, borrowed, ...concealed];
+  const captures = [...owned, other];
+  const journals = await Promise.all(captures.map(item => readFile(item.journal)));
   const primaryIndex = await readFile(path.join(primary, ".git", "index"));
   const sharedRef = await git(release, "rev-parse", "refs/heads/PreRelease");
 
@@ -349,28 +372,33 @@ test("ordinary Close retires only its completed shared Accept worktree and resum
   };
   const close = () => f.lifecycle.complete({ taskId: task.id, operationId: "close-native-capture", completionMode: "close" });
   await assert.rejects(close(), /Injected lost Close before finalization/u);
-  await assert.rejects(lstat(complete.repository), { code: "ENOENT" }, JSON.stringify(firstOutcome));
-  await assert.rejects(lstat(complete.gitDir), { code: "ENOENT" });
-  assert.equal(firstOutcome.filter(item => item.status === "removed").length, 1);
+  for (const item of owned) {
+    await assert.rejects(lstat(item.repository), { code: "ENOENT" }, JSON.stringify(firstOutcome));
+    await assert.rejects(lstat(item.gitDir), { code: "ENOENT" });
+  }
+  assert.equal(firstOutcome.filter(item => item.status === "removed").length, owned.length);
+  assert.equal((await lstat(other.repository)).isDirectory(), true);
+
   f.taskBoard.finalizeCleanupTransition = finalize;
   const closed = await close();
   assert.equal(closed.status, "done");
   const outcome = f.taskBoard.lifecycleOutcome("close-native-capture");
-  assert.equal(outcome.result.evidence.releaseCopies.filter(item => item.status === "already-removed").length, 1);
+  assert.equal(outcome.result.evidence.releaseCopies.filter(item => item.status === "already-removed").length, owned.length);
   assert.deepEqual(await close(), closed);
-  for (const item of [active, unique, borrowed, other]) assert.equal((await lstat(item.repository)).isDirectory(), true);
-  assert.deepEqual(await Promise.all([complete, active, unique, borrowed, other].map(item => readFile(item.journal))), journals);
+
+  const releaseLease = path.join(f.root, "data", "locks", "release-git-" + taskRepositoryKey(primary));
+  const closeForeign = () => f.lifecycle.complete({ taskId: foreign.id, operationId: "close-busy-release", completionMode: "close" });
+  await withInterprocessLocks([releaseLease], async () => {
+    await assert.rejects(closeForeign(), /timeout|timed out/u);
+    assert.equal(f.taskBoard.task(foreign.id).status, foreign.status);
+    assert.equal((await lstat(other.repository)).isDirectory(), true);
+  });
+  assert.equal((await closeForeign()).status, "done");
+  await assert.rejects(lstat(other.repository), { code: "ENOENT" });
+  assert.deepEqual(await Promise.all(captures.map(item => readFile(item.journal))), journals);
   assert.deepEqual(await readFile(path.join(primary, ".git", "index")), primaryIndex);
   assert.equal(await git(release, "rev-parse", "refs/heads/PreRelease"), sharedRef);
   assert.equal((await lstat(release)).isDirectory(), true);
-
-  const releaseLease = path.join(f.root, "data", "locks", "release-git-" + taskRepositoryKey(primary));
-  await withInterprocessLocks([releaseLease], async () => {
-    const blockedClose = await f.lifecycle.complete({ taskId: foreign.id, operationId: "close-busy-release", completionMode: "close" });
-    assert.equal(blockedClose.status, "done");
-    assert.equal((await lstat(other.repository)).isDirectory(), true);
-    assert.equal(f.taskBoard.lifecycleOutcome("close-busy-release").result.evidence.releaseCopies[0].status, "retained");
-  });
 });
 
 test("PreRelease migration refuses an absent or incomplete legacy candidate for the current Await set", async t => {

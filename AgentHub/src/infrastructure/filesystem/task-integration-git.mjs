@@ -708,30 +708,22 @@ export class TaskIntegrationGitService {
   }
 
   async planCloseReleaseCopies(task, { targets, lease }) {
-    const copies = [], retained = [];
+    const copies = [];
     for (const repository of targets.repositories) {
-      try {
-        const selected = await this.#withSharedCloseRepository(task, repository, lease, ({ layout, primaryRoot }) =>
-          planSharedReleaseCopiesForClose({ layout, task, repositoryRoot: primaryRoot }));
-        if (selected) copies.push(...selected);
-      } catch (error) {
-        retained.push({ repositoryRoot: repository, reason: error.message });
-      }
+      const selected = await this.#withSharedCloseRepository(task, repository, lease, ({ layout, primaryRoot, gitAt }) =>
+        planSharedReleaseCopiesForClose({ layout, task, repositoryRoot: primaryRoot, gitAt }));
+      if (selected) copies.push(...selected);
     }
-    return { copies, retained };
+    return { copies };
   }
 
   async removeCloseReleaseCopies(task, { targets, lease }) {
     const results = [...(targets.releaseCopies?.retained ?? [])].map(entry => ({ ...entry, status: "retained" }));
     for (const target of targets.releaseCopies?.copies ?? []) {
-      try {
-        const status = await this.#withSharedCloseRepository(task, target.repositoryRoot, lease, ({ layout, gitAt, retire }) =>
-          retire(ports => retireSharedReleaseCopyForClose({ layout, task, target, gitAt, ...ports })));
-        if (!status) throw Error("Shared release worktree is no longer active");
-        results.push({ captureId: target.captureId, status });
-      } catch (error) {
-        results.push({ captureId: target.captureId, status: "retained", reason: error.message });
-      }
+      const status = await this.#withSharedCloseRepository(task, target.repositoryRoot, lease, ({ layout, gitAt, retire }) =>
+        retire(ports => retireSharedReleaseCopyForClose({ layout, task, target, gitAt, ...ports })));
+      if (!status) throw Error("Shared release worktree is no longer active");
+      results.push({ captureId: target.captureId, status });
     }
     return results;
   }
