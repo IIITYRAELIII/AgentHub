@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,11 +13,13 @@ import { AsyncSqliteMutationQueue } from "../../../src/infrastructure/persistenc
 async function fixture(t, options = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-history-contention-"));
   const databaseFile = path.join(root, "journal.sqlite");
-  const store = new LocalTaskSyncStore({ filePath: path.join(root, "task-sync.json"), databaseFile, ...options });
+  const store = new LocalTaskSyncStore({
+    filePath: path.join(root, "task-sync.json"), databaseFile, writeHistoryInWorker: true, ...options,
+  });
   await store.load();
   const blocker = new DatabaseSync(databaseFile);
   t.after(async () => { blocker.close(); await store.close(); await rm(root, { recursive: true, force: true }); });
-  return { store, blocker };
+  return { store, blocker, root, databaseFile };
 }
 
 const task = { provider: "codex", threadId: "original-thread", projectRoot: "D:/project", title: "Task" };
@@ -140,4 +144,102 @@ test("queued history captures its original content before later live updates", a
   await pending;
   assert.equal(store.history(task).length, 1);
   assert.equal(store.history(task)[0].answer, "First");
+});
+
+test("history worker acknowledges one committed history and search view across the mutation queue", async (t) => {
+  const { store, blocker } = await fixture(t, { canonicalizeProjectRoot: root => root.replace("D:/project", "D:/canonical") });
+  await store.recordCatalog([task], 100);
+  const { projectRoot: _originalRoot, ...retainedTask } = task;
+  const history = [{ id: "original-turn", prompt: "fixture query", answer: "durable reply", completed: true }];
+  const revision = store.revision;
+  const timings = [];
+  blocker.exec("BEGIN IMMEDIATE");
+  let acknowledged = false;
+  const write = store.recordHistory({ ...retainedTask, processLocalHandle() {} }, history, null, 300, {
+    onTiming: (timing) => timings.push(timing),
+  }).then(() => { acknowledged = true; });
+  const searchStatus = store.markMessageSearchThread(task, { nowMs: 400 });
+  const catalog = store.recordCatalog([{ ...task, title: "Later title" }], 500);
+  await delay(35);
+  const references = [task];
+  assert.equal(acknowledged, false);
+  assert.equal(store.revision, revision);
+  assert.equal(store.historyPage(references).total, 0);
+  assert.equal(store.searchMessages({ references, query: "fixture" }).total, 0);
+  assert.equal(store.messageSearchStatus(references).completedThreads, 0);
+  blocker.exec("COMMIT");
+  await Promise.all([write, searchStatus, catalog, store.save()]);
+  assert.ok(store.revision > revision);
+  assert.equal(store.catalog()[0].projectRoot, "D:/canonical");
+  assert.equal(store.catalog()[0].title, "Later title");
+  assert.equal(store.historyTurn({ ...task, turnId: "original-turn" }).answer, "durable reply");
+  assert.equal(store.searchMessages({ references, query: "fixture" }).total, 1);
+  assert.equal(store.messageSearchStatus(references).completedThreads, 1);
+  assert.ok(timings[0].committedAt > 0);
+  assert.ok(timings[0].workerRoundTripMs >= timings[0].workerExecutionMs);
+});
+
+test("reopening after interruption on either side of the history commit safely replays the original", {
+  timeout: 15_000,
+}, async (t) => {
+  for (const committed of [false, true]) {
+    const { store, root, databaseFile, blocker } = await fixture(t);
+    await store.close();
+    const projected = [{ id: "original-turn", prompt: "original question", answer: "durable answer", completed: true }];
+    const script = path.join(root, "interrupt-history.mjs");
+    const moduleUrl = new URL("../../../src/infrastructure/persistence/task-sync-store.mjs", import.meta.url);
+    await writeFile(script, `
+      import { LocalTaskSyncStore } from ${JSON.stringify(moduleUrl.href)};
+      const store = new LocalTaskSyncStore({
+        filePath: ${JSON.stringify(path.join(root, "task-sync.json"))},
+        databaseFile: ${JSON.stringify(databaseFile)}, writeHistoryInWorker: true,
+      });
+      await store.load();
+      process.once("message", async () => {
+        void store.recordHistory(${JSON.stringify(task)}, ${JSON.stringify(projected)});
+        await new Promise(resolve => setImmediate(resolve));
+        process.send("posted");
+        // The worker can commit while the caller cannot observe the reply.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      });
+      process.send("ready");
+    `, "utf8");
+    const child = fork(script, [], { execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true });
+    const exited = once(child, "exit");
+    let locked = false;
+    try {
+      assert.equal((await once(child, "message"))[0], "ready");
+      if (!committed) {
+        blocker.exec("BEGIN IMMEDIATE");
+        locked = true;
+      }
+      const posted = once(child, "message");
+      child.send("write");
+      assert.equal((await posted)[0], "posted");
+      const read = blocker.prepare("SELECT COUNT(*) AS count FROM task_read_model_turns WHERE id = ?");
+      if (committed) {
+        const deadline = performance.now() + 5_000;
+        while (read.get("original-turn").count === 0 && performance.now() < deadline) await delay(10);
+      }
+      assert.equal(read.get("original-turn").count, Number(committed));
+    } finally {
+      child.kill("SIGKILL");
+      await exited;
+      if (locked) blocker.exec("ROLLBACK");
+    }
+
+    const reopened = new LocalTaskSyncStore({
+      filePath: path.join(root, "task-sync.json"), databaseFile, writeHistoryInWorker: true,
+    });
+    try {
+      await reopened.load();
+      await reopened.recordHistory(task, projected);
+      await reopened.recordHistory(task, projected);
+      assert.equal(reopened.historyPage([task]).total, 1);
+      assert.equal(reopened.history(task)[0].answer, "durable answer");
+      assert.equal(reopened.searchMessages({ references: [task], query: "durable" }).total, 1);
+    } finally {
+      await reopened.close();
+    }
+  }
 });
