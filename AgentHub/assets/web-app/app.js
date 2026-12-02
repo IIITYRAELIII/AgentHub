@@ -4206,7 +4206,7 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, { folderMember = fal
     "aria-label": folderMember ? name : null,
     title: "ПКМ — редактировать Workspace",
   }, [
-    streamEffectLayer(reusableWorkspaceCards.get(id)),
+    ...streamEffectLayers(reusableWorkspaceCards.get(id)),
     el("span", { class: "task-workspace-name", text: name }),
     el("span", {
       class: "task-workspace-time",
@@ -4298,6 +4298,13 @@ function streamEffectAttributes(tasks) {
 }
 
 let streamFrameId = 0;
+
+function streamEffectLayers(previousCard, options) {
+  const compositor = previousCard?.node.querySelector(":scope > .stream-run-compositor")
+    ?? el("span", { class: "stream-run-compositor", "aria-hidden": "true" },
+      el("span", { class: "stream-run-sprite" }));
+  return [streamEffectLayer(previousCard, options), compositor];
+}
 
 function streamEffectLayer(previousCard, { activityRail = false } = {}) {
   const existing = previousCard?.node.querySelector(STREAM_STATUS_LAYER_SELECTOR);
@@ -4501,7 +4508,7 @@ function renderActivityRail() {
         .filter(Boolean).join(". "),
       title,
     }, [
-      streamEffectLayer(reusableActivityCards.get(task.id), { activityRail: true }),
+      ...streamEffectLayers(reusableActivityCards.get(task.id), { activityRail: true }),
       renderStreamStatusCard(task, activityTitle, presentation),
     ]), cardAnswerIdentity([task]));
   };
@@ -4689,7 +4696,7 @@ function renderStreamTabs() {
       class: "stream-tab",
       draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
     }, [
-      streamEffectLayer(reusableStreamTabs.get(stream.id)),
+      ...streamEffectLayers(reusableStreamTabs.get(stream.id)),
       el("span", { class: "stream-tab-card" }, content()),
     ]), cardAnswerIdentity(task ? [task] : []));
     overflowItems.push(el("button", {
