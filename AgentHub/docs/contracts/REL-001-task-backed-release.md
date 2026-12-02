@@ -158,6 +158,19 @@ and an addressed continuation observes the remaining artifacts without
 repeating the deletion. Closure with unapproved leftovers requires a fresh
 explicit confirmation.
 
+## User-selected Task status (ADR-HUB-628)
+
+Dashboard status selection and explicit MCP manual status update the card even
+in a release-enabled Workspace. The Task revision, visible status and original
+lifecycle outcome are saved atomically. Manual changes preserve the underlying
+release status, release revision, selected results, Git references, turn bindings
+and prepared PreRelease. Moving a card manually to or from Await does not add
+or remove an accepted release result. A successful ordinary workflow transition
+replaces the manual selection and uses the existing release evidence and owners.
+
+Manual Done leaves the card open. Close remains a separate operation with its
+usual artifact, publication and cleanup checks.
+
 ## Verified manual delivery (ADR-HUB-466)
 
 Manual release verification checks the exact runtime, manifest, source and

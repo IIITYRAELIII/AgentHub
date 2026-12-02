@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
-import { launchBrowser, openFixture, snapshot } from './composer-production.fixture.mjs';
+import { launchBrowser, openFixture, snapshot, bridgeCalls } from './composer-production.fixture.mjs';
 
 async function choose(page, selector, value) {
   if (selector === '[data-task-board-scope-trigger]') {
@@ -15,6 +15,26 @@ async function choose(page, selector, value) {
   const menu = await button.getAttribute('aria-controls');
   await page.locator(`#${menu} [data-value="${value}"]`).click();
 }
+
+test("choosing Done on an open Dashboard card sends the explicit manual mode", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const data = snapshot();
+    data.boardTasks = [tasks[1]];
+    const diagnostics = await openFixture(page, { fixtureSnapshot: data });
+    await page.locator('[data-view-button="dashboard"]').click();
+    await page.locator('[data-task-board] [data-board-task-id="card-1"]').click();
+    await choose(page, '[data-task-card-status]', 'done');
+    await page.waitForFunction(() => window.__agentHubFixture.log.some(entry => entry.action === "board-task-status"));
+    const calls = await bridgeCalls(page, "board-task-status");
+    assert.equal(calls.length, 1);
+    const { id, status, statusMode, responseView } = calls[0].params;
+    assert.deepEqual({ id, status, statusMode, responseView },
+      { id: "card-1", status: "done", statusMode: "manual", responseView: "task-board" });
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
 
 const tasks = Array.from({ length: 35 }, (_, i) => ({
   id: `card-${i}`, taskNumber: `HUB-${i + 1}`, title: `Задача ${i + 1}`,

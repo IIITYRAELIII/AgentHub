@@ -421,6 +421,14 @@ export class TaskBoardService {
     return this.store.failLifecycleTransition(operationId, error);
   }
 
+  commitManualWorkflowStatus(payload) {
+    return this.#resolved(this.store.commitManualWorkflowStatus(payload), ({ task, replayed }) => {
+      if (replayed) return task;
+      const event = this.#event("task.workflow-status.updated", task, { workflowStatus: task.workflowStatus });
+      return event && typeof event.then === "function" ? event.then(() => task) : task;
+    });
+  }
+
   commitWorkflowTransition(payload = {}) {
     requiredMethod(this.store, "commitWorkflowTransition");
     return this.#resolved(this.store.commitWorkflowTransition(payload), (task) => {

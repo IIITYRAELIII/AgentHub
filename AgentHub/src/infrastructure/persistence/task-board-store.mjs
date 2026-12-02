@@ -493,6 +493,9 @@ function configure(database) {
       RELEASE task_release_revision_migration;
     `);
   }
+  if (!taskColumns.some((column) => column.name === "manual_workflow_status")) {
+    database.exec("ALTER TABLE hub_board_tasks ADD COLUMN manual_workflow_status TEXT");
+  }
   let bindingColumns = database.prepare("PRAGMA table_info(hub_task_turn_bindings)").all();
   if (!bindingColumns.some((column) => column.name === "requested_workflow_status")) {
     database.exec("ALTER TABLE hub_task_turn_bindings ADD COLUMN requested_workflow_status TEXT");
@@ -858,7 +861,7 @@ function sourceTaskRow(database, { source, chatId, userId, messageId }) {
 }
 
 const COMPACT_TASK_COLUMNS = `
-  id, task_number, title, category, bucket, status, workflow_status, blocked_by_json,
+  id, task_number, title, category, bucket, status, workflow_status, manual_workflow_status, blocked_by_json,
   workspace_id, stream_id, source, source_key, source_json, placement_source,
   triage_status, triage_confidence, triage_reason, triage_error, created_at_ms,
   updated_at_ms, started_at_ms, completed_at_ms, row_revision, release_revision,
@@ -872,9 +875,11 @@ function taskFromRow(row) {
   const presentation = String(row.title ?? "").trim()
     ? { title: row.title, description: row.description ?? "" }
     : taskPresentation(row.corrected_text ?? row.raw_text);
-  const workflowStatus = TASK_WORKFLOW_STATUSES.includes(row.workflow_status)
+  const releaseWorkflowStatus = TASK_WORKFLOW_STATUSES.includes(row.workflow_status)
     ? row.workflow_status
     : (row.status === "done" ? "done" : (["starting", "started"].includes(row.status) ? "in_progress" : "new"));
+  const manualStatus = row.manual_workflow_status;
+  const workflowStatus = manualStatus ?? releaseWorkflowStatus;
   return {
     id: row.id,
     taskNumber: row.task_number ?? "",
@@ -886,6 +891,10 @@ function taskFromRow(row) {
     bucket: row.bucket,
     status: row.status,
     workflowStatus,
+    ...(manualStatus ? { releaseWorkflowStatus,
+      ...(releaseWorkflowStatus === "blocked" && row.blocked_by_json
+        ? { releaseBlockedBy: parseJson(row.blocked_by_json) } : {}),
+    } : {}),
     ...(workflowStatus === "blocked" && row.blocked_by_json ? { blockedBy: parseJson(row.blocked_by_json) } : {}),
     workspaceId: row.workspace_id ?? null,
     streamId: row.stream_id ?? null,
@@ -910,6 +919,18 @@ function taskFromRow(row) {
     startEffectOwnerId: row.start_effect_owner_id ?? null,
     boardOrder: Number(row.board_order) || 0,
   };
+}
+
+function assertNoActiveLifecycleTransition(database, taskId) {
+  const active = database.prepare(`
+    SELECT operation_id FROM hub_task_lifecycle_transitions
+    WHERE phase IN ('pending_git', 'cleanup') AND (
+      task_id = ? OR json_extract(evidence_json, '$.squashTransfer.source.taskId') = ?
+      OR json_extract(json_extract(evidence_json, '$.selectedComposition.absorptionInput.text'), '$.sourceTaskId') = ?
+      OR json_extract(json_extract(evidence_json, '$.nativeAbsorptionInput.text'), '$.sourceTaskId') = ?
+    )
+  `).get(taskId, taskId, taskId, taskId);
+  if (active) throw new Error(`Task lifecycle transition is already active: ${active.operation_id}`);
 }
 
 export class TaskBoardStore {
@@ -2596,6 +2617,72 @@ export class TaskBoardStore {
     });
   }
 
+  commitManualWorkflowStatus({ taskId, operationId, status, expectedRevision = null,
+    expectedWorkflowStatus = null, argumentsHash } = {}) {
+    const target = normalizedTaskWorkflowStatus(status);
+    if (!String(operationId ?? "").trim() || !/^[a-f0-9]{64}$/u.test(argumentsHash ?? "")) {
+      throw new TaskLifecycleBeginRejectedError("Manual status requires an exact operation identity");
+    }
+    return this.#withDatabase(database => {
+      try { database.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if ([5, 6].includes(Number(error.errcode) & 0xff)) {
+          throw new TaskLifecycleBeginRejectedError("SQLite was busy before the Task workflow started", {
+            cause: new TaskLifecycleBeginContentionError(error),
+          });
+        }
+        throw error;
+      }
+      try {
+        const previous = database.prepare(
+          "SELECT task_id, kind, result_json FROM hub_task_lifecycle_outcomes WHERE operation_id = ?",
+        ).get(operationId);
+        if (previous) {
+          const saved = JSON.parse(previous.result_json);
+          if (previous.task_id !== taskId || previous.kind !== "workflow" || saved.evidence?.outcome !== "manual_status"
+              || saved.evidence.argumentsHash !== argumentsHash || saved.task?.workflowStatus !== target) {
+            throw new TaskLifecycleBeginRejectedError("Task workflow operation identity differs");
+          }
+          database.exec("COMMIT");
+          return { task: saved.task, replayed: true };
+        }
+        assertNoPendingTaskInterruption(database, taskId);
+        const row = this.#taskRow(database, taskId);
+        const priorTask = this.#taskWithRelease(database, row);
+        try {
+          if (row.status === "done") throw new Error("Closed Tasks are an archive");
+          if (expectedRevision != null && priorTask.revision !== expectedRevision) throw new Error("Task revision changed");
+          if (expectedWorkflowStatus != null && priorTask.workflowStatus !== expectedWorkflowStatus) {
+            throw new Error("Task workflow status changed");
+          }
+          assertNoActiveLifecycleTransition(database, taskId);
+          if (database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE operation_id = ?").get(operationId)) {
+            throw new Error("Task workflow operation identity differs");
+          }
+        } catch (error) {
+          throw new TaskLifecycleBeginRejectedError(error.message);
+        }
+        const now = this.now();
+        database.prepare(`
+          UPDATE hub_board_tasks SET manual_workflow_status = ?, updated_at_ms = ?, row_revision = row_revision + 1
+          WHERE id = ?
+        `).run(target, now, taskId);
+        const task = this.#taskWithRelease(database, this.#taskRow(database, taskId));
+        database.prepare(`
+          INSERT INTO hub_task_lifecycle_outcomes (operation_id, task_id, kind, result_json, completed_at_ms)
+          VALUES (?, ?, 'workflow', ?, ?)
+        `).run(operationId, taskId, JSON.stringify({
+          task, priorTask, evidence: { outcome: "manual_status", argumentsHash },
+        }), now);
+        database.exec("COMMIT");
+        return { task, replayed: false };
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
   setWorkflowStatus(id, status) {
     const workflowStatus = normalizedTaskWorkflowStatus(status);
     const timestamp = this.now();
@@ -2613,7 +2700,7 @@ export class TaskBoardStore {
       }
       database.prepare(`
         UPDATE hub_board_tasks
-        SET status = ?, workflow_status = ?, completed_at_ms = NULL, updated_at_ms = ?
+        SET status = ?, workflow_status = ?, manual_workflow_status = NULL, completed_at_ms = NULL, updated_at_ms = ?
         WHERE id = ?
       `).run(lifecycleStatus, workflowStatus, timestamp, taskId);
       return this.#taskWithRelease(
@@ -2822,7 +2909,7 @@ export class TaskBoardStore {
         }
         database.prepare(`
           UPDATE hub_board_tasks
-          SET status = ?, workflow_status = ?, completed_at_ms = NULL, updated_at_ms = ?,
+          SET status = ?, workflow_status = ?, manual_workflow_status = NULL, completed_at_ms = NULL, updated_at_ms = ?,
             row_revision = row_revision + 1
           WHERE id = ?
         `).run(lifecycleStatus, workflowStatus, timestamp, taskId);
@@ -3209,15 +3296,7 @@ export class TaskBoardStore {
             throw new Error("Task squash transfer source, survivor or Integrate results changed");
           }
         }
-        const active = database.prepare(`
-          SELECT operation_id FROM hub_task_lifecycle_transitions
-          WHERE phase IN ('pending_git', 'cleanup') AND (
-            task_id = ? OR json_extract(evidence_json, '$.squashTransfer.source.taskId') = ?
-            OR json_extract(json_extract(evidence_json, '$.selectedComposition.absorptionInput.text'), '$.sourceTaskId') = ?
-            OR json_extract(json_extract(evidence_json, '$.nativeAbsorptionInput.text'), '$.sourceTaskId') = ?
-          )
-        `).get(taskId, taskId, taskId, taskId);
-        if (active) throw new Error(`Task lifecycle transition is already active: ${active.operation_id}`);
+        assertNoActiveLifecycleTransition(database, taskId);
         if (squashTransfer) {
           const sourceActive = database.prepare(`
             SELECT operation_id FROM hub_task_lifecycle_transitions
@@ -3733,7 +3812,7 @@ export class TaskBoardStore {
           : current.status;
         const changed = database.prepare(`
           UPDATE hub_board_tasks
-          SET status = ?, workflow_status = ?, completed_at_ms = NULL, updated_at_ms = ?, blocked_by_json = ?,
+          SET status = ?, workflow_status = ?, manual_workflow_status = NULL, completed_at_ms = NULL, updated_at_ms = ?, blocked_by_json = ?,
             row_revision = row_revision + 1
           WHERE id = ? AND row_revision = ?
         `).run(
@@ -3825,12 +3904,12 @@ export class TaskBoardStore {
         });
         const now = this.now();
         const survivorChanged = database.prepare(`
-          UPDATE hub_board_tasks SET workflow_status = 'testing', row_revision = row_revision + 1,
+          UPDATE hub_board_tasks SET workflow_status = 'testing', manual_workflow_status = NULL, row_revision = row_revision + 1,
             release_revision = release_revision + 1, updated_at_ms = ?
           WHERE id = ? AND row_revision = ? AND workflow_status = ?
         `).run(now, survivor.id, proof.survivor.revision, pendingCutover ? "in_progress" : "testing");
         const sourceChanged = database.prepare(`
-          UPDATE hub_board_tasks SET workflow_status = 'in_progress', completed_at_ms = NULL,
+          UPDATE hub_board_tasks SET workflow_status = 'in_progress', manual_workflow_status = NULL, completed_at_ms = NULL,
             row_revision = row_revision + 1, release_revision = release_revision + 1, updated_at_ms = ?
           WHERE id = ? AND row_revision = ? AND workflow_status = 'testing'
         `).run(now, source.id, proof.source.revision);
@@ -3903,15 +3982,17 @@ export class TaskBoardStore {
             tree: reference.resultCommit,
           });
         }
+        const priorBlockedBy = prior.releaseBlockedBy ?? prior.blockedBy;
         const restored = database.prepare(`
-          UPDATE hub_board_tasks SET status = ?, workflow_status = ?, completed_at_ms = ?, blocked_by_json = ?,
+          UPDATE hub_board_tasks SET status = ?, workflow_status = ?, manual_workflow_status = ?, completed_at_ms = ?, blocked_by_json = ?,
             updated_at_ms = ?, row_revision = row_revision + 1
           WHERE id = ? AND row_revision = ? AND workflow_status = ?
         `).run(
           prior.status,
-          prior.workflowStatus,
+          prior.releaseWorkflowStatus ?? prior.workflowStatus,
+          prior.releaseWorkflowStatus == null ? null : prior.workflowStatus,
           prior.completedAt ? Date.parse(prior.completedAt) : null,
-          prior.blockedBy ? JSON.stringify(prior.blockedBy) : null,
+          priorBlockedBy ? JSON.stringify(priorBlockedBy) : null,
           this.now(), outcome.task_id, committed.revision, committed.workflowStatus,
         );
         if (!Number(restored.changes)) throw new Error("Task workflow rollback CAS failed");
@@ -4236,7 +4317,11 @@ export class TaskBoardStore {
   }
 
   releaseTasks(workspaceId) {
-    return this.list({ includeDone: true }).filter((task) => task.workspaceId === String(workspaceId));
+    return this.list({ includeDone: true }).filter((task) => task.workspaceId === String(workspaceId))
+      .map(({ releaseWorkflowStatus, releaseBlockedBy, ...task }) => ({
+        ...task, workflowStatus: releaseWorkflowStatus ?? task.workflowStatus,
+        ...(releaseBlockedBy ? { blockedBy: releaseBlockedBy } : {}),
+      }));
   }
 
   acceptedReleaseResults(workspaceId, projectRoot) {
@@ -4280,7 +4365,7 @@ export class TaskBoardStore {
             bucket, workspace_id, board_order, created_at_ms, id
         `).all(String(workspaceId), acceptingTaskId, acceptingTaskId);
         const tasks = rows.map((row) => ({
-          ...taskFromRow(row),
+          ...taskFromRow({ ...row, manual_workflow_status: null }),
           ...this.#releaseIdentityDetails(database, row.id),
         }));
         database.exec("COMMIT");

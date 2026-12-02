@@ -94,14 +94,22 @@ for (const durableFailure of [true, false]) test(`history refusal becomes termin
   assert.equal(f.taskBoard.lifecycleTransition("history-refusal").phase, durableFailure ? "failed" : "pending_git");
 });
 
-test("Test prepares the Task once before snapshot and merge", async (t) => {
+test("Test after manual Done prepares the Task once before snapshot and merge", async (t) => {
   const f = await fixture(t);
   const a = await f.create("One preparation");
   let calls = 0;
   const prepare = f.taskGitWorkspaces.prepareOwned.bind(f.taskGitWorkspaces);
   f.taskGitWorkspaces.prepareOwned = async (...args) => { calls += 1; return prepare(...args); };
   await writeFile(path.join(a.root, "result.txt"), "result\n");
+  const manual = await f.lifecycle.updateManualWorkflowStatus({
+    taskId: a.task.id, status: "done", operationId: "manual-done-before-test",
+    argumentsHash: createHash("sha256").update("manual-done-before-test").digest("hex"),
+  });
+  assert.equal(manual.workflowStatus, "done");
+  assert.equal(manual.releaseWorkflowStatus, "new");
+  assert.equal(calls, 0);
   await f.status(a.task.id, "testing", "single-preparation");
+  assert.equal(f.taskBoard.task(a.task.id).releaseWorkflowStatus, undefined);
   assert.equal(calls, 1);
   assert.equal(f.taskBoard.task(a.task.id).workflowStatus, "testing");
   const timing = f.timings.filter(event => event.operationId === "single-preparation");
