@@ -1227,3 +1227,162 @@ test("Desktop deferred queue restores the exact order when durable reorder fails
   assert.equal(first.queueOrder, 0);
   assert.equal(second.queueOrder, 1);
 });
+
+test("addressed composer reservation and cancellation survive stale snapshots and reopen", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub626-addressed-"));
+  let store = new RuntimeStateStore({ dataDir: directory, messageCommandOptions: { terminalHotLimit: 0 } });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const files = [path.join(directory, "fixture.txt")];
+  await writeFile(files[0], "attachment");
+  const item = { id: "original-item", clientUserMessageId: "original-message", input: "queued draft",
+    provider: "codex", threadId: "thread", streamId: "stream", projectRoot: directory, persistentFiles: true,
+    temporaryFiles: files };
+  const sibling = { ...item, id: "other-item", clientUserMessageId: "other-message", temporaryFiles: [] };
+  const receipts = new MessageReceiptRegistry();
+  for (const candidate of [item, sibling]) {
+    receipts.reserve(candidate, candidate.id, { id: candidate.id, accepted: true, deferred: true, queued: true });
+    await store.saveDeferredIntake({ item: candidate, destination: "queued", receipt: receipts.get(candidate) });
+  }
+  const queuedInputs = new Map([[item.id, item], [sibling.id, sibling]]);
+  const transfers = new DeferredComposerTransferRegistry();
+  let cleanupCalls = 0;
+  const configure = registry => registry.configure({
+    persist: () => assert.fail("a ledger-owned grant must not save the runtime snapshot"),
+    persistGrant: (...args) => store.updateComposerGrant(...args),
+    cleanup: async (owner) => {
+      assert.deepEqual(owner.temporaryFiles, files);
+      assert.equal(await readFile(files[0], "utf8"), "attachment");
+      await rm(files[0]);
+      cleanupCalls++;
+    },
+  });
+  configure(transfers);
+  const serviceFor = registry => createService(item, {
+    pendingInputs: new Map(), queuedInputs, composerTransfers: registry,
+    writeComposerReservation: (...args) => store.writeComposerReservation(...args),
+    persistCancellation: (...args) => store.cancelDeferredInput(...args),
+    saveState: () => assert.fail("composer edit must not save the runtime snapshot"),
+    describeAttachments: names => names.map(name => ({ name: path.basename(name) })),
+    startDeferred: () => assert.fail("the edit must not dispatch the original"),
+  });
+  const service = serviceFor(transfers);
+  const identity = { id: item.id, clientUserMessageId: item.clientUserMessageId };
+  const staleBeforePrepare = structuredClone(item);
+  await assert.rejects(service.handle({ ...identity, clientUserMessageId: sibling.clientUserMessageId,
+    action: "composer-prepare" }), /Идентификатор/u);
+  const prepare = { ...identity, action: "composer-prepare" };
+  const prepared = await service.handle(prepare);
+  assert.equal((await service.handle(prepare)).token, prepared.token);
+  assert.equal(prepared.draft.text, item.input);
+  assert.deepEqual(prepared.draft.attachments, [{ name: "fixture.txt" }]);
+  assert.equal(store.messageCommand(item.clientUserMessageId).item.composerTransfer.token, prepared.token);
+
+  await store.save({ queuedInputs: [staleBeforePrepare] });
+  assert.equal(store.messageCommand(item.clientUserMessageId).item.composerTransfer.token, prepared.token);
+  assert.throws(() => store.reserveDeferredDispatch({ ...staleBeforePrepare,
+    dispatchingAt: new Date().toISOString() }, receipts.get(item)), { code: "ERR_DEFERRED_DISPATCH_CONFLICT" });
+  assert.throws(() => store.cancelDeferredInput(staleBeforePrepare), { code: "ERR_DEFERRED_CANCEL_UNCONFIRMED" });
+  const staleAfterPrepare = structuredClone(item);
+
+  const commit = { ...identity, action: "composer-commit", token: prepared.token };
+  const database = new DatabaseSync(messageCommandLedgerPath(directory));
+  try {
+    database.exec(`
+      CREATE TRIGGER reject_composer_grant BEFORE INSERT ON message_command_composer_grants
+      BEGIN SELECT RAISE(ABORT, 'fixture rejected grant'); END
+    `);
+    await assert.rejects(service.handle(commit), /fixture rejected grant/u);
+    assert.equal(store.messageCommand(item.clientUserMessageId).state, "queued");
+    assert.equal(transfers.resolve(commit, item, { clientUserMessageId: "replacement" }), null);
+    assert.equal(queuedInputs.get(item.id), item);
+    assert.equal(cleanupCalls, 0);
+    database.exec("DROP TRIGGER reject_composer_grant");
+  } finally {
+    database.close();
+  }
+
+  assert.equal((await service.handle(commit)).committed, true);
+  assert.equal(queuedInputs.has(item.id), false);
+  assert.equal(queuedInputs.get(sibling.id), sibling);
+  const revision = store.messageCommand(item.clientUserMessageId).revision;
+  assert.equal((await service.handle(commit)).committed, true);
+  assert.equal(store.messageCommand(item.clientUserMessageId).revision, revision);
+  assert.equal(transfers.snapshot().length, 0);
+  await store.save({ queuedInputs: [staleAfterPrepare, sibling] });
+
+  await store.close();
+  store = new RuntimeStateStore({ dataDir: directory, messageCommandOptions: { terminalHotLimit: 0 } });
+  let state = (await store.load()).value;
+  assert.deepEqual(state.queuedInputs.map(value => value.id), [sibling.id]);
+  assert.equal(state.deferredComposerTransfers.length, 1);
+  assert.deepEqual(state.deferredComposerTransfers[0].item.temporaryFiles, files);
+  const restored = new DeferredComposerTransferRegistry();
+  configure(restored);
+  await restored.restore(state.deferredComposerTransfers);
+  assert.equal((await serviceFor(restored).handle(commit)).committed, true);
+  const replacement = { clientUserMessageId: "replacement" };
+  assert.ok(await restored.claim(commit, item, replacement));
+  assert.equal(await restored.claim(commit, item, { clientUserMessageId: "foreign" }), null);
+  assert.equal(await restored.consume(commit, replacement), true);
+  assert.equal(await restored.consume(commit, replacement), true);
+  await store.close();
+  store = new RuntimeStateStore({ dataDir: directory });
+  state = (await store.load()).value;
+  assert.equal(state.deferredComposerTransfers[0].claimedBy, replacement.clientUserMessageId);
+  assert.equal(state.deferredComposerTransfers[0].cleanupCompleted, true);
+  assert.equal(cleanupCalls, 1);
+});
+
+test("reopen releases only interrupted addressed reservations and restores manual pause", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub626-reservation-reopen-"));
+  let store = new RuntimeStateStore({ dataDir: directory });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const receipts = new MessageReceiptRegistry();
+  const inputs = new Map();
+  for (const [id, paused] of [["normal", false], ["manual", true], ["release", false], ["dispatch", false]]) {
+    const item = { id, clientUserMessageId: `msg-${id}`, input: "queued draft",
+      provider: "codex", threadId: "thread", streamId: "stream", projectRoot: directory,
+      ...(paused ? { paused: true, manualPaused: true } : {}) };
+    receipts.reserve(item, id, { id, accepted: true, deferred: true, queued: true });
+    await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+    inputs.set(id, item);
+  }
+  let token = 0;
+  const service = createService(inputs.get("normal"), {
+    pendingInputs: new Map(), queuedInputs: inputs, createComposerTransferId: () => `grant-${++token}`,
+    writeComposerReservation: (...args) => store.writeComposerReservation(...args),
+    persistCancellation: (...args) => store.cancelDeferredInput(...args),
+    saveState: () => assert.fail("composer reservation must not save the runtime snapshot"),
+  });
+  const dispatch = inputs.get("dispatch");
+  assert.equal(store.reserveDeferredDispatch({ ...dispatch, dispatchingAt: new Date().toISOString() },
+    receipts.get(dispatch)), true);
+  await assert.rejects(service.handle({ id: dispatch.id, clientUserMessageId: dispatch.clientUserMessageId,
+    action: "composer-prepare" }), { code: "ERR_DEFERRED_CANCEL_UNCONFIRMED" });
+  for (const id of ["normal", "manual", "release"]) {
+    const item = inputs.get(id);
+    const identity = { id, clientUserMessageId: item.clientUserMessageId };
+    const grant = await service.handle({ ...identity, action: "composer-prepare" });
+    if (id !== "release") continue;
+    const stale = structuredClone(item);
+    assert.equal((await service.handle({ ...identity, action: "composer-release", token: grant.token })).released, true);
+    await store.save({ queuedInputs: [stale] });
+    assert.equal(store.messageCommand(item.clientUserMessageId).item.composerTransfer, undefined);
+  }
+  await store.close();
+  store = new RuntimeStateStore({ dataDir: directory });
+  const reopened = (await store.load()).value;
+  const byId = new Map(reopened.queuedInputs.map(item => [item.id, item]));
+  assert.equal(byId.get("normal").paused, undefined);
+  assert.equal(byId.get("manual").paused, true);
+  assert.equal(byId.get("manual").manualPaused, true);
+  assert.equal(byId.get("release").paused, undefined);
+  assert.equal([...byId.values()].some(item => item.composerTransfer), false);
+  assert.equal(byId.get("dispatch").dispatchingAt != null, true);
+});

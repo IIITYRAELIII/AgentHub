@@ -85,6 +85,11 @@ export async function createRuntimeStateRestorationComposition({
   snapshotContext,
 }) {
   const removeRuntimeFile = (file) => unlink(file).catch(() => {});
+  if (typeof runtimeStateStore.updateComposerGrant === "function") {
+    restoreContext.composerTransfers?.configure?.({
+      persistGrant: (...args) => runtimeStateStore.updateComposerGrant(...args),
+    });
+  }
   const deferredInputTtlMs = config.deferredInputTtlHours * 60 * 60 * 1000;
   const lifecycleStore = new ProviderRunTerminalStore({ dataDir: config.dataDir });
   const runtimeStateCoordinator = new HubRuntimeStateCoordinator({

@@ -68,7 +68,7 @@ function recoverableStreamMessage(item) {
 }
 
 function intentionallyPaused(item) {
-  return item?.manualPaused === true || (item?.paused === true && ![
+  return Boolean(item?.composerTransfer?.token) || item?.manualPaused === true || (item?.paused === true && ![
     "provider-thread-active", "provider-temporarily-unavailable",
   ].includes(String(item?.waitReason ?? "")));
 }
@@ -287,7 +287,7 @@ export class DeferredInputController {
     let queuedItem = this.queuedInputs.get(id);
     const pendingItem = this.pendingInputs.get(id);
     const item = queuedItem ?? (autoReleasablePendingConflict(pendingItem) || streamMessage(pendingItem) ? pendingItem : null);
-    if (!item || this.processing.has(id)) return;
+    if (!item || item.composerTransfer?.token || this.processing.has(id)) return;
     this.processing.add(id);
     try {
       if (queuedItem && item.conflictKind === "message-intake" && item.streamId
@@ -987,8 +987,8 @@ export class DeferredInputController {
       if (streamMessagesOnly && !streamMessage(candidate)) continue;
       if (this.pendingInputs.has(candidate.id) && candidate.laneReleased === true) continue;
       if (this.taskKey(candidate) !== key) continue;
-      if (runnableOnly && this.queuedInputs.has(candidate.id)
-        && intentionallyPaused(candidate) && !candidate.dispatchingAt) continue;
+      if (runnableOnly && (candidate.composerTransfer?.token
+        || (this.queuedInputs.has(candidate.id) && intentionallyPaused(candidate) && !candidate.dispatchingAt))) continue;
       const order = Number(candidate.queueOrder);
       const parsed = Date.parse(String(candidate.createdAt ?? ""));
       const candidateAt = Number.isFinite(order)

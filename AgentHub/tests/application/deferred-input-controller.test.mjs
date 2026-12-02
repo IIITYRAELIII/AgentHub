@@ -75,6 +75,25 @@ test("retryable deferred launch errors are limited to transport failures", () =>
   assert.equal(deferredLaunchWaitReason(restart), "runtime-restart");
 });
 
+test("a reserved draft does not own the runnable lane or recheck provider occupancy", async () => {
+  const started = [];
+  const state = fixture({ start: async item => started.push(item.id) });
+  const paused = { id: "paused", taskTitle: "Task", queueOrder: 1, paused: true,
+    waitReason: "provider-thread-active", composerTransfer: { token: "draft" } };
+  const pending = { id: "pending", taskTitle: "Task", queueOrder: 0,
+    conflictKind: "task-running", composerTransfer: { token: "other-draft" } };
+  state.pendingInputs.set(pending.id, pending);
+  state.queuedInputs.set(paused.id, paused);
+  state.queuedInputs.set("next", { id: "next", taskTitle: "Task", queueOrder: 2 });
+  await state.controller.process(pending.id);
+  await state.controller.process(paused.id);
+  await state.controller.process("next");
+  assert.deepEqual(started, ["next"]);
+  assert.equal(state.pendingInputs.get(pending.id), pending);
+  assert.equal(state.queuedInputs.get(paused.id), paused);
+  assert.equal(paused.waitReason, "provider-thread-active");
+});
+
 test("DeferredInputController starts a free queued item exactly once", async () => {
   const started = [];
   const state = fixture({ start: async (item) => started.push(item.id) });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +13,9 @@ import { TaskSelectionStore } from "../../src/application/task-selection-store.m
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { DeferredComposerTransferRegistry } from "../../src/application/deferred-composer-transfer-registry.mjs";
+import { createRuntimeStateRestorationComposition } from "../../src/composition/runtime-state-restoration-composition.mjs";
+import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
 
 function restorationFixture() {
   const selectionStore = new TaskSelectionStore({
@@ -54,6 +57,87 @@ function restorationFixture() {
   };
   return { context, restored };
 }
+
+test("cold boot retires expired and accepted composer grants before Desktop wiring", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub626-cold-"));
+  const now = Date.now();
+  let store = new RuntimeStateStore({ dataDir });
+  t.after(async () => {
+    await store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const receipts = new MessageReceiptRegistry();
+  for (const [id, createdAt, accepted] of [
+    ["expired", now - 60_000, false],
+    ["accepted", now, true],
+  ]) {
+    const item = { id, clientUserMessageId: `original-${id}`, projectRoot: dataDir,
+      provider: "codex", threadId: "thread", streamId: "stream", input: "synthetic draft",
+      temporaryFiles: [path.join(dataDir, `${id}.txt`)], persistentFiles: true };
+    const composerTransfer = { token: `token-${id}`, paused: false, ledgerOwned: true };
+    await writeFile(item.temporaryFiles[0], "attachment");
+    receipts.reserve(item, id, { id, accepted: true, queued: true, deferred: true });
+    await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+    assert.equal(store.writeComposerReservation(item, null, composerTransfer), true);
+    item.composerTransfer = composerTransfer;
+    const registry = new DeferredComposerTransferRegistry({ now: () => createdAt, ttlMs: 30_000 });
+    await registry.remember(item, composerTransfer.token, null, { ledgerOwned: true });
+    const grant = registry.pendingLedgerGrant({ id, token: composerTransfer.token });
+    assert.equal((await store.cancelDeferredInput(item, { composerToken: grant.token, composerGrant: grant })).owned, true);
+    if (accepted) store.updateComposerGrant({ ...grant, claimedBy: "resend", effectAccepted: true });
+  }
+  for (let reopen = 0; reopen < 2; reopen++) {
+    await store.close();
+    store = new RuntimeStateStore({ dataDir });
+    const { context } = restorationFixture();
+    const registry = new DeferredComposerTransferRegistry({ limit: 1, now: () => now });
+    const restored = await createRuntimeStateRestorationComposition({
+      config: { dataDir, deferredInputTtlHours: 24 },
+      projects: [], maximumDeferredInputs: 10, canonicalizeProjectRoots: value => value,
+      runtimeStateStore: store, restoreContext: { ...context, composerTransfers: registry },
+    });
+    assert.equal(restored.stateLoadFailed, false);
+    await assert.rejects(stat(path.join(dataDir, "expired.txt")), { code: "ENOENT" });
+    await assert.rejects(stat(path.join(dataDir, "accepted.txt")), { code: "ENOENT" });
+    const remaining = store.read().deferredComposerTransfers;
+    assert.deepEqual(remaining.map(grant => grant.id), ["accepted"]);
+    assert.equal(remaining[0].cleanupCompleted, true);
+    assert.equal(remaining[0].claimedBy, "resend");
+  }
+});
+
+test("old snapshot drafts migrate once and stale snapshots do not revive retired grants", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub626-import-"));
+  let store = new RuntimeStateStore({ dataDir });
+  t.after(async () => {
+    await store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const item = { id: "original", clientUserMessageId: "original-message", projectRoot: dataDir,
+    provider: "codex", threadId: "thread", streamId: "stream", input: "synthetic draft",
+    temporaryFiles: [], composerTransfer: { paused: false, token: "original-token" } };
+  const receipts = new MessageReceiptRegistry();
+  receipts.reserve(item, "original", { id: item.id, accepted: true, deferred: true, queued: true });
+  await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+  await store.cancelDeferredInput(item, { composerToken: item.composerTransfer.token });
+  const legacy = { token: item.composerTransfer.token, id: item.id, item,
+    identity: item, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    claimedBy: "same-resend", effectAccepted: true, cleanupCompleted: false };
+  await store.save({ deferredComposerTransfers: [legacy] });
+  const [migrated] = (await store.load()).value.deferredComposerTransfers;
+  assert.equal(migrated.storage, "ledger");
+  assert.equal(migrated.claimedBy, "same-resend");
+  assert.equal(migrated.effectAccepted, true);
+  assert.equal(migrated.item.input, item.input);
+  assert.equal(migrated.item.composerTransfer.ledgerOwned, true);
+  store.updateComposerGrant(migrated, { remove: true });
+  await store.close();
+  store = new RuntimeStateStore({ dataDir });
+  assert.deepEqual((await store.load()).value.deferredComposerTransfers, []);
+  assert.equal(store.messageCommand(item.clientUserMessageId).state, "cancelled");
+  await store.save({ deferredComposerTransfers: [] });
+  assert.deepEqual((await store.load()).value.deferredComposerTransfers, []);
+});
 
 test("runtime state restoration applies one canonical snapshot to all owners", async () => {
   const { context, restored } = restorationFixture();

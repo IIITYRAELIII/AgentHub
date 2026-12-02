@@ -332,7 +332,7 @@ export class RuntimeStateStore {
     this.#messageCommands.migrateLegacy(legacyCurrent);
     await this.#snapshotWrites.run(() => this.#messageCommands.recoverComposerCancellations(legacyCurrent),
       { timeoutMs: 5_000 });
-    const current = this.#messageCommands.overlay(legacyCurrent);
+    const current = this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(legacyCurrent));
     if (current) {
       await archiveLegacyFiles(
         this.#dataDir,
@@ -358,7 +358,7 @@ export class RuntimeStateStore {
       "state",
     );
     return {
-      value: this.#messageCommands.overlay(legacy.value),
+      value: this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(legacy.value)),
       source: legacy.source,
       recovered: legacy.recovered,
       migrated: true,
@@ -366,7 +366,7 @@ export class RuntimeStateStore {
   }
 
   read() {
-    return this.#messageCommands.overlay(readMergedRuntimeState(this.#database));
+    return this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(readMergedRuntimeState(this.#database)));
   }
 
   save(value, timing = null) {
@@ -472,6 +472,14 @@ export class RuntimeStateStore {
 
   deferredInputForCancellation(identity) {
     return this.#messageCommands.deferredInputForCancellation(identity);
+  }
+
+  writeComposerReservation(item, expectedToken, next) {
+    return this.#messageCommands.writeComposerReservation(item, expectedToken, next);
+  }
+
+  updateComposerGrant(grant, options) {
+    return this.#messageCommands.updateComposerGrant(grant, options);
   }
 
   cancelDeferredInput(item, options) {
