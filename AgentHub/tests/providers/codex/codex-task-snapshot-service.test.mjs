@@ -457,6 +457,19 @@ test("Codex observed snapshot keeps rollout grouping and enriches known tool act
   assert.equal(run.activityGroups[0].reasoning, "Проверяю.");
   assert.equal(run.activityGroups[0].activities[0].type, "command");
   assert.equal(run.activityGroups[0].activities[0].detail, "git status --short");
+
+  const owner = { provider: "codex", threadId: "thread-a", turnId: "turn-a", active: true };
+  const commentary = { id: "commentary:item", sourceItemId: "item", phase: "commentary",
+    reasoning: "Already visible", activities: [] };
+  const tools = { id: "tool-group", activities: [{ id: "item:tool-1", type: "tool", label: "Tool" }] };
+  Object.assign(run, owner);
+  service.applyObserved(run, { ...owner, activityGroups: [commentary, tools] });
+  service.applyObserved(run, { ...owner, activityGroups: [tools] });
+  assert.deepEqual(run.activityGroups.map(group => group.id), [commentary.id, tools.id]);
+  service.applyObserved(run, { ...owner, activityGroups: [commentary, tools] });
+  assert.deepEqual(run.activityGroups.map(group => group.id), [commentary.id, tools.id]);
+  service.applyObserved(run, { ...owner, threadId: "thread-b", activityGroups: [tools] });
+  assert.deepEqual(run.activityGroups.map(group => group.id), [tools.id]);
 });
 
 test("Codex snapshot service prefers the exact rollout answer for an interrupted rotated turn", async () => {

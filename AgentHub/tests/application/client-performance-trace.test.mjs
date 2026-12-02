@@ -21,10 +21,11 @@ test("terminal history diagnostics retain only bounded exact identity, never con
   const event = { commandId: "original-client-id", stage: "ui-render", outcome: "succeeded",
     observedAtMs: 1000, monotonicDurationMs: 12, metadata: { action: "history-terminal-paint",
       streamId: "stream-a", provider: "codex", threadId: "thread-new", turnId: "turn-1",
-      terminalRevision: 1, text: "private", url: "https://private", error: "secret" } };
+      terminalRevision: 1, textRendered: true, citationCount: 1,
+      text: "private", url: "https://private", error: "secret" } };
   assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 1000 })[0].metadata,
     { action: "history-terminal-paint", streamId: "stream-a", provider: "codex",
-      threadId: "thread-new", turnId: "turn-1", terminalRevision: 1 });
+      threadId: "thread-new", turnId: "turn-1", terminalRevision: 1, textRendered: true, citationCount: 1 });
   event.metadata = { threadId: "x".repeat(201), streamId: "secret path/", turnId: "private text",
     provider: "unknown", terminalRevision: Infinity };
   assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 1000 })[0].metadata, {});

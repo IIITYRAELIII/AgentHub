@@ -686,6 +686,7 @@ export function createDesktopSnapshotFactory({
         answerTurnId: lastMessage.turnId,
       }),
     );
+    const lastAnswer = compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "";
     return {
       workspaceId: entry.workspaceId ?? null,
       workspaceName: entry.workspaceName ?? null,
@@ -718,7 +719,11 @@ export function createDesktopSnapshotFactory({
         Date.parse(visibleRun?.lastMeaningfulProgressAt ?? visibleRun?.startedAt ?? "") || 0,
       ),
       orderingActivityAtMs: tasks.orderingActivityAtMs(entry, { run: visibleRun, lastMessage }),
-      lastAnswer: compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "",
+      lastAnswer,
+      ...(lastAnswer && lastMessage?.turnId && lastMessage.responseAnnotationReferences?.length
+        ? { lastAnswerReferences: lastMessage.responseAnnotationReferences,
+          lastAnswerClientUserMessageId: lastMessage.clientUserMessageId ?? null }
+        : {}),
       lastAnswerAt: lastMessage?.updatedAt ?? null,
       lastAnswerTurnId: lastMessage?.turnId ?? null,
       unread,

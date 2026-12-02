@@ -114,6 +114,19 @@ test("RunJournalService never replaces a newer exact terminal revision with an o
   assert.equal(service.revision, revision);
 });
 
+test("RunJournalService preserves structural citations only on the exact terminal body and revision", () => {
+  const { service } = fixture();
+  const run = { provider: "codex", threadId: "thread", turnId: "turn",
+    projectRoot: "C:/workspace", clientUserMessageId: "original" };
+  const references = [{ index: 1, position: { start: 0, end: 8 } }];
+  service.rememberLastMessage(run, "Цитата 1", { terminalRevision: 3, responseAnnotationReferences: references });
+  service.rememberLastMessage({ ...run, clientUserMessageId: null }, "Цитата 1", { terminalRevision: 3 });
+  assert.deepEqual(service.lastMessageRecord(run).responseAnnotationReferences, references);
+  assert.equal(service.lastMessageRecord(run).clientUserMessageId, "original");
+  service.rememberLastMessage(run, "Цитата 1", { terminalRevision: 4 });
+  assert.equal(service.lastMessageRecord(run).responseAnnotationReferences, undefined);
+});
+
 test("RunJournalService rejects an older turn that finishes projection after a newer turn", () => {
   const { service } = fixture();
   const task = { provider: "codex", projectRoot: "C:/workspace", threadId: "thread" };

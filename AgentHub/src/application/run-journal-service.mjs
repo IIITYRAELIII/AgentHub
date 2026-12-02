@@ -7,6 +7,7 @@ import { legacyTaskRunKeys, taskRunKey } from "../domain/task-runs.mjs";
 import { isInterstreamOnlyTurn, normalizeInterstreamClientUserMessageId } from "../domain/interstream-message.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
 import { conciseTurnTitle } from "./turn-title.mjs";
+import { normalizedCodexResponseAnnotationReferences } from "../domain/codex-response-annotation.mjs";
 
 function normalizedIsoTimestamp(value) {
   const timestamp = Date.parse(String(value ?? ""));
@@ -67,7 +68,9 @@ export class RunJournalService {
     this.lastTaskMessages = new Map();
   }
 
-  rememberLastMessage(run, text, { updatedAt = null, terminalRevision = null, removeTurnId = false } = {}) {
+  rememberLastMessage(run, text, {
+    updatedAt = null, terminalRevision = null, removeTurnId = false, responseAnnotationReferences: terminalReferences,
+  } = {}) {
     const value = String(text ?? "").trim();
     if (!run?.threadId) return false;
     const key = taskRunKey(run);
@@ -99,8 +102,14 @@ export class RunJournalService {
         )
       )
     ) return false;
+    const references = terminalReferences?.length ? normalizedCodexResponseAnnotationReferences(terminalReferences) : [];
+    const sameAnswer = sameTurn && current.text === value
+      && (!Number(terminalRevision) || Number(terminalRevision) === Number(current.terminalRevision));
+    const responseAnnotationReferences = references.length ? references
+      : sameAnswer ? current.responseAnnotationReferences : null;
     const next = {
       text: value,
+      ...(responseAnnotationReferences?.length ? { responseAnnotationReferences } : {}),
       ...(isInterstreamOnlyTurn(run)
         || (sameTurn && !run.messageOrigin && !run.userMessages && current?.interstreamOnly)
         ? { interstreamOnly: true } : {}),
@@ -115,7 +124,8 @@ export class RunJournalService {
       terminalRevision: Number(terminalRevision) || (sameTurn ? current?.terminalRevision : null) || null,
       operationKind: String(run.operationKind ?? "").trim()
         || "user-turn",
-      clientUserMessageId: normalizeInterstreamClientUserMessageId(run.clientUserMessageId),
+      clientUserMessageId: normalizeInterstreamClientUserMessageId(run.clientUserMessageId)
+        || (sameAnswer ? current.clientUserMessageId : null),
     };
     // The account cursor determines whether this identity is still unread.
     // Retain no second copy of the answer body or the intervening turns.
@@ -140,6 +150,7 @@ export class RunJournalService {
       && current.terminalRevision === next.terminalRevision
       && current.operationKind === next.operationKind
       && current.clientUserMessageId === next.clientUserMessageId
+      && JSON.stringify(current.responseAnnotationReferences) === JSON.stringify(next.responseAnnotationReferences)
     ) return false;
     this.lastTaskMessages.delete(key);
     this.lastTaskMessages.set(key, next);
