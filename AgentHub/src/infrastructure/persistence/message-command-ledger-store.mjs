@@ -22,6 +22,23 @@ const TRANSITIONS = new Map([
   ["started", new Set(["completed", "failed", "cancelled", "unknown"])],
 ]);
 
+const PROVIDER_ACCEPTANCE_SOURCES = ["message_commands", "message_command_terminal_archive"].flatMap(table =>
+  [["result_json", "$"], ["receipt_json", "$.result"]].map(([column, root]) => {
+    const index = `${table}_${column}_accepted_turn_idx`;
+    const field = name => `CASE WHEN json_valid(${column}) THEN json_extract(${column}, '${root}.${name}') END`;
+    const turn = ["provider", "threadId", "turnId"].map(field);
+    const accepted = `(${field("providerAccepted")}) = 1 AND (${field("steered")}) IS NOT 1`;
+    return {
+      index: `CREATE INDEX IF NOT EXISTS ${index} ON ${table} (${turn.join(", ")}) WHERE ${accepted};`,
+      competing: `SELECT 1 FROM ${table} AS other INDEXED BY ${index}
+        WHERE other.client_user_message_id <> message_commands.client_user_message_id
+          AND ${accepted} AND ${turn.map(expression => `(${expression}) = ?`).join(" AND ")}`,
+    };
+  }));
+const UNIQUE_PROVIDER_ACCEPTANCE = `AND NOT EXISTS (
+  ${PROVIDER_ACCEPTANCE_SOURCES.map(source => source.competing).join(" UNION ALL ")}
+)`;
+
 export function messageCommandLedgerPath(dataDir) {
   return path.join(path.resolve(dataDir), "message-command-ledger.sqlite");
 }
@@ -93,6 +110,7 @@ function configureDatabase(database, now = Date.now) {
       WHERE terminal_at_ms IS NULL AND state IN (${TERMINAL_STATES_SQL});
     CREATE INDEX IF NOT EXISTS message_commands_occupancy_idx
       ON message_commands(state, occupancy_key, queue_order, accepted_at_ms, client_user_message_id);
+    ${PROVIDER_ACCEPTANCE_SOURCES.map(source => source.index).join("\n")}
   `);
   repairOrphanedLegacyCommands(database, now);
   repairPreAcceptanceStartedCommands(database, now);
@@ -1061,31 +1079,14 @@ export class MessageCommandLedgerStore {
     const serializedResult = result == null
       ? current.result == null ? null : JSON.stringify(current.result)
       : JSON.stringify(result);
-    // Test for another live claimant within the CAS, including a partial or
-    // contradictory acceptance that could not pass acceptedTerminalCommands().
-    const acceptanceGuard = requireUniqueProviderAcceptance ? `
-      AND NOT EXISTS (
-        SELECT 1 FROM message_commands AS other,
-          json_each(json_array(
-            json(CASE WHEN json_valid(other.result_json) THEN other.result_json END),
-            json(CASE WHEN json_valid(other.receipt_json) THEN other.receipt_json -> '$.result' END)
-          )) AS claim
-        WHERE other.state IN (${ACTIVE_STATES.map(() => "?").join(", ")})
-          AND other.client_user_message_id <> message_commands.client_user_message_id
-          AND CASE WHEN claim.type = 'object' THEN
-            json_extract(claim.value, '$.providerAccepted') = 1
-            AND json_extract(claim.value, '$.steered') IS NOT 1
-            AND json_extract(claim.value, '$.provider') = ?
-            AND json_extract(claim.value, '$.threadId') = ?
-            AND json_extract(claim.value, '$.turnId') = ?
-          END
-      )` : "";
+    // Expiry releases capacity, but a retained acceptance still competes for
+    // the same provider turn. Check both receipt locations inside the CAS.
     const update = this.#database.prepare(`
       UPDATE message_commands
       SET state = ?, result_json = ?, terminal_at_ms = ?, updated_at_ms = ?,
           revision = revision + 1
       WHERE client_user_message_id = ? AND state = ? AND revision = ?
-      ${acceptanceGuard}
+      ${requireUniqueProviderAcceptance ? UNIQUE_PROVIDER_ACCEPTANCE : ""}
     `).run(
       nextState,
       serializedResult,
@@ -1094,7 +1095,9 @@ export class MessageCommandLedgerStore {
       id,
       current.state,
       current.revision,
-      ...(requireUniqueProviderAcceptance ? [...ACTIVE_STATES, result.provider, result.threadId, result.turnId] : []),
+      ...(requireUniqueProviderAcceptance
+        ? PROVIDER_ACCEPTANCE_SOURCES.flatMap(() => [result.provider, result.threadId, result.turnId])
+        : []),
     );
     if (update.changes === 0) {
       const record = this.get(id);

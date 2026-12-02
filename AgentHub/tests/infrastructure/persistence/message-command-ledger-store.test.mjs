@@ -20,6 +20,37 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+test("recovery CAS rejects a competing immutable receipt retained only in the terminal archive", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-archived-command-claim-"));
+  const store = new MessageCommandLedgerStore({ dataDir, terminalHotLimit: 0 });
+  t.after(async () => { store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const binding = { provider: "codex", threadId: "thread-1", turnId: "shared-turn" };
+  const original = accept(store, "original");
+  const originalId = original.item.clientUserMessageId;
+  const competing = messageCommandFixture({ clientUserMessageId: "archived-claim", itemId: "different-item",
+    receipt: { result: { ...binding, providerAccepted: true } } });
+  const competingId = competing.item.clientUserMessageId;
+  store.accept({ ...competing, destination: "queued" });
+  store.transition({ clientUserMessageId: competingId, state: "started", result: { ...binding, providerAccepted: true } });
+  store.transition({ clientUserMessageId: competingId, state: "cancelled", result: { cancelled: true } });
+  assert.equal(store.get(competingId).receipt, null);
+  assert.equal(store.get(competingId).result.providerAccepted, undefined);
+  const disk = new DatabaseSync(messageCommandLedgerPath(dataDir), { readOnly: true });
+  try {
+    const row = disk.prepare("SELECT receipt_json FROM message_command_terminal_archive WHERE client_user_message_id = ?")
+      .get(competingId);
+    assert.deepEqual(JSON.parse(row.receipt_json), competing.receipt);
+  } finally {
+    disk.close();
+  }
+  const started = store.transition({ clientUserMessageId: originalId, state: "started", result: binding }).record;
+  const transition = { clientUserMessageId: originalId, state: "completed", expectedStates: ["started"],
+    expectedRevision: started.revision, requireUniqueProviderAcceptance: true };
+  assert.equal(store.transition({ ...transition, result: { ...binding, terminalRevision: 1 } }).conflict, true);
+  assert.deepEqual(store.get(originalId), started);
+  assert.equal(store.transition({ ...transition, result: { ...binding, turnId: "other-turn", terminalRevision: 1 } }).changed, true);
+});
+
 test("steer reservation can refine a provisional lane only within the known binding", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-steer-provisional-"));
   const store = new MessageCommandLedgerStore({ dataDir });

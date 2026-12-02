@@ -588,7 +588,8 @@ test("live command recovery settles only the exact old origin conflict without c
   const { RuntimeStateStore } = await import("../../src/infrastructure/persistence/runtime-state-store.mjs");
   const { messageCommandFixture } = await import("../fixtures/message-command-ledger.mjs");
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-origin-recovery-"));
-  const commands = new RuntimeStateStore({ dataDir });
+  let now = Date.parse("2026-12-01T00:00:00Z");
+  const commands = new RuntimeStateStore({ dataDir, messageCommandOptions: { now: () => now } });
   t.after(async () => { await commands.close(); await rm(dataDir, { recursive: true, force: true }); });
   const store = new ProviderTurnTerminalStore({ dataDir });
   const terminalCommits = new TerminalTurnCommitService({ store, messageCommands: commands,
@@ -636,7 +637,10 @@ test("live command recovery settles only the exact old origin conflict without c
     });
     return { identity, clientUserMessageId, terminal: result.terminal, outbox: result.outbox };
   };
+  await addCommand("expired-competitor", { provider: "codex", threadId: "thread-1", turnId: "turn-expired" });
+  now += 60 * 60 * 1000;
   const positive = await addTerminal("exact");
+  const expired = await addTerminal("expired");
   await addCommand("steered", positive.identity, { steered: true });
   const foreignStart = await addTerminal("foreign-start", { foreignStart: true });
   const foreignReceipt = await addTerminal("foreign-receipt", { foreignReceipt: true });
@@ -646,6 +650,15 @@ test("live command recovery settles only the exact old origin conflict without c
   const revised = await addTerminal("revised-before-mutation");
   const originalMutation = store.withCurrentCommandRevision.bind(store);
   store.withCurrentCommandRevision = async (value, id, operation, options) => {
+    if (id === expired.clientUserMessageId && commands.messageCommand("mcp:expired-competitor").state === "started") {
+      now = Date.parse("2026-12-04T00:30:00Z");
+      commands.configureMessageCommandExpiry({ isProtected: record => record.clientUserMessageId !== "mcp:expired-competitor" });
+      assert.equal(commands.expireMessageCommands().expired, 1);
+      const competing = commands.messageCommand("mcp:expired-competitor");
+      assert.equal(competing.state, "cancelled");
+      assert.equal(competing.result.expired, true);
+      assert.equal(competing.receipt.result.providerAccepted, true);
+    }
     if (id === active.clientUserMessageId) {
       activeRuns.push({ ...active.identity, turnId: null, clientUserMessageId: id, status: "running" });
     }
@@ -670,7 +683,7 @@ test("live command recovery settles only the exact old origin conflict without c
   assert.deepEqual(after.item, before.item);
   assert.deepEqual(await terminalCommits.get(positive.identity), positive.terminal);
   assert.equal((await store.readRevision(positive.identity)).commandAcknowledged, false);
-  for (const { clientUserMessageId } of [foreignStart, foreignReceipt, payloadConflict, ambiguous, active, revised]) {
+  for (const { clientUserMessageId } of [expired, foreignStart, foreignReceipt, payloadConflict, ambiguous, active, revised]) {
     assert.equal(commands.messageCommand(clientUserMessageId).state, "started", clientUserMessageId);
   }
   for (const id of ["mcp:steered", "mcp:competing"]) {
