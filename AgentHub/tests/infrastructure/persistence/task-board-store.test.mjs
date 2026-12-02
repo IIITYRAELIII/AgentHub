@@ -194,13 +194,14 @@ test("Task history projects exact terminal journal turns without file evidence o
   raw.close();
 });
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-task-board-"));
   let sequence = 0;
   const store = new TaskBoardStore({
     databaseFile: path.join(directory, "journal.sqlite"),
     now: () => 1_700_000_000_000 + sequence,
     idFactory: () => `task-${++sequence}`,
+    ...options,
   });
   t.after(async () => {
     store.close();
@@ -1414,6 +1415,34 @@ test("Task order migration reverses chronological lists once and preserves custo
   const reopened = new TaskBoardStore({ databaseFile: store.databaseFile });
   try { verify(reopened, [a.id, b.id], [d.id, c.id, e.id]); }
   finally { reopened.close(); }
+});
+
+test("Task order migration keeps the legacy order within a millisecond", async (t) => {
+  const legacyIds = ["z-first", "a-second", "m-newest"];
+  let createdAt = 1000;
+  const store = await fixture(t, { now: () => createdAt, idFactory: () => legacyIds.shift() });
+  const create = (text) => store.create({ text, bucket: "workspace", workspaceId: "tied-default" });
+  create("First");
+  create("Second");
+  createdAt = 2000;
+  create("Newest");
+
+  // The legacy create path assigned increasing ranks even when timestamps matched.
+  const legacy = new DatabaseSync(store.databaseFile);
+  try {
+    legacy.exec("DELETE FROM hub_board_settings WHERE key = 'task-order-newest-first-v1'");
+    const order = legacy.prepare("UPDATE hub_board_tasks SET board_order = ? WHERE id = ?");
+    ["z-first", "a-second", "m-newest"].forEach((id, rank) => order.run(rank, id));
+  } finally { legacy.close(); }
+  assert.deepEqual(store.list().map(({ id }) => id), ["z-first", "a-second", "m-newest"]);
+  store.close();
+
+  for (let opening = 0; opening < 2; opening += 1) {
+    const reopened = new TaskBoardStore({ databaseFile: store.databaseFile });
+    try {
+      assert.deepEqual(reopened.list().map(({ id }) => id), ["m-newest", "z-first", "a-second"]);
+    } finally { reopened.close(); }
+  }
 });
 
 test("Workspace and Notes column order persists after reordering", async (t) => {

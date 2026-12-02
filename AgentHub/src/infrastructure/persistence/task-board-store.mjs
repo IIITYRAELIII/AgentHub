@@ -658,17 +658,18 @@ function migrateDefaultTaskOrder(database) {
   try {
     if (!applied.get(marker)) {
       // The old schema recorded ranks but no separate manual-order flag.
-      // Reverse only lists that still match the old chronological default.
+      // A strict time inversion identifies a custom order. Equal timestamps
+      // retain their saved order when the chronological default is reversed.
       database.exec(`
         WITH positions AS (
-          SELECT id, bucket, workspace_id,
-            ROW_NUMBER() OVER (PARTITION BY bucket, workspace_id ORDER BY board_order, created_at_ms, id) AS saved,
-            ROW_NUMBER() OVER (PARTITION BY bucket, workspace_id ORDER BY created_at_ms, id) AS chronological,
-            ROW_NUMBER() OVER (PARTITION BY bucket, workspace_id ORDER BY created_at_ms DESC, id) - 1 AS newest
+          SELECT id, bucket, workspace_id, created_at_ms,
+            LAG(created_at_ms) OVER (PARTITION BY bucket, workspace_id ORDER BY board_order, created_at_ms, id) AS previous_created_at_ms,
+            ROW_NUMBER() OVER (PARTITION BY bucket, workspace_id ORDER BY created_at_ms DESC, board_order, id) - 1 AS newest
           FROM hub_board_tasks WHERE status != 'done'
         ), defaults AS (
           SELECT bucket, workspace_id FROM positions
-          GROUP BY bucket, workspace_id HAVING MAX(saved != chronological) = 0
+          GROUP BY bucket, workspace_id
+          HAVING COUNT(CASE WHEN previous_created_at_ms > created_at_ms THEN 1 END) = 0
         )
         UPDATE hub_board_tasks SET board_order = positions.newest
         FROM positions JOIN defaults USING (bucket)

@@ -1186,6 +1186,7 @@ within a location preserves Stream ownership. A move to another location
 retains the existing rules for placement and Stream reassignment. Existing
 lists that already depart from their old chronological order keep that
 order. Lists still in the old default switch to newest first on upgrade.
+Tasks with the same creation timestamp retain their prior relative order.
 
 ## Task operation result projection
 
