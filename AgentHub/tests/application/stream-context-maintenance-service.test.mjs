@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { DeferredInputStore } from "../../src/application/deferred-input-store.mjs";
@@ -245,6 +248,50 @@ test("a zero-billable observation timestamped before the current boundary cannot
   assert.equal(result.rotated, false);
   assert.equal(result.afterPercent, null);
   assert.equal(state.events.some(([name]) => name === "rotate"), false);
+});
+
+test("post-turn maintenance requests compaction after an earlier abort, but waits on a later active turn", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub-compaction-idle-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+
+  for (const laterActive of [false, true]) {
+    await t.test(laterActive ? "later turn active" : "no active turn", async sub => {
+      const state = fixture({ beforePercent: 95.23, rotate: false });
+      sub.after(() => state.tracker.dispose());
+      const rollout = path.join(directory, laterActive ? "active.jsonl" : "idle.jsonl");
+      const event = (type, turn_id, details = {}) => ({ type: "event_msg", payload: { type, turn_id, ...details } });
+      const records = [
+        event("task_started", "prior"),
+        event("turn_aborted", "prior", { reason: "interrupted" }),
+        event("task_started", state.source.turnId),
+        event("task_complete", state.source.turnId),
+      ];
+      if (laterActive) records.push(event("task_started", "later"));
+      await writeFile(rollout, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+
+      let now = 0;
+      const requests = [];
+      const provider = new CodexContextMaintenanceService({
+        compactions: state.tracker,
+        knownRolloutPath: async () => rollout,
+        now: () => now,
+        sleep: async milliseconds => { now += milliseconds; },
+        startCompaction: async threadId => requests.push(threadId),
+      });
+      state.service.provider.waitForTurnIdle = provider.waitForTurnIdle.bind(provider);
+      state.service.provider.start = provider.start.bind(provider);
+      assert.equal(state.service.reserveAfterTurn(state.source), true);
+      const result = await state.service.maintainAfterTurn(state.source);
+      if (laterActive) {
+        assert.deepEqual(requests, []);
+        assert.deepEqual(result, { compacted: false, deferred: true, reason: "turn-still-active" });
+      } else {
+        assert.deepEqual(requests, [state.source.threadId]);
+        assert.equal(result.compacted, true);
+      }
+      assert.equal(state.registry.isActive(state.source), false);
+    });
+  }
 });
 
 test("hung post-turn rollout read releases maintenance and wakes the original queued input", async () => {
