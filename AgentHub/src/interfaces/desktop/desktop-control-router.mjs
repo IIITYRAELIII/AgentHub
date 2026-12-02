@@ -1,6 +1,7 @@
 import { DurableCommandReceipts, commandFingerprint } from "../../infrastructure/persistence/durable-command-receipts.mjs";
 import { SqliteDurableCommandReceipts } from "../../infrastructure/persistence/sqlite-durable-command-receipts.mjs";
 import { clientCommandBoundaryTraceSpans } from "../../application/client-command-trace.mjs";
+import { githubIssueReportId } from "../../application/github-issue-feedback.mjs";
 
 const DEFAULT_MINI_APP_LIMITS = Object.freeze({
   sources: Object.freeze(["telegram-mini-app", "trusted-device", "local-mini-app"]),
@@ -207,7 +208,10 @@ export function createDesktopControlRouter({
         const execute = () => concurrentMutations.has(action)
           ? measuredHandler()
           : serializeDesktopMutation(measuredHandler);
-        const commandId = String(context?.commandId ?? "").trim();
+        // Feedback uses the agreed report across transports. A wire
+        // acknowledgement must not forget a possibly published issue.
+        const reportId = action === "submit-bug-report" ? githubIssueReportId(resolvedParams.reportId) : "";
+        const commandId = reportId ? `github-issue:${reportId}` : String(context?.commandId ?? "").trim();
         if (!receipts || !commandId || !durableMutations.has(action)) {
           result = await mutationResultForClient(await execute(), context);
         } else {

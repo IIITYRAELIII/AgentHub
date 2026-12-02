@@ -191,11 +191,33 @@ export class GitHubAccountService {
       return this.#snapshot();
     });
   }
-  async request(pathname, options = {}) {
-    const row = await this.vault.read();
-    if (!row) throw new Error("Подключите GitHub-аккаунт");
-    const credential = await this.#admit(() => this.vault.access(row));
+  async #requestWithCredential(pathname, options, credential) {
     try { return await this.#request(pathname, credential.token, options); }
     catch (error) { if (error.status === 401) await this.vault.reject(credential.row); throw error; }
+  }
+
+  async request(pathname, options = {}, { expectedAccountId = null } = {}) {
+    if (expectedAccountId === null) {
+      const row = await this.vault.read();
+      if (!row) throw new Error("Подключите GitHub-аккаунт");
+      return this.#requestWithCredential(pathname, options, await this.#admit(() => this.vault.access(row)));
+    }
+    return this.#admit(async () => {
+      let credential;
+      try {
+        const row = await this.vault.read();
+        if (!row) throw new Error("Подключите GitHub-аккаунт");
+        if (row.account.id !== expectedAccountId) {
+          throw new Error("Аккаунт GitHub сменился. Проверьте автора и отправьте отчёт снова.");
+        }
+        credential = await this.vault.access(row);
+        if ((await this.vault.selection())?.id !== credential.row.id) {
+          throw new Error("Подключение GitHub изменилось. Проверьте автора и отправьте отчёт снова.");
+        }
+      } catch (error) {
+        throw Object.assign(new Error(error.message), { code: "GITHUB_ACCOUNT_NOT_READY" });
+      }
+      return this.#requestWithCredential(pathname, options, credential);
+    });
   }
 }

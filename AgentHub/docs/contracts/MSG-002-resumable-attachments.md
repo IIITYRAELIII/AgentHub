@@ -198,9 +198,9 @@ whole-body request. Existing attachment filenames and history remain readable;
 there is no data rewrite or automatic message replay.
 
 The chat composer in Browser, the shared Mini App/Android UI and VS Code uses the
-negotiated upload protocol. Task-card and bug-report attachment pickers retain
-the legacy 20 MiB transport; migrating these independent preparation flows is
-outside this change. Native Telegram bot-file intake keeps its upstream getFile limit;
+negotiated upload protocol. Task-card attachment pickers retain the legacy 20 MiB
+transport. For new feedback, users attach screenshots to the created GitHub
+issue in GitHub (ADR-HUB-616). Native Telegram bot-file intake keeps its upstream getFile limit;
 large files must be attached through Hub's web interface. Running a separate
 local Telegram Bot API server is outside this change.
 
