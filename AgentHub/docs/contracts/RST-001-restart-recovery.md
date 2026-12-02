@@ -817,6 +817,13 @@ lock or start any runtime.
 
 ### Update backup retention (ADR-HUB-383)
 
+For new copy-free installer originals, the stopped release tree is published by
+same-volume rename of the verified ZIP extraction. The selected installer and
+Desktop handoff keep shared data and configuration in place and use the exact
+retained previous runtime for rollback. The backup provisions below apply to
+historical originals whose admitted protocol included a backup. See
+ADR-HUB-471-single-tree-installation.
+
 ADR-HUB-471 extends this SAME owner to autonomousInstaller/autonomousBackup.
 Autonomous and package backups share the existing five slots. Authenticated
 previous-ready rollback without unresolved retirement permits disposed-artifact

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs, { cp, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,6 +22,7 @@ import { packageBackupRecoveryRequest, recoverPackageBackup, assertPackageBackup
   settlePackageBackupRecoveryStage } from "../../src/runtime/runtime-package-backup-recovery.mjs";
 import { readInterprocessLockStatus } from "../../src/infrastructure/process/interprocess-lock.mjs";
 import { relativeModuleSpecifiers } from "../../src/infrastructure/filesystem/module-import-specifiers.mjs";
+import { prepareWindowsLockDirectoryPublisher } from "../../src/infrastructure/process/windows-lock-directory-publication.mjs";
 import { buildWindowsRuntimeHost, runtimeHostSourceHash, RUNTIME_HOST_SOURCE_INPUTS } from "../helpers/external-runtime-builder.fixture.mjs";
 
 const noop = async () => {};
@@ -177,20 +177,13 @@ for (const boundary of ["staging", "pointer"]) {
         JSON.stringify({ ...manifest, publicationRevision: "b".repeat(40) }));
       injected = true;
     };
-    if (boundary === "staging") {
-      const copy = fs.cp;
-      fs.cp = async (from, to, options) => {
-        await copy(from, to, options);
-        if (from === source) await drift(to);
-      };
-      syncBuiltinESMExports();
-      t.after(() => { fs.cp = copy; syncBuiltinESMExports(); });
-    }
     await assert.rejects(installReadyPackage({ packageRoot, runtimeRoot: f.root, command: "install" }, {
       expectedPackage: { ...descriptor, packageManifestSha256: packageDigest(descriptorRaw),
         runtimeManifest: { sha256: packageDigest(original) } },
       assertCurrent: async () => {
-        if (boundary === "pointer" && await readFile(stableHost, "utf8") === candidateHost) {
+        if (boundary === "staging" && !injected) {
+          await drift(source);
+        } else if (boundary === "pointer" && await readFile(stableHost, "utf8") === candidateHost) {
           await drift(candidateRoot);
         }
       },
@@ -287,7 +280,7 @@ async function fixture(t, phase = "package-writers-closed") {
   return { root, dataDir, scratchRoot, store, binding, envelope };
 }
 
-test("real package preparation keeps backup outside runtime-local TEMP and binds its physical scratch", async t => {
+test("new package preparation keeps only manifest scratch and reuses the admitted Host", async t => {
   const f = await versionedFixture(t);
   const manifest = JSON.parse(await readFile(f.binding.target.runtimeManifest.file, "utf8"));
   manifest.releaseVersion = "2.1.4+build.29900000";
@@ -297,6 +290,7 @@ test("real package preparation keeps backup outside runtime-local TEMP and binds
   f.binding.target.version = manifest.releaseVersion;
   f.binding.target.packageManifestSha256 = "b".repeat(64);
   const temp = path.join(f.root, "temp"); await mkdir(temp);
+  await writeFile(path.join(f.root, "releases", "old", "AgentHub.RuntimeHost.exe"), await readFile(f.binding.hostCopy));
   const priorTemp = process.env.TEMP, priorTmp = process.env.TMP;
   t.after(() => {
     if (priorTemp === undefined) delete process.env.TEMP; else process.env.TEMP = priorTemp;
@@ -318,17 +312,27 @@ test("real package preparation keeps backup outside runtime-local TEMP and binds
   assert.deepEqual(envelope.binding.scratch, await packageDirectory(envelope.binding.scratchRoot));
   f.store.transition(f.binding.operationId, { metadata: { packageHandoff: envelope } });
   await preflightPackageRestart(f.store.getReadonly(f.binding.operationId));
-  let backedUp = false;
-  await continuePackageRestart({ store: f.store, operationId: f.binding.operationId, assertRetired: noop,
-    backup: async args => { const saved = await backupStoppedRuntime(args); backedUp = true; return saved; },
+  const journal = path.join(f.dataDir, "journal.sqlite");
+  const journalDb = new DatabaseSync(journal);
+  try { journalDb.exec("CREATE TABLE probe(value); INSERT INTO probe VALUES(71)"); }
+  finally { journalDb.close(); }
+  const journalBytes = await readFile(journal);
+  const database = path.join(f.dataDir, "runtime.sqlite");
+  const runtimeIdentity = await fs.stat(database, { bigint: true });
+  const assertNoBackup = () => assert.rejects(fs.stat(path.join(envelope.binding.scratchRoot, "backup")), { code: "ENOENT" });
+  const result = await continuePackageRestart({ store: f.store, operationId: f.binding.operationId, assertRetired: noop,
+    backup: async () => assert.fail("fresh admissions cannot produce a backup"),
     install: async () => {
-      assert.equal(backedUp, true);
-      const db = new DatabaseSync(path.join(envelope.binding.scratchRoot, "backup/data/runtime.sqlite"), { readOnly: true });
-      try { assert.ok(db.prepare("SELECT count(*) AS n FROM maintenance_operations").get().n > 0); }
-      finally { db.close(); }
+      assert.equal(envelope.binding.hostCopy, path.join(f.root, "releases", "old", "AgentHub.RuntimeHost.exe"));
+      await assertNoBackup();
     }, verifyInstalled: noop, launch: async () => ({ pid: 900 }),
     ready: async () => { f.store.settle(f.binding.operationId, { succeeded: true, phase: "completed" }); },
   });
+  assert.equal(result.status, "replaced");
+  assert.equal(f.store.getReadonly(f.binding.operationId).metadata.packageBackup, undefined);
+  await assertNoBackup();
+  assert.deepEqual(await readFile(journal), journalBytes);
+  assert.equal((await fs.stat(database, { bigint: true })).ino, runtimeIdentity.ino);
 });
 
 test("pre-stop package preflight refuses runtime-local, replaced and occupied backup destinations", async t => {
@@ -360,7 +364,8 @@ async function recoveryHelper(t) {
   const base = path.join(source, "WIP"); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, "package-backup-recovery-test-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
-  const pending = ["src/runtime/runtime-package-handoff.mjs"], included = new Set();
+  const pending = ["src/runtime/runtime-package-handoff.mjs",
+    "src/infrastructure/process/release-lock-publisher.cs"], included = new Set();
   while (pending.length) {
     const file = pending.shift();
     if (included.has(file)) continue;
@@ -382,6 +387,10 @@ async function recoveryHelper(t) {
   await writeFile(path.join(root, "AgentHub.RuntimeHost.source.sha256"), await runtimeHostSourceHash(source));
   await writeFile(path.join(root, "AgentHub.RuntimeHost.exe.sha256"), (await packageFile(path.join(root, "AgentHub.RuntimeHost.exe"))).sha256);
   included.add("AgentHub.RuntimeHost.source.sha256"); included.add("AgentHub.RuntimeHost.exe.sha256");
+  const lockPublisher = await prepareWindowsLockDirectoryPublisher();
+  await cp(await lockPublisher.ownedTaskProcessExecutable(), path.join(root, "ReleaseLockPublisher.exe"));
+  await writeFile(path.join(root, "ReleaseLockPublisher.source.sha256"), lockPublisher.provenance.sourceHash);
+  included.add("ReleaseLockPublisher.exe"); included.add("ReleaseLockPublisher.source.sha256");
   await writeFile(path.join(root, "package.json"), '{"name":"agent-hub","version":"2.1.5"}');
   included.add("AgentHub.RuntimeHost.exe"); included.add("package.json");
   const files = [];
@@ -525,7 +534,7 @@ test("backup disposition retains the physical installation lease through final s
   assert.equal((await readInterprocessLockStatus(path.join(f.root, ".runtime-installation"))).status, "available");
 });
 
-test("package continuation backs up original UNKNOWN receipts before its exact install and launch ports", async (t) => {
+test("legacy package continuation preserves its one backup of original UNKNOWN receipts on repeat", async (t) => {
   const f = await fixture(t), events = [];
   const originalConfig = await readFile(path.join(f.root, "config.json"));
   const db = new DatabaseSync(path.join(f.dataDir, "journal.sqlite"));
@@ -553,7 +562,21 @@ test("package continuation backs up original UNKNOWN receipts before its exact i
   });
   assert.equal(result.status, "replaced");
   assert.deepEqual(events.filter((event) => event !== "retired"), ["backup", "install", "installed", "launch", "ready"]);
-  assert.equal(f.store.getReadonly(f.binding.operationId).outcome, "succeeded");
+  const original = f.store.getReadonly(f.binding.operationId);
+  assert.equal(original.outcome, "succeeded");
+  const snapshot = original.metadata.packageBackup;
+  const saved = path.join(snapshot.directory, "data", "journal.sqlite");
+  const backupIdentity = await fs.stat(saved, { bigint: true });
+  const backupBytes = await readFile(saved);
+  const repeat = await continuePackageRestart({ store: f.store, operationId: f.binding.operationId,
+    assertRetired: () => assert.fail("repeat cannot retire the original again"),
+    backup: () => assert.fail("repeat must retain the original backup"),
+    install: () => assert.fail("repeat cannot install again"),
+  });
+  assert.equal(repeat.status, "reconciliation-required");
+  assert.deepEqual(f.store.getReadonly(f.binding.operationId), original);
+  assert.equal((await fs.stat(saved, { bigint: true })).ino, backupIdentity.ino);
+  assert.deepEqual(await readFile(saved), backupBytes);
   assert.deepEqual(await readFile(path.join(f.root, "config.json")), originalConfig);
 });
 
