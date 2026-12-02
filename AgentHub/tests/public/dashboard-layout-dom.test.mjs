@@ -269,7 +269,11 @@ test("Chat task sections share a Workspace split and collapse independently", { 
       window.AgentHubTaskBoard.setSnapshot({
         tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream",
       });
-    }, { tasks: rows, workspaces });
+    }, { tasks: [
+      ...rows,
+      task("other-stream", { workspaceId: "two", streamId: "other" }),
+      task("other-workspace", { workspaceId: "two" }),
+    ], workspaces });
     const select = streamId => page.evaluate(id => window.AgentHub.selectTask(id), streamId);
     const few = [task("1", { streamId: "stream" }), task("2")];
     const dense = [...few, ...Array.from({ length: 28 }, (_, i) => task(`more-${i}`, { streamId: "stream" }))];
@@ -302,6 +306,16 @@ test("Chat task sections share a Workspace split and collapse independently", { 
     assert.equal(await split.isVisible(), false);
     await select("another");
     assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    await select("other");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await panel.locator('[data-stream-task-list] [data-board-task-id="other-stream"]').isVisible(), true);
+    await workspaceToggle.click();
+    assert.equal(await split.isVisible(), false);
+    await select("stream");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await panel.locator("[data-workspace-task-list] [data-board-task-id]").count(), dense.length);
     await streamToggle.click();
     assert.equal(await height(), saved);
     await workspaceToggle.click();
@@ -310,9 +324,13 @@ test("Chat task sections share a Workspace split and collapse independently", { 
     await workspaceToggle.click();
     assert.equal(await height(), saved);
     await select("other");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "false");
+    await workspaceToggle.click();
     assert.equal(await height(), 0.5);
     await split.press("ArrowUp");
     assert.equal(await height(), 0.45);
+    await workspaceToggle.click();
     await select("stream");
     assert.equal(await height(), saved);
     await streamToggle.click();
@@ -322,6 +340,12 @@ test("Chat task sections share a Workspace split and collapse independently", { 
     assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
     assert.equal(await panel.locator("[data-stream-task-list] [data-board-task-id]").count(), 0);
     assert.equal(await panel.locator("[data-workspace-task-list] [data-board-task-id]").count(), dense.length);
+    await select("other");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "false");
+    await select("stream");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "true");
     await streamToggle.click();
     assert.equal(await height(), saved);
     await page.setViewportSize({ width: 1100, height: 540 });
@@ -329,6 +353,7 @@ test("Chat task sections share a Workspace split and collapse independently", { 
     assert.equal(await split.isVisible(), true);
     if (process.env.HUB615_SCREENSHOT) await page.screenshot({ path: process.env.HUB615_SCREENSHOT });
     await select("other");
+    await workspaceToggle.click();
     assert.equal(await height(), 0.45);
     assert.match(await page.title(), /Agent Hub/);
     assert.equal(new URL(page.url()).hostname, "agent-hub.test");

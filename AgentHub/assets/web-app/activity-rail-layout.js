@@ -37,12 +37,15 @@
     trigger,
     storage,
     key,
+    workspaceScoped = false,
     collapsedTitle = "Развернуть секцию",
     expandedTitle = "Свернуть секцию",
     onChange = () => {},
   } = {}) {
     if (!section || !toggle || !key) return null;
-    let collapsed = storedBoolean(storage, key);
+    const workspaceChoices = workspaceScoped ? new Map() : null;
+    let preferenceKey = workspaceScoped ? null : key;
+    let collapsed = preferenceKey ? storedBoolean(storage, preferenceKey) : false;
     const sync = () => {
       section.toggleAttribute("data-section-collapsed", collapsed);
       toggle.setAttribute("aria-expanded", String(!collapsed));
@@ -51,7 +54,9 @@
       return collapsed;
     };
     const toggleSection = () => {
-      collapsed = persistBoolean(storage, key, !collapsed);
+      if (!preferenceKey) return;
+      collapsed = persistBoolean(storage, preferenceKey, !collapsed);
+      workspaceChoices?.set(preferenceKey, collapsed);
       sync();
       onChange(collapsed);
     };
@@ -68,6 +73,15 @@
     return Object.freeze({
       get collapsed() {
         return collapsed;
+      },
+      setWorkspace(id) {
+        if (!workspaceChoices) return false;
+        const nextKey = id ? `${key}:${id}` : null;
+        if (nextKey === preferenceKey) return false;
+        preferenceKey = nextKey;
+        collapsed = nextKey ? workspaceChoices.get(nextKey) ?? storedBoolean(storage, nextKey) : false;
+        sync();
+        return true;
       },
       sync,
     });
@@ -576,22 +590,24 @@
       taskSectionSplit.sync();
       sync();
     };
-    installCollapsibleSection({
+    const streamTaskCollapse = installCollapsibleSection({
       section: streamTaskSection,
       toggle: streamTaskToggle,
       trigger: streamTaskSection.querySelector(":scope > header"),
       storage: windowRef.localStorage,
       key: STREAM_TASKS_COLLAPSED_STORAGE_KEY,
+      workspaceScoped: true,
       collapsedTitle: "Развернуть задачи потока",
       expandedTitle: "Свернуть задачи потока",
       onChange: syncTaskSections,
     });
-    installCollapsibleSection({
+    const workspaceTaskCollapse = installCollapsibleSection({
       section: workspaceTaskSection,
       toggle: workspaceTaskToggle,
       trigger: workspaceTaskSection.querySelector(":scope > header"),
       storage: windowRef.localStorage,
       key: WORKSPACE_TASKS_COLLAPSED_STORAGE_KEY,
+      workspaceScoped: true,
       collapsedTitle: "Развернуть задачи Workspace",
       expandedTitle: "Свернуть задачи Workspace",
       onChange: syncTaskSections,
@@ -632,7 +648,15 @@
       }, { passive: true });
     }
     sync();
-    return Object.freeze({ sync, setTaskWorkspace: (id) => taskSectionSplit.setWorkspace(id) });
+    return Object.freeze({
+      sync,
+      setTaskWorkspace(id) {
+        if (!streamTaskCollapse.setWorkspace(id)) return;
+        workspaceTaskCollapse.setWorkspace(id);
+        taskSectionSplit.setWorkspace(id);
+        sync();
+      },
+    });
   }
 
   const layout = installActivityRailLayout();
