@@ -1,8 +1,8 @@
 (function installAnswerNotifications(global) {
   "use strict";
 
-  const defaults = Object.freeze({ enabled: true, reply: true, question: true, interstream: false, volume: 65, bank: "contour" });
-  const banks = ["contour", "ion", "prism", "orbit"];
+  const defaults = Object.freeze({ enabled: true, reply: true, question: true, interstream: false, volume: 65, bank: "ocean" });
+  const banks = ["ocean", "contour", "ion", "prism", "orbit"];
   const storageKey = "agentHub.notifications.v1";
 
   function preferences() {

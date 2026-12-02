@@ -52,7 +52,7 @@ test("ready answers notify and play once in the current chat and in the backgrou
   assert.deepEqual(result.notices.map(n => n.title), ["Ответ готов · Workspace - Stream A", "Ответ готов · Workspace - Stream B"]);
   assert.equal(result.sounds.length, 2);
   assert.ok(result.notices.every(notice => notice.silent));
-  assert.ok(result.sounds.every(url => url.endsWith("/sounds/contour-reply.wav")));
+  assert.ok(result.sounds.every(url => url.endsWith("/sounds/ocean-reply.wav")));
   assert.deepEqual(errors, []);
 });
 
@@ -107,7 +107,7 @@ test("notification settings remember event choices, preview sounds and mute visu
   final("disabled-by-default", true);
   await publish("question-only");
   await page.waitForFunction(() => window.notices.length === 1);
-  assert.deepEqual(await page.evaluate(() => window.sounds), [["contour-question", .65]]);
+  assert.deepEqual(await page.evaluate(() => window.sounds), [["ocean-question", .65]]);
   await toggle("interstream");
   await toggle("reply");
   await bank.selectOption("prism", { force: true });
@@ -176,7 +176,7 @@ for (const outcome of ["playing", "timeout"]) {
     await slider.focus();
     const held = Promise.withResolvers();
     const release = Promise.withResolvers();
-    await page.route("**/sounds/contour-reply.wav", async route => {
+    await page.route("**/sounds/ocean-reply.wav", async route => {
       held.resolve();
       await release.promise;
       await route.fallback().catch(() => {});
