@@ -236,3 +236,80 @@ test("Inter-Stream reports start at two lines and keep their full bodies deferre
     });
   }
 });
+
+test("Inter-Stream local file links work in compact and expanded cards", { timeout: 35_000 }, async (t) => {
+  const file = "/D:/Synthetic/audits/dev-review/INSTALL-VERIFY-FAILED.json";
+  const localPath = file.slice(1);
+  const fileLink = "[INSTALL-VERIFY-FAILED.json](" + file + ")";
+  const literals = ["`" + fileLink + "`", "\\" + fileLink, "!" + fileLink, "[Unsafe](javascript:void(0))"].join(" ");
+  const clipped = "`" + fileLink + " " + "x".repeat(1650) + "`";
+  const history = {
+    provider: "codex", streamId: "stream-a", threadId: "thread-a",
+    start: 0, end: 3, total: 3, messageTotal: 3, version: "compact-files",
+    items: [["report", fileLink + "\n\nFull report"], ["literals", literals], ["clipped-code", clipped]]
+      .map(([id, text]) => ({
+        id, completed: true, status: "completed", terminalRevision: 1,
+        messages: [{ itemId: id + "-user", role: "user", kind: "interstream", author: "S8", text }],
+      })),
+  };
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const width of [1280, 390]) {
+    await t.test(String(width), async () => {
+      const mobile = width === 390;
+      const page = await browser.newPage({ viewport: { width, height: 800 }, isMobile: mobile, hasTouch: mobile });
+      page.setDefaultTimeout(5000);
+      try {
+        const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureHistory: history,
+          initialHash: "#/chat/codex/thread-a" });
+        const revealed = [];
+        await page.route("**/api/workspace-file/reveal", async (route) => {
+          revealed.push(route.request().postDataJSON().path);
+          await route.fulfill({ json: { ok: true } });
+        });
+        await page.evaluate(() => window.AgentHub.showSelectedTask());
+        const card = (id) => page.locator('[data-chat-log] [data-turn-id="' + id + '"][data-role="user"]');
+        const report = card("report");
+        const fileAnchor = report.getByRole("link", { name: "INSTALL-VERIFY-FAILED.json", exact: true });
+        const menuItem = page.getByRole("menuitem", { name: "Показать в Проводнике" });
+        const reveal = async () => {
+          assert.equal(await fileAnchor.getAttribute("data-agent-hub-local-link"), localPath);
+          await fileAnchor.click();
+          const response = page.waitForResponse((response) => response.url().endsWith("/api/workspace-file/reveal"));
+          await menuItem.click();
+          assert.equal((await response).status(), 200);
+        };
+        const preview = report.locator(".msg-deferred-preview");
+        await preview.waitFor();
+        assert.equal(await preview.textContent(), "INSTALL-VERIFY-FAILED.json");
+        assert.equal(await fileAnchor.count(), 1);
+        const geometry = await preview.evaluate((node) => {
+          const previewBounds = node.getBoundingClientRect();
+          const linkBounds = node.querySelector("a").getBoundingClientRect();
+          return {
+            linkFits: linkBounds.width > 0 && linkBounds.right <= previewBounds.right,
+            oneLine: Math.abs(previewBounds.height - parseFloat(getComputedStyle(node).lineHeight)) <= 1,
+          };
+        });
+        assert.deepEqual(geometry, { linkFits: true, oneLine: true });
+        const screenshotDir = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
+        if (screenshotDir) await report.screenshot({ path: screenshotDir + "/compact-local-file-" + width + ".png" });
+        await reveal();
+        const disclosure = report.getByRole("button", { name: "Показать ещё", exact: true });
+        assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+        await disclosure.click();
+        await report.getByText("Full report", { exact: true }).waitFor();
+        if (screenshotDir) await report.screenshot({ path: screenshotDir + "/expanded-local-file-" + width + ".png" });
+        await reveal();
+        assert.deepEqual(revealed, [localPath, localPath]);
+        assert.equal(await card("literals").locator(".msg-deferred-preview").textContent(), literals);
+        assert.equal(await card("literals").getByRole("link").count(), 0);
+        assert.equal(await card("clipped-code").locator(".msg-deferred-preview").textContent(), clipped.slice(0, 1600));
+        assert.equal(await card("clipped-code").getByRole("link").count(), 0);
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});

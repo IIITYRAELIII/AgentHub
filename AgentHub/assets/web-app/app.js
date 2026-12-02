@@ -7535,7 +7535,7 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
-function appendMarkdownLinkToken(target, token, resolveLink) {
+function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true } = {}) {
   const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
   const destination = parts?.[2] ?? "";
   const title = destination.endsWith('"')
@@ -7558,7 +7558,7 @@ function appendMarkdownLinkToken(target, token, resolveLink) {
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
   if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
   target.append(link);
-  appendLocalResourceOverflow(target, link, targetLink, parts[1]);
+  if (showLocalActions) appendLocalResourceOverflow(target, link, targetLink, parts[1]);
 }
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
@@ -7623,7 +7623,7 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
   target.append(document.createTextNode(text.slice(cursor)));
 }
 
-function appendReportPreviewLine(target, line, end = line.length) {
+function appendReportPreviewLine(target, line, end, resolveLink) {
   let cursor = 0;
   for (const { index, token } of MessageView.inlineMarkdownTokens(line, end)) {
     const before = line.slice(0, index);
@@ -7631,11 +7631,12 @@ function appendReportPreviewLine(target, line, end = line.length) {
     if (token.startsWith("*")) {
       const width = token.startsWith("**") ? 2 : 1;
       target.append(line.slice(cursor, index + width));
-      appendReportPreviewLine(target, token.slice(width, -width));
+      const content = token.slice(width, -width);
+      appendReportPreviewLine(target, content, content.length, resolveLink);
       target.append(token.slice(-width));
     } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
       target.append(line.slice(cursor, index));
-      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+      appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions: false });
     } else {
       continue;
     }
@@ -8442,9 +8443,13 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
       renderPreview: (target) => {
         const { text, sourceLine } = deferredPreview;
         const preview = el("p", { class: "msg-deferred-preview" });
-        if (sourceLine && /agent-hub:\/\/task\//iu.test(text)
-          && !MessageView.markdownFenceStart(sourceLine)) {
-          appendReportPreviewLine(preview, sourceLine, text.length);
+        if (sourceLine && text.includes("](") && !MessageView.markdownFenceStart(sourceLine)) {
+          let fileContext;
+          appendReportPreviewLine(preview, sourceLine, text.length, (raw) => {
+            const value = markdownLinkValue(raw);
+            return TaskReferences.link(value)
+              ?? desktopFileLink(value, fileContext ??= currentFileLinkContext(task));
+          });
         } else {
           preview.textContent = text;
         }
