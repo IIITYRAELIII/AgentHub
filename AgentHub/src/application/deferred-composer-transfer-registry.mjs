@@ -24,7 +24,6 @@ function validIdentity(value) {
 
 export class DeferredComposerTransferRegistry {
   #values = new Map();
-  #unconfirmed = new Set();
   #claims = new Map();
   #cleanup;
   #persist;
@@ -61,7 +60,6 @@ export class DeferredComposerTransferRegistry {
     const expired = [];
     const unfinishedCleanup = [];
     this.#values.clear();
-    this.#unconfirmed.clear();
     this.#claims.clear();
     for (const value of Array.isArray(values) ? values : []) {
       // The queue or provider still owns this original. This grant owns no cleanup.
@@ -82,7 +80,12 @@ export class DeferredComposerTransferRegistry {
         effectAccepted: value?.effectAccepted === true,
         cleanupCompleted: value?.cleanupCompleted === true,
         expiresAt: new Date(expiresAtMs).toISOString(),
+        ...(value.ownershipPending === true ? { ownershipPending: true } : {}),
       };
+      if (restored.ownershipPending) {
+        if (this.#values.size < this.#limit) this.#values.set(token, restored);
+        continue;
+      }
       if (expiresAtMs <= this.#now()) {
         if (restored.cleanupCompleted) continue;
         this.#values.set(token, restored);
@@ -143,16 +146,14 @@ export class DeferredComposerTransferRegistry {
       effectAccepted: false,
       cleanupCompleted: false,
       expiresAt: new Date(this.#now() + this.#ttlMs).toISOString(),
+      ...(removeFromQueue ? { ownershipPending: true } : {}),
     });
-    if (removeFromQueue) {
-      this.#unconfirmed.add(normalizedToken);
-      removeFromQueue();
-    }
+    removeFromQueue?.();
   }
 
   confirm(value) {
     const stored = this.#values.get(value?.token);
-    if (stored && stored.id === value.id) this.#unconfirmed.delete(stored.token);
+    if (stored && stored.id === value.id) delete stored.ownershipPending;
   }
 
   forget(value) {
@@ -161,18 +162,17 @@ export class DeferredComposerTransferRegistry {
     const stored = token ? this.#values.get(token) : null;
     if (!stored || stored.id !== id) return false;
     this.#values.delete(token);
-    this.#unconfirmed.delete(token);
     return true;
   }
 
   #retireExpired(token, stored) {
+    if (stored.ownershipPending) return;
     this.#ready = this.#ready.catch(() => {}).then(async () => {
-      if (this.#values.get(token) !== stored || Date.parse(stored.expiresAt) > this.#now()) return;
+      if (this.#values.get(token) !== stored || stored.ownershipPending || Date.parse(stored.expiresAt) > this.#now()) return;
       try {
         if (!stored.cleanupCompleted) await this.#cleanup(stored.item);
         stored.cleanupCompleted = true;
         this.#values.delete(token);
-        this.#unconfirmed.delete(token);
         await this.#persist().catch(() => {});
       } catch {
         // A failed cleanup keeps the expired record as a durable obligation.
@@ -187,7 +187,7 @@ export class DeferredComposerTransferRegistry {
     const clientId = String(clientUserMessageId ?? "").trim();
     if (stored && Date.parse(stored.expiresAt) <= this.#now()) this.#retireExpired(token, stored);
     if (!stored || stored.id !== id || Date.parse(stored.expiresAt) <= this.#now()
-      || this.#unconfirmed.has(token)
+      || stored.ownershipPending
       || !sameIdentity(stored.identity, target)
       || (stored.claimedBy && stored.claimedBy !== clientId)) return null;
     return {
@@ -204,7 +204,7 @@ export class DeferredComposerTransferRegistry {
     const id = String(value?.id ?? "").trim();
     const clientId = String(clientUserMessageId ?? "").trim();
     const stored = token ? this.#values.get(token) : null;
-    if (!clientId || !stored || stored.id !== id
+    if (!clientId || !stored || stored.id !== id || stored.ownershipPending
       || Date.parse(stored.expiresAt) <= this.#now()
       || !sameIdentity(stored.identity, target)) return null;
     if (stored.claimedBy && stored.claimedBy !== clientId) return null;
@@ -243,7 +243,7 @@ export class DeferredComposerTransferRegistry {
     const id = String(value?.id ?? "").trim();
     const clientId = String(clientUserMessageId ?? "").trim();
     const stored = token ? this.#values.get(token) : null;
-    if (!stored || stored.id !== id || !clientId || stored.claimedBy !== clientId) return false;
+    if (!stored || stored.id !== id || stored.ownershipPending || !clientId || stored.claimedBy !== clientId) return false;
     if (!stored.effectAccepted) {
       stored.effectAccepted = true;
       try {

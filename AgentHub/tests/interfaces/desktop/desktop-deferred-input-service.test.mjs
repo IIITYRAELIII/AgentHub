@@ -619,8 +619,18 @@ test("Desktop deferred composer commit is restored with exact ownership and expi
   const prepared = await service.handle({ id: item.id, action: "composer-prepare" });
   await service.handle({ id: item.id, action: "composer-commit", token: prepared.token });
 
-  const restored = new DeferredComposerTransferRegistry({ ttlMs: 1_000, now: () => now });
-  await restored.restore(durableTransfers);
+  let unexpectedCleanups = 0;
+  assert.equal(durableTransfers[0].ownershipPending, true);
+  const pending = new DeferredComposerTransferRegistry({ ttlMs: 1_000, now: () => now,
+    cleanup: async () => { unexpectedCleanups++; } });
+  const key = { id: item.id, token: prepared.token };
+  await pending.restore(durableTransfers);
+  assert.equal(pending.resolve(key, item, { clientUserMessageId: "retry-1" }), null);
+  assert.equal(await pending.claim(key, item, { clientUserMessageId: "retry-1" }), null);
+  let cleaned = 0;
+  const restored = new DeferredComposerTransferRegistry({ ttlMs: 1_000, now: () => now,
+    cleanup: async (owned) => { if (owned.temporaryFiles[0] === "stored.png") cleaned++; } });
+  await restored.restore(transfers.snapshot());
   assert.ok(restored.resolve({ id: item.id, token: prepared.token }, {
     provider: "codex", threadId: "thread-1", streamId: "stream-1",
   }, { clientUserMessageId: "retry-1" }));
@@ -632,6 +642,14 @@ test("Desktop deferred composer commit is restored with exact ownership and expi
   assert.equal(restored.resolve({ id: item.id, token: prepared.token }, {
     provider: "codex", threadId: "thread-1", streamId: "stream-1",
   }, { clientUserMessageId: "retry-1" }), null);
+  await restored.ready();
+  assert.equal(cleaned, 1);
+  await pending.restore(durableTransfers);
+  assert.equal(pending.itemForCommit(key), null);
+  assert.equal(pending.resolve(key, item, { clientUserMessageId: "retry-1" }), null);
+  await pending.ready();
+  assert.equal(pending.snapshot()[0].ownershipPending, true);
+  assert.equal(unexpectedCleanups, 0);
 });
 
 test("Desktop deferred composer treats an unaudited interstream envelope as visible user text", async () => {
@@ -702,6 +720,50 @@ test("Desktop deferred composer transfer release restores the previous queue pau
   assert.equal(item.composerTransfer, undefined);
   assert.equal(item.paused, undefined);
   assert.deepEqual(scheduled, [0]);
+});
+
+test("composer release refuses draft rollback if dispatch wins while the save waits", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub626-composer-release-"));
+  const store = new RuntimeStateStore({ dataDir: directory });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const item = { id: "original-item", clientUserMessageId: "original-message",
+    provider: "codex", threadId: "thread", streamId: "stream", projectRoot: directory, input: "queued draft" };
+  const queuedInputs = new Map([[item.id, item]]);
+  const receipts = new MessageReceiptRegistry();
+  receipts.reserve(item, "exact-fingerprint", { id: item.id, accepted: true, deferred: true, queued: true });
+  await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+  const persist = () => store.save({ queuedInputs: [...queuedInputs.values()], desktopMessageReceipts: receipts.snapshot() });
+  const dispatcher = new DeferredInputController({
+    pendingInputs: new Map(), queuedInputs, isBlocked: async () => false, persist,
+    persistDispatch: entry => store.reserveDeferredDispatch(entry, receipts.get(item)),
+    start: async () => {
+      await store.transitionMessageCommand({ clientUserMessageId: item.clientUserMessageId,
+        state: "started", result: { id: item.id, providerAccepted: true, turnId: "accepted-turn" } });
+      return { id: "run", turnId: "accepted-turn" };
+    },
+    updateMessage: async () => {},
+  });
+  const service = createService(item, {
+    pendingInputs: new Map(), queuedInputs, isProcessing: id => dispatcher.isProcessing(id),
+    persistCancellation: (value, options) => store.cancelDeferredInput(value, options),
+    saveState: async () => {
+      if (!item.composerTransfer) await dispatcher.process(item.id);
+      await persist();
+    },
+    scheduleQueued: () => assert.fail("the accepted original must not be scheduled again"),
+  });
+  const identity = { id: item.id, clientUserMessageId: item.clientUserMessageId };
+  const prepared = await service.handle({ ...identity, action: "composer-prepare" });
+  await assert.rejects(service.handle({ ...identity, action: "composer-release", token: prepared.token }), {
+    code: "ERR_DEFERRED_CANCEL_UNCONFIRMED",
+  });
+  assert.equal(queuedInputs.has(item.id), false);
+  const record = store.messageCommand(item.clientUserMessageId);
+  assert.equal(record.state, "started");
+  assert.equal(record.result.turnId, "accepted-turn");
 });
 
 test("Desktop deferred input rejects the legacy text-only edit path", async () => {

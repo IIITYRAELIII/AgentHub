@@ -110,7 +110,7 @@ export class DesktopDeferredInputService {
       }));
       if (action === "composer-prepare") return this.#prepareComposerTransfer(item, save);
       if (action === "composer-commit") return this.#commitComposerTransfer(item, params.token, save, measure);
-      return this.#releaseComposerTransfer(item, params.token, save);
+      return this.#releaseComposerTransfer(item, params.token, save, measure);
     }
     if (item.composerTransfer) {
       throw new Error("Сообщение уже возвращается в композер");
@@ -488,8 +488,17 @@ export class DesktopDeferredInputService {
       committed: true, message: "Сообщение возвращено в композер" };
   }
 
-  async #releaseComposerTransfer(item, token, save) {
+  async #releaseComposerTransfer(item, token, save, measure) {
     const d = this.#d;
+    const assertAvailable = () => {
+      if ((d.pendingInputs.get(item.id) ?? d.queuedInputs.get(item.id)) !== item
+        || item.dispatchingAt || d.isProcessing(item.id)) {
+        throw Object.assign(new Error("Сообщение уже отправляется; отмена переноса не подтверждена"), {
+          code: "ERR_DEFERRED_CANCEL_UNCONFIRMED",
+        });
+      }
+    };
+    assertAvailable();
     const normalizedToken = String(token ?? "").trim();
     if (!item.composerTransfer) {
       return { accepted: true, id: item.id, released: true };
@@ -505,9 +514,17 @@ export class DesktopDeferredInputService {
     try {
       await save();
     } catch (error) {
+      await d.persistCancellation?.(item, { checkComposer: true });
+      assertAvailable();
       this.#restoreItemState(item, previous);
       throw error;
     }
+    // Saving can yield to the dispatcher. Only a still-owned queue row can
+    // authorize the client to discard the restored draft.
+    await measure("composer-release-readback", () => d.persistCancellation?.(item, {
+      checkComposer: true, composerToken: null,
+    }));
+    assertAvailable();
     if (d.queuedInputs.has(item.id) && !wasPaused) d.scheduleQueued(item, 0);
     return { accepted: true, id: item.id, released: true };
   }

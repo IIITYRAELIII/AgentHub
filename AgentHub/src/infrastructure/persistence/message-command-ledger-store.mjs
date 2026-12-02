@@ -1146,7 +1146,7 @@ export class MessageCommandLedgerStore {
     return record.item ?? { id: itemId, clientUserMessageId: record.clientUserMessageId };
   }
 
-  cancelQueuedInput(item, { composerToken, checkComposer = false } = {}) {
+  cancelQueuedInput(item, { composerToken, checkComposer = false, legacyComposerGrant = false } = {}) {
     const record = this.get(item?.clientUserMessageId);
     if (!record) return { owned: false }; // Existing raw legacy snapshot owner.
     const storedId = record.item?.id ?? record.result?.id ?? record.receipt?.result?.id;
@@ -1156,11 +1156,24 @@ export class MessageCommandLedgerStore {
       });
     };
     if (storedId !== item.id) return refuse();
-    if (record.state === "cancelled" && !checkComposer) return { owned: true, duplicate: true, record };
-    if ((checkComposer || composerToken) && (!sameComposerItem(record.item, item)
-      || (composerToken && record.item.composerTransfer?.token !== composerToken))) return refuse();
     const providerAccepted = [record.result, record.receipt?.result]
       .some(result => result?.providerAccepted === true || result?.steered === true);
+    if (record.state === "cancelled" && !checkComposer) {
+      if (composerToken) {
+        if (providerAccepted || record.result?.turnId || record.receipt?.result?.turnId
+          || record.result?.expired === true) return refuse();
+        if (!legacyComposerGrant) {
+          const reserved = record.item ?? (record.archivedAtMs == null ? null : parseJsonOrNull(this.#database.prepare(`
+            SELECT item_json FROM message_command_terminal_archive WHERE client_user_message_id = ? AND state = 'cancelled'
+          `).get(record.clientUserMessageId)?.item_json));
+          if (record.result?.cancellationScope !== "future-hub-dispatch" || !sameComposerItem(reserved, item)
+            || reserved.composerTransfer?.token !== composerToken) return refuse();
+        }
+      }
+      return { owned: true, duplicate: true, record };
+    }
+    if ((checkComposer || composerToken) && (!sameComposerItem(record.item, item)
+      || (composerToken !== undefined && (record.item.composerTransfer?.token ?? null) !== composerToken))) return refuse();
     if (checkComposer && providerAccepted) return refuse("Сообщение уже принято провайдером");
     if (!["accepted", "queued", "attention-required"].includes(record.state)
       || providerAccepted) return refuse();
@@ -1182,14 +1195,17 @@ export class MessageCommandLedgerStore {
       .flatMap(items => Array.isArray(items) ? items.map(item => item?.id) : []));
     for (const grant of value.deferredComposerTransfers) {
       const item = grant?.item;
-      if (!item?.clientUserMessageId || grant.blocked) continue;
+      if (!item || grant.blocked) continue;
       if (!grant.token || grant.id !== item.id || queued.has(item.id) || item.composerTransfer?.token !== grant.token
         || !sameComposerItem(item, { ...grant.identity, id: grant.id })) {
         grant.blocked = true;
         continue;
       }
       try {
-        this.cancelQueuedInput(item, { composerToken: grant.token });
+        if (item.clientUserMessageId) this.cancelQueuedInput(item, {
+          composerToken: grant.token, legacyComposerGrant: grant.ownershipPending !== true,
+        });
+        delete grant.ownershipPending;
       } catch (error) {
         if (error?.code !== "ERR_DEFERRED_CANCEL_UNCONFIRMED") throw error;
         grant.blocked = true;
