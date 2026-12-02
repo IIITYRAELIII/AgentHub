@@ -10,9 +10,16 @@ semantics. The retained answer remains the original text.
 
 The existing task-history control always resolves the source Thread from the
 Stream catalog, then reads the exact terminal item and matching marker digest
-from the Codex rollout in its existing worker. The browser supplies no file
-path to the read operation. History and the live message model carry only the
-reference text. The rollout and available artifact remain the sources on reopen.
+from the Codex rollout in a dedicated lane of the rollout worker. General
+history and accounting reads use their own lane. The addressed reader verifies
+the session header and may seek backwards to locate a candidate turn start.
+The first lookup checks the full preceding range for records of the requested
+turn. An earlier occurrence goes through the ordered reader. A completed
+lookup remembers the verified start and terminal offsets for the same unchanged
+rollout. Reopen checks just that range and the session header. A changed rollout
+during lookup cannot authorize an artifact. Saved final aliases are resolved
+against the first authoritative terminal of the turn. The browser supplies no
+file path. The rollout and available artifact remain the sources on reopen.
 
 New files may live in the Hub-owned attachments directory under
 `visualizations/<Codex Thread ID>/<title>.html`. A direct child of the old
@@ -20,7 +27,7 @@ attachments directory is readable only with native successful creation in the
 same turn and a modification time inside that turn. Canonical containment,
 file identity, single-link and size checks apply to both. The legacy path is
 read-only compatibility for older turns and only useful while those direct
-files are present. Recording contours do not read captured production rollouts.
+files are present.
 The normal Codex launch prepares that exact directory and announces it in its
 current application context. Workspace-write grants the project and that one
 output directory. The shared parent and other Thread directories are outside

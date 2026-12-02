@@ -7,7 +7,7 @@ Workspace/project folder roots, including when no roots are configured. Location
 does not require a folder allowlist, per-file grant or confirmation. Local browser
 download/copy and local/trusted-device runtime reveal retain their current
 authentication modes. Trusted-device downloads retain their existing one-time
-File Bridge tickets; they do not gain the direct local-browser endpoint.
+File Bridge tickets. Direct Workspace file download remains local-browser only.
 Android WebView requests the same one-time ticket using its HttpOnly device
 session, fetches the bytes from the same origin, and passes them to the
 existing Android document picker within its 20 MiB save limit. The native
@@ -18,11 +18,13 @@ are not an access boundary for these actions. Creating a public external share
 is a separate action with its existing owner and publication policy.
 See [ADR-HUB-447](../decisions/ADR-HUB-447-local-file-location.md).
 
-Chat previews for image files share the direct local GET path resolver. Only
-the image preview response is available to a verified local VS Code webview
-session. Trusted-device download tickets, reveal, copy and ordinary download
-retain their own authentication rules. Image responses remain sandboxed on
-direct navigation, including when the source is SVG.
+Chat previews for image files share the existing GET path resolver.
+The image response is available to protected local browsers, verified local
+VS Code webviews and server-verified trusted-device sessions. Hub checks the
+session on each request. Domain and forwarding headers convey no proof.
+Image responses are non-cacheable and restricted to same-origin embedding.
+Direct navigation retains attachment disposition and CSP sandbox, including
+for SVG. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
 
 ## Runtime command transport
 
@@ -88,6 +90,55 @@ or migration authority is introduced.
   a different confirmation name fails. A permanently deleted Workspace ID is
   not reusable.
 
+## Workspace folder catalog
+
+The existing Workspace catalog owns one-level declared folders, including empty
+ones. Schema 16 assigns a stable ID and revision to each live folder while
+membership remains in the original `settings.catalogFolder` field. Rename and
+member/name changes invalidate the revision; deleted identities remain
+tombstoned. A same-name replacement is a different destination.
+
+Schema 17 adds a non-null optional comment, defaulting existing folders to ""
+without changing their identity/revision. The existing folder command owner
+updates name (the existing 80-character normalization) and comment (at most
+1000 characters, matching Workspace) together under one identity/revision CAS
+and the same transaction/receipt. Comment-only edits and clearing are supported;
+comment changes advance the folder/catalog revision. Checked legacy rename
+preserves the comment and its original receipt identity. There is no second
+comment store, connection, transport route or mutation queue.
+
+Folder deletion requires an exact server preview of the folder identity,
+revision and all member IDs/names, including archived Workspaces. Confirmation
+removes only the folder and moves every member to the root, «Без папки».
+Workspace/Stream/Thread/Task data, settings, files and history are preserved.
+A stale preview rejects with a new preview and requires another explicit
+confirmation. Unknown or recursive structure cannot authorize deletion.
+
+Move and rename retain their existing command aliases but require request ID
+and checked identity/revision inputs; name-only old clients fail closed and
+must reload. Moves also bind the source folder ID. No generic settings update
+may overwrite membership; the dedicated checked move owns it. Workspace
+creation into a selected folder checks the exact captured destination.
+
+The same existing SQLite transaction/savepoint and asynchronous mutation owner
+commit each folder effect with its exact terminal domain receipt. Duplicate
+request/argument bindings read that result; a changed binding refuses.
+Unexpected transaction/persistence failure rolls back the whole transaction
+and cannot be presented as a known rejection by the client. A lost reply stays
+UNKNOWN until an addressed read of the original request confirms a terminal
+receipt. Absence of that receipt or a matching snapshot grants no replay or
+success authority.
+
+Migration seeds identities once from all retained membership rows. Existing
+browser-local declared names have one explicit import boundary: the client
+submits its bounded legacy list once, then clears it only on confirmed success.
+Retired names cannot be resurrected by stale legacy imports. Explicit later
+creation may reuse a name with a fresh identity. The legacy import adapter can
+be removed when supported installed clients no longer retain those local lists;
+it is never a parallel catalog after the canonical snapshot is present.
+
+See [ADR-HUB-121](../decisions/ADR-HUB-121-workspace-folder-catalog.md).
+
 ## Cards and menus
 
 - The Codex Stream model dropdown ends with the separate action
@@ -118,8 +169,8 @@ they do not depend on the complete desktop snapshot fitting the IPC response.
 The paired client updates account cards before binding the starter's local URL,
 preserving unrelated state without a second full snapshot request. Protected
 local session/WebView proof takes precedence over coexisting device credentials
-only on the existing unforwarded local boundary; remote device authority never
-grants local-only sign-in commands.
+only on the existing unforwarded local boundary. Provider sign-in remains local;
+GitHub browser sign-in uses the regular authenticated Hub control (ADR-HUB-610).
 
 - Account cards display the provider's current account email or authentication
   method, separately from the state of a login attempt. Idle/succeeded attempt
@@ -253,7 +304,7 @@ and lifecycle outcome remain available as history.
 
 The bounded local squash bootstrap is the only exception to the ordinary
 Test-to-Test admission precondition. It may start with the survivor in Progress
-only when that survivor still has its exact previously accepted Test result and
+only when that survivor still has its exact previously accepted Integrate result and
 the source remains in Test. The pending lifecycle transition does not project a
 synthetic Test state. The survivor becomes Test, and the source returns to
 Progress, only in the same two-row commit after exact cutover and squash Git

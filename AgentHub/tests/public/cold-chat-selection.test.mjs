@@ -7,6 +7,107 @@ import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructur
 import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("a cold Stream opens its shell while selection and history responses are held", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const released = Promise.withResolvers();
+  const dispatched = Promise.withResolvers();
+  const requests = new Map();
+  const historyRequests = [];
+  const traceEvents = [];
+  try {
+    page.on("request", request => {
+      if (request.url().endsWith("/api/command-trace/client-events")) traceEvents.push(...request.postDataJSON().events);
+    });
+    const assetOverrides = process.env.AGENT_HUB_TEST_CLIENT_ASSET
+      ? { "hub-client.js": await readFile(process.env.AGENT_HUB_TEST_CLIENT_ASSET, "utf8") } : {};
+    const errors = await openFixture(page, { surface: "web", assetOverrides });
+    await page.route(url => url.pathname === "/api/control", async route => {
+      const { action, params, clientHttpRequestId } = route.request().postDataJSON();
+      if (params.streamId !== "stream-b" || !["select-task", "task-history"].includes(action)) return route.fallback();
+      if (action === "task-history") historyRequests.push(params);
+      if (!requests.has(action)) requests.set(action, {
+        traceId: params.clientTraceId, clientHttpRequestId, url: route.request().url(),
+      });
+      if (requests.size === 2) dispatched.resolve();
+      await released.promise;
+      await route.fulfill({
+        headers: { "Server-Timing": `hub-${action === "select-task" ? "control" : "history"};desc="${clientHttpRequestId}"` },
+        json: { ok: true, result: action === "select-task" ? { snapshotDeferred: true } : {
+        provider: "codex", streamId: "stream-b", threadId: "thread-b",
+        start: 0, end: 1, total: 1, nextBefore: null, version: "late-b",
+        items: [{ id: "late-final-b", status: "completed", prompt: "Late B question", answer: "Late B answer" }],
+      } } }).catch(() => {});
+    });
+    await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+    await dispatched.promise;
+    const pane = page.locator("[data-chat-pane]");
+    await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-b",
+      null, { timeout: 2000 });
+    assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-b");
+    assert.equal(new URL(page.url()).hash, "#/chat/stream/stream-b");
+    assert.equal(await page.locator("[data-history-loader][data-loading]:visible").count(), 1);
+    assert.equal(await pane.getByText("Late B answer").count(), 0);
+    const selection = requests.get("select-task");
+    assert.ok(selection.traceId);
+    assert.equal(selection.traceId, requests.get("task-history").traceId);
+    assert.ok(selection.clientHttpRequestId);
+    assert.equal(new URL(selection.url).searchParams.get("controlTrace"), selection.clientHttpRequestId);
+    const refreshWhileCold = async (version, completed = false) => {
+      const snapshotReply = page.waitForResponse(response => new URL(response.url()).pathname === "/api/snapshot",
+        { timeout: 7000 });
+      await page.evaluate(({ version, completed }) => {
+        const fixture = window.__agentHubFixture;
+        const tasks = completed ? fixture.snapshot.tasks.map(task => task.streamId === "stream-b"
+          ? { ...task, lastAnswerTurnId: "late-final-b", lastAnswerAt: "2026-11-29T20:00:00.000Z" }
+          : task) : fixture.snapshot.tasks;
+        fixture.snapshot = { ...fixture.snapshot, version, tasks };
+        window.emit("connection:retry", {});
+      }, { version, completed });
+      assert.equal((await (await snapshotReply).json()).version, version);
+    };
+    await refreshWhileCold("snapshot-during-cold-selection");
+    await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const trace = window.AgentHubCommandTrace;
+      while (trace.diagnostics().pending || trace.diagnostics().flushing) {
+        await trace.flush();
+        if (trace.diagnostics().failedBatches) throw new Error("fixture trace reporter failed");
+        if (trace.diagnostics().flushing) await new Promise(requestAnimationFrame);
+      }
+    });
+    assert.ok(traceEvents.some(event => event.commandId === selection.traceId
+      && event.metadata?.action === "stream-shell-paint" && event.outcome === "succeeded"));
+    assert.equal(historyRequests.length, 1, "the unchanged snapshot must not dispatch a second cold page");
+    const notificationRead = page.waitForRequest(request => {
+      if (new URL(request.url()).pathname !== "/api/control") return false;
+      const body = request.postDataJSON();
+      return body?.action === "task-history" && body.params?.streamId === "stream-b"
+        && body.params.coldHistory !== true;
+    }, { timeout: 7000 });
+    await refreshWhileCold("answer-completed-during-cold-selection", true);
+    await notificationRead;
+    const abortedHistory = page.waitForEvent("requestfailed", {
+      predicate: request => request.url().includes("/api/control")
+        && request.postDataJSON()?.action === "task-history"
+        && request.postDataJSON()?.params.streamId === "stream-b"
+        && request.postDataJSON()?.params.coldHistory === true,
+      timeout: 3000,
+    });
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-a");
+    await abortedHistory;
+    released.resolve();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-a");
+    assert.equal(await pane.getByText("Late B answer").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    released.resolve();
+    await browser.close();
+  }
+});
+
 for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary", true]]) {
   test(`cold ${shape} ${mobile ? "mobile" : "desktop"} chat displays its full exchange and confirms read before selection reply`,
     { timeout: 30000 }, async () => {
@@ -125,6 +226,8 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
         assert.ok(finalText.includes("Full final beginning") && finalText.includes("Full final ending"));
         measurements.fullExchangeMs = performance.now() - started;
         stage = "read-clear";
+        assert.equal(measurements.read, null);
+        await page.locator('[data-chat-answer-list] [data-ready-turn="final-b"]').click();
         await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute("data-answer-ready"));
         measurements.clearMs = performance.now() - started;
         await page.evaluate(async () => {
@@ -207,7 +310,7 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
           await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
           await page.waitForFunction(() => document.querySelector('[data-chat-pane]')?.dataset.streamChatTaskId === "stream-a");
           const replyReceived = page.waitForResponse(response => {
-            if (!response.url().endsWith("/api/control")) return false;
+            if (new URL(response.url()).pathname !== "/api/control") return false;
             const body = response.request().postDataJSON();
             return body.action === "select-task" && body.params.streamId === "stream-b";
           });
@@ -233,3 +336,221 @@ for (const [shape, mobile] of [["ordinary", false], ["heavy", false], ["ordinary
       }
     });
 }
+
+test("opening and reloading a Stream URL paints its local page before the ordered selection reply",
+  { timeout: 30000 }, async () => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const selections = [];
+    const reads = [];
+    const previews = [Promise.withResolvers(), Promise.withResolvers()];
+    const previewReplies = [];
+    const pageHistory = {
+      provider: "codex", streamId: "stream-b", threadId: "thread-b",
+      start: 20, end: 50, total: 50, nextBefore: 20, version: "direct-route-latest",
+      items: Array.from({ length: 30 }, (_, index) => ({
+        id: "route-turn-" + index, status: "completed",
+        prompt: "Route question " + index, answer: "Route answer " + index,
+        ...(index === 29 ? { messages: [{
+          role: "user", itemId: "route-screenshot-request", text: "Route question 29",
+          attachments: [{ name: "history.png", type: "image/png", thumbnailUrl: "/held-history-thumbnail.png" }],
+        }] } : {}),
+      })),
+    };
+    try {
+      const errors = await openFixture(page, {
+        surface: "web", initialHash: "#/chat/stream/stream-b",
+        holdRecoveryAuthority: true, expectedTaskId: null,
+      });
+      await page.route("**/held-history-thumbnail.png", async route => {
+        const reply = Promise.withResolvers();
+        previews[previewReplies.length].resolve(reply);
+        previewReplies.push(reply);
+        await reply.promise;
+        await route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>',
+        }).catch(() => {});
+      });
+      await page.route(url => url.pathname === "/api/control", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (params?.streamId !== "stream-b") return route.fallback();
+        if (action === "open-task" || action === "select-task") {
+          const reply = Promise.withResolvers();
+          selections.push({ action, params, reply });
+          await reply.promise;
+          await route.fulfill({ json: { ok: true, result: action === "open-task"
+            ? { history: pageHistory, snapshotDeferred: true } : { snapshotDeferred: true } } }).catch(() => {});
+        } else if (action === "task-history" && params.coldHistory === true) {
+          reads.push(params);
+          await route.fulfill({ json: { ok: true, result: pageHistory } });
+        } else if (action === "task-history") {
+          await route.fulfill({ json: { ok: true, result: { ...pageHistory, notModified: true, items: [] } } });
+        } else {
+          await route.fallback();
+        }
+      });
+
+      for (let visit = 0; visit < 2; visit += 1) {
+        if (visit) await page.reload({ waitUntil: "load" });
+        await page.waitForFunction(() => {
+          window.__releaseComposerRecoveryAuthority?.();
+          return window.AgentHub?.composerRecoveryDiagnostics()?.restored === true;
+        });
+        await page.waitForFunction(() => document.querySelectorAll("[data-chat-log] [data-item-id]").length === 40,
+          null, { timeout: 5000 });
+        const pane = page.locator("[data-chat-pane]");
+        assert.equal(await pane.getAttribute("data-stream-chat-task-id"), "stream-b");
+        assert.ok(await pane.getByText("Route answer 29", { exact: true }).isVisible());
+        const thumbnail = pane.locator('img[alt="history.png"]');
+        assert.equal(await thumbnail.getAttribute("loading"), "lazy");
+        await thumbnail.scrollIntoViewIfNeeded();
+        await thumbnail.waitFor({ state: "visible" });
+        assert.equal(await thumbnail.evaluate(img => img.naturalWidth), 0);
+        const previewResponse = page.waitForResponse(response => response.url().endsWith("/held-history-thumbnail.png"));
+        const preview = await previews[visit].promise;
+        preview.resolve();
+        await previewResponse;
+        assert.equal(selections.length, visit + 1);
+        assert.equal(reads.length, visit + 1);
+        assert.equal(selections[visit].action, "select-task");
+        assert.equal(selections[visit].params.deferSnapshot, true);
+        assert.ok(reads[visit].clientTraceId);
+        assert.equal(reads[visit].clientTraceId, selections[visit].params.clientTraceId);
+        const selectionResponse = page.waitForResponse(response => response.request().postDataJSON()?.action === "select-task");
+        selections[visit].reply.resolve();
+        await selectionResponse;
+      }
+      assert.deepEqual(errors, []);
+    } finally {
+      for (const { reply } of selections) reply.resolve();
+      for (const reply of previewReplies) reply.resolve();
+      await browser.close();
+    }
+  });
+
+for (const prioritySource of ["initial snapshot", "selection response", "deferred snapshot"])
+  test(`a cold Stream paints its page and opens a missing priority answer from the ${prioritySource}`,
+  { timeout: 15000 }, async () => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const releaseSelection = Promise.withResolvers();
+    const releaseAddressed = Promise.withResolvers();
+    const initial = snapshot();
+    const task = initial.tasks.find(task => task.streamId === "stream-b");
+    const priority = { provider: task.provider, threadId: task.threadId, turnId: "priority-turn",
+      revision: 1, completedAt: "2026-11-09T10:00:00Z" };
+    Object.assign(task, { unread: true, priorityFinal: priority, latestFinal: priority });
+    const selected = structuredClone(initial);
+    selected.version = "selected-priority-stream";
+    for (const entry of selected.tasks) entry.selected = entry.streamId === task.streamId;
+    if (prioritySource !== "initial snapshot") {
+      Object.assign(task, { unread: false, priorityFinal: null, latestFinal: null });
+    }
+    const history = {
+      provider: task.provider, streamId: task.streamId, threadId: task.threadId,
+      start: 0, end: 1, total: 1, version: "before-priority",
+      items: [{ id: "previous-turn", status: "completed", completedAt: "2026-11-09T09:00:00Z",
+        answer: "First page answer" }],
+    };
+    const focusedTurn = { provider: priority.provider, taskThreadId: priority.threadId, turnThreadId: priority.threadId,
+      turnId: priority.turnId, terminalRevision: priority.revision, completedAt: priority.completedAt,
+      status: "completed", answer: "Exact priority answer" };
+    const addressedHistory = { ...history, end: 2, total: 2, version: "exact-priority",
+      items: [...history.items, { id: priority.turnId, status: focusedTurn.status, answer: focusedTurn.answer,
+        completedAt: priority.completedAt, terminalRevision: priority.revision }] };
+    const reads = [];
+    let coldTraceId;
+    try {
+      const errors = await openFixture(page, {
+        surface: "web", initialHash: "#/chat/stream/stream-b", expectedTaskId: null,
+        holdRecoveryAuthority: true, fixtureSnapshot: initial,
+      });
+      await page.route(url => url.pathname === "/api/control", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (params?.streamId !== task.streamId) return route.fallback();
+        const reply = result => route.fulfill({ json: { ok: true, result } });
+        if (action === "select-task") {
+          await releaseSelection.promise;
+          if (prioritySource === "deferred snapshot") {
+            await page.evaluate(value => { window.__agentHubFixture.snapshot = value; }, selected);
+            return reply({ snapshotDeferred: true });
+          }
+          return reply(selected);
+        }
+        if (action === "task-history") {
+          if (params.coldHistory) coldTraceId = params.clientTraceId;
+          return reply(history);
+        }
+        if (action === "open-turn") {
+          await releaseAddressed.promise;
+          return reply({ snapshot: selected, history: addressedHistory, focusedTurn });
+        }
+        if (action === "mark-task-read") {
+          reads.push(params.final);
+          return reply({ marked: true, final: priority, cursor: {
+            answerTurnId: priority.turnId, answerRevision: priority.revision,
+            answerAtMs: Date.parse(priority.completedAt),
+          } });
+        }
+        return route.fallback();
+      });
+      await page.waitForFunction(() => {
+        window.__releaseComposerRecoveryAuthority?.();
+        return window.AgentHub?.composerRecoveryDiagnostics()?.restored === true;
+      });
+      const log = page.locator("[data-chat-log]");
+      await log.getByText("First page answer", { exact: true }).waitFor({ state: "visible", timeout: 5000 });
+      const exact = log.getByText("Exact priority answer", { exact: true });
+      assert.equal(await exact.count(), 0);
+      assert.deepEqual(reads, []);
+      const request = page.waitForRequest(req => req.method() === "POST"
+        && req.postDataJSON()?.action === "open-turn", { timeout: 4500 });
+      releaseSelection.resolve();
+      const { params } = (await request).postDataJSON();
+      assert.equal(params.provider, priority.provider);
+      assert.equal(params.streamId, task.streamId);
+      assert.equal(params.taskThreadId, priority.threadId);
+      assert.equal(params.turnThreadId, priority.threadId);
+      assert.equal(params.turnId, priority.turnId);
+      assert.equal(params.answerRevision, priority.revision);
+      assert.ok(coldTraceId);
+      assert.equal(params.clientTraceId, coldTraceId);
+      assert.deepEqual(reads, []);
+      const ack = page.waitForResponse(response => response.request().method() === "POST"
+        && response.request().postDataJSON()?.action === "mark-task-read", { timeout: 5000 });
+      releaseAddressed.resolve();
+      await exact.waitFor({ state: "visible", timeout: 5000 });
+      await ack;
+      assert.deepEqual(reads.map(({ turnId, revision }) => [turnId, revision]), [[priority.turnId, priority.revision]]);
+      assert.deepEqual(errors, []);
+    } finally {
+      releaseSelection.resolve();
+      releaseAddressed.resolve();
+      await browser.close();
+    }
+  });
+
+test("a short live projection cannot shrink the first history window", { timeout: 15000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  try {
+    const errors = await openFixture(page, { surface: "web" });
+    const counts = await page.evaluate(() => {
+      const messages = Array.from({ length: 48 }, (_, index) => ({
+        id: "history-" + index, itemId: "history-" + index, role: "agent", text: "History answer " + index,
+      }));
+      const log = document.querySelector("[data-chat-log]");
+      const count = () => log.querySelectorAll("[data-item-id]").length;
+      window.AgentHub.setMessages("stream-a", []);
+      window.AgentHub.setMessagesPreservingScroll("stream-a", messages.slice(6, 11));
+      const first = count();
+      window.AgentHub.setMessagesPreservingScroll("stream-a", messages.slice(3, 11));
+      const extended = count();
+      window.AgentHub.setMessagesPreservingScroll("stream-a", messages);
+      return { first, extended, latest: count(), newest: Array.from(log.querySelectorAll("[data-item-id]")).at(-1)?.dataset.itemId };
+    });
+    assert.deepEqual(counts, { first: 5, extended: 8, latest: 40, newest: "history-47" });
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

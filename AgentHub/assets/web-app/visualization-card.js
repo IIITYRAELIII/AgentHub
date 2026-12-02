@@ -72,6 +72,7 @@
     #frame;
     #input;
     #status;
+    #pendingPaint;
 
     configure(input) {
       this.#input = input;
@@ -107,6 +108,12 @@
         || event.data?.kind !== "agent-hub-visualization-size" || !Number.isFinite(event.data.height)) return;
       const height = Math.min(1024, Math.max(32, Math.ceil(event.data.height)));
       this.#frame.height = String(height);
+      const pending = this.#pendingPaint;
+      if (pending && this.isConnected) {
+        this.#pendingPaint = null;
+        pending.trace.afterPaint("ui-render", "visualization-paint", pending.started, pending.commandId,
+          {}, null, () => this.isConnected);
+      }
     };
 
     #watchFrame() {
@@ -119,10 +126,13 @@
       if (!this.isConnected || this.#requested) return;
       this.#observer?.disconnect();
       this.#requested = true;
+      const trace = window.AgentHubCommandTrace;
+      const commandId = trace?.newId();
+      const started = performance.now();
       try {
         const { marker, metadata, load } = this.#input;
         const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(marker)));
-        const html = await load(Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join(""));
+        const html = await load(Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join(""), commandId);
         if (typeof html !== "string" || !html) throw new Error(UNAVAILABLE);
         const shell = document.querySelector('link[rel="agent-hub-visualization-frame"]')?.href;
         if (!shell) throw new Error(UNAVAILABLE);
@@ -138,10 +148,14 @@
         }, { once: true });
         frame.src = shell;
         this.#frame = frame;
+        if (trace) this.#pendingPaint = { trace, commandId, started };
         this.#watchFrame();
         this.replaceChildren(frame);
-      } catch {
+      } catch (error) {
         this.#status.textContent = UNAVAILABLE;
+        trace?.record("ui-render", "visualization-unavailable", performance.now() - started, commandId, {
+          decision: error?.name === "TimeoutError" ? "timeout" : "unavailable",
+        }, Date.now(), "failed");
       }
     }
   }

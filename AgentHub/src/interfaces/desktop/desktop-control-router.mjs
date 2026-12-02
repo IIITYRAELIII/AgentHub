@@ -16,12 +16,12 @@ const DEFAULT_DESKTOP_MAX_RESPONSE_BYTES = 3_500_000;
  * the loopback VS Code webview session. The last two are assigned only by the
  * loopback server after verifying a token derived from the local web secret,
  * never taken from request parameters. Every other source is remote and must
- * not mint credentials or rewrite the server configuration, however well
- * authenticated it is.
+ * not execute local-only commands, such as rewriting server configuration.
  */
 const PRIVILEGED_CONTROL_SOURCES = Object.freeze(["desktop-control", "local-mini-app", "local-vscode-webview"]);
 const RECEIPT_SHAPE = "__agentHubControlReceiptShape";
 const SNAPSHOT_RESULT_KEYS = Object.freeze([
+  "workspaceFolders",
   "apiVersion", "workspaces", "boardTasks", "boardLayout", "selected", "settings",
   "pendingApprovals", "messageReceipts", "messagePins", "deferredInputs", "restartPending",
   "restartWaiting", "restartBlockingCount", "restartFailure", "exchangeRates", "activeCount", "server",
@@ -150,11 +150,10 @@ export function createDesktopControlRouter({
     if (action === "send-message" && context?.commandId && !resolvedParams.clientUserMessageId) {
       resolvedParams.clientUserMessageId = String(context.commandId);
     }
-    const traceCommandId = String(
-      resolvedParams.clientUserMessageId
-        ?? (/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(resolvedParams.clientTraceId ?? "")
-          ? resolvedParams.clientTraceId : context?.commandId) ?? "",
-    ).trim();
+    const clientTraceId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(resolvedParams.clientTraceId ?? "")
+      ? resolvedParams.clientTraceId : context?.commandId;
+    const traceCommandId = String((["deferred-input", "move-stream"].includes(action) ? clientTraceId
+      : resolvedParams.clientUserMessageId ?? clientTraceId) ?? "").trim();
     const traceTransport = String(context?.source ?? "desktop-control").trim().toLowerCase()
       || "desktop-control";
     const handlerEnteredAtMs = Date.now();
@@ -191,10 +190,17 @@ export function createDesktopControlRouter({
       metadata: { action, receivedAtMs, handlerEnteredAtMs },
       recordStarted: true,
     });
-    const measuredHandler = () => commandTrace?.measureBestEffort
-      ? commandTrace.measureBestEffort({ commandId: traceCommandId, stage: "control-handler", transport: traceTransport, metadata: { action } },
-        () => handler(resolvedParams, context))
+    const invokeHandler = () => action === "deferred-input"
+      ? handler(resolvedParams, context, {
+        commandId: traceCommandId, transport: traceTransport, wireRequestId: context?.traceWireId,
+      })
       : handler(resolvedParams, context);
+    const measuredHandler = () => commandTrace?.measureBestEffort
+      ? commandTrace.measureBestEffort({
+        commandId: traceCommandId, stage: "control-handler", transport: traceTransport,
+        metadata: { action, ...(context?.traceWireId ? { wireRequestId: context.traceWireId } : {}) },
+      }, invokeHandler)
+      : invokeHandler();
     try {
       let result;
       if (mutations.has(action)) {
@@ -218,6 +224,10 @@ export function createDesktopControlRouter({
             action,
             effect: async () => {
               liveResult = await execute();
+              if (action === "send-message" && liveResult?.queueAdmission) {
+                const { queueAdmission: _queueAdmission, ...result } = liveResult;
+                return projectDesktopReceiptResult(result);
+              }
               return projectDesktopReceiptResult(liveResult);
             },
             reconcile: typeof reconcileMutation === "function"

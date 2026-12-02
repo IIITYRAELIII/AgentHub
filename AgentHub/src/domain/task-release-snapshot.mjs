@@ -103,29 +103,34 @@ export function taskReleasePlan(workspaceId, tasks = []) {
   const awaiting = workspaceTasks.filter((task) => task.status !== "done"
     && task.workflowStatus === "awaiting_implementation");
   const candidates = awaiting.filter((task) => task.gitReferences.length > 0
-    && task.changedFiles.length > 0 && !task.gitError);
+    && (task.changedFiles.length > 0 || task.integrateReceipts?.length === task.gitReferences.length) && !task.gitError);
   const doneAudit = workspaceTasks.filter((task) => task.status !== "done" && task.workflowStatus === "done");
-  const ready = candidates.flatMap((task) => task.gitReferences.map((reference) => ({
-    id: `${task.id}:${reference.projectRoot}`,
-    taskId: task.id,
-    taskNumber: task.taskNumber ?? null,
-    taskRevision: task.releaseRevision ?? task.revision,
-    streamId: task.streamId,
-    projectRoot: reference.projectRoot,
-    branch: reference.branch,
-    resultCommit: reference.resultCommit,
-    ...selectedCompositionFields({ taskId: task.id, resultCommit: reference.resultCommit,
-      ...task.selectedCompositions?.find((item) => canonicalRoot(item.projectRoot) === canonicalRoot(reference.projectRoot)) }),
-    ...(task.squashTransfer ? {
-      ...(Number.isInteger(Number(task.resultReleaseRevision)) && Number(task.resultReleaseRevision) > 0
-        ? { resultReleaseRevision: Number(task.resultReleaseRevision) }
-        : {}),
-      squashTransfer: normalizedTaskSquashTransfer(task.squashTransfer),
-    } : {}),
-    files: task.changedFiles
-      .filter((file) => canonicalRoot(file.projectRoot) === canonicalRoot(reference.projectRoot))
-      .map((file) => file.path),
-  })));
+  const ready = candidates.flatMap((task) => task.gitReferences.map((reference) => {
+    const referenceRoot = canonicalRoot(reference.projectRoot);
+    const receipt = task.integrateReceipts?.find(item => canonicalRoot(item.projectRoot) === referenceRoot);
+    return {
+      id: `${task.id}:${reference.projectRoot}`,
+      taskId: task.id,
+      taskNumber: task.taskNumber ?? null,
+      taskRevision: task.releaseRevision ?? task.revision,
+      streamId: task.streamId,
+      projectRoot: reference.projectRoot,
+      branch: reference.branch,
+      resultCommit: reference.resultCommit,
+      ...(receipt ? { integrateReceipt: receipt } : {}),
+      ...selectedCompositionFields({ taskId: task.id, resultCommit: reference.resultCommit,
+        ...task.selectedCompositions?.find((item) => canonicalRoot(item.projectRoot) === referenceRoot) }),
+      ...(task.squashTransfer ? {
+        ...(Number.isInteger(Number(task.resultReleaseRevision)) && Number(task.resultReleaseRevision) > 0
+          ? { resultReleaseRevision: Number(task.resultReleaseRevision) }
+          : {}),
+        squashTransfer: normalizedTaskSquashTransfer(task.squashTransfer),
+      } : {}),
+      files: task.changedFiles
+        .filter((file) => canonicalRoot(file.projectRoot) === referenceRoot)
+        .map((file) => file.path),
+    };
+  }));
   return {
     workspaceId: String(workspaceId),
     revision: taskReleasePlanRevision(workspaceId, awaiting),

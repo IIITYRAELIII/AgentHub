@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
-import { readContourQueueFiles, verifyContourQueueFiles, writeContourQueueFiles } from "./contour-sidecar-snapshot.mjs";
+import { readQueueFiles, verifyQueueFiles, writeQueueFiles } from "./queue-sidecar-snapshot.mjs";
 
 export const COHORT_FILES = Object.freeze(["journal.sqlite", "runtime.sqlite", "message-command-ledger.sqlite"]);
 const inside = (file, root) => {
@@ -104,7 +104,7 @@ export async function captureSqliteCohort({ sourceDataDirectory, outputDirectory
   let pinned;
   try {
     await onProgress?.({ phase: "initialized", root, manifestFile });
-    const queueFiles = includeQueueFiles ? await readContourQueueFiles(source) : null;
+    const queueFiles = includeQueueFiles ? await readQueueFiles(source) : null;
     pinned = await pinCohort(source, { attempts, onPinnedDatabase });
     manifest.pin = pinned.evidence;
     await onProgress?.({ phase: "pinned", root, manifestFile });
@@ -118,8 +118,8 @@ export async function captureSqliteCohort({ sourceDataDirectory, outputDirectory
       manifest.databases.push({ name: pin.name, pages });
     }
     if (queueFiles) {
-      await verifyContourQueueFiles(source, queueFiles);
-      manifest.queueFiles = await writeContourQueueFiles(root, queueFiles);
+      await verifyQueueFiles(source, queueFiles);
+      manifest.queueFiles = await writeQueueFiles(root, queueFiles);
       manifest.exclusions = manifest.exclusions.map((item) => item === "external queue files and attachments are not captured"
         ? "queue files are inert evidence; attachments are not captured" : item);
     }

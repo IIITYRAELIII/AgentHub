@@ -7,6 +7,7 @@ const MAX_NODES = 50_000;
 const MAX_SAMPLES = 50_000;
 const MAX_HOTSPOTS = 20;
 const MAX_STACK = 8;
+const SAMPLE_COOLDOWN_MS = 60_000;
 
 function frameSummary(frame, root) {
   const native = new Set(["(root)", "(program)", "(idle)", "(garbage collector)"]);
@@ -71,28 +72,36 @@ export function summarizeRuntimeCpuProfile(profile, { sourceRoot = SOURCE_ROOT }
 export function createRuntimeCpuSample({ trace, instanceId, createSession = () => new Session(),
   setTimeoutImpl = setTimeout, clearTimeoutImpl = clearTimeout, clock = Date.now,
   monotonicClock = () => performance.now(), durationMs = 15_000 } = {}) {
-  let attempted = false, session = null, timer = null, active = null, finish = null;
+  let sampleCount = 0, nextSampleAt = -Infinity, lastLateTick = -Infinity;
+  let active = null, finish = null, stopped = false;
   const commandId = `runtime:${instanceId}`;
   function record(stage, outcome, metadata, duration = 0) {
     try { trace.recordBestEffort({ commandId, stage, transport: "runtime", outcome,
       observedAtMs: clock(), monotonicDurationMs: duration, metadata })?.catch?.(() => {}); } catch { /* Diagnostics never own work. */ }
   }
   return {
-    start({ eventLoopDelayP95Ms, intervalOverrunMs, windowStartedAtMs, windowEndedAtMs } = {}) {
+    start({ eventLoopDelayP95Ms, intervalOverrunMs, windowStartedAtMs, windowEndedAtMs, tickMonotonicMs } = {}) {
+      if (stopped) return active;
       const lateInterval = Number.isFinite(intervalOverrunMs) && intervalOverrunMs >= 2000
-        && Number.isSafeInteger(windowStartedAtMs) && windowStartedAtMs >= 0
-        && Number.isSafeInteger(windowEndedAtMs) && windowEndedAtMs >= windowStartedAtMs;
-      // Start at most one bounded profile, after a missed health interval or sustained delay.
-      if (attempted || !(eventLoopDelayP95Ms >= 2000 || lateInterval)) return active;
-      attempted = true;
-      const startedAtMs = clock(), started = monotonicClock();
-      const operationSpanId = `cpu:${instanceId}`;
+        && Number.isFinite(tickMonotonicMs);
+      const newLateInterval = lateInterval && tickMonotonicMs > lastLateTick;
+      if (newLateInterval) lastLateTick = tickMonotonicMs;
+      // A stalled tick observed during sampling or cooldown is never replayed.
+      // After the first sample, a retained p95 alone is not a new stall.
+      const qualifies = newLateInterval || (sampleCount === 0 && eventLoopDelayP95Ms >= 2000);
+      if (!qualifies || active) return active;
+      const started = monotonicClock();
+      if (started < nextSampleAt) return active;
+      const startedAtMs = clock();
+      const operationSpanId = `cpu:${instanceId}:${++sampleCount}`;
       const common = { operationSpanId, startedAtMs, targetDurationMs: durationMs,
         samplingIntervalUs: 10_000, eventLoopDelayP95Ms,
         ...(lateInterval ? { intervalOverrunMs, windowStartedAtMs, windowEndedAtMs } : {}) };
-      record("runtime-cpu-sample", "started", common);
       let resolve;
-      active = new Promise(done => { resolve = done; });
+      const result = new Promise(done => { resolve = done; });
+      active = result;
+      record("runtime-cpu-sample", "started", common);
+      let session = null, timer = null;
       let sampleStarted = null;
       let completed = false;
       const complete = (outcome, profile, interrupted = false) => {
@@ -116,7 +125,8 @@ export function createRuntimeCpuSample({ trace, instanceId, createSession = () =
         } catch { record("runtime-cpu-sample", "failed", { ...common, summaryFailed: true }); }
         finally {
           try { session?.disconnect(); } catch {}
-          session = null;
+          nextSampleAt = monotonicClock() + SAMPLE_COOLDOWN_MS;
+          active = null;
           finish = null;
           resolve();
         }
@@ -131,14 +141,15 @@ export function createRuntimeCpuSample({ trace, instanceId, createSession = () =
           });
         } catch { complete("failed"); }
       };
-      finish = (interrupted = false) => {
-        if (finishing) return active;
+      const finishSample = (interrupted = false) => {
+        if (completed || finishing) return result;
         finishing = true;
         if (timer) clearTimeoutImpl(timer);
         timer = null;
         post("Profiler.stop", {}, (error, value) => complete(error ? "failed" : "succeeded", value?.profile, interrupted));
-        return active;
+        return result;
       };
+      finish = finishSample;
       try {
         session = createSession();
         session.connect(); // In-process only: never opens a TCP inspector endpoint.
@@ -149,14 +160,17 @@ export function createRuntimeCpuSample({ trace, instanceId, createSession = () =
             post("Profiler.start", {}, error => {
               if (error) { complete("failed"); return; }
               sampleStarted = monotonicClock();
-              timer = setTimeoutImpl(() => finish?.(), durationMs);
+              timer = setTimeoutImpl(() => finishSample(), durationMs);
               timer.unref?.();
             });
           });
         });
       } catch { complete("failed"); }
-      return active;
+      return result;
     },
-    stop() { return finish?.(true) ?? active; },
+    stop() {
+      stopped = true;
+      return finish?.(true) ?? active;
+    },
   };
 }

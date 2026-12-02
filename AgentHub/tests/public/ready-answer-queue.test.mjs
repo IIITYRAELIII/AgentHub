@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
+import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
+
+for (const mode of ["auto", "manual"]) for (const order of ["history-first", "snapshot-first", "cached-first"]) test(
+  `return from the old tail above three unread answers in ${mode}, ${order}`, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  if (mode === "manual") await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
+  const initial = snapshot();
+  const task = initial.tasks[0];
+  const item = index => ({ id: `turn-${index}`, completed: true, status: "completed", terminalRevision: 1,
+    completedAt: new Date(Date.UTC(2026, 10, 30, 8, index)).toISOString(),
+    answer: `Answer ${index}. ` + "Long paragraph. ".repeat(600) });
+  const items = [item(0), item(1)];
+  const history = { provider: task.provider, threadId: task.threadId, streamId: task.streamId, start: 0,
+    end: 2, total: 2, messageTotal: 2, version: "before", items };
+  Object.assign(task, { unread: false, readyAnswers: [], running: false, run: null });
+  await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history, followSelection: true });
+  const log = page.locator("[data-chat-log]");
+  const old = log.locator('[data-turn-id="turn-1"][data-role=agent]');
+  await old.waitFor();
+  const scroll = page.locator("[data-chat-scroll]");
+  await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const offset = () => old.evaluate(node => node.getBoundingClientRect().top
+    - node.closest("[data-chat-scroll]").getBoundingClientRect().top);
+  const before = await offset();
+  await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+  await old.waitFor({ state: "detached" });
+  items.push(item(2), item(3), item(4));
+  const answers = items.slice(-3).map(i => ({ turnId: i.id, threadId: task.threadId, provider: task.provider,
+    revision: 1, completedAt: i.completedAt }));
+  const latest = answers.at(-1);
+  const updated = await page.evaluate(() => window.__agentHubFixture.snapshot);
+  Object.assign(updated.tasks.find(x => x.streamId === task.streamId), { unread: true, readyAnswers: answers,
+    latestFinal: latest, lastAnswerTurnId: latest.turnId, lastAnswerAt: latest.completedAt });
+  const publishHistory = () => page.evaluate(h => { window.__agentHubFixture.history = h; },
+    { ...history, end: 5, total: 5, messageTotal: 5, version: "after" });
+  if (order === "cached-first") {
+    await page.evaluate(() => {
+      const bridge = window.__agentHubVscode;
+      const post = bridge.postMessage;
+      bridge.postMessage = message => {
+        const { params } = message;
+        if (message.action !== "task-history" || params.streamId !== "stream-a"
+          || params.refreshSource || params.knownVersion !== "before") return post(message);
+        bridge.postMessage = post;
+        queueMicrotask(() => {
+          window.dispatchEvent(new MessageEvent("message", { data: { type: "agenthub:control-result",
+            id: message.id, ok: true, result: { provider: params.provider, threadId: params.threadId,
+              streamId: params.streamId, version: params.knownVersion, notModified: true } } }));
+          requestAnimationFrame(() => { window.__cachedHistoryReturned = true; });
+        });
+      };
+    });
+  } else await publishHistory();
+  if (order === "snapshot-first") await applyFixtureSnapshot(page, { ...updated, version: "return-with-three" });
+  await page.locator('.stream-tabs-track [data-stream-tab-id="stream-a"]').click();
+  const last = log.locator('[data-turn-id="turn-4"][data-role=agent]');
+  if (order === "cached-first") {
+    await page.waitForFunction(() => window.__cachedHistoryReturned);
+    // A second read asks the provider to refresh, but still returns old data.
+    await page.evaluate(h => { window.__agentHubFixture.history = h; },
+      { ...history, items: items.slice(0, 2), sourceFresh: false, version: "source-unavailable" });
+    const cached = await page.evaluate(() => window.__agentHubFixture.snapshot);
+    Object.assign(cached.tasks.find(x => x.streamId === task.streamId),
+      { lastAnswerTurnId: "turn-1", lastAnswerRevision: 1 });
+    await applyFixtureSnapshot(page, { ...cached, version: "previous-final-confirmed" });
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("fixture:bridge-log") ?? "[]").some(call =>
+      call.action === "task-history" && call.params.streamId === "stream-a"
+      && call.params.knownVersion === "before" && call.params.refreshSource));
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await publishHistory();
+  } else await last.waitFor();
+  if (order !== "snapshot-first") {
+    assert.ok(Math.abs((await offset()) - before) <= 2, "stay at old anchor before queue metadata arrives");
+    const selected = await page.evaluate(() => window.__agentHubFixture.snapshot);
+    Object.assign(selected.tasks.find(x => x.streamId === task.streamId), { unread: true, readyAnswers: answers,
+      latestFinal: latest, lastAnswerTurnId: latest.turnId, lastAnswerAt: latest.completedAt });
+    await applyFixtureSnapshot(page, { ...selected, version: "late-ready" });
+  }
+  await last.waitFor();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const after = await offset();
+  assert.ok(Math.abs(after - before) <= 2, JSON.stringify({ before, after,
+    saved: await page.evaluate(() => AgentHub.savedChatPosition("stream-a")) }));
+  assert.equal(await page.locator("[data-chat-answer-list] [data-ready-turn]").count(), 3);
+  assert.equal((await bridgeCalls(page, "mark-task-read")).length, 0);
+});
+
+for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer queue in ${mode} mode`, async t => {
+  const running = mode === "manual-running";
+  const dataDir = await mkdtemp(path.join(tmpdir(), "hub-ready-queue-"));
+  const terminals = new ProviderTurnTerminalStore({ dataDir });
+  const store = new TaskReadStateStore({ dataDir });
+  await store.initialize();
+  const browser = await launchBrowser();
+  t.after(async () => { await browser.close(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const entry = { ...snapshot().tasks[1], running, run: running ? { operationKind: "user-turn", turnId: "working",
+    prompt: "in progress", startedAt: "2026-11-24T08:05:00Z", projectionState: "active" } : null };
+  const turnIds = ["mine", "mine-next", "sub-one", "sub-two"];
+  let last;
+  const items = [];
+  for (const [index, turnId] of turnIds.entries()) {
+    const updatedAt = new Date(Date.parse("2026-11-24T08:00:00Z") + index * 1000).toISOString();
+    const origin = { workspaceId: "w", workspaceName: "W", streamId: "s", streamName: "S", requestId: turnId };
+    const source = index >= 2 ? { messageOrigin: origin, clientUserMessageId: "mcp:" + turnId } : {};
+    last = { turnId, updatedAt, terminalRevision: 1, interstreamOnly: index >= 2 };
+    const heading = ["Первый ответ", "Второй ответ?", "Итог ревью", "Ещё один итог"][index];
+    const answer = "## " + heading + "\n\n" + "Long answer. ".repeat(1800);
+    await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId, status: "completed",
+      finalAnswer: answer, lastMessage: { text: answer, updatedAt }, payload: { history: source } });
+    items.push({ id: turnId, completed: true, terminalRevision: 1, status: "completed", completedAt: updatedAt, answer });
+  }
+  const service = new DesktopReadModelService({ lastTaskMessage: task => task.threadId === entry.threadId ? last : null,
+    resolveReadTask: p => p.threadId === entry.threadId && p.provider === entry.provider ? entry : null,
+    trustedDeviceUserId: () => "local", hasUnread: taskHasUnreadAnswer, readStateStore: store,
+    snapshot: ({ projectTask }) => { const s = snapshot(); s.tasks = [projectTask(s.tasks[0]), projectTask(entry)]; return s; } });
+  const first = await service.snapshot();
+  assert.deepEqual(first.tasks[1].readyAnswers.map(x => [x.turnId, !!x.interstreamOnly]), [
+    ["mine", false], ["mine-next", false], ["sub-one", true], ["sub-two", true]]);
+  const history = { provider: entry.provider, threadId: entry.threadId, streamId: entry.streamId, start: 0,
+    end: items.length, total: items.length, version: "queued", items };
+  const page = await browser.newPage();
+  if (mode !== "auto") await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
+  const reads = [];
+  let holdRead;
+  await page.exposeFunction("__queueRead", async p => {
+    reads.push(p);
+    if (holdRead) await holdRead;
+    return service.markTaskRead(p);
+  });
+  const errors = await openFixture(page, {fixtureSnapshot: first});
+  await page.evaluate(history => {
+    const bridge = window.__agentHubVscode, original = bridge.postMessage;
+    bridge.postMessage = m => {
+      const respond = result => window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "agenthub:control-result", id: m.id, ok: true, result } }));
+      if (m.action === "mark-task-read") {
+        void window.__queueRead(m.params).then(result => {
+          if (!window.__loseQueueAck) respond(result);
+          else window.__persistedQueueRead = true;
+        });
+        return;
+      }
+      if (m.action === "open-turn") {
+        const item = history.items.find(x => x.id === m.params.turnId);
+        queueMicrotask(() => respond({history, snapshot: null, snapshotDeferred: true,
+          focusedTurn: {turnId: item.id, provider: history.provider, taskThreadId: history.threadId,
+            turnThreadId: history.threadId, answer: item.answer, status: item.status, terminalRevision: 1, completedAt: item.completedAt} }));
+        return;
+      }
+      if (m.params?.streamId === history.streamId) window.__agentHubFixture.history = history;
+      original(m);
+    };
+  }, history);
+  await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+  const list = page.locator("[data-chat-answer-list]");
+  await list.locator("[data-ready-turn=mine]").waitFor();
+  assert.deepEqual(await list.locator("button").allTextContents(), ["Первый ответ", "Второй ответ?", "Межпоточный ответ", "Межпоточный ответ"]);
+  const visible = id => page.evaluate(id => {
+    const r = document.querySelector('[data-chat-log] [data-role=agent][data-turn-id="' + id + '"]').getBoundingClientRect();
+    const v = document.querySelector("[data-chat-scroll]").getBoundingClientRect();
+    return r.top < v.bottom && r.bottom > v.top;
+  }, id);
+  assert.equal(await visible("mine"), true);
+  assert.equal(reads.length, 0);
+  if (mode === "auto") {
+    const setting = page.getByRole("group", { name: "Снятие отметок готовых ответов" });
+    const auto = setting.getByRole("button", { name: "Авто", exact: true });
+    const manual = setting.getByRole("button", { name: "Ручное" });
+    const end = turn => page.locator(`[data-chat-log] [data-turn-id="${turn}"] > [data-answer-end]`);
+    await end("mine").evaluate(node => node.scrollIntoView({ block: "center" }));
+    await list.locator("[data-ready-turn=mine]").waitFor({ state: "detached" });
+    assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
+    await page.locator('[data-panel-open="settings"]:visible').first().click();
+    assert.equal(await auto.getAttribute("aria-pressed"), "true");
+    await manual.click();
+    assert.equal(await manual.getAttribute("aria-pressed"), "true");
+    assert.equal(await auto.getAttribute("aria-pressed"), "false");
+    await page.locator("[data-settings-panel] [data-panel-close]").click();
+    await page.locator("[data-settings-panel]").waitFor({ state: "hidden" });
+    await end("sub-one").evaluate(node => node.scrollIntoView({ block: "center" }));
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
+    assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub.ready-read-mode")), "manual");
+    await page.locator('[data-panel-open="settings"]:visible').first().click();
+    await auto.click();
+    await page.locator("[data-settings-panel] [data-panel-close]").click();
+    await list.locator("[data-ready-turn=sub-one]").waitFor({ state: "detached" });
+    assert.deepEqual(reads.map(read => read.final.turnId), ["mine", "sub-one"]);
+    assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(answer => answer.turnId), ["sub-two"]);
+    assert.deepEqual(errors, []);
+    return;
+  }
+  await page.locator("[data-chat-scroll]").evaluate(scroll => { scroll.scrollTop = scroll.scrollHeight; });
+  assert.equal(await visible("mine"), false);
+  await list.locator("button").first().click();
+  await list.locator("[data-ready-turn=mine]").waitFor({state:"detached"});
+  assert.equal(await visible("mine"), true);
+  assert.equal(await list.locator("button").first().getAttribute("data-ready-turn"), "mine-next");
+  assert.deepEqual(reads.map(read => read.final.turnId), ["mine"]);
+  if (!running) {
+    const down = page.getByRole("button", { name: "Прокрутить чат вниз", exact: true });
+    assert.equal(await down.innerText(), "Вниз");
+    let releaseRead;
+    holdRead = new Promise(resolve => { releaseRead = resolve; });
+    t.after(releaseRead);
+    await down.click();
+    await page.waitForFunction(() => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 2;
+    });
+    assert.deepEqual(reads.map(read => read.final.turnId), ["mine", "sub-two"]);
+    const updatedAt = "2026-11-24T08:06:00Z";
+    await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId: "late",
+      status: "completed", finalAnswer: "New answer", lastMessage: { text: "New answer", updatedAt }, payload: {} });
+    await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "answer-after-down" });
+    await list.locator("[data-ready-turn=late]").waitFor();
+    releaseRead();
+    await list.locator("[data-ready-turn=sub-two]").waitFor({state: "detached"});
+    assert.deepEqual(await list.locator("button").allTextContents(), ["New answer"]);
+    assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(final => final.turnId), ["late"]);
+    assert.deepEqual(errors, []);
+    return;
+  }
+  await list.getByRole("button", { name: "Второй ответ?", exact: true }).click();
+  await list.locator("[data-ready-turn=mine-next]").waitFor({state:"detached"});
+  assert.equal(await visible("mine-next"), true);
+  await page.evaluate(() => { window.__loseQueueAck = true; });
+  await list.locator("[data-ready-turn=sub-one]").click();
+  await page.waitForFunction(() => window.__persistedQueueRead === true);
+  await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "partial-cursor" });
+  await page.evaluate(() => { window.__loseQueueAck = false; });
+  await list.locator("[data-ready-turn=sub-one]").waitFor({state:"detached"});
+  assert.equal(await visible("sub-one"), true);
+  assert.deepEqual(await list.locator("button").allTextContents(), ["Межпоточный ответ"]);
+  assert.equal((await service.markTaskRead(reads[2])).marked, true);
+  assert.equal(store.get({accountId:"local",provider:entry.provider,threadId:entry.threadId}).answerTurnId, "sub-one");
+  const late = {...first, version:"late-before-click"};
+  await applyFixtureSnapshot(page, late);
+  assert.equal(await list.locator("button").count(), 1);
+  const working = page.locator("[data-chat-scroll-down][data-working]");
+  await working.click();
+  await list.locator("button").waitFor({state:"detached"});
+  assert.equal(await working.isVisible(), true);
+  await page.waitForFunction(() => { const p=document.querySelector("[data-chat-scroll]"); return p.scrollHeight-p.clientHeight-p.scrollTop<2; });
+  assert.deepEqual(reads.map(r => r.final.turnId), ["mine","mine-next","sub-one","sub-two"]);
+  assert.equal((await service.snapshot()).tasks[1].unread,false);
+  assert.deepEqual(errors,[]);
+
+});

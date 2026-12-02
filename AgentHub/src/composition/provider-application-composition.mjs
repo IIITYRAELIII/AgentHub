@@ -1,10 +1,11 @@
 import { taskRunIsActive } from "../domain/task-runs.mjs";
+import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
 import { retargetTelegramClientSelections } from "../application/client-task-selection-service.mjs";
 import { StreamContextMaintenanceService } from "../application/stream-context-maintenance-service.mjs";
 import { UsageSyncAutoService } from "../application/usage-sync-auto-service.mjs";
 import { UsageSyncRemoteClient } from "../infrastructure/http/usage-sync-remote-client.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
-import { installerCutoverOperation } from "../application/installer-cutover.mjs";
+import { installerAdmissionClosed, installerCutoverOperation } from "../application/installer-cutover.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
 import { ClaudeContextMaintenanceService } from "../providers/claude/claude-context-maintenance-service.mjs";
 import { processIsAlive } from "../providers/claude/claude-run-io.mjs";
@@ -22,7 +23,7 @@ import { createCodexContextMaintenanceComposition } from "./codex-context-mainte
 import { createCodexObservabilityComposition } from "./codex-observability-composition.mjs";
 import { createJournalBackfillComposition } from "./journal-backfill-composition.mjs";
 import { createProviderCatalogComposition } from "./provider-catalog-composition.mjs";
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import { createProviderOperationComposition } from "./provider-operation-composition.mjs";
 import { createHubThreadNamingService } from "../application/hub-thread-naming-service.mjs";
 import { createProviderProcessComposition } from "./provider-process-composition.mjs";
@@ -124,7 +125,6 @@ export async function createProviderApplicationComposition({
     providerTurnTelemetryStore,
     runtimeStateStore,
     commandTraceService,
-    contourExternalEffects,
   } = infrastructure;
   const {
     findProject,
@@ -140,7 +140,6 @@ export async function createProviderApplicationComposition({
   } = taskServices;
   const runtimeTimers = new RuntimeTimerCoordinator();
   const usageSyncAuto = new UsageSyncAutoService({
-    externalEffects: contourExternalEffects,
     timers: runtimeTimers,
     remoteConfigStore: workLogUsageRemoteConfigStore,
     identityStore: workLogUsageIdentityStore,
@@ -188,6 +187,14 @@ export async function createProviderApplicationComposition({
     readBusy: () => runtimeData.taskRuns.size > 0, isStopping: () => hostState.stopping,
     health: agentHubRuntimeHealth, trace: commandTraceService });
   agentHubRuntimeHealth.setDiagnosticSource("restart", () => {
+    const stoppingId = hostState.stopping && hostState.restartRequest?.operationId;
+    const installer = stoppingId ? null : installerCutoverOperation(maintenanceOperations, config.dataDir);
+    const retiring = stoppingId ? maintenanceOperations.getReadonly(stoppingId)
+      : installer?.phase === "installer-retiring" && installerAdmissionClosed(installer, true) ? installer : null;
+    if (retiring && ["requested", "running"].includes(retiring.status)) {
+      return { operationId: retiring.operationId, startedAtMs: Date.parse(retiring.createdAt),
+        status: "running", phase: "retiring" };
+    }
     const settled = maintenanceOperations.latestSettledRestart();
     return settled ? { operationId: settled.operationId, status: settled.status,
       completedAt: settled.completedAt } : null;
@@ -196,6 +203,7 @@ export async function createProviderApplicationComposition({
   hubMcpService.setDeferredInputs(() => runtimeData.deferredInputs.diagnostics());
 
   let correctCommittedTerminal = async () => ({ corrected: false });
+  const readStoppedTurnRollout = createStoppedTurnRolloutReader(commandTraceService);
   const codexObservability = createCodexObservabilityComposition({
     config,
     sendRpc: api.sendRpc,
@@ -230,6 +238,7 @@ export async function createProviderApplicationComposition({
 
   const completion = createRunCompletionComposition({
     config,
+    lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id),
     taskRuns: runtimeData.taskRuns,
     currentTarget: () => ({
       provider: selectedProvider(),
@@ -367,7 +376,6 @@ export async function createProviderApplicationComposition({
 
   const backgroundWork = createBackgroundWorkComposition({
     backgroundDirectory: backgroundJobsDirectory,
-    contourExternalEffects,
     failedUpdatesDirectory,
     maxMediaJobs: maximumMediaJobs,
     maxSpeechJobs: maximumSpeechJobs,
@@ -417,7 +425,7 @@ export async function createProviderApplicationComposition({
     saveState: api.saveState,
   });
   const providerSnapshots = createProviderSnapshotComposition({
-    recordingContourRoot: config.testContourRecording?.root ?? null,
+    readStoppedTurnRollout,
     readClaudeSessionSnapshot,
     findProject,
     saveState: api.saveState,
@@ -450,7 +458,7 @@ export async function createProviderApplicationComposition({
     delay,
   });
   const providerOperations = createProviderOperationComposition({
-    removeRuntimeFile: createRuntimeFileRemoval(config),
+    removeRuntimeFile: (file) => unlink(file).catch(() => {}),
     nameCreatedThread: hubThreadNaming.nameCreatedThread,
     claudeContextMaintenance,
     taskRuns: runtimeData.taskRuns,
@@ -478,8 +486,7 @@ export async function createProviderApplicationComposition({
     sendRpc: api.sendRpc,
     activeProjectRoot: selectedProjectRoot,
     codexSandboxMode: () => config.codexSandboxMode,
-    prepareVisualizationDirectory: config.testContourRecording ? null
-      : (threadId) => prepareCodexVisualizationDirectory(infrastructure.attachmentDirectory, threadId),
+    prepareVisualizationDirectory: (threadId) => prepareCodexVisualizationDirectory(infrastructure.attachmentDirectory, threadId),
     codexModel: () => agentPreferences.codexModel,
     invalidateTaskCatalog,
     restoreCodexTaskSettings: api.restoreCodexTaskSettings,
@@ -574,6 +581,7 @@ export async function createProviderApplicationComposition({
     resolveCodexTaskActivity,
     providerTurnTelemetryStore,
     terminalCommits: completion.terminalCommits,
+    readCodexTerminalStatuses: (identity) => completion.terminalStore.readStatuses(identity),
     commandTrace: commandTraceService,
   });
   const providerStartup = ports.providerStartup.bind(createProviderStartupComposition({
@@ -593,8 +601,7 @@ export async function createProviderApplicationComposition({
     refreshCodexModels: ({ source = "startup" } = {}) => providerModelCatalog.refreshCodex(
       api.sendRpc, api.saveState, { source },
     ),
-    refreshClaudeModels: () => config.testContourRecording
-      ? Promise.resolve(false) : providerModelCatalog.refreshClaude(),
+    refreshClaudeModels: () => providerModelCatalog.refreshClaude(),
     resolveResumedCodexThreadTitle: api.resolveResumedCodexThreadTitle,
     applyCodexThreadSettings: api.applyCodexThreadSettings,
     saveState: api.saveState,

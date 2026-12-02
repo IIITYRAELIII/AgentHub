@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { codexVisualizationIdentity, codexVisualizationThreadId } from "../../domain/codex-visualization-reference.mjs";
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
+import { findCodexTurnStartOffsetFromTail } from "./codex-turn-usage.mjs";
 
 const MAX_HTML_BYTES = 1_000_000;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
+const SCAN_CHUNK_BYTES = 1024 * 1024;
+const MAX_KNOWN_TURNS = 64;
+const knownTurns = new Map();
 const FILE_NAME = /^[a-z0-9][a-z0-9._-]{0,180}\.html$/iu;
 const RESERVED_NAME = /^(?:aux|con|nul|prn|com[1-9]|lpt[1-9])\./iu;
 const MARKER = /^\uE200visualize\uE202(\{.*\})\uE201$/u;
@@ -33,18 +36,26 @@ function findReference(text, markerHash) {
   return "";
 }
 
-// This read is addressed, not part of projection or polling. Keep one bounded
-// JSONL record at a time and stop at the requested terminal event.
-async function* rolloutRecords(handle, size) {
+// Keep the first session record and possible records of the addressed turn.
+// The byte filter does not authenticate a record. Escaped IDs also go through
+// JSON.parse, and every selected record still passes the exact identity checks.
+async function* rolloutRecords(handle, size, turnId, scan, start = 0, chunkBytes = SCAN_CHUNK_BYTES) {
+  const ordinaryId = /^[a-z0-9._:-]+$/iu.test(turnId) ? Buffer.from(turnId) : null;
+  const unicodeEscape = Buffer.from("\\u");
+  const eventType = Buffer.from('"event_msg"');
+  let first = true;
+  let recordOffset = start;
   let parts = [];
   let bytes = 0;
   let ignored = null;
-  for (let offset = 0; offset < size;) {
-    const buffer = Buffer.alloc(Math.min(64 * 1024, size - offset));
+  for (let offset = start; offset < size;) {
+    const buffer = Buffer.allocUnsafe(Math.min(chunkBytes, size - offset));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
     if (!bytesRead) break;
     const chunk = buffer.subarray(0, bytesRead);
+    const chunkOffset = offset;
     offset += bytesRead;
+    scan.scanBytes += bytesRead;
     for (let start = 0; start < chunk.length;) {
       const newline = chunk.indexOf(10, start);
       const part = chunk.subarray(start, newline < 0 ? chunk.length : newline);
@@ -58,7 +69,16 @@ async function* rolloutRecords(handle, size) {
       else if (part.length) { parts.push(part); bytes += part.length; }
       if (newline < 0) continue;
       if (ignored) ignored.finish();
-      else if (bytes) yield JSON.parse(Buffer.concat(parts, bytes).toString("utf8"));
+      else if (bytes) {
+        const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
+        if (first || !ordinaryId || line.includes(eventType) && line.includes(ordinaryId)
+          || line.includes(unicodeEscape)) {
+          scan.decodedRecords++;
+          yield { entry: JSON.parse(line.toString("utf8")), recordOffset, endOffset: chunkOffset + start };
+        }
+        first = false;
+      }
+      recordOffset = chunkOffset + start;
       parts = [];
       bytes = 0;
       ignored = null;
@@ -116,56 +136,125 @@ function assistantText(content) {
   return Array.isArray(content) ? content.map((part) => part?.text ?? "").join("") : "";
 }
 
-async function findTurnArtifact(rolloutPath, options, identity) {
+function sessionMatches(entry, threadId) {
+  const { type, payload } = entry ?? {};
+  return type === "session_meta" && (payload?.id ?? payload?.session_id) === threadId
+    && (!payload.session_id || payload.session_id === threadId);
+}
+
+function sameRollout(before, after) {
+  return after.isFile() && before.dev === after.dev && before.ino === after.ino
+    && before.birthtimeMs === after.birthtimeMs && before.size === after.size
+    && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
+}
+
+async function turnArtifactInRange(transcript, size, options, identity, scan, offset = 0) {
   const { attachmentDirectory } = options;
-  const transcript = await open(rolloutPath, "r");
   const created = new Set();
   let startedAt = NaN;
+  let startOffset;
   let exactFinal = null;
-  let sessionVerified = false;
+  let first = true;
+  for await (const { entry, recordOffset, endOffset } of rolloutRecords(transcript, size, identity.turnId, scan, offset)) {
+    const { type, payload, timestamp } = entry;
+    if (first) {
+      first = false;
+      if (!offset) {
+        if (!sessionMatches(entry, identity.threadId)) return null;
+        continue;
+      }
+      if (type !== "event_msg" || payload?.type !== "task_started" || payload.turn_id !== identity.turnId) return null;
+    }
+    if (type !== "event_msg" || payload?.turn_id !== identity.turnId) continue;
+    if (payload.thread_id && payload.thread_id !== identity.threadId) return null;
+    if (payload.type === "task_started") {
+      if (Number.isFinite(startedAt)) return null;
+      startedAt = Date.parse(timestamp);
+      startOffset = recordOffset;
+    }
+    if (!Number.isFinite(startedAt)) continue;
+    const item = payload.item;
+    if (payload.type === "item_completed" && item?.type === "FileChange" && item.status === "completed") {
+      for (const file of recordedCreation(item.changes)) {
+        if (artifactScope(file, attachmentDirectory, identity.threadId)) created.add(file);
+      }
+    }
+    if (payload.type === "item_completed" && item?.type === "AgentMessage"
+      && item.phase === "final_answer" && item.id === identity.itemId) {
+      if (exactFinal !== null) return null;
+      exactFinal = assistantText(item.content);
+    }
+    if (payload.type !== "task_complete") continue;
+    const completedAt = Date.parse(timestamp);
+    if (!Number.isFinite(completedAt) || completedAt < startedAt) return null;
+    const proof = { startOffset, endOffset, artifact: null };
+    if (payload.error || payload.aborted) return proof;
+    const finalPath = findReference(assistantText(payload.last_agent_message), identity.markerHash);
+    const terminalAlias = identity.itemId === identity.turnId + ":agent:final"
+      || identity.itemId === identity.turnId + ":rollout-agent:final";
+    const ownedPath = terminalAlias ? finalPath : findReference(exactFinal, identity.markerHash);
+    if (!ownedPath || ownedPath !== finalPath) return proof;
+    const artifact = artifactScope(ownedPath, attachmentDirectory, identity.threadId);
+    if (artifact && (!artifact.legacy || created.has(pathKey(artifact.source)))) {
+      proof.artifact = { ...artifact, startedAt, completedAt };
+    }
+    return proof;
+  }
+  return null;
+}
+
+async function prefixExcludesTurn(transcript, start, identity, scan) {
+  for await (const { entry } of rolloutRecords(transcript, start, identity.turnId, scan)) {
+    if (entry?.type === "event_msg" && entry.payload?.turn_id === identity.turnId) return false;
+  }
+  return true;
+}
+
+async function findTurnArtifact(rolloutPath, options, identity, scan) {
+  const transcript = await open(rolloutPath, "r");
   try {
     const before = await transcript.stat();
     if (!before.isFile() || !before.size) return null;
-    for await (const { type, payload, timestamp } of rolloutRecords(transcript, before.size)) {
-      if (!sessionVerified) {
-        if (type !== "session_meta" || (payload?.id ?? payload?.session_id) !== identity.threadId
-          || (payload.session_id && payload.session_id !== identity.threadId)) return null;
-        sessionVerified = true;
-        continue;
-      }
-      if (type !== "event_msg" || payload?.turn_id !== identity.turnId) continue;
-      if (payload.thread_id && payload.thread_id !== identity.threadId) return null;
-      if (payload.type === "task_started") {
-        if (Number.isFinite(startedAt)) return null;
-        startedAt = Date.parse(timestamp);
-      }
-      if (!Number.isFinite(startedAt)) continue;
-      const item = payload.item;
-      if (payload.type === "item_completed" && item?.type === "FileChange" && item.status === "completed") {
-        for (const file of recordedCreation(item.changes)) {
-          if (artifactScope(file, attachmentDirectory, identity.threadId)) created.add(file);
-        }
-      }
-      if (payload.type === "item_completed" && item?.type === "AgentMessage"
-        && item.phase === "final_answer" && item.id === identity.itemId) {
-        if (exactFinal !== null) return null;
-        exactFinal = assistantText(item.content);
-      }
-      if (payload.type !== "task_complete") continue;
-      if (payload.error || payload.aborted) return null;
-      const completedAt = Date.parse(timestamp);
-      const final = assistantText(payload.last_agent_message);
-      const finalPath = findReference(final, identity.markerHash);
-      const ownedPath = identity.itemId === identity.turnId + ":agent:final"
-        ? finalPath : findReference(exactFinal, identity.markerHash);
-      if (!ownedPath || ownedPath !== finalPath || !Number.isFinite(completedAt) || completedAt < startedAt) return null;
-      const artifact = artifactScope(ownedPath, attachmentDirectory, identity.threadId);
-      if (!artifact || (artifact.legacy && !created.has(pathKey(artifact.source)))) return null;
-      const after = await transcript.stat();
-      if (after.size < before.size || (after.size === before.size && after.mtimeMs !== before.mtimeMs)) return null;
-      return { ...artifact, startedAt, completedAt };
+    const prefix = rolloutRecords(transcript, before.size, identity.turnId, scan, 0, 4096);
+    let first;
+    try {
+      first = (await prefix.next()).value?.entry;
+    } finally {
+      await prefix.return();
     }
-    return null;
+    if (!sessionMatches(first, identity.threadId)) return null;
+
+    const key = JSON.stringify([rolloutPath, identity.threadId, identity.turnId]);
+    const known = knownTurns.get(key);
+    knownTurns.delete(key);
+    let result;
+    if (known && sameRollout(known.generation, before)) {
+      scan.offsetSource = "verified";
+      result = await turnArtifactInRange(transcript, known.endOffset, options, identity, scan, known.startOffset);
+      if (!result || result.startOffset !== known.startOffset || result.endOffset !== known.endOffset) result = null;
+    } else {
+      const start = await findCodexTurnStartOffsetFromTail(rolloutPath, identity.turnId, {
+        handle: transcript, endOffset: before.size, maxRecordBytes: MAX_LINE_BYTES,
+        onRead(bytes) { scan.scanBytes += bytes; scan.seekBytes += bytes; },
+      });
+      // The tail lookup finds a candidate, even when an earlier occurrence
+      // supplied the authoritative terminal. Certify the complete prefix.
+      if (start && await prefixExcludesTurn(transcript, start, identity, scan)) {
+        scan.offsetSource = "tail";
+        result = await turnArtifactInRange(transcript, before.size, options, identity, scan, start);
+      }
+    }
+
+    if (!result) {
+      scan.offsetSource = "ordered";
+      result = await turnArtifactInRange(transcript, before.size, options, identity, scan);
+    }
+    if (!sameRollout(before, await transcript.stat()) || !sameRollout(before, await stat(rolloutPath))) return null;
+    if (result) {
+      if (knownTurns.size >= MAX_KNOWN_TURNS) knownTurns.delete(knownTurns.keys().next().value);
+      knownTurns.set(key, { generation: before, startOffset: result.startOffset, endOffset: result.endOffset });
+    }
+    return result?.artifact ?? null;
   } finally {
     await transcript.close();
   }
@@ -206,12 +295,11 @@ async function readArtifact(artifact, attachmentDirectory, threadId) {
   }
 }
 
-export async function readCodexVisualization(rolloutPath, options) {
+export async function readCodexVisualization(rolloutPath, options, scan = { scanBytes: 0, seekBytes: 0, decodedRecords: 0 }) {
   const identity = codexVisualizationIdentity(options);
   if (!rolloutPath || !identity || !options.attachmentDirectory) return null;
   try {
-    assertCodexRolloutReadAllowed("readCodexVisualization");
-    const artifact = await findTurnArtifact(rolloutPath, options, identity);
+    const artifact = await findTurnArtifact(rolloutPath, options, identity, scan);
     return artifact ? await readArtifact(artifact, options.attachmentDirectory, identity.threadId) : null;
   } catch {
     return null;

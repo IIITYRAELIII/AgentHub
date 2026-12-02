@@ -27,7 +27,7 @@ function inTransaction(operation) {
   }
 }
 
-async function saveState(content) {
+async function saveState(content, timing) {
   const now = new Date().toISOString();
   await mutations.run(() => inTransaction(() => {
     database.prepare(`
@@ -37,11 +37,17 @@ async function saveState(content) {
         value_json = excluded.value_json,
         updated_at = excluded.updated_at
     `).run(content, now);
-  }), { timeoutMs: RETRY_TIMEOUT_MS });
+  }), {
+    timeoutMs: RETRY_TIMEOUT_MS,
+    ...(timing ? { onTiming: ({ queueWaitMs, persistenceMs, contentionWaitMs, attempts }) => {
+      Object.assign(timing, { sqliteQueueMs: queueWaitMs, sqliteWorkMs: persistenceMs,
+        sqliteContentionMs: contentionWaitMs, sqliteAttempts: attempts });
+    } } : {}),
+  });
 }
 
-async function handle(message) {
-  if (message.type === "save-state") return saveState(message.payload.content);
+async function handle(message, timing) {
+  if (message.type === "save-state") return saveState(message.payload.content, timing);
   if (message.type === "close") {
     database.close();
     return null;
@@ -51,14 +57,19 @@ async function handle(message) {
 
 let queue = Promise.resolve();
 parentPort.on("message", (message) => {
+  const receivedAt = message.type === "save-state" && message.payload.traceTiming ? performance.now() : null;
   queue = queue.then(async () => {
+    const timing = receivedAt === null ? null : { receivedAt, workerQueueMs: performance.now() - receivedAt };
+    const post = (result) => parentPort.postMessage({
+      id: message.id, ...result,
+      ...(timing ? { timing: { ...timing, replyAt: performance.now() } } : {}),
+    });
     try {
-      const value = await handle(message);
-      parentPort.postMessage({ id: message.id, value });
+      const value = await handle(message, timing);
+      post({ value });
       if (message.type === "close") parentPort.close();
     } catch (error) {
-      parentPort.postMessage({
-        id: message.id,
+      post({
         error: {
           message: String(error?.message ?? error),
           code: error?.code,

@@ -8,8 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
-import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { createCommandTraceComposition } from "../../src/composition/command-trace-composition.mjs";
+import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
 import { RunJournalService } from "../../src/application/run-journal-service.mjs";
@@ -23,6 +23,8 @@ import { TurnEndNotificationRegistry } from "../../src/application/turn-end-noti
 import { CodexRunFinalizer } from "../../src/providers/codex/codex-run-finalizer.mjs";
 import { recoverCompletionFromDatabase } from "../../turn-completion-recovery.mjs";
 import { durationStartForRecord } from "../../src/domain/turn-duration-recovery.mjs";
+import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
+import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
 
 async function fixture(t, count = 3, cleanup = null) {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-delivery-batch-"));
@@ -66,6 +68,24 @@ async function fixture(t, count = 3, cleanup = null) {
   return { root, terminal, completions, service, events, rows };
 }
 
+function seedMissingLegacyCompletion(dataDir, { provider, threadId, turnId, terminalRevision }, { explicitNull = false } = {}) {
+  const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  const payload = explicitNull
+    ? "json_set(payload_json, '$.completion.completedAt', NULL)"
+    : "json_remove(payload_json, '$.completion.completedAt')";
+  try {
+    const key = [provider, threadId, turnId, terminalRevision];
+    const terminal = database.prepare(`UPDATE provider_turn_terminals SET payload_json = ${payload}
+      WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+      RETURNING payload_json`).get(...key);
+    assert.ok(terminal);
+    assert.equal(database.prepare(`UPDATE provider_turn_terminal_outbox
+      SET payload_json = CASE WHEN payload_json = '' THEN ? ELSE ${payload} END
+      WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?`)
+      .run(terminal.payload_json, ...key).changes, 1);
+  } finally { database.close(); }
+}
+
 async function completionRecoveryFixture(t) {
   let usage, worker, journal, telemetry;
   const state = await fixture(t, 0, async () => {
@@ -77,7 +97,6 @@ async function completionRecoveryFixture(t) {
   const databaseFile = path.join(state.root, "journal.sqlite");
   journal = new JournalDatabase(databaseFile);
   telemetry = new ProviderTurnTelemetryStore({ databaseFile });
-  const runtimeFile = path.join(state.root, "runtime.sqlite");
   const openOwner = () => {
     worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "device-local" });
     usage = createWorkLogUsageStore({
@@ -119,17 +138,7 @@ async function completionRecoveryFixture(t) {
         stream_id AS streamId, completed_at_ms AS completedAtMs FROM journal_turn_index ORDER BY turn_id`).all();
     } finally { db.close(); }
   };
-  const dropLegacyTime = ({ provider, threadId, turnId, terminalRevision }) => {
-    const db = new DatabaseSync(runtimeFile);
-    try {
-      for (const table of ["provider_turn_terminals", "provider_turn_terminal_outbox"]) {
-        assert.equal(db.prepare(`UPDATE ${table}
-          SET payload_json = json_remove(payload_json, '$.completion.completedAt')
-          WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?`)
-          .run(provider, threadId, turnId, terminalRevision).changes, 1);
-      }
-    } finally { db.close(); }
-  };
+  const dropLegacyTime = (item) => seedMissingLegacyCompletion(state.root, item);
   return { ...state, journal, telemetry, openOwner, readIndex, dropLegacyTime };
 }
 
@@ -139,6 +148,54 @@ const historicalCompletion = {
   usage: { inputTokens: 1000, outputTokens: 100 }, usageReported: true, resolveAccount: false,
   startedAt: "2026-11-19T09:25:06.232Z", completedAt: "2026-11-19T10:25:10.714Z",
 };
+
+test("terminal usage read and worker timings retain the original command ID", async (t) => {
+  const state = await completionRecoveryFixture(t);
+  const { commits, usage, worker } = state.openOwner();
+  const trace = createCommandTraceComposition({ dataDir: state.root });
+  try {
+    await trace.initialize();
+    state.service.commandTrace = trace.service;
+    usage.setTraceService(trace.service);
+    worker.setTraceService(trace.service);
+    const commandId = "terminal-usage-original";
+    const completion = { ...historicalCompletion, projectRoot: state.root,
+      clientUserMessageId: commandId, finalAnswer: "PRIVATE FINAL RESULT" };
+    const committed = await commits.commit(completion);
+    await state.service.deliverOutbox(committed.outbox);
+    const spans = await trace.service.readCommandTimeline(commandId);
+    const read = spans.find(span => span.stage === "journal-usage-fact-record-read" && span.outcome === "succeeded");
+    const measured = spans.find(span => span.stage === "usage-worker-request"
+      && span.metadata.action === "ensure-turn-fact" && span.outcome === "succeeded");
+    assert.ok(read?.metadata.queueWaitMs >= 0);
+    assert.ok(read?.metadata.ownerWorkMs >= 0);
+    assert.ok(measured?.metadata.queueWaitMs >= 0);
+    assert.ok(measured?.metadata.durationMs >= 0);
+    assert.ok(measured?.metadata.workerThreadId > 0);
+    assert.ok(spans.some(span => span.stage === "terminal-usage-fact" && span.outcome === "succeeded"));
+    assert.ok(spans.some(span => span.stage === "terminal-outbox-ack" && span.outcome === "succeeded"));
+    assert.doesNotMatch(JSON.stringify([read.metadata, measured.metadata]), /PRIVATE FINAL RESULT/u);
+    const [fact] = await worker.events();
+    const refined = { ...fact, usage: { ...fact.usage, inputTokens: fact.usage.inputTokens + 100 } };
+    for (const [originalId, expectedUpdates] of [["terminal-usage-update", 1], ["terminal-usage-replay", 0]]) {
+      const result = await worker.ensureTurnFact(refined, { traceCommandId: originalId });
+      assert.equal(result.updated, expectedUpdates);
+      assert.equal(Object.hasOwn(result, "queueWaitMs"), false);
+      const persisted = (await trace.service.readCommandTimeline(originalId))
+        .find(span => span.stage === "usage-worker-request" && span.outcome === "succeeded");
+      assert.equal(persisted?.metadata.updated, expectedUpdates);
+      assert.ok(persisted?.metadata.queueWaitMs >= 0);
+      assert.ok(persisted?.metadata.durationMs >= 0);
+    }
+    const rejectedId = "terminal-usage-rejected";
+    await assert.rejects(worker.ensureTurnFact({}, { traceCommandId: rejectedId }), /local usage turn fact identity/u);
+    const rejected = (await trace.service.readCommandTimeline(rejectedId))
+      .find(span => span.stage === "usage-worker-request" && span.outcome === "failed");
+    assert.ok(rejected?.metadata.queueWaitMs >= 0);
+    assert.ok(rejected?.metadata.durationMs >= 0);
+    assert.equal((await worker.events()).length, 1);
+  } finally { await trace.store.close(); }
+});
 
 test("repeated real Codex finalization retains the exact durable time after delivery and registry restart", async (t) => {
   const state = await completionRecoveryFixture(t);
@@ -422,7 +479,10 @@ test("a later exact completion correction retains HUB-417 start proof and enforc
   }
 });
 
-test("recovered telemetry time is durable without changing the raw completion", async (t) => {
+
+test("telemetry-dated unread final survives newer terminal and reopening the ready-answer reader", async (t) => {
+  let readState;
+  t.after(async () => { await readState?.close(); });
   const state = await completionRecoveryFixture(t);
   const owner = state.openOwner();
   state.service.rememberLastMessage = (...args) => owner.runJournal.rememberLastMessage(...args);
@@ -436,24 +496,44 @@ test("recovered telemetry time is durable without changing the raw completion", 
   assert.equal((await owner.commits.store.get(first)).payload.completion.completedAt, "");
   assert.equal(state.rows().find((row) => row.turn_id === first.turnId).state, "delivered");
 
+  const openReadState = async () => {
+    readState = new TaskReadStateStore({ dataDir: state.root });
+    await readState.initialize();
+    return new DesktopReadModelService({
+      snapshot: async ({ projectTask }) => projectTask(first), resolveReadTask: () => null,
+      readStateStore: readState, trustedDeviceUserId: () => "local",
+      lastTaskMessage: (...args) => owner.runJournal.lastMessageRecord(...args), hasUnread: taskHasUnreadAnswer,
+    });
+  };
+  const firstModel = await openReadState();
+  assert.deepEqual((await firstModel.snapshot()).readyAnswers.map((row) => row.turnId), [first.turnId]);
+
+  const later = { ...first, runId: "later-dated-run", turnId: "later-dated-unread", finalAnswer: "Newer final",
+    startedAt: "2026-11-19T10:27:00.000Z", completedAt: "2026-11-19T10:29:00.000Z" };
+  const committed = await owner.commits.commit(later);
+  assert.equal((await state.service.deliverOutbox(committed.outbox)).projection, true);
+  await readState.close();
+  const after = await (await openReadState()).snapshot();
+  assert.equal(after.readCursor, null);
+  assert.deepEqual(after.readyAnswers.map((row) => [row.turnId, row.revision, row.completedAt]),
+    [[first.turnId, 1, expectedAt], [later.turnId, 1, later.completedAt]]);
   const reopened = new ProviderTurnTerminalStore({ dataDir: state.root });
   const restored = await reopened.get(first);
   assert.equal(restored.lastMessage.updatedAt, expectedAt);
   assert.equal(restored.payload.completion.completedAt, "");
-  const correctedAt = "2026-11-19T10:29:00.000Z";
 
   const superseded = { ...first, turnId: "superseded-ready", runId: "superseded-run" };
   await state.telemetry.upsert({ ...superseded, finalPhase: "completed", completedAtMs: Date.parse(expectedAt) });
   const pending = await owner.commits.commit(superseded);
   const claim = await owner.commits.claim(pending.outbox);
   const correction = await owner.commits.correctFromExactProviderTerminal(superseded, {
-    status: "aborted", completedAt: correctedAt, finalAnswer: "New exact terminal",
+    status: "aborted", completedAt: later.completedAt, finalAnswer: "New exact terminal",
   });
   assert.equal(correction.corrected, true);
   assert.equal(await owner.commits.acknowledge({ ...claim, resolvedCompletedAt: expectedAt }), null);
-  const current = await reopened.get(superseded);
-  assert.equal(current.terminalRevision, 2);
-  assert.equal(current.lastMessage.updatedAt, correctedAt);
+  const current = readState.readyAnswers("codex", first.threadId, null).find((row) => row.turnId === superseded.turnId);
+  assert.equal(current.revision, 2);
+  assert.equal(current.completedAt, later.completedAt);
 });
 
 test("pending legacy completions use bounded shared projections and ACK only after each flush", async (t) => {
@@ -807,13 +887,47 @@ test("canonical recovery preserves enriched partial success and does not infer a
   assert.equal((await runJournal.turnProjectionStatus(missing)).current, true);
   assert.equal(telegramDeliveries, 0);
 
+  const correction = await state.terminal.commit({
+    ...enriched,
+    completedAt: null,
+    usage: {},
+    usageReported: false,
+    imageGenerationCount: 2,
+    estimatedCredits: 4.5,
+    estimateKind: "terminal-estimate",
+  });
+  assert.equal(correction.outbox.state, "pending");
+  // Simulate an outbox already written by the old runtime. The current
+  // terminal writer would retain the date from the prior revision.
+  seedMissingLegacyCompletion(state.root, correction.outbox, { explicitNull: true });
+  const prior = await runJournal.turnProjectionStatus(enriched);
+  assert.equal(prior.current, true);
+  assert.equal(Number(prior.record.imageGenerationCount) || 0, 0);
+  const claimedCorrection = await state.terminal.claim(correction.outbox);
+  await state.terminal.retry(claimedCorrection, new Error("Previous startup was interrupted"));
+  await state.service.retryPendingProjections();
+  const corrected = await runJournal.turnProjectionStatus(enriched);
+  assert.equal(corrected.current, true);
+  assert.deepEqual(corrected.record.usage, prior.record.usage);
+  for (const entry of [corrected.record, corrected.usageFact]) {
+    assert.equal(entry.completedAt, prior.record.completedAt);
+    assert.equal(entry.usageReported, true);
+    assert.equal(entry.usage.inputTokens, prior.record.usage.inputTokens);
+    assert.equal(entry.imageGenerationCount, 2);
+    assert.equal(entry.estimatedCredits, 4.5);
+    assert.equal(entry.estimateKind, "terminal-estimate");
+  }
+  assert.deepEqual(await state.terminal.pendingProjections(), []);
+  assert.equal((await state.terminal.get(enriched)).payload.completion.completedAt, null);
+
   const reader = new DatabaseSync(databaseFile, { readOnly: true });
   try {
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM journal_records WHERE thread_id = ?").get(base.threadId).count, 2);
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM usage_sync_events WHERE event_id LIKE 'usage:%'").get().count, 2);
     assert.equal(reader.prepare("SELECT input_tokens FROM usage_sync_events WHERE event_id LIKE 'usage:%' ORDER BY completed_ms LIMIT 1").get().input_tokens, 100);
     assert.equal(reader.prepare("SELECT COUNT(*) AS count FROM journal_turn_index WHERE thread_id = ?").get(base.threadId).count, 2);
-    assert.equal(state.rows().filter((row) => row.state === "delivered").length, 2);
+    assert.equal(state.rows().filter((row) => row.state === "delivered" && row.terminal_revision === 1).length, 2);
+    assert.equal(state.rows().filter((row) => row.state === "delivered").length, 3);
   } finally {
     reader.close();
     await usage.close();
@@ -854,6 +968,7 @@ test("cold recovery settles a sparse terminal page without rewriting already-cur
     const first = await state.terminal.commit({ ...completion, finalAnswer: "Previous partial terminal" });
     const latest = await state.terminal.commit(completion);
     assert.equal(latest.outbox.terminalRevision, first.outbox.terminalRevision + 1);
+    if (index < 6) seedMissingLegacyCompletion(state.root, latest.outbox, { explicitNull: true });
     assert.ok(await state.terminal.claim(latest.outbox));
   }
   state.service.persistHistory = async (entry) => historyWritten.push([entry.turnId, entry.terminalRevision]);

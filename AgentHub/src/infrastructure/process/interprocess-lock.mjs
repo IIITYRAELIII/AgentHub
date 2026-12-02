@@ -152,13 +152,14 @@ function ownerPayload(value, extra = {}) {
     token: value.token,
     pid: value.pid,
     processInstanceId: value.processInstanceId,
+    ...(value.operationId ? { operationId: value.operationId } : {}),
     createdAt: value.createdAt,
     leaseExpiresAt: value.leaseExpiresAt,
     ...extra,
   })}\n`;
 }
 
-async function readOwner(lockPath) {
+async function readOwner(lockPath, held = null) {
   try {
     const entries = await measureTaskOperationAwait("lock-owner-readdir-await", () => readdir(lockPath));
     const candidates = entries.filter((entry) => entry === "owner.json" || /^owner-[a-f0-9]{64}\.json$/u.test(entry));
@@ -167,8 +168,9 @@ async function readOwner(lockPath) {
     }
     if (candidates.length !== 1) return { unresolved: true };
     const fileName = candidates[0];
+    const ownerPath = path.join(lockPath, fileName);
     const value = JSON.parse(await measureTaskOperationAwait("lock-owner-read-await",
-      () => readFile(path.join(lockPath, fileName), "utf8")));
+      () => held?.owner?.fileName === fileName ? readHeldOwner(ownerPath, held) : readFile(ownerPath, "utf8")));
     const token = String(value?.token ?? "");
     const format = fileName === "owner.json" ? "legacy" : "token";
     if (!token || (format === "token" && ownerFileName(token) !== fileName)) {
@@ -179,10 +181,11 @@ async function readOwner(lockPath) {
       pid: Number(value?.pid),
       createdAt: Number(value?.createdAt),
       processInstanceId: String(value?.processInstanceId ?? ""),
+      operationId: typeof value?.operationId === "string" ? value.operationId : null,
       leaseExpiresAt: Number(value?.leaseExpiresAt),
       releasedAt: value?.releasedAt == null ? Number.NaN : Number(value.releasedAt),
       fileName,
-      ownerPath: path.join(lockPath, fileName),
+      ownerPath,
       format,
     };
   } catch (error) {
@@ -191,6 +194,28 @@ async function readOwner(lockPath) {
     if (["EPERM", "EACCES", "EBUSY"].includes(error?.code)) return { unresolved: true };
     throw error;
   }
+}
+
+async function readHeldOwner(ownerPath, { handle, fileIdentity, initialOwnerBytes }) {
+  if (handle && fileIdentity?.ino) {
+    // The existing open Windows handle saves reopening, sizing and closing
+    // the tiny immutable owner file. Read from offset zero on every fence.
+    // The canonical entry must still name that file, even if the old handle
+    // remains readable after the directory or entry is moved.
+    const buffer = Buffer.alloc(initialOwnerBytes + 1);
+    const [read, entry] = await Promise.allSettled([
+      handle.read(buffer, 0, buffer.length, 0),
+      lstat(ownerPath, { bigint: true }),
+    ]);
+    if (read.status === "fulfilled" && entry.status === "fulfilled"
+        && entry.value.isFile() && sameFileIdentity(fileIdentity, entry.value)
+        && entry.value.size === BigInt(read.value.bytesRead) && read.value.bytesRead < buffer.length) {
+      return buffer.toString("utf8", 0, read.value.bytesRead);
+    }
+  }
+  // A replaced, extended or nonstandard entry keeps the canonical reader's
+  // original ownership, release-marker and error semantics.
+  return readFile(ownerPath, "utf8");
 }
 
 function sameOwnerIdentity(expected, actual) {
@@ -211,7 +236,7 @@ function sameOwner(expected, actual) {
 
 async function renewLease(lockPath, token, _staleMs, ownership = null) {
   const expected = ownership?.owner ?? { token };
-  const owner = await readOwner(lockPath);
+  const owner = await readOwner(lockPath, ownership);
   if (ownership?.owner) return sameOwner(expected, owner);
   return owner?.token === token && !owner?.unresolved && !Number.isFinite(owner?.releasedAt);
 }
@@ -307,6 +332,97 @@ export async function readInterprocessLockStatus(target, options = {}) {
   };
 }
 
+async function observeManualLock(target, options) {
+  const lockPath = `${target}.lock`;
+  const readEntry = file => lstat(file, { bigint: true }).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  const unknown = { target, lockPath, status: "unknown", owner: null, selection: null };
+  const directory = await readEntry(lockPath);
+  if (!directory) return { ...unknown, status: "available" };
+  if (!directory.isDirectory() || directory.isSymbolicLink() || directory.ino <= 0n) return unknown;
+  const entries = await readdir(lockPath).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  if (entries.length !== 1 || !/^(?:owner|owner-[a-f0-9]{64})\.json$/u.test(entries[0])) return unknown;
+  const file = path.join(lockPath, entries[0]);
+  const entry = await readEntry(file);
+  if (!entry?.isFile() || entry.isSymbolicLink() || entry.ino <= 0n) return unknown;
+  const owner = await readOwner(lockPath);
+  if (!owner || owner.unresolved || owner.ownerPath !== file) return unknown;
+  const state = await processIdentityState(owner, {
+    processIdentityState: inspectManualProcessState,
+    ...options,
+  });
+  const currentDirectory = await readEntry(lockPath);
+  const currentEntry = await readEntry(file);
+  if (!sameFileIdentity(directory, currentDirectory) || !sameFileIdentity(entry, currentEntry)
+      || directory.birthtimeNs !== currentDirectory.birthtimeNs || entry.birthtimeNs !== currentEntry.birthtimeNs
+      || !sameOwnerIdentity(owner, await readOwner(lockPath))) return unknown;
+  const selection = createHash("sha256").update(JSON.stringify([
+    lockPath, owner.token, owner.pid, owner.processInstanceId, owner.operationId,
+    ...[directory, entry].flatMap(info => [info.dev, info.ino, info.birthtimeNs].map(String)),
+  ])).digest("hex");
+  return {
+    target, lockPath, selection, directory, entry, ownerRecord: owner,
+    status: ["dead", "mismatch", "released"].includes(state) ? "recoverable" : state === "unknown" ? "unknown" : "held",
+    owner: { pid: owner.pid, processInstanceId: owner.processInstanceId, operationId: owner.operationId,
+      createdAt: owner.createdAt, identityState: state },
+  };
+}
+
+function inspectManualProcessState({ pid, processInstanceId }) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return "unknown";
+  if (pid === process.pid && processInstanceId && processInstanceId !== PROCESS_INSTANCE_ID) return "mismatch";
+  try { process.kill(pid, 0); return "alive"; }
+  catch (error) {
+    if (error?.code === "ESRCH") return "dead";
+    return error?.code === "EPERM" ? "alive" : "unknown";
+  }
+}
+
+function manualLockProjection({ target, lockPath, status, selection, owner }) {
+  return { target, lockPath, status, selection, owner };
+}
+
+export async function inspectManualInterprocessLock(target, options = {}) {
+  return manualLockProjection(await observeManualLock(target, options));
+}
+
+export async function retireManualInterprocessLock(target, selection, options = {}) {
+  if (!/^[a-f0-9]{64}$/u.test(selection ?? "")) throw new TypeError("Exact lock selection is required");
+  const original = await observeManualLock(target, options);
+  const result = async disposition => ({ disposition, lock: await inspectManualInterprocessLock(target, options) });
+  if (original.selection !== selection) return result("selection-changed");
+  if (original.status !== "recoverable") return result(original.status);
+  const inspectBeforeEffect = async () => {
+    const current = await observeManualLock(target, options);
+    if (current.selection !== selection || current.status !== "recoverable") {
+      throw Object.assign(new Error("Lock selection changed before retirement"), { code: "LOCK_SELECTION_CHANGED" });
+    }
+  };
+  try {
+    const retired = await retireStaleLock(original.lockPath, original.ownerRecord, {
+      ...options, retryDelaysMs: [0], identityState: original.owner.identityState,
+      moveLegacyLock: async (from, to) => { await inspectBeforeEffect(); await rename(from, to); },
+      removeLegacyLock: async () => {}, // Preserve the original legacy owner as recovery evidence.
+      removeOwnerPath: async file => { await inspectBeforeEffect(); await rm(file, { force: false }); },
+      removeLockDirectory: async directory => {
+        const current = await lstat(directory, { bigint: true });
+        if (sameFileIdentity(original.directory, current) && original.directory.birthtimeNs === current.birthtimeNs) {
+          await rmdir(directory);
+        }
+      },
+    });
+    return result(retired ? "original-retired" : "unknown");
+  } catch (error) {
+    if (error?.code === "LOCK_SELECTION_CHANGED") return result("selection-changed");
+    throw error;
+  }
+}
+
 function sameFileIdentity(expected, actual) {
   return expected?.dev === actual?.dev && expected?.ino === actual?.ino;
 }
@@ -316,6 +432,7 @@ async function createOwnership(lockPath, token, staleMs, processInstanceId, publ
   const ownerPath = path.join(lockPath, fileName);
   const owner = {
     token, pid: process.pid, processInstanceId,
+    operationId: taskOperationTimingIdentity()?.operationId,
     createdAt: Date.now(), leaseExpiresAt: Date.now() + staleMs,
     fileName, ownerPath, format: "token",
   };
@@ -389,7 +506,8 @@ async function createOwnership(lockPath, token, staleMs, processInstanceId, publ
         }
       } finally { settlePublication(); }
     }
-    return { lockPath, token, owner, handle, directoryObservation: published };
+    return { lockPath, token, owner, handle, fileIdentity: preparedFile,
+      initialOwnerBytes: Buffer.byteLength(ownerPayload(owner)), directoryObservation: published };
   } catch (error) {
     staged?.identify(null);
     published?.forget();
@@ -668,8 +786,11 @@ export async function withInterprocessLocks(paths, operation, options = {}) {
     finally { pending.delete(verifyOwnership); }
   };
   try {
+    const localTimeout = options.localWaitTimeoutMs == null ? null : AbortSignal.timeout(options.localWaitTimeoutMs);
+    const localSignal = localTimeout && options.signal
+      ? AbortSignal.any([localTimeout, options.signal]) : localTimeout ?? options.signal;
     for (const lockPath of lockPaths) {
-      localReleases.push(await acquireInProcessLock(lockPath, options.signal));
+      localReleases.push(await acquireInProcessLock(lockPath, localSignal));
     }
     for (const lockPath of lockPaths) {
       acquired.push(await measureTaskOperation("lock-native-acquire", () => acquire(lockPath, options, publisher)));

@@ -105,8 +105,10 @@ test("actual infrastructure serves the existing web shell while its database cop
     assert.equal((await fetch(first + "events")).status, 503);
     browser = await chromium.launch({ channel: "msedge", headless: true });
     const page = await browser.newPage();
-    await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1"
-      ? route.continue() : route.abort());
+    await page.route("**/*", route => {
+      const url = new URL(route.request().url());
+      return url.hostname === "127.0.0.1" && url.pathname !== "/health" ? route.continue() : route.abort();
+    });
     const navigationStarted = performance.now();
     await page.goto(first, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => {
@@ -115,6 +117,8 @@ test("actual infrastructure serves the existing web shell while its database cop
         && screen.textContent.includes("Подготовка данных");
     });
     const startupScreenMs = performance.now() - navigationStarted;
+    const renderedStart = await page.locator('meta[name="agent-hub-startup"]').getAttribute("content");
+    assert.equal(JSON.parse(decodeURIComponent(renderedStart)).startup.startedAtMs, health.startup.startedAtMs);
     assert.equal((await (await fetch(first + "health")).json()).ready, false);
     await browser.close(); browser = null;
     release();

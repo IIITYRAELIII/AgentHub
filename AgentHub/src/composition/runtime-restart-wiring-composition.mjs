@@ -27,27 +27,29 @@ export function createRuntimeRestartWiring({
     ));
   }
 
-  function restartHasBlockingWork() {
-    return restartBlockingWorkCount() > 0;
+  function restartHasBlockingWork(request = getRestartRequest()) {
+    return restartBlockingWorkCount({ manualCutover: request?.metadata?.manualCutover === true }) > 0;
   }
 
-  function restartBlockingWorkCount() {
+  function restartBlockingWorkCount({ manualCutover = false } = {}) {
     const runs = restartBlockingRuns();
     const backgroundCount = backgroundJobs.activeSize ?? backgroundJobs.size;
     const maintenanceCount = streamMaintenance.activeCount();
     const admissionPending = runCoordinator.hasPendingAdmission(() => true) === true;
-    const count = runs.length + backgroundCount + maintenanceCount + Number(admissionPending);
+    // Finishing means the provider has ended and its final is being committed.
+    const blockingCount = manualCutover ? runs.filter(run => run.status === "finishing").length : runs.length;
+    const count = blockingCount + backgroundCount + maintenanceCount + Number(admissionPending);
     const request = getRestartRequest();
     const blockingRunIds = runs.slice(0, 20).map((run) => String(run.id ?? "").slice(0, 200));
     const key = JSON.stringify([request?.operationId, blockingRunIds, count,
-      backgroundCount, maintenanceCount, admissionPending, isStopping()]);
+      backgroundCount, maintenanceCount, admissionPending, manualCutover, isStopping()]);
     if (request?.operationId && key !== lastReadinessTrace) {
       try {
         const recorded = traceService?.recordBestEffort?.({
           commandId: request.operationId, stage: "restart-readiness", transport: "runtime",
           outcome: count ? "waiting" : isStopping() ? "stopping" : "ready",
-          metadata: { blockingRunIds, blockersTruncated: runs.length > 20,
-            blockingRunCount: runs.length, backgroundCount, maintenanceCount, admissionPending,
+          metadata: { manualCutover, blockingRunIds, blockersTruncated: runs.length > 20,
+            blockingRunCount: blockingCount, backgroundCount, maintenanceCount, admissionPending,
             requestedAt: request.requestedAt ?? null },
         });
         if (recorded !== false) lastReadinessTrace = key;
@@ -56,11 +58,11 @@ export function createRuntimeRestartWiring({
     return count;
   }
 
-  async function performRestart() {
-    if (!restartRequestService.canPerform(getRestartRequest()?.operationId)) {
+  async function performRestart(operationId = getRestartRequest()?.operationId) {
+    if (!restartRequestService.canPerform(operationId)) {
       return { status: "reconciling" };
     }
-    const result = await runtimeRestartController.perform();
+    const result = await runtimeRestartController.perform(operationId);
     if (result.status === "failed") process.exitCode = 1;
     return result;
   }

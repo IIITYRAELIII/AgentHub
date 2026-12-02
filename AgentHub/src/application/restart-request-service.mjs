@@ -40,6 +40,7 @@ export class RestartRequestService {
     logger = console,
     preparePackage,
     assertOldPackageCurrent,
+    currentReleaseId = () => process.env.AGENT_HUB_RELEASE_ID ?? "",
   }) {
     if (!operationStore) throw new TypeError("operationStore is required");
     if (typeof currentTarget !== "function") throw new TypeError("currentTarget is required");
@@ -64,6 +65,7 @@ export class RestartRequestService {
       logger,
       preparePackage,
       assertOldPackageCurrent,
+      currentReleaseId,
     });
   }
 
@@ -91,11 +93,16 @@ export class RestartRequestService {
     const legacy = retainedRestartRequest(this.operationStore, this.getRequest());
     const operationId = restartOperationId(this.operationStore);
     const createdAt = this.nowIso();
+    const currentReleaseId = this.currentReleaseId();
     return mutateRestartOperation(this.operationStore, () => {
       const existing = (legacy?.operationId ? this.operationStore.get(legacy.operationId) : null)
         ?? (legacy ? this.operationStore.migrateLegacyRestart(legacy, target) : null)
         ?? this.operationStore.activeFor({ kind: MAINTENANCE_OPERATION_KINDS.RESTART, ...target });
-      if (existing) return { operation: existing, created: false };
+      const expectedReleaseId = existing?.metadata?.expectedReleaseId;
+      const previousRelease = notification.manualCutover && !this.getRequest()
+        && existing?.status === MAINTENANCE_OPERATION_STATUSES.RECONCILING
+        && currentReleaseId && expectedReleaseId && expectedReleaseId !== currentReleaseId;
+      if (existing && !previousRelease) return { operation: existing, created: false };
       const blockingCount = notification.blockingCount;
       const operation = this.operationStore.create({
         operationId,
@@ -159,7 +166,7 @@ export class RestartRequestService {
   async #performAttempt(operationId) {
     let result;
     try {
-      result = await this.performRestart();
+      result = await this.performRestart(operationId);
     } catch (error) {
       await this.fail(operationId, error);
       return { status: "aborted", error };
@@ -183,8 +190,9 @@ export class RestartRequestService {
     return result;
   }
 
-  async setWaiting(waiting, blockingCount = this.blockingWorkCount()) {
+  async setWaiting(waiting) {
     const request = this.getRequest();
+    const blockingCount = this.blockingWorkCount({ manualCutover: request?.metadata?.manualCutover === true });
     if (!request?.operationId) return false;
     const operation = await this.#transition(request.operationId, (current) => {
       if (current.status === MAINTENANCE_OPERATION_STATUSES.RECONCILING) return null;
@@ -219,9 +227,9 @@ export class RestartRequestService {
     if (!operationId) return null;
     return mutateRestartOperation(this.operationStore, () => {
       const current = this.operationStore.get(operationId);
-      if (maintenanceOperationIsTerminal(current)) return current;
+      if (!current || maintenanceOperationIsTerminal(current)) return current;
       const expected = current?.metadata?.expectedReleaseId;
-      if (expected && expected !== process.env.AGENT_HUB_RELEASE_ID) {
+      if (expected && expected !== this.currentReleaseId()) {
         throw new Error("Replacement release does not match the persisted restart intent");
       }
       // Startup's existing recoverInterrupted legitimately replaces the active
@@ -256,25 +264,25 @@ export class RestartRequestService {
       metadata: { error: String(error?.message ?? error ?? "").slice(0, 1_000) || null,
         ...(proof ? { packagePreStopFailure: proof } : {}) },
     }); }, operationId);
-    this.setRequest(null);
+    if (this.getRequest()?.operationId === operationId) this.setRequest(null);
     await this.saveState();
     return operation;
   }
 
   async fromDesktop() {
     const target = normalizedTarget(this.desktopTarget());
-    const blockingCount = this.blockingWorkCount();
-    const notification = this.#notification({
+    const blockingCount = this.blockingWorkCount({ manualCutover: true });
+    const notification = { ...this.#notification({
       messageId: null,
       minimumUpdateOffset: this.updateOffset(),
       notifyTelegram: false,
       blockingCount,
-    });
+    }), manualCutover: true };
     const acquired = await this.#acquire(target, notification);
     const operation = acquired.operation;
     const existing = acquired.created ? null : operation;
     if (existing) {
-      const blockingCount = this.blockingWorkCount();
+      const blockingCount = this.blockingWorkCount({ manualCutover: existing.metadata?.manualCutover === true });
       const stopping = this.isStopping();
       this.#project(existing);
       const needsReconciliation = existing.status === MAINTENANCE_OPERATION_STATUSES.RECONCILING;

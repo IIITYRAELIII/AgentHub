@@ -198,3 +198,32 @@ test('contention measurements preserve the exact last SQLite error and release t
   assert.equal((await queue.run(()=>journal.upsertRecords([{...record,projectRoot:root}]))).upserted,1);
   assert.equal(queue.diagnostics().queued,0);
 }));
+
+
+test("derived task titles split a large writer transaction and preserve journal rows", async () => fixture(async ({root, file, journal}) => {
+  const rows = Array.from({length: 41}, (_, index) => ({
+    ...record, projectRoot: root, turnId: String(index),
+    body: "Retained payload. ".repeat(1000),
+  }));
+  await journal.upsertRecords(rows);
+  const worker = new WorkLogUsageSyncWorkerStore({databaseFile: file});
+  try {
+    const request = {projectRoot: root, defaultProjectRoot: root,
+      titles: [{provider: record.provider, threadId: record.threadId, taskTitle: "Updated title"}]};
+    const result = await worker.synchronizeTaskTitles(request);
+    assert.equal(result.updated, rows.length);
+    assert.ok(result.sqlCommitted > 1);
+    assert.equal(result.sqlCommitted, result.sqlTransactionCount);
+    assert.equal(result.sqlUnreleasedTransactions, 0);
+    assert.ok(result.sqlMaxTransactionMs > 0);
+    assert.ok(result.sqlMaxTransactionMs <= result.sqlTransactionMs);
+    for (const row of rows) {
+      const saved = await journal.getRecord(row);
+      assert.equal(saved.taskTitle, "Updated title");
+      assert.equal(saved.body, row.body);
+    }
+    const replay = await worker.synchronizeTaskTitles(request);
+    assert.equal(replay.updated, 0);
+    assert.equal(replay.sqlTransactionCount, 0);
+  } finally { await worker.close(); }
+}));

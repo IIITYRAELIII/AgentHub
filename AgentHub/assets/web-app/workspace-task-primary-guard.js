@@ -3,7 +3,7 @@
 
   const current = global.AgentHubWorkspaceTaskWorkflow;
   if (!current?.tooltip) return;
-  const primaryRule = "Операции claim, Test и Await используют свои управляемые checkout и сохраняют HEAD, индекс и рабочие файлы основного репозитория Workspace.";
+  const primaryRule = "Операции claim, Integrate и Accept используют свои управляемые checkout и сохраняют HEAD, индекс и рабочие файлы основного репозитория Workspace.";
   const tooltip = Object.freeze([
     ...current.tooltip,
     ...(current.tooltip.includes(primaryRule) ? [] : [primaryRule]),

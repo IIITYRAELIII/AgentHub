@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { setImmediate as yieldToWriters } from "node:timers/promises";
 import { parentPort, threadId, workerData } from "node:worker_threads";
 
 import {
@@ -19,10 +20,6 @@ import { AsyncSqliteMutationQueue } from "../infrastructure/persistence/async-sq
 import { WorkLogUsageSyncStore } from "../infrastructure/persistence/work-log-usage-sync-store.mjs";
 import { readTurnMetadataCandidates, synchronizeTurnMetadata } from "./work-log-turn-metadata.mjs";
 import { projectUsageHistory } from "./usage-history-projection.mjs";
-import {
-  readMissingTestContourJournalRecords, validateTestContourJournalCheckpoint,
-  testContourJournalFileIdentity,
-} from "../infrastructure/persistence/test-contour-journal-source.mjs";
 
 const store = new WorkLogUsageSyncStore(workerData);
 const journal = new JournalDatabase(workerData.databaseFile);
@@ -33,17 +30,9 @@ const mutationRequests = new Map();
 // retains only hashes/scalars, not HTML/facts/records; SQLite remains authority.
 // Restart, a failed rendering or any changed dependency requires reconstruction.
 let journalReuse = null;
-let contourTargetIdentity = null;
-
-async function assertContourTargetIdentity() {
-  const current = await testContourJournalFileIdentity(workerData.databaseFile);
-  if (contourTargetIdentity && JSON.stringify(current) !== JSON.stringify(contourTargetIdentity)) {
-    const error = new Error("Test Contour target file changed; reopen the existing usage worker before import");
-    error.code = "TEST_CONTOUR_TARGET_REOPEN_REQUIRED";
-    throw error;
-  }
-  return current;
-}
+// Titles are derived metadata. Keep the journal write lock short even when a
+// whole task's history needs renaming, and yield between committed slices.
+const TASK_TITLE_WRITE_BATCH = 16;
 
 // An unchanged title only needs journal rows changed after its last successful
 // pass. A cold worker reconstructs the checkpoint from the existing SQLite owner.
@@ -53,16 +42,17 @@ async function synchronizeTaskTitles(payload, measurements = {}, acquireMutation
   const startedAt = performance.now();
   const phases = Object.assign(measurements, { metadataReadMs: 0, recordReadMs: 0, normalizeMs: 0, commitMs: 0,
     workerProcessId: process.pid, workerThreadId: threadId, sqlWriteAttempts: 0,
-    sqlRowPreparationMs: 0, sqlBeginMs: 0, sqlTransactionMs: 0, sqlTransactionCount: 0,
+    sqlRowPreparationMs: 0, sqlBeginMs: 0, sqlTransactionMs: 0, sqlMaxTransactionMs: 0, sqlTransactionCount: 0,
     sqlFirstLockAtMs: 0, sqlFirstReleaseAtMs: 0, sqlLastLockAtMs: 0, sqlLastReleaseAtMs: 0, sqlUnreleasedTransactions: 0,
     sqlQueueWaitMs: 0, sqlExecutionMs: 0, sqlRetries: 0, sqlExhausted: 0,
     sqlBeginRefused: 0, sqlRolledBack: 0, sqlCommitted: 0, sqlRollbackRefused: 0,
-    titleMetadataPointReads: 0, titleMetadataDeltaReads: 0, titleMetadataRows: 0, mutationOwnerWaitMs: 0 });
+    titleMetadataPointReads: 0, titleMetadataDeltaReads: 0, titleMetadataRows: 0, mutationOwnerWaitMs: 0, updated: 0 });
   const recordMutationTiming = sample => {
     phases.sqlWriteAttempts += 1;
     phases.sqlRowPreparationMs += sample.rowPreparationMs;
     phases.sqlBeginMs += sample.beginMs;
     phases.sqlTransactionMs += sample.transactionMs;
+    phases.sqlMaxTransactionMs = Math.max(phases.sqlMaxTransactionMs, sample.transactionMs);
     phases.sqlBeginRefused += Number(sample.outcome === "begin-refused");
     phases.sqlRolledBack += Number(sample.outcome === "rolled-back");
     phases.sqlCommitted += Number(sample.outcome === "committed");
@@ -138,15 +128,20 @@ async function synchronizeTaskTitles(payload, measurements = {}, acquireMutation
     }
   }
   if (records.length && acquireMutation) await measure("mutationOwnerWaitMs", acquireMutation);
-  const result = records.length
-    ? await measure("commitMs", () => journalOperations.run(() => journal.upsertRecords(records,
-      { expectedRevision, recordMutationTiming }), { recordMutationTiming: recordQueueTiming }))
-    : { revision: expectedRevision };
-  if (records.length) latestRelevantRevision = result.revision;
-  checkedTaskTitlesByProject.set(payload.projectRoot, { titles, revision: result.revision, latestRelevantRevision });
+  let revision = expectedRevision;
+  for (let offset = 0; offset < records.length; offset += TASK_TITLE_WRITE_BATCH) {
+    if (offset > 0) await yieldToWriters();
+    const batch = records.slice(offset, offset + TASK_TITLE_WRITE_BATCH);
+    const result = await measure("commitMs", () => journalOperations.run(() => journal.upsertRecords(batch,
+      { expectedRevision: revision, recordMutationTiming }), { recordMutationTiming: recordQueueTiming }));
+    phases.updated += result.upserted;
+    revision = result.revision;
+  }
+  if (phases.updated) latestRelevantRevision = revision;
+  checkedTaskTitlesByProject.set(payload.projectRoot, { titles, revision, latestRelevantRevision });
   return {
-    updated: records.length, revision: result.revision,
-    projectionRequired: records.length > 0
+    revision,
+    projectionRequired: phases.updated > 0
       || (latestRelevantRevision !== null && (!covered || latestRelevantRevision > source.revision)),
     ...phases,
     workerThreadId: threadId, durationMs: performance.now() - startedAt,
@@ -427,35 +422,6 @@ async function usageSyncSnapshot(payload = {}) {
 async function handle(message) {
   switch (message.type) {
     case "events": return store.events();
-    case "read-test-contour-journal": {
-      const startedAt = performance.now();
-      const before = await assertContourTargetIdentity();
-      const checkpoint = await journalOperations.run(() => journal.testContourJournalCheckpoint());
-      const after = await assertContourTargetIdentity();
-      if (before && JSON.stringify(before) !== JSON.stringify(after)) throw new Error("Test Contour target changed during open");
-      contourTargetIdentity = after;
-      const result = await journalOperations.run(() => readMissingTestContourJournalRecords({
-        ...message.payload, targetDatabaseFile: workerData.databaseFile, checkpoint,
-      }), { requestId: message.payload.operationId });
-      return { ...result, durationMs: performance.now() - startedAt,
-        queueWaitMs: message.queueWaitMs, workerThreadId: threadId };
-    }
-    case "ack-test-contour-journal": {
-      await new Promise((resolve, reject) => {
-        mutationRequests.set(message.id, { resolve, reject });
-        parentPort.postMessage({ id: message.id, type: "journal-mutation" });
-      });
-      const startedAt = performance.now();
-      const result = await journalOperations.run(async () => {
-        await assertContourTargetIdentity();
-        await validateTestContourJournalCheckpoint({
-          ...message.payload, targetDatabaseFile: workerData.databaseFile,
-        });
-        return journal.acknowledgeTestContourJournalPage(message.payload);
-      }, { requestId: message.payload.operationId });
-      return { ...result, durationMs: performance.now() - startedAt,
-        queueWaitMs: message.queueWaitMs, workerThreadId: threadId };
-    }
     case "facts": return store.facts();
     case "usage-history": {
       const result = await projectUsageHistory({
@@ -469,7 +435,15 @@ async function handle(message) {
       return result;
     }
     case "import-snapshot": return store.importSnapshot(message.payload.snapshot);
-    case "ensure-turn-fact": return store.ensureTurnFact(message.payload.fact);
+    case "ensure-turn-fact": {
+      const startedAt = performance.now();
+      message.measurements = { queueWaitMs: message.queueWaitMs, workerThreadId: threadId };
+      try {
+        return await store.ensureTurnFact(message.payload.fact);
+      } finally {
+        message.measurements.durationMs = performance.now() - startedAt;
+      }
+    }
     case "reconcile-snapshot": return store.reconcileSnapshot(message.payload.snapshot);
     case "replace-events": return store.replaceEvents(message.payload.events);
     case "adopt-device-ids": return store.adoptDeviceIds(message.payload.deviceIds);
@@ -532,7 +506,8 @@ parentPort.on("message", (message) => {
     message.queueWaitMs = performance.now() - queuedAt;
     try {
       const value = await handle(message);
-      parentPort.postMessage({ id: message.id, value });
+      parentPort.postMessage({ id: message.id, value,
+        ...(message.type === "ensure-turn-fact" ? { measurements: message.measurements } : {}) });
       if (message.type === "close") parentPort.close();
     } catch (error) {
       parentPort.postMessage({ id: message.id, error: serializedError(error, message.measurements) });

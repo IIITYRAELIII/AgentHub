@@ -145,6 +145,12 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
   const f = await claimCustodyFixture(t, { unassigned: true, databaseName: "journal.sqlite" });
   const databaseFile = path.join(f.root, "journal.sqlite");
   const journal = new JournalDatabase(databaseFile);
+  const firstBatchCommitted = Promise.withResolvers();
+  const firstBatchGate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const releaseFirstBatch = () => {
+    Atomics.store(firstBatchGate, 0, 1);
+    Atomics.notify(firstBatchGate, 0);
+  };
   const retryReadEntered = Promise.withResolvers();
   const retryReadGate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   const releaseRetryRead = () => {
@@ -157,9 +163,16 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
     const upsert = JournalDatabase.prototype.upsertRecords;
     const read = JournalDatabase.prototype.taskTitleMetadata;
     let holdRetry = false;
+    let heldFirstBatch = false;
     JournalDatabase.prototype.upsertRecords = async function (...args) {
       try {
-        return await upsert.apply(this, args);
+        const result = await upsert.apply(this, args);
+        if (!heldFirstBatch) {
+          heldFirstBatch = true;
+          parentPort.postMessage({ type: "test-first-title-batch", upserted: result.upserted });
+          await Atomics.waitAsync(workerData.firstBatchGate, 0, 0).value;
+        }
+        return result;
       } catch (error) {
         if (error.code === "JOURNAL_REVISION_CONFLICT") holdRetry = true;
         throw error;
@@ -179,11 +192,12 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
     constructor(workerUrl, { workerData }) {
       super(instrumentedWorker, {
         workerData: {
-          ...workerData, workerUrl: workerUrl.href, retryReadGate,
+          ...workerData, workerUrl: workerUrl.href, firstBatchGate, retryReadGate,
           journalUrl: new URL("../../src/infrastructure/persistence/journal-database.mjs", import.meta.url).href,
         },
       });
       this.on("message", (message) => {
+        if (message.type === "test-first-title-batch") firstBatchCommitted.resolve(message.upserted);
         if (message.type === "test-held-retry-read") retryReadEntered.resolve(true);
       });
     }
@@ -233,6 +247,9 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
     ...entry, taskTitle, turnId: "turn", completedAt: "2026-11-25T19:00:00.000Z", body: "Synthetic answer",
   });
   const original = turn(entries[0], "Title before rename");
+  const renameHistory = [original, ...Array.from({ length: 17 }, (_, i) => ({
+    ...original, turnId: "historical-" + i,
+  }))];
   const owner = createTaskCatalogFinalizationComposition({
     projects, titleReconcileIntervalMs: 0, projectionProjectRoots: projects.map(({ path }) => path),
     workLogUsageStore, taskRuns: { forTask: () => null, values: () => [] },
@@ -246,7 +263,7 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
   });
   try {
     for (const project of projects) await mkdir(project.path);
-    await journal.upsertRecords([original, turn(entries[1_000]), turn(entries[2_000])]);
+    await journal.upsertRecords([...renameHistory, turn(entries[1_000]), turn(entries[2_000])]);
     await taskSyncStore.load();
     const newTask = await f.tasks.create({ text: "Independent claim", bucket: "workspace", workspaceId: f.prior.workspaceId });
     const start = performance.now();
@@ -278,10 +295,13 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
     assert.equal(results.length, 0, "all three foreground effects must finish before releasing the worker");
     t.diagnostic(JSON.stringify({ projects: projects.length, entries: entries.length, catalogMs, claimMs, terminalMs }));
 
-    // A concurrent update wins the first revision fence while the title grant
-    // is held. The worker must rescan and preserve the non-title field.
-    await journal.upsertRecords([{ ...original, body: "Independently updated answer" }]);
+    // The first batch commits under the grant. An independent SQLite writer
+    // advances the revision before the second batch attempts its CAS.
     gate.resolve();
+    assert.equal(await Promise.race([firstBatchCommitted.promise, delay(5_000, null, { ref: false })]), 16);
+    const latest = await journal.getRecord(original);
+    await journal.upsertRecords([{ ...latest, body: "Independently updated answer" }]);
+    releaseFirstBatch();
     assert.equal(await Promise.race([retryReadEntered.promise, delay(5_000, false, { ref: false })]), true);
     const lookup = await Promise.race([
       workLogUsageStore.getTurn(original),
@@ -294,7 +314,8 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
     assert.equal(renamed.taskTitle, entries[0].title);
     assert.equal(renamed.body, "Independently updated answer");
     assert.equal(results[0].sqlCommitted, 1);
-    assert.equal(results[0].updated, 1);
+    assert.equal(results[0].updated, renameHistory.length, "count committed rows from both attempts");
+    for (const record of renameHistory) assert.equal((await journal.getRecord(record)).taskTitle, entries[0].title);
     assert.equal(results.length, 3);
 
     const published = spans.find(({ stage }) => stage === "task-catalog-published");
@@ -305,6 +326,8 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
     }
     const mutationEvidence = evidence.find(({ metadata }) => metadata.sqlRolledBack === 1);
     assert.equal(mutationEvidence?.outcome, "failed");
+    assert.equal(mutationEvidence.metadata.sqlCommitted, 1);
+    assert.equal(mutationEvidence.metadata.updated, 16);
     assert.ok(mutationEvidence.metadata.mutationOwnerWaitMs >= 0);
     assert.equal(JSON.stringify(evidence).includes(original.body), false);
 
@@ -320,6 +343,7 @@ test("catalog, managed Claim and durable terminal finish while a three-project t
     assert.equal(results[3].updated, 1);
   } finally {
     gate.resolve();
+    releaseFirstBatch();
     releaseRetryRead();
     await reconciliation;
     await workLogUsageStore.close();

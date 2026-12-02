@@ -207,6 +207,7 @@ async function openFixture(page, {
   attachmentStorageOpenFailure = false,
   surface = "vscode",
   localWeb = false,
+  localSessionAuthorized = true,
   directTransport = false,
   webAppRoot = WEB_APP_ROOT,
   assetOverrides = {},
@@ -214,6 +215,8 @@ async function openFixture(page, {
   themeRegistry = null,
   followSelection = false,
   tracePageReader = null,
+  folderControlHandler = null,
+  annotationSourceReader = null,
 } = {}) {
   const diagnostics = [];
   page.on("pageerror", (error) => diagnostics.push(error.message));
@@ -221,6 +224,8 @@ async function openFixture(page, {
     if (message.type() === "error") diagnostics.push(message.text());
   });
   if (tracePageReader) await page.exposeFunction("__fixtureTracePageReader", tracePageReader);
+  if (folderControlHandler) await page.exposeFunction("__fixtureFolderControl", folderControlHandler);
+  if (annotationSourceReader) await page.exposeFunction("__fixtureAnnotationSourceReader", annotationSourceReader);
   await page.addInitScript(({
     initialSnapshot, initialHistory, initialDrafts, authorityAvailable, holdAuthority, attachmentOpenFailure,
     transportSurface, direct, followSelection,
@@ -362,6 +367,20 @@ async function openFixture(page, {
         }
         fixture.log.push(recorded);
         write("fixture:bridge-log", fixture.log);
+        if (typeof window.__fixtureFolderControl === "function" && [
+          "snapshot", "workspace-folder-catalog", "workspace-folder-preview", "workspace-folder-result",
+          "mutate-workspace-folder", "move-workspace-to-folder", "rename-workspace-folder",
+          "create-workspace", "update-workspace-settings", "rename-workspace", "update-workspace-rules",
+          "board-column-move", "board-column-comment",
+        ].includes(message.action)) {
+          void window.__fixtureFolderControl(message).then(result => {
+            if (result?.workspaceFolders) {
+              fixture.snapshot = result; write("fixture:snapshot",result);
+            }
+            respond({ id: message.id, result });
+          }, failure => respond({ id: message.id, ok: false, error: failure.message }));
+          return;
+        }
         let ok = true;
         let result = {};
         let error = "";
@@ -387,9 +406,11 @@ async function openFixture(page, {
               : { ...fixture.snapshot, selectionChanged };
           }
         }
-        else if (message.action === "task-history" && message.params.tracePage
-          && typeof window.__fixtureTracePageReader === "function") {
-          void window.__fixtureTracePageReader(message.params).then(
+        else if (message.action === "task-history" && (
+          (message.params.tracePage && typeof window.__fixtureTracePageReader === "function")
+          || (message.params.annotationSource && typeof window.__fixtureAnnotationSourceReader === "function"))) {
+          const reader = message.params.annotationSource ? window.__fixtureAnnotationSourceReader : window.__fixtureTracePageReader;
+          void reader(message.params).then(
             result => respond({ id: message.id, result }),
             failure => respond({ id: message.id, ok: false, error: String(failure?.message ?? failure) }),
           );
@@ -481,7 +502,7 @@ async function openFixture(page, {
       return;
     }
     if (localWeb && requestUrl.pathname === "/api/local-session") {
-      await route.fulfill({ status: 204 });
+      await route.fulfill({ status: localSessionAuthorized ? 204 : 401 });
       return;
     }
     if (requestUrl.pathname === "/api/attachment-upload") {
@@ -550,7 +571,14 @@ async function openFixture(page, {
     }
     if (requestUrl.pathname === "/api/snapshot") {
       let value;
-      try { value = await page.evaluate(() => window.__agentHubFixture.snapshot); }
+      try {
+        value = folderControlHandler ? await folderControlHandler({ action: "snapshot", params: {} })
+          : await page.evaluate(() => window.__agentHubFixture.snapshot);
+        if (folderControlHandler) await page.evaluate(snapshot=>{
+          window.__agentHubFixture.snapshot=snapshot;
+          localStorage.setItem("fixture:snapshot",JSON.stringify(snapshot));
+        },value);
+      }
       catch (error) {
         if (!String(error.message).includes("Execution context was destroyed")) throw error;
         await route.abort("aborted");

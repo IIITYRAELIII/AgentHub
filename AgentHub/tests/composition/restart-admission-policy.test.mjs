@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
@@ -12,12 +12,14 @@ import { HubSessionState } from "../../src/runtime/hub-session-state.mjs";
 import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
+import { StorageRetentionService } from "../../src/application/storage-retention-service.mjs";
 
 const target = { provider: "codex", streamId: "user-stream", threadId: "user-thread" };
 const item = (id) => ({ ...target, id, input: "user input", clientUserMessageId: id });
 const gate = () => { let release; const promise = new Promise((r) => { release = r; }); return { promise, release }; };
 
-function fixture(overrides = {}) {
+function fixture(overrides = {}, restartOverrides = {}) {
   const host = new HubSessionState();
   host.setRestartRequest({ operationId: "original-restart", minimumUpdateOffset: 0, requestedAt: "2026-10-21T14:00:00Z" });
   const runs = new Map();
@@ -53,6 +55,7 @@ function fixture(overrides = {}) {
       stopRuntimeTimers: () => {}, mediaController: { stop: () => {} },
       stopCodexAppServerTree: async () => {},
       commandTrace: tracer,
+      ...restartOverrides,
     },
   });
   const controller = wiring.runtimeRestart;
@@ -73,6 +76,28 @@ test("pending restart with a long foreign run permits ordinary intake and queued
   assert.equal((await f.wiring.performRestart()).status, "waiting-for-work");
   assert.equal(f.host.stopping, false);
   assert.equal(f.runs.get("foreign").status, "running");
+});
+
+test("explicit Desktop restart cuts over with an active turn and retains later input", async () => {
+  const f = fixture();
+  f.host.setRestartRequest({ ...f.host.restartRequest, metadata: { manualCutover: true } });
+  const active = { ...target, id: "active", status: "finishing" };
+  f.runs.set("active", active);
+  assert.equal((await f.wiring.performRestart()).status, "waiting-for-work");
+  active.status = "running";
+  const closed = gate(); const drain = gate();
+  f.controller.resources.close = async () => { closed.release(); await drain.promise; return { ok: true }; };
+  const restart = f.wiring.performRestart();
+  try {
+    assert.equal(f.host.stopping, true);
+    await closed.promise;
+    assert.equal(f.runs.get("active").status, "running");
+    const receipt = await f.coordinator.acceptClientInput({ input: "held input", target, clientUserMessageId: "held" });
+    assert.equal(receipt.reason, "runtime-restart");
+    assert.equal(receipt.providerAccepted, false);
+  } finally { drain.release(); }
+  assert.equal((await restart).status, "replaced");
+  assert.deepEqual(f.events, ["replacement"]);
 });
 
 test("pending restart permits exact steering without another turn", async () => {
@@ -239,4 +264,153 @@ test("input durably accepted during cutover survives stale snapshot, close and S
     await f.coordinator.startDeferred(original);
     assert.equal(f.events.filter((event) => event === "launch").length, 1);
   } finally { await store.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("manual restart leaves dispatch open while the original retention owner is still pruning", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-restart-retention-"));
+  const runtimeStore = new RuntimeStateStore({ dataDir: directory });
+  const operations = new MaintenanceOperationStore({ dataDir: directory });
+  const traceDatabase = path.join(directory, "traces.sqlite");
+  let traceStore = new CommandTraceWorkerStore({ databaseFile: traceDatabase });
+  const held = gate();
+  const entered = gate();
+  const effects = [];
+  const delivered = [];
+  const attachment = { id: "held-attachment", name: "image.png", path: path.join(directory, "image.png") };
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+  let ownsLease = false;
+  let retention;
+  let flight;
+  let deferred;
+  let f;
+  try {
+    await runtimeStore.load();
+    await traceStore.initialize();
+    const commandTrace = new CommandTraceService({ store: traceStore });
+    await writeFile(attachment.path, bytes);
+    const operation = operations.create({ operationId: "original-restart", kind: "restart", ...target });
+    retention = new StorageRetentionService({
+      store: operations,
+      readContext: () => ({ ready: true, releaseId: "test-release" }),
+      isStopping: () => f.host.stopping,
+      withLease: async (run) => {
+        assert.equal(ownsLease, false);
+        ownsLease = true;
+        try { return await run({ assertOwned: () => assert.equal(ownsLease, true) }); }
+        finally { ownsLease = false; }
+      },
+      owners: [{
+        id: "fixture-owner",
+        list: () => ({ items: [{ id: "artifact", cursor: "artifact" }], done: true }),
+        preview: () => ({ status: "eligible", binding: { ticket: "private-test-binding" } }),
+        prune: async ({ operationId }) => {
+          effects.push(operationId);
+          entered.release();
+          await held.promise;
+          assert.equal(ownsLease, true);
+          return { status: "removed" };
+        },
+        reconcile: () => assert.fail("The original effect has its direct owner"),
+      }],
+    });
+    f = fixture({
+      launchTurn: async (run, input, files) => {
+        assert.deepEqual(await readFile(files[0].path), bytes);
+        delivered.push({ id: run.id, input, files });
+        run.turnId = "provider-turn";
+        await runtimeStore.transitionMessageCommand({
+          clientUserMessageId: run.id, state: "started", result: { accepted: true, runId: run.id, turnId: run.turnId },
+        });
+      },
+    }, {
+      storageRetention: retention,
+      commandTrace,
+      setStopping: (value) => f.host.setStopping(value),
+      setRestartRequest: (value) => f.host.setRestartRequest(value),
+      failRestartOperation: async (_error, _evidence, id) => {
+        assert.equal(id, operation.operationId);
+        operations.settle(id, { succeeded: false });
+        if (f.host.restartRequest?.operationId === id) f.host.setRestartRequest(null);
+      },
+    });
+    const registry = f.wiring.runtimeResources;
+    registry.phaseTimeoutMs = 50;
+    registry.phases.drain = registry.phases.drain.filter((entry) => entry.name === "storage retention");
+    f.controller.resources.drain = registry.drain.bind(registry);
+    f.controller.resources.recover = async () => { f.events.push("recover"); return { ok: true }; };
+    const deferredStore = new DeferredInputStore();
+    const intake = new DeferredInputService({
+      store: deferredStore,
+      persistIntake: (entry, destination, receipt) => runtimeStore.saveDeferredIntake({ item: entry, destination, receipt }),
+      persist: async () => assert.fail("Deferred intake has its own point-write owner"),
+      removeFiles: async () => {}, notify: async () => {},
+    });
+    const receipt = await intake.defer("retained input", [attachment], { target, destination: "queued",
+      conflictKind: "runtime-restart", notify: false,
+      clientUserMessageId: "held-message", messageFingerprint: "exact-input-and-file" });
+    const original = (await runtimeStore.load()).value.queuedInputs[0];
+    assert.equal(original.clientUserMessageId, "held-message");
+    assert.equal(original.id, receipt.id);
+    assert.deepEqual(original.temporaryFiles, [attachment]);
+    deferred = new DeferredInputController({
+      pendingInputs: new Map(), queuedInputs: new Map([[original.id, original]]),
+      isBlocked: async () => f.coordinator.admissionBarrier(target),
+      start: (entry) => f.coordinator.startDeferred(entry),
+      persistDispatch: (entry) => assert.equal(runtimeStore.reserveDeferredDispatch(entry), true),
+      persist: async () => {}, updateMessage: async () => {}, pendingKeyboard: () => null, notifyReturned: async () => {},
+    });
+    flight = retention.runOnce();
+    await entered.promise;
+    const childId = effects[0];
+    assert.equal(operations.get(childId).metadata.admitted, true);
+    const attempt = await f.wiring.performRestart();
+    assert.equal(attempt.status, "aborted");
+    assert.equal(attempt.restartStateSettled, true);
+    assert.equal(operations.get(operation.operationId).status, "failed");
+    assert.equal(f.host.stopping, false);
+    assert.equal(f.host.restartRequest, null);
+    assert.equal(ownsLease, true);
+    assert.equal(retention.runOnce(), flight);
+    assert.equal(operations.get(childId).phase, "pruning");
+    assert.deepEqual(f.events, []);
+    await traceStore.close();
+    traceStore = new CommandTraceWorkerStore({ databaseFile: traceDatabase });
+    const trace = (await traceStore.readCommandTimeline(operation.operationId))
+      .find((span) => span.stage === "restart-storage-retention");
+    assert.equal(trace.commandId, operation.operationId);
+    assert.equal(trace.metadata.phase, "prune");
+    assert.equal(trace.metadata.owner, "fixture-owner");
+    assert.equal(trace.metadata.retentionOperationId, childId);
+    assert.doesNotMatch(JSON.stringify(trace), /private-test-binding/u);
+    await deferred.process(original.id);
+    await deferred.process(original.id);
+    assert.deepEqual(delivered, [{ id: "held-message", input: "retained input", files: [attachment] }]);
+    assert.equal(runtimeStore.messageCommand("held-message").state, "started");
+    assert.equal((await runtimeStore.load()).value.queuedInputs.length, 0);
+    held.release();
+    await flight;
+    assert.equal(operations.get(childId).status, "succeeded");
+    assert.equal(ownsLease, false);
+    assert.deepEqual(effects, [childId]);
+    f.runs.clear();
+    f.host.setRestartRequest({ operationId: "separate-restart", minimumUpdateOffset: 0 });
+    f.controller.setWaiting = async () => {
+      assert.equal(f.host.stopping, true);
+      assert.equal((await retention.runOnce()).state, "deferred");
+      assert.equal((await retention.runApproved([{
+        ownerId: "fixture-owner", candidate: { id: "artifact", cursor: "artifact" }, binding: { ticket: "private-test-binding" },
+      }])).state, "deferred");
+      assert.equal(ownsLease, false);
+      return true;
+    };
+    assert.equal((await f.wiring.performRestart()).status, "replaced");
+    assert.deepEqual(f.events, ["replacement"]);
+  } finally {
+    held.release();
+    await flight;
+    deferred?.stop();
+    await runtimeStore.close();
+    await traceStore.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

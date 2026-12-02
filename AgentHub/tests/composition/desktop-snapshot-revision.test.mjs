@@ -32,7 +32,7 @@ function dependencies(overrides = {}) {
     messagePins: { revision: 23 },
     taskSyncStore: { revision: 29 },
     usdRubRateStore: { snapshot: () => null },
-    serverControlController: { snapshot: async () => ({ status: "ready" }) },
+    serverControlController: { projectSnapshot: () => ({ status: "ready" }) },
     recentRestartFailure: () => null,
     ...overrides,
   };

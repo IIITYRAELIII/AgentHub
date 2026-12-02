@@ -28,6 +28,8 @@ export function observeAgentHubProviderInitializationFailure(error) {
 export const AGENT_HUB_STARTUP_OPERATIONS = Object.freeze([
   { id: "release", label: "Проверка установленного релиза", state: "completed" },
   { id: "configuration", label: "Загрузка конфигурации и хранилищ", state: "completed" },
+  { id: "database", label: "Подготовка данных" },
+  { id: "infrastructure", label: "Загрузка инфраструктуры" },
   { id: "web", label: "Запуск Web-интерфейса" },
   { id: "desktop-control", label: "Запуск Desktop Control" },
   { id: "runtime-command", label: "Запуск Runtime Command" },
@@ -54,6 +56,9 @@ export class AgentHubStartupCoordinator {
   #metadataAbort = null;
   #notificationAbort = null;
   #notificationRecovery = null;
+  #titleRecovery = null;
+  #titleAbort = null;
+  #wakeTitlesOnResume = null;
   #providerInitializeObserved = false;
   #providerUpdatePending = false;
 
@@ -197,7 +202,13 @@ export class AgentHubStartupCoordinator {
 
   async start() {
     activeStartupCoordinator = this;
-    this.health.begin({ operations: AGENT_HUB_STARTUP_OPERATIONS });
+    if (this.health.isOperationRunning("infrastructure")) {
+      this.health.completeOperation("infrastructure");
+    } else {
+      this.health.begin({ operations: AGENT_HUB_STARTUP_OPERATIONS.filter(
+        operation => operation.id !== "database" && operation.id !== "infrastructure",
+      ) });
+    }
     if (this.sqliteRecovery?.degraded) {
       this.health.setCapability("sqlite_recovery", {
         critical: false,
@@ -403,8 +414,7 @@ export class AgentHubStartupCoordinator {
     if (this.#notificationRecovery) return;
     this.#notificationAbort = new AbortController();
     const signal = this.#notificationAbort.signal;
-    const operations = [["terminal-projections",
-      () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId, signal })]];
+    const operations = [["terminal-projections", () => this.#recoverTerminalProjections(signal)]];
     if (this.telegramEnabled) {
       operations.push(
         ["telegram-delivery", () => this.retryNotifications({ startupTraceId: this.startupTraceId, signal })],
@@ -435,6 +445,27 @@ export class AgentHubStartupCoordinator {
     }).finally(() => { this.#notificationRecovery = null; });
   }
 
+  #recoverTerminalProjections(signal) {
+    this.#titleAbort ??= this.#notificationAbort;
+    return this.retryTerminalProjections({
+      startupTraceId: this.startupTraceId, signal,
+      titleRecoveryOwner: {
+        currentSignal: () => this.#titleAbort?.signal ?? signal,
+        onResume: wake => { this.#wakeTitlesOnResume = wake; },
+        resume: () => this.resumeTitleRecovery(),
+        track: work => { this.#titleRecovery = work; },
+      },
+    });
+  }
+
+  resumeTitleRecovery() {
+    if (!this.#titleAbort?.signal.aborted) return;
+    this.#titleAbort = new AbortController();
+    const wake = this.#wakeTitlesOnResume;
+    this.#wakeTitlesOnResume = null;
+    wake?.();
+  }
+
   async #registerTelegramWithRetry(signal) {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
@@ -455,10 +486,14 @@ export class AgentHubStartupCoordinator {
   stopBackgroundWork() {
     this.#metadataAbort?.abort();
     this.#notificationAbort?.abort();
+    this.#titleAbort?.abort();
   }
 
   async waitForBackgroundWork() {
     await Promise.all([this.#metadataPromise, this.#notificationRecovery]);
+    // A retry may have been admitted while the initial projection was draining.
+    // The delivery owner already reports failure; shutdown joins its settlement.
+    await this.#titleRecovery?.catch(() => {});
   }
 
   requestRetry({ startedAtMs } = {}) {
@@ -490,8 +525,10 @@ export class AgentHubStartupCoordinator {
     const retryable = [
       ["provider", this.initializeProvider, "provider"],
       ["provider-metadata", this.backfillProviderMetadata],
-      ["notifications", () => this.prepareStartupCommandAdmission({ startupTraceId: this.startupTraceId })],
-      ["terminal-projections", () => this.retryTerminalProjections({ startupTraceId: this.startupTraceId, signal })],
+      ["notifications", async () => {
+        await this.prepareStartupCommandAdmission({ startupTraceId: this.startupTraceId });
+      }],
+      ["terminal-projections", () => this.#recoverTerminalProjections(signal)],
       ["telegram-delivery", () => this.retryNotifications({ startupTraceId: this.startupTraceId, signal })],
       ["background-jobs", this.restoreBackgroundJobs, "telegram"],
       ["telegram", () => this.#registerTelegramWithRetry(signal)],

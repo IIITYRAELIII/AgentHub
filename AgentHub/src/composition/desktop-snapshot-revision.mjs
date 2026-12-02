@@ -45,11 +45,12 @@ export function createDesktopSnapshotRevision({
       board: taskBoard.snapshotRevision,
       messages: lastTaskMessageRevision(),
       readState: taskReadStateStore.revision,
+      readyAnswers: taskReadStateStore.readyAnswerRevision,
       receipts: desktopMessageReceipts.revision,
       messageCommands: messageCommandRevision(),
       messagePins: messagePins.revision, taskHistory: taskSyncStore.revision,
       exchangeRates: usdRubRateStore.snapshot(),
-      server: await serverControlController.snapshot({ activeCount: 0, restart: null }),
+      server: serverControlController.projectSnapshot({ activeCount: 0, restart: null }),
       restartFailure: recentRestartFailure(),
     });
   };

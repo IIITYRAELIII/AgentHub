@@ -96,7 +96,7 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
-test("cached navigation paints before selection; a new final clears only after exact painted SQLite read ACK", { timeout: 30000 }, async (t) => {
+test("cached navigation paints before selection; manual mode waits for the explicit queue click", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });
   let revision = 1;
@@ -121,6 +121,7 @@ test("cached navigation paints before selection; a new final clears only after e
   try {
     await store.initialize();
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
     page.setDefaultTimeout(5000);
     const traceBatches = [];
     await page.exposeFunction("__retainedReadAck", async params => {
@@ -179,6 +180,9 @@ test("cached navigation paints before selection; a new final clears only after e
     const click = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`).click();
     await click("b");
     await page.getByText("Loaded answer b/11", { exact: false }).first().waitFor();
+    const answerButton = page.locator('[data-chat-answer-list] [data-ready-turn="turn-b-11"]');
+    assert.equal(await page.evaluate(() => window.__critical.acknowledgements.length), 0);
+    await answerButton.click();
     await page.waitForFunction(() => window.__critical.acknowledgements.length === 1);
     await page.waitForFunction(() => !document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"));
     await click("a");
@@ -209,6 +213,9 @@ test("cached navigation paints before selection; a new final clears only after e
       p.respond(p.held.find(m => m.action === "task-history"), body);
     }, history("b", 2));
     await page.getByText("Loaded answer b/11 revision 2", { exact: false }).first().waitFor();
+    assert.equal(await page.evaluate(() => window.__critical.acknowledgements.length), 1);
+    await drainTrace();
+    await answerButton.click();
     await page.waitForFunction(() => window.__critical.acknowledgements.length === 2);
     const painted = await page.evaluate(start => ({ elapsedMs: performance.now() - start,
       badge: document.querySelector(".stream-tabs-track [data-stream-task-id='stream-b']").hasAttribute("data-answer-ready"),
@@ -232,7 +239,7 @@ test("cached navigation paints before selection; a new final clears only after e
     const events = traceBatches.flatMap(batch => batch.events ?? []);
     const ackId = serverReads[1].params.clientTraceId;
     const ackEvents = events.filter(event => event.commandId === ackId);
-    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "viewed"));
+    assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-view" && event.metadata?.render === "explicit"));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-receipt" && event.metadata?.render === "confirmed"));
     assert.ok(ackEvents.some(event => event.metadata?.action === "read-marker-clear" && event.outcome === "succeeded"));
     assert.ok(events.some(event => event.metadata?.action === "history-page-paint"
@@ -295,9 +302,16 @@ test("recent canonical windows stay bounded and explicit close fences its late r
       };
     }, Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`stream-${i}`, history(String(i))])));
     const click = (id, options) => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${id}"]`).click(options);
+    let firstPosition;
+    const viewport = page.locator("[data-chat-scroll]");
     for (let i = 1; i < 8; i += 1) {
       await click(i);
       await page.getByText(`Loaded answer ${i}/11`, { exact: false }).first().waitFor();
+      if (i === 1) firstPosition = await viewport.evaluate(node => {
+        node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+        node.scrollTop = Math.floor(node.scrollHeight / 3);
+        return node.scrollTop;
+      });
     }
     assert.deepEqual(await page.evaluate(() => [...new Set(window.__bounds.released)].sort()),
       ["stream-0", "stream-1", "stream-2", "stream-3"], "only the existing four-page recent working set survives replacement");
@@ -320,6 +334,14 @@ test("recent canonical windows stay bounded and explicit close fences its late r
     assert.equal(await page.evaluate(() => window.__bounds.held.some(m => m.params.streamId === "stream-4"
       && (m.action === "open-task" || (m.action === "task-history" && m.params.includeActive == null)))), true,
     "an explicitly closed page needs a fresh canonical read before it can reappear");
+    await page.evaluate(() => { window.__bounds.hold = false; });
+    await click(1);
+    await page.getByText("Loaded answer 1/11", { exact: false }).first().waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    assert.ok(firstPosition > 0);
+    assert.ok(Math.abs(await viewport.evaluate(node => node.scrollTop) - firstPosition) <= 2,
+      "pending tail layout must yield to the restored anchor after page eviction");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -397,7 +419,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         JSON.stringify({ url: page.url(), title: await page.title(), viewport: page.viewportSize(), coldRequests, evidence, expectedScrollB, errors }, null, 2));
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
-    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "returning to a loaded page preserves its scroll position");
+    assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -405,4 +427,165 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     assert.ok(Math.abs(await page.locator("[data-chat-scroll]").evaluate(node => node.scrollTop) - expectedScrollB) <= 2);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
+});
+
+test("a retained page cannot acknowledge an unseen final in automatic mode", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-auto-read-"));
+  const store = new TaskReadStateStore({ dataDir: directory });
+  const browser = await launchBrowser();
+  const firstRead = Promise.withResolvers();
+  const revisionTwoRead = Promise.withResolvers();
+  const releaseRead = Promise.withResolvers();
+  const confirmedRead = Promise.withResolvers();
+  const reads = [];
+  let revision = 1;
+  let sequence = 0;
+  const service = new DesktopReadModelService({
+    resolveReadTask: ({ provider, threadId }) => snapshot().tasks.find(task => task.provider === provider && task.threadId === threadId),
+    readStateStore: store, trustedDeviceUserId: () => "fixture-user", hasUnread: taskHasUnreadAnswer,
+    lastTaskMessage: task => task.threadId === "thread-b" ? {
+      provider: "codex", threadId: "thread-b", turnId: "turn-b-11",
+      terminalRevision: revision, updatedAt: "2026-11-05T00:00:00.000Z",
+    } : null,
+    snapshot: ({ projectTask }) => {
+      const value = snapshot();
+      return { ...value, version: `retained-auto-read-${++sequence}`, tasks: value.tasks.map(projectTask) };
+    },
+  });
+  try {
+    await store.initialize();
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(5000);
+    await page.exposeFunction("__readRetainedFinal", async params => {
+      reads.push(params);
+      if (params.final.revision === 2) {
+        revisionTwoRead.resolve(params);
+        await releaseRead.promise;
+      }
+      const receipt = await service.markTaskRead(params);
+      if (params.final.revision === 1) firstRead.resolve(receipt);
+      else if (params.final.revision === 2) confirmedRead.resolve(receipt);
+      return receipt;
+    });
+    await page.addInitScript(histories => {
+      let bridge;
+      const pending = [];
+      window.__retainedAutoRead = {
+        pending, hold: false,
+        respond(message, result) {
+          window.dispatchEvent(new MessageEvent("message", {
+            data: { type: "agenthub:control-result", id: message.id, ok: true, result },
+          }));
+        },
+      };
+      Object.defineProperty(window, "__fixtureBridge", {
+        configurable: true, get: () => bridge,
+        set(value) {
+          bridge = value;
+          const send = value.postMessage.bind(value);
+          const state = window.__retainedAutoRead;
+          value.postMessage = message => {
+            const streamId = message.params?.streamId;
+            switch (message.action) {
+              case "mark-task-read":
+                void window.__readRetainedFinal(message.params).then(result => {
+                  state.respond(message, result);
+                  state.confirmedRevision = result.cursor?.answerRevision;
+                });
+                return;
+              case "select-task":
+              case "task-history":
+              case "open-task":
+                if (state.hold && streamId === "stream-b") { pending.push(message); return; }
+                if (message.action === "select-task") {
+                  queueMicrotask(() => state.respond(message, window.__agentHubFixture.snapshot));
+                  return;
+                }
+                window.__agentHubFixture.history = histories[streamId];
+                break;
+            }
+            return send(message);
+          };
+        },
+      });
+    }, { "stream-a": history("a"), "stream-b": history("b") });
+    const fixtureSnapshot = await service.snapshot();
+    const queueProjection = Array.isArray(fixtureSnapshot.tasks.find(task => task.threadId === "thread-b").readyAnswers);
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot, fixtureHistory: history("a"), assetOverrides });
+    const traces = [];
+    await page.route("**/api/command-trace/client-events", async route => {
+      traces.push(...route.request().postDataJSON().events);
+      await route.fulfill({ json: { ok: true } });
+    });
+    const drainTrace = async () => {
+      for (let batch = 0; batch < 16; batch += 1) {
+        await page.waitForFunction(() => !window.AgentHubCommandTrace.diagnostics().flushing);
+        await page.evaluate(() => window.AgentHubCommandTrace.flush());
+        if (await page.evaluate(() => window.AgentHubCommandTrace.diagnostics().pending === 0)) return;
+      }
+    };
+    const click = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`).click();
+    const ready = page.locator(".stream-tabs-track [data-stream-task-id='stream-b'][data-answer-ready]");
+    const final = page.locator("[data-chat-log] [data-turn-id='turn-b-11'][data-terminal-revision]");
+    const scrollToFinalEnd = () => final.last().evaluate(node =>
+      (node.querySelector("[data-answer-end]") ?? node).scrollIntoView({ block: "end" }));
+    await click("b");
+    await scrollToFinalEnd();
+    assert.equal((await firstRead.promise).marked, true);
+    await ready.waitFor({ state: "detached" });
+    assert.deepEqual(reads.map(read => read.final.revision), [1]);
+    await click("a");
+    await page.getByText("Loaded answer a/11", { exact: false }).first().waitFor();
+
+    revision = 2;
+    await page.evaluate(value => {
+      window.__agentHubFixture.snapshot = value;
+      window.__retainedAutoRead.hold = true;
+      document.querySelector("[data-provider-connection-retry]").click();
+    }, await service.snapshot());
+    await ready.waitFor();
+    await click("b");
+    await scrollToFinalEnd();
+    await page.waitForFunction(() => window.__retainedAutoRead.pending.some(message => message.action === "task-history"));
+    assert.equal(await final.last().getAttribute("data-terminal-revision"), "1");
+    assert.deepEqual(reads.map(read => read.final.revision), [1]);
+    await ready.waitFor();
+    await drainTrace();
+
+    await page.evaluate(body => {
+      const state = window.__retainedAutoRead;
+      state.respond(state.pending.find(message => message.action === "task-history"), body);
+    }, history("b", 2));
+    await page.getByText("Loaded answer b/11 revision 2", { exact: false }).first().waitFor();
+    await scrollToFinalEnd();
+    const request = await revisionTwoRead.promise;
+    assert.equal(request.final.turnId, "turn-b-11");
+    assert.notEqual(request.clientTraceId, reads[0].clientTraceId);
+    assert.equal((await service.snapshot()).tasks.find(task => task.threadId === "thread-b").unread, true);
+    if (queueProjection) {
+      assert.equal(request.scope, "queue");
+      assert.equal(await ready.count(), 1);
+    }
+    releaseRead.resolve();
+    assert.equal((await confirmedRead.promise).marked, true);
+    await ready.waitFor({ state: "detached" });
+    await page.waitForFunction(() => window.__retainedAutoRead.confirmedRevision === 2);
+    await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
+    await drainTrace();
+    const events = traces.filter(event => event.commandId === request.clientTraceId);
+    assert.ok(events.some(event => event.metadata?.action === "read-marker-view"
+      && event.metadata.render === (queueProjection ? "visible-end" : "viewed")),
+    JSON.stringify({ events: events.map(event => ({ action: event.metadata?.action, render: event.metadata?.render })),
+      traceCount: traces.length, stats: await page.evaluate(() => window.AgentHubCommandTrace.diagnostics()) }));
+    assert.ok(events.some(event => event.metadata?.action === "read-marker-receipt" && event.metadata.render === "confirmed"));
+    assert.ok(events.some(event => event.metadata?.action === "read-marker-clear" && event.outcome === "succeeded"));
+    assert.deepEqual(reads.map(read => read.final.revision), [1, 2]);
+    assert.equal((await service.snapshot()).tasks.find(task => task.threadId === "thread-b").unread, false);
+    assert.deepEqual(errors, []);
+  } finally {
+    releaseRead.resolve();
+    await browser.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

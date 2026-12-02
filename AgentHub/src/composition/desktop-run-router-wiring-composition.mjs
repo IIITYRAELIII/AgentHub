@@ -1,5 +1,5 @@
 import path from "node:path";
-import { createRuntimeFileRemoval } from "../runtime/test-contour-runtime-effects.mjs";
+import { unlink } from "node:fs/promises";
 import {
   pendingInputKeyboard,
 } from "../domain/deferred-input.mjs";
@@ -11,6 +11,7 @@ import { DesktopTaskBoardController } from "../interfaces/desktop/desktop-task-b
 import { publicUsageSyncStatus } from "../interfaces/web/mini-app-journal-data.mjs";
 import { TaskBoardLaunchService } from "../application/task-board-launch-service.mjs";
 import { taskReferenceDescriptor } from "../domain/task-board-task.mjs";
+import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
 
 export function createDesktopRunRouterWiring({
   config,
@@ -19,7 +20,7 @@ export function createDesktopRunRouterWiring({
   services,
   desktop,
 }) {
-  const removeRuntimeFile = createRuntimeFileRemoval(config);
+  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   const compactContext = async (params) => (
     services.startManualCompaction(await desktop.messageTarget(params))
   );
@@ -138,7 +139,6 @@ export function createDesktopRunRouterWiring({
       },
     },
     messageController: {
-      commandMapping: services.contourCommandMapping ?? null,
       attachmentPaths: services.attachmentPaths,
       describeAttachments: services.describeAttachments,
       resolveTaskReferences: async (values, target) => {
@@ -167,6 +167,7 @@ export function createDesktopRunRouterWiring({
       commandTrace: services.commandTrace,
     },
     desktopDeferredInput: {
+      commandTrace: services.commandTrace,
       pendingInputs: services.pendingInputs,
       queuedInputs: services.queuedInputs,
       findReceiptByResultId: services.findReceiptByResultId,
@@ -175,6 +176,7 @@ export function createDesktopRunRouterWiring({
       saveState: services.saveState,
       updateReceipt: services.updateDeferredReceipt,
       persistCancellation: services.persistDeferredCancellation,
+      reserveSteer: services.reserveDeferredSteer,
       findDurableInput: services.findDurableDeferredInput,
       cleanupFiles: services.cleanupDeferredFiles,
       updateMessage: services.updateDeferredMessage,
@@ -246,12 +248,14 @@ export function createDesktopRunRouterWiring({
     snapshot: desktop.snapshot,
   });
   const router = createDesktopRouterComposition({
-    canonicalizeRequest: services.contourCommandMapping?.request,
     handlers: {
       snapshot: desktop.snapshot,
       refreshModelCatalog: desktop.refreshModelCatalog,
       runtimeHealth: desktop.runtimeHealth,
+      claimInstallerWaitCutover: desktop.claimInstallerWaitCutover,
+      wakeRefusedInstallerWait: desktop.wakeRefusedInstallerWait,
       retryStartup: desktop.retryStartup,
+      reconcileTerminalCommands: services.reconcileTerminalCommands,
       taskHistory: desktop.taskHistory,
       rateLimitHistory: desktop.rateLimitHistory,
       usageHistory: desktop.usageHistory,
@@ -298,6 +302,14 @@ export function createDesktopRunRouterWiring({
       boardTaskUpdate: (params, context) => taskBoardController.update(params, { ...context, taskOperationReceipt: true }),
       boardTaskRead: (params) => taskBoardController.read(params),
       boardTaskOperationCancel: (params) => taskBoardController.cancelOperation(params),
+      cancelDesktopPreparedStart: params => services.hubMcpService.cancelDesktopPreparedStart(params),
+      cancelDesktopDependencyWait: params => services.taskLifecycle.cancelDependencyWait(params),
+      manualLockInventory: () => manualLockInventory({
+        taskBoard: services.taskBoard, catalog: services.workspaceCatalog,
+        taskExecution: services.hubMcpService?.taskOperationInterruption,
+        activeRuns: services.activeRuns, deferredInputs: services.deferredInputs,
+        streamMaintenance: services.streamMaintenance,
+      }),
       boardTaskDiff: (params) => taskBoardController.diff(params),
       boardTaskChecklist: (params) => taskBoardController.checklist(params),
       boardTaskChecklistLinkedAction: (params) => taskBoardController.checklistLinkedTaskAction(params),

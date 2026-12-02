@@ -1,11 +1,15 @@
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { taskOccupancyIdentity } from "../../domain/task-runs.mjs";
+import { taskOccupancyIdentity, taskRunKey } from "../../domain/task-runs.mjs";
 import { MESSAGE_COMMAND_LIFETIME_MS } from "../../domain/message-command-expiry.mjs";
 import { streamMessageDelivery } from "../../domain/deferred-input.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
+// node:sqlite versions including 24.15.0 truncate TEXT at NUL. The ledger
+// stores UTF-8 TEXT, so read the key's bytes without changing its storage or index.
+const COMMAND_RECORD_COLUMNS = "*, CAST(occupancy_key AS BLOB) AS occupancy_key_bytes";
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+const TERMINAL_STATES_SQL = [...TERMINAL_STATES].map((state) => `'${state}'`).join(", ");
 const ACTIVE_STATES = ["accepted", "queued", "attention-required", "dispatching", "started", "unknown"];
 const DEFAULT_MAX_ACTIVE_COMMANDS = 500;
 const DEFAULT_TERMINAL_HOT_LIMIT = 2_000;
@@ -20,6 +24,23 @@ const TRANSITIONS = new Map([
   ["unknown", new Set(["queued", "attention-required", "dispatching", "started", "failed", "cancelled"])],
   ["started", new Set(["completed", "failed", "cancelled", "unknown"])],
 ]);
+
+const PROVIDER_ACCEPTANCE_SOURCES = ["message_commands", "message_command_terminal_archive"].flatMap(table =>
+  [["result_json", "$"], ["receipt_json", "$.result"]].map(([column, root]) => {
+    const index = `${table}_${column}_accepted_turn_idx`;
+    const field = name => `CASE WHEN json_valid(${column}) THEN json_extract(${column}, '${root}.${name}') END`;
+    const turn = ["provider", "threadId", "turnId"].map(field);
+    const accepted = `(${field("providerAccepted")}) = 1 AND (${field("steered")}) IS NOT 1`;
+    return {
+      index: `CREATE INDEX IF NOT EXISTS ${index} ON ${table} (${turn.join(", ")}) WHERE ${accepted};`,
+      competing: `SELECT 1 FROM ${table} AS other INDEXED BY ${index}
+        WHERE other.client_user_message_id <> message_commands.client_user_message_id
+          AND ${accepted} AND ${turn.map(expression => `(${expression}) = ?`).join(" AND ")}`,
+    };
+  }));
+const UNIQUE_PROVIDER_ACCEPTANCE = `AND NOT EXISTS (
+  ${PROVIDER_ACCEPTANCE_SOURCES.map(source => source.competing).join(" UNION ALL ")}
+)`;
 
 export function messageCommandLedgerPath(dataDir) {
   return path.join(path.resolve(dataDir), "message-command-ledger.sqlite");
@@ -87,8 +108,12 @@ function configureDatabase(database, now = Date.now) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS message_commands_terminal_idx
       ON message_commands(state, archived_at_ms, terminal_at_ms, client_user_message_id);
+    CREATE INDEX IF NOT EXISTS message_commands_missing_terminal_time_idx
+      ON message_commands(updated_at_ms, client_user_message_id)
+      WHERE terminal_at_ms IS NULL AND state IN (${TERMINAL_STATES_SQL});
     CREATE INDEX IF NOT EXISTS message_commands_occupancy_idx
       ON message_commands(state, occupancy_key, queue_order, accepted_at_ms, client_user_message_id);
+    ${PROVIDER_ACCEPTANCE_SOURCES.map(source => source.index).join("\n")}
   `);
   repairOrphanedLegacyCommands(database, now);
   repairPreAcceptanceStartedCommands(database, now);
@@ -310,10 +335,11 @@ function repairPreAcceptanceStartedCommands(database, now) {
 function recordFromRow(row) {
   if (!row) return null;
   const parsedItem = parseJson(row.item_json);
-  const item = parsedItem && row.occupancy_key
+  const occupancyKey = row.occupancy_key_bytes == null ? null : Buffer.from(row.occupancy_key_bytes).toString("utf8");
+  const item = parsedItem && occupancyKey
     ? {
         ...parsedItem,
-        occupancyKey: row.occupancy_key,
+        occupancyKey,
         occupancyBinding: row.occupancy_binding,
         queueOrder: row.queue_order != null && Number.isFinite(Number(row.queue_order))
           ? Number(row.queue_order)
@@ -330,7 +356,7 @@ function recordFromRow(row) {
     result: parseJson(row.result_json),
     ...(row.dispatch_run_json ? { dispatchRun: parseJson(row.dispatch_run_json) } : {}),
     ...(row.withdrawn_run_id ? { withdrawnRunId: row.withdrawn_run_id } : {}),
-    occupancyKey: row.occupancy_key ?? null,
+    occupancyKey,
     occupancyBinding: row.occupancy_binding ?? null,
     queueOrder: row.queue_order != null && Number.isFinite(Number(row.queue_order))
       ? Number(row.queue_order)
@@ -568,23 +594,10 @@ function overlayRecords(value, records) {
   return state;
 }
 
-function withoutOwnedProjectionRecords(value, records) {
-  if (!records.length || !value || typeof value !== "object") return value;
-  const ids = new Set(records.map((record) => record.clientUserMessageId));
-  const withoutOwned = (values) => (Array.isArray(values)
-    ? values.filter((item) => !ids.has(clientMessageId(item)))
-    : values);
-  return {
-    ...value,
-    pendingInputs: withoutOwned(value.pendingInputs),
-    queuedInputs: withoutOwned(value.queuedInputs),
-    desktopMessageReceipts: withoutOwned(value.desktopMessageReceipts),
-  };
-}
-
 export class MessageCommandLedgerStore {
   #database;
   #now;
+  #restoredSteerRetries = new WeakMap();
   #maxActiveCommands;
   #terminalHotLimit;
   #terminalHotRetentionMs;
@@ -765,8 +778,49 @@ export class MessageCommandLedgerStore {
     return migrated;
   }
 
-  projectSnapshot(value) {
-    return this.#projectSnapshot(value);
+  projectSnapshot(value, timing = null) {
+    return this.#projectSnapshot(value, null, timing);
+  }
+
+  restoreSteerRetry(item) {
+    const record = this.get(item.clientUserMessageId);
+    if (record?.item?.id === item.id && record.item.manualAction === "steer") {
+      this.#restoredSteerRetries.set(item, record.revision);
+    }
+  }
+
+  reserveSteer(item) {
+    const record = this.get(item?.clientUserMessageId);
+    if (!record) return false;
+    const occupancy = taskOccupancyIdentity(item);
+    const original = record.item;
+    const originalProvider = String(original?.provider ?? "").trim().toLowerCase();
+    const originalThread = String(original?.threadId ?? "").trim();
+    const originalStream = String(original?.streamId ?? "").trim();
+    const bindingChanged = record.occupancyBinding === "exact"
+      ? occupancy?.key !== record.occupancyKey
+      : (record.occupancyBinding === "provisional" && taskRunKey({ streamId: item.streamId }) !== record.occupancyKey)
+        || (originalStream && String(item.streamId ?? "").trim() !== originalStream)
+        || (originalProvider && String(item.provider ?? "").trim().toLowerCase() !== originalProvider)
+        || (originalThread && String(item.threadId ?? "").trim() !== originalThread)
+        || (original?.projectRoot && (!item.projectRoot || taskRunKey({ projectRoot: original.projectRoot })
+          !== taskRunKey({ projectRoot: item.projectRoot })));
+    if (item.manualAction !== "steer" || item.id !== record.item?.id
+      || !["accepted", "queued", "attention-required"].includes(record.state)
+      || record.dispatchRun || record.result?.providerAccepted === true
+      || record.receipt?.result?.providerAccepted === true
+      || bindingChanged
+      || (original.manualAction === "steer" && this.#restoredSteerRetries.get(item) !== record.revision)) {
+      throw Object.assign(new Error("Deferred command changed before steer reservation"), {
+        code: "ERR_DEFERRED_STEER_CONFLICT",
+      });
+    }
+    const { changed } = this.#projectSnapshot({ pendingInputs: [item] }, record);
+    if (changed !== 1) throw Object.assign(new Error("Deferred steer reservation was not committed"), {
+      code: "ERR_DEFERRED_STEER_CONFLICT",
+    });
+    this.#restoredSteerRetries.delete(item);
+    return true;
   }
 
   reserveDispatch(item, receipt, timing = {}) {
@@ -861,11 +915,20 @@ export class MessageCommandLedgerStore {
     const pending = inputByClientId(value, "pendingInputs");
     const queued = inputByClientId(value, "queuedInputs");
     const runs = runByClientId(value);
-    const evidenceIds = new Set([...receipts.keys(), ...pending.keys(), ...queued.keys(), ...runs.keys()]);
-    // Snapshot projection owns only the identities present in this snapshot.
-    // Do not hydrate every other active lane merely to discard it afterwards.
-    const records = exactRecord ? [exactRecord] : [...evidenceIds].map(id => this.get(id))
-      .filter(record => record && ACTIVE_STATES.includes(record.state));
+    let records = [exactRecord];
+    if (!exactRecord) {
+      const evidenceIds = new Set([...receipts.keys(), ...pending.keys(), ...queued.keys(), ...runs.keys()]);
+      if (timing) timing.evidenceIds = evidenceIds.size;
+      if (!evidenceIds.size) return { scanned: 0, changed: 0 };
+      // Final receipts can still be in RAM. Filter by active state before
+      // reading their payloads and reuse the statement for the exact IDs.
+      const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
+      const find = this.#database.prepare(`
+        SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands WHERE client_user_message_id = ? AND state IN (${placeholders})
+      `);
+      records = [...evidenceIds].map(id => recordFromRow(find.get(id, ...ACTIVE_STATES))).filter(Boolean);
+    }
+    if (timing) timing.matchingRecords = records.length;
     if (!records.length) return { scanned: 0, changed: 0 };
     const update = this.#database.prepare(`
       UPDATE message_commands
@@ -986,6 +1049,7 @@ export class MessageCommandLedgerStore {
     state,
     result = null,
     authoritativeTerminal = false,
+    requireUniqueProviderAcceptance = false,
   }) {
     const id = String(clientUserMessageId ?? "").trim();
     const nextState = String(state ?? "").trim();
@@ -1021,11 +1085,14 @@ export class MessageCommandLedgerStore {
     const serializedResult = result == null
       ? current.result == null ? null : JSON.stringify(current.result)
       : JSON.stringify(result);
+    // Expiry releases capacity, but a retained acceptance still competes for
+    // the same provider turn. Check both receipt locations inside the CAS.
     const update = this.#database.prepare(`
       UPDATE message_commands
       SET state = ?, result_json = ?, terminal_at_ms = ?, updated_at_ms = ?,
           revision = revision + 1
       WHERE client_user_message_id = ? AND state = ? AND revision = ?
+      ${requireUniqueProviderAcceptance ? UNIQUE_PROVIDER_ACCEPTANCE : ""}
     `).run(
       nextState,
       serializedResult,
@@ -1034,6 +1101,9 @@ export class MessageCommandLedgerStore {
       id,
       current.state,
       current.revision,
+      ...(requireUniqueProviderAcceptance
+        ? PROVIDER_ACCEPTANCE_SOURCES.flatMap(() => [result.provider, result.threadId, result.turnId])
+        : []),
     );
     if (update.changes === 0) {
       const record = this.get(id);
@@ -1058,7 +1128,7 @@ export class MessageCommandLedgerStore {
   deferredInputForCancellation({ id, clientUserMessageId = "" }) {
     const commandId = String(clientUserMessageId).trim();
     const records = commandId ? [this.get(commandId)].filter(Boolean) : this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN ('accepted', 'queued', 'attention-required')
         AND CASE WHEN json_valid(item_json) THEN json_extract(item_json, '$.id') END = ?
       LIMIT 2
@@ -1101,7 +1171,7 @@ export class MessageCommandLedgerStore {
     const now = this.#now();
     const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
     const candidates = this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN (${placeholders}) AND accepted_at_ms <= ?
       ORDER BY accepted_at_ms, client_user_message_id
     `).all(...ACTIVE_STATES, now - MESSAGE_COMMAND_LIFETIME_MS).map(recordFromRow);
@@ -1234,7 +1304,7 @@ export class MessageCommandLedgerStore {
   activeRecords() {
     const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
     return this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN (${placeholders})
       ORDER BY accepted_at_ms, client_user_message_id
     `).all(...ACTIVE_STATES).map(recordFromRow);
@@ -1245,7 +1315,7 @@ export class MessageCommandLedgerStore {
     const placeholders = terminalStates.map(() => "?").join(", ");
     const terminal = this.#terminalHotLimit > 0
       ? this.#database.prepare(`
-          SELECT * FROM message_commands
+          SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
           WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
           ORDER BY terminal_at_ms DESC, client_user_message_id
           LIMIT ?
@@ -1277,10 +1347,78 @@ export class MessageCommandLedgerStore {
     };
   }
 
+  acceptedTerminalCommands(identity = null) {
+    const rows = identity
+      ? this.#database.prepare(`
+        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding,
+          CAST(occupancy_key AS BLOB) AS occupancy_key_bytes
+        FROM message_commands
+        WHERE state = 'started'
+          AND (CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.turnId') END = ?
+            OR CASE WHEN json_valid(receipt_json) THEN json_extract(receipt_json, '$.result.turnId') END = ?)
+      `).all(identity.turnId, identity.turnId)
+      : this.#database.prepare(`
+        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding,
+          CAST(occupancy_key AS BLOB) AS occupancy_key_bytes
+        FROM message_commands WHERE state = 'started'
+      `).all();
+    return rows.flatMap(row => {
+      const receipt = parseJson(row.receipt_json);
+      if (receipt?.clientUserMessageId && receipt.clientUserMessageId !== row.client_user_message_id) return [];
+      const result = parseJson(row.result_json);
+      const accepted = [result, receipt?.result].filter(candidate => candidate?.providerAccepted === true);
+      const evidence = accepted[0];
+      if (!evidence || accepted.some(other => other.steered === true
+        || !other.provider || !other.threadId || !other.turnId || other.provider !== evidence.provider
+        || other.threadId !== evidence.threadId || other.turnId !== evidence.turnId
+        || (other.runId && evidence.runId && other.runId !== evidence.runId))) return [];
+      if (identity && (evidence.provider !== identity.provider || evidence.threadId !== identity.threadId
+        || evidence.turnId !== identity.turnId)) return [];
+      const receiptBinding = receipt?.result?.providerAccepted === true ? {
+        ...receipt.result, streamId: receipt.result.streamId ?? receipt.streamId,
+        projectRoot: receipt.result.projectRoot ?? receipt.projectRoot,
+      } : null;
+      const resultBinding = result?.providerAccepted === true ? result : null;
+      const bindings = [resultBinding, receiptBinding].filter(Boolean);
+      const exactOccupancy = row.occupancy_binding === "exact";
+      const occupancyKey = row.occupancy_key_bytes == null ? null : Buffer.from(row.occupancy_key_bytes).toString("utf8");
+      if ((receiptBinding && receipt.streamId && receiptBinding.streamId !== receipt.streamId)
+        || (exactOccupancy && bindings.some(binding => (binding.streamId || binding.projectRoot)
+          && taskOccupancyIdentity(binding)?.key !== occupancyKey))) return [];
+      const exactReceipt = accepted.length === 2 && receipt.clientUserMessageId === row.client_user_message_id
+        && evidence.runId && evidence.runId === receipt.result.runId && exactOccupancy
+        && bindings.every(binding => taskOccupancyIdentity(binding)?.key === occupancyKey);
+      return [{
+        clientUserMessageId: row.client_user_message_id,
+        revision: row.revision,
+        exactReceipt: Boolean(exactReceipt),
+        provider: evidence.provider,
+        threadId: evidence.threadId,
+        turnId: evidence.turnId,
+        runId: evidence.runId ?? null,
+        providerAcceptedAt: Object.hasOwn(evidence, "providerAcceptedAt")
+          ? evidence.providerAcceptedAt : evidence.deliveredAt ?? null,
+      }];
+    });
+  }
+
   get(id) {
     return recordFromRow(this.#database.prepare(`
-      SELECT * FROM message_commands WHERE client_user_message_id = ?
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands WHERE client_user_message_id = ?
     `).get(String(id ?? "").trim()));
+  }
+
+  withCurrentCommand(clientUserMessageId, operation) {
+    // Recovery may settle a separate database synchronously. Reserve the ledger
+    // writer until that transaction completes so refusal cannot change underneath it.
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation(this.get(clientUserMessageId));
+      if (result?.then) throw new TypeError("Message command proof callback must be synchronous");
+      return result;
+    } finally {
+      this.#database.exec("ROLLBACK");
+    }
   }
 
   projectReceipt(receipt) {
@@ -1290,7 +1428,7 @@ export class MessageCommandLedgerStore {
 
   records() {
     return this.#database.prepare(`
-      SELECT * FROM message_commands ORDER BY accepted_at_ms, client_user_message_id
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands ORDER BY accepted_at_ms, client_user_message_id
     `).all().map(recordFromRow);
   }
 
@@ -1299,11 +1437,25 @@ export class MessageCommandLedgerStore {
   }
 
   withoutOwnedProjections(value) {
-    return withoutOwnedProjectionRecords(value, this.#recordsForSnapshot(value, { referencedOnly: true }));
+    if (!value || typeof value !== "object") return value;
+    const projectionKeys = ["pendingInputs", "queuedInputs", "desktopMessageReceipts"];
+    const ids = new Set(projectionKeys.flatMap(key => (
+      Array.isArray(value[key]) ? value[key].map(clientMessageId).filter(Boolean) : []
+    )));
+    if (!ids.size) return value;
+    const owns = this.#database.prepare("SELECT 1 FROM message_commands WHERE client_user_message_id = ?");
+    const owned = new Set([...ids].filter(id => owns.get(id)));
+    if (!owned.size) return value;
+    const compacted = { ...value };
+    for (const key of projectionKeys) {
+      compacted[key] = Array.isArray(value[key])
+        ? value[key].filter(item => !owned.has(clientMessageId(item))) : value[key];
+    }
+    return compacted;
   }
 
-  #recordsForSnapshot(value, { referencedOnly = false } = {}) {
-    const records = new Map((referencedOnly ? [] : this.projectionRecords())
+  #recordsForSnapshot(value) {
+    const records = new Map(this.projectionRecords()
       .map((record) => [record.clientUserMessageId, record]));
     // A stale snapshot can still reference a command whose payload was archived.
     // Resolve only those exact IDs; tombstones remain authority beyond hot retention.
@@ -1311,8 +1463,8 @@ export class MessageCommandLedgerStore {
       ...(Array.isArray(value?.pendingInputs) ? value.pendingInputs : []),
       ...(Array.isArray(value?.queuedInputs) ? value.queuedInputs : []),
       ...(Array.isArray(value?.desktopMessageReceipts) ? value.desktopMessageReceipts : []),
-      ...(!referencedOnly && Array.isArray(value?.activeRuns) ? value.activeRuns : []),
-      ...(!referencedOnly && value?.activeRun ? [value.activeRun] : []),
+      ...(Array.isArray(value?.activeRuns) ? value.activeRuns : []),
+      ...(value?.activeRun ? [value.activeRun] : []),
     ]) {
       const id = clientMessageId(item);
       if (!id || records.has(id)) continue;
@@ -1331,19 +1483,20 @@ export class MessageCommandLedgerStore {
       UPDATE message_commands
       SET terminal_at_ms = COALESCE(updated_at_ms, accepted_at_ms)
       WHERE client_user_message_id IN (
-        SELECT client_user_message_id FROM message_commands
-        WHERE state IN (${placeholders}) AND terminal_at_ms IS NULL
+        SELECT client_user_message_id
+        FROM message_commands INDEXED BY message_commands_missing_terminal_time_idx
+        WHERE terminal_at_ms IS NULL AND state IN (${TERMINAL_STATES_SQL})
         ORDER BY updated_at_ms, client_user_message_id
         LIMIT ?
       )
-    `).run(...terminalStates, this.#terminalArchiveBatch);
+    `).run(this.#terminalArchiveBatch);
     const hotCount = Number(this.#database.prepare(`
       SELECT COUNT(*) AS count FROM message_commands
       WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
     `).get(...terminalStates).count);
     const hasExcess = hotCount > this.#terminalHotLimit ? 1 : 0;
     const candidates = this.#database.prepare(`
-      SELECT * FROM message_commands
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
       WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
         AND (terminal_at_ms <= ? OR ? = 1)
       ORDER BY terminal_at_ms, client_user_message_id

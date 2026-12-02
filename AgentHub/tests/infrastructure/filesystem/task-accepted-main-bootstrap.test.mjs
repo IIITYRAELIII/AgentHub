@@ -144,6 +144,30 @@ test("accepted main bootstraps managed dev without changing a separate Task resu
     /request identity changed/u);
 });
 
+test("accepted main bootstrap pins the reviewed clean tree across CAS and replay", async (context) => {
+  const f = await fixture(context);
+  const expectedResultTree = await git(f.root, "merge-tree", "--write-tree", f.oldDev, f.main);
+  const request = { ...input(f, "reviewed-clean-tree"), expectedResultTree };
+  const wrongTree = await git(f.root, "rev-parse", f.oldDev + "^{tree}");
+  await assert.rejects(f.service.bootstrapAcceptedMainIntoDev({ ...request, expectedResultTree: wrongTree }),
+    /result tree changed/u);
+  await assert.rejects(f.service.bootstrapAcceptedMainIntoDev({ ...request, expectedResultTree: [expectedResultTree] }),
+    /must be a Git tree id/u);
+  assert.equal(await git(f.root, "rev-parse", "dev"), f.oldDev);
+  assert.equal(await git(f.devRoot, "status", "--porcelain"), "");
+
+  const result = await f.service.bootstrapAcceptedMainIntoDev(request);
+  assert.equal(result.resultTree, expectedResultTree);
+  assert.equal((await f.service.bootstrapAcceptedMainIntoDev(request)).status, "completed_replay");
+  await assert.rejects(f.service.bootstrapAcceptedMainIntoDev(input(f, request.requestId)),
+    /request identity changed/u);
+  const current = { ...request, requestId: "reviewed-current-tree", expectedDevCommit: result.headCommit,
+    expectedMergeBaseCommit: f.main };
+  assert.equal((await f.service.bootstrapAcceptedMainIntoDev(current)).status, "already_current");
+  await assert.rejects(f.service.bootstrapAcceptedMainIntoDev({ ...current, expectedResultTree: wrongTree }),
+    /result tree changed/u);
+});
+
 test("accepted main bootstrap keeps divergent published history out of dev", async (context) => {
   const f = await fixture(context, { divergedPublication: true });
   const result = await f.service.bootstrapAcceptedMainIntoDev(input(f, "divergent-published-side"));

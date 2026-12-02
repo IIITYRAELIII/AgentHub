@@ -25,6 +25,9 @@ async function fixture() {
       : init.method === "PUT" ? "chunk" : u.searchParams.has("complete") ? "complete" : "begin";
     calls.push({ action, id: u.searchParams.get("id"), beginId: action === "begin" ? JSON.parse(init.body).uploadId : null });
     const response = await fetch(u, { ...init, headers: { ...init.headers, Authorization: `webview ${token}` } });
+    if (action === "capabilities") {
+      return Response.json({ ...await response.json(), supportsSingleRequest: false });
+    }
     if (!fault || fault.action !== action) return response;
     const selected = fault; fault = null;
     const receipt = await response.json();

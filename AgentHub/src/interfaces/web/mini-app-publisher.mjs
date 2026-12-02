@@ -45,6 +45,10 @@ const MAX_ATTACHMENTS_PER_COMMAND = MAX_MESSAGE_ATTACHMENTS;
 const REMOTE_ATTACHMENT_PREFIX = "remote-attachment:";
 const CONTROL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const CONTROL_ACTIONS = new Set([
+  "connect-github-account",
+  "poll-github-account-login",
+  "cancel-github-account-login",
+  "disconnect-github-account",
   "snapshot",
   "task-history",
   "rate-limit-history",

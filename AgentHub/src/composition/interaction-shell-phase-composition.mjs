@@ -203,6 +203,7 @@ export function createInteractionShellPhase({
       approvalController: clients.approvalController,
       taskDiffs: provider.taskDiffs,
       managedRunLifecycle: provider.managedRunLifecycle,
+      turnEndDelivery: provider.turnEndDelivery,
       deferredInputs: provider.deferredInputs,
       composerTransfers: provider.composerTransfers,
       taskProgress: {
@@ -219,6 +220,7 @@ export function createInteractionShellPhase({
       updateDeferredDesktopReceipt: api.updateDeferredDesktopReceipt,
       updateDeferredMessage: api.updateDeferredMessage,
       scheduleNextDeferredInput: api.scheduleNextDeferredInput,
+      wakeDeferredInputs: api.wakeDeferredInputs,
       startTurn: api.startTurn,
       launchTurn: api.launchTurn,
       runTaskTitle: api.runTaskTitle,

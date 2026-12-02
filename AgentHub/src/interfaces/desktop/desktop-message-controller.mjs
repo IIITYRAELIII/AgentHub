@@ -95,7 +95,6 @@ export function createDesktopMessageController({
     }
     const descriptors = attachments.length ? describeAttachments(attachments) : [];
     const messageAttachments = [...descriptors, ...taskReferences];
-    const displayText = String(params.displayText ?? params.text ?? "").trim();
     const responseAnnotations = normalizedResponseAnnotations(params.responseAnnotations, {
       annotationLimit: 20_000,
     });
@@ -110,6 +109,10 @@ export function createDesktopMessageController({
     )) {
       throw new Error("Идентификатор mcp: зарезервирован для подтверждённых межпоточных сообщений");
     }
+    const interstreamBody = params.displayText == null && transport === "mcp" && messageOrigin
+      ? trustedInterstreamMessageDetails(text, { origin: messageOrigin, clientUserMessageId })
+      : null;
+    const displayText = interstreamBody?.text ?? String(params.displayText ?? text).trim();
     const taskReferencedInput = messageWithTaskReferences(text, taskReferences);
     const referencedInput = messageOrigin && !trustedInterstreamMessageDetails(taskReferencedInput, {
       origin: messageOrigin,
@@ -214,6 +217,7 @@ export function createDesktopMessageController({
         clientUserMessageId,
         ...(clientProjectionIntent ? { clientProjectionIntent } : {}),
         displayText,
+        ...(interstreamBody ? { displayTextKind: "interstream-body" } : {}),
         responseAnnotations,
         responseAnnotationRequest,
         attachments: messageAttachments,
@@ -239,6 +243,7 @@ export function createDesktopMessageController({
           clientUserMessageId,
           clientProjectionIntent,
           followUpMode,
+          ...(usesDurableIntake ? { messageFingerprint: fingerprint } : {}),
         });
         submission?.finish({ outcome: "succeeded" });
       } catch (error) {
@@ -252,7 +257,7 @@ export function createDesktopMessageController({
         await persistReceipts();
         throw error;
       }
-      const { snapshot: _snapshot, ...admissionResult } = result;
+      const { snapshot: _snapshot, queueAdmission, ...admissionResult } = result;
       const storedResult = {
         ...admissionResult,
         streamId: target.streamId,
@@ -280,7 +285,7 @@ export function createDesktopMessageController({
         }
       }
       if (!usesDurableIntake) await persistReceipts();
-      return storedResult;
+      return queueAdmission ? { ...storedResult, queueAdmission } : storedResult;
     })();
     inflightReceipts.set(receiptKey, { fingerprint, promise, attachments: [...attachments] });
     try {

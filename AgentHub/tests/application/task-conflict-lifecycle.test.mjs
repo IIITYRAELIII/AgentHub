@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,6 +11,7 @@ import { TaskLifecycleService, TaskIntegrationConflictError } from "../../src/ap
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 
 
 
@@ -20,13 +22,18 @@ const exec = promisify(execFile);
 async function git(cwd, ...args) {
   return String((await exec("git", args, { cwd, windowsHide: true })).stdout).trim();
 }
-async function fixture(t) {
+async function fixture(t, { wipOverrides = false, trackedWipRules = null } = {}) {
   // The native Windows Job proof adds a full digest and an atomic-write suffix.
   const root = await mkdtemp(path.join(os.tmpdir(), "ah-cl-"));
   const primary = path.join(root, "primary");
   await mkdir(primary);
   await git(primary, "init", "--initial-branch=main");
   await writeFile(path.join(primary, "app.txt"), "main\n");
+  if (wipOverrides) await writeFile(path.join(primary, ".gitignore"), "!/WIP/\n!/WIP/**\n");
+  if (trackedWipRules) {
+    await mkdir(path.join(primary, "WIP"));
+    await writeFile(path.join(primary, "WIP", ".gitignore"), trackedWipRules);
+  }
   await git(primary, "add", ".");
   await git(primary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "main");
   const databaseFile = path.join(root, "tasks.sqlite");
@@ -105,30 +112,50 @@ test("Test prepares the Task once before snapshot and merge", async (t) => {
   }
 });
 
-test("a separate Task Test history refusal is durably failed before dev mutation", async (t) => {
+test("ordinary Integrate leaves an agreed main conflict with its original owner", async (t) => {
   const f = await fixture(t);
-  const task = await f.create("Separate Task");
+  const first = await f.create("First unrelated Task"), second = await f.create("Second unrelated Task");
+  const previousMainCommit = await git(f.primary, "rev-parse", "main");
   const dev = await f.taskGitWorkspaces.prepareDev(f.primary);
-  const devBefore = dev.headCommit;
-  await writeFile(path.join(f.primary, "reviewed-main.txt"), "reviewed main\n");
-  await git(f.primary, "add", "reviewed-main.txt");
+  await writeFile(path.join(dev.projectRoot, "app.txt"), "dev contribution\n");
+  await git(dev.projectRoot, "add", "app.txt");
+  await git(dev.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "dev contribution");
+  const expectedDevCommit = await git(f.primary, "rev-parse", "dev");
+  await writeFile(path.join(f.primary, "app.txt"), "reviewed main\n");
+  await git(f.primary, "add", "app.txt");
   await git(f.primary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
     "commit", "-m", "reviewed main advance");
-  await writeFile(path.join(task.root, "task.txt"), "separate result\n");
-  await assert.rejects(f.status(task.task.id, "testing", "separate-task-history-refusal"),
-    (error) => /does not contain accepted local main.*explicit adoption required/u.test(error.message));
-  assert.equal(f.taskBoard.lifecycleTransition("separate-task-history-refusal").phase, "failed");
-  assert.equal(f.taskBoard.task(task.task.id).workflowStatus, "new");
-  assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
+  const expectedMainCommit = await git(f.primary, "rev-parse", "main");
+  const original = { projectRoot: f.primary, agreedMainSync: { operationId: "original-main-advance",
+    workspaceId: f.workspace.id, previousMainCommit, expectedMainCommit, expectedDevCommit } };
+  const conflict = await f.taskGitWorkspaces.synchronizeMainIntoDev(original);
+  assert.equal(conflict.status, "review_required");
+  for (const [task, operationId] of [[first, "first-task-integrate"], [second, "second-task-integrate"]]) {
+    await writeFile(path.join(task.root, "task.txt"), "separate result\n");
+    await assert.rejects(f.status(task.task.id, "testing", operationId), error =>
+      error instanceof TaskIntegrationRejectedError && /continue its original main synchronization/u.test(error.message));
+    assert.equal(f.taskBoard.lifecycleTransition(operationId).phase, "failed");
+    assert.equal(f.taskBoard.task(task.task.id).workflowStatus, "new");
+    assert.equal(f.timings.some(event => event.operationId === operationId && event.stage === "test-detached-stage"), false);
+  }
+  assert.equal((await f.taskGitWorkspaces.synchronizeMainIntoDev(original)).nativeConflictRoot, conflict.nativeConflictRoot);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), expectedDevCommit);
   assert.equal(await git(dev.projectRoot, "status", "--porcelain"), "");
 });
 
 test("real conflict saves a terminal failed lifecycle with file and revision evidence", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { wipOverrides: true });
   const a = await f.create("A"), b = await f.create("B");
+  const originalIgnore = await readFile(path.join(b.root, ".gitignore"));
   await writeFile(path.join(a.root, "app.txt"), "A\n");
   await f.status(a.task.id, "testing", "test-a");
   const devBefore = await git(f.primary, "rev-parse", "dev");
+  const readPublication = f.taskGitWorkspaces.readPublication;
+  let publicationReads = 0;
+  f.taskGitWorkspaces.readPublication = (...args) => {
+    publicationReads += 1;
+    return readPublication(...args);
+  };
   let conflictRoot;
   await writeFile(path.join(b.root, "app.txt"), "B\n");
   await assert.rejects(f.status(b.task.id, "testing", "test-b"), (error) => {
@@ -143,8 +170,86 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(f.taskBoard.task(b.task.id).workflowStatus, "new");
   assert.equal(await git(f.primary, "status", "--porcelain"), "");
   assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
+  assert.equal(publicationReads, 2, "read authority at preparation and recheck it under the dev lease");
   assert.equal(await git(conflictRoot, "rev-parse", "MERGE_HEAD"), await git(b.root, "rev-parse", "HEAD"));
+  const taskRoot = path.dirname(b.root);
+  assert.equal(path.dirname(path.dirname(path.dirname(conflictRoot))), taskRoot);
+  const oldCapture = path.join(f.root, "data", "task-native-merges", path.basename(path.dirname(conflictRoot)));
+  await mkdir(oldCapture, { recursive: true });
+  await assert.rejects(f.status(b.task.id, "testing", "retry-test-with-empty-legacy"), error =>
+    error instanceof TaskIntegrationConflictError && error.details.nativeConflictRoot === conflictRoot);
+  await assert.rejects(lstat(path.join(oldCapture, "merge.json")), { code: "ENOENT" });
+  const [prepared] = await f.taskGitWorkspaces.describe(b.task.id);
+  await writeFile(path.join(b.root, "WIP", "scratch.txt"), "temporary work");
+  await git(b.root, "add", "-A");
+  assert.equal(await git(b.root, "ls-files", "--", "WIP/"), "");
+  assert.equal(await git(b.root, "status", "--porcelain", "--untracked-files=all"), "");
+  assert.deepEqual(await readFile(path.join(b.root, ".gitignore")), originalIgnore);
+  await writeFile(path.join(b.root, "app.txt"), "dirty task checkout");
+  const close = () => f.lifecycle.complete({ taskId: b.task.id, operationId: "close-conflict", completionMode: "close" });
+  const finalize = f.taskBoard.finalizeCleanupTransition.bind(f.taskBoard);
+  f.taskBoard.finalizeCleanupTransition = () => { throw Error("Lost Close reply"); };
+  await assert.rejects(close(), /Lost Close reply/u);
+  await assert.rejects(f.status(b.task.id, "testing", "queued-test"), /Close is in progress/u);
+  await assert.rejects(f.taskGitWorkspaces.prepare({ taskId: b.task.id, taskNumber: b.task.taskNumber, projectRoot: f.primary,
+    validateOwner: () => f.taskBoard.assertTaskWorkOpen(b.task.id) }), /Close is in progress/u);
+  f.taskBoard.finalizeCleanupTransition = finalize;
+  assert.equal((await close()).status, "done");
+  await assert.rejects(f.status(b.task.id, "testing", "stale-test"), /Closed Tasks/u);
+  await assert.rejects(lstat(taskRoot), { code: "ENOENT" });
+  await assert.rejects(git(f.primary, "show-ref", "--verify", "refs/heads/" + prepared.branch));
+  assert.equal(await readFile(path.join(a.root, "app.txt"), "utf8"), "A\n");
+  assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
   assert.equal(f.timings.find(event => event.operationId === "test-b" && event.stage === "workflow" && event.phase === "end").outcome, "error");
+});
+
+test("Task preparation distinguishes complete tracked WIP rules from a scratch exception", async t => {
+  for (const allowScratch of [false, true]) {
+    const rules = "*\n!.gitignore\n" + (allowScratch ? "!scratch.txt\n" : "");
+    const f = await fixture(t, { wipOverrides: true, trackedWipRules: rules });
+    const prepare = () => f.create("Tracked WIP rules");
+    if (allowScratch) {
+      await assert.rejects(prepare(), /Tracked WIP\/\.gitignore does not ignore all scratch files/u);
+      const [task] = f.store.list();
+      const [workspace] = await f.taskGitWorkspaces.describe(task.id);
+      assert.equal((await readFile(path.join(workspace.projectRoot, "WIP", ".gitignore"), "utf8")).replaceAll("\r\n", "\n"), rules);
+    } else {
+      const prepared = await prepare();
+      await writeFile(path.join(prepared.root, "WIP", "scratch.txt"), "temporary work");
+      await git(prepared.root, "add", "-A");
+      assert.equal(await git(prepared.root, "diff", "--cached", "--name-only"), "");
+    }
+  }
+});
+
+test("detached conflict re-prepares when a publication appears before dev cutover", async (t) => {
+  const f = await fixture(t);
+  const a = await f.create("A"), b = await f.create("B");
+  await writeFile(path.join(a.root, "app.txt"), "A\n");
+  await f.status(a.task.id, "testing", "publish-drift-a");
+  const devBefore = await git(f.primary, "rev-parse", "dev");
+  const main = await git(f.primary, "rev-parse", "main");
+  const release = path.join(f.root, "releases", "published");
+  await mkdir(release, { recursive: true });
+  await writeFile(path.join(release, "runtime-manifest.json"),
+    JSON.stringify({ releaseId: "published", publicationRevision: main }), "utf8");
+  await writeFile(path.join(f.root, "current.json"), JSON.stringify({ current: "published" }), "utf8");
+  const ordinary = f.taskGitWorkspaces.withOrdinaryTestRepository.bind(f.taskGitWorkspaces);
+  let observed = false;
+  f.taskGitWorkspaces.withOrdinaryTestRepository = (options, operation) => ordinary(options, (...args) => {
+    if (!observed) {
+      observed = true;
+      f.publish({ generation: "published-during-test", revision: main,
+        repositories: [{ root: f.primary, revision: main }] });
+    }
+    return operation(...args);
+  });
+  await writeFile(path.join(b.root, "app.txt"), "B\n");
+  await assert.rejects(f.status(b.task.id, "testing", "publish-drift-b"), TaskIntegrationConflictError);
+  assert.equal(f.timings.filter(event => event.operationId === "publish-drift-b"
+    && event.stage === "test-detached-stage-stale").length, 1);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
+  assert.equal(f.taskBoard.lifecycleTransition("publish-drift-b").phase, "failed");
 });
 
 test("correction preserves its accepted result without touching another pending withdrawal", async (t) => {
@@ -311,6 +416,66 @@ test("an accepted prerequisite remains available to its dependent during correct
   await f.status(b.task.id, "in_progress", "resume-b");
   await f.taskGitWorkspaces.prepare({ taskId: b.task.id, taskNumber: b.task.taskNumber, projectRoot: f.primary });
   assert.equal(f.taskBoard.task(b.task.id).workflowStatus, "in_progress");
+});
+
+test("manual dependency cancellation preserves Git and resumes the same original after a lost final write", async t => {
+  const f = await fixture(t);
+  const prerequisite = await f.create("Prerequisite");
+  const dependent = await f.create("Dependent");
+  const blockedBy = { taskId: prerequisite.task.id, resultCommit: await git(prerequisite.root, "rev-parse", "HEAD") };
+  await f.lifecycle.updateWorkflowStatus({ taskId: dependent.task.id, status: "blocked", operationId: "mark-blocked",
+    operationEvidence: { blockedBy } });
+  const task = f.taskBoard.task(dependent.task.id);
+  const selection = { taskId: task.id, operationId: "release-wait", expectedRevision: task.revision, blocker: blockedBy };
+  const ref = `refs/agent-hub/task-release-waits/${task.id}/${taskRepositoryKey(f.primary)}`;
+  const body = path.join(f.root, "wait.json");
+  await writeFile(body, JSON.stringify({ version: 1, taskId: task.id, repositoryRoot: f.primary, blockedBy }));
+  const object = await git(f.primary, "hash-object", "-w", body);
+  await git(f.primary, "update-ref", ref, object);
+  const head = await git(dependent.root, "rev-parse", "HEAD");
+  const main = await git(f.primary, "rev-parse", "main");
+  await assert.rejects(f.lifecycle.cancelDependencyWait({ ...selection, expectedRevision: task.revision + 1 }), /changed/u);
+  assert.equal(await git(f.primary, "rev-parse", ref), object);
+  const commit = f.taskBoard.commitWorkflowTransition.bind(f.taskBoard);
+  f.taskBoard.commitWorkflowTransition = () => { throw new Error("failed final write"); };
+  await assert.rejects(f.lifecycle.cancelDependencyWait(selection), /failed final write/u);
+  assert.equal(f.taskBoard.task(task.id).workflowStatus, "blocked");
+  assert.equal(f.taskBoard.lifecycleTransition(selection.operationId).evidence.cancelDependencyWait.wait.object, object);
+  await assert.rejects(git(f.primary, "rev-parse", "--verify", ref));
+  f.taskBoard.commitWorkflowTransition = commit;
+  const result = await f.lifecycle.cancelDependencyWait(selection);
+  assert.equal(result.state, "dependency-wait-cancelled");
+  assert.deepEqual(await f.lifecycle.cancelDependencyWait(selection), result);
+  assert.equal(f.taskBoard.task(task.id).blockedBy, undefined);
+  assert.equal(await git(dependent.root, "rev-parse", "HEAD"), head);
+  assert.equal(await git(f.primary, "rev-parse", "main"), main);
+});
+
+test("manual Git recheck preserves a native index lock and retires only the exact block after release", async t => {
+  const f = await fixture(t);
+  const source = await f.create("Index hold");
+  await f.taskGitWorkspaces.prepareDev(f.primary);
+  const key = taskRepositoryKey(f.primary);
+  const data = path.join(f.root, "data");
+  const dev = path.join(data, "dev-worktrees", key);
+  const indexLock = await git(dev, "rev-parse", "--path-format=absolute", "--git-path", "index.lock");
+  const blockRoot = path.join(data, "integration-blocks");
+  await mkdir(blockRoot);
+  const file = path.join(blockRoot, `${key}.json`);
+  const bytes = JSON.stringify({ repositoryRoot: f.primary, devRoot: dev, reason: "index.lock exists" });
+  await writeFile(file, bytes);
+  const action = { projectRoot: f.primary, operationId: randomUUID(), selection: createHash("sha256").update(bytes).digest("hex") };
+  await writeFile(indexLock, "owner hold", { flag: "wx" });
+  const first = await f.taskGitWorkspaces.recheckDevIndexBlock(action);
+  assert.equal(first.state, "git-resource-still-held");
+  assert.equal(await readFile(indexLock, "utf8"), "owner hold");
+  assert.equal(await readFile(file, "utf8"), bytes);
+  await unlink(indexLock);
+  assert.equal((await f.taskGitWorkspaces.recheckDevIndexBlock(action)).state, "recorded-block-released");
+  assert.equal(await readFile(`${file}.retired-${action.operationId}`, "utf8"), bytes);
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  assert.equal((await f.taskGitWorkspaces.recheckDevIndexBlock(action)).originalReleased, true);
+  assert.equal(await git(source.root, "rev-parse", "HEAD"), await git(f.primary, "rev-parse", "main"));
 });
 
 test("a corrected prerequisite remains accepted so its dependent can resume immediately", async (t) => {

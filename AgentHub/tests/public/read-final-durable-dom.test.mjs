@@ -8,7 +8,7 @@ import { TaskReadStateStore, taskHasUnreadAnswer } from '../../src/infrastructur
 import { DesktopReadModelService } from '../../src/interfaces/desktop/desktop-read-model-service.mjs';
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot } from './composer-production.fixture.mjs';
 
-test('real durable ACK keeps both rendered ready markers clear after final time enrichment and reopen', { timeout: 45000 }, async () => {
+test('real manual ACK keeps both rendered ready markers clear after final time enrichment and reopen', { timeout: 45000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'hub-read-dom-'));
   const store = new TaskReadStateStore({ dataDir: directory });
   const browser = await launchBrowser();
@@ -32,6 +32,7 @@ test('real durable ACK keeps both rendered ready markers clear after final time 
     card: document.querySelector('[data-activity-task-id="stream-b"]')?.hasAttribute('data-answer-ready') ?? false,
   }));
   async function open(page) {
+    await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
     const initial = await service.snapshot();
     const errors = await openFixture(page, { fixtureSnapshot: initial });
     // Optional exact installed-assets compatibility run. Serve bytes, never
@@ -104,6 +105,8 @@ test('real durable ACK keeps both rendered ready markers clear after final time 
     assert.equal(await page.locator('vite-error-overlay, #webpack-dev-server-client-overlay').count(), 0);
     await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
     await page.getByText('Final revision 1', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.__reads318.length), 0);
+    await page.locator('[data-chat-answer-list] [data-ready-turn="final-b"]').click();
     await page.waitForFunction(() => window.__reads318.length === 1);
     await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute('data-answer-ready'));
     assert.deepEqual(await markers(page), { tab: false, card: false });
@@ -130,6 +133,7 @@ test('real durable ACK keeps both rendered ready markers clear after final time 
     await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
     await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
     await page.getByText('Final revision 2', { exact: true }).waitFor();
+    await page.locator('[data-chat-answer-list] [data-ready-turn="final-b"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-stream-task-id="stream-b"]').hasAttribute('data-answer-ready'));
     assert.deepEqual(await markers(page), { tab: false, card: false });
     await page.close();

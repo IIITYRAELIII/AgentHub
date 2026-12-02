@@ -6,6 +6,9 @@ The primary response marker is `:agent-annotation{index="N"}`. The existing
 Codex marker remains a compatibility alias for retained and new responses;
 there is no planned removal while supported histories contain it. Both aliases
 refer to the same 1-based annotation index, not separate references.
+Square brackets are an equivalent input spelling for both names. The same
+parser recognizes them inline, at the beginning of a line, and across stream
+chunks, with the existing Markdown literal and escaping behavior.
 
 The existing domain parser remains the sole owner. Existing exported Codex API
 names remain compatible. Trusted Claude assistant projections use that same

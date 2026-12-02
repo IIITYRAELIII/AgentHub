@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -7,6 +10,9 @@ import {
   restoreHubRuntimeSnapshot,
 } from "../../src/application/hub-runtime-state-coordinator.mjs";
 import { TaskSelectionStore } from "../../src/application/task-selection-store.mjs";
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
+import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 
 function restorationFixture() {
   const selectionStore = new TaskSelectionStore({
@@ -230,6 +236,63 @@ test("state coordinator captures one snapshot for same-tick durability waiters",
   await Promise.all(saves);
 
   assert.deepEqual(saved, [{ revision: 1 }]);
+});
+
+test("slow runtime save exposes its synchronous phases under the original IDs even after failure", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-runtime-save-trace-"));
+  const store = new RuntimeStateStore({ dataDir });
+  const traceStore = new CommandTraceWorkerStore({ databaseFile: path.join(dataDir, "trace.sqlite") });
+  const trace = new CommandTraceService({ store: traceStore, metadata: { releaseId: "fixture-release" } });
+  t.after(async () => {
+    await traceStore.close();
+    await store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await traceStore.initialize();
+  let fail = false;
+  const coordinator = new HubRuntimeStateCoordinator({
+    store,
+    commandTrace: trace,
+    createSnapshot: () => ({
+      desktopMessageReceipts: [{ clientUserMessageId: "retained", result: { text: "private" } }],
+      toJSON() {
+        if (fail) throw new Error("private diagnostic detail");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 110);
+        return { revision: 1 };
+      },
+    }),
+  });
+
+  await Promise.all([coordinator.save({ commandId: "first" }), coordinator.save({ commandId: "second" })]);
+  assert.deepEqual(store.read(), { revision: 1 });
+  const traces = (await trace.readCommandTimeline("first")).concat(await trace.readCommandTimeline("second"));
+  assert.deepEqual(traces.map((event) => event.commandId), ["first", "second"]);
+  const [{ metadata }] = traces;
+  assert.equal(metadata.releaseId, "fixture-release");
+  assert.equal(metadata.operationSpanId, traces[1].metadata.operationSpanId);
+  assert.equal(metadata.waiters, 2);
+  assert.deepEqual(traces.map((event) => event.queueDepth), [0, 1]);
+  assert.ok(metadata.queueWaitMs >= traces[1].metadata.queueWaitMs);
+  assert.equal(metadata.batchQueueWaitMs, traces[1].metadata.batchQueueWaitMs);
+  assert.equal(metadata.ledger.evidenceIds, 1);
+  assert.equal(metadata.ledger.matchingRecords, 0);
+  assert.equal(metadata.serializedCodeUnits, 14);
+  assert.ok(metadata.phases.serialization.elapsedMs >= 100);
+  assert.ok(metadata.phases.ledger.startOffsetMs < metadata.phases.serialization.startOffsetMs);
+  assert.ok(metadata.writerReplyWaitMs >= 0);
+  assert.equal(metadata.writer.sqliteAttempts, 1);
+  for (const phase of ["workerQueueMs", "sqliteQueueMs", "sqliteWorkMs", "sqliteContentionMs", "requestTransitMs", "replyTransitMs"]) {
+    assert.ok(Number.isFinite(metadata.writer[phase]) && metadata.writer[phase] >= 0, phase);
+  }
+
+  fail = true;
+  await assert.rejects(coordinator.save({ commandId: "third" }), /private diagnostic detail/u);
+  await assert.rejects(coordinator.flush(), /private diagnostic detail/u);
+  const [failed] = await trace.readCommandTimeline("third");
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.metadata.phases.serialization.outcome, "failed");
+  assert.equal(failed.metadata.writerReplyWaitMs, undefined);
+  assert.doesNotMatch(JSON.stringify([...traces, failed]), /private|retained/u);
 });
 
 test("state coordinator recovers after a failed persisted revision", async () => {

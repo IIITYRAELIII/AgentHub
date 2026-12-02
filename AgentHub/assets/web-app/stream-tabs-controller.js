@@ -341,13 +341,45 @@
     ), 0);
   }
 
+  const maintenanceTitles = new Map([
+    ["automatic-post-turn", { preparing: "Ожидание свёртки контекста", starting: "Запуск свёртки контекста",
+      running: "Свёртка контекста", measuring: "Проверка объёма контекста после свёртки" }],
+    ["automatic-post-turn-rotation", { preparing: "Ожидание ротации потока",
+      measuring: "Проверка объёма контекста перед ротацией" }],
+    ["manual-compaction", "Ручная свёртка контекста"],
+    ["automatic-rotation", "Ротация потока"],
+    ["manual-rotation", "Ротация потока"],
+  ]);
+
+  function maintenanceStatusLabel(task) {
+    const { reason, phase } = task?.maintenance ?? {};
+    const title = maintenanceTitles.get(reason);
+    if (typeof title === "string") return title;
+    if (task?.context?.compaction?.status === "running") return "Свёртка контекста";
+    return title && Object.hasOwn(title, phase) ? title[phase] : "";
+  }
+
+  function activityRailReasons(task) {
+    const { reason, phase } = task?.maintenance ?? {};
+    return {
+      running: Boolean(task?.running),
+      preparing: Boolean(task?.preparing),
+      activityUnknown: Boolean(task?.activityUnknown),
+      unread: Boolean(task?.unread),
+      openQuestion: Boolean(task?.openQuestion),
+      compacting: task?.context?.compaction?.status === "running",
+      maintenanceReason: maintenanceTitles.has(reason) ? reason : "",
+      maintenancePhase: maintenanceTitles.has(reason) ? phase ?? "" : "",
+      rotation: ["manual-rotation", "automatic-rotation"].includes(task?.maintenance?.reason)
+        ? task.maintenance.reason : "",
+    };
+  }
+
   function activityStreamSections(tasks) {
     const active = [];
     const recent = [];
     for (const task of tasks ?? []) {
-      if (task?.running || task?.preparing || task?.activityUnknown || task?.unread || task?.openQuestion
-        || task?.context?.compaction?.status === "running"
-        || ["manual-rotation", "automatic-rotation"].includes(task?.maintenance?.reason)) active.push(task);
+      if (Object.values(activityRailReasons(task)).some(Boolean)) active.push(task);
       else recent.push(task);
     }
     return { active, recent };
@@ -547,7 +579,8 @@
     const running = Boolean(task?.running) && task?.activityUnknown !== true;
     const answerReady = Boolean(task?.unread);
     const statusLabel = [
-      task?.activityUnknown ? "Состояние уточняется · поток занят" : "",
+      maintenanceStatusLabel(task),
+      task?.activityUnknown ? "Состояние уточняется" : "",
       task?.preparing ? "Подготовка хода" : "",
       running ? "Ход выполняется" : "",
       answerReady ? "Ответ готов" : "",
@@ -583,7 +616,7 @@
       ? observedFinalIdentityByTaskId
       : new Map();
     const finalIdentity = (task) => {
-      const final = task?.latestFinal;
+      const final = task?.readyFinal ?? task?.latestFinal;
       const provider = String(final?.provider ?? "").trim().toLowerCase();
       const threadId = String(final?.threadId ?? "").trim();
       const turnId = String(final?.turnId ?? "").trim();
@@ -788,6 +821,26 @@
 
   function workspaceArchiveNameMatches(workspace, confirmation) {
     return String(confirmation ?? "") === String(workspace?.name ?? "");
+  }
+
+  // Both navigation surfaces use the same grouping input and section owner.
+  function workspaceCatalogGroups(workspaces, tasks, { includeEmpty = true, filter = "" } = {}) {
+    const groups = new Map();
+    for (const task of tasks ?? []) {
+      const id = String(task?.workspaceId ?? "").trim();
+      if (!id) continue;
+      if (!groups.has(id)) groups.set(id, { id,
+        name: task.workspaceName || task.title || "Без названия",
+        kind: task.workspaceKind ?? "user", folderName: task.workspaceSettings?.catalogFolder ?? "", tasks: [] });
+      groups.get(id).tasks.push(task);
+    }
+    if (includeEmpty) for (const workspace of workspaces ?? []) {
+      if (!groups.has(workspace.id) && (!filter || workspace.name.toLowerCase().includes(filter))) {
+        groups.set(workspace.id, { id: workspace.id, name: workspace.name,
+          kind: workspace.kind ?? "user", folderName: workspace.settings?.catalogFolder ?? "", tasks: [] });
+      }
+    }
+    return [...groups.values()];
   }
 
   function workspaceSections(groups, {
@@ -1212,7 +1265,7 @@
             <h3 class="stream-card-settings-group-title" id="stream-settings-status-title">Потоки</h3>
             <div class="stream-card-settings-section stream-card-settings-inline-section">
               <span class="stream-card-settings-kicker">Эффект</span>
-              <span class="stream-card-settings-segmented" role="group"
+              <span class="settings-segmented" role="group"
                 aria-label="Эффект активности и готового ответа потока">
                 <button type="button" data-stream-effect-mode="static">Статичный</button>
                 <button type="button" data-stream-effect-mode="dynamic">Динамичный</button>
@@ -1223,14 +1276,14 @@
             <h3 class="stream-card-settings-group-title" id="stream-settings-top-title">Верхняя панель</h3>
             <div class="stream-card-settings-section stream-card-settings-inline-section">
               <span class="stream-card-settings-kicker">Порядок</span>
-              <span class="stream-card-settings-segmented" role="group" aria-label="Порядок потоков">
+              <span class="settings-segmented" role="group" aria-label="Порядок потоков">
                 <button type="button" data-stream-order-mode="activity" title="По последней активности">Авто</button>
                 <button type="button" data-stream-order-mode="manual">Фикс</button>
               </span>
             </div>
             <div class="stream-card-settings-section stream-card-settings-inline-section">
               <span class="stream-card-settings-kicker">Ширина</span>
-              <span class="stream-card-settings-segmented" role="group" aria-label="Режим ширины карточек потоков">
+              <span class="settings-segmented" role="group" aria-label="Режим ширины карточек потоков">
                 <button type="button" data-stream-width-mode="auto" aria-pressed="true">Авто</button>
                 <button type="button" data-stream-width-mode="fixed" aria-pressed="false">Фикс</button>
               </span>
@@ -1655,7 +1708,7 @@
     dialogListPresentation,
     answerArrivalTaskIds,
     archiveStreamIntent,
-    activityStreamSections,
+    activityStreamSections, activityRailReasons, maintenanceStatusLabel,
     attentionStreamCount,
     createPhosphorIcon,
     workspaceFolderSummaryIcons,
@@ -1664,6 +1717,7 @@
     isExactActiveUserTurn,
     orderWorkspaceGroups,
     workspaceSections,
+    workspaceCatalogGroups,
     workspaceFolderOpen,
     workspaceFolderNames,
     workspaceFolderMutation,

@@ -241,7 +241,7 @@ test("unsigned rg remains eligible in discovery, preflight and cold startup with
   assert.equal(featureChecks, beforeCold.featureChecks + 3);
 });
 
-test("recorded selection hashes once under native custody and refuses a replacement before probing", {
+test("recorded selection hashes once under custody, refuses replacement, and recovers absence", {
   skip: process.platform !== "win32",
 }, async context => {
   const stateFile = await fixture(context);

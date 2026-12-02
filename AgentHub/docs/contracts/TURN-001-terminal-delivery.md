@@ -13,7 +13,7 @@ final status and final content.
 The minimal `provider_run_terminals` lifecycle ledger is not a second final or
 delivery owner. The managed-run completion boundary records only the immutable
 normalized outcome (`completed`, `failed` or `aborted`) needed by external
-ownership recovery such as a surviving manual Test Contour helper. It contains
+ownership recovery. It contains
 no final content, message command identity or outbox and cannot satisfy or alter
 the terminal projection invariants below. Codex's ordinary terminal record
 remains authoritative for its final status/content and is also valid lifecycle
@@ -47,7 +47,10 @@ terminal.
 - Post-turn context idle checks bound awaited rollout discovery and observation
   by one deadline. If the check cannot establish inactivity before that deadline,
   no compaction is started; its reservation is released and the original queued
-  input is woken through normal admission checks. Late read completion cannot
+  input is woken through normal admission checks. The context threshold is
+  rechecked before idle observation. Only observations of the same unchanged
+  file snapshot may reuse parsed activity during one check
+  (ADR-HUB-583-chat-source-and-queue). Late read completion cannot
   resume the abandoned check or start provider work. A read timeout is not
   evidence that an already-started provider operation has finished.
 - A Codex `task_complete` event carrying an error is a failed terminal, not a
@@ -104,6 +107,8 @@ terminal.
 - Optional rollout usage, pricing and tool-metadata reconstruction never delays
   terminal commit or admission release. The terminal audit resumes from its
   durable append-only byte checkpoint and reconciles that metadata afterward.
+  A cold exact-turn lookup assembles a record spanning multiple chunks once
+  and decodes possible lifecycle records, including escaped event names.
   A cold exact-turn lookup locates the matching turn start by scanning backward
   from the rollout tail, then reads forward only from that boundary.
 - Turn-start hooks, managed-run admission, observers and terminal audit never
@@ -161,6 +166,13 @@ terminal.
   missing chronology cannot authorize a new numeric-parent descendant.
 - Terminal is absorbing: late running, progress, snapshot or reconnect events
   cannot revive it.
+  The catalog excludes retained Codex `inProgress` only with an exact
+  provider/Thread/turn terminal from the native rollout or durable terminal
+  store, and with no contrary native active identity for that turn. A cold
+  rollout cache does not erase durable evidence. Different live turns and
+  missing or foreign proof retain their own activity. This projection leaves
+  admission, terminals and the read cursor with their existing owners.
+  See ADR-HUB-342-catalog-terminal-absorption.
 - A bounded restart or opened-history-page reprojection may replace a corrupted terminal user
   projection only when the retained terminal payload and command ledger prove
   the same non-empty `provider + threadId + turnId + runId` for every distinct
@@ -182,6 +194,20 @@ terminal.
   intake validation; terminal coalescing cannot strip or retarget them.
 - Delivery uses a durable outbox. A missing UI ACK retries delivery without
   reverting terminal state or regenerating the provider effect.
+- The current terminal payload is held once. The matching outbox revision can
+  reference it with an empty payload column, resolved by exact provider, Thread,
+  turn and revision. Superseding the current revision preserves its raw payload
+  in the older outbox row in the same transaction. Legacy outbox payloads remain
+  authoritative for their own revisions. Staged SQLite maintenance removes only
+  byte-identical current duplicates in bounded pages. Unclassified legacy command
+  rows retain their payload until the existing command migration resolves them.
+  The reverse pass restores full payloads before a downgrade to a build that
+  predates references. A rollback pair containing a release that can write
+  references keeps its target under guarded pointer custody in both directions.
+  A retained installer that only understands the legacy rollback field cannot
+  reactivate the writer or select the older reader.
+  Current rollback and failed-install recovery check storage compatibility
+  before selecting a reader that predates references.
 - An exact later provider terminal may correct a previously committed Codex
   status through the same revision-CAS owner. Its new revision reprojects
   history, journal and command outcome without a second ordinary completion
@@ -217,9 +243,8 @@ terminal.
   display metadata or account attribution. Projection-only recovery never
   repeats the provider turn, command trace or Telegram delivery.
   An older terminal payload can omit the completion time or carry no reported
-  usage. If the preceding exact terminal revision has a completion time for the
-  same identity and status within the recorded time bounds, recovery uses that
-  time to correct the journal, turn index and usage fact before ACK. Otherwise it
+  usage. If exact terminal evidence establishes a valid completion time for that
+  identity, recovery uses it to correct the journal, turn index and usage fact before ACK. Otherwise it
   can retain the valid time already stored for the exact journal turn. Both
   paths preserve independently reported journal usage. The managed history and
   completed answer list use the same proven time without changing retained raw
@@ -235,6 +260,9 @@ terminal.
   latest valid prior revision of that identity, then exact provider terminal
   telemetry. A verified later status correction still owns its own time.
   Observation, retry and commit clocks are separate from completion time.
+  If recovery resolves a time from terminal evidence, the exact-revision
+  outbox acknowledgement also updates the ready-answer index in the same
+  SQLite transaction. Raw terminal timestamps and read cursors stay intact.
 - The configured `TurnEndDeliveryService.recoverJournalCompletion` supports a
   read-only preview and an explicit addressable apply for a legacy Codex
   terminal revision with missing time. The caller pins the current terminal

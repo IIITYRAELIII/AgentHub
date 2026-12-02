@@ -6,7 +6,8 @@ import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
-import { readManualTestContourOwnerLifecycle } from "../../src/runtime/test-contour-owner-lifecycle.mjs";
+import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { ProviderRunTerminalStore } from "../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
 import { createOwnerRuntimeLifecycle } from "../helpers/owner-runtime-lifecycle.fixture.mjs";
 
 const identity = { provider: "codex", threadId: "queued-owner-thread", turnId: "queued-owner-turn" };
@@ -40,11 +41,20 @@ for (const operation of ["removeActive", "recordTerminal"]) {
     held = false;
     await write;
     assert.equal(outcome, "committed");
-    const observed = await readManualTestContourOwnerLifecycle({ ...identity, runtimeDataDir: root });
-    assert.equal(observed.state, operation === "removeActive" ? "unknown" : "terminal");
-    assert.equal(observed.status, operation === "removeActive" ? null : "aborted");
-    assert.equal(observed.identity.threadId, identity.threadId);
-    assert.equal(observed.identity.turnId, identity.turnId);
+    if (operation === "removeActive") {
+      const state = new RuntimeStateStore({ dataDir: root });
+      try {
+        assert.deepEqual((await state.load()).value.activeRuns, []);
+      } finally {
+        await state.close();
+      }
+    } else {
+      const terminals = new ProviderRunTerminalStore({ dataDir: root });
+      const observed = await terminals.get(identity);
+      assert.equal(observed.status, "aborted");
+      assert.equal(observed.threadId, identity.threadId);
+      assert.equal(observed.turnId, identity.turnId);
+    }
     t.diagnostic(JSON.stringify({ requestId: `fixture-${operation}`, outcome, enqueueToCommitMs: performance.now() - started,
       qualification: "disposable external transaction; not production latency" }));
   });
