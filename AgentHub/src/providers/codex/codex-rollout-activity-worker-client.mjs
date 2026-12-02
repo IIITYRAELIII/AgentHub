@@ -159,6 +159,10 @@ export function recoverCodexRolloutSubagents(rolloutPath, candidates) {
   return requestWorker("recover-subagents", { rolloutPath, candidates });
 }
 
+export function readCodexAnnotationSourceInWorker(rolloutPath, options) {
+  return requestExactTraceWorker("annotation-source", { rolloutPath, options });
+}
+
 export function readCodexTracePageInWorker(rolloutPath, options, timing) {
   const request = options?.groupId ? requestExactTraceWorker : requestWorker;
   return request("trace-page", { rolloutPath, options }, timing);
