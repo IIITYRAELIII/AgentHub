@@ -59,8 +59,12 @@ async function openProductionJournal(page, {
   summaryBuckets = null,
   getVersion = () => VERSION,
   turnPageResponse = null,
+  turnBodyResponse = null,
   journalRequests = [],
   waitForProfile = true,
+  journalHtml = '<details data-work-log-day-section data-lazy-day="07.09.2026">'
+    + '<summary data-work-log-day><strong>07.09.2026</strong></summary>'
+    + '<div data-lazy-day-content></div></details>',
 } = {}) {
   const requests = [];
   const profileSummary = { version: 1, buckets: [
@@ -94,6 +98,10 @@ async function openProductionJournal(page, {
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     if (url.hostname !== "agent-hub.test") return route.abort();
+    if (url.pathname === "/api/journal/turn" && turnBodyResponse) {
+      const html = await turnBodyResponse(url.searchParams.get("id"));
+      return route.fulfill({ json: { version: getVersion(), html } });
+    }
     if (url.pathname === "/api/journal/turns") {
       requests.push(url.toString());
       const payload = {
@@ -129,9 +137,7 @@ async function openProductionJournal(page, {
         contentType: "application/json; charset=utf-8",
         headers: { ETag: `"${version}"` },
         body: JSON.stringify({
-          html: '<details data-work-log-day-section data-lazy-day="07.09.2026">'
-            + '<summary data-work-log-day><strong>07.09.2026</strong></summary>'
-            + '<div data-lazy-day-content></div></details>',
+          html: journalHtml,
           summary,
           updatedAt: "2026-09-07T12:00:00.000Z",
           version,
@@ -172,6 +178,106 @@ async function openProductionJournal(page, {
   if (grouping === "stream" && waitForProfile) await page.locator("[data-journal-profile-metrics]").first().waitFor();
   return requests;
 }
+
+test("Journal mounts scope pages on demand and releases its tree outside the view", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch(process.platform === "win32"
+    ? { channel: "msedge", headless: true } : { headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.addInitScript(() => {
+      window.EventSource = class extends EventTarget {
+        constructor() {
+          super();
+          window.journalEventsFixture = this;
+        }
+        close() {}
+      };
+    });
+    const summaryBuckets = Array.from({ length: 35 }, (_, index) => {
+      const date = new Date(Date.UTC(2026, 8 - index, 7));
+      return bucket({
+        date: date.toLocaleDateString("ru-RU", { timeZone: "UTC" }),
+        dayMs: date.getTime(),
+        latestAt: date.getTime(),
+        streamId: `stream-${index}`,
+        streamDisplayName: `Поток ${index + 1}`,
+        credits: 35 - index,
+      });
+    });
+    const journalRequests = [];
+    const pendingTurnPage = Promise.withResolvers();
+    let deferTurnPage = true;
+    let version = VERSION;
+    await openProductionJournal(page, {
+      summaryBuckets,
+      journalRequests,
+      getVersion: () => version,
+      journalHtml: "<section data-work-log-account-panel>Расход аккаунтов</section>",
+      waitForProfile: false,
+      turnPageResponse: async ({ url }) => {
+        if (url.searchParams.get("streamId") !== "stream-20" || !deferTurnPage) return;
+        await pendingTurnPage.promise;
+      },
+    });
+    const journal = page.locator("[data-journal]");
+    const more = journal.locator("[data-journal-scope-show-more]");
+    for (const [mode, first] of [["stream", 15], ["date", 30], ["week", 15], ["month", 15]]) {
+      await page.locator(`[data-journal-grouping="${mode}"]`).click();
+      const scopes = journal.locator(`[data-journal-virtual-mode="${mode}"]`);
+      await scopes.first().waitFor();
+      assert.equal(await scopes.count(), first, mode);
+      if (mode !== "stream") assert.equal(await scopes.locator("[data-journal-day-expanded]").count(), 0, mode);
+      const originalFirst = await scopes.first().elementHandle();
+      assert.equal(await more.textContent(), "Показать ещё");
+      await more.click();
+      assert.equal(await scopes.count(), Math.min(35, first * 2), mode);
+      assert.equal(await originalFirst.evaluate((node) => node.isConnected), true, mode);
+      await originalFirst.dispose();
+      if (first === 15) await more.click();
+      assert.equal(await scopes.count(), 35, mode);
+      assert.equal(await more.count(), 0, mode);
+      assert.equal(new Set(await scopes.evaluateAll((nodes) => nodes.map(
+        (node) => node.dataset.journalVirtualScope,
+      ))).size, 35, mode);
+    }
+
+    await page.locator('[data-journal-grouping="stream"]').click();
+    const streamScopes = journal.locator('[data-journal-virtual-mode="stream"]');
+    const isLateTurnPage = (url) => new URL(url).searchParams.get("streamId") === "stream-20";
+    const turnRequest = page.waitForRequest((request) => isLateTurnPage(request.url()));
+    await streamScopes.nth(20).locator("summary").first().click();
+    await turnRequest;
+    assert.equal(await streamScopes.nth(20).getAttribute("open"), "");
+    await page.locator('[data-view-button="statistics"]').click();
+    assert.equal(await journal.locator(":scope > *").count(), 0);
+    assert.equal(await page.locator("[data-work-log-account-panel]").textContent(), "Расход аккаунтов");
+    const lateResponse = page.waitForResponse((response) => isLateTurnPage(response.url()));
+    deferTurnPage = false;
+    pendingTurnPage.resolve();
+    await (await lateResponse).finished();
+    assert.equal(await journal.locator(":scope > *").count(), 0);
+    const requestCount = journalRequests.length;
+    await page.locator('[data-view-button="journal"]').click();
+    await streamScopes.nth(20).waitFor();
+    assert.equal(await streamScopes.count(), 35);
+    assert.equal(await streamScopes.nth(20).getAttribute("open"), "");
+    await streamScopes.nth(20).locator("[data-work-log-turn-entry]").waitFor();
+    assert.equal(journalRequests.length, requestCount);
+
+    await page.locator('[data-view-button="chat"]').click();
+    version = VERSION + "-next";
+    const refreshedJournal = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/journal");
+    await page.evaluate(() => window.journalEventsFixture.dispatchEvent(new Event("journal")));
+    await (await refreshedJournal).finished();
+    await page.locator('[data-refresh][aria-busy="false"]').waitFor({ state: "attached" });
+    assert.equal(journalRequests.at(-1), version);
+    assert.equal(await journal.locator(":scope > *").count(), 0);
+  } finally {
+    await browser.close();
+  }
+});
 
 test("virtual Stream mode preserves overview profile and default-open semantics", async () => {
   const { chromium } = await import("playwright");
@@ -283,6 +389,222 @@ test("QU keeps values and missing-data dashes without disclaimers in totals, tur
       }
       assert.deepEqual(errors, []);
       await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
+test("returning from Chat and Statistics restores exact lazy turns and loaded turn pages", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch(process.platform === "win32"
+    ? { channel: "msedge", headless: true } : { headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const shell = (thread, children = "") => {
+      const html = `<div data-work-log-turn-entry data-work-log-turn-provider="codex"
+        data-work-log-turn-thread-id="${thread}" data-work-log-turn-id="same-id">
+        <details data-work-log-turn-details data-lazy-turn-id="${thread}">
+          <summary><span data-work-log-turn-title>${thread}</span></summary>
+          <div data-lazy-turn-content></div>
+        </details>${children}</div>`;
+      return { html, turnRef: thread, date: "07.09.2026" };
+    };
+    const children = '<details data-work-log-turn-children-details><summary>Субагенты</summary>'
+      + '<div data-work-log-turn-children>' + shell("child").html + '</div></details>';
+    let shellGate;
+    let bodyGate;
+    const bodyRequests = [];
+    const requests = await openProductionJournal(page, {
+      turnPageResponse: async ({ payload, url }) => {
+        const offset = url.searchParams.get("offset");
+        if (offset === "1") {
+          await shellGate?.promise;
+          return { payload: { ...payload, turns: [shell("target", children)], nextOffset: 2 } };
+        }
+        assert.equal(offset, "0");
+        return { payload: { ...payload, turns: [shell("different-thread")], nextOffset: 1 } };
+      },
+      turnBodyResponse: async (id) => {
+        bodyRequests.push(id);
+        await bodyGate?.promise;
+        return `<div data-test-turn-body>${id} body</div>`;
+      },
+    });
+    const row = (thread) => page.locator(`[data-work-log-turn-thread-id="${thread}"]`);
+    const body = (thread) => row(thread).locator(":scope > details > [data-test-turn-body]");
+    await page.locator("[data-journal-turn-show-more]").click();
+    await row("target").locator(":scope > [data-work-log-turn-details] > summary").click();
+    await row("target").locator(":scope > [data-work-log-turn-children-details]").evaluate((details) => {
+      details.open = true;
+    });
+    await row("child").locator("summary").press("Enter");
+    await body("target").waitFor();
+    await body("child").waitFor();
+
+    for (const view of ["chat", "statistics"]) {
+      shellGate = Promise.withResolvers();
+      bodyGate = Promise.withResolvers();
+      await page.locator(`[data-view-button="${view}"]`).click();
+      const offsetOne = page.waitForRequest((request) => {
+        const url = new URL(request.url());
+        return url.pathname === "/api/journal/turns" && url.searchParams.get("offset") === "1";
+      }, { timeout: 8_000 });
+      await page.locator('[data-view-button="journal"]').click();
+      await row("different-thread").waitFor();
+      assert.equal(await row("different-thread").locator("details").getAttribute("open"), null);
+      assert.equal(await row("target").count(), 0);
+      shellGate.resolve();
+      await offsetOne;
+      await row("target").locator(":scope > details[open][data-work-log-turn-details]").waitFor();
+      await row("target").locator(":scope > details[open][data-work-log-turn-children-details]").waitFor();
+      await row("child").locator("details[open]").waitFor();
+      assert.equal(await body("target").count(), 0);
+      bodyGate.resolve();
+      await body("target").waitFor();
+      await body("child").waitFor();
+    }
+    assert.deepEqual(requests.map((request) => new URL(request).searchParams.get("offset")),
+      ["0", "1", "0", "1", "0", "1"]);
+    assert.deepEqual(bodyRequests.sort(), ["child", "child", "child", "target", "target", "target"]);
+  } finally { await browser.close(); }
+});
+
+for (const replay of [false, true]) {
+  test(`Journal keeps a turn closed during pending ${replay ? "replay" : "Show more"}`, async () => {
+    const { chromium } = await import("playwright");
+    const browser = await chromium.launch(process.platform === "win32"
+      ? { channel: "msedge", headless: true } : { headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      let secondPageGate;
+      const isSecondPage = (url) => new URL(url).pathname === "/api/journal/turns"
+        && new URL(url).searchParams.get("offset") === "1";
+      const requests = await openProductionJournal(page, {
+        turnPageResponse: async ({ payload, url }) => {
+          if (!isSecondPage(url)) return { payload: { ...payload, nextOffset: 1 } };
+          await secondPageGate?.promise;
+          const first = payload.turns[0];
+          const second = {
+            ...first,
+            turnRef: "turn-ref-older",
+            html: first.html.replaceAll("turn-high", "turn-older").replaceAll("turn-ref-high", "turn-ref-older"),
+          };
+          return { payload: { ...payload, turns: [second], nextOffset: null } };
+        },
+        turnBodyResponse: async (id) => `<div data-test-turn-body>${id} body</div>`,
+      });
+      const first = page.locator('[data-work-log-turn-id="turn-high"] details');
+      const second = page.locator('[data-work-log-turn-id="turn-older"] details');
+      const more = page.locator("[data-journal-turn-show-more]");
+      const chat = page.locator('[data-view-button="chat"]');
+      const journalTab = page.locator('[data-view-button="journal"]');
+      const turnSummary = (turn) => turn.locator("summary");
+      await turnSummary(first).click();
+      await first.locator("[data-test-turn-body]").waitFor();
+      if (replay) {
+        await more.click();
+        await turnSummary(second).click();
+        await second.locator("[data-test-turn-body]").waitFor();
+        await chat.click();
+      }
+
+      secondPageGate = Promise.withResolvers();
+      const started = page.waitForRequest((request) => isSecondPage(request.url()));
+      await (replay ? journalTab : more).click();
+      await started;
+      await first.locator("[data-test-turn-body]").waitFor();
+      assert.equal(await second.count(), 0);
+      await turnSummary(first).click();
+      assert.equal(await first.getAttribute("open"), null);
+      await chat.click();
+      const latePage = page.waitForResponse((response) => isSecondPage(response.url()));
+      secondPageGate.resolve();
+      await (await latePage).finished();
+      secondPageGate = null;
+
+      const requestCount = requests.length;
+      await journalTab.click();
+      await first.waitFor();
+      assert.equal(await first.getAttribute("open"), null);
+      if (replay) {
+        await second.locator("[data-test-turn-body]").waitFor();
+        assert.equal(await second.getAttribute("open"), "");
+      } else {
+        await more.waitFor();
+        assert.equal(await second.count(), 0);
+      }
+      assert.deepEqual(requests.slice(requestCount).map((url) => new URL(url).searchParams.get("offset")),
+        replay ? ["0", "1"] : ["0"]);
+    } finally { await browser.close(); }
+  });
+}
+
+test("Journal restores a nested Stream only in its original day", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch(process.platform === "win32"
+    ? { channel: "msedge", headless: true } : { headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const requests = await openProductionJournal(page, {
+      grouping: "date",
+      summaryBuckets: [bucket(), bucket({
+        date: "06.09.2026", dayMs: Date.UTC(2026, 8, 6), latestAt: Date.UTC(2026, 8, 6, 12),
+      })],
+    });
+    const days = page.locator('[data-journal-virtual-mode="date"]');
+    const newest = days.nth(0);
+    const oldest = days.nth(1);
+    assert.match(await newest.locator(":scope > summary").innerText(), /07\.09\.2026/u);
+    assert.match(await oldest.locator(":scope > summary").innerText(), /06\.09\.2026/u);
+    for (const day of [newest, oldest]) await day.locator(":scope > summary").click();
+    const stream = (day) => day.locator('details[data-work-log-stream-id="stream-high"]');
+    await stream(oldest).locator(":scope > summary").click();
+    await stream(oldest).locator("[data-work-log-turn-title]").waitFor();
+    assert.equal(await stream(newest).getAttribute("open"), null);
+    assert.equal(await stream(oldest).getAttribute("open"), "");
+    const requestCount = requests.length;
+    await page.locator('[data-view-button="statistics"]').click();
+    await page.locator('[data-view-button="journal"]').click();
+    assert.equal(await stream(newest).getAttribute("open"), null);
+    assert.equal(await stream(oldest).getAttribute("open"), "");
+    await stream(oldest).locator("[data-work-log-turn-title]").waitFor();
+    assert.deepEqual(requests.slice(requestCount).map((url) => new URL(url).searchParams.get("dates")), ["06.09.2026"]);
+  } finally { await browser.close(); }
+});
+
+test("late 409 from an unmounted Journal cannot refresh the hidden or reopened view", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch(process.platform === "win32"
+    ? { channel: "msedge", headless: true } : { headless: true });
+  try {
+    for (const reopen of [false, true]) {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      try {
+        const oldPage = Promise.withResolvers();
+        const started = Promise.withResolvers();
+        const journalRequests = [];
+        await openProductionJournal(page, {
+          journalRequests,
+          waitForProfile: false,
+          turnPageResponse: async ({ requestNumber }) => {
+            if (requestNumber !== 1) return null;
+            started.resolve();
+            await oldPage.promise;
+            return { status: 409, payload: { error: "Журнал обновился.", version: VERSION } };
+          },
+        });
+        await started.promise;
+        await page.locator('[data-view-button="chat"]').click();
+        if (reopen) {
+          await page.locator('[data-view-button="journal"]').click();
+          await page.locator("[data-work-log-turn-title]").waitFor();
+        }
+        const lateResponse = page.waitForResponse((response) => response.status() === 409);
+        oldPage.resolve();
+        await (await lateResponse).finished();
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.deepEqual(journalRequests, [VERSION], `reopen=${reopen}`);
+        assert.equal(await page.locator("[data-work-log-turn-title]").count(), reopen ? 1 : 0);
+      } finally { await page.close(); }
     }
   } finally { await browser.close(); }
 });

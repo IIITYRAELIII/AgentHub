@@ -25,7 +25,6 @@ async function accountPanelApi() {
 test("journal regrouping moves the account usage panel to Statistics", () => {
   assert.match(app, /const statisticsAccountPanelHost = document\.querySelector/u);
   assert.match(app, /function currentWorkLogAccountPanel\(\)/u);
-  assert.match(app, /function mountStatisticsAccountPanel\(\)/u);
   assert.match(app, /function replaceJournalGroupedContent\(content\)/u);
   assert.doesNotMatch(
     app,
