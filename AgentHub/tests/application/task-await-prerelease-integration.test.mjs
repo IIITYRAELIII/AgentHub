@@ -598,11 +598,17 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   const finalPrefix = await owner.readConfirmedAwaitPrefix({ projectRoot: f.primary, workspaceId, readAcceptedAwaitOutcome: readAccepted });
   assert.equal(finalPrefix.head, original.preReleaseHead);
   let successorCommits = 0;
-  const acceptSuccessor = (label, validateBeforeCommit) => owner.prepareCandidate({
+  const acceptSuccessor = (label, validateBeforeCommit, beforeTaskCas = async () => {}) => owner.prepareCandidate({
     ...request, planRevision: "disjoint-next-plan", frozenTasks: [...request.frozenTasks, successor],
     awaitOperationId: "disjoint-" + label, appendTaskId: successor.taskId, readAcceptedAwaitOutcome: readAccepted,
     confirmedAwaitPrefix: { head: finalPrefix.head, manifestHash: finalPrefix.manifestHash, checkpointHash: finalPrefix.checkpointHash },
-    validateBeforeCommit, commitPrepared() { successorCommits++; },
+    validateBeforeCommit,
+    async commitPrepared(candidate) {
+      await beforeTaskCas(candidate);
+      assert.equal(typeof candidate.verifyNativeAwaitAuthority, "function");
+      await candidate.verifyNativeAwaitAuthority();
+      successorCommits++;
+    },
   });
   const assertUnchanged = async () => {
     assert.equal(successorCommits, 0);
@@ -619,6 +625,16 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
     writeReceipt({ changed: true });
   }), /Original Integrate agreed main evidence changed/u);
   assert.ok(changedAtPromotion);
+  await assertUnchanged();
+  writeReceipt();
+  let changedAfterPromotion = false;
+  await assert.rejects(acceptSuccessor("terminal", async () => {}, async candidate => {
+    assert.notEqual(candidate.preReleaseHead, original.preReleaseHead);
+    assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
+    changedAfterPromotion = true;
+    writeReceipt({ changed: true });
+  }), /Original Integrate agreed main evidence changed/u);
+  assert.ok(changedAfterPromotion);
   await assertUnchanged();
   writeReceipt();
   const accepted = await acceptSuccessor("exact", async () => {});

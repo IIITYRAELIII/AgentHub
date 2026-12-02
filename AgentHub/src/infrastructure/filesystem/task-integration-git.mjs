@@ -2877,10 +2877,12 @@ export class TaskIntegrationGitService {
         } } : {}),
         releaseGitCommonDir: clone.releaseGitCommonDir, primaryGitCommonDir: initial.commonDir,
         primaryPreserved: true, legacyLinkedHolders: initial.legacyLinkedHolders,
-        ...((preparedPromotion || nativeAwaitRecovery || localSource || reviewedHistoryBase) ? { verifyNativeAwaitAuthority: async () => {
-          await validate(reviewedHistoryBase && prefix ? { final: true } : undefined);
-          if (preparedPromotion) await verifyPromotedCheckout();
-        } } : {}),
+        ...((preparedPromotion || nativeAwaitRecovery || localSource || reviewedHistoryBase || retainedReviewRechecks.length) ? {
+          verifyNativeAwaitAuthority: async () => {
+            await validate({ final: Boolean(prefix && (reviewedHistoryBase || retainedReviewRechecks.length)) });
+            if (preparedPromotion) await verifyPromotedCheckout();
+          },
+        } : {}),
       };
       const finalInputsChecked = canWitness && typeof validateBeforeCommit === "function";
       try {
