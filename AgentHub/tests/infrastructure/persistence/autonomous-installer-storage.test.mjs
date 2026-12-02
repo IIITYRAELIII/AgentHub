@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, readFile, writeFile, lstat, rm, symlink, rename, cp } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, lstat, rm, symlink, rename, cp, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,6 +14,9 @@ import { installerDirectory, installerBackupIntent, installerStorageDigest, seal
 import { registerLegacyInstallerCustody } from "../../../src/infrastructure/persistence/autonomous-installer-storage.mjs";
 import { RuntimeUpdateBackupRetention, sealRuntimeUpdateBackup } from "../../../src/infrastructure/persistence/runtime-update-backup-retention.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
+import { createHash } from "node:crypto";
+import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
+import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { deleteVerifiedWindowsEntry } from "../../../src/infrastructure/persistence/windows-delete-verified-entry.mjs";
 import { queryInstallerWorkerRetired } from "../../../src/infrastructure/persistence/windows-delete-verified-entry.mjs";
 import { trustedWindowsPowerShellPath } from "../../../src/infrastructure/process/system-boot-identity.mjs";
@@ -131,6 +134,134 @@ test("six real SQLite backups converge to five; every owned payload retires, bor
   assert.equal(JSON.parse(await readFile(path.join(f.root, "config.json"), "utf8")).marker, "user-data");
   t.diagnostic(JSON.stringify({ elapsedMs: performance.now() - before, logicalBytes: service.status().logicalBytes,
     knownBackups: owner.status().knownBackups }));
+});
+
+test("Windows confirmed backups, unpacked payload and Git get admission beside eight unresolved originals", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const f = await fixture(t), first = await f.create("update-1");
+  const dataDir = path.join(f.root, "data");
+  let interrupted = false;
+  const interruptedOwner = f.make({ deleteEntry: async (...args) => {
+    await deleteVerifiedWindowsEntry(...args);
+    if (!interrupted) { interrupted = true; throw new Error("fixture lost the first native reply"); }
+  } }).owner;
+  const makeScheduler = owners => new StorageRetentionService({ store: f.store, owners,
+    readContext: () => ({ ready: true, releaseId: "installed" }),
+    withLease: run => withStorageRetentionLease(dataDir, run) });
+  const initial = makeScheduler([interruptedOwner]);
+  t.after(() => initial.close());
+  await initial.runOnce();
+  assert.equal(interrupted, true);
+  const parent = f.store.get("storage-retention:v1");
+  assert.equal(parent.metadata.pending.length, 1);
+  const interruptedId = parent.metadata.pending[0].operationId;
+  const interruptedReceipt = f.store.get(interruptedId);
+  assert.equal(interruptedReceipt.status, "reconciling");
+  assert.equal(await exists(path.join(first.cache, "verified")), true);
+  const extras = [];
+  for (let i = 2; i <= 6; i++) extras.push(await f.create(`update-${i}`));
+  const owner = f.make().owner;
+  const selected = (await owner.list({ limit: 20 })).items;
+  const backup = selected.find(candidate => candidate.id === first.id);
+  const payload = selected.find(candidate => candidate.id.startsWith("update-6:installer:payload:"));
+  assert.ok(backup && payload);
+
+  const primary = path.join(f.base, "source");
+  await mkdir(primary);
+  const exec = promisify(execFile);
+  const git = (...args) => exec("git", args, { cwd: primary, windowsHide: true }).then(({ stdout }) => stdout.trim());
+  await git("init", "-b", "main");
+  await writeFile(path.join(primary, "tracked.txt"), "authoritative fixture bytes");
+  await git("add", "tracked.txt");
+  await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
+  const commit = await git("rev-parse", "HEAD");
+  await git("update-ref", "refs/remotes/origin/main", commit);
+  const taskId = "11111111-1111-4111-8111-111111111111";
+  const identity = { policy: "native-dev-merge-v1", taskId, resultCommit: commit, before: commit, mainCommit: commit };
+  const id = createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24);
+  const capture = path.join(dataDir, "task-native-merges", id), bundle = path.join(capture, "source.bundle");
+  await mkdir(capture, { recursive: true });
+  await git("bundle", "create", bundle, "--all");
+  await git("clone", "--no-local", "--no-hardlinks", bundle, path.join(capture, "repository"));
+  const journal = path.join(capture, "merge.json");
+  const originalJournal = JSON.stringify({ version: 1, identity, next: 1, head: commit,
+    merges: [{ taskId, resultCommit: commit, commit }], conflict: null });
+  await writeFile(journal, originalJournal);
+  const task = { id: taskId, revision: 9, workflowStatus: "done", status: "done", completedAt: "2026-10-20T00:00:00Z",
+    gitReferences: [{ projectRoot: primary, resultCommit: commit, branch: "" }] };
+  const workspaces = new TaskGitWorkspaceService({ dataDir,
+    readPublication: async () => ({ revision: commit, generation: "published-fixture" }) });
+  const gitOwner = workspaces.storageRetentionOwner({ taskBoard: { task: () => task } });
+  const other = { id: "runtime-release", list: async () => ({ items: [], done: true }),
+    preview: () => assert.fail("no runtime candidate"), prune: () => assert.fail("no runtime effect"),
+    reconcile: () => assert.fail("no runtime original") };
+
+  const ownerIds = [owner.id, gitOwner.id, other.id, "release-generation-transport", "release-selected-repository", "task-git-artifact"];
+  const entries = Array.from({ length: 15 }, (_, i) => {
+    const operationId = `historical-fixture-${i}`;
+    const ownerId = i < 7 ? owner.id : ownerIds[3 + i % 3];
+    const candidate = { id: operationId, cursor: operationId };
+    const row = f.store.create({ operationId, kind: "storage-retention", streamId: "agent-hub-runtime",
+      threadId: ownerId + ":" + createHash("sha256").update(candidate.id).digest("hex"), status: "running",
+      metadata: { version: 1, owner: ownerId, candidate, admitted: true, binding: { artifact: operationId } } });
+    f.store.transition(row.operationId, { status: "reconciling", outcome: "unknown", phase: i < 2 ? "partial" : "reconciling" },
+      { expectedRevision: row.revision });
+    return { operationId, owner: ownerId, candidate };
+  });
+  const pending = [...parent.metadata.pending, ...entries];
+  f.store.transition(parent.operationId, { metadata: { ownerIds, pending,
+    retainedHistoricalPending: entries.slice(7).map(row => row.operationId) } }, { expectedRevision: parent.revision });
+  const originals = pending.map(row => f.store.get(row.operationId));
+  const service = makeScheduler([owner, gitOwner, other]);
+  t.after(() => service.close());
+  const candidates = [[owner, backup], [owner, payload], [gitOwner, { id, cursor: id }]];
+  const previews = [];
+  for (const [artifactOwner, candidate] of candidates) {
+    const preview = await artifactOwner.preview({ candidate });
+    assert.equal(preview.status, "eligible", JSON.stringify(preview));
+    previews.push({ ownerId: artifactOwner.id, candidate, binding: preview.binding });
+  }
+  const free = async () => { const value = await statfs(f.base, { bigint: true }); return value.bavail * value.bsize; };
+  const before = await free(), started = performance.now(), timings = [];
+  for (const artifactOwner of [owner, gitOwner]) {
+    const prune = artifactOwner.prune.bind(artifactOwner);
+    artifactOwner.prune = async input => {
+      const start = performance.now();
+      const effect = await prune(input);
+      timings.push({ operationId: input.operationId, admittedMs: start - started,
+        effectMs: performance.now() - start, allocatedBytesUnlinked: effect.allocatedBytesUnlinked ?? null });
+      return effect;
+    };
+  }
+  const result = await service.runApproved(previews);
+  const elapsedMs = performance.now() - started, after = await free();
+  assert.equal(result.removed, 3, JSON.stringify(result));
+  assert.equal(await exists(first.backup), false);
+  assert.equal(await exists(path.join(extras.at(-1).cache, "verified")), false);
+  assert.equal(await exists(bundle), false);
+  assert.equal(await readFile(journal, "utf8"), originalJournal);
+  for (const update of extras) {
+    assert.equal(await exists(update.backup), true);
+    assert.deepEqual(f.store.getReadonly(update.id), update.original);
+  }
+  assert.deepEqual(pending.map(row => f.store.get(row.operationId)), originals);
+  const effects = candidates.map(([o, c]) => f.store.latestStorageArtifactReadonly(o.id, c.id));
+  assert.ok(effects.every(row => row?.status === "succeeded" && row.metadata.result.status === "removed"));
+  t.diagnostic(JSON.stringify({ elapsedMs, freeBefore: String(before), freeAfter: String(after),
+    effects: effects.map(row => ({ ...timings.find(timing => timing.operationId === row.operationId),
+      logicalBytes: row.metadata.result.logicalBytes })) }));
+
+  const reconciling = performance.now();
+  const restarted = makeScheduler([owner, gitOwner, other]);
+  t.after(() => restarted.close());
+  await restarted.runOnce();
+  assert.equal(f.store.get(interruptedId).status, "succeeded");
+  assert.equal(await exists(path.join(first.cache, "verified")), false);
+  assert.deepEqual(f.store.getReadonly(first.id), first.original);
+  assert.equal(await readFile(f.archive, "utf8"), "borrowed original must survive");
+  assert.deepEqual(entries.map(row => f.store.get(row.operationId)), originals.slice(1));
+  t.diagnostic(JSON.stringify({ resumedOperationId: interruptedId, elapsedMs: performance.now() - reconciling }));
 });
 
 test("completed backup preserves creator root through sealing and preview; identical replacement stays protected", async t => {
