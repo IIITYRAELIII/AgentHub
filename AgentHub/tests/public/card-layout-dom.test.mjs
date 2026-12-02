@@ -208,8 +208,26 @@ for (const width of [1440, 390]) test(`переключатель роли ос�
     assert.match(instructions, /GitHub Release/u);
     assert.match(instructions, /только если этого требуют правила Workspace/u);
     assert.match(instructions, /после уже опубликованного выпуска относятся к следующему/u);
+    assert.match(instructions, /обычным Close\. При этом Hub удаляет рабочую папку целиком и ветку задачи/u);
+    assert.match(instructions, /Ручной Close доступен в любое время[^.]+предварительного просмотра очистки и чистой рабочей папки/u);
+    assert.doesNotMatch(instructions, /после подтверждения preview/u);
     assert.doesNotMatch(instructions, /hub_release_|останови работу исполнителей|заморозь включённые|релизный конвейер/iu);
     assert.doesNotMatch(instructions, /архитектор|Architect/iu);
+    await page.keyboard.press("Escape");
+    const teamLead = page.locator("[data-dialog-stream-team-lead]");
+    assert.equal(await teamLead.isChecked(), false);
+    await page.locator(".stream-team-lead-setting .switch-track").click();
+    assert.equal(await teamLead.isChecked(), true);
+    assert.equal(await releaseManager.isChecked(), false);
+    await page.locator(".stream-team-lead-setting .stream-role-help").click();
+    const teamLeadHelp = page.locator("#stream-team-lead-note");
+    assert.equal(await teamLeadHelp.isVisible(), true);
+    assert.match(await teamLeadHelp.innerText(), /сам только по прямому поручению пользователя/u);
+    assert.match(await teamLeadHelp.innerText(), /недоступен[^\n]+замену[^\n]+открытые замечания/u);
+    assert.equal(await teamLead.isChecked(), true);
+    await page.keyboard.press("Escape");
+    await page.locator(".stream-team-lead-setting .switch-track").click();
+    assert.equal(await teamLead.isChecked(), false);
     assert.deepEqual(errors, []);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
       await mkdir(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, { recursive: true });
@@ -237,6 +255,8 @@ test("переключатель веток задач Workspace кликает�
     assert.match(await tooltip.innerText(), /ВСЕ задачи Workspace/u);
     assert.match(await tooltip.innerText(), /только если этого требуют правила Workspace/u);
     assert.match(await tooltip.innerText(), /после уже опубликованного выпуска относятся к следующему/u);
+    assert.match(await tooltip.innerText(), /закрыть вручную через Close в любое время/u);
+    assert.match(await tooltip.innerText(), /закрывает вошедшие в релиз задачи после выпуска/u);
     await page.getByLabel("Что включает релизный процесс", { exact: true }).click();
 
     await page.locator(".workspace-task-workflow-switch .switch-track").click();
@@ -307,7 +327,10 @@ for (const width of [1440, 390]) {
       await page.locator(".workspace-auto-review-setting summary").click();
       assert.equal(await page.locator("#workspace-auto-review-tooltip").isVisible(), true);
       assert.equal(await review.isChecked(), true);
-      assert.ok((await page.locator("#workspace-auto-review-tooltip").innerText()).includes("напрямую"));
+      const instructions = await page.locator("#workspace-auto-review-tooltip").innerText();
+      assert.match(instructions, /напрямую/u);
+      assert.match(instructions, /того же провайдера.*моделью Astra исключаются/u);
+      assert.match(instructions, /только если пользователь прямо назвал этот поток/u);
       await page.locator(".workspace-auto-review-setting summary").click();
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
         await mkdir(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, { recursive: true });
