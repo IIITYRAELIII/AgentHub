@@ -962,6 +962,32 @@ test("desktop snapshot exposes bounded delivery receipts for client reconciliati
   }]);
 });
 
+test("desktop snapshot distinguishes confirmed intake refusals from uncertain or accepted receipts", async () => {
+  const { desktopSnapshot, state } = fixture();
+  const rejected = {
+    accepted: false, rejected: true, pending: false,
+    error: "durable message command capacity is exhausted (500)",
+  };
+  state.receipts = [
+    ["ordinary", { ...rejected, commandState: "failed", streamId: "stream-1", responseAnnotations: [{ text: "Quote" }] }],
+    ["mcp:interstream", { ...rejected, displayTextKind: "interstream-body", displayText: "Failed request" }],
+    ["typed", { ...rejected, error: "Different internal text", deliveryOutcome: "not-sent" }],
+    ["mcp:uncertain", { ...rejected, unknown: true }],
+    ["unobserved", { ...rejected, deliveryOutcome: "unknown" }],
+    ["generic", { ...rejected, error: "Connection lost after starting" }],
+    ["launched", { ...rejected, turnId: "accepted-turn" }],
+    ["queued", { ...rejected, queued: true }],
+  ].map(([clientUserMessageId, result]) => ({
+    provider: "codex", threadId: "thread-1", clientUserMessageId, result,
+  }));
+
+  const { messageReceipts } = await desktopSnapshot();
+  assert.deepEqual(messageReceipts.filter(receipt => receipt.intakeRejected).map(receipt => receipt.clientUserMessageId),
+    ["ordinary", "mcp:interstream", "typed"]);
+  assert.equal(messageReceipts.find(receipt => receipt.clientUserMessageId === "mcp:uncertain").unknown, true);
+  assert.equal(messageReceipts.find(receipt => receipt.clientUserMessageId === "launched").turnId, "accepted-turn");
+});
+
 test("desktop snapshot exposes durable Stream message pins", async () => {
   const { desktopSnapshot, state } = fixture();
   state.messagePins = [{

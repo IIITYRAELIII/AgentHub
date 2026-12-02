@@ -252,6 +252,7 @@ export function createDesktopMessageController({
           accepted: false,
           pending: false,
           rejected: true,
+          ...(error?.code === "MESSAGE_COMMAND_CAPACITY_EXHAUSTED" ? { deliveryOutcome: "not-sent" } : {}),
           error: String(error?.message ?? error),
         });
         await persistReceipts();

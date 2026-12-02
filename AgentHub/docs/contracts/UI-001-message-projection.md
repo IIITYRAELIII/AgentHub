@@ -90,6 +90,13 @@ Refreshing the operation panel reads canonical disposition and does not replay
 the original action. Legacy rows without a Task binding require exact operator
 arguments through the supported owner, never guessed association by timestamp.
 
+"Убрать из чата" is available for outgoing conversation cards with a confirmed
+pre-admission refusal. An ambiguous command, a provider failure after acceptance,
+or a queued input does not qualify. The browser remembers the choice for the
+exact provider, Thread, Stream and original client message ID across refresh
+and reload. It leaves the receipt, queue, and history intact. A later exact
+provider acceptance is shown normally.
+
 ## Retained chat switching
 
 Ordinary selection can replace a single-column layout without immediately

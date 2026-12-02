@@ -704,6 +704,21 @@ function rememberOutgoing(taskIdValue, message) {
   );
 }
 
+function rejectedCardStorageKey(message) {
+  if (message?.role !== "user" || message.intakeRejected !== true || message.projectionState !== "failed"
+    || message.providerAccepted || message.turnId) return "";
+  const identity = [message.provider, message.threadId, message.streamId, message.clientUserMessageId];
+  return identity.every(Boolean) ? `agent-hub:dismissed-intake:v1:${JSON.stringify(identity)}` : "";
+}
+
+function rejectedCardDismissed(storageKey) {
+  try {
+    return localStorage.getItem(storageKey) === "1";
+  } catch {
+    return false;
+  }
+}
+
 function deliveryPatch(stateName, projection = null) {
   if (projection?.delivery) return {
     deliveryState: stateName,
@@ -816,9 +831,14 @@ function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
   if (!message) return "";
   const absorbingProjection = message.providerAccepted === true
     || ["completed", "failed", "cancelled"].includes(message.projectionState);
-  Object.assign(message, patch.projectionState && absorbingProjection
+  // A pre-admission refusal has no provider turn. A later exact acceptance
+  // can replace that card without weakening terminal absorption for real turns.
+  const replacesRefusal = message.intakeRejected === true && patch.projectionAuthority === "canonical"
+    && patch.providerAccepted === true && Boolean(patch.turnId);
+  Object.assign(message, patch.projectionState && absorbingProjection && !replacesRefusal
     ? window.AgentHubMessageProjection.reduceProjectionEntity(message, { ...message, ...patch })
     : patch);
+  if (replacesRefusal) message.intakeRejected = false;
   retireAcceptedOutgoingQueue(message);
   if (patch.projectionAuthority === "canonical" || ["accepted", "rejected"].includes(patch.deliveryState)) {
     queueMicrotask(() => window.AgentHubPruneComposerFiles?.());
@@ -925,7 +945,10 @@ function reconciledMessages(taskIdValue) {
     };
   });
   for (const message of outgoing) {
-    if (!matchedIds.has(message.clientUserMessageId)) result.push(message);
+    if (matchedIds.has(message.clientUserMessageId)) continue;
+    const storageKey = rejectedCardStorageKey(message);
+    if (!storageKey) result.push(message);
+    else if (!rejectedCardDismissed(storageKey)) result.push({ ...message, dismissRejected: true });
   }
   const confirmedMatchedIds = confirmedOutgoingMessageIds(durableMessages, outgoing);
   for (const clientUserMessageId of confirmedMatchedIds) {
@@ -1191,6 +1214,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
     const local = outgoingByTask.get(localTaskId)?.get(clientUserMessageId);
     if (local && (localTaskId !== stableTaskId || local.provider !== provider
       || (local.streamId && local.streamId !== streamId))) continue;
+    if (receipt.intakeRejected === true && local?.providerAccepted === true) continue;
     const projection = queueHistoryReceiptProjection(receipt);
     if (!projection.ownsDeferredQueue) {
       if (projection.providerAccepted && String(receipt.turnId ?? "").trim()
@@ -1266,6 +1290,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       projectionState: projection.projectionState,
       providerAccepted: projection.providerAccepted,
       clientProjectionIntent: projection.clientProjectionIntent,
+      intakeRejected: receipt.intakeRejected === true,
       origin: receiptOrigin ?? null,
       kind: receiptOrigin ? "interstream" : null,
       author: (receiptOrigin && String(receipt.author ?? "").trim()) || "Вы",
@@ -4787,6 +4812,7 @@ function sendUserMessage(request, frozenParams = null) {
           ...deliveryPatch("rejected"),
           projectionState: "failed",
           providerAccepted: false,
+          intakeRejected: !submittedParams,
         });
         optimisticDeferredClientUserMessageIds.delete(request.requestId);
         deferredClientUserMessageIds.delete(request.requestId);
@@ -4814,6 +4840,21 @@ agentHub.on("message:send", (request) => {
   if (request.draftStream) beginNavigation();
   return sendUserMessage(request);
 });
+agentHub.on("message:dismiss-rejected", ({ provider, threadId, streamId, clientUserMessageId }) => {
+  const id = taskId(provider, threadId, streamId);
+  const message = outgoingByTask.get(id)?.get(clientUserMessageId);
+  const storageKey = rejectedCardStorageKey(message);
+  if (!storageKey || message.provider !== provider || message.threadId !== threadId || message.streamId !== streamId
+    || deferredClientUserMessageIds.has(clientUserMessageId) || optimisticDeferredClientUserMessageIds.has(clientUserMessageId)) return;
+  try {
+    localStorage.setItem(storageKey, "1");
+  } catch {
+    agentHub.toast("Не удалось сохранить скрытие сообщения");
+    return;
+  }
+  renderTaskMessages(id, { preserveScroll: true });
+});
+
 agentHub.on("message:retry-unconfirmed", ({ taskId: requestTaskId, clientUserMessageId }) => {
   const message = outgoingMessages(requestTaskId).get(clientUserMessageId);
   const retained = message?.retryRequest;
