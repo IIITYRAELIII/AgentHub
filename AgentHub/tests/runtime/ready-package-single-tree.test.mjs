@@ -52,43 +52,68 @@ test("ready package publishes one physical tree, reuses it on retry and rolls ba
   const runtimeRoot = path.join(fixture, "runtime");
   const data = path.join(runtimeRoot, "data");
   await mkdir(data, { recursive: true });
-  const sqlite = path.join(data, "fixture.sqlite");
-  const writable = new DatabaseSync(sqlite);
-  writable.exec("CREATE TABLE entries(value TEXT); INSERT INTO entries VALUES('preserved')");
-  writable.close();
+  const databases = new Map();
+  for (const name of ["journal.sqlite", "runtime.sqlite"]) {
+    const file = path.join(data, name);
+    const writable = new DatabaseSync(file);
+    try {
+      writable.exec("CREATE TABLE entries(value TEXT)");
+      writable.prepare("INSERT INTO entries VALUES(?)").run(name);
+    } finally { writable.close(); }
+    databases.set(name, { identity: await identity(file), bytes: await readFile(file) });
+  }
   const config = path.join(runtimeRoot, "config.json");
   await writeFile(config, '{"usageSyncServerUrl":"","testMarker":"common"}');
   const originalConfig = await readFile(config);
-  const originalSqlite = await identity(sqlite);
+  const expectedDatabases = [...databases.keys()].map(name => path.join(data, name));
+  const assertSharedData = async () => {
+    const entries = await readdir(fixture, { recursive: true, withFileTypes: true });
+    const copies = entries.filter(entry => databases.has(entry.name))
+      .map(entry => path.join(entry.parentPath, entry.name)).sort();
+    assert.deepEqual(copies, expectedDatabases, "each SQLite has one physical location in the owned fixture");
+    for (const [name, original] of databases) {
+      const file = path.join(data, name);
+      assert.deepEqual(await identity(file), original.identity);
+      assert.deepEqual(await readFile(file), original.bytes);
+    }
+    assert.deepEqual(await readFile(config), originalConfig);
+  };
   const pointer = () => readFile(path.join(runtimeRoot, "current.json")).then(JSON.parse);
-  const install = ({ packageRoot }, options) => installReadyPackage({ packageRoot, runtimeRoot, command: "install" }, options);
+  const install = ({ packageRoot }, afterCheck) => installReadyPackage({ packageRoot, runtimeRoot, command: "install" }, {
+    assertCurrent: async () => {
+      await assertSharedData();
+      await afterCheck?.();
+    },
+  });
   const body = ({ releaseId }) => path.join(runtimeRoot, "releases", releaseId);
   const first = await selectedPackage(fixture, 2001);
   await install(first);
   assert.deepEqual(await identity(body(first)), first.original);
   await assert.rejects(lstat(first.runtime), { code: "ENOENT" });
+  await assertSharedData();
 
   const second = await selectedPackage(fixture, 2002);
   let checks = 0;
-  await assert.rejects(install(second, { assertCurrent: async () => {
+  await assert.rejects(install(second, () => {
     if (++checks === 2) throw new Error("fixture interruption after move");
-  } }), /fixture interruption/u);
+  }), /fixture interruption/u);
   assert.equal((await pointer()).current, first.releaseId);
   assert.deepEqual(await identity(body(second)), second.original);
   await assert.rejects(lstat(second.runtime), { code: "ENOENT" });
+  await assertSharedData();
   await install(second);
+  await assertSharedData();
   await install(second);
+  await assertSharedData();
   assert.equal((await pointer()).current, second.releaseId);
   assert.deepEqual(await identity(body(second)), second.original);
 
-  await installReadyPackage({ packageRoot: second.packageRoot, runtimeRoot, command: "rollback" });
+  await installReadyPackage({ packageRoot: second.packageRoot, runtimeRoot, command: "rollback" }, {
+    assertCurrent: assertSharedData,
+  });
   assert.equal((await pointer()).current, first.releaseId);
   assert.deepEqual(await identity(body(first)), first.original);
-  assert.deepEqual(await identity(sqlite), originalSqlite);
-  const readback = new DatabaseSync(sqlite, { readOnly: true });
-  try { assert.equal(readback.prepare("SELECT value FROM entries").get().value, "preserved"); }
-  finally { readback.close(); }
-  assert.deepEqual(await readFile(config), originalConfig);
+  await assertSharedData();
   assert.deepEqual((await readdir(path.join(runtimeRoot, "releases"))).sort(), [first.releaseId, second.releaseId]);
   for (const attempt of [first, second]) assert.deepEqual(await readdir(attempt.packageRoot), ["package-manifest.json"]);
 });
