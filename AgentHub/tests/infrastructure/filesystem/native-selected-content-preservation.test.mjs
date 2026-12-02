@@ -7,7 +7,7 @@ import { taskGitIdentityHash } from "../../../src/domain/task-git-reference.mjs"
 import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
-import { assertNativeMergedResults, assertNativePreparedComposition, mergeSelectedResults, nativeIntegrationRecordFile, NATIVE_RELEASE_POLICY, readRepeatedNativeTest }
+import { assertNativeMergedResults, assertNativePreparedComposition, mergeSelectedResults, nativeIntegrationRecordFile, NATIVE_RELEASE_POLICY, readRepeatedNativeTest, verifyMergeStep }
   from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 
 const gitAt = (cwd, args, options = {}) => runTaskGitCommand(args, { ...options, cwd });
@@ -228,6 +228,52 @@ test("a repeated published Test retains its full own delta when the common paren
   const unbound = { ...identity, nativeHistoryAuthority: { baseline: null, adoptions: [] } };
   await assert.rejects(f.compose(dev, tasks, { identity: unbound }, "missing-publication"),
     error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("inherited.txt"));
+});
+
+test("native replay uses the verified Claim after an older publication", async t => {
+  const f = await fixture(t);
+  const git = (args, options) => gitAt(f.sourceRoot, args, options);
+  const published = f.base;
+  const inherited = path.join(f.sourceRoot, "retired-inherited.txt");
+  const own = path.join(f.sourceRoot, "earlier-own.txt");
+  await writeFile(inherited, "from main after publication\n");
+  const claim = await commit(f.sourceRoot, "verified main after publication");
+  await writeFile(own, "first own result\n");
+  const first = await commit(f.sourceRoot, "first own result shared by dev");
+  await rm(inherited);
+  const before = await commit(f.sourceRoot, "dev retires inherited file");
+  const result = await f.create("new Task correction", "new selected\n", first);
+  const task = { taskId: "selected", baseCommit: claim, resultCommit: result };
+  const publication = { generation: "sealed-publication", repositoryRoot: f.sourceRoot,
+    recordHash: taskGitIdentityHash({ root: f.sourceRoot, revision: published }), commit: published,
+    tree: await git(["rev-parse", published + "^{tree}"]) };
+  const identity = { policy: "native-dev-merge-v1", taskId: task.taskId, resultCommit: result,
+    before, mainCommit: claim, nativeHistoryAuthority: { baseline: null, adoptions: [], publishedMetadata: publication } };
+  assert.equal(await git(["merge-base", "--all", before, result]), first);
+  const value = await f.compose(before, [task], { identity }, "older-publication");
+  assert.equal(await gitAt(value.root, ["show", "HEAD:earlier-own.txt"]), "first own result");
+  assert.equal(await gitAt(value.root, ["show", "HEAD:selection.txt"]), "new selected");
+  await assert.rejects(gitAt(value.root, ["cat-file", "-e", "HEAD:retired-inherited.txt"]));
+
+  const input = { git: (args, options) => gitAt(value.root, args, options), baseCommit: before,
+    tasks: [task], merges: value.merges, head: value.head, tree: value.tree, identity };
+  await assert.rejects(assertNativeMergedResults({ ...input, identity: { ...identity, mainCommit: published } }),
+    { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+
+  const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid"];
+  const foreign = await input.git([...author, "commit-tree", publication.tree, "-p", published, "-m", "Foreign Claim"]);
+  const unrelated = await input.git([...author,
+    "commit-tree", publication.tree, "-m", "Unrelated Claim history"]);
+  for (const baseCommit of [foreign, unrelated]) {
+    await assert.rejects(assertNativeMergedResults({ ...input, tasks: [{ ...task, baseCommit }],
+      identity: { ...identity, mainCommit: baseCommit } }), { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  }
+
+  await git(["checkout", "--detach", before]);
+  await rm(own);
+  const lost = await commit(f.sourceRoot, "dev loses the earlier own change");
+  await assert.rejects(f.compose(lost, [task], { identity: { ...identity, before: lost } }, "lost-earlier-own"),
+    error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("earlier-own.txt"));
 });
 
 test("native replay uses the sealed agreed main without resurrecting its deleted file", async t => {
@@ -723,6 +769,62 @@ for (const loss of ["delete", "restore-parent", "replace-novel", "shared-delete"
   await commit(repository, "incorrect clean-context loss beside a real conflict resolution");
   for (let attempt = 0; attempt < 2; attempt++) await assert.rejects(f.compose(base, tasks),
     error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+});
+
+test("accepted conflict context proves only the duplicate removal at its retained location", async t => {
+  const f = await fixture(t);
+  const git = (args, options) => gitAt(f.sourceRoot, args, options);
+  const gap = Array.from({ length: 12 }, (_, i) => "stable context " + i + "\n").join("");
+  const duplicate = "bindTrace();\n";
+  const body = ({ first = "", second = "", unique = "old line\n", conflict = "base conflict" } = {}) =>
+    "begin setup\n" + first + "bind storage\nbind events\n" + second + "end setup\n"
+    + unique + gap + conflict + "\n";
+  const base = await f.create("common content", body());
+  const oldLeft = await f.create("previous left", body({ second: duplicate, conflict: "left conflict" }), base);
+  const before = await f.create("rebuild left", body({ second: duplicate, unique: "unique accepted line\n", conflict: "left conflict" }), oldLeft);
+  const result = await f.create("selected right", body({ first: duplicate, conflict: "right conflict" }), base);
+  const targetMerge = async (label, left, text) => {
+    const snapshot = await f.create(label, text, base);
+    const tree = await git(["rev-parse", snapshot + "^{tree}"]);
+    const commit = await git(["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
+      "commit-tree", tree, "-p", left, "-p", result, "-m", label]);
+    return { commit, tree };
+  };
+  const acceptedText = { first: duplicate, conflict: "combined conflict" };
+  const historical = await targetMerge("previous accepted resolution", oldLeft, body(acceptedText));
+  const currentText = { ...acceptedText, unique: "unique accepted line\n" };
+  const valid = await targetMerge("resolved with one copy", before, body(currentText));
+  const wrongPosition = await targetMerge("resolved with the other copy", before,
+    body({ ...currentText, first: "", second: duplicate }));
+  const missingUnique = await targetMerge("resolved without the unique line", before, body({ ...currentText, unique: "" }));
+  const taskId = "selected";
+  const proof = { taskId, resultCommit: result, manifestHash: "a".repeat(64), ...historical, parents: [oldLeft, result] };
+  const readAcceptedResolution = async query => {
+    assert.deepEqual(query, { taskId, resultCommit: result });
+    return proof;
+  };
+  const acceptedResolutionGit = async (args, options) => {
+    assert.ok(args[0] === "show" && args.at(-1) === proof.commit
+      || args[0] === "--literal-pathspecs" && args.includes(proof.tree)
+      || args[0] === "cat-file" && args[1] === "blob");
+    return git(args, options);
+  };
+  const verify = (target, options) => verifyMergeStep(git, before, result, target.commit,
+    { baseCommit: base, ownedResolution: true, taskId, ...options });
+  const withReader = { readAcceptedResolution, acceptedResolutionGit };
+  await assert.rejects(verify(valid), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+  const selected = await verify(valid, withReader);
+  assert.deepEqual(selected.binding.acceptedResolution, proof);
+  const storedBinding = selected.binding;
+  assert.deepEqual(await verify(valid, { ...withReader, ownedResolution: false, storedBinding }), selected);
+  await assert.rejects(verify(valid, { ownedResolution: false, storedBinding }), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+  await assert.rejects(verify(valid, { ownedResolution: false, storedBinding,
+    readAcceptedResolution: async () => ({ ...proof, manifestHash: "b".repeat(64) }) }),
+  { code: "RELEASE_NATIVE_CHECKOUT_CHANGED" });
+  for (const target of [wrongPosition, missingUnique]) {
+    await assert.rejects(verify(target, withReader),
+      error => error.code === "RELEASE_SELECTED_CONTENT_MISSING" && error.missingPaths.includes("selection.txt"));
+  }
 });
 
 test("an ordinary owned resolution may add a compatibility helper without a path approval", async t => {

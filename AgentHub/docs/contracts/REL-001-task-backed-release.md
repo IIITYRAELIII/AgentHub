@@ -543,6 +543,20 @@ selected result is checked. Normal issued resolution continuation stays within
 the original native owner namespace and finite lock ownership; unresolved
 checkouts remain available for their supported continuation.
 
+When a sealed older publication precedes the Task Claim, native Test replays
+from the Claim if it matches the main commit of the original Integrate and
+belongs to the unique common history of the exact source and dev parents.
+The common base can prove that ancestry without replacing the Claim as the
+start of the full selected delta.
+
+When a rebuild replays a previously accepted Task result, the Git owner can
+read its exact prior resolution through the confirmed checkpoint and manifest
+chain. This proves an omission only for complete, identical lines independently
+added by both current Git conflict stages. The retained copy must match the
+accepted location between the same unique anchors, and all other automatic
+clean content must remain byte-exact. The binding is verified on reopen
+against the same Task, result, manifest digest, historical parents and tree.
+
 The existing independently verified automatic absence, contained publication
 replay, ordered later automatic/resolution proof and exact literal duplicate
 insertion guards remain unchanged. They do not grant whole-path, ancestry,
