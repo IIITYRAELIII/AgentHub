@@ -52,14 +52,19 @@ test("ready package publishes one physical tree, reuses it on retry and rolls ba
   const runtimeRoot = path.join(fixture, "runtime");
   const data = path.join(runtimeRoot, "data");
   await mkdir(data, { recursive: true });
-  const sqlite = path.join(data, "fixture.sqlite");
-  const writable = new DatabaseSync(sqlite);
-  writable.exec("CREATE TABLE entries(value TEXT); INSERT INTO entries VALUES('preserved')");
-  writable.close();
+  const databases = new Map();
+  for (const name of ["journal.sqlite", "runtime.sqlite"]) {
+    const file = path.join(data, name);
+    const writable = new DatabaseSync(file);
+    try {
+      writable.exec("CREATE TABLE entries(value TEXT)");
+      writable.prepare("INSERT INTO entries VALUES(?)").run(name);
+    } finally { writable.close(); }
+    databases.set(name, { identity: await identity(file), bytes: await readFile(file) });
+  }
   const config = path.join(runtimeRoot, "config.json");
   await writeFile(config, '{"usageSyncServerUrl":"","testMarker":"common"}');
   const originalConfig = await readFile(config);
-  const originalSqlite = await identity(sqlite);
   const pointer = () => readFile(path.join(runtimeRoot, "current.json")).then(JSON.parse);
   const install = ({ packageRoot }, options) => installReadyPackage({ packageRoot, runtimeRoot, command: "install" }, options);
   const body = ({ releaseId }) => path.join(runtimeRoot, "releases", releaseId);
@@ -84,10 +89,12 @@ test("ready package publishes one physical tree, reuses it on retry and rolls ba
   await installReadyPackage({ packageRoot: second.packageRoot, runtimeRoot, command: "rollback" });
   assert.equal((await pointer()).current, first.releaseId);
   assert.deepEqual(await identity(body(first)), first.original);
-  assert.deepEqual(await identity(sqlite), originalSqlite);
-  const readback = new DatabaseSync(sqlite, { readOnly: true });
-  try { assert.equal(readback.prepare("SELECT value FROM entries").get().value, "preserved"); }
-  finally { readback.close(); }
+  assert.deepEqual((await readdir(data)).sort(), [...databases.keys()]);
+  for (const [name, original] of databases) {
+    const file = path.join(data, name);
+    assert.deepEqual(await identity(file), original.identity);
+    assert.deepEqual(await readFile(file), original.bytes);
+  }
   assert.deepEqual(await readFile(config), originalConfig);
   assert.deepEqual((await readdir(path.join(runtimeRoot, "releases"))).sort(), [first.releaseId, second.releaseId]);
   for (const attempt of [first, second]) assert.deepEqual(await readdir(attempt.packageRoot), ["package-manifest.json"]);

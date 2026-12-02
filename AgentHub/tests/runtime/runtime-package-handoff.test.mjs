@@ -455,7 +455,7 @@ test("backup disposition retains the physical installation lease through final s
   assert.equal((await readInterprocessLockStatus(path.join(f.root, ".runtime-installation"))).status, "available");
 });
 
-test("package continuation backs up original UNKNOWN receipts before its exact install and launch ports", async (t) => {
+test("legacy package continuation preserves its one backup of original UNKNOWN receipts on repeat", async (t) => {
   const f = await fixture(t), events = [];
   const originalConfig = await readFile(path.join(f.root, "config.json"));
   const db = new DatabaseSync(path.join(f.dataDir, "journal.sqlite"));
@@ -483,7 +483,21 @@ test("package continuation backs up original UNKNOWN receipts before its exact i
   });
   assert.equal(result.status, "replaced");
   assert.deepEqual(events.filter((event) => event !== "retired"), ["backup", "install", "installed", "launch", "ready"]);
-  assert.equal(f.store.getReadonly(f.binding.operationId).outcome, "succeeded");
+  const original = f.store.getReadonly(f.binding.operationId);
+  assert.equal(original.outcome, "succeeded");
+  const snapshot = original.metadata.packageBackup;
+  const saved = path.join(snapshot.directory, "data", "journal.sqlite");
+  const backupIdentity = await fs.stat(saved, { bigint: true });
+  const backupBytes = await readFile(saved);
+  const repeat = await continuePackageRestart({ store: f.store, operationId: f.binding.operationId,
+    assertRetired: () => assert.fail("repeat cannot retire the original again"),
+    backup: () => assert.fail("repeat must retain the original backup"),
+    install: () => assert.fail("repeat cannot install again"),
+  });
+  assert.equal(repeat.status, "reconciliation-required");
+  assert.deepEqual(f.store.getReadonly(f.binding.operationId), original);
+  assert.equal((await fs.stat(saved, { bigint: true })).ino, backupIdentity.ino);
+  assert.deepEqual(await readFile(saved), backupBytes);
   assert.deepEqual(await readFile(path.join(f.root, "config.json")), originalConfig);
 });
 
