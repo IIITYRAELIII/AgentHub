@@ -91,6 +91,10 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if ((["beforeUnread", "afterUnread"].includes(key) || READ_FLAGS.has(key))
           && typeof value === "boolean") metadata[key] = value;
       }
+      if (action === "queue-edit-draft-paint" || action === "queue-edit-retired-paint") {
+        if (key === "targetClientUserMessageId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
+        if (key === "retained" && typeof value === "boolean") metadata[key] = value;
+      }
     }
     return {
       commandId: event.commandId, stage: event.stage, outcome: event.outcome,

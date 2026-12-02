@@ -12663,7 +12663,8 @@ async function handleAction(action, trigger, event) {
       const entry = (state.queue.get(taskId) ?? []).find((item) => item.id === trigger.dataset.queueId);
       if (!entry) break;
       const guard = queueComposerTransfer.begin(taskId);
-      if (guard) emitQueueAction("queue:edit", { taskId, id: entry.id, guard }, event);
+      if (guard) emitQueueAction("queue:edit", { taskId, id: entry.id,
+        clientUserMessageId: entry.clientUserMessageId, guard }, event);
       break;
     }
     case "queue-move":

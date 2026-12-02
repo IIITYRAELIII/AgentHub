@@ -24,6 +24,7 @@ function validIdentity(value) {
 
 export class DeferredComposerTransferRegistry {
   #values = new Map();
+  #unconfirmed = new Set();
   #claims = new Map();
   #cleanup;
   #persist;
@@ -60,8 +61,11 @@ export class DeferredComposerTransferRegistry {
     const expired = [];
     const unfinishedCleanup = [];
     this.#values.clear();
+    this.#unconfirmed.clear();
     this.#claims.clear();
     for (const value of Array.isArray(values) ? values : []) {
+      // The queue or provider still owns this original. This grant owns no cleanup.
+      if (value?.blocked === true) continue;
       const token = String(value?.token ?? "").trim();
       const id = String(value?.id ?? "").trim();
       const identity = normalizedIdentity(value?.identity);
@@ -114,7 +118,7 @@ export class DeferredComposerTransferRegistry {
     await this.#ready;
   }
 
-  async remember(item, token) {
+  async remember(item, token, removeFromQueue) {
     await this.#ready;
     const id = String(item?.id ?? "").trim();
     const normalizedToken = String(token ?? "").trim();
@@ -140,6 +144,15 @@ export class DeferredComposerTransferRegistry {
       cleanupCompleted: false,
       expiresAt: new Date(this.#now() + this.#ttlMs).toISOString(),
     });
+    if (removeFromQueue) {
+      this.#unconfirmed.add(normalizedToken);
+      removeFromQueue();
+    }
+  }
+
+  confirm(value) {
+    const stored = this.#values.get(value?.token);
+    if (stored && stored.id === value.id) this.#unconfirmed.delete(stored.token);
   }
 
   forget(value) {
@@ -148,6 +161,7 @@ export class DeferredComposerTransferRegistry {
     const stored = token ? this.#values.get(token) : null;
     if (!stored || stored.id !== id) return false;
     this.#values.delete(token);
+    this.#unconfirmed.delete(token);
     return true;
   }
 
@@ -158,6 +172,7 @@ export class DeferredComposerTransferRegistry {
         if (!stored.cleanupCompleted) await this.#cleanup(stored.item);
         stored.cleanupCompleted = true;
         this.#values.delete(token);
+        this.#unconfirmed.delete(token);
         await this.#persist().catch(() => {});
       } catch {
         // A failed cleanup keeps the expired record as a durable obligation.
@@ -172,6 +187,7 @@ export class DeferredComposerTransferRegistry {
     const clientId = String(clientUserMessageId ?? "").trim();
     if (stored && Date.parse(stored.expiresAt) <= this.#now()) this.#retireExpired(token, stored);
     if (!stored || stored.id !== id || Date.parse(stored.expiresAt) <= this.#now()
+      || this.#unconfirmed.has(token)
       || !sameIdentity(stored.identity, target)
       || (stored.claimedBy && stored.claimedBy !== clientId)) return null;
     return {
@@ -249,12 +265,14 @@ export class DeferredComposerTransferRegistry {
     return true;
   }
 
-  has(value) {
+  itemForCommit(value) {
     const token = String(value?.token ?? "").trim();
     const id = String(value?.id ?? "").trim();
     const stored = token ? this.#values.get(token) : null;
     if (stored && Date.parse(stored.expiresAt) <= this.#now()) this.#retireExpired(token, stored);
-    return Boolean(stored && stored.id === id && Date.parse(stored.expiresAt) > this.#now());
+    if (!stored || stored.id !== id || Date.parse(stored.expiresAt) <= this.#now()
+      || (value?.clientUserMessageId && stored.item.clientUserMessageId !== value.clientUserMessageId)) return null;
+    return structuredClone(stored.item);
   }
 
   snapshot() {

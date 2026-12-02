@@ -1193,6 +1193,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
     if (local && (localTaskId !== stableTaskId || local.provider !== provider
       || (local.streamId && local.streamId !== streamId))) continue;
     const projection = queueHistoryReceiptProjection(receipt);
+    if (projection.ownsDeferredQueue && acknowledgedQueueRemovals.has(String(receipt.id ?? ""))) continue;
     if (!projection.ownsDeferredQueue) {
       if (projection.providerAccepted && String(receipt.turnId ?? "").trim()
         && (optimisticDeferredClientUserMessageIds.has(clientUserMessageId)
@@ -5752,14 +5753,53 @@ async function composerAttachmentFromQueue(attachment, clientTraceId) {
 }
 
 const queueComposerReturn = window.AgentHubQueueComposerReturn.create({
-  prepare: (id, clientTraceId) => control("deferred-input", { id, action: "composer-prepare", clientTraceId }),
-  commit: (id, token, clientTraceId) => control("deferred-input", { id, action: "composer-commit", token, clientTraceId }),
-  release: (id, token, clientTraceId) => control("deferred-input", { id, action: "composer-release", token, clientTraceId }),
+  prepare: (id, clientTraceId, clientUserMessageId) =>
+    control("deferred-input", { id, action: "composer-prepare", clientTraceId, clientUserMessageId }),
+  commit: (id, token, clientTraceId, clientUserMessageId) =>
+    control("deferred-input", { id, action: "composer-commit", token, clientTraceId, clientUserMessageId }),
+  release: (id, token, clientTraceId, clientUserMessageId) =>
+    control("deferred-input", { id, action: "composer-release", token, clientTraceId, clientUserMessageId }),
   readSnapshot: (clientTraceId) => control("snapshot", { clientTraceId }),
-  itemPresent: (snapshot, id) => (snapshot.deferredInputs ?? []).some((item) => item.id === id),
+  readOutcome: (snapshot, id, clientUserMessageId) => {
+    if (snapshotResponseIsStale(snapshot)) return null;
+    const current = materializeSnapshot(lastSnapshot, snapshot);
+    const receipt = (current?.messageReceipts ?? []).find(value => value.id === id
+      && (!clientUserMessageId || value.clientUserMessageId === clientUserMessageId));
+    const projection = queueHistoryReceiptProjection(receipt);
+    if (projection.providerAccepted) return "sent";
+    if (receipt?.cancelled === true) return "cancelled";
+    if (projection.ownsDeferredQueue || (current?.deferredInputs ?? []).some(item => item.id === id
+      && (!clientUserMessageId || item.clientUserMessageId === clientUserMessageId))) return "queued";
+    return null;
+  },
   bindingTaskId: (binding) => taskId(binding?.provider, binding?.threadId, binding?.streamId),
   materializeAttachment: composerAttachmentFromQueue,
   applyDraft: (...args) => agentHub.applyQueueComposerTransfer(...args),
+  draftApplied: ({ taskId, clientTraceId, clientUserMessageId }) => {
+    commandTrace.afterPaint("ui-render", "queue-edit-draft-paint", commandTrace.now(), clientTraceId,
+      { targetClientUserMessageId: clientUserMessageId }, null,
+      () => selectedTaskId === taskId && document.documentElement.dataset.view === "chat");
+  },
+  committed: ({ id, taskId, clientTraceId, clientUserMessageId }) => {
+    const started = commandTrace.now();
+    acknowledgedQueueRemovals.add(id);
+    if (clientUserMessageId) {
+      const messages = outgoingByTask.get(taskId);
+      if (messages?.get(clientUserMessageId)?.providerAccepted !== true) {
+        messages?.delete(clientUserMessageId);
+        optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
+        deferredClientUserMessageIds.delete(clientUserMessageId);
+      }
+    }
+    renderTaskQueue(taskId);
+    if (clientUserMessageId) renderTaskMessages(taskId, { preserveScroll: true });
+    commandTrace.afterPaint("ui-render", "queue-edit-retired-paint", started, clientTraceId,
+      { targetClientUserMessageId: clientUserMessageId }, () => {
+        const retained = [...document.querySelectorAll(".queue-item[data-queue-id]")]
+          .some(row => row.dataset.queueId === id || row.dataset.queueId === `local:${clientUserMessageId}`);
+        return { outcome: retained ? "failed" : "succeeded", metadata: { retained } };
+      }, () => selectedTaskId === taskId && document.documentElement.dataset.view === "chat");
+  },
   rollbackDraft: (...args) => agentHub.rollbackQueueComposerTransfer(...args),
   applySnapshot,
   notify: (message) => agentHub.toast(message),

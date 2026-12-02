@@ -4,6 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { launchBrowser, openFixture, snapshot, bridgeCalls, submit, applyFixtureSnapshot } from "./composer-production.fixture.mjs";
+import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
 
 const webAppRoot = process.env.AGENT_HUB_EDIT_TEST_WEB_APP_ROOT
   ? pathToFileURL(`${process.env.AGENT_HUB_EDIT_TEST_WEB_APP_ROOT.replace(/[\\/]+$/u, "")}/`)
@@ -84,6 +85,7 @@ for (const surface of ["web", "vscode"]) {
       await page.locator("[data-action='queue-edit'][data-queue-id='edit-item']").click();
       await page.locator("[data-action='queue-edit'][data-queue-id='edit-item']").waitFor({ state: "detached" });
       const clicks = await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const trace = window.AgentHubCommandTrace;
         for (let count = 0; count < 16 && trace.diagnostics().pending; count++) await trace.flush();
         return window.__queueTrustedClicks;
@@ -101,6 +103,16 @@ for (const surface of ["web", "vscode"]) {
         ["composer-commit", "edit-item", editId],
       ]);
       assert.equal(calls[0].params.clientUserMessageId, "message-cancel-item");
+      assert.equal(calls[1].params.clientUserMessageId, "message-edit-item");
+      assert.equal(calls[2].params.clientUserMessageId, "message-edit-item");
+      for (const action of ["queue-edit-draft-paint", "queue-edit-retired-paint"]) {
+        const event = events.find(span => span.commandId === editId && span.stage === "ui-render"
+          && span.outcome === "succeeded" && span.metadata.action === action
+          && span.metadata.targetClientUserMessageId === "message-edit-item");
+        assert.ok(event, action);
+        const [span] = clientPerformanceTraceSpans({ events: [event] });
+        assert.equal(span.metadata.targetClientUserMessageId, "message-edit-item");
+      }
       if (surface === "web") {
         assert.equal(new Set(http.map(({ wireId }) => wireId)).size, 3);
         assert.ok(http.every(({ wireId, echo }) => wireId && wireId === echo));
@@ -113,7 +125,9 @@ for (const surface of ["web", "vscode"]) {
   });
 }
 
-async function openEditFixture(page) {
+async function openEditFixture(page, draft = {
+  text: "Original queued text", attachments: [], taskReferences: [], annotations: [],
+}) {
   const initial = snapshot([oldReceipt]);
   initial.deferredInputs = [{
     id: originalItem, clientUserMessageId: originalId,
@@ -136,7 +150,7 @@ async function openEditFixture(page) {
     };`;
   const errors = await openFixture(page, { fixtureSnapshot: initial, webAppRoot,
     assetOverrides: { "hub-client.js": captureHandlers + source.slice(0, boundary) + hooks + source.slice(boundary) } });
-  await page.evaluate(({ originalId, originalItem }) => {
+  await page.evaluate(({ originalId, originalItem, draft }) => {
     const prior = window.__fixtureBridge.postMessage.bind(window.__fixtureBridge);
     const fixture = window.__agentHubFixture;
     const respond = (message, result, error = "") => window.dispatchEvent(new MessageEvent("message", {
@@ -151,7 +165,7 @@ async function openEditFixture(page) {
         if (params.id !== originalItem) return respond(message, {}, "Saved message already processed");
         if (params.action === "composer-prepare") return respond(message, {
           token: "transfer-token", binding: { provider: "codex", threadId: "thread-a", streamId: "stream-a" },
-          draft: { text: "Original queued text", attachments: [], taskReferences: [], annotations: [] },
+          draft,
         });
         if (params.action === "composer-commit" || params.action === "cancel") {
           if (params.action === "cancel" && !fixture.snapshot.deferredInputs.some((item) => item.id === params.id)) {
@@ -165,7 +179,7 @@ async function openEditFixture(page) {
           localStorage.setItem("fixture:snapshot", JSON.stringify(fixture.snapshot));
           return respond(message, params.action === "cancel"
             ? { accepted: true, id: originalItem, clientUserMessageId: originalId, cancelled: true }
-            : { accepted: true, id: originalItem, committed: true });
+            : { accepted: true, id: originalItem, clientUserMessageId: originalId, committed: true });
         }
         return respond(message, {});
       }
@@ -190,7 +204,7 @@ async function openEditFixture(page) {
     window.__editQueue.rememberOutgoing("stream-a", local);
     window.__editQueue.optimisticDeferredClientUserMessageIds.add(originalId);
     window.__editQueue.renderTaskQueue("stream-a");
-  }, { originalId, originalItem });
+  }, { originalId, originalItem, draft });
   return errors;
 }
 
@@ -251,6 +265,102 @@ test("edit and accepted resend keep the cancelled original retired on cached rec
     assert.equal(await page.locator("[data-queue-id]").count(), 0);
     assert.equal(await page.locator("[data-composer-input]").inputValue(), "Independent unsent draft");
     assert.equal((await bridgeCalls(page, "send-message")).length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("edit retires the exact queue card on commit ACK while snapshot delivery is held", { timeout: 30_000 }, async (t) => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const errors = await openEditFixture(page, {
+      text: "Original queued text",
+      attachments: [{ name: "exact-fixture.txt", type: "text/plain", dataUrl: "data:text/plain;base64,ZXhhY3Q=" }],
+      taskReferences: [],
+      annotations: [{ quote: "First selected fragment", annotation: "First note" },
+        { quote: "Second selected fragment", annotation: "Second note" }],
+    });
+    await page.evaluate(({ originalId, originalItem }) => {
+      const bridge = window.__fixtureBridge;
+      const post = bridge.postMessage.bind(bridge);
+      const timing = window.__queueEditTiming = {};
+      let held = null;
+      window.__releaseEditSnapshot = () => post(held);
+      bridge.postMessage = (message) => {
+        if (message.action === "snapshot" && timing.commitAck !== undefined && !held) {
+          held = message;
+          timing.snapshotHeld = performance.now();
+          return;
+        }
+        post(message);
+      };
+      document.addEventListener("click", (event) => {
+        if (event.target.closest("[data-action='queue-edit']")) timing.click = performance.now();
+      }, { capture: true });
+      window.addEventListener("message", (event) => {
+        if (event.data?.result?.committed === true) timing.commitAck = performance.now();
+        if (held?.id === event.data?.id) timing.snapshotDelivered = performance.now();
+      });
+      window.__staleEditSnapshot = structuredClone(window.__agentHubFixture.snapshot);
+      function observeFrame() {
+        if (timing.click !== undefined) {
+          if (document.querySelector("[data-composer-input]")?.value === "Original queued text") {
+            timing.draft ??= performance.now();
+          }
+          if (!document.querySelector(`[data-queue-id='${originalItem}'], [data-queue-id='local:${originalId}']`)) {
+            timing.queueGone ??= performance.now();
+          }
+        }
+        requestAnimationFrame(observeFrame);
+      }
+      requestAnimationFrame(observeFrame);
+    }, { originalId, originalItem });
+
+    await page.locator(`[data-queue-id='${originalItem}'] [data-action='queue-edit']`).click();
+    await page.waitForFunction(() => window.__queueEditTiming.snapshotHeld !== undefined);
+    const commit = (await bridgeCalls(page, "deferred-input")).find((call) => call.params.action === "composer-commit");
+    // Let Edge render frames while the server readback is still withheld.
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 750)));
+    const held = await page.evaluate(() => window.__queueEditTiming);
+    t.diagnostic(JSON.stringify({ clickToDraftMs: held.draft - held.click,
+      clickToCommitAckMs: held.commitAck - held.click,
+      clickToQueueGoneMs: held.queueGone === undefined ? null : held.queueGone - held.click,
+      staleBeforeReadback: held.queueGone === undefined }));
+    assert.ok(held.draft !== undefined, "the draft is already visible");
+    assert.equal(held.snapshotDelivered, undefined);
+    assert.equal(await page.locator("[data-attachment-index]").count(), 1);
+    const annotations = await page.locator(".annotation-quote").allTextContents();
+    assert.match(annotations[0], /First selected fragment/u);
+    assert.match(annotations[1], /Second selected fragment/u);
+    if (held.queueGone === undefined) {
+      // Measure the prior behavior through its actual render before reporting RED.
+      await page.evaluate(() => window.__releaseEditSnapshot());
+      await page.waitForFunction(() => window.__queueEditTiming.queueGone !== undefined);
+      const baseline = await page.evaluate(() => window.__queueEditTiming);
+      t.diagnostic(JSON.stringify({ clickToQueueGoneMs: baseline.queueGone - baseline.click,
+        commitAckToSnapshotMs: baseline.snapshotDelivered - baseline.commitAck }));
+    }
+    assert.ok(held.queueGone !== undefined, "the queue card survived a confirmed removal");
+    assert.equal(commit.params.clientUserMessageId, originalId);
+
+    await page.evaluate(() => {
+      const hooks = window.__editQueue;
+      hooks.applySnapshotContent(window.__staleEditSnapshot);
+      hooks.renderTaskQueue("stream-a");
+    });
+    assert.equal(await page.locator("[data-queue-id]").count(), 0);
+    await page.evaluate(() => window.__releaseEditSnapshot());
+    await page.waitForFunction(() => window.__queueEditTiming.snapshotDelivered !== undefined);
+    const after = await page.evaluate(() => window.__queueEditTiming);
+    t.diagnostic(JSON.stringify({ commitAckToSnapshotMs: after.snapshotDelivered - after.commitAck }));
+    assert.equal((await bridgeCalls(page, "send-message")).length, 0);
+    await page.reload({ waitUntil: "load" });
+    await page.waitForFunction(() => window.AgentHub?.composerRecoveryDiagnostics?.().restored === true);
+    assert.equal(await page.locator("[data-queue-id]").count(), 0);
+    assert.equal(await page.locator("[data-composer-input]").inputValue(), "Original queued text");
+    assert.deepEqual(await page.locator(".annotation-quote").allTextContents(), annotations);
+    assert.equal(await page.locator("[data-attachment-index]").count(), 1);
+    assert.equal((await bridgeCalls(page, "send-message")).length, 0);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

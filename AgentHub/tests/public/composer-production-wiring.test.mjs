@@ -286,7 +286,7 @@ test("manual managed-queue pause requires explicit resume without automatic deli
       const deps = Object.fromEntries(["saveState", "updateReceipt", "cleanupFiles", "updateMessage", "scheduleNext",
         "scheduleQueued", "selectTask", "clientContext", "startTurn", "startDeferred", "runForTask", "describeAttachments",
         "selectedTask", "dispatchCommand", "activeTitle", "snapshot"].map(key => [key, noop]));
-      deps.composerTransfers = { remember: noop, has: () => false, forget: noop, ready: noop };
+      deps.composerTransfers = { remember: noop, itemForCommit: () => null, confirm: noop, forget: noop, ready: noop };
       deps.pendingInputs = new Map(); deps.queuedInputs = new Map([[item.id, item]]); deps.cancelSchedule = () => true;
       assert.equal((await new DesktopDeferredInputService(deps).handle({ id: item.id, action: "pause" })).accepted, true);
       assert.equal(item.manualPaused, true); assert.equal(item.paused, true);

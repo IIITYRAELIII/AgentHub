@@ -79,6 +79,8 @@ export class DeferredInputPresentationService {
       return this.receipts.updateResult(identity, {
         ...base,
         deferred: false,
+        queued: false,
+        dispatching: false,
         cancelled: true,
         ...(started?.cancellationScope === "future-hub-dispatch" ? {
           cancellationScope: "future-hub-dispatch", providerEffectOutcome: "unknown",
