@@ -1762,7 +1762,10 @@ async function activateCommonPreRelease(f, requestId) {
 
 test("ordinary Accept uses the committed Integrate result with a different Task tip and detached primary", async t => {
   const timings = [];
-  const f = await fixture(t, { maintenance: true, recordTiming: event => timings.push(event) });
+  const f = await fixture(t, { maintenance: true, isolatePublication: true, recordTiming: event => timings.push(event) });
+  const publishedFile = publicationStateFile(f.environment);
+  await mkdir(path.dirname(publishedFile), { recursive: true });
+  await writeFile(publishedFile, JSON.stringify({ ...f.publication, generationId: "receipt-append-fixture" }), { flag: "wx" });
   await activateCommonPreRelease(f, "receipt-append-layout");
   const first = await f.testedTask("First", "first.txt", "first\n");
   await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "first" });
