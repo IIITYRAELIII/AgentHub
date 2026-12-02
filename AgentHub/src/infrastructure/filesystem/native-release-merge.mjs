@@ -1179,6 +1179,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     ? new Map(await entries(git, ["ls-tree", "-r", "-z", publication.commit])) : new Map();
   const capturedComposition = identity.policy === NATIVE_RELEASE_POLICY && identity.baseCommit === baseCommit
     && Array.isArray(identity.tasks) && taskGitIdentityHash(identity.tasks) === taskGitIdentityHash(tasks);
+  const append = identity.commonGitAppend;
   const contentBase = identity.retainedContentBase ?? identity.commonGitAppend?.contentReplayBase ?? null;
   if (contentBase && (!/^[a-f0-9]{40}$/u.test(contentBase)
       || await maybe(git, ["merge-base", "--is-ancestor", contentBase, head]) === null)) {
@@ -1212,12 +1213,20 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
   const prepareReplay = async (task, replayBefore = virtualReplay ? baseCommit : head) => {
     const projection = await taskSourceProjection(git, task);
     let replayBase = publishedBase || agreedMainBase || task.baseCommit || baseCommit;
+    const reviewedAppend = append?.reviewedIntegrate && task.taskId === append.taskId;
     // Descendants of the same published tree can have inherited content even
     // after the publication advances on a separate branch. Use the common
     // history of the captured base and result, never the later candidate,
     // whose ancestry already includes every selected result.
     const historicalBase = contentBase ?? (capturedComposition ? baseCommit : null);
-    if (historicalBase && !publishedBase && replayBase !== historicalBase) {
+    if (reviewedAppend) {
+      replayBase = append.reviewedHistoryBase;
+      if (!/^[a-f0-9]{40}$/u.test(replayBase ?? "")
+          || await maybe(git, ["merge-base", "--is-ancestor", replayBase, append.before]) === null
+          || await maybe(git, ["merge-base", "--is-ancestor", replayBase, task.resultCommit]) === null) {
+        throw failure("Reviewed Integrate content base is outside the append history");
+      }
+    } else if (historicalBase && !publishedBase && replayBase !== historicalBase) {
       replayBase = await historicalSelectedBase(git, historicalBase, { ...task, baseCommit: replayBase });
     }
     const replayInput = await taskSourceMergeInput(git, replayBefore, task.resultCommit, projection,

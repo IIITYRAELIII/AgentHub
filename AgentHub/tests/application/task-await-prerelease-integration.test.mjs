@@ -22,7 +22,7 @@ import { runTaskGitCommand, TaskGitWorkspaceService } from "../../src/infrastruc
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { assertRetainedReleasePathDelta } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { readManualPublishedRepository } from "../../src/infrastructure/filesystem/manual-task-delivery.mjs";
-import { nativeIntegrationRecordFile } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
+import { assertNativeMergedResults as assertReviewedNativeContent, nativeIntegrationRecordFile } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import * as reviewedPublicationState from "../../src/infrastructure/persistence/publication-state.mjs";
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 
@@ -635,12 +635,15 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   await writeFile(path.join(f.primary, "AgentHub", "package-lock.json"), JSON.stringify({
     ...metadata, packages: { "": metadata },
   }));
+  await writeFile(path.join(f.primary, "inherited.txt"), "Inherited from reviewed main\n");
   await commit(f.primary, "Reviewed main updates release metadata");
   const reviewedMain = await git(f.primary, "rev-parse", "HEAD");
   await git(f.primary, "push", "origin", "main");
   await git(legacy.releaseRoot, "fetch", f.primary, reviewedMain);
   await git(legacy.releaseRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
     "merge", "--no-edit", reviewedMain);
+  await git(legacy.releaseRoot, "rm", "inherited.txt");
+  await commit(legacy.releaseRoot, "PreRelease intentionally removes an inherited file");
   const migrate = { projectRoot: f.primary, workspaceId, requestId: "reviewed-main-migration",
     readAwaitResults: (...args) => f.store.acceptedReleaseResults(...args),
     approvedLocalMainCommit: reviewedMain, approvedOriginMainCommit: reviewedMain };
@@ -700,7 +703,11 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
     },
   }), { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
   assert.equal(original.manifest.commonGitAppend.reviewedIntegrate.operationId, integrateId);
+  assert.equal(original.manifest.commonGitAppend.contentReplayBase, baseCommit);
+  assert.equal(original.manifest.commonGitAppend.reviewedHistoryBase, reviewedMain);
   assert.equal(await git(original.releaseRoot, "rev-parse", "HEAD^1"), prefix.head);
+  assert.equal(await git(original.releaseRoot, "show", "HEAD:reviewed.txt"), "reviewed selected result");
+  await assert.rejects(git(original.releaseRoot, "cat-file", "-e", "HEAD:inherited.txt"));
   await assert.rejects(git(original.releaseRoot, "merge-base", "--is-ancestor", dev, original.preReleaseHead), { code: 1 });
   const checkpointFile = path.join(path.dirname(original.releaseRoot), "checkpoint.json");
   const checkpoint = await readFile(checkpointFile);
@@ -720,6 +727,25 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   const validated = await owner.validateCandidate(request);
   assert.equal(validated.tree, original.tree);
   assert.deepEqual(validated.taskIds, [first.id, taskId].sort());
+  await git(taskRoot, "checkout", "--detach", original.preReleaseHead);
+  await git(taskRoot, "rm", "reviewed.txt");
+  await commit(taskRoot, "Remove an actual selected change for the negative control");
+  const damagedHead = await git(taskRoot, "rev-parse", "HEAD");
+  const damagedTree = await git(taskRoot, "rev-parse", "HEAD^{tree}");
+  const gitAt = async (args, { rawOutput = false, acceptableExitCodes = [] } = {}) => {
+    try {
+      const { stdout } = await exec("git", args, { cwd: taskRoot, encoding: "buffer", windowsHide: true });
+      return rawOutput ? stdout : stdout.toString("utf8").trim();
+    } catch (error) {
+      if (!acceptableExitCodes.includes(error.code)) throw error;
+      return rawOutput ? error.stdout : error.stdout.toString("utf8").trim();
+    }
+  };
+  await assert.rejects(assertReviewedNativeContent({ git: gitAt, baseCommit: damagedHead, head: damagedHead,
+    tree: damagedTree, tasks: request.frozenTasks.filter(task => task.taskId === taskId),
+    merges: [{ taskId, resultCommit, commit: damagedHead, contained: true }],
+    identity: { policy: original.manifest.compositionPolicy, commonGitAppend: original.manifest.commonGitAppend },
+  }), { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: ["reviewed.txt"] });
   const pool = path.join(dataDir, "native-git-objects", "sha1", "objects.git");
   assert.equal(await git(pool, "cat-file", "-t", original.preReleaseHead), "commit");
   await assert.rejects(git(pool, "cat-file", "-t", dev));
@@ -738,6 +764,65 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   assert.equal(commits, 1);
   assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), original.preReleaseHead);
   assert.deepEqual(await readFile(checkpointFile), checkpoint);
+
+  await git(taskRoot, "checkout", "--detach", baseCommit);
+  await writeFile(path.join(taskRoot, "disjoint.txt"), "Disjoint successor content\n");
+  await commit(taskRoot, "A new disjoint Test result");
+  const successor = { taskId: "disjoint-successor", taskRevision: 1, baseCommit,
+    resultCommit: await git(taskRoot, "rev-parse", "HEAD") };
+  assert.ok(Array.isArray(original.manifest.retainedReleasePaths));
+  assert.ok(!original.manifest.retainedReleasePaths.includes("disjoint.txt"));
+  const readAccepted = id => id === operation.awaitOperationId ? {
+    taskId, result: { task: { workflowStatus: "awaiting_implementation" }, evidence: {
+      nativeAwaitProof: original.nativeAwaitProof, resultCommit,
+    } },
+  } : readAcceptedAwaitOutcome(id);
+  const finalPrefix = await owner.readConfirmedAwaitPrefix({ projectRoot: f.primary, workspaceId, readAcceptedAwaitOutcome: readAccepted });
+  assert.equal(finalPrefix.head, original.preReleaseHead);
+  let successorCommits = 0;
+  const acceptSuccessor = (label, validateBeforeCommit, beforeTaskCas = async () => {}) => owner.prepareCandidate({
+    ...request, planRevision: "disjoint-next-plan", frozenTasks: [...request.frozenTasks, successor],
+    awaitOperationId: "disjoint-" + label, appendTaskId: successor.taskId, readAcceptedAwaitOutcome: readAccepted,
+    confirmedAwaitPrefix: { head: finalPrefix.head, manifestHash: finalPrefix.manifestHash, checkpointHash: finalPrefix.checkpointHash },
+    validateBeforeCommit,
+    async commitPrepared(candidate) {
+      await beforeTaskCas(candidate);
+      assert.equal(typeof candidate.verifyNativeAwaitAuthority, "function");
+      await candidate.verifyNativeAwaitAuthority();
+      successorCommits++;
+    },
+  });
+  const assertUnchanged = async () => {
+    assert.equal(successorCommits, 0);
+    assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), original.preReleaseHead);
+    assert.deepEqual(await readFile(checkpointFile), checkpoint);
+  };
+  writeReceipt({ changed: true });
+  await assert.rejects(acceptSuccessor("stale", async () => {}), /Original Integrate agreed main evidence changed/u);
+  await assertUnchanged();
+  writeReceipt();
+  let changedAtPromotion = false;
+  await assert.rejects(acceptSuccessor("late", async () => {
+    changedAtPromotion = true;
+    writeReceipt({ changed: true });
+  }), /Original Integrate agreed main evidence changed/u);
+  assert.ok(changedAtPromotion);
+  await assertUnchanged();
+  writeReceipt();
+  let changedAfterPromotion = false;
+  await assert.rejects(acceptSuccessor("terminal", async () => {}, async candidate => {
+    assert.notEqual(candidate.preReleaseHead, original.preReleaseHead);
+    assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), candidate.preReleaseHead);
+    changedAfterPromotion = true;
+    writeReceipt({ changed: true });
+  }), /Original Integrate agreed main evidence changed/u);
+  assert.ok(changedAfterPromotion);
+  await assertUnchanged();
+  writeReceipt();
+  const accepted = await acceptSuccessor("exact", async () => {});
+  assert.equal(successorCommits, 1);
+  assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), accepted.preReleaseHead);
+  assert.equal(await git(original.releaseRoot, "show", "HEAD:disjoint.txt"), "Disjoint successor content");
 });
 
 test("ordinary Accept uses the committed Integrate result with a different Task tip and detached primary", async t => {
