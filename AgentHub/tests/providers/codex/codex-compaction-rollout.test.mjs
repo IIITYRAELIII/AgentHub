@@ -65,6 +65,22 @@ test("bounded native terminal evidence rejects missing and later active turns", 
   assert.deepEqual(calls, [["rollout.jsonl", { maxBytes: 1234 }]]);
 });
 
+test("an interrupted turn retires only its exact ID for the post-turn idle check", () => {
+  const lifecycle = (type, turn_id) => line({ type: "event_msg", payload: { type, turn_id } });
+  const priorStart = lifecycle("task_started", "prior");
+  const targetStart = lifecycle("task_started", "target");
+  const targetComplete = lifecycle("task_complete", "target");
+  const abort = (turnId) => lifecycle("turn_aborted", turnId);
+  const idleAfter = (...records) => codexTurnIdleFromJsonl(records.join("\n"), "target");
+
+  assert.equal(idleAfter(priorStart, abort("prior"), targetStart, targetComplete), true);
+  assert.equal(idleAfter(priorStart, abort("different"), targetStart, targetComplete), false);
+  assert.equal(idleAfter(priorStart, abort(undefined), targetStart, targetComplete), false);
+  assert.equal(idleAfter(priorStart, abort("prior"), targetStart, abort("target")), false);
+  assert.equal(idleAfter(priorStart, abort("prior"), targetStart, targetComplete,
+    lifecycle("task_started", "later")), false);
+});
+
 function line(value) {
   return JSON.stringify(value);
 }
