@@ -5142,15 +5142,20 @@ export class TaskGitWorkspaceService {
         ...(nativeAbsorptionInput ? { nativeAbsorptionInput } : {}),
         ...(nativeAbsorptionHistory ? { nativeAbsorptionHistory } : {}) }],
     });
-    return { version: 1, kind: "native-task-integration-v1", operationId, phase: "prepared",
+    const record = { version: 1, kind: "native-task-integration-v1", operationId, phase: "prepared",
       snapshot, devRoot: dev.projectRoot, before: dev.headCommit, mainCommit: dev.mainCommit,
       objectStorage: nativeObjectStorageDescriptor(),
-       taskScopedCapture: true,
       nativeHistoryAuthority: historyAuthority.binding,
       ...(initialNativeTest ? { initialNativeTest } : {}),
       ...(nativeAbsorptionInput || nativeAbsorptionHistory ? { expectedTaskRevision,
         ...(nativeAbsorptionInput ? { nativeAbsorptionInput } : {}),
         ...(nativeAbsorptionHistory ? { nativeAbsorptionHistory } : {}) } : {}) };
+    // A retry can use the resolution already issued at its pre-upgrade path.
+    const legacy = await lstat(this.#nativeIntegrationStaging(record).root).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    return legacy ? record : { ...record, taskScopedCapture: true };
   }
 
   async #mergeIntoDevOwned(snapshot, { lease, operationId = null, nativeAbsorptionInput = null,
