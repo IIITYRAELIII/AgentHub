@@ -792,6 +792,34 @@ test("Desktop turn open hydrates one exact cold receipt-backed user message", as
   assert.equal(calls.some(([name]) => name === "dispatch"), true);
 });
 
+test("Desktop focused user message retains its exact history attachment", async () => {
+  const { service } = fixture();
+  const selectedAttachment = { id: "image-own.png", name: "image.png", type: "image/png" };
+  const otherAttachment = { ...selectedAttachment, id: "image-other.png" };
+  const itemId = "user-selected";
+  service.searchMessage = () => ({
+    provider: "codex", threadId: "thread-1", turnThreadId: "thread-1", turnId: "turn-1",
+    itemId, role: "user", text: "same", attachmentNames: ["image.png"],
+  });
+  service.taskHistory = async () => ({ items: [{
+    id: "turn-1", provider: "codex", threadId: "thread-1",
+    messages: [
+      { itemId: "user-other", role: "user", text: "same", attachments: [otherAttachment] },
+      { itemId, role: "user", text: "same", attachments: [selectedAttachment] },
+    ],
+  }] });
+  const open = () => service.openTurn({
+    streamId: "stream-1", provider: "codex", taskThreadId: "thread-1", turnThreadId: "thread-1",
+    turnId: "turn-1", itemId, role: "user",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify((await open()).focusedTurn.messages[0].attachments)), [selectedAttachment]);
+  service.taskHistory = async () => ({ items: [{
+    id: "other-turn", provider: "codex", threadId: "thread-1",
+    messages: [{ itemId, role: "user", text: "same", attachments: [otherAttachment] }],
+  }] });
+  assert.deepEqual((await open()).focusedTurn.messages[0].attachments, [{ name: "image.png" }]);
+});
+
 test("Desktop turn open fails closed for missing or conflicting cold message identity", async () => {
   const { service, calls } = fixture();
   service.readTurn = async () => null;

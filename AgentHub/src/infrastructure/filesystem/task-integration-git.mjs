@@ -2766,7 +2766,7 @@ export class TaskIntegrationGitService {
           ? (args, options) => runGit(["--no-replace-objects", ...args], { ...options, cwd: composition.root })
           : historyGit;
         const verifyRetained = (head, tree) => verifyCommonRetained(git, head, tree);
-      await verifyRetained(composition.head, composition.tree);
+        await verifyRetained(composition.head, composition.tree);
       }
       // Exact approved tree follows the verified native ordered merge history.
       // Legacy per-file owned-union projection is not a native authority.

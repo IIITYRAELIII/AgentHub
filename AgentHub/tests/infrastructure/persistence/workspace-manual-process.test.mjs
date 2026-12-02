@@ -17,6 +17,10 @@ test("manual process restores complete Task requirements and publication identit
   assert.ok(workspace.includes("inspect ALL existing Tasks"));
   assert.ok(workspace.includes("open, Done and archived Tasks"));
   assert.ok(workspace.includes("Continue and supplement a matching unfinished Task"));
+  assert.match(workspace, /closed manually with Close at any time/u);
+  assert.match(workspace, /closes included Tasks after the release/u);
+  assert.match(workspace, /Every Close deletes the entire Task working folder and its Git branch/u);
+  assert.match(manager, /A Close command does not require publication evidence, a cleanup preview or a clean working tree/u);
   for (const rules of [workspace, manager]) {
     assert.ok(rules.includes(publishedBoundary));
     assert.match(rules, /directly in PreRelease/u);
@@ -69,6 +73,10 @@ test("canonical catalog injects independent settings across rotation and restart
   assert.equal(store.developerRulesForStream(manager.id).workspace.content, `${policy.AUTO_REVIEW_DEVELOPER_RULES}\n\n${rawWorkspace}`);
   store.updateStreamSettings(manager.id, { releaseManager: false, teamLead: true });
   assert.equal(store.developerRulesForStream(manager.id).stream.content, `${policy.TEAM_LEAD_DEVELOPER_RULES}\n\n${rawStream}`);
+  store.updateWorkspaceSettings(workspace.id, { autoReviewEnabled: false });
+  store.updateStreamSettings(manager.id, { teamLead: false });
+  assert.equal(store.developerRulesForStream(manager.id).workspace.content, rawWorkspace);
+  assert.equal(store.developerRulesForStream(manager.id).stream.content, rawStream);
   assert.equal(store.workspaceDeveloperRules(workspace.id).content, rawWorkspace);
   assert.equal(store.streamDeveloperRules(manager.id).content, rawStream);
 });

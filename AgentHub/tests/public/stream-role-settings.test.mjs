@@ -59,6 +59,11 @@ test("Stream Team Lead tooltip replaces stale paragraphs without duplication", a
   assert.equal(settings.renderTeamLeadTooltip(container), true);
   assert.deepEqual(children.map((item) => item.textContent), [...settings.teamLeadTooltip]);
   assert.ok(children.every((item) => item.tagName === "p"));
+  const help = children.map((item) => item.textContent).join("\n");
+  assert.match(help, /сам только по прямому поручению пользователя/u);
+  assert.match(help, /Не пересылай обычные запросы на ревью, замечания и исправления/u);
+  assert.match(help, /недоступен[^\n]+замену[^\n]+открытые замечания/u);
+  assert.match(help, /ограничения провайдера и модели[^\n]+только если пользователь прямо назвал поток/iu);
   assert.equal(settings.renderTeamLeadTooltip(container), true);
   assert.deepEqual(children.map((item) => item.textContent), [...settings.teamLeadTooltip]);
 });

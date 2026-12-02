@@ -373,16 +373,16 @@ Task keeps its recorded base when it is claimed again.
 The publication lock covers the freshness read and first base ref transaction.
 Git verifies local main in that transaction, which also consumes an explicitly
 overridden dependency wait when present.
-
-Fresh ordinary Integrate from the agreed main uses its registered Claim base and
-committed Git inputs. It does not inspect the installed runtime or import its
-retained source history. A recorded dependency can pass ordinary Integrate when its
-exact result is already in committed dev. Adopted results, historical bases
-and resumed originals with publication or installed-source bindings keep
-their corresponding verification. A composition proved by the same live
-operation can use its existing capture at terminal readback after checking
-the capture identity and exact Git refs. See
-[ADR-HUB-584-ordinary-test-git-authority](../decisions/ADR-HUB-584-ordinary-test-git-authority.md) and
+Fresh ordinary Integrate uses Git authority from the registered Claim base,
+committed inputs and exact publication. It does not inspect the installed
+runtime or import its retained source history. Adopted results, historical
+bases and resumed originals with publication or installed-source bindings
+retain their corresponding verification. See
+[ADR-HUB-584-ordinary-test-git-authority](../decisions/ADR-HUB-584-ordinary-test-git-authority.md).
+A recorded dependency can pass ordinary Integrate when its exact result is
+already in committed dev. A composition proved by the same live operation
+can use its existing capture at terminal readback after checking the capture
+identity and exact Git refs. See
 [ADR-HUB-584-ordinary-integration-claim](../decisions/ADR-HUB-584-ordinary-integration-claim.md).
 Dependency ensure, explicit reviewed custody recovery, empty-WIP fencing and
 committed claim readback retain their existing checks and receipts. A historical
@@ -425,7 +425,15 @@ retain all earlier and new owned content. Integrate failure/unknown does not imp
 acceptance.
 
 Accept uses `TaskIntegrationService`, `TaskCompositionPlanService` and
-`TaskIntegrationGitService`. The current Task revision and repository select the
+`TaskIntegrationGitService`. It reads the current selected Task set, canonical
+accepted results, full native history and live Git authority. It prepares and
+validates an isolated candidate, rereads authority at the existing promotion
+boundaries, and commits the Task transition by its existing final CAS. A late
+change refuses/rolls back through the existing owner; a partial prospective
+composition is not an accepted PreRelease. Primary and unrelated checkouts,
+prepared/checkpoint state and prior accepted results remain protected.
+
+The current Task revision and repository select the
 exact successful Integrate receipt. The receipt binds the tested result and its
 dev integration independently of the current Task branch. A contradictory receipt
 refuses acceptance. Historical results without a receipt retain exact first-parent
@@ -469,6 +477,16 @@ origin/publication checks. Legacy and multi-repository preparations still use
 the fresh acceptance plan pair from
 [ADR-HUB-461](../decisions/ADR-HUB-461-fresh-acceptance-plan-pair.md).
 
+For a fresh ordinary Accept in one repository, a local main behind the
+publication does not require inspecting the installed runtime. An exact selected
+adoption or a retained partial Git publication for the selected Tasks can still
+require the installed-source proof. The native Git candidate owns the current
+main, selected adoption refs and publication checks at promotion.
+The application checks the current Task plan first. The Git owner reads
+publication once after the mutable adoption and historical checks, using the
+same record for the publish base and metadata. Each effect boundary reads the
+live inputs again.
+
 For a historical Claim in an approved common Git migration, Accept can use
 the reviewed main to check the selected Task's inherited release metadata and
 replay its own content delta.
@@ -478,6 +496,7 @@ the composition, published and retained-content bases from the confirmed
 PreRelease. Reread the original evidence at promotion, on resume and when
 validating the prepared or retained append. This compatibility applies to
 retained versioned Tasks from before source-only projection.
+
 
 ## Native content and conflict preservation
 

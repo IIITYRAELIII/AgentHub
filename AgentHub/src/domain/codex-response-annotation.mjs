@@ -1,13 +1,19 @@
 const MARKER_HEAD = ":(?:agent|codex)-annotation";
-const MARKER_ATTRIBUTES = String.raw`index="([^"\r\n]*)"(?:[ \t]+batch="([^"\r\n]*)")?`;
-const MARKER_BODY = String.raw`(?:\{${MARKER_ATTRIBUTES}\}|\[${MARKER_ATTRIBUTES}\])`;
+const MARKER_FIELDS = String.raw`index="([^"\r\n]*)"(?:[ \t]+batch="[^"\r\n]*")?`;
+const MARKER_ADDRESS = new RegExp(
+  String.raw`^[ \t]*${MARKER_HEAD}(?:\{|\[)index="[^"\r\n]*"[ \t]+batch="([^"\r\n]*)"`, "u",
+);
+const MARKER_BODY = String.raw`(?:\{${MARKER_FIELDS}\}|\[${MARKER_FIELDS}\])`;
 const COMPLETE_MARKER = new RegExp(String.raw`^([ \t]*)${MARKER_HEAD}${MARKER_BODY}(?:[ \t]+(.*)|[ \t]*$)`, "u");
 const INLINE_MARKER = new RegExp(String.raw`${MARKER_HEAD}${MARKER_BODY}[ \t]*`, "gu");
 const MARKER_PREFIXES = [
   ':agent-annotation{index="', ':agent-annotation[index="',
   ':codex-annotation{index="', ':codex-annotation[index="',
 ];
-const PARTIAL_MARKER = /^:(?:agent|codex)-annotation(?:\{|\[)index="[^}\]\r\n]*$/u;
+const PARTIAL_BATCH = String.raw`(?:[ \t]+(?:b|ba|bat|batc|batch|batch=|batch="[^"\r\n]*"?)?)?`;
+const PARTIAL_MARKER = new RegExp(
+  String.raw`^${MARKER_HEAD}(?:\{|\[)index="[^"\r\n]*(?:"${PARTIAL_BATCH})?$`, "u",
+);
 const DECIMAL_INDEX = /^\d+$/u;
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 const FENCE_START = /^[ \t]{0,3}(`{3,}|~{3,})/u;
@@ -228,10 +234,10 @@ export function codexAssistantResponseProjection(value, references = []) {
         && (MARKER_PREFIXES.some((prefix) => prefix.startsWith(candidate)) || PARTIAL_MARKER.test(candidate))) segment = segment.slice(0, tail);
     }
     let difference = 0;
-    return segment.replace(INLINE_MARKER, (marker, curlyIndex, curlyBatch, squareIndex, squareBatch, offset) => {
+    return segment.replace(INLINE_MARKER, (marker, curlyIndex, squareIndex, offset) => {
+      const batch = MARKER_ADDRESS.exec(marker)?.[1];
       if (escapedAt(segment, offset)) return marker;
       const raw = curlyIndex ?? squareIndex;
-      const batch = curlyBatch ?? squareBatch;
       const index = DECIMAL_INDEX.test(raw) ? Number(raw) : Number.NaN;
       const valid = Number.isSafeInteger(index) && index >= 1 && index <= MAX_CODEX_RESPONSE_ANNOTATION_INDEX;
       const before = !listLine && segmentOffset + offset > 0 ? newline : "";
@@ -299,12 +305,12 @@ export function codexAssistantResponseProjection(value, references = []) {
     }
     const complete = inlineTicks ? null : COMPLETE_MARKER.exec(line);
     if (complete) {
-      const [, indent, curlyIndex, curlyBatch, squareIndex, squareBatch, rest] = complete;
+      const [, indent, curlyIndex, squareIndex, rest] = complete;
       const raw = curlyIndex ?? squareIndex;
-      const batch = curlyBatch ?? squareBatch;
       const index = DECIMAL_INDEX.test(raw) ? Number(raw) : Number.NaN;
       const valid = Number.isSafeInteger(index) && index >= 1
         && index <= MAX_CODEX_RESPONSE_ANNOTATION_INDEX;
+      const batch = MARKER_ADDRESS.exec(line)?.[1];
       if (valid && !addReference(index, outputOffset + indent.length, batch)) {
         return rest ? `${indent}${inlineProjection(rest, textOffset + line.length - rest.length, outputOffset + indent.length)}` : indent;
       }
