@@ -88,6 +88,7 @@ export class TaskBoardLaunchService {
     const gitWorkspace = this.taskGitWorkspaces && sourceRoot
       ? await this.taskGitWorkspaces.prepare({
           taskId: task.id, taskNumber: task.taskNumber, projectRoot: sourceRoot,
+          validateOwner: () => this.taskBoard.assertTaskWorkOpen?.(task.id),
         })
       : null;
     const launchParams = {

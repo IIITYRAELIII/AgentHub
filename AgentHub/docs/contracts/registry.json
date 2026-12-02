@@ -604,6 +604,7 @@
         "src/infrastructure/filesystem/task-integration-git.mjs",
         "src/infrastructure/filesystem/release-worktree.mjs",
         "docs/decisions/ADR-HUB-592-common-git-prerelease.md",
+        "docs/decisions/ADR-HUB-613-task-owned-working-folders.md",
         "src/infrastructure/filesystem/prepared-evidence-recovery.mjs",
         "src/infrastructure/filesystem/release-task-net-projection.mjs",
         "src/infrastructure/filesystem/freeze-publication-candidate.mjs",

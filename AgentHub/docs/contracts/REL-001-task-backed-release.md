@@ -126,7 +126,7 @@ reinsertion must reproduce the entire replay byte for byte. No removal,
 replacement, semantic or cyclic equivalence gains this credit. Native graph,
 selection, identity, replay boundaries and the other content proofs remain intact.
 
-## Task card archive (ADR-HUB-466)
+## Task working folder and archive (ADR-HUB-466, ADR-HUB-613)
 
 Ordinary Close archives the card and removes its managed working directories and
 local Task branches immediately, including dirty or unpublished work. It
@@ -134,10 +134,19 @@ preserves the Task record and workflow history. Desktop, Web and a bare
 hub_task_complete call use this command. It needs no publication evidence,
 runtime verification, network access or cleanup preview. The durable close
 intent lets the original operation resume if deletion was interrupted.
-Close applies the same deletion to the exact Task-owned conflict worktrees in
-shared PreRelease, including unfinished merges and local changes. The shared
-objects, repository refs and capture journals remain available. The Close owner
-verifies the Git registration and holds the owning leases before removal.
+The Task container is `data/task-worktrees/<task-id>/`. The repository checkout
+has an ignored `WIP/`. New Task-specific Integrate and Accept captures and local
+scratch are siblings of that checkout under the container. Store non-Git
+artifacts that should survive Close under
+`data/task-artifacts/<task-id>/<artifact-name>/` as soon as they are identified,
+with a `README.md` alongside them.
+
+Close removes the whole container, after removing linked worktree registrations
+and the Task branches under the existing Git and Task owners. It also removes
+legacy conflict checkouts by their original Task binding. A queued operation
+must recheck the Task under its lease before creating any files. Unidentified
+legacy entries, original receipts, shared Git objects, dev, PreRelease and the
+separate Task artifacts remain available.
 
 The explicit legacy archive mode does not attest delivery. It can clean exact, clean,
 Task-owned branches and worktrees using the existing published-result proof

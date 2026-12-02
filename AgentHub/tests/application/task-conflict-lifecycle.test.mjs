@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -151,6 +151,26 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
   assert.equal(publicationReads, 2, "read authority at preparation and recheck it under the dev lease");
   assert.equal(await git(conflictRoot, "rev-parse", "MERGE_HEAD"), await git(b.root, "rev-parse", "HEAD"));
+  const taskRoot = path.dirname(b.root);
+  assert.equal(path.dirname(path.dirname(path.dirname(conflictRoot))), taskRoot);
+  const [prepared] = await f.taskGitWorkspaces.describe(b.task.id);
+  await writeFile(path.join(b.root, "WIP", "scratch.txt"), "temporary work");
+  assert.equal(await git(b.root, "status", "--porcelain", "--untracked-files=all"), "");
+  await writeFile(path.join(b.root, "app.txt"), "dirty task checkout");
+  const close = () => f.lifecycle.complete({ taskId: b.task.id, operationId: "close-conflict", completionMode: "close" });
+  const finalize = f.taskBoard.finalizeCleanupTransition.bind(f.taskBoard);
+  f.taskBoard.finalizeCleanupTransition = () => { throw Error("Lost Close reply"); };
+  await assert.rejects(close(), /Lost Close reply/u);
+  await assert.rejects(f.status(b.task.id, "testing", "queued-test"), /Close is in progress/u);
+  await assert.rejects(f.taskGitWorkspaces.prepare({ taskId: b.task.id, taskNumber: b.task.taskNumber, projectRoot: f.primary,
+    validateOwner: () => f.taskBoard.assertTaskWorkOpen(b.task.id) }), /Close is in progress/u);
+  f.taskBoard.finalizeCleanupTransition = finalize;
+  assert.equal((await close()).status, "done");
+  await assert.rejects(f.status(b.task.id, "testing", "stale-test"), /Closed Tasks/u);
+  await assert.rejects(lstat(taskRoot), { code: "ENOENT" });
+  await assert.rejects(git(f.primary, "show-ref", "--verify", "refs/heads/" + prepared.branch));
+  assert.equal(await readFile(path.join(a.root, "app.txt"), "utf8"), "A\n");
+  assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
   assert.equal(f.timings.find(event => event.operationId === "test-b" && event.stage === "workflow" && event.phase === "end").outcome, "error");
 });
 

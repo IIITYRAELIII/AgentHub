@@ -3160,6 +3160,19 @@ export class TaskBoardStore {
     });
   }
 
+  assertTaskWorkOpen(id) {
+    return this.#withDatabase(database => {
+      const row = this.#taskRow(database, id);
+      if (row.status === "done") throw Error("Closed Tasks are an archive");
+      const transition = database.prepare(
+        "SELECT evidence_json FROM hub_task_lifecycle_transitions WHERE task_id = ? AND kind = 'complete' AND phase = 'cleanup'",
+      ).get(id);
+      if (transition && JSON.parse(transition.evidence_json)?.directClose === true) {
+        throw Error("Task Close is in progress");
+      }
+    });
+  }
+
   lifecycleTransition(operationId) {
     const operation = String(operationId ?? "").trim();
     return this.#withDatabase((database) => {

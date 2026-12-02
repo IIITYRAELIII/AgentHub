@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import {
-  access, chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, rmdir,
+  access, appendFile, chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rename, rm, rmdir,
   stat, symlink, unlink, writeFile, realpath,
 } from "node:fs/promises";
 import path from "node:path";
@@ -3403,14 +3403,45 @@ export class TaskGitWorkspaceService {
     });
   }
 
-  async prepare(params = {}) {
-    return this.withTaskLock(params.taskId, (lease) => this.prepareOwned({ ...params, lease }));
+  async prepare({ validateOwner, ...params } = {}) {
+    return this.withTaskLock(params.taskId, lease => {
+      validateOwner?.();
+      return this.prepareOwned({ ...params, lease });
+    });
   }
 
   async prepareOwned({ taskId, taskNumber = null, projectRoot, lease = null, dependencyMode = "skip", dependencyOverrideReason = null, claimOperationId = null } = {}) {
     return measureTaskOperation("prepare-task", () => this.#prepareOwned({
       taskId, taskNumber, projectRoot, lease, dependencyMode, dependencyOverrideReason, claimOperationId,
     }));
+  }
+
+  async #ensureTaskScratch(worktree, projectRoot, lease) {
+    const scratch = path.join(projectRoot, "WIP");
+    await assertPlainIsolationPath(scratch);
+    const relative = path.relative(worktree, scratch).split(path.sep).join("/");
+    const ignored = () => gitMaybe(["check-ignore", "--no-index", "--", relative + "/"], { cwd: worktree });
+    if (!await ignored()) {
+      // Linked worktrees share info/exclude. Serialize edits to that one file.
+      const exclude = path.resolve(worktree, await this.#runOwned(["rev-parse", "--git-path", "info/exclude"], {
+        cwd: worktree, lease,
+      }));
+      await withInterprocessLocks([exclude + ".agent-hub"], async () => {
+        if (await ignored()) return;
+        await lease.assertOwned();
+        await assertPlainIsolationPath(path.dirname(exclude));
+        const file = await lstat(exclude).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (file && (!file.isFile() || file.isSymbolicLink())) throw Error("Git exclude is not a plain file");
+        await mkdir(path.dirname(exclude), { recursive: true });
+        const pattern = relative.replace(/[\\*!?#[\] ]/gu, "\\$&");
+        await appendFile(exclude, "\n/" + pattern + "/\n", "utf8");
+      });
+    }
+    await lease.assertOwned();
+    await mkdir(scratch, { recursive: true });
   }
 
   async #prepareOwned({ taskId, taskNumber, projectRoot, lease, dependencyMode, dependencyOverrideReason, claimOperationId }) {
@@ -3437,6 +3468,7 @@ export class TaskGitWorkspaceService {
             runNpm: (args, options) => this.#runOwnedNpm(args, options) });
         });
       }
+      await this.#ensureTaskScratch(custody.namespace.root, workspace.projectRoot, lease);
       return workspace;
     }
     await requiredGuardLease(lease).assertOwned();
@@ -3547,6 +3579,7 @@ export class TaskGitWorkspaceService {
       if (!pathInside(taskRoot, scopedProjectRoot)) {
         throw new Error("Task project root escaped its managed worktree");
       }
+      await this.#ensureTaskScratch(taskRoot, scopedProjectRoot, ownedLease);
       const headCommit = await this.#runOwned(["rev-parse", "HEAD^{commit}"], {
         cwd: taskRoot, lease: ownedLease,
       });
@@ -4601,18 +4634,31 @@ export class TaskGitWorkspaceService {
         || JSON.stringify(this.#nativeIntegrationDescriptor(record)) !== JSON.stringify(descriptor)) {
       throw selectedCompositionRequiredError("native historical intent differs from committed Test");
     }
-    const { root } = this.#nativeIntegrationStaging(record);
+    const { root, identity } = this.#nativeIntegrationStaging(record);
     if (!samePath(record.stageRoot, path.join(root, "repository"))) {
       throw selectedCompositionRequiredError("native historical staging root changed");
     }
-    const captured = JSON.parse(await readFile(path.join(root, "merge.json"), "utf8"));
-    if (captured.next !== 1 || captured.merges?.length !== 1 || captured.head !== record.target
-        || captured.conflict || captured.merging) {
+    const checkout = await lstat(record.stageRoot).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    const captured = checkout || !record.captureMerges
+      ? JSON.parse(await readFile(path.join(root, "merge.json"), "utf8")) : null;
+    if (captured && (JSON.stringify(captured.identity) !== JSON.stringify(identity)
+        || captured.next !== 1 || captured.merges?.length !== 1 || captured.head !== record.target
+        || captured.conflict || captured.merging)) {
       throw selectedCompositionRequiredError("native historical merge capture is not completed");
     }
-    // Historical evidence is Git objects plus the original capture, never the
-    // later rolling dev/source checkout or its current config/physical bytes.
-    await this.#nativeIntegrationComposition(record, lease, { historicalOnly: true });
+    // Close can remove the checkout after the original has saved its exact steps
+    // and imported the immutable result into the registered repository.
+    if (!checkout && (record.captureMerges || captured)) {
+      await assertNativeMergedResults({
+        git: (args, options) => this.#runOwned(["--no-replace-objects", ...args], { ...options, cwd: descriptor.repositoryRoot, lease }),
+        baseCommit: record.before, tasks: [{ taskId: descriptor.taskId, baseCommit: descriptor.taskBaseCommit,
+          resultCommit: descriptor.taskCommit }], merges: record.captureMerges ?? captured.merges, head: record.target,
+        tree: record.targetTree, identity,
+      });
+    } else await this.#nativeIntegrationComposition(record, lease, { historicalOnly: true });
     if (descriptor.absorptionHistory) await this.#nativeSelectedCompositionForResult(descriptor.absorptionHistory, lease);
     const published = record.nativeHistoryAuthority?.baseline?.publishedBaseCommit
       ?? record.nativeHistoryAuthority?.publishedMetadata?.commit ?? record.nativeHistoryAuthority?.publishedHistoryMetadata?.commit;
@@ -4637,8 +4683,10 @@ export class TaskGitWorkspaceService {
         ...(record.nativeAbsorptionInput ? { nativeAbsorptionInput: record.nativeAbsorptionInput } : {}),
         ...(record.nativeAbsorptionHistory ? { nativeAbsorptionHistory: record.nativeAbsorptionHistory } : {}),
         expectedTaskRevision: record.expectedTaskRevision } : {}) };
-    const root = path.join(this.dataDir, "task-native-merges",
-      createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24));
+    const parent = record.taskScopedCapture
+      ? path.join(this.taskWorktreesRoot, normalizedTaskId(snapshot.taskId), "integrate")
+      : path.join(this.dataDir, "task-native-merges");
+    const root = path.join(parent, createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24));
     return { root, identity };
   }
 
@@ -4911,7 +4959,7 @@ export class TaskGitWorkspaceService {
     }
     const objectStore = record.objectStorage
       ? this.#createNativeObjectStore({ sourceRoot: snapshot.repositoryRoot, lease }, guardScope) : null;
-    const retirementDatabase = record.target && await lstat(path.join(this.dataDir, "runtime.sqlite")).catch(error => {
+    const retirementDatabase = !record.taskScopedCapture && record.target && await lstat(path.join(this.dataDir, "runtime.sqlite")).catch(error => {
       if (error.code === "ENOENT") return null; throw error;
     });
     const retirement = retirementDatabase ? new MaintenanceOperationStore({ dataDir: this.dataDir })
@@ -5097,6 +5145,7 @@ export class TaskGitWorkspaceService {
     return { version: 1, kind: "native-task-integration-v1", operationId, phase: "prepared",
       snapshot, devRoot: dev.projectRoot, before: dev.headCommit, mainCommit: dev.mainCommit,
       objectStorage: nativeObjectStorageDescriptor(),
+       taskScopedCapture: true,
       nativeHistoryAuthority: historyAuthority.binding,
       ...(initialNativeTest ? { initialNativeTest } : {}),
       ...(nativeAbsorptionInput || nativeAbsorptionHistory ? { expectedTaskRevision,
@@ -5214,6 +5263,7 @@ export class TaskGitWorkspaceService {
           record.target = composition.head;
           record.targetTree = composition.tree;
           record.stageRoot = composition.root;
+          if (record.taskScopedCapture && !ordinaryTestStage?.direct) record.captureMerges = composition.merges;
           if (ordinaryTestStage?.direct) {
             // Preserve the exact admitted commit before the durable journal is
             // written. The dev CAS transfers reachability in one transaction.
@@ -5947,7 +5997,7 @@ export class TaskGitWorkspaceService {
     const indexPath = path.resolve(root, await this.#runOwned(["rev-parse", "--git-path", "index"], {
       cwd: root, lease,
     }));
-    const temporaryRoot = path.join(this.dataDir, "task-squash-cutover-indices", randomUUID());
+    const temporaryRoot = path.join(this.taskWorktreesRoot, normalizedTaskId(taskId), "scratch", randomUUID());
     const temporaryIndex = path.join(temporaryRoot, "index");
     await mkdir(temporaryRoot, { recursive: true });
     try {
@@ -5966,7 +6016,7 @@ export class TaskGitWorkspaceService {
       "diff", "--no-renames", "--name-only", "--diff-filter=A", "-z",
       cutover.expectedPreservedTree, cutover.reviewedSourceTree,
     ], { cwd: repoRoot, lease })).split("\0").filter(Boolean).sort();
-    const temporaryRoot = path.join(this.dataDir, "task-squash-cutover-indices", randomUUID());
+    const temporaryRoot = path.join(this.taskWorktreesRoot, normalizedTaskId(cutover.squashTransfer.survivor.taskId), "scratch", randomUUID());
     const temporaryIndex = path.join(temporaryRoot, "index");
     await mkdir(temporaryRoot, { recursive: true });
     try {
@@ -6156,7 +6206,7 @@ export class TaskGitWorkspaceService {
         if (actualTree !== cutover.reviewedSourceTree) throw new Error("Squash cutover imported result tree changed");
         const plan = await this.#squashCutoverMaterializationPlan(cutover, repoRoot, ownedLease);
         const snapshot = await this.#taskWorktreeSnapshotTree(proof.survivor.taskId, repoRoot, ownedLease);
-        const temporaryRoot = path.join(this.dataDir, "task-squash-cutover-materialization", randomUUID());
+        const temporaryRoot = path.join(this.taskWorktreesRoot, normalizedTaskId(proof.survivor.taskId), "scratch", randomUUID());
         const temporaryIndex = path.join(temporaryRoot, "index");
         const sourceRoot = path.join(temporaryRoot, "source");
         await mkdir(sourceRoot, { recursive: true });
@@ -6860,7 +6910,7 @@ export class TaskGitWorkspaceService {
       throw error;
     });
     const workspaces = [];
-    for (const entry of entries.filter((item) => item.isDirectory())) {
+    for (const entry of entries.filter(item => item.isDirectory() && /^[a-f0-9]{12}$/u.test(item.name))) {
       const projectRoot = path.join(root, entry.name);
       const branch = await gitMaybe(["branch", "--show-current"], { cwd: projectRoot });
       if (!branch) continue;
@@ -8011,6 +8061,37 @@ export class TaskGitWorkspaceService {
     return this.withTaskLock(taskId, (lease) => this.cleanupOwned(taskId, { ...options, lease }));
   }
 
+  async #legacyCloseIntegrateCaptures(id, repositories) {
+    const captures = new Set();
+    for (const repository of repositories) {
+      const prefix = path.join(this.dataDir, "task-native-integrations", id, taskRepositoryKey(repository));
+      await assertPlainIsolationPath(prefix);
+      const entries = await readdir(prefix, { withFileTypes: true }).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/u.test(entry.name)) continue;
+        const record = JSON.parse(await readFile(path.join(prefix, entry.name), "utf8"));
+        if (record?.version !== 1 || record.kind !== "native-task-integration-v1"
+            || record.taskScopedCapture || record.ordinaryGitObjects
+            || record.snapshot?.taskId !== id || !samePath(record.snapshot.repositoryRoot, repository)
+            || path.basename(this.#nativeIntegrationFile(id, repository, record.operationId)) !== entry.name) continue;
+        const { root, identity } = this.#nativeIntegrationStaging(record);
+        await assertPlainIsolationPath(root);
+        const state = await readFile(path.join(root, "merge.json"), "utf8").then(JSON.parse, error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (state && JSON.stringify(state.identity) !== JSON.stringify(identity)) {
+          throw Error("Legacy Integrate capture belongs to a different original");
+        }
+        captures.add(path.basename(root));
+      }
+    }
+    return [...captures];
+  }
+
   async planCloseArtifactsOwned(task, { registeredProjectRoot, lease } = {}) {
     await requiredGuardLease(lease).assertOwned();
     const id = normalizedTaskId(task.id);
@@ -8045,7 +8126,7 @@ export class TaskGitWorkspaceService {
         repositories.add(repository);
       }
     }
-    return { repositories: [...repositories] };
+    return { repositories: [...repositories], legacyIntegrateCaptures: await this.#legacyCloseIntegrateCaptures(id, repositories) };
   }
 
   async removeClosedTaskArtifactsOwned(task, { targets, lease } = {}) {
@@ -8075,12 +8156,17 @@ export class TaskGitWorkspaceService {
       await this.#withDevLock(repository, lease, async owner => {
         await this.#assertRepositoryProcessTreeClear(repository);
         const registrations = parseWorktrees(await this.#runOwned(["worktree", "list", "--porcelain"], { cwd: repository, lease: owner }));
-        if (registrations.some(entry => samePath(entry.path, directory))) {
-          await plainDirectory(directory);
-          await this.#runOwned(["worktree", "remove", "--force", "--", directory], {
+        for (const registration of registrations) {
+          const linked = registration.path;
+          const accept = path.join(root, "accept", key);
+          if (!samePath(linked, directory)
+              && !(samePath(path.dirname(path.dirname(linked)), accept)
+                && /^[a-f0-9]{24}$/u.test(path.basename(path.dirname(linked))) && path.basename(linked) === "repository")) continue;
+          await assertPlainIsolationPath(linked);
+          await this.#runOwned(["worktree", "remove", "--force", "--force", "--", linked], {
             cwd: repository, lease: owner, timeoutMs: 120_000,
           });
-          removed.worktrees.push(directory);
+          removed.worktrees.push(linked);
         }
         for (const branch of branches) {
           if (!await branchExists(repository, branch)) continue;
@@ -8095,6 +8181,18 @@ export class TaskGitWorkspaceService {
       });
     }
     await lease.assertOwned();
+    for (const captureId of targets.legacyIntegrateCaptures ?? []) {
+      if (!/^[a-f0-9]{24}$/u.test(captureId)) throw Error("Invalid legacy Integrate capture ID");
+      const capture = path.join(this.dataDir, "task-native-merges", captureId);
+      const checkout = path.join(capture, "repository");
+      if (await plainDirectory(checkout)) {
+        await rm(checkout, { recursive: true });
+        removed.worktrees.push(checkout);
+      }
+      const bundle = path.join(capture, "source.bundle");
+      await assertPlainIsolationPath(capture);
+      await rm(bundle, { force: true });
+    }
     const custody = this.#claimNamespace(id);
     if (custody && await plainDirectory(path.dirname(custody.namespace.root))) {
       // The deterministic custody directory is a private repository of this Task.

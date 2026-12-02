@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, open, readFile, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { taskRepositoryKey, taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
 import { MaintenanceOperationStore } from "../persistence/maintenance-operation-store.mjs";
@@ -45,21 +45,31 @@ async function metadata(file) {
 }
 
 
-function sharedClosePaths(layout, captureId) {
+function legacyClosePaths(layout, captureId) {
   if (!/^[a-f0-9]{24}$/u.test(captureId)) throw Error("Invalid shared Accept capture ID");
   const capture = path.join(layout.root, "native-merges", captureId);
   return { capture, repository: path.join(capture, "repository"), journal: path.join(capture, "merge.json") };
 }
 
-async function sharedCloseJournal(layout, task, captureId) {
-  const paths = sharedClosePaths(layout, captureId);
-  await assertPlainIsolationPath(paths.capture);
-  const journal = await metadata(paths.journal);
-  const { identity, objectStorage } = journal.value;
-  if (journal.value.version !== 1 || identity?.policy !== "main-selected-git-merge-v1"
-      || identity.workspaceId !== task.workspaceId || identity.commonGitAppend?.taskId !== task.id
+async function legacyCloseJournal(layout, task, captureId, { discover = false } = {}) {
+  const paths = legacyClosePaths(layout, captureId);
+  let journal;
+  try {
+    await assertPlainIsolationPath(paths.capture);
+    journal = await metadata(paths.journal);
+  } catch (error) {
+    // Without a readable journal there is no Task binding in the old layout.
+    // Once Close has recorded a target, all reads of its original stay strict.
+    if (discover) return null;
+    throw error;
+  }
+  const { identity, objectStorage } = journal.value ?? {};
+  if (journal.value?.version !== 1 || identity?.policy !== "main-selected-git-merge-v1"
+      || identity.workspaceId !== task.workspaceId
+      || (layout.receipt ? identity.commonGitAppend?.taskId !== task.id : identity.commonGitAppend != null)
       || !Array.isArray(identity.tasks) || identity.tasks.length !== 1 || identity.tasks[0]?.taskId !== task.id
       || hash(JSON.stringify(identity, null, 2) + "\n").slice(0, 24) !== captureId) return null;
+  if (!layout.receipt) return { ...paths, journalSha256: journal.sha256 };
   if (objectStorage ? objectStorage.kind !== RELEASE_WORKTREE_KIND || !path.isAbsolute(objectStorage.gitDir ?? "")
       || !sameReleasePath(path.dirname(objectStorage.gitDir), path.join(layout.receipt.plan.primaryGitCommonDir, "worktrees"))
       : journal.value.provisioningObjects !== true) return null;
@@ -68,8 +78,9 @@ async function sharedCloseJournal(layout, task, captureId) {
 }
 
 // Physical target pins are written to the original Close intent by its caller.
-// The legacy standalone owner and its explicit archive disposition stay separate.
-export async function planSharedReleaseCopiesForClose({ layout, task, repositoryRoot, gitAt }) {
+// Shared and standalone captures have identical Task identity, but only a
+// shared capture has a registration in the primary Git common directory.
+export async function planLegacyReleaseCopiesForClose({ layout, task, repositoryRoot, gitAt }) {
   const nativeRoot = path.join(layout.root, "native-merges");
   await assertPlainIsolationPath(nativeRoot);
   const entries = await readdir(nativeRoot, { withFileTypes: true }).catch(error => {
@@ -79,11 +90,15 @@ export async function planSharedReleaseCopiesForClose({ layout, task, repository
   const copies = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || !/^[a-f0-9]{24}$/u.test(entry.name)) continue;
-    const candidate = await sharedCloseJournal(layout, task, entry.name).catch(missing);
+    const candidate = await legacyCloseJournal(layout, task, entry.name, { discover: true });
     if (!candidate) continue;
     await assertPlainIsolationPath(candidate.repository);
     const root = await directory(candidate.repository).catch(missing);
     if (!root) continue; // An interrupted provision may have no checkout yet.
+    if (!layout.receipt) {
+      copies.push({ repositoryRoot, captureId: entry.name, journalSha256: candidate.journalSha256, root, standalone: true });
+      continue;
+    }
     const gitDir = await assertOwnedLinkedCheckout({ root: candidate.repository, primaryRoot: repositoryRoot,
       commonDir: layout.receipt.plan.primaryGitCommonDir, reason: candidate.reason, gitAt });
     if (candidate.gitDir && !sameReleasePath(candidate.gitDir, gitDir)) {
@@ -95,8 +110,27 @@ export async function planSharedReleaseCopiesForClose({ layout, task, repository
   return copies;
 }
 
-export async function retireSharedReleaseCopyForClose({ layout, task, target, gitAt, assertCurrent, assertUnpinned }) {
-  const owned = await sharedCloseJournal(layout, task, target.captureId);
+export async function retireLegacyReleaseCopyForClose({ layout, task, target, gitAt, assertCurrent }) {
+  const owned = await legacyCloseJournal(layout, task, target.captureId);
+  if (target.standalone) {
+    if (layout.receipt || owned?.journalSha256 !== target.journalSha256) throw Error("Standalone Accept Close authority changed");
+    const { capture, repository } = owned;
+    const readRoot = async () => {
+      await assertCurrent();
+      const fresh = await legacyCloseJournal(layout, task, target.captureId);
+      if (fresh?.journalSha256 !== target.journalSha256) throw Error("Standalone Accept journal changed");
+      const physical = await directory(repository).catch(missing);
+      if (physical && !equal(physical, target.root)) throw Error("Standalone Accept checkout was replaced");
+      return physical;
+    };
+    const physical = await readRoot();
+    if (physical) {
+      await assertTechnicalGroupProcessQuiescent(repository);
+      if (await readRoot()) await rm(repository, { recursive: true });
+    }
+    await rm(path.join(capture, "source.bundle"), { force: true });
+    return physical ? "removed" : "already-removed";
+  }
   if (!owned || owned.journalSha256 !== target.journalSha256 || layout.receipt.digest !== target.migrationDigest
       || owned.gitDir && !sameReleasePath(owned.gitDir, target.gitDir)) throw Error("Shared Accept Close authority changed");
   const { repository, reason } = owned;
@@ -107,7 +141,7 @@ export async function retireSharedReleaseCopyForClose({ layout, task, target, gi
     await assertCurrent();
     await assertPlainIsolationPath(repository);
     await assertPlainIsolationPath(gitDir);
-    const fresh = await sharedCloseJournal(layout, task, target.captureId);
+    const fresh = await legacyCloseJournal(layout, task, target.captureId);
     if (fresh?.journalSha256 !== target.journalSha256) throw Error("Shared Accept journal changed");
     const physical = await present();
     if (physical.root && !equal(physical.root, target.root)
@@ -119,7 +153,6 @@ export async function retireSharedReleaseCopyForClose({ layout, task, target, gi
   if (!initial.root || !initial.registration) throw Error("Shared Accept worktree removal is incomplete");
 
   const lockFile = path.join(gitDir, "locked");
-  await assertUnpinned(repository);
   await assertTechnicalGroupProcessQuiescent(repository);
   await assertAdmitted();
   const locked = await lstat(lockFile).catch(missing);
