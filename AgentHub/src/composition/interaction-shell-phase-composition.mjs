@@ -203,6 +203,7 @@ export function createInteractionShellPhase({
       approvalController: clients.approvalController,
       taskDiffs: provider.taskDiffs,
       managedRunLifecycle: provider.managedRunLifecycle,
+      turnEndDelivery: provider.turnEndDelivery,
       deferredInputs: provider.deferredInputs,
       composerTransfers: provider.composerTransfers,
       taskProgress: {

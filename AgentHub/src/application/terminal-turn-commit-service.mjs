@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence } from "../domain/provider-run-terminal.mjs";
 import { providerTurnAcceptance } from "../domain/task-runs.mjs";
 import { providerTerminalCompletionTime, terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 
 import {
   consistentInterstreamRecordIdentity,
+  interstreamMessageDetails,
   normalizeInterstreamClientUserMessageId,
+  sameAuditedInterstreamOrigin,
 } from "../domain/interstream-message.mjs";
 
 function usageIdentity(completion) {
@@ -24,6 +27,39 @@ function terminalKey(value) {
   return [value?.provider, value?.threadId, value?.turnId]
     .map((part) => String(part ?? "").trim())
     .join("\0");
+}
+
+// Compatibility for retained terminals written while rollout-body auditing
+// replaced the admitted origin. Remove with support for those retained rows.
+function matchesLegacyInterstreamConflict(terminal, command, record) {
+  const { payload, terminalRevision } = terminal;
+  const { completion, history, identity } = payload ?? {};
+  const id = command.clientUserMessageId;
+  if (!command.exactReceipt || !id.startsWith("mcp:") || record?.state !== "started"
+    || record.revision !== command.revision || !command.runId
+    || terminal.provider !== "codex" || payload?.commandIdentityConflicted
+    || history?.commandIdentityConflicted !== true || terminalRevision !== payload.terminalRevision
+    || identity?.terminalRevision !== terminalRevision
+    || [identity, history, completion].some(value => terminalKey(value) !== terminalKey(terminal))
+    || history.operationKind !== "user-turn" || completion.operationKind !== "user-turn"
+    || history.id !== command.runId || completion.runId !== command.runId
+    || !Array.isArray(history.userMessages)
+    || record.receipt?.provider !== terminal.provider || record.receipt?.threadId !== terminal.threadId
+    || history.clientUserMessageId || completion.clientUserMessageId
+    || history.messageOrigin || completion.messageOrigin) return false;
+
+  const { id: startId } = terminalMessageCommandEvidence({
+    history: { ...history, commandIdentityConflicted: false },
+  }, terminal);
+  const receiptOrigin = record.receipt?.result?.origin;
+  const retainedOrigin = interstreamMessageDetails(history.promptPreview)?.origin;
+  const strippedRoot = history.userMessages.filter(message =>
+    message?.role === "user" && message.kind === "interstream" && message.itemId === id
+    && !message.clientUserMessageId && !message.origin && !message.messageOrigin
+    && /^(?:codex-rollout|codex-app-server):[a-f0-9]{64}$/u.test(message.sourceOccurrenceId ?? ""));
+  return startId === id && record.result?.clientUserMessageId === id
+    && record.receipt?.result?.clientUserMessageId === id && id === `mcp:${receiptOrigin?.requestId}`
+    && strippedRoot.length === 1 && sameAuditedInterstreamOrigin(retainedOrigin, receiptOrigin);
 }
 
 function responseAttachments(value) {
@@ -465,6 +501,26 @@ export class TerminalTurnCommitService {
     return { reconciled };
   }
 
+  async reconcileConflictedCommands({ activeRun }) {
+    let reconciled = 0;
+    for (const command of this.messageCommands.acceptedTerminalCommands()) {
+      await setImmediate();
+      if (command.provider !== "codex" || !command.exactReceipt || activeRun(command)) continue;
+      const current = await this.store.get(command);
+      if (!current || !matchesLegacyInterstreamConflict(
+        current, command, this.messageCommands.messageCommand(command.clientUserMessageId),
+      )) continue;
+      if (current.terminalRevision > 1) {
+        const prior = await this.store.commandRecoveryEvidence(current, current.terminalRevision - 1);
+        if (prior?.id !== command.clientUserMessageId || prior?.runId !== command.runId) continue;
+      }
+      if (await this.#reconcileTerminal(current, {
+        startupCommand: command, activeRun, legacyHistoryConflict: true,
+      })) reconciled++;
+    }
+    return { reconciled };
+  }
+
   async pending(options) {
     const items = await this.store.pending(options);
     if (options?.channel === "telegram") return items;
@@ -566,13 +622,14 @@ export class TerminalTurnCommitService {
 
   async #reconcileTerminal(terminal, {
     startupCommand = null, recoveryReadMs = null, pendingCommandId = "", activeRun = () => false,
+    legacyHistoryConflict = false,
   } = {}) {
     if (!terminal || !this.messageCommands) return false;
     const completion = terminal.payload?.completion ?? {};
     const history = terminal.payload?.history ?? {};
     const lookupStarted = performance.now();
     const evidence = terminalMessageCommandEvidence(terminal.payload, terminal);
-    if (evidence.conflicted) {
+    if (evidence.conflicted && !legacyHistoryConflict) {
       await this.store.acknowledgeCommand?.(terminal, { error: "conflicting terminal command identity", readback: false });
       return true;
     }
@@ -587,6 +644,9 @@ export class TerminalTurnCommitService {
       return true;
     }
     const record = this.messageCommands.messageCommand?.(clientUserMessageId);
+    if (legacyHistoryConflict && (record?.state !== "started" || record.revision !== matching?.revision)) {
+      return false;
+    }
     const boundResults = [record?.result, record?.receipt?.result].filter(result =>
       result?.providerAccepted === true || result?.terminalRevision > 0);
     if (record && (boundResults.some(result => result.provider && result.threadId && result.turnId
@@ -620,12 +680,13 @@ export class TerminalTurnCommitService {
       const command = {
         clientUserMessageId,
         ...(record ? { expectedRevision: record.revision } : {}),
-        expectedStates: [
+        expectedStates: legacyHistoryConflict ? ["started"] : [
           "accepted", "queued", "attention-required", "dispatching", "started", "unknown",
           "completed", "failed", "cancelled",
         ],
         state: commandState,
-        authoritativeTerminal: true,
+        authoritativeTerminal: !legacyHistoryConflict,
+        requireUniqueProviderAcceptance: legacyHistoryConflict,
         result: {
           accepted: true,
           completed: commandState === "completed",
@@ -649,11 +710,12 @@ export class TerminalTurnCommitService {
         },
       };
       const transition = async () => {
-        if (activeRun(terminal)) return null;
+        if (activeRun(legacyHistoryConflict ? matching : terminal)) return null;
         return { outcome: await this.messageCommands.transitionMessageCommand(command) };
       };
       const applied = this.store.withCurrentCommandRevision
-        ? await this.store.withCurrentCommandRevision(terminal, clientUserMessageId, transition)
+        ? await this.store.withCurrentCommandRevision(terminal, clientUserMessageId, transition,
+          { requireNoCommandIntent: legacyHistoryConflict })
         : await transition();
       if (!applied) {
         trace?.finish({ outcome: "cancelled", metadata: { reason: "active-claim-or-stale-terminal" } });
@@ -665,6 +727,9 @@ export class TerminalTurnCommitService {
         this.logger.error(`Cannot reconcile terminal message command ${clientUserMessageId}: state conflict`);
         return false;
       }
+      // The old writer never created a command intent for this conflict.
+      // Recovery settles only the ledger and leaves the saved outbox intact.
+      if (legacyHistoryConflict) return outcome?.changed === true;
       const reconciled = outcome?.changed === true
         || outcome?.idempotent === true
         || outcome?.record == null;

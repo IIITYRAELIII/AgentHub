@@ -17,12 +17,14 @@ const MUTATION_ACTIONS = Object.freeze([
   "usage-sync", "usage-sync-status", "usage-sync-now", "usage-sync-invite", "usage-sync-enroll",
   "usage-sync-device-label",
   "message-pin-set", "message-pins-clear",
+  "reconcile-terminal-commands",
 ]);
 
 const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
   "refresh-model-catalog",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
+  "reconcile-terminal-commands",
 ]);
 
 /**
@@ -98,6 +100,12 @@ export function createDesktopApplicationRouter({
       "manual-cancel-dependency-wait": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Dependency cancellation requires authenticated Desktop IPC");
         return handlers.cancelDesktopDependencyWait(params);
+      },
+      "reconcile-terminal-commands": (_params, context) => {
+        if (context?.source !== "desktop-control") {
+          throw new Error("Terminal command recovery requires authenticated Desktop IPC");
+        }
+        return handlers.reconcileTerminalCommands();
       },
       "installer-wait-cutover": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Installer wait requires authenticated Desktop IPC");

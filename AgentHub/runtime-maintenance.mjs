@@ -23,6 +23,11 @@ export async function runtimeMaintenance(action, input) {
     throw new TypeError("Maintenance requires an absolute runtimeRoot");
   }
   if (action === "status") return runtimeStatus({ runtimeRoot: input.runtimeRoot, requireProcessEvidence: true });
+  if (action === "reconcile-terminal-commands") {
+    if (typeof input.requestId !== "string" || !input.requestId.trim()) throw new TypeError("Recovery request ID is required");
+    return callDesktopControl(action, {}, { runtimeRoot: input.runtimeRoot, commandId: input.requestId.trim(),
+      timeoutMs: 120_000 });
+  }
   if (action === "verify") return verifyInstalledRuntime(input);
   if (["manual-locks", "manual-lock-retire", "manual-lock-command"].includes(action)) {
     const locks = new ManualLockControl({ runtimeRoot: input.runtimeRoot });

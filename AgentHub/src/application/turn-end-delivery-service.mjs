@@ -3,6 +3,7 @@ import { conciseTurnTitle } from "./turn-title.mjs";
 import { normalizeServiceTier } from "../domain/token-usage.mjs";
 import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
+import { taskRunIsActive } from "../domain/task-runs.mjs";
 
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
@@ -340,6 +341,15 @@ export class TurnEndDeliveryService {
     await this.#migrateLegacyProjections(legacy.filter(item => !committed.has(turnEndKey(item))), { required: true });
     return this.terminalCommits.reconcileStartupCommands({
       activeRun: identity => (this.taskRuns?.values?.() ?? []).some(run => turnEndKey(run) === turnEndKey(identity)),
+    });
+  }
+
+  reconcileConflictedCommands(isReady) {
+    if (!isReady()) throw new Error("Terminal command recovery requires a Ready runtime");
+    return this.terminalCommits.reconcileConflictedCommands({
+      activeRun: identity => !isReady() || this.taskRuns.values().some(run => taskRunIsActive(run)
+        && run.provider === identity.provider && run.threadId === identity.threadId
+        && (run.turnId === identity.turnId || run.clientUserMessageId === identity.clientUserMessageId)),
     });
   }
 

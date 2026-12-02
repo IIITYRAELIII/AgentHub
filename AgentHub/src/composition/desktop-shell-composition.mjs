@@ -75,6 +75,7 @@ export function createDesktopShellComposition({
     approvalController,
     taskDiffs,
     managedRunLifecycle,
+    turnEndDelivery,
     deferredInputs, composerTransfers,
     taskProgress,
     taskExternalActivity,
@@ -571,6 +572,9 @@ export function createDesktopShellComposition({
     },
     services: {
       startManualCompaction: (target) => streamContextMaintenance.compact(target),
+      reconcileTerminalCommands: () => turnEndDelivery.reconcileConflictedCommands(
+        () => agentHubRuntimeHealth.snapshot().ready && !hostState.stopping,
+      ),
       deferredInputs, composerTransfers,
       saveState,
       persistDeferredIntake: (item, destination, fallbackReceipt = null) => runtimeStateStore.saveDeferredIntake({
