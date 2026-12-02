@@ -20,13 +20,14 @@ const exec = promisify(execFile);
 async function git(cwd, ...args) {
   return String((await exec("git", args, { cwd, windowsHide: true })).stdout).trim();
 }
-async function fixture(t) {
+async function fixture(t, { wipOverrides = false } = {}) {
   // The native Windows Job proof adds a full digest and an atomic-write suffix.
   const root = await mkdtemp(path.join(os.tmpdir(), "ah-cl-"));
   const primary = path.join(root, "primary");
   await mkdir(primary);
   await git(primary, "init", "--initial-branch=main");
   await writeFile(path.join(primary, "app.txt"), "main\n");
+  if (wipOverrides) await writeFile(path.join(primary, ".gitignore"), "!/WIP/\n!/WIP/**\n");
   await git(primary, "add", ".");
   await git(primary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "main");
   const databaseFile = path.join(root, "tasks.sqlite");
@@ -124,7 +125,7 @@ test("a separate Task Test history refusal is durably failed before dev mutation
 });
 
 test("real conflict saves a terminal failed lifecycle with file and revision evidence", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { wipOverrides: true });
   const a = await f.create("A"), b = await f.create("B");
   await writeFile(path.join(a.root, "app.txt"), "A\n");
   await f.status(a.task.id, "testing", "test-a");
@@ -155,7 +156,10 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(path.dirname(path.dirname(path.dirname(conflictRoot))), taskRoot);
   const [prepared] = await f.taskGitWorkspaces.describe(b.task.id);
   await writeFile(path.join(b.root, "WIP", "scratch.txt"), "temporary work");
+  await git(b.root, "add", "-A");
+  assert.equal(await git(b.root, "ls-files", "--", "WIP/"), "");
   assert.equal(await git(b.root, "status", "--porcelain", "--untracked-files=all"), "");
+  assert.equal(await readFile(path.join(b.root, ".gitignore"), "utf8"), "!/WIP/\n!/WIP/**\n");
   await writeFile(path.join(b.root, "app.txt"), "dirty task checkout");
   const close = () => f.lifecycle.complete({ taskId: b.task.id, operationId: "close-conflict", completionMode: "close" });
   const finalize = f.taskBoard.finalizeCleanupTransition.bind(f.taskBoard);

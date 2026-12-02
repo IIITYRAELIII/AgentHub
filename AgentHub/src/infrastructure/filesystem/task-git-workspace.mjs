@@ -3420,28 +3420,29 @@ export class TaskGitWorkspaceService {
     const scratch = path.join(projectRoot, "WIP");
     await assertPlainIsolationPath(scratch);
     const relative = path.relative(worktree, scratch).split(path.sep).join("/");
-    const ignored = () => gitMaybe(["check-ignore", "--no-index", "--", relative + "/"], { cwd: worktree });
-    if (!await ignored()) {
-      // Linked worktrees share info/exclude. Serialize edits to that one file.
-      const exclude = path.resolve(worktree, await this.#runOwned(["rev-parse", "--git-path", "info/exclude"], {
-        cwd: worktree, lease,
-      }));
-      await withInterprocessLocks([exclude + ".agent-hub"], async () => {
-        if (await ignored()) return;
-        await lease.assertOwned();
-        await assertPlainIsolationPath(path.dirname(exclude));
-        const file = await lstat(exclude).catch(error => {
-          if (error.code === "ENOENT") return null;
-          throw error;
-        });
-        if (file && (!file.isFile() || file.isSymbolicLink())) throw Error("Git exclude is not a plain file");
-        await mkdir(path.dirname(exclude), { recursive: true });
-        const pattern = relative.replace(/[\\*!?#[\] ]/gu, "\\$&");
-        await appendFile(exclude, "\n/" + pattern + "/\n", "utf8");
-      });
-    }
+    const ignored = target => gitMaybe(["check-ignore", "--no-index", "--", target], { cwd: worktree });
     await lease.assertOwned();
     await mkdir(scratch, { recursive: true });
+    if (await ignored(relative + "/")) return;
+
+    // A worktree-local WIP rule takes precedence over tracked ancestor rules.
+    // The wildcard ignores this control file itself and every scratch child.
+    const ignoreFile = path.join(scratch, ".gitignore");
+    const file = await lstat(ignoreFile).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (file && (!file.isFile() || file.isSymbolicLink() || file.nlink !== 1)) {
+      throw Error("WIP ignore must be a plain local file");
+    }
+    const rules = file ? await readFile(ignoreFile, "utf8") : "";
+    if (rules.split(/\r?\n/u).filter(line => line && !line.startsWith("#")).at(-1) !== "*") {
+      const tracked = await this.#runOwned(["ls-files", "--", relative + "/.gitignore"], { cwd: worktree, lease });
+      if (tracked) throw Error("Tracked WIP/.gitignore does not ignore all scratch files");
+      await lease.assertOwned();
+      await appendFile(ignoreFile, rules ? "\n*\n" : "*\n", "utf8");
+    }
+    if (!await ignored(relative + "/.agent-hub-wip-probe")) throw Error("WIP scratch is not ignored");
   }
 
   async #prepareOwned({ taskId, taskNumber, projectRoot, lease, dependencyMode, dependencyOverrideReason, claimOperationId }) {
