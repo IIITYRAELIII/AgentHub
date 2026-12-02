@@ -208,6 +208,7 @@ for (const width of [1440, 390]) test(`переключатель роли ос�
     assert.match(instructions, /GitHub Release/u);
     assert.match(instructions, /только если этого требуют правила Workspace/u);
     assert.match(instructions, /после уже опубликованного выпуска относятся к следующему/u);
+    assert.match(instructions, /При необходимости объедини их в рабочей ветке задачи\. Покажи пользователю входящие изменения и общий результат\. Получи его согласие до Integrate, принятия, внесения в PreRelease или публикации\./u);
     assert.match(instructions, /обычным Close\. При этом Hub удаляет рабочую папку целиком и ветку задачи/u);
     assert.match(instructions, /Ручной Close доступен в любое время[^.]+предварительного просмотра очистки и чистой рабочей папки/u);
     assert.doesNotMatch(instructions, /после подтверждения preview/u);

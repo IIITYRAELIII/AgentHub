@@ -35,6 +35,7 @@ test("Task workflow renders every rule as a visible tooltip paragraph", async ()
   assert.match(help, /закрыть вручную через Close в любое время/u);
   assert.match(help, /закрывает вошедшие в релиз задачи после выпуска/u);
   assert.match(help, /При любом Close Hub удаляет рабочую папку целиком и ветку задачи/u);
+  assert.match(help, /Если Workspace требует публикацию, сначала подтверди её и сверь опубликованные файлы с проверенной установленной версией\. Затем переведи вошедшие задачи в Done и закрой их\./u);
   assert.match(help, /один репозиторий[^\n]+git worktree/u);
   assert.match(help, /закреплённого SHA PreRelease[^.]+worktree/u);
   assert.equal(workflow.renderTooltip(container), true);
