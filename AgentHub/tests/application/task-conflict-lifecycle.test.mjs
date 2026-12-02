@@ -127,6 +127,7 @@ test("a separate Task Test history refusal is durably failed before dev mutation
 test("real conflict saves a terminal failed lifecycle with file and revision evidence", async (t) => {
   const f = await fixture(t, { wipOverrides: true });
   const a = await f.create("A"), b = await f.create("B");
+  const originalIgnore = await readFile(path.join(b.root, ".gitignore"));
   await writeFile(path.join(a.root, "app.txt"), "A\n");
   await f.status(a.task.id, "testing", "test-a");
   const devBefore = await git(f.primary, "rev-parse", "dev");
@@ -159,7 +160,7 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   await git(b.root, "add", "-A");
   assert.equal(await git(b.root, "ls-files", "--", "WIP/"), "");
   assert.equal(await git(b.root, "status", "--porcelain", "--untracked-files=all"), "");
-  assert.equal(await readFile(path.join(b.root, ".gitignore"), "utf8"), "!/WIP/\n!/WIP/**\n");
+  assert.deepEqual(await readFile(path.join(b.root, ".gitignore")), originalIgnore);
   await writeFile(path.join(b.root, "app.txt"), "dirty task checkout");
   const close = () => f.lifecycle.complete({ taskId: b.task.id, operationId: "close-conflict", completionMode: "close" });
   const finalize = f.taskBoard.finalizeCleanupTransition.bind(f.taskBoard);
