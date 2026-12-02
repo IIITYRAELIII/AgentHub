@@ -1311,7 +1311,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             installer.autonomous_worker(request)
                         stop.assert_not_called()
                         launch.assert_not_called()
-                        self.assertEqual(calls, ["previous", "package-preflight", "wait-probe"])
+                        self.assertEqual(calls, ["previous", "package-preflight", "package-preflight", "wait-probe"])
                         self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
                         continue
                     with self.assertRaisesRegex(installer.RetirementScopeChanged, "Host changed"):
@@ -1320,7 +1320,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     self.assertEqual(stop.call_args.kwargs["expected_host"], host)
                     launch.assert_not_called()
                     self.assertEqual(terminate.call_count, int(change_after_attempt))
-                prefix = ["previous", "package-preflight"]
+                prefix = ["previous", "package-preflight", "package-preflight"]
                 if mode == "force":
                     prefix += ["create", "codex-preflight", "force-begin"]
                 else:
@@ -1381,7 +1381,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 with self.assertRaisesRegex(RuntimeError, "Installer owner package-install exited 1"):
                     installer.autonomous_worker(request)
                 launch.assert_not_called()
-            self.assertEqual(actions, ["previous", "package-preflight", "create", "codex-preflight", "force-begin",
+            self.assertEqual(actions, ["previous", "package-preflight", "package-preflight", "create", "codex-preflight", "force-begin",
                                        "apply-begin", "package-install", "unknown", "wait-wake"])
             self.assertIn("Previous runtime lexical launch root could not be verified",
                           (cache/"worker.log").read_text(encoding="utf-8"))
@@ -1515,7 +1515,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     retire.assert_not_called()
                     self.assertTrue(all(Path(call.args[0][0]).name.lower() in ("node", "node.exe")
                                         for call in launch.call_args_list))
-                self.assertEqual(stages, ["previous", "package-preflight"] + (["wait-probe"] if eligible else []))
+                self.assertEqual(stages, ["previous", "package-preflight"]
+                                 + (["package-preflight", "wait-probe"] if eligible else []))
                 self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
                 self.assertFalse((cache/"backup").exists())
                 if not eligible:
@@ -1672,7 +1673,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 stop = mocks.enter_context(patch.object(installer, "stop_selected"))
                 installer.autonomous_worker(request)
                 stop.assert_called_once_with(root, inspect_only=True)
-            self.assertEqual(calls, ["previous", "package-preflight", "create", "codex-preflight", "codex-preflight-blocked"])
+            self.assertEqual(calls, ["previous", "package-preflight", "package-preflight",
+                                     "create", "codex-preflight", "codex-preflight-blocked"])
             original_readback = installer.read_update_original(root, "codex-preflight-test")
             status = installer.original_status("codex-preflight-test", original_readback)
             self.assertEqual(status["status"], "failed")
