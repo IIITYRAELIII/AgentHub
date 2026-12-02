@@ -330,6 +330,8 @@ export class RuntimeStateStore {
   async load() {
     const legacyCurrent = readMergedRuntimeState(this.#database);
     this.#messageCommands.migrateLegacy(legacyCurrent);
+    await this.#snapshotWrites.run(() => this.#messageCommands.recoverComposerCancellations(legacyCurrent),
+      { timeoutMs: 5_000 });
     const current = this.#messageCommands.overlay(legacyCurrent);
     if (current) {
       await archiveLegacyFiles(
@@ -348,6 +350,8 @@ export class RuntimeStateStore {
     if (!legacy.value) return { value: null, source: null, recovered: this.#recoveredDatabase };
     this.#messageCommands.migrateLegacy(legacy.value);
     await this.save(legacy.value);
+    await this.#snapshotWrites.run(() => this.#messageCommands.recoverComposerCancellations(legacy.value),
+      { timeoutMs: 5_000 });
     await archiveLegacyFiles(
       this.#dataDir,
       [this.#legacyFile, this.#legacyBackupFile],
@@ -470,13 +474,14 @@ export class RuntimeStateStore {
     return this.#messageCommands.deferredInputForCancellation(identity);
   }
 
-  cancelDeferredInput(item) {
+  cancelDeferredInput(item, options) {
+    if (options?.checkComposer) return this.#messageCommands.cancelQueuedInput(item, options);
     const span = this.#commandTrace?.startBestEffortSpan?.({
       commandId: item.clientUserMessageId, stage: "durable-command-cancel", transport: "desktop",
       metadata: { itemId: item.id },
     });
     try {
-      const outcome = this.#messageCommands.cancelQueuedInput(item);
+      const outcome = this.#messageCommands.cancelQueuedInput(item, options);
       span?.finish({ outcome: "succeeded", metadata: { owned: outcome.owned, duplicate: outcome.duplicate === true } });
       return Promise.resolve(outcome);
     } catch (error) {

@@ -13,7 +13,7 @@ export function createDesktopRunInputComposition({
   desktopDeferredInput,
 }) {
   const transferMethods = [
-    "configure", "ready", "remember", "forget", "resolve", "claim", "consume", "has", "snapshot",
+    "configure", "ready", "remember", "confirm", "forget", "resolve", "claim", "consume", "itemForCommit", "snapshot",
   ];
   if (!composerTransfers || transferMethods.some((name) => typeof composerTransfers[name] !== "function")) {
     throw new TypeError("composerTransfers is required");

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -155,6 +155,207 @@ test("normal cancel durably fences the read original before cleanup and cold reo
   assert.equal(store.messageCommand(item.clientUserMessageId).state, "cancelled");
   assert.deepEqual(restored.activeRuns[0], oldUnknown, "Future-send cancellation is not provider terminal");
   assert.deepEqual(item, original);
+});
+
+test("composer commit fences the durable queue before ACK and recovers an interrupted commit", async t => {
+  for (const recovery of ["confirmed", "interrupted", "original-already-accepted"]) {
+    const directory = await mkdtemp(path.join(tmpdir(), "hub626-composer-"));
+    let store = new RuntimeStateStore({ dataDir: directory });
+    t.after(async () => {
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const item = { id: "original-item", clientUserMessageId: "original-message",
+      provider: "codex", threadId: "thread", streamId: "stream", projectRoot: directory,
+      input: "queued draft", persistentFiles: true, temporaryFiles: [] };
+    const queuedInputs = new Map([[item.id, item]]);
+    const receipts = new MessageReceiptRegistry();
+    receipts.reserve(item, "exact-fingerprint", { id: item.id, accepted: true, deferred: true, queued: true });
+    const composerTransfers = new DeferredComposerTransferRegistry();
+    const presentation = new DeferredInputPresentationService({ receipts, describeAttachments: () => [] });
+    await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+    const service = createService(item, {
+      pendingInputs: new Map(), queuedInputs, composerTransfers,
+      saveState: () => store.save({ queuedInputs: [...queuedInputs.values()],
+        desktopMessageReceipts: receipts.snapshot(), deferredComposerTransfers: composerTransfers.snapshot() }),
+      persistCancellation: (value, options) => {
+        if (options.checkComposer) return store.cancelDeferredInput(value, options);
+        assert.equal(store.read().deferredComposerTransfers[0].id, item.id,
+          "the original must remain recoverable before the queue is fenced");
+        if (recovery !== "confirmed") throw new Error("interrupted between durable writes");
+        return store.cancelDeferredInput(value, options);
+      },
+      updateReceipt: (...args) => presentation.updateDesktopReceipt(...args),
+      updateMessage: async () => assert.equal(store.messageCommand(item.clientUserMessageId).state, "cancelled"),
+      startDeferred: async () => assert.fail("editing must never dispatch the original"),
+    });
+    const identity = { id: item.id, clientUserMessageId: item.clientUserMessageId };
+    const prepared = await service.handle({ ...identity, action: "composer-prepare" });
+    const commit = { ...identity, action: "composer-commit", token: prepared.token };
+    if (recovery !== "confirmed") {
+      await assert.rejects(service.handle(commit), /interrupted between durable writes/u);
+      assert.equal(store.messageCommand(item.clientUserMessageId).state, "queued");
+      assert.equal(composerTransfers.resolve(commit, item, { clientUserMessageId: "replacement" }), null);
+    } else {
+      assert.equal((await service.handle(commit)).clientUserMessageId, item.clientUserMessageId);
+      const record = store.messageCommand(item.clientUserMessageId);
+      assert.equal(record.state, "cancelled");
+      assert.equal((await service.handle(commit)).committed, true);
+      assert.equal(store.messageCommand(item.clientUserMessageId).revision, record.revision);
+      await assert.rejects(service.handle({ ...commit, clientUserMessageId: "different-message" }), /уже обработано/u);
+    }
+    if (recovery === "original-already-accepted") {
+      await store.transitionMessageCommand({ clientUserMessageId: item.clientUserMessageId,
+        state: "started", result: { id: item.id, providerAccepted: true, turnId: "accepted-turn" } });
+    }
+    await store.close();
+    store = new RuntimeStateStore({ dataDir: directory });
+    const reopened = (await store.load()).value;
+    assert.equal(reopened.queuedInputs.some(value => value.id === item.id), false);
+    assert.equal(reopened.deferredComposerTransfers[0].item.input, "queued draft");
+    const restoredTransfers = new DeferredComposerTransferRegistry();
+    await restoredTransfers.restore(reopened.deferredComposerTransfers,
+      { cleanup: () => assert.fail("recovery must not delete the original's files") });
+    const restored = restoredTransfers.resolve(commit, item, { clientUserMessageId: "replacement" });
+    const record = store.messageCommand(item.clientUserMessageId);
+    if (recovery === "original-already-accepted") {
+      assert.equal(record.state, "started");
+      assert.equal(record.result.turnId, "accepted-turn");
+      assert.equal(restored, null);
+    } else {
+      assert.equal(record.state, "cancelled");
+      assert.equal(record.result.queued, false);
+      assert.equal(restored.id, item.id);
+    }
+  }
+});
+
+for (const outcome of ["provider accepted", "SQLite busy"]) {
+  test(`composer transfer quota distinguishes ${outcome} from pending ownership`, async t => {
+    const directory = await mkdtemp(path.join(tmpdir(), "hub626-composer-quota-"));
+    const store = new RuntimeStateStore({ dataDir: directory });
+    const ledgerWriter = new DatabaseSync(messageCommandLedgerPath(directory));
+    t.after(async () => {
+      if (ledgerWriter.isTransaction) ledgerWriter.exec("ROLLBACK");
+      ledgerWriter.close();
+      await store.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const file = path.join(directory, "retained.png");
+    await writeFile(file, "original attachment");
+    const first = { id: "original-item", clientUserMessageId: "original-message",
+      provider: "codex", threadId: "thread", streamId: "stream", projectRoot: directory,
+      input: "first", temporaryFiles: [file], persistentFiles: true };
+    const second = { ...first, id: "second-item", clientUserMessageId: "second-message",
+      input: "second", temporaryFiles: [] };
+    const queuedInputs = new Map(), pendingInputs = new Map(), receipts = new MessageReceiptRegistry();
+    for (const item of [first, second]) {
+      queuedInputs.set(item.id, item);
+      receipts.reserve(item, `fingerprint-${item.id}`, { id: item.id, accepted: true, deferred: true, queued: true });
+      await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+    }
+    let now = Date.now(), cleanups = 0, token = 0, interrupted = false;
+    const transfers = new DeferredComposerTransferRegistry({ limit: 1, ttlMs: 1_000, now: () => now,
+      cleanup: async (item) => {
+        cleanups++;
+        if (item.temporaryFiles.length) await rm(file);
+      } });
+    const service = createService(first, {
+      queuedInputs, pendingInputs, composerTransfers: transfers,
+      createComposerTransferId: () => `transfer-${++token}`,
+      saveState: async () => {
+        await store.save({ queuedInputs: [...queuedInputs.values()], desktopMessageReceipts: receipts.snapshot(),
+          deferredComposerTransfers: transfers.snapshot() });
+        if (queuedInputs.has(first.id) || interrupted) return;
+        interrupted = true;
+        if (outcome === "provider accepted") {
+          await store.transitionMessageCommand({ clientUserMessageId: first.clientUserMessageId, state: "started",
+            result: { id: first.id, providerAccepted: true, turnId: "accepted-turn" } });
+        } else {
+          ledgerWriter.exec("BEGIN IMMEDIATE");
+        }
+      },
+      persistCancellation: (value, options) => store.cancelDeferredInput(value, options),
+    });
+    const command = (item, action, handle) => service.handle({
+      id: item.id, clientUserMessageId: item.clientUserMessageId, action, token: handle?.token,
+    });
+    const grant = await command(first, "composer-prepare");
+    const key = { id: first.id, token: grant.token };
+    const replacement = { clientUserMessageId: "replacement" };
+    if (outcome === "provider accepted") {
+      await assert.rejects(command(first, "composer-commit", grant), { code: "ERR_DEFERRED_CANCEL_UNCONFIRMED" });
+      now += 1_001;
+      await assert.rejects(command(first, "composer-commit", grant), /уже обработано/u);
+      assert.deepEqual(transfers.snapshot(), []);
+      assert.equal(transfers.resolve(key, first, replacement), null);
+      assert.equal(store.messageCommand(first.clientUserMessageId).result.turnId, "accepted-turn");
+      assert.throws(() => store.cancelDeferredInput({ ...first, streamId: "foreign-stream" },
+        { composerToken: grant.token }), error => error.code === "ERR_DEFERRED_CANCEL_UNCONFIRMED"
+          && error.composerOwnershipLost === undefined);
+      assert.equal((await command(second, "composer-commit", await command(second, "composer-prepare"))).committed, true);
+      assert.equal(store.messageCommand(second.clientUserMessageId).state, "cancelled");
+      assert.equal(cleanups, 0);
+      assert.equal(await readFile(file, "utf8"), "original attachment");
+      assert.equal(store.read().deferredComposerTransfers.some(item => item.id === first.id), false);
+    } else {
+      await assert.rejects(command(first, "composer-commit", grant), /locked|busy/iu);
+      assert.equal(store.messageCommand(first.clientUserMessageId).state, "queued");
+      assert.equal(transfers.snapshot()[0].ownershipPending, true);
+      assert.equal(await transfers.claim(key, first, replacement), null);
+      assert.equal(cleanups, 0);
+      assert.equal(await readFile(file, "utf8"), "original attachment");
+      ledgerWriter.exec("ROLLBACK");
+      const next = await command(second, "composer-prepare");
+      await assert.rejects(command(second, "composer-commit", next), /переполнено/u);
+      assert.equal((await command(first, "composer-commit", grant)).committed, true);
+      assert.equal(store.messageCommand(first.clientUserMessageId).state, "cancelled");
+      assert.equal(transfers.resolve(key, first, replacement).id, first.id);
+      now += 1_001;
+      assert.equal(transfers.resolve(key, first, replacement), null);
+      await transfers.ready();
+      assert.equal(cleanups, 1);
+      await assert.rejects(readFile(file), { code: "ENOENT" });
+      assert.equal((await command(second, "composer-commit", next)).committed, true);
+    }
+  });
+}
+
+test("composer does not recover an already accepted original from a stale queue row", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub626-composer-"));
+  const store = new RuntimeStateStore({ dataDir: directory });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  for (const action of ["composer-prepare", "composer-commit"]) {
+    const item = { id: `original-${action}`, clientUserMessageId: `message-${action}`,
+      provider: "codex", threadId: "thread", streamId: "stream", projectRoot: directory, input: "queued draft" };
+    const queuedInputs = new Map([[item.id, item]]);
+    const receipts = new MessageReceiptRegistry();
+    receipts.reserve(item, "exact-fingerprint", { id: item.id, accepted: true, deferred: true, queued: true });
+    await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+    let saves = 0;
+    const service = createService(item, {
+      pendingInputs: new Map(), queuedInputs,
+      persistCancellation: (value, options) => store.cancelDeferredInput(value, options),
+      saveState: () => {
+        saves += 1;
+        return store.save({ queuedInputs: [...queuedInputs.values()], desktopMessageReceipts: receipts.snapshot() });
+      },
+      updateReceipt: () => assert.fail("a stale queue row must not replace the accepted receipt"),
+    });
+    const identity = { id: item.id, clientUserMessageId: item.clientUserMessageId };
+    const prepared = action === "composer-commit"
+      ? await service.handle({ ...identity, action: "composer-prepare" }) : null;
+    await store.transitionMessageCommand({ clientUserMessageId: item.clientUserMessageId,
+      state: "started", result: { id: item.id, providerAccepted: true, turnId: "accepted-turn" } });
+    const before = store.messageCommand(item.clientUserMessageId);
+    await assert.rejects(service.handle({ ...identity, action, token: prepared?.token }), /уже принято провайдером/u);
+    assert.deepEqual(store.messageCommand(item.clientUserMessageId), before);
+    assert.equal(saves, prepared ? 1 : 0);
+    assert.equal(queuedInputs.get(item.id), item);
+  }
 });
 
 test("normal cancel refuses stale projection canonical dispatch and failed persistence", async t => {
@@ -490,7 +691,7 @@ test("Desktop deferred composer transfer preserves the whole structured draft be
   });
   assert.equal(committed.committed, true);
   assert.equal(queuedInputs.has(item.id), false);
-  assert.equal(transfers.has({ id: item.id, token: prepared.token }), true);
+  assert.equal(transfers.itemForCommit({ id: item.id, token: prepared.token }).id, item.id);
 });
 
 test("Desktop deferred composer commit is restored with exact ownership and expires fail closed", async () => {
@@ -509,8 +710,18 @@ test("Desktop deferred composer commit is restored with exact ownership and expi
   const prepared = await service.handle({ id: item.id, action: "composer-prepare" });
   await service.handle({ id: item.id, action: "composer-commit", token: prepared.token });
 
-  const restored = new DeferredComposerTransferRegistry({ ttlMs: 1_000, now: () => now });
-  await restored.restore(durableTransfers);
+  let unexpectedCleanups = 0;
+  assert.equal(durableTransfers[0].ownershipPending, true);
+  const pending = new DeferredComposerTransferRegistry({ ttlMs: 1_000, now: () => now,
+    cleanup: async () => { unexpectedCleanups++; } });
+  const key = { id: item.id, token: prepared.token };
+  await pending.restore(durableTransfers);
+  assert.equal(pending.resolve(key, item, { clientUserMessageId: "retry-1" }), null);
+  assert.equal(await pending.claim(key, item, { clientUserMessageId: "retry-1" }), null);
+  let cleaned = 0;
+  const restored = new DeferredComposerTransferRegistry({ ttlMs: 1_000, now: () => now,
+    cleanup: async (owned) => { if (owned.temporaryFiles[0] === "stored.png") cleaned++; } });
+  await restored.restore(transfers.snapshot());
   assert.ok(restored.resolve({ id: item.id, token: prepared.token }, {
     provider: "codex", threadId: "thread-1", streamId: "stream-1",
   }, { clientUserMessageId: "retry-1" }));
@@ -522,6 +733,14 @@ test("Desktop deferred composer commit is restored with exact ownership and expi
   assert.equal(restored.resolve({ id: item.id, token: prepared.token }, {
     provider: "codex", threadId: "thread-1", streamId: "stream-1",
   }, { clientUserMessageId: "retry-1" }), null);
+  await restored.ready();
+  assert.equal(cleaned, 1);
+  await pending.restore(durableTransfers);
+  assert.equal(pending.itemForCommit(key), null);
+  assert.equal(pending.resolve(key, item, { clientUserMessageId: "retry-1" }), null);
+  await pending.ready();
+  assert.equal(pending.snapshot()[0].ownershipPending, true);
+  assert.equal(unexpectedCleanups, 0);
 });
 
 test("Desktop deferred composer treats an unaudited interstream envelope as visible user text", async () => {
@@ -592,6 +811,50 @@ test("Desktop deferred composer transfer release restores the previous queue pau
   assert.equal(item.composerTransfer, undefined);
   assert.equal(item.paused, undefined);
   assert.deepEqual(scheduled, [0]);
+});
+
+test("composer release refuses draft rollback if dispatch wins while the save waits", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub626-composer-release-"));
+  const store = new RuntimeStateStore({ dataDir: directory });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const item = { id: "original-item", clientUserMessageId: "original-message",
+    provider: "codex", threadId: "thread", streamId: "stream", projectRoot: directory, input: "queued draft" };
+  const queuedInputs = new Map([[item.id, item]]);
+  const receipts = new MessageReceiptRegistry();
+  receipts.reserve(item, "exact-fingerprint", { id: item.id, accepted: true, deferred: true, queued: true });
+  await store.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+  const persist = () => store.save({ queuedInputs: [...queuedInputs.values()], desktopMessageReceipts: receipts.snapshot() });
+  const dispatcher = new DeferredInputController({
+    pendingInputs: new Map(), queuedInputs, isBlocked: async () => false, persist,
+    persistDispatch: entry => store.reserveDeferredDispatch(entry, receipts.get(item)),
+    start: async () => {
+      await store.transitionMessageCommand({ clientUserMessageId: item.clientUserMessageId,
+        state: "started", result: { id: item.id, providerAccepted: true, turnId: "accepted-turn" } });
+      return { id: "run", turnId: "accepted-turn" };
+    },
+    updateMessage: async () => {},
+  });
+  const service = createService(item, {
+    pendingInputs: new Map(), queuedInputs, isProcessing: id => dispatcher.isProcessing(id),
+    persistCancellation: (value, options) => store.cancelDeferredInput(value, options),
+    saveState: async () => {
+      if (!item.composerTransfer) await dispatcher.process(item.id);
+      await persist();
+    },
+    scheduleQueued: () => assert.fail("the accepted original must not be scheduled again"),
+  });
+  const identity = { id: item.id, clientUserMessageId: item.clientUserMessageId };
+  const prepared = await service.handle({ ...identity, action: "composer-prepare" });
+  await assert.rejects(service.handle({ ...identity, action: "composer-release", token: prepared.token }), {
+    code: "ERR_DEFERRED_CANCEL_UNCONFIRMED",
+  });
+  assert.equal(queuedInputs.has(item.id), false);
+  const record = store.messageCommand(item.clientUserMessageId);
+  assert.equal(record.state, "started");
+  assert.equal(record.result.turnId, "accepted-turn");
 });
 
 test("Desktop deferred input rejects the legacy text-only edit path", async () => {

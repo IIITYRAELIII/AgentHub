@@ -82,10 +82,14 @@ test("shipped return protocol coalesces repeats and reconciles a lost commit res
         draft: { text: "queued", attachments: [{ id: "file-1" }] },
       };
     },
-    commit: async () => { commitCount += 1; throw new Error("response lost"); },
+    commit: async () => {
+      if (++commitCount === 1) throw new Error("response lost");
+      return { accepted: true, id: "queued-1", committed: true };
+    },
     release: async () => assert.fail("committed item must not be released"),
-    readSnapshot: async () => ({ deferredInputs: [] }),
-    itemPresent: (snapshot, id) => snapshot.deferredInputs.some((item) => item.id === id),
+    readSnapshot: async () => ({ messageReceipts: [{ id: "queued-1", cancelled: true }] }),
+    readOutcome: (snapshot, id) => snapshot.messageReceipts.some((receipt) => receipt.id === id && receipt.cancelled)
+      ? "cancelled" : null,
     bindingTaskId: (binding) => binding.streamId,
     materializeAttachment: async () => ({ name: "one.png", dataUrl: "data:image/png;base64,AA==" }),
     applyDraft: () => { applyCount += 1; return { applied: true }; },
@@ -102,7 +106,7 @@ test("shipped return protocol coalesces repeats and reconciles a lost commit res
   assert.equal(left.reconciled, true);
   assert.equal(right.reconciled, true);
   assert.equal(prepareCount, 1);
-  assert.equal(commitCount, 1);
+  assert.equal(commitCount, 2);
   assert.equal(applyCount, 1);
 });
 
@@ -123,12 +127,13 @@ test("shipped return protocol rolls back only when authoritative queue removal f
     release: async (id, token, traceId) => {
       assert.deepEqual([id, token, traceId], ["queued-1", "transfer-1", "edit-click"]);
       events.push("release");
+      return { accepted: true, id, released: true };
     },
     readSnapshot: async (traceId) => {
       assert.equal(traceId, "edit-click");
       return { deferredInputs: [{ id: "queued-1" }] };
     },
-    itemPresent: (snapshot, id) => snapshot.deferredInputs.some((item) => item.id === id),
+    readOutcome: (snapshot, id) => snapshot.deferredInputs.some((item) => item.id === id) ? "queued" : null,
     bindingTaskId: (binding) => binding.streamId,
     materializeAttachment: async (value) => value,
     applyDraft: () => ({ applied: true }),
@@ -138,7 +143,30 @@ test("shipped return protocol rolls back only when authoritative queue removal f
   });
 
   await assert.rejects(transfer.run({ id: "queued-1", taskId: "task-1", guard: {}, clientTraceId: "edit-click" }), /disk full/u);
-  assert.deepEqual(events, ["rollback", "release", "snapshot"]);
+  assert.deepEqual(events, ["release", "rollback", "snapshot"]);
+});
+
+test("shipped return protocol keeps the draft after a racing commit or already accepted send", async () => {
+  const protocol = await returnProtocol();
+  for (const outcome of ["queued", "sent", null]) {
+    const transfer = protocol.create({
+      prepare: async () => ({ token: "transfer", binding: { streamId: "task-1" }, draft: { text: "original" } }),
+      commit: async () => { throw new Error("response lost"); },
+      release: async () => {
+        assert.equal(outcome, "queued");
+        throw new Error("transfer already owns original");
+      },
+      readSnapshot: async () => ({}),
+      readOutcome: () => outcome,
+      bindingTaskId: (binding) => binding.streamId,
+      applyDraft: () => ({ applied: true }),
+      rollbackDraft: () => assert.fail("ambiguous transfer must preserve the draft"),
+      applySnapshot: () => {},
+      notify: () => assert.fail("the snapshot did not confirm a successful transfer"),
+    });
+    await assert.rejects(transfer.run({ id: "original", taskId: "task-1", guard: {} }), outcome === "sent"
+      ? /уже принято провайдером; черновик сохранён/u : /черновик сохранён/u);
+  }
 });
 
 function contentType(pathname) {
