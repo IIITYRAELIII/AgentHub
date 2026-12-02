@@ -1173,8 +1173,11 @@ replacement wait does not inherit the old process's stages. See ADR-0138.
 ## Chat task lists and Dashboard order
 
 The chat rail projects the selected Workspace's Task order into two lists.
-The Stream list contains Tasks bound to the selected Stream. The Workspace
-list contains the remaining Tasks. Each header collapses its own section.
+With the Stream section expanded, its list contains Tasks bound to the selected
+Stream and the Workspace list contains the remaining Tasks. When the Stream
+section is collapsed, the Workspace list shows every eligible Task in that
+Workspace once, in the same order (ADR-HUB-615). Each header collapses its own
+section.
 The separator divides the available space equally by default and stores the
 user's share by Workspace in browser storage. Switching Streams or collapsing
 a section preserves the share. Each list scrolls within its allocated space.

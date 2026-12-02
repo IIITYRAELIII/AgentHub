@@ -483,10 +483,10 @@
     ));
   }
 
-  function workspaceTaskSectionsForPanel(tasks, workspaceId, streamId) {
+  function workspaceTaskSectionsForPanel(tasks, workspaceId, streamId, { streamCollapsed = false } = {}) {
     const workspaceTasks = workspaceTasksForPanel(tasks, workspaceId);
     const normalizedStreamId = String(streamId ?? "").trim();
-    if (!normalizedStreamId) {
+    if (!normalizedStreamId || streamCollapsed) {
       return Object.freeze({
         streamTasks: [],
         workspaceTasks,
@@ -1046,6 +1046,7 @@
   const statusLanguageButtons = Array.from(document.querySelectorAll?.("[data-task-status-language]") ?? []);
   const workspacePanel = document.querySelector("[data-workspace-task-panel]");
   const activityRail = workspacePanel?.closest("[data-activity-rail]");
+  const streamTaskSection = workspacePanel?.querySelector("[data-stream-task-section]");
   const streamPanelList = document.querySelector("[data-stream-task-list]");
   const workspacePanelList = document.querySelector("[data-workspace-task-list]");
   const activityTaskHeading = document.querySelector("[data-activity-task-heading]");
@@ -3080,7 +3081,9 @@
   }
 
   function renderWorkspacePanelContent() {
-    const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId);
+    const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId, {
+      streamCollapsed: streamTaskSection?.hasAttribute("data-section-collapsed"),
+    });
     const destination = `workspace:${state.selectedWorkspaceId}`;
     pointerPanelTaskDrag.cancelForRerender();
     for (const list of [streamPanelList, workspacePanelList]) {
@@ -3196,6 +3199,7 @@
   }, { passive: true });
   if (typeof MutationObserver === "function") {
     const visibilityObserver = new MutationObserver((records) => {
+      if (records.some((record) => record.target === streamTaskSection)) invalidateProjection(panelProjection);
       syncVisibleProjection();
       if (records.some((record) => record.attributeName === "data-view")) {
         clearScopeTaskDrop();
@@ -3205,6 +3209,7 @@
     });
     visibilityObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-view", "data-surface"] });
     if (activityRail) visibilityObserver.observe(activityRail, { attributes: true, attributeFilter: ["data-task-column-collapsed"] });
+    if (streamTaskSection) visibilityObserver.observe(streamTaskSection, { attributes: true, attributeFilter: ["data-section-collapsed"] });
   }
   taskCardModal?.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !event.defaultPrevented && taskCardIsDocked()) {

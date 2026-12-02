@@ -320,6 +320,8 @@ test("Chat task sections share a Workspace split and collapse independently", { 
     await page.reload({ waitUntil: "load" });
     await setTasks(dense);
     assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await panel.locator("[data-stream-task-list] [data-board-task-id]").count(), 0);
+    assert.equal(await panel.locator("[data-workspace-task-list] [data-board-task-id]").count(), dense.length);
     await streamToggle.click();
     assert.equal(await height(), saved);
     await page.setViewportSize({ width: 1100, height: 540 });
@@ -388,6 +390,7 @@ test("Chat and Dashboard drag use the durable Task order and retain the Stream",
     const ids = (root) => root.locator("[data-board-task-id]").evaluateAll(cards => cards.map(card => card.dataset.boardTaskId));
     const stream = page.locator("[data-stream-task-list]");
     const other = page.locator("[data-workspace-task-list]");
+    const streamToggle = page.locator("[data-stream-task-toggle]");
     await snapshot();
     assert.deepEqual(await ids(stream), [newer.id, older.id]);
     await byId(stream, newer.id).dragTo(byId(other, workspaceTask.id));
@@ -401,10 +404,20 @@ test("Chat and Dashboard drag use the durable Task order and retain the Stream",
     assert.equal(store.task(newer.id).streamId, "stream");
     assert.deepEqual(await ids(stream), [older.id, newer.id]);
 
+    await streamToggle.click();
+    assert.deepEqual(await ids(stream), []);
+    assert.deepEqual(await ids(other), [workspaceTask.id, older.id, newer.id]);
+    await byId(other, newer.id).dragTo(byId(other, workspaceTask.id), {
+      targetPosition: { x: 16, y: 5 },
+    });
+    await applyMove(newer.id, workspaceTask.id);
+    assert.equal(store.task(newer.id).streamId, "stream");
+    assert.deepEqual(await ids(other), [newer.id, workspaceTask.id, older.id]);
+
     await page.locator('[data-view-button="dashboard"]').click();
     await page.locator('[data-task-board-view="workspaces"]').click();
     const column = page.locator('[data-board-column-id="workspace:one"]');
-    assert.deepEqual(await ids(column), [workspaceTask.id, older.id, newer.id]);
+    assert.deepEqual(await ids(column), [newer.id, workspaceTask.id, older.id]);
     await byId(column, newer.id).dragTo(byId(column, older.id));
     await applyMove(newer.id, older.id);
     assert.equal(store.task(newer.id).streamId, "stream");
@@ -415,6 +428,9 @@ test("Chat and Dashboard drag use the durable Task order and retain the Stream",
     await snapshot();
     assert.deepEqual(await ids(column), [newest.id, workspaceTask.id, newer.id, older.id]);
     await page.locator('[data-view-button="chat"]').click();
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.deepEqual(await ids(other), [newest.id, workspaceTask.id, newer.id, older.id]);
+    await streamToggle.click();
     assert.deepEqual(await ids(stream), [newest.id, newer.id, older.id]);
     assert.deepEqual(await ids(other), [workspaceTask.id]);
   } finally { await browser.close(); }
