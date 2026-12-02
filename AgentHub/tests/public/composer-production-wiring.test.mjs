@@ -272,6 +272,65 @@ test("dismisses existing intake refusals across snapshots and reload without hid
   }
 });
 
+for (const activityUnknown of [false, true]) {
+  test(`exact provider start restores a dismissed card before history echo (activityUnknown=${activityUnknown})`, {
+    timeout: 15_000,
+  }, async () => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4_000);
+    try {
+      const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+      const rejected = { ...identity, clientUserMessageId: "original", displayText: "Original user prompt",
+        rejected: true, accepted: false, failed: true, intakeRejected: true };
+      const initial = snapshot([rejected]);
+      const errors = await openFixture(page, { fixtureSnapshot: initial, localWeb: true, surface: "browser" });
+      const prompt = page.getByText(rejected.displayText, { exact: true });
+      const dismiss = page.getByRole("button", { name: "Убрать из чата", exact: true });
+      await prompt.waitFor();
+      await dismiss.click();
+      await prompt.waitFor({ state: "hidden" });
+
+      const run = { id: "run-original", operationKind: "user-turn", projectionState: "active",
+        provider: identity.provider, threadId: identity.threadId,
+        clientUserMessageId: rejected.clientUserMessageId, turnId: "turn-original",
+        providerStart: { state: "accepted-awaiting-first-event", turnId: "turn-original" },
+        prompt: "", userMessages: [] };
+      const update = async (version, tasks) => {
+        const marker = { ...identity, clientUserMessageId: version, turnId: version, displayText: version,
+          accepted: true, providerAccepted: true, completed: true };
+        await page.evaluate((value) => {
+          window.__agentHubFixture.snapshot = value;
+          document.querySelector("[data-provider-connection-retry]").click();
+        }, { ...initial, version, tasks, messageReceipts: [rejected, marker] });
+        await page.getByText(version, { exact: true }).waitFor();
+      };
+      const [current, foreign] = initial.tasks;
+      await update("foreign-run-snapshot", [current, { ...foreign, running: true,
+        run: { ...run, threadId: foreign.threadId } }]);
+      assert.equal(await prompt.count(), 0);
+
+      await update("exact-run-snapshot", [
+        { ...current, running: !activityUnknown, activityUnknown, run: { ...run, activityUnknown } }, foreign,
+      ]);
+      await prompt.waitFor();
+      assert.equal(await prompt.count(), 1);
+      const card = prompt.locator("xpath=ancestor::article");
+      assert.equal(await card.getAttribute("data-turn-id"), run.turnId);
+      assert.equal(await card.getAttribute("data-delivery-state"), activityUnknown ? "accepted" : "running");
+      assert.equal(await dismiss.count(), 0);
+
+      await update("stale-refusal-snapshot", initial.tasks);
+      assert.equal(await prompt.count(), 1);
+      assert.equal(await dismiss.count(), 0);
+      assert.deepEqual(await bridgeCalls(page, "send-message"), []);
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
 test("late rejection cannot downgrade an exact canonical admission", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();

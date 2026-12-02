@@ -835,6 +835,8 @@ function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
   // can replace that card without weakening terminal absorption for real turns.
   const replacesRefusal = message.intakeRejected === true && patch.projectionAuthority === "canonical"
     && patch.providerAccepted === true && Boolean(patch.turnId);
+  if (replacesRefusal && ((taskIdValue && resolvedTaskId !== taskIdValue)
+    || ["provider", "threadId", "streamId"].some(field => patch[field] && patch[field] !== message[field]))) return "";
   Object.assign(message, patch.projectionState && absorbingProjection && !replacesRefusal
     ? window.AgentHubMessageProjection.reduceProjectionEntity(message, { ...message, ...patch })
     : patch);
@@ -3260,23 +3262,28 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       );
     }
     for (const task of snapshot.tasks ?? []) {
-      const clientUserMessageId = String(task.run?.clientUserMessageId ?? "");
-      if (!clientUserMessageId || !runHasAuthoritativeProviderAcceptance(task.run)) continue;
+      const run = task.run;
+      const clientUserMessageId = String(run?.clientUserMessageId ?? "");
+      if (!clientUserMessageId || !runHasAuthoritativeProviderAcceptance(run)
+        || (run.provider && run.provider !== task.provider)
+        || (run.threadId && run.threadId !== task.threadId)) continue;
       const runTaskId = exactSnapshotTaskId(task, snapshot.tasks);
       if (!runTaskId) continue;
       patchOutgoing(runTaskId, clientUserMessageId, {
         provider: task.provider,
         threadId: task.threadId,
-        turnId: String(task.run?.turnId ?? ""),
-        startedAt: activeRunSubmissionTiming(task.run).startedAt,
-        ...nonEmptyAttachmentPatch(task.run?.attachments),
+        ...(task.streamId ? { streamId: task.streamId } : {}),
+        turnId: String(run.turnId ?? ""),
+        startedAt: activeRunSubmissionTiming(run).startedAt,
+        ...nonEmptyAttachmentPatch(run.attachments),
         // The run-level receipt is assigned only when Agent Hub starts a new
         // turn. It identifies the first user item even while Codex history has
         // not yet echoed client_id back to us.
         turnUserSlot: "root",
+        projectionAuthority: "canonical",
         projectionState: "active",
         providerAccepted: true,
-        ...deliveryPatch("running"),
+        ...deliveryPatch(task.activityUnknown || run.activityUnknown ? "accepted" : "running"),
       });
       if (previouslyDeferredClientUserMessageIds.has(clientUserMessageId)) {
         renderTaskMessages(runTaskId, { preserveScroll: true });
