@@ -288,6 +288,7 @@ export function createDesktopShellComposition({
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
+      readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
       readVisualization: async (identity, startedAt, traceTiming) => {
         const lookupStarted = performance.now();
         let file;

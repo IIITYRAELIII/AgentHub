@@ -1138,6 +1138,19 @@ test("desktopRunSnapshot leaves a sparse provider steer unbound from a remaining
   assert.deepEqual(snapshot.userMessages[1].attachments, []);
 });
 
+test("desktopTaskSnapshot carries structural terminal citations with its body", () => {
+  const { desktopTaskSnapshot, entry, state } = fixture({ run: null });
+  const references = [{ index: 1, position: { start: 0, end: 8 } }];
+  state.lastMessage = { ...state.lastMessage, text: "Цитата 1", turnId: "terminal",
+    clientUserMessageId: "original", responseAnnotationReferences: references };
+  const full = desktopTaskSnapshot(entry);
+  assert.deepEqual([full.lastAnswer, full.lastAnswerTurnId, full.lastAnswerClientUserMessageId,
+    full.lastAnswerReferences], ["Цитата 1", "terminal", "original", references]);
+  const compact = desktopTaskSnapshot(entry, { compactSnapshot: true });
+  assert.equal(compact.lastAnswer, "");
+  assert.equal(compact.lastAnswerReferences, undefined);
+});
+
 test("desktopTaskSnapshot preserves task fields and run precedence", () => {
   const { desktopTaskSnapshot, entry } = fixture();
   const snapshot = desktopTaskSnapshot(entry);

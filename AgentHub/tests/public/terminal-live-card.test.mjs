@@ -124,3 +124,125 @@ test("exact positive snapshot final absorbs its run without hiding foreign or un
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+test("snapshot final paints the exact citation before history and keeps it after reload", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4_000);
+    const initial = activeSnapshot("snapshot-citation-active");
+    const user = { ...finalHistory.items[0].messages[0], responseAnnotations: [
+      { text: "Selected fragment", annotation: "Exact comment" },
+    ] };
+    initial.tasks[0].run.userMessages = [user];
+    const pending = { ...finalHistory, version: "citation-pending", items: [{
+      id: "turn-finished", active: true, messages: [user],
+    }] };
+    const answer = "Answer follows Цитата 1";
+    const references = [{ index: 1, position: { start: 15, end: 23 }, target: {
+      clientUserMessageId: user.clientUserMessageId, explicitBatch: true, batchScoped: true,
+    } }];
+    const complete = structuredClone(initial);
+    complete.version = "snapshot-citation-final";
+    const selected = complete.tasks[0];
+    delete selected.run;
+    Object.assign(selected, {
+      running: false, lastAnswer: answer, lastAnswerAt: new Date().toISOString(),
+      lastAnswerTurnId: "turn-finished", lastAnswerRevision: 3,
+      lastAnswerReferences: references, lastAnswerClientUserMessageId: user.clientUserMessageId,
+      latestFinal: { provider: "codex", threadId: "thread-a", turnId: "turn-finished", revision: 3 },
+    });
+    const durable = { ...finalHistory, items: [{ ...finalHistory.items[0], messages: [user, {
+      ...finalHistory.items[0].messages[1], text: answer, responseAnnotationReferences: references,
+    }] }] };
+    const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: pending });
+    await page.waitForFunction(() => document.querySelector("[data-chat-live]")?.hidden === false);
+    await page.evaluate(() => {
+      window.__citationSpans = [];
+      window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__citationSpans.push(...events));
+      window.__firstFinalFrame = new Promise((resolve) => {
+        const observer = new MutationObserver(() => {
+          const log = document.querySelector("[data-chat-log]");
+          if (!log?.textContent.includes("Answer follows")) return;
+          observer.disconnect();
+          const button = log.querySelector("button[data-response-citation-target]");
+          resolve({ text: button?.textContent, fixture: window.__agentHubFixture.history.version });
+        });
+        observer.observe(document.querySelector("[data-chat-log]"), { childList: true, subtree: true, characterData: true });
+      });
+    });
+    await applyFixtureSnapshot(page, complete);
+    await page.waitForFunction(() => document.querySelector("[data-chat-log]")?.textContent.includes("Answer follows"))
+      .catch(async error => {
+        console.log("Snapshot fixture failure", JSON.stringify({ errors, ...await page.evaluate(() => ({
+          selected: document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId,
+          log: document.querySelector("[data-chat-log]")?.textContent,
+          status: window.__agentHubFixture.snapshot.version,
+        })) }));
+        throw error;
+      });
+    const first = await page.evaluate(() => window.__firstFinalFrame);
+    assert.deepEqual(first, { fixture: "citation-pending", text: "Цитата 1Exact comment" });
+    const check = async (target = page) => {
+      const button = target.locator("[data-chat-log] button[data-response-citation-target]");
+      await button.waitFor();
+      assert.equal(await button.count(), 1);
+      await button.click();
+      await target.locator(".msg-annotation-content.is-citation-target").getByText("Selected fragment").waitFor();
+    };
+    await check();
+    const spans = await page.evaluate(async () => {
+      for (let frame = 0; frame < 24; frame++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        await window.AgentHubCommandTrace.flush();
+        if (window.__citationSpans.some(event => event.metadata?.action === "terminal-citation-paint"
+          && event.outcome !== "started")) break;
+      }
+      return window.__citationSpans.filter(event => event.metadata?.action.startsWith("terminal-citation-")
+        && event.outcome !== "started");
+    });
+    assert.deepEqual(spans.map(span => [span.commandId, span.outcome, span.metadata.action]), [
+      [user.clientUserMessageId, "succeeded", "terminal-citation-received"],
+      [user.clientUserMessageId, "succeeded", "terminal-citation-paint"],
+    ]);
+    assert.equal(spans[1].metadata.citationCount, 1);
+    console.log("snapshot citation trace", JSON.stringify(spans));
+    const thinSnapshot = structuredClone(complete);
+    thinSnapshot.version = "body-only-snapshot";
+    delete thinSnapshot.tasks[0].lastAnswerReferences;
+    await applyFixtureSnapshot(page, thinSnapshot);
+    await check();
+    const thinHistory = structuredClone(durable);
+    thinHistory.version = "body-only-history";
+    delete thinHistory.items[0].messages[1].responseAnnotationReferences;
+    const loadHistory = async value => {
+      await page.evaluate(value => {
+        window.__agentHubFixture.history = value;
+      }, value);
+      await page.locator("[data-stream-task-id='stream-b']").first().click();
+      await page.locator("[data-stream-task-id='stream-a']").first().click();
+      await page.waitForFunction(() => document.querySelector('[data-chat-log] [data-item-id="answer-turn-finished"]'))
+        .catch(async error => {
+          console.log("History handoff fixture", JSON.stringify(await page.evaluate(() => ({
+            nodes: Array.from(document.querySelectorAll("[data-chat-log] [data-item-id]"),
+              node => [node.dataset.itemId, node.dataset.messageId, node.dataset.terminalRevision]),
+            reads: JSON.parse(localStorage.getItem("fixture:bridge-log") ?? "[]")
+              .filter(entry => entry.action === "task-history").slice(-3),
+          }))));
+          throw error;
+        });
+    };
+    await loadHistory(thinHistory);
+    await check();
+    await loadHistory(durable);
+    await check();
+    const cold = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    cold.setDefaultTimeout(4_000);
+    const coldErrors = await openFixture(cold, { fixtureSnapshot: thinSnapshot, fixtureHistory: durable });
+    await check(cold);
+    await cold.reload();
+    await cold.evaluate(() => window.AgentHub.showSelectedTask());
+    await check(cold);
+    assert.deepEqual([...errors, ...coldErrors], []);
+  } finally { await browser.close(); }
+});

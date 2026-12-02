@@ -112,6 +112,32 @@
       const matches = batches.filter(batch => batch.candidate[field] === locator[field]);
       return matches.length === 1 ? matches[0] : null;
     };
+    const explicit = (locator, index) => {
+      const id = locator?.clientUserMessageId;
+      if (!scoped || locator.unresolved || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(id ?? "")) return null;
+      const retained = (message.responseAnnotationBatches ?? []).filter(batch =>
+        batch.index === index && batch.clientUserMessageId === id);
+      if (retained.length > 1 || retained[0]?.ambiguous) return null;
+      const matches = values.flatMap((candidate, offset) => candidate?.role === "user"
+        && candidate.provider === message.provider && candidate.threadId === message.threadId
+        && candidate.clientUserMessageId === id && (sameScope(candidate)
+          || (candidate.turnId && candidate.projectionAuthority === "canonical"))
+        ? [{ candidate, offset }] : []);
+      if (matches.length > 1 || matches[0]?.offset >= messageIndex) return null;
+      const batch = retained[0];
+      const verified = batch?.provider === message.provider && batch.threadId === message.threadId
+        && batch.turnId && batch.turnId !== message.turnId && batch.itemId && batch.annotation;
+      if (matches.length) {
+        const match = matches[0];
+        if (verified && match.candidate.turnId !== batch.turnId) return null;
+        return match.candidate.responseAnnotations?.length
+          ? { ...match, ...(verified ? { retained: batch } : {}) } : null;
+      }
+      if (!verified) return null;
+      const responseAnnotations = [];
+      responseAnnotations[index - 1] = batch.annotation;
+      return { candidate: { ...batch, responseAnnotations }, offset: -1, retained: batch };
+    };
     // Old publishers copied one target onto all references, including indices
     // that target could never contain. Repair that known shape by unique index.
     const sample = references[0].target ?? capture;
@@ -131,7 +157,7 @@
       const unique = eligible.length === 1 ? eligible[0] : null;
       let target = null;
       if (locator) {
-        const exact = addressed(locator);
+        const exact = locator.explicitBatch ? explicit(locator, index) : addressed(locator);
         if (exact && !locator.unresolved) {
           if (locator.batchScoped) target = visibleAnnotation(exact, index) ? exact : null;
           else if (legacyBlanket) target = unique;
@@ -142,7 +168,7 @@
       const annotation = getAnnotation(target, index);
       const interactive = Boolean(target && annotation);
       if (interactive) {
-        const key = `${target.offset}\u001f${index}`;
+        const key = `${messageKey(target.candidate, target.offset)}\u001f${index}`;
         if (owned.has(key)) return [];
         owned.add(key);
       }
@@ -161,6 +187,7 @@
         ...(interactive && quote !== originalQuote ? { originalQuote } : {}),
         annotation: comment,
         targetMessageKey: interactive ? messageKey(target.candidate, target.offset) : "",
+        ...(target?.retained ? { retainedAnnotation: target.retained } : {}),
         ...(interactive && source ? { source } : {}),
         interactive,
       }];

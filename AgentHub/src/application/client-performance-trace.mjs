@@ -50,6 +50,11 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
       if (["uploadId", "uploadAttemptId", "messageRequestId", "httpRequestId"].includes(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (key === "uploadState" && ["absent", "expired", "cancelled"].includes(value)) metadata[key] = value;
       if (key === "terminalRevision" && Number.isSafeInteger(value) && value > 0) metadata[key] = value;
+      if (["terminal-citation-received", "terminal-citation-paint", "history-terminal-paint"].includes(action)) {
+        if (key === "source" && ["live-final", "snapshot-final"].includes(value)) metadata[key] = value;
+        if (key === "textRendered" && typeof value === "boolean") metadata[key] = value;
+        if (key === "citationCount" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000) metadata[key] = value;
+      }
       if (key === "startedAtMs" && Number.isSafeInteger(value)
         && value >= now - 86_400_000 && value <= at) metadata[key] = value;
       if (key === "statusCode" && Number.isInteger(value) && value >= 0 && value <= 599) metadata[key] = value;

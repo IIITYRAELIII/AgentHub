@@ -420,16 +420,18 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   New annotated submissions tell the provider to include
   `batch="<clientUserMessageId>"` in the marker. In either delimiter form, an
   explicit batch addresses only that exact annotated user command in the same
-  provider, Thread and turn, even when several commands share the same local
-  index. Codex and Claude live, replay, history, terminal and notification
+  provider and Thread, including a confirmed command from an earlier turn.
+  The command must precede the answer. When it is outside the history window,
+  a bounded indexed lookup verifies the earlier command and supplies only its
+  addressed annotation. Codex and Claude live, replay, history, terminal and notification
   projections share this parser. It consumes every complete
   marker outside Markdown code with a quoted index payload, including after
   ordinary prose, before validating the payload (ADR-0036);
   invalid payloads retain only a readable generic fallback and do not enter
   structured state. Partial markers remain hidden while streaming. The UI
   resolves each valid index to its captured annotated user entity by exact
-  client command, source occurrence or native item identity within the same
-  provider/Thread/turn. Native items and trace groups retain that target across
+  client command, source occurrence or native item identity. Only the explicit
+  batch form may cross a turn boundary. Native items and trace groups retain that target across
   steer, observation, terminal storage and reload; a new input does not retarget
   an existing item. Missing, foreign or ambiguous explicit targets fail closed.
   A native item-start capture takes precedence over a target inferred from
@@ -437,6 +439,11 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   retain it only for the same provider/Thread/turn and native item/group identity;
   a later completion after steer B cannot replace item A's captured target.
   Incoming reference positions and explicit empty lists remain authoritative.
+  A snapshot carrying the exact terminal body also carries its structured
+  references. A subsequent body-only projection preserves previously displayed
+  references only at the same terminal revision and exact body. A trace
+  selection uses the keyed history owner, even when the nested article carries
+  a distinct native message key for body citation or pins.
   Native commentary is projected from its original provider text; its hidden
   response body must not create a second detached citation.
   Legacy references without target metadata retain the nearest preceding

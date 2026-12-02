@@ -130,6 +130,10 @@ function completedLiveAnswer(previous, selected) {
     : "";
 }
 
+function normalizedTerminalCitationReferences(references) {
+  return globalThis.AgentHubMessageView?.normalizedResponseAnnotationReferences?.(references) ?? [];
+}
+
 function completedLiveAgentMessage(previous, selected) {
   const turnId = String(previous?.turnId ?? "").trim();
   const answer = completedLiveAnswer(previous, selected);
@@ -138,6 +142,11 @@ function completedLiveAgentMessage(previous, selected) {
   const completionTime = taskAnswerTurnId === turnId
     ? selected?.lastAnswerAt ?? previous?.time ?? null
     : previous?.time ?? null;
+  const saved = taskAnswerTurnId === turnId && String(selected?.lastAnswer ?? "").trim() === answer
+    ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : [];
+  const live = ["final", "final_answer", "finalAnswer"].includes(previous.responsePhase)
+    && String(previous.text ?? "").trim() === answer
+    ? normalizedTerminalCitationReferences(previous.responseAnnotationReferences) : [];
   return {
     id: `${previous.provider}:${previous.threadId}:${turnId}:completion-overlay:agent`,
     provider: previous.provider,
@@ -151,9 +160,9 @@ function completedLiveAgentMessage(previous, selected) {
     attachments: Array.isArray(previous.attachments)
       ? previous.attachments.map((attachment) => ({ ...attachment }))
       : [],
-    responseAnnotationReferences: Array.isArray(previous.responseAnnotationReferences)
-      ? previous.responseAnnotationReferences.map((reference) => ({ ...reference }))
-      : [],
+    responseAnnotationReferences: saved.length ? saved : live,
+    ...(taskAnswerTurnId === turnId && Number(selected.lastAnswerRevision) > 0
+      ? { terminalRevision: Number(selected.lastAnswerRevision) } : {}),
     time: completionTime,
     activities: Array.isArray(previous.activities) ? previous.activities : [],
     activityGroups: Array.isArray(previous.activityGroups) ? previous.activityGroups : [],
@@ -169,18 +178,28 @@ function snapshotCompletionCandidate(selected, incomingTurnId = "") {
   const provider = String(selected?.provider ?? "").trim();
   const threadId = String(selected?.threadId ?? "").trim();
   if (!provider || !threadId) return null;
+  const references = normalizedTerminalCitationReferences(selected.lastAnswerReferences);
   return {
     provider,
     threadId,
     turnId,
     answer,
+    revision: Number(selected.lastAnswerRevision) || 0,
+    ...(references.length ? { references } : {}),
     time: selected?.lastAnswerAt ?? null,
   };
 }
 
 function snapshotCompletionReplacement(existing, completion) {
   const answer = String(completion?.answer ?? "").trim();
-  if (!answer || answer === String(existing?.answer ?? "").trim()) return null;
+  if (!answer) return null;
+  const final = existing?.messages?.findLast(message => message.role === "agent");
+  const previousRevision = Number(final?.terminalRevision) || 0;
+  if (completion.revision && previousRevision > completion.revision) return null;
+  if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision) {
+    if (!completion.references?.length || (previousRevision && !completion.revision)
+      || JSON.stringify(completion.references) === JSON.stringify(final?.responseAnnotationReferences)) return null;
+  }
   return completion;
 }
 
@@ -1879,6 +1898,7 @@ function createHistoryMessageProjection({
         responseAnnotationReferences: normalizedResponseAnnotationReferences(
           message.responseAnnotationReferences,
         ),
+        ...(message.responseAnnotationBatches?.length ? { responseAnnotationBatches: message.responseAnnotationBatches } : {}),
       } : {}),
       activities: messageIndex === traceMessageIndex && Array.isArray(item.activities)
         ? item.activities
@@ -1947,6 +1967,7 @@ function createHistoryMessageProjection({
           responseAnnotationReferences: normalizedResponseAnnotationReferences(
             message.responseAnnotationReferences,
           ),
+          ...(message.responseAnnotationBatches?.length ? { responseAnnotationBatches: message.responseAnnotationBatches } : {}),
         } : {}),
         activities: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activities)
           ? focusedTurn.activities

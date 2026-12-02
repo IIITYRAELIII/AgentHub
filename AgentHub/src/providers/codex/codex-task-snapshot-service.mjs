@@ -427,7 +427,10 @@ export class CodexTaskSnapshotService {
       const groups = preserveRunActivityAnnotationTargets(run, snapshot.activityGroups, snapshot);
       const exactTurn = run.turnId === snapshot.turnId && (!snapshot.threadId || run.threadId === snapshot.threadId);
       const currentGroups = exactTurn
-        ? retainPartialAnswerGroups(run.activityGroups, groups, { preferRetained: observationChanged })
+        ? retainPartialAnswerGroups(run.activityGroups, groups, {
+          preferRetained: observationChanged,
+          retainCommentary: snapshot.active === true,
+        })
         : groups;
       run.activityGroups = currentGroups.map((group) => ({
         ...group,

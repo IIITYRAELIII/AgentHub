@@ -89,9 +89,10 @@ export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
   });
 }
 
-export function retainPartialAnswerGroups(previous, groups, { preferRetained = false } = {}) {
+export function retainPartialAnswerGroups(previous, groups, { preferRetained = false, retainCommentary = false } = {}) {
   if (!Array.isArray(previous)) return groups;
-  const retained = previous.filter(group => group.phase === "partial_answer" && group.sourceItemId && group.reasoning);
+  const retained = previous.filter(group => group.sourceItemId && group.reasoning
+    && (group.phase === "partial_answer" || (retainCommentary && group.phase === "commentary")));
   if (!retained.length) return groups;
   const next = [...groups];
   // A bounded or interrupted snapshot may omit an already observed item.
