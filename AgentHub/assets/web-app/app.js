@@ -9264,9 +9264,10 @@ function renderLive(previousLive = null) {
   const body = readingPrevious && followingSameTurn
     ? chatLive.querySelector("[data-live-body]:not([hidden])") : null;
   const bounds = body?.getBoundingClientRect();
-  const viewportTop = bounds && chatScroll.getBoundingClientRect().top;
-  const readingBody = bounds && bounds.top <= viewportTop && bounds.bottom > viewportTop;
-  const bodyOffset = readingBody ? bounds.top - viewportTop : null;
+  const viewport = bounds && chatScroll.getBoundingClientRect();
+  const readingBody = bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom
+    && (bounds.top <= viewport.top || chatLog.getBoundingClientRect().bottom < viewport.top);
+  const bodyOffset = readingBody ? bounds.top - viewport.top : null;
   if (readingPrevious && !followingSameTurn && previousLive.provider && previousLive.threadId && previousLive.turnId
     && chatLive.getBoundingClientRect().top < chatScroll.getBoundingClientRect().bottom) {
     // Removing the live card can temporarily clamp even a history reader to the bottom.
@@ -9292,7 +9293,7 @@ function renderLive(previousLive = null) {
   populateLiveCard(chatLive, live);
   if (stickToBottom) pinChatToBottom();
   else if (readingBody) {
-    if (!body.hidden) chatScroll.scrollTop += body.getBoundingClientRect().top - viewportTop - bodyOffset;
+    if (!body.hidden) chatScroll.scrollTop += body.getBoundingClientRect().top - viewport.top - bodyOffset;
     else if (previousLive.provider && previousLive.threadId && previousLive.turnId) {
       pendingLiveReadingPosition = { binding: activeChatHistoryBinding, pinned: false,
         anchor: { liveProvider: previousLive.provider, liveThreadId: previousLive.threadId,
