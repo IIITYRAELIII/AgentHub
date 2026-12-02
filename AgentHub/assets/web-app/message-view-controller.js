@@ -737,6 +737,8 @@
     }
     if (!surface.contains(range.startContainer) || !surface.contains(range.endContainer)) return null;
     const selected = (node) => range.intersectsNode(node);
+    const listTags = new Set(["OL", "UL"]);
+    const partialItems = new Set();
     const ordinals = new WeakMap();
     function ordinal(item) {
       const list = item.parentElement;
@@ -751,6 +753,34 @@
       }
       return ordinals.get(item);
     }
+    function selectableElement(node) {
+      const style = document.defaultView.getComputedStyle(node);
+      return !node.hidden && style.display !== "none" && style.visibility !== "hidden" && style.userSelect !== "none";
+    }
+
+    function includesItemContent(item) {
+      if (range.comparePoint(item, 0) === 0 && range.comparePoint(item, item.childNodes.length) === 0) return true;
+      const { SHOW_ELEMENT, SHOW_TEXT, FILTER_ACCEPT, FILTER_REJECT, FILTER_SKIP } = document.defaultView.NodeFilter;
+      const content = document.createTreeWalker(item, SHOW_ELEMENT | SHOW_TEXT, (node) => {
+        if (node.nodeType === 3) return node.length ? FILTER_ACCEPT : FILTER_SKIP;
+        if (listTags.has(node.tagName) || !selectableElement(node)) return FILTER_REJECT;
+        return node.tagName === "BR" ? FILTER_ACCEPT : FILTER_SKIP;
+      });
+      let found = false;
+      for (let node = content.nextNode(); node; node = content.nextNode()) {
+        found = true;
+        if (node.nodeType === 3) {
+          if (range.comparePoint(node, 0) !== 0 || range.comparePoint(node, node.length) !== 0) return false;
+        } else {
+          const lineBreak = document.createRange();
+          lineBreak.selectNode(node);
+          if (range.comparePoint(lineBreak.startContainer, lineBreak.startOffset) !== 0
+            || range.comparePoint(lineBreak.endContainer, lineBreak.endOffset) !== 0) return false;
+        }
+      }
+      return found;
+    }
+
     let ordered = false;
     function cloneSelected(node) {
       if (!selected(node)) return null;
@@ -759,18 +789,18 @@
         const end = node === range.endContainer ? range.endOffset : node.length;
         return end > start ? document.createTextNode(node.data.slice(start, end)) : null;
       }
-      if (node.nodeType !== 1) return null;
-      const style = document.defaultView.getComputedStyle(node);
-      if (node.hidden || style.display === "none" || style.visibility === "hidden" || style.userSelect === "none") return null;
+      if (node.nodeType !== 1 || !selectableElement(node)) return null;
       const clone = node.cloneNode(false);
       for (const child of node.childNodes) {
         const part = cloneSelected(child);
         if (part) clone.append(part);
       }
       if (!clone.hasChildNodes() && node.tagName !== "BR") return null;
-      if (node.tagName === "LI" && node.parentElement?.tagName === "OL") {
-        clone.setAttribute("value", String(ordinal(node)));
-        ordered = true;
+      if (node.tagName === "LI" && listTags.has(node.parentElement?.tagName)) {
+        const numbered = node.parentElement.tagName === "OL";
+        ordered ||= numbered;
+        if (!includesItemContent(node)) partialItems.add(clone);
+        else if (numbered) clone.setAttribute("value", String(ordinal(node)));
       }
       return clone;
     }
@@ -786,12 +816,14 @@
     function plain(node, depth = 0) {
       if (node.nodeType === 3) return [{ text: node.data }];
       if (node.tagName === "BR") return [{ text: "\n" }];
-      const list = node.tagName === "OL" || node.tagName === "UL";
+      const list = listTags.has(node.tagName);
       const parts = [...node.childNodes].flatMap((child) => plain(child, depth + (list ? 1 : 0)));
       if (node.tagName === "LI") {
+        const content = trimSeparators(parts);
+        if (partialItems.has(node)) return [...content, separator("\n")];
         const marker = node.parentElement.tagName === "OL" ? `${node.value}. ` : "- ";
         return [{ text: `${"  ".repeat(Math.max(0, depth - 1))}${marker}` },
-          ...trimSeparators(parts), separator("\n")];
+          ...content, separator("\n")];
       }
       if (list) return [separator("\n"), ...parts];
       if (blocks.has(node.tagName)) return [separator("\n"), ...parts, separator("\n")];
@@ -799,7 +831,30 @@
       if (node.tagName === "TD" || node.tagName === "TH") return [...parts, separator("\t")];
       return parts;
     }
-    return { text: trimSeparators(plain(clone)).map((part) => part.text).join(""), html: clone.innerHTML };
+    const text = trimSeparators(plain(clone)).map((part) => part.text).join("");
+    // Keep list semantics only for whole items. Partial items are separate
+    // blocks in the rich clipboard; nested lists are split before their parents.
+    for (const list of new Set([...partialItems].map((item) => item.parentElement))) {
+      let segment = null;
+      for (const child of [...list.childNodes]) {
+        if (partialItems.has(child)) {
+          const fragment = document.createElement("div");
+          fragment.append(...child.childNodes);
+          list.before(fragment);
+          segment = null;
+        } else if (child.tagName === "LI") {
+          if (!segment) {
+            segment = list.cloneNode(false);
+            if (list.tagName === "OL") segment.start = child.value;
+            list.before(segment);
+          }
+          segment.append(child);
+        } else if (segment) segment.append(child);
+        else list.before(child);
+      }
+      list.remove();
+    }
+    return { text, html: clone.innerHTML };
   }
 
   globalThis.AgentHubMessageView = Object.freeze({
