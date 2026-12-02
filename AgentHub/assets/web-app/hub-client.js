@@ -4405,7 +4405,7 @@ agentHub.on("devices:revoke", ({ deviceId }) => void runAction(async () => {
   agentHub.setTrustedDevices(await control("trusted-devices", {}));
 }));
 
-agentHub.on("bug-report:open-issue", ({ href }) => void runAction(() => bridgeCall("open-link", { href })));
+agentHub.on("bug-report:open-issue", ({ href }) => void runAction(() => openExternalHttpsPage(href)));
 
 agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed }) => void (async () => {
   try {
@@ -6364,8 +6364,8 @@ function applyProviderLoginReply(result) {
 
 /* Страница входа провайдера открывается во внешнем браузере Hub-машины: туда
    же возвращается OAuth callback. */
-async function openProviderLoginPage(authUrl) {
-  const href = String(authUrl ?? "");
+async function openExternalHttpsPage(value) {
+  const href = String(value ?? "");
   if (!/^https:\/\//u.test(href)) return;
   if (vscode) await bridgeCall("open-link", { href });
   else window.open(href, "_blank", "noopener,noreferrer");
@@ -6378,7 +6378,7 @@ agentHub.on("server:provider-login", ({ provider }) => runAction(async () => {
   agentHub.setProviderLoginUrl?.(provider, { attemptId: login?.attemptId ?? null, authUrl: login?.authUrl ?? null });
   /* Claude Code сам открывает браузер со своим callback; его печатная ссылка —
      ручной путь с кодом, поэтому она открывается только кнопкой. */
-  if (provider === "codex" && login?.authUrl) await openProviderLoginPage(login.authUrl);
+  if (provider === "codex" && login?.authUrl) await openExternalHttpsPage(login.authUrl);
   agentHub.toast(result?.message ?? "Вход запущен");
 }));
 agentHub.on("server:provider-login-code", ({ provider, attemptId, code }) => runAction(async () => {
@@ -6386,7 +6386,7 @@ agentHub.on("server:provider-login-code", ({ provider, attemptId, code }) => run
   applyProviderLoginReply(result);
   agentHub.toast(result?.message ?? "Код передан Claude Code");
 }));
-agentHub.on("server:provider-login-open", ({ authUrl }) => runAction(() => openProviderLoginPage(authUrl)));
+agentHub.on("server:provider-login-open", ({ authUrl }) => runAction(() => openExternalHttpsPage(authUrl)));
 agentHub.on("server:provider-login-cancel", ({ provider }) => runAction(async () => {
   const result = await control("cancel-provider-login", { provider });
   applyProviderLoginReply(result);
@@ -6436,7 +6436,7 @@ agentHub.on("server:github-connect", () => runAction(async () => {
     agentHub.setGitHubLogin(githubLogin);
     pollGitHubLogin(epoch, result.login.waitMs);
     if (tab && !tab.closed) { tab.location.replace(url.href); opened = true; }
-    if (vscode) await openProviderLoginPage(url.href).catch(() => {
+    if (vscode) await openExternalHttpsPage(url.href).catch(() => {
       if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
     });
   } catch (error) {

@@ -361,6 +361,8 @@ const bugReportText = document.querySelector("[data-bug-report-text]");
 const bugReportAccount = document.querySelector("[data-bug-report-account]");
 const bugReportLogin = document.querySelector("[data-bug-report-login]");
 const bugReportSubmit = document.querySelector("[data-bug-report-submit]");
+const bugReportDraft = document.querySelector("[data-bug-report-draft]");
+const bugReportCopyDescription = document.querySelector("[data-bug-report-copy-description]");
 const bugReportStatus = document.querySelector("[data-bug-report-status]");
 const bugReportFlow = window.AgentHubBugReportFlow;
 const telegramFullscreenButton = document.querySelector("[data-telegram-fullscreen]");
@@ -11181,6 +11183,7 @@ function renderBugReportAccount() {
     : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
   if (bugReportLogin) bugReportLogin.hidden = Boolean(account);
   if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !account;
+  if (bugReportDraft) bugReportDraft.disabled = bugReportSending || !account;
 }
 
 function setBugReportStatus(message = "", state = "", link = null) {
@@ -11208,7 +11211,11 @@ function applyBugReportFlowState(next) {
   bugReportToggle?.setAttribute("aria-expanded", String(next.expanded));
   setBugReportStatus(next.status, next.statusState, next.link);
   renderBugReportAccount();
-  if (next.focus) bugReportTitle?.focus();
+  if ((next.focus || next.published) && bugReportStatus?.getClientRects().length) {
+    bugReportStatus.scrollIntoView({ block: "nearest" });
+    const target = next.published ? bugReportStatus.querySelector("a") : bugReportStatus;
+    target?.focus({ preventScroll: true });
+  }
 }
 
 bugReportToggle?.addEventListener("click", () => {
@@ -11429,6 +11436,49 @@ modalOverlays?.installDismissibleOverlay({
   dialog: workspaceArchiveModal,
   close: closeWorkspaceArchive,
 });
+function currentBugReportDraft(account) {
+  return {
+    title: String(bugReportTitle?.value ?? "").trim(),
+    text: String(bugReportText?.value ?? "").trim(),
+    accountId: account.id,
+  };
+}
+
+function unconfirmedBugReportState(draft) {
+  const receipt = bugReportReceipt;
+  return receipt?.title === draft.title && receipt.text === draft.text && receipt.accountId === draft.accountId
+    ? receipt.unconfirmedState : null;
+}
+
+bugReportDraft?.addEventListener("click", () => {
+  const account = feedbackGitHubAccount();
+  if (!account || bugReportSending || !bugReportForm.reportValidity()) return;
+  const draft = currentBugReportDraft(account);
+  if (!draft.title) {
+    setBugReportStatus("Укажите заголовок.", "error");
+    bugReportTitle?.focus();
+    return;
+  }
+  const unconfirmed = unconfirmedBugReportState(draft);
+  if (unconfirmed) {
+    if (bugReportCopyDescription) bugReportCopyDescription.hidden = true;
+    applyBugReportFlowState(unconfirmed);
+    return;
+  }
+  const { href, copyDescription } = bugReportFlow.draftDestination(draft.title, draft.text);
+  if (bugReportCopyDescription) bugReportCopyDescription.hidden = !copyDescription;
+  const message = copyDescription
+    ? "Описание слишком длинное для ссылки. Скопируйте его и вставьте в черновик GitHub."
+    : "Прикрепите скриншоты и проверьте отчёт в редакторе GitHub.";
+  setBugReportStatus(message, "", { url: href, label: "Открыть черновик GitHub" });
+  bugReportStatus?.scrollIntoView({ block: "nearest" });
+  emit("bug-report:open-issue", { href });
+});
+
+bugReportCopyDescription?.addEventListener("click", () => {
+  emit("clipboard:write", { text: bugReportText.value.trim(), successMessage: "Описание скопировано" });
+});
+
 bugReportForm?.addEventListener("submit", (event) => {
   event.preventDefault();
   if (bugReportSending) return;
@@ -11438,17 +11488,15 @@ bugReportForm?.addEventListener("submit", (event) => {
     setBugReportStatus("Войдите в GitHub, чтобы опубликовать отчёт.", "error");
     return;
   }
-  const title = String(bugReportTitle?.value ?? "").trim();
-  const text = String(bugReportText?.value ?? "").trim();
-  if (!title) {
+  const draft = currentBugReportDraft(account);
+  if (!draft.title) {
     setBugReportStatus("Укажите заголовок.", "error");
     bugReportTitle?.focus();
     return;
   }
-  const reportId = bugReportReceipt?.unknown && bugReportReceipt.title === title
-    && bugReportReceipt.text === text && bugReportReceipt.accountId === account.id
-    ? bugReportReceipt.reportId : bugReportFlow.newReportId();
-  bugReportReceipt = { title, text, accountId: account.id, reportId };
+  const reportId = unconfirmedBugReportState(draft) ? bugReportReceipt.reportId : bugReportFlow.newReportId();
+  bugReportReceipt = { ...draft, reportId };
+  if (bugReportCopyDescription) bugReportCopyDescription.hidden = true;
   applyBugReportFlowState(bugReportFlow.pending());
   emit("bug-report:submit", { ...bugReportReceipt, confirmed: true });
 });
@@ -13104,7 +13152,7 @@ const AgentHub = {
     const next = bugReportFlow.complete(result);
     applyBugReportFlowState(next);
     if (!next.published) {
-      if (bugReportReceipt) bugReportReceipt.unknown = result.unknown === true;
+      if (bugReportReceipt) bugReportReceipt.unconfirmedState = result.unknown === true ? next : null;
       return;
     }
     bugReportReceipt = null;

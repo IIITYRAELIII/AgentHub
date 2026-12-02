@@ -1,6 +1,9 @@
 "use strict";
 
 (() => {
+  const issueList = "https://github.com/IIITYRAELIII/AgentHub/issues";
+  const maxDraftUrlLength = 8_000;
+
   function newReportId() {
     const time = Date.now().toString(16).padStart(12, "0");
     // UUIDv7 combines the replay window's timestamp with fresh random bits.
@@ -18,8 +21,16 @@
     };
   }
 
+  function draftDestination(title, text) {
+    const url = new URL(issueList + "/new");
+    url.searchParams.set("title", title);
+    if (text) url.searchParams.set("body", text);
+    const copyDescription = url.href.length > maxDraftUrlLength;
+    if (copyDescription) url.searchParams.delete("body");
+    return { href: url.href, copyDescription };
+  }
+
   function complete(result = {}) {
-    const issueList = "https://github.com/IIITYRAELIII/AgentHub/issues";
     const issueUrl = Number.isSafeInteger(result.issueNumber) && result.issueNumber > 0
       && result.issueUrl === issueList + "/" + result.issueNumber ? result.issueUrl : "";
     if (!issueUrl) {
@@ -30,7 +41,8 @@
         status: String(result.error || "GitHub не подтвердил создание issue."),
         statusState: "error",
         focus: true,
-        ...(result.issueListUrl === issueList ? { link: { url: issueList, label: "Открыть GitHub Issues" } } : {}),
+        ...(result.unknown === true || result.issueListUrl === issueList
+          ? { link: { url: issueList, label: "Открыть GitHub Issues" } } : {}),
       };
     }
     return {
@@ -45,5 +57,5 @@
     };
   }
 
-  window.AgentHubBugReportFlow = { newReportId, pending, complete };
+  window.AgentHubBugReportFlow = { newReportId, pending, complete, draftDestination };
 })();
