@@ -7237,6 +7237,26 @@ function syncMessageUploadActions(head, message) {
   head?.append(actions);
 }
 
+function syncRejectedMessageAction(head, message) {
+  if (!head) return;
+  let button = head.querySelector("[data-dismiss-rejected-message]");
+  if (!message.dismissRejected) {
+    button?.remove();
+    return;
+  }
+  if (!button) {
+    button = el("button", {
+      type: "button", class: "queue-action msg-dismiss-rejected", "data-dismiss-rejected-message": "",
+      text: "Убрать из чата",
+    });
+    head.append(button);
+  }
+  button.onclick = () => emit("message:dismiss-rejected", {
+    provider: message.provider, threadId: message.threadId, streamId: message.streamId,
+    clientUserMessageId: message.clientUserMessageId,
+  });
+}
+
 function patchRenderedMessage(node, message) {
   const article = node.matches?.("article.msg, details.msg")
     ? node
@@ -7279,6 +7299,7 @@ function patchRenderedMessage(node, message) {
   } else {
     delivery?.remove();
   }
+  syncRejectedMessageAction(head, message);
   let duration = head?.querySelector(".msg-turn-duration");
   const durationLabel = role === "agent"
     ? MessageView.turnDurationLabel(message.turnStartedAt, message.turnCompletedAt)
@@ -8916,7 +8937,13 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
   } else renderBody(body);
 
   if (maintenance) article.append(body);
-  else { article.append(head); if (!readOnly) syncMessageUploadActions(head, message); }
+  else {
+    article.append(head);
+    if (!readOnly) {
+      syncMessageUploadActions(head, message);
+      syncRejectedMessageAction(head, message);
+    }
+  }
   const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
   const trace = message.turnHistory
     ? savedTurnHistoryNode(message.turnHistory, traceIdentity, { readOnly, task })

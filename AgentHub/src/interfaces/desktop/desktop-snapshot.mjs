@@ -31,6 +31,21 @@ const traceId = (value) => {
   return TRACE_ID.test(text) ? text : "";
 };
 
+function isConfirmedIntakeRejection(result) {
+  if (result.rejected !== true || result.accepted !== false
+    || (result.commandState != null && result.commandState !== "failed")
+    || result.providerAccepted || result.providerAcceptedAt || result.started || result.startedAt
+    || result.deliveredAt || result.runId || result.turnId || result.completed || result.cancelled
+    || result.pending || result.deferred || result.queued || result.dispatching || result.steered
+    || result.steerPending || result.unknown || result.uncertain || result.attentionRequired || result.paused
+    || result.providerEffectOutcome === "unknown") return false;
+  // Older receipts kept only this exact error from the pre-insert capacity check.
+  // A generic controller rejection can also follow an unconfirmed dispatch.
+  return result.deliveryOutcome == null
+    ? /^durable message command capacity is exhausted \([1-9]\d*\)$/u.test(result.error ?? "")
+    : result.deliveryOutcome === "not-sent";
+}
+
 function deferredWaitProjection(item) {
   const waitReason = item.waitReason ?? deferredLaunchWaitReason(item.lastError);
   return {
@@ -335,6 +350,7 @@ export function createDesktopSnapshotFactory({
         steered: result.steered === true,
         cancelled: result.cancelled === true,
         rejected: result.rejected === true,
+        ...(isConfirmedIntakeRejection(result) ? { intakeRejected: true } : {}),
         failed: result.failed === true,
         completed: result.completed === true,
         unknown: result.unknown === true,
