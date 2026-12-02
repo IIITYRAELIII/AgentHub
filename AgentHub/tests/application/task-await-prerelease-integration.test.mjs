@@ -16,7 +16,7 @@ import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/work
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { readManualPublishedRepository } from "../../src/infrastructure/filesystem/manual-task-delivery.mjs";
-import { nativeIntegrationRecordFile } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
+import { assertNativeMergedResults as assertReviewedNativeContent, nativeIntegrationRecordFile } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import * as reviewedPublicationState from "../../src/infrastructure/persistence/publication-state.mjs";
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 
@@ -453,12 +453,15 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   await writeFile(path.join(f.primary, "AgentHub", "package-lock.json"), JSON.stringify({
     ...metadata, packages: { "": metadata },
   }));
+  await writeFile(path.join(f.primary, "inherited.txt"), "Inherited from reviewed main\n");
   await commit(f.primary, "Reviewed main updates release metadata");
   const reviewedMain = await git(f.primary, "rev-parse", "HEAD");
   await git(f.primary, "push", "origin", "main");
   await git(legacy.releaseRoot, "fetch", f.primary, reviewedMain);
   await git(legacy.releaseRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
     "merge", "--no-edit", reviewedMain);
+  await git(legacy.releaseRoot, "rm", "inherited.txt");
+  await commit(legacy.releaseRoot, "PreRelease intentionally removes an inherited file");
   const migrate = { projectRoot: f.primary, workspaceId, requestId: "reviewed-main-migration",
     readAwaitResults: (...args) => f.store.acceptedReleaseResults(...args),
     approvedLocalMainCommit: reviewedMain, approvedOriginMainCommit: reviewedMain };
@@ -518,7 +521,11 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
     },
   }), { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
   assert.equal(original.manifest.commonGitAppend.reviewedIntegrate.operationId, integrateId);
+  assert.equal(original.manifest.commonGitAppend.contentReplayBase, baseCommit);
+  assert.equal(original.manifest.commonGitAppend.reviewedHistoryBase, reviewedMain);
   assert.equal(await git(original.releaseRoot, "rev-parse", "HEAD^1"), prefix.head);
+  assert.equal(await git(original.releaseRoot, "show", "HEAD:reviewed.txt"), "reviewed selected result");
+  await assert.rejects(git(original.releaseRoot, "cat-file", "-e", "HEAD:inherited.txt"));
   await assert.rejects(git(original.releaseRoot, "merge-base", "--is-ancestor", dev, original.preReleaseHead), { code: 1 });
   const checkpointFile = path.join(path.dirname(original.releaseRoot), "checkpoint.json");
   const checkpoint = await readFile(checkpointFile);
@@ -538,6 +545,25 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   const validated = await owner.validateCandidate(request);
   assert.equal(validated.tree, original.tree);
   assert.deepEqual(validated.taskIds, [first.id, taskId].sort());
+  await git(taskRoot, "checkout", "--detach", original.preReleaseHead);
+  await git(taskRoot, "rm", "reviewed.txt");
+  await commit(taskRoot, "Remove an actual selected change for the negative control");
+  const damagedHead = await git(taskRoot, "rev-parse", "HEAD");
+  const damagedTree = await git(taskRoot, "rev-parse", "HEAD^{tree}");
+  const gitAt = async (args, { rawOutput = false, acceptableExitCodes = [] } = {}) => {
+    try {
+      const { stdout } = await exec("git", args, { cwd: taskRoot, encoding: "buffer", windowsHide: true });
+      return rawOutput ? stdout : stdout.toString("utf8").trim();
+    } catch (error) {
+      if (!acceptableExitCodes.includes(error.code)) throw error;
+      return rawOutput ? error.stdout : error.stdout.toString("utf8").trim();
+    }
+  };
+  await assert.rejects(assertReviewedNativeContent({ git: gitAt, baseCommit: damagedHead, head: damagedHead,
+    tree: damagedTree, tasks: request.frozenTasks.filter(task => task.taskId === taskId),
+    merges: [{ taskId, resultCommit, commit: damagedHead, contained: true }],
+    identity: { policy: original.manifest.compositionPolicy, commonGitAppend: original.manifest.commonGitAppend },
+  }), { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: ["reviewed.txt"] });
   const pool = path.join(dataDir, "native-git-objects", "sha1", "objects.git");
   assert.equal(await git(pool, "cat-file", "-t", original.preReleaseHead), "commit");
   await assert.rejects(git(pool, "cat-file", "-t", dev));
