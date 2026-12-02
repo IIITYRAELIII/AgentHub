@@ -1,5 +1,5 @@
 import { TaskGenerationTransportRetention } from "./task-generation-transport-retention.mjs";
-import { ReleaseSelectedRepositoryRetention } from "./release-selected-repository-retention.mjs";
+import { planLegacyReleaseCopiesForClose, ReleaseSelectedRepositoryRetention, retireLegacyReleaseCopyForClose } from "./release-selected-repository-retention.mjs";
 import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
 import { withRuntimeInstallationLease } from "./runtime-installation-custody.mjs";
 import { spawn } from "node:child_process";
@@ -20,7 +20,7 @@ import { inspectPublishedNotesArchive, archivePublishedNotesCheckout } from "./n
 import { defaultRuntimeRoot } from "./runtime-layout.mjs";
 import process from "node:process";
 
-import { taskRepositoryKey, taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
+import { normalizedTaskId, taskRepositoryKey, taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
 import { assertReleaseBaseProvenance, localSourceSelectionHash, NATIVE_MAIN_PROVENANCE, LOCAL_SOURCE_BASELINE_PROVENANCE, normalizedReleaseBaseProvenance } from "../../domain/release-base-provenance.mjs";
 import { normalizedTaskSquashTransfer } from "../../domain/task-squash-transfer.mjs";
 import { selectedCompositionFields, selectedCompositionIdentity } from "../../domain/task-selected-composition.mjs";
@@ -29,7 +29,7 @@ import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../
 import { measureTaskOperation, recordTaskOperationTiming, taskOperationGitCommandClass } from "../process/task-operation-timing.mjs";
 import { publicationStateFile, publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
 import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
-  assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
+  assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY, existingNativeMergeCapture } from "./native-release-merge.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -670,6 +670,66 @@ export class TaskIntegrationGitService {
         }), { timeoutMs: 250 }));
       }, { timeoutMs: 250 }),
     });
+  }
+
+
+  async #withCloseReleaseRepository(task, repository, taskLease, action, { standalone = false } = {}) {
+    await taskLease.assertOwned();
+    const primaryRoot = await repositoryRoot(repository);
+    if (!samePath(primaryRoot, repository) || this.#isolationContext || this.#readPreparationAuthority(primaryRoot)) return null;
+    const legacy = this.#legacyLayout(primaryRoot);
+    const active = standalone ? null : await activeReleaseWorktree(this.dataDir, primaryRoot);
+    if (!standalone && (!active || active.receipt.phase !== "succeeded" || active.receipt.plan.workspaceId !== task.workspaceId)) return null;
+    const layout = active ?? legacy;
+    if (standalone && !await stat(path.join(layout.root, "native-merges")).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    })) return null;
+    const timeout = { timeoutMs: 250, localWaitTimeoutMs: 250 };
+    return this.#repositoryOwner.withNativeRepositoryOwner({
+      sourceRoot: primaryRoot, repositoryRoot: legacy.releaseRoot, ...timeout,
+    }, scope => withInterprocessLocks([path.join(this.dataDir, "locks", "release-git-" + legacy.repositoryKey)], async releaseLease => {
+      const assertCurrent = async () => {
+        await taskLease.assertOwned();
+        await scope.lease.assertOwned();
+        await releaseLease.assertOwned();
+        if (active) {
+          const fresh = await activeReleaseWorktree(this.dataDir, primaryRoot);
+          if (fresh?.receipt.phase !== "succeeded" || fresh.receipt.digest !== active.receipt.digest) {
+            throw Error("Shared release migration changed during Close");
+          }
+        }
+      };
+      return withPreparationGitIsolation(this.dataDir, async () => {
+        const gitAt = (cwd, args, options) => runGit(["--no-optional-locks", ...args], { ...options, cwd });
+        await assertCurrent();
+        if (active) await assertSharedReleaseWorktree(active, gitAt);
+        return action({ layout, primaryRoot, gitAt, assertCurrent });
+      }, scope.lease, scope.objects);
+    }, timeout));
+  }
+
+  async planCloseReleaseCopies(task, { targets, lease }) {
+    const copies = [];
+    for (const repository of targets.repositories) {
+      for (const standalone of [false, true]) {
+        const selected = await this.#withCloseReleaseRepository(task, repository, lease, ({ layout, primaryRoot, gitAt }) =>
+          planLegacyReleaseCopiesForClose({ layout, task, repositoryRoot: primaryRoot, gitAt }), { standalone });
+        if (selected) copies.push(...selected);
+      }
+    }
+    return { copies };
+  }
+
+  async removeCloseReleaseCopies(task, { targets, lease }) {
+    const results = [...(targets.releaseCopies?.retained ?? [])].map(entry => ({ ...entry, status: "retained" }));
+    for (const target of targets.releaseCopies?.copies ?? []) {
+      const status = await this.#withCloseReleaseRepository(task, target.repositoryRoot, lease, ({ layout, gitAt, assertCurrent }) =>
+        retireLegacyReleaseCopyForClose({ layout, task, target, gitAt, assertCurrent }), { standalone: target.standalone });
+      if (!status) throw Error("Shared release worktree is no longer active");
+      results.push({ captureId: target.captureId, status });
+    }
+    return results;
   }
 
   async assertPrimaryInvariant(projectRoot, { phase = "release", includeDirty = true } = {}) {
@@ -2345,7 +2405,15 @@ export class TaskIntegrationGitService {
         await assertRetainedReleaseResults(git, retainedTasks, head, tree, prior);
       }) : undefined;
       const mergeKey = sha256(stableManifest(identity));
-      const mergeRoot = path.join(layout.root, "native-merges", mergeKey.slice(0, 24));
+      const captureId = mergeKey.slice(0, 24);
+      const legacyMergeRoot = path.join(layout.root, "native-merges", captureId);
+      const legacyCapture = appendTaskId && await existingNativeMergeCapture(legacyMergeRoot, identity);
+      // Reopen an issued capture in place. New Accept scratch belongs to its
+      // incoming Task, even while the authoritative PreRelease is standalone.
+      const mergeRoot = appendTaskId && !legacyCapture
+        ? path.join(this.dataDir, "task-worktrees", normalizedTaskId(appendTaskId),
+          "accept", taskRepositoryKey(initial.root), captureId)
+        : legacyMergeRoot;
       const preparedTargetRef = `refs/agent-hub/await-prepared/${mergeKey}`;
       const verifyRetained = (git, head, tree) => awaitAppend
         ? measureTaskOperation("native:await-retained-content", () => assertAwaitRetainedContent({

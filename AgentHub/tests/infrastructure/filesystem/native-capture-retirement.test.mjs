@@ -8,7 +8,9 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile, symlin
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { existingNativeMergeCapture } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { OwnedNativeObjectStore } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
 import { nativeCaptureCandidate } from "../../../src/infrastructure/filesystem/native-capture-retirement.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
@@ -102,11 +104,33 @@ async function fixture(t, { legacyOriginal = false, selectedFiles = 75,
   await git(source, ["fetch", "origin"]);
   publication = { generation: "verified-local-origin-publication", repositories: [{ root: source, revision: integrated.dev.headCommit }] };
   board.setWorkflowStatus(task.id, "done"); board.complete(task.id); task = board.task(task.id);
-  const captures = await readdir(path.join(dataDir, "task-native-merges"));
+  // These owners retire captures issued before Task-local staging.
+  const scoped = path.join(dataDir, "task-worktrees", task.id, "integrate");
+  const captures = await readdir(scoped);
   assert.equal(captures.length, 1);
   const captureId = captures[0], candidate = nativeCaptureCandidate(captureId), capture = path.join(dataDir, "task-native-merges", captureId);
+  await mkdir(path.dirname(capture), { recursive: true });
+  await rename(path.join(scoped, captureId), capture);
+  const records = path.join(dataDir, "task-native-integrations", task.id, taskRepositoryKey(source));
+  for (const entry of await readdir(records)) {
+    const file = path.join(records, entry);
+    const record = JSON.parse(await readFile(file, "utf8"));
+    delete record.taskScopedCapture;
+    delete record.captureMerges;
+    if (record.stageRoot) record.stageRoot = path.join(capture, "repository");
+    await writeFile(file, JSON.stringify(record), "utf8");
+  }
   const state = JSON.parse(await readFile(path.join(capture, "merge.json"), "utf8"));
+  assert.equal(await existingNativeMergeCapture(capture, state.identity), true);
+  assert.equal(await existingNativeMergeCapture(capture, { ...state.identity, taskId: "foreign" }), false);
   const store = new MaintenanceOperationStore({ dataDir });
+  const consumer = store.getReadonly(state.objectStorage.operationId);
+  const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    consumer.metadata.objectStorage.repository = path.join(capture, "repository");
+    assert.equal(database.prepare("UPDATE maintenance_operations SET operation_json = ? WHERE operation_id = ?")
+      .run(JSON.stringify(consumer), state.objectStorage.operationId).changes, 1);
+  } finally { database.close(); }
   const nativeOwner = taskGit.storageRetentionOwner({ taskBoard: board, isStopping: () => false });
   const owner = nativeOwner.captureRetirement;
   Object.assign(owner, options); // Only controlled native lost-reply injection in the owning test.

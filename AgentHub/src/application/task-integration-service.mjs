@@ -251,6 +251,14 @@ export class TaskIntegrationService {
     return this.releaseGitWorkspaces.archivedNativeAwaitOriginal?.({ projectRoot, operationId }) ?? null;
   }
 
+  planCloseReleaseCopies(task, options) {
+    return this.releaseGitWorkspaces.planCloseReleaseCopies?.(task, options);
+  }
+
+  removeCloseReleaseCopies(task, options) {
+    return this.releaseGitWorkspaces.removeCloseReleaseCopies?.(task, options);
+  }
+
   async prepareAwaitAcceptance({
     workspaceId, acceptingTask, projectRoot, lease = null, operationId, commitPrepared,
     readAcceptedAwaitOutcome = null,

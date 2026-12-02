@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -22,13 +22,18 @@ const exec = promisify(execFile);
 async function git(cwd, ...args) {
   return String((await exec("git", args, { cwd, windowsHide: true })).stdout).trim();
 }
-async function fixture(t) {
+async function fixture(t, { wipOverrides = false, trackedWipRules = null } = {}) {
   // The native Windows Job proof adds a full digest and an atomic-write suffix.
   const root = await mkdtemp(path.join(os.tmpdir(), "ah-cl-"));
   const primary = path.join(root, "primary");
   await mkdir(primary);
   await git(primary, "init", "--initial-branch=main");
   await writeFile(path.join(primary, "app.txt"), "main\n");
+  if (wipOverrides) await writeFile(path.join(primary, ".gitignore"), "!/WIP/\n!/WIP/**\n");
+  if (trackedWipRules) {
+    await mkdir(path.join(primary, "WIP"));
+    await writeFile(path.join(primary, "WIP", ".gitignore"), trackedWipRules);
+  }
   await git(primary, "add", ".");
   await git(primary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "main");
   const databaseFile = path.join(root, "tasks.sqlite");
@@ -139,8 +144,9 @@ test("ordinary Integrate leaves an agreed main conflict with its original owner"
 });
 
 test("real conflict saves a terminal failed lifecycle with file and revision evidence", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { wipOverrides: true });
   const a = await f.create("A"), b = await f.create("B");
+  const originalIgnore = await readFile(path.join(b.root, ".gitignore"));
   await writeFile(path.join(a.root, "app.txt"), "A\n");
   await f.status(a.task.id, "testing", "test-a");
   const devBefore = await git(f.primary, "rev-parse", "dev");
@@ -166,7 +172,54 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
   assert.equal(publicationReads, 2, "read authority at preparation and recheck it under the dev lease");
   assert.equal(await git(conflictRoot, "rev-parse", "MERGE_HEAD"), await git(b.root, "rev-parse", "HEAD"));
+  const taskRoot = path.dirname(b.root);
+  assert.equal(path.dirname(path.dirname(path.dirname(conflictRoot))), taskRoot);
+  const oldCapture = path.join(f.root, "data", "task-native-merges", path.basename(path.dirname(conflictRoot)));
+  await mkdir(oldCapture, { recursive: true });
+  await assert.rejects(f.status(b.task.id, "testing", "retry-test-with-empty-legacy"), error =>
+    error instanceof TaskIntegrationConflictError && error.details.nativeConflictRoot === conflictRoot);
+  await assert.rejects(lstat(path.join(oldCapture, "merge.json")), { code: "ENOENT" });
+  const [prepared] = await f.taskGitWorkspaces.describe(b.task.id);
+  await writeFile(path.join(b.root, "WIP", "scratch.txt"), "temporary work");
+  await git(b.root, "add", "-A");
+  assert.equal(await git(b.root, "ls-files", "--", "WIP/"), "");
+  assert.equal(await git(b.root, "status", "--porcelain", "--untracked-files=all"), "");
+  assert.deepEqual(await readFile(path.join(b.root, ".gitignore")), originalIgnore);
+  await writeFile(path.join(b.root, "app.txt"), "dirty task checkout");
+  const close = () => f.lifecycle.complete({ taskId: b.task.id, operationId: "close-conflict", completionMode: "close" });
+  const finalize = f.taskBoard.finalizeCleanupTransition.bind(f.taskBoard);
+  f.taskBoard.finalizeCleanupTransition = () => { throw Error("Lost Close reply"); };
+  await assert.rejects(close(), /Lost Close reply/u);
+  await assert.rejects(f.status(b.task.id, "testing", "queued-test"), /Close is in progress/u);
+  await assert.rejects(f.taskGitWorkspaces.prepare({ taskId: b.task.id, taskNumber: b.task.taskNumber, projectRoot: f.primary,
+    validateOwner: () => f.taskBoard.assertTaskWorkOpen(b.task.id) }), /Close is in progress/u);
+  f.taskBoard.finalizeCleanupTransition = finalize;
+  assert.equal((await close()).status, "done");
+  await assert.rejects(f.status(b.task.id, "testing", "stale-test"), /Closed Tasks/u);
+  await assert.rejects(lstat(taskRoot), { code: "ENOENT" });
+  await assert.rejects(git(f.primary, "show-ref", "--verify", "refs/heads/" + prepared.branch));
+  assert.equal(await readFile(path.join(a.root, "app.txt"), "utf8"), "A\n");
+  assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
   assert.equal(f.timings.find(event => event.operationId === "test-b" && event.stage === "workflow" && event.phase === "end").outcome, "error");
+});
+
+test("Task preparation distinguishes complete tracked WIP rules from a scratch exception", async t => {
+  for (const allowScratch of [false, true]) {
+    const rules = "*\n!.gitignore\n" + (allowScratch ? "!scratch.txt\n" : "");
+    const f = await fixture(t, { wipOverrides: true, trackedWipRules: rules });
+    const prepare = () => f.create("Tracked WIP rules");
+    if (allowScratch) {
+      await assert.rejects(prepare(), /Tracked WIP\/\.gitignore does not ignore all scratch files/u);
+      const [task] = f.store.list();
+      const [workspace] = await f.taskGitWorkspaces.describe(task.id);
+      assert.equal((await readFile(path.join(workspace.projectRoot, "WIP", ".gitignore"), "utf8")).replaceAll("\r\n", "\n"), rules);
+    } else {
+      const prepared = await prepare();
+      await writeFile(path.join(prepared.root, "WIP", "scratch.txt"), "temporary work");
+      await git(prepared.root, "add", "-A");
+      assert.equal(await git(prepared.root, "diff", "--cached", "--name-only"), "");
+    }
+  }
 });
 
 test("detached conflict re-prepares when a publication appears before dev cutover", async (t) => {

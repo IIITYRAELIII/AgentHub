@@ -22,13 +22,13 @@ async function readBounded(file, maximum) {
 
 // Alias and native paths acquire the SAME physical installation lease. This
 // protects prepare/publication/rollback/retirement, never ordinary user turns.
-export async function withRuntimeInstallationLease(runtimeRoot, operation) {
+export async function withRuntimeInstallationLease(runtimeRoot, operation, options) {
   await mkdir(runtimeRoot, { recursive: true });
   const physical = await realpath(runtimeRoot);
   // Preparing a first release must not precreate data/: explicit activation
   // owns migration into that directory and refuses an incomplete existing body.
   return withInterprocessLocks([path.join(physical, ".runtime-installation")],
-    lease => withSealedRuntimeExecutor(() => operation(lease)));
+    lease => withSealedRuntimeExecutor(() => operation(lease)), options);
 }
 
 // This witness lives only as long as the operation that verified the bytes.

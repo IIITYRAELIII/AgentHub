@@ -981,6 +981,8 @@ export class TaskLifecycleService {
     initialNativeTestSource = null, initialNativeTestRecovery = false, nativeAwaitRecovery = null,
   } = {}, { releaseWorkflow = false, lease = {}, ordinaryTest = false } = {}) {
       const task = this.#task(taskId);
+      if (task.status === "done") throw Error("Closed Tasks are an archive");
+      this.taskBoard.assertTaskWorkOpen?.(taskId);
       const workflowStatus = String(status ?? "").trim();
       const revisionChanged = expectedRevision != null && task.revision !== Number(expectedRevision);
       const statusChanged = expectedWorkflowStatus != null
@@ -2454,18 +2456,22 @@ export class TaskLifecycleService {
         const targets = await this.taskGitWorkspaces.planCloseArtifactsOwned(task, {
           registeredProjectRoot: this.#projectRoot(task), lease,
         });
+        const releaseCopies = await this.releasePreflight?.planCloseReleaseCopies?.(task, { targets, lease });
+        if (releaseCopies) targets.releaseCopies = releaseCopies;
         evidence = { directClose: true, originalArguments, targets };
         await this.#assertOwned(lease);
         await this.#mutation(() => this.taskBoard.beginLifecycleTransition({
           id: task.id, operationId, kind: "complete", expectedRevision: task.revision, evidence,
         }), operationId);
       }
+      const releaseCopies = await this.releasePreflight?.removeCloseReleaseCopies?.(task, { targets: evidence.targets, lease });
       const removed = await this.taskGitWorkspaces.removeClosedTaskArtifactsOwned(task, {
         targets: evidence.targets, lease,
       });
       await this.#assertOwned(lease);
       return this.#mutation(() => this.taskBoard.finalizeCleanupTransition(operationId, {
-        preserveCompletedTask: true, receiptEvidence: { ...evidence, removed },
+        preserveCompletedTask: true, receiptEvidence: { ...evidence, removed,
+          ...(releaseCopies?.length ? { releaseCopies } : {}) },
       }), operationId);
     });
   }

@@ -786,8 +786,11 @@ export async function withInterprocessLocks(paths, operation, options = {}) {
     finally { pending.delete(verifyOwnership); }
   };
   try {
+    const localTimeout = options.localWaitTimeoutMs == null ? null : AbortSignal.timeout(options.localWaitTimeoutMs);
+    const localSignal = localTimeout && options.signal
+      ? AbortSignal.any([localTimeout, options.signal]) : localTimeout ?? options.signal;
     for (const lockPath of lockPaths) {
-      localReleases.push(await acquireInProcessLock(lockPath, options.signal));
+      localReleases.push(await acquireInProcessLock(lockPath, localSignal));
     }
     for (const lockPath of lockPaths) {
       acquired.push(await measureTaskOperation("lock-native-acquire", () => acquire(lockPath, options, publisher)));

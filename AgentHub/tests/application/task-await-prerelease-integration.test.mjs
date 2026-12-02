@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,6 +12,9 @@ import { TaskBoardService } from "../../src/application/task-board-service.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
 import { TaskCompositionPlanService } from "../../src/application/task-composition-plan-service.mjs";
 import { TaskIntegrationService } from "../../src/application/task-integration-service.mjs";
+import { taskGitIdentityHash, taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
+import { migrationDigest, RELEASE_WORKTREE_KIND } from "../../src/infrastructure/filesystem/release-worktree.mjs";
+import { withInterprocessLocks } from "../../src/infrastructure/process/interprocess-lock.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { publicationStateFile } from "../../src/infrastructure/persistence/publication-state.mjs";
@@ -270,12 +274,187 @@ test("PreRelease can start without a clone and issues conflicts in the shared Gi
   assert.equal(f.store.list().find(item => item.id === task.id).workflowStatus, "testing");
   assert.equal(await git(shared.releaseRoot, "rev-parse", "refs/heads/PreRelease"), prior);
   assert.deepEqual(await readFile(shared.checkpointFile), checkpoint);
-  const staging = path.join(path.dirname(shared.releaseRoot), "native-merges");
+  const taskRoot = path.join(f.root, "data", "task-worktrees", task.id);
+  const staging = path.join(taskRoot, "accept", taskRepositoryKey(f.primary));
   const [capture] = await readdir(staging);
   const conflictRoot = path.join(staging, capture, "repository");
+  const emptyLegacy = path.join(path.dirname(shared.releaseRoot), "native-merges", capture);
+  await mkdir(emptyLegacy, { recursive: true });
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation",
+    operationId: "shared-conflict-with-empty-legacy" }), error =>
+    error.cause?.code === "RELEASE_NATIVE_MERGE_CONFLICT" && error.cause.conflictRoot === conflictRoot);
+  await assert.rejects(lstat(path.join(emptyLegacy, "merge.json")), { code: "ENOENT" });
   assert.equal(await git(conflictRoot, "rev-parse", "--path-format=absolute", "--git-common-dir"),
     await git(f.primary, "rev-parse", "--path-format=absolute", "--git-common-dir"));
   assert.match(await git(conflictRoot, "ls-files", "-u", "--", "app.txt"), /app\.txt/u);
+  const [worktree] = await f.taskGitWorkspaces.describe(task.id);
+  const branch = worktree.branch;
+  const conflictGitDir = await git(conflictRoot, "rev-parse", "--absolute-git-dir");
+  const dev = await git(f.primary, "rev-parse", "refs/heads/dev");
+  const artifact = path.join(f.root, "data", "task-artifacts", task.id, "measurement");
+  await mkdir(artifact, { recursive: true });
+  await writeFile(path.join(artifact, "README.md"), "Measurements kept for the release report.\n");
+  await writeFile(path.join(artifact, "timing.txt"), "42 ms\n");
+  await writeFile(path.join(worktree.projectRoot, "WIP", "temporary.txt"), "scratch\n");
+  assert.equal(await git(worktree.projectRoot, "status", "--porcelain", "--untracked-files=all"), "");
+  await writeFile(path.join(worktree.projectRoot, "app.txt"), "uncommitted source\n");
+  await writeFile(path.join(taskRoot, "extra.tmp"), "task-local file\n");
+  const close = () => f.lifecycle.complete({ taskId: task.id, operationId: "close-owned-conflict", completionMode: "close" });
+  const closed = await close();
+  assert.equal(closed.status, "done");
+  assert.deepEqual(await close(), closed);
+  assert.equal(f.taskBoard.lifecycleTransition("shared-conflict").phase, "failed");
+  await assert.rejects(lstat(taskRoot), { code: "ENOENT" });
+  await assert.rejects(lstat(conflictGitDir), { code: "ENOENT" });
+  assert.doesNotMatch(await git(f.primary, "worktree", "list", "--porcelain"), new RegExp(task.id, "u"));
+  await assert.rejects(git(f.primary, "show-ref", "--verify", "refs/heads/" + branch));
+  assert.equal(await git(f.primary, "rev-parse", "refs/heads/dev"), dev);
+  assert.equal(await git(shared.releaseRoot, "rev-parse", "refs/heads/PreRelease"), prior);
+  assert.equal(await readFile(path.join(artifact, "timing.txt"), "utf8"), "42 ms\n");
+  assert.match(await readFile(path.join(artifact, "README.md"), "utf8"), /release report/u);
+  assert.equal(f.taskBoard.task(task.id).text, task.text);
+});
+
+
+test("ordinary Close removes its shared Accept worktrees and resumes the same original", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const primary = await realpath(f.primary);
+  const base = await git(primary, "rev-parse", "HEAD");
+  const shared = path.join(f.root, "data", "release-repositories", taskRepositoryKey(primary), "common");
+  const release = path.join(shared, "repository");
+  const commonDir = await git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  const plan = { kind: RELEASE_WORKTREE_KIND, workspaceId: f.workspace.id, primaryRoot: primary,
+    primaryGitCommonDir: commonDir, releaseRoot: release };
+  const digest = migrationDigest(plan);
+  await mkdir(shared, { recursive: true });
+  await writeFile(path.join(shared, "migration.json"), JSON.stringify({ phase: "succeeded", plan, digest }));
+  await git(primary, "worktree", "add", "--lock", "--reason", "Agent Hub PreRelease " + digest, "-b", "PreRelease", release, base);
+  const releaseGitDir = await git(release, "rev-parse", "--absolute-git-dir");
+  await writeFile(path.join(releaseGitDir, "agent-hub-release-worktree.json"), JSON.stringify({
+    schemaVersion: 1, kind: RELEASE_WORKTREE_KIND, migrationDigest: digest, primaryRoot: primary,
+    releaseRoot: release, releaseGitDir, primaryGitCommonDir: commonDir, releaseGitCommonDir: commonDir,
+  }));
+
+  const task = f.store.create({ text: "Close completed work", bucket: "workspace", workspaceId: f.workspace.id });
+  const foreign = f.store.create({ text: "Keep foreign work", bucket: "workspace", workspaceId: f.workspace.id });
+  const capture = async (label, owner = task, { conflict = false, provisioning = false, change = null, standalone = false } = {}) => {
+    const identity = { policy: "main-selected-git-merge-v1", workspaceId: f.workspace.id,
+      planRevision: label, baseCommit: base, tasks: [{ taskId: owner.id, taskRevision: owner.revision,
+        baseCommit: base, resultCommit: base }],
+      ...(standalone ? {} : { commonGitAppend: { before: base, taskId: owner.id, previousHead: base } }) };
+    const id = createHash("sha256").update(JSON.stringify(identity, null, 2) + "\n").digest("hex").slice(0, 24);
+    const parent = path.join(standalone ? path.dirname(shared) : shared, "native-merges", id);
+    const repository = path.join(parent, "repository");
+    await mkdir(parent, { recursive: true });
+    const reason = "Agent Hub PreRelease conflict " + taskGitIdentityHash(identity);
+    if (standalone) await git(primary, "clone", "--no-local", "--no-hardlinks", primary, repository);
+    else await git(primary, "worktree", "add", "--detach", "--lock", "--reason", reason, repository, base);
+    if (change) await change(repository);
+    const head = await git(repository, "rev-parse", "HEAD");
+    const gitDir = await git(repository, "rev-parse", "--absolute-git-dir");
+    const journal = path.join(parent, "merge.json");
+    await writeFile(journal, JSON.stringify({
+      version: 1, identity, next: conflict ? 0 : 1, head, merging: conflict,
+      conflict: conflict ? { paths: ["app.txt"] } : null,
+      merges: conflict ? [] : [{ taskId: owner.id, resultCommit: base, commit: head, resolved: true }],
+      ...(provisioning ? { provisioningObjects: true } : { objectStorage: { kind: RELEASE_WORKTREE_KIND, gitDir } }),
+    }));
+    return { repository, gitDir, journal };
+  };
+  const installed = path.join(f.root, "releases", "fixture");
+  await mkdir(installed, { recursive: true });
+  await writeFile(path.join(f.root, "current.json"), JSON.stringify({ current: "fixture" }));
+  await writeFile(path.join(installed, "runtime-manifest.json"), JSON.stringify({ releaseId: "fixture", sourceRoot: primary, files: [] }));
+  const complete = await capture("retired");
+  const unfinished = await capture("unfinished", task, { conflict: true, change: async root => {
+    await writeFile(path.join(root, "app.txt"), "first conflict side");
+    await commit(root, "First conflict side");
+    const side = await git(root, "rev-parse", "HEAD");
+    await git(root, "checkout", "--detach", base);
+    await writeFile(path.join(root, "app.txt"), "second conflict side");
+    await commit(root, "Second conflict side");
+    await assert.rejects(git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge", "--no-edit", side));
+    assert.match(await git(root, "ls-files", "-u", "--", "app.txt"), /app\.txt/u);
+  } });
+  const provisioning = await capture("provisioning", task, { provisioning: true });
+  const unique = await capture("unique", task, { change: async root => {
+    await writeFile(path.join(root, "app.txt"), "unique commit");
+    await commit(root, "Unpublished resolution");
+  } });
+  const borrowed = await capture("borrowed", task, {
+    change: root => git(root, "update-ref", "refs/worktree/keep", base),
+  });
+  const concealed = [];
+  for (const [flag, indexTag] of [["assume-unchanged", "h"], ["skip-worktree", "S"]]) {
+    const bytes = Buffer.from("unique " + flag + "\n");
+    const worktree = await capture(flag, task, { change: async root => {
+      await writeFile(path.join(root, "app.txt"), bytes);
+      await git(root, "update-index", "--" + flag, "--", "app.txt");
+      assert.equal(await git(root, "ls-files", "-v", "--", "app.txt"), indexTag + " app.txt");
+      assert.equal(await git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"), "");
+    } });
+    concealed.push(worktree);
+  }
+  const other = await capture("foreign", foreign);
+  const standalone = await capture("legacy-standalone", task, { conflict: true, standalone: true,
+    change: root => writeFile(path.join(root, "app.txt"), "old uncommitted work\n") });
+  const owned = [complete, unfinished, provisioning, unique, borrowed, standalone, ...concealed];
+  const captures = [...owned, other];
+  const journals = await Promise.all(captures.map(item => readFile(item.journal)));
+  const truncated = Buffer.from('{"version":1,"identity":');
+  await writeFile(other.journal, truncated);
+  const primaryIndex = await readFile(path.join(primary, ".git", "index"));
+  const sharedRef = await git(release, "rev-parse", "refs/heads/PreRelease");
+
+  const finalize = f.taskBoard.finalizeCleanupTransition.bind(f.taskBoard);
+  let firstOutcome;
+  f.taskBoard.finalizeCleanupTransition = (operationId, options) => {
+    firstOutcome = options.receiptEvidence?.releaseCopies;
+    throw new Error("Injected lost Close before finalization");
+  };
+  const close = () => f.lifecycle.complete({ taskId: task.id, operationId: "close-native-capture", completionMode: "close" });
+  await assert.rejects(close(), /Injected lost Close before finalization/u);
+  for (const item of owned) {
+    await assert.rejects(lstat(item.repository), { code: "ENOENT" }, JSON.stringify(firstOutcome));
+    await assert.rejects(lstat(item.gitDir), { code: "ENOENT" });
+  }
+  assert.equal(firstOutcome.filter(item => item.status === "removed").length, owned.length);
+  assert.equal((await lstat(other.repository)).isDirectory(), true);
+
+  f.taskBoard.finalizeCleanupTransition = finalize;
+  const closed = await close();
+  assert.equal(closed.status, "done");
+  const outcome = f.taskBoard.lifecycleOutcome("close-native-capture");
+  assert.equal(outcome.result.evidence.releaseCopies.filter(item => item.status === "already-removed").length, owned.length);
+  assert.deepEqual(await close(), closed);
+
+  assert.deepEqual(await readFile(other.journal), truncated);
+  assert.equal((await lstat(other.gitDir)).isDirectory(), true);
+  await writeFile(other.journal, journals.at(-1));
+  const releaseLease = path.join(f.root, "data", "locks", "release-git-" + taskRepositoryKey(primary));
+  const closeForeign = () => f.lifecycle.complete({ taskId: foreign.id, operationId: "close-busy-release", completionMode: "close" });
+  await withInterprocessLocks([releaseLease], async () => {
+    await assert.rejects(closeForeign(), /timeout|timed out/u);
+    assert.equal(f.taskBoard.task(foreign.id).status, foreign.status);
+    assert.equal((await lstat(other.repository)).isDirectory(), true);
+  });
+  const begin = f.taskBoard.beginLifecycleTransition.bind(f.taskBoard);
+  f.taskBoard.beginLifecycleTransition = async args => {
+    const admitted = await begin(args);
+    await writeFile(other.journal, truncated);
+    return admitted;
+  };
+  await assert.rejects(closeForeign(), SyntaxError);
+  assert.equal(f.taskBoard.lifecycleTransition("close-busy-release").phase, "cleanup");
+  assert.equal((await lstat(other.repository)).isDirectory(), true);
+  await writeFile(other.journal, journals.at(-1));
+  f.taskBoard.beginLifecycleTransition = begin;
+  assert.equal((await closeForeign()).status, "done");
+  await assert.rejects(lstat(other.repository), { code: "ENOENT" });
+  assert.deepEqual(await Promise.all(captures.map(item => readFile(item.journal))), journals);
+  assert.deepEqual(await readFile(path.join(primary, ".git", "index")), primaryIndex);
+  assert.equal(await git(release, "rev-parse", "refs/heads/PreRelease"), sharedRef);
+  assert.equal((await lstat(release)).isDirectory(), true);
 });
 
 test("PreRelease migration refuses an absent or incomplete legacy candidate for the current Await set", async t => {
@@ -366,7 +545,7 @@ test("Await refuses a missing native runtime import before promotion and accepts
   assert.deepEqual(await readFile(checkpointFile), checkpointBefore);
   assert.equal(await git(lastGood.releaseRoot, "rev-parse", "HEAD"), lastGood.preReleaseHead);
   assert.equal(await git(lastGood.releaseRoot, "rev-parse", "refs/heads/PreRelease"), lastGood.preReleaseHead);
-  const nativeRoot = path.join(path.dirname(lastGood.releaseRoot), "native-merges");
+  const nativeRoot = path.join(f.root, "data", "task-worktrees", task.id, "accept", taskRepositoryKey(f.primary));
   let capture;
   for (const name of await readdir(nativeRoot)) {
     const folder = path.join(nativeRoot, name);
@@ -620,8 +799,10 @@ test("ordinary Await appends only the exact Test to current PreRelease and retai
   assert.deepEqual(manifest.merges.map(step => step.resultCommit), [secondResult]);
   const prepared = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
   assert.equal(await git(prepared.releaseRoot, "for-each-ref", "refs/agent-hub/await-prepared"), "");
-  const preparedMerges = path.join(path.dirname(prepared.releaseRoot), "native-merges");
-  for (const name of await readdir(preparedMerges)) {
+  for (const { task } of [first, second]) {
+    const preparedMerges = path.join(f.root, "data", "task-worktrees", task.id, "accept", taskRepositoryKey(f.primary));
+    const [name, ...remaining] = await readdir(preparedMerges);
+    assert.deepEqual(remaining, []);
     const capture = path.join(preparedMerges, name);
     assert.equal(JSON.parse(await readFile(path.join(capture, "merge.json"), "utf8")).ordinaryGitObjects, true);
     await assert.rejects(readdir(path.join(capture, "repository")), { code: "ENOENT" });

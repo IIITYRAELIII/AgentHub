@@ -1,4 +1,5 @@
 import path from "node:path";
+import { assertPlainIsolationPath } from "./preparation-git-isolation.mjs";
 import { access, lstat, mkdir, readFile } from "node:fs/promises";
 import { createSelectedGitBundle, hasExactGitCommitObjects } from "./selected-git-bundle.mjs";
 import { createHash } from "node:crypto";
@@ -156,6 +157,24 @@ async function readNativeMetadataEntries(git, commit, files) {
 function matchesMetadata(file, names) {
   // Literal root pathspecs cover descendants of a directory with that name.
   return names.some(name => file.startsWith(`${name}/`) || path.posix.basename(file) === name);
+}
+
+export async function existingNativeMergeCapture(root, identity) {
+  const file = path.join(root, "merge.json");
+  const entry = await lstat(file).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!entry?.isFile() || entry.isSymbolicLink()) return false;
+  await assertPlainIsolationPath(root);
+  const bytes = await readFile(file, "utf8");
+  try {
+    const capture = JSON.parse(bytes);
+    return capture?.version === 1 && JSON.stringify(capture.identity) === JSON.stringify(identity);
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
 }
 
 export function nativeIntegrationRecordFile(dataDir, taskId, repoRoot, operationId) {
