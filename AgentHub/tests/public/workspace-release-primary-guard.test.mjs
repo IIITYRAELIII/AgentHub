@@ -29,6 +29,17 @@ test("web shell loads the primary guard after the current release tooltip", asyn
   assert.ok(guardIndex > workflowIndex);
 });
 
+test("release guard names the protected operations in the visible tooltip", async () => {
+  const workflow = await guardedWorkflowApi();
+  let rendered;
+  const container = {
+    ownerDocument: { createElement: () => ({ textContent: "" }) },
+    replaceChildren: (...children) => { rendered = children; },
+  };
+  assert.equal(workflow.renderTooltip(container), true);
+  assert.ok(rendered.some((node) => /claim, Integrate и Accept[^\n]+HEAD, индекс и рабочие файлы/u.test(node.textContent)));
+});
+
 test("release guard preserves independent auto-review tooltip rendering", async () => {
   const workflow = await guardedWorkflowApi();
   let rendered;
@@ -38,5 +49,9 @@ test("release guard preserves independent auto-review tooltip rendering", async 
   };
   assert.equal(workflow.renderAutoReviewTooltip(container), true);
   assert.deepEqual(rendered.map((node) => node.textContent), Array.from(workflow.autoReviewTooltip));
-  assert.ok(rendered.some((node) => node.textContent.includes("напрямую")));
+  const help = rendered.map((node) => node.textContent).join("\n");
+  assert.match(help, /напрямую/u);
+  assert.match(help, /того же провайдера.*моделью Astra исключаются/u);
+  assert.match(help, /только если пользователь прямо назвал этот поток/u);
+  assert.match(help, /доступность потока и выбор тим-лида не отменяют/iu);
 });
