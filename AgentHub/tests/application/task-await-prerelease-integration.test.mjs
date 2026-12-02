@@ -48,13 +48,14 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false, isolat
   await git(primary, "config", "core.autocrlf", "false");
   await writeFile(path.join(primary, ".gitattributes"), "* text eol=lf\n");
   await writeFile(path.join(primary, "app.txt"), "main\n");
-  await writeFile(path.join(primary, "CHANGELOG.md"), "# Fixture release notes\n");
   await mkdir(path.join(primary, "AgentHub"));
   const packageMetadata = { name: "agent-hub", version: "2026.9.15" };
   await writeFile(path.join(primary, "AgentHub", "package.json"), JSON.stringify(packageMetadata));
   await writeFile(path.join(primary, "AgentHub", "package-lock.json"), JSON.stringify({
     ...packageMetadata, packages: { "": packageMetadata },
   }));
+  // Source-only results take release metadata from this published Git tree.
+  await writeFile(path.join(primary, "CHANGELOG.md"), "# Fixture release notes\n");
   await commit(primary, "main");
   const publication = { repositories: [{ root: primary, revision: await git(primary, "rev-parse", "HEAD") }] };
   await git(primary, "remote", "add", "origin", origin);
