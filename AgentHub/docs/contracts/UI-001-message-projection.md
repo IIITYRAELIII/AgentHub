@@ -1073,6 +1073,12 @@ of the same provider, Thread, turn and revision do not repeat the notice.
 Notification delivery leaves the read cursor unchanged. The browser requests
 system notification permission from its settings and plays the Hub chime when
 audio playback is allowed. VS Code displays the notice through the extension.
+Client preferences enable notifications, direct replies and questions by default.
+Interstream-only finals are opt-in. Pending question identities and exact finals
+are observed even while disabled, so changing preferences does not replay them.
+Each sound set distinguishes all three events. Volume zero mutes the browser
+notice and WAV while retaining visual delivery. The browser may use the system
+sound when positive-volume WAV playback is unavailable.
 For legacy snapshots without the ready-answer collection, acknowledgement is emitted only
 after `applyOpened` rendered a terminal card with the same exact identity and
 revision. Startup snapshot-before-history therefore cannot clear unread state.

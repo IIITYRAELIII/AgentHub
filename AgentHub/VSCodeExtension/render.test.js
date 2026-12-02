@@ -174,7 +174,10 @@ test("ready reply from the open Hub panel reaches VS Code notifications", async 
   provider.scheduleRefresh = () => {};
   await provider.openPanel();
   harness.handlers.message({ type: "agenthub:answer-ready", stream: "Hub - Vega" });
-  assert.deepEqual(notices, ["Ответ готов · Hub - Vega"]);
+  for (const kind of ["question", "interstream"]) {
+    harness.handlers.message({ type: "agenthub:answer-ready", kind, stream: "Hub - Vega" });
+  }
+  assert.deepEqual(notices, ["Ответ готов · Hub - Vega", "Вопрос агента · Hub - Vega", "Межпоточный ответ · Hub - Vega"]);
 });
 
 test("file targets separate line and column from Windows paths", () => {

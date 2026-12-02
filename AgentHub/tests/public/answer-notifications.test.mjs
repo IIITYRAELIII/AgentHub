@@ -52,7 +52,99 @@ test("ready answers notify and play once in the current chat and in the backgrou
   assert.deepEqual(result.notices.map(n => n.title), ["Ответ готов · Workspace - Stream A", "Ответ готов · Workspace - Stream B"]);
   assert.equal(result.sounds.length, 2);
   assert.ok(result.notices.every(notice => notice.silent));
-  assert.ok(result.sounds.every(url => url.endsWith("/reply-ready.wav")));
+  assert.ok(result.sounds.every(url => url.endsWith("/sounds/contour-reply.wav")));
+  assert.deepEqual(errors, []);
+});
+
+test("notification settings remember event choices, preview sounds and mute visual notices", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.addInitScript(() => {
+    window.notices = [];
+    window.sounds = [];
+    window.Notification = class {
+      static permission = "granted";
+      constructor(title, options) { window.notices.push([title, options.silent]); }
+    };
+    HTMLMediaElement.prototype.play = function () {
+      window.sounds.push([this.dataset.answerNotificationSound, this.volume]);
+      return Promise.resolve();
+    };
+  });
+  const initial = snapshot();
+  initial.generatedAt = new Date().toISOString();
+  const question = key => ({ key, streamId: "stream-a", kind: "async-user-input", state: "pending",
+    questions: [{ id: "q", question: "Продолжить?" }] });
+  initial.pendingApprovals = [question("baseline")];
+  const errors = await openFixture(page, { surface: "web", fixtureSnapshot: initial, localWeb: true });
+  const open = () => page.locator('[data-panel-open="settings"]:visible').first().click();
+  const switches = page.locator("[data-notice-switch]");
+  const toggle = key => page.locator(`label:has([data-notice-switch="${key}"])`).click();
+  const bank = page.locator("[data-notice-bank]");
+  const section = page.locator("[data-notice-section]");
+  const volume = section.getByRole("slider");
+  const task = initial.tasks[1];
+  async function publish(tag) {
+    initial.version = tag;
+    const painted = page.waitForResponse(r => new URL(r.url()).pathname === "/api/snapshot");
+    await page.evaluate(value => {
+      window.__agentHubFixture.snapshot = value;
+      document.querySelector("[data-provider-connection-retry]").click();
+    }, initial);
+    await painted;
+  }
+  function final(id, interstreamOnly) {
+    task.latestFinal = { provider: task.provider, threadId: task.threadId, turnId: id,
+      revision: 1, completedAt: initial.generatedAt, interstreamOnly };
+  }
+  await open();
+  assert.equal(await section.evaluate(el => el.previousElementSibling.querySelector("h3").textContent), "Интерфейс");
+  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, true, true, false]);
+  assert.equal(await volume.inputValue(), "65");
+  initial.pendingApprovals.push(question("new"));
+  final("disabled-by-default", true);
+  await publish("question-only");
+  await page.waitForFunction(() => window.notices.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.sounds), [["contour-question", .65]]);
+  await toggle("interstream");
+  await toggle("reply");
+  await bank.selectOption("prism", { force: true });
+  await volume.focus();
+  await volume.press("Home");
+  await volume.press("ArrowRight");
+  for (const kind of ["reply", "question", "interstream"]) {
+    await section.locator(`[data-notice-preview="${kind}"]`).click();
+  }
+  assert.deepEqual(await page.evaluate(() => window.sounds.slice(-3)), [
+    ["prism-reply", .01], ["prism-question", .01], ["prism-interstream", .01],
+  ]);
+  await page.reload();
+  await open();
+  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, false, true, true]);
+  assert.equal(await bank.inputValue(), "prism");
+  assert.equal(await volume.inputValue(), "1");
+  await volume.focus();
+  await volume.press("Home");
+  initial.pendingApprovals = [question("baseline")];
+  final("enabled-interstream", true);
+  await publish("muted-interstream");
+  await page.waitForFunction(() => window.notices.length > 0);
+  assert.deepEqual(await page.evaluate(() => window.notices), [["Межпоточный ответ · Workspace - Stream B", true]]);
+  assert.deepEqual(await page.evaluate(() => window.sounds), []);
+  await toggle("enabled");
+  initial.pendingApprovals.push(question("master-off"));
+  await publish("master-off");
+  await page.locator('[data-approval-id="master-off"]').first().waitFor({ state: "attached" });
+  await toggle("enabled");
+  final("direct-off", false);
+  initial.pendingApprovals.push(question("master-on"));
+  await publish("master-on");
+  await page.waitForFunction(() => window.notices.length >= 2);
+  assert.deepEqual(await page.evaluate(() => window.notices.map(n => n[0])), [
+    "Межпоточный ответ · Workspace - Stream B", "Вопрос агента · Workspace - Stream A",
+  ]);
   assert.deepEqual(errors, []);
 });
 

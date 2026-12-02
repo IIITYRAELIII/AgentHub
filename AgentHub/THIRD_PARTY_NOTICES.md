@@ -1,5 +1,18 @@
 # Third-party notices
 
+## Kenney notification sounds
+
+Kenney created the notification samples. Both packs are distributed under
+[Creative Commons Zero 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+The client uses mono PCM copies with trimmed silence and adjusted gain.
+
+| Hub set | Original pack | Reply | Question | Interstream reply |
+| --- | --- | --- | --- | --- |
+| Контур | [Interface Sounds](https://kenney.nl/assets/interface-sounds) | confirmation_001 | question_002 | select_003 |
+| Ион | [Digital Audio](https://kenney.nl/assets/digital-audio) | lowThreeTone | highUp | pepSound2 |
+| Призма | [Interface Sounds](https://kenney.nl/assets/interface-sounds) | glass_004 | question_004 | pluck_002 |
+| Орбита | [Digital Audio](https://kenney.nl/assets/digital-audio) | twoTone2 | phaserUp2 | lowDown |
+
 ## Phosphor Icons
 
 Agent Hub uses SVG geometry from `@phosphor-icons/core` 2.1.1, Regular weight.

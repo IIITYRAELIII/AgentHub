@@ -209,7 +209,9 @@ class WorkLogViewProvider {
     }, null, this.context.subscriptions);
     panel.webview.onDidReceiveMessage((message) => {
       if (message?.type === "agenthub:answer-ready" && this.panel === panel && typeof message.stream === "string") {
-        void vscode.window.showInformationMessage(`Ответ готов · ${message.stream}`);
+        const title = message.kind === "question" ? "Вопрос агента"
+          : message.kind === "interstream" ? "Межпоточный ответ" : "Ответ готов";
+        void vscode.window.showInformationMessage(`${title} · ${message.stream}`);
       }
       if (message?.type === "agenthub:session") void this.handleSessionMessage(message, panel);
       if (message?.type === "agenthub:control") void this.handleControlMessage(message);

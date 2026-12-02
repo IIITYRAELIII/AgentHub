@@ -10744,6 +10744,26 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   color: var(--text);
 }
 
+.notice-volume {
+  grid-template-columns: auto minmax(0, 1fr) 4ch;
+}
+
+.notice-volume input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.notice-volume output {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.notice-previews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+}
+
 .ready-read-setting {
   grid-template-columns: minmax(0, 1fr) auto;
 }
