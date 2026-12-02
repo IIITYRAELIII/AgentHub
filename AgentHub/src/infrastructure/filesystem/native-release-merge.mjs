@@ -815,20 +815,20 @@ async function publishedTaskReplayBase({ git, baseCommit, tasks, identity }) {
       || await maybe(git, ["merge-base", "--is-ancestor", publication.commit, mergeBase]) === null)) {
     return { publishedBase: null, publication, commonBases };
   }
-  if (await maybe(git, ["merge-base", "--is-ancestor", task.baseCommit || baseCommit, publication.commit]) !== null) {
-    return { publishedBase: publication.commit, publication, commonBases };
+  if (await maybe(git, ["merge-base", "--is-ancestor", task.baseCommit || baseCommit, publication.commit]) === null) {
+    // An older publication can be part of the shared history without owning
+    // this Task's delta. Use the original Claim when the captured main agrees
+    // and the unique common base actually contains it. An earlier own result in
+    // dev must not narrow replay to just the newest Task commit.
+    const claimBase = task.baseCommit;
+    if (/^[a-f0-9]{40}$/u.test(claimBase ?? "") && claimBase === identity.mainCommit
+        && await maybe(git, ["merge-base", "--is-ancestor", publication.commit, claimBase]) !== null
+        && await maybe(git, ["merge-base", "--is-ancestor", claimBase, mergeBase]) !== null) {
+      return { publishedBase: null, publication, commonBases };
+    }
+    throw failure("Native Test published content base is outside its agreed history", "RELEASE_NATIVE_CHECKOUT_CHANGED");
   }
-  // An older publication can be part of the shared history without owning
-  // this Task's delta. Use the original Claim when the captured main agrees
-  // and the unique common base actually contains it. An earlier own result in
-  // dev must not narrow replay to just the newest Task commit.
-  const claimBase = task.baseCommit;
-  if (/^[a-f0-9]{40}$/u.test(claimBase ?? "") && claimBase === identity.mainCommit
-      && await maybe(git, ["merge-base", "--is-ancestor", publication.commit, claimBase]) !== null
-      && await maybe(git, ["merge-base", "--is-ancestor", claimBase, mergeBase]) !== null) {
-    return { publishedBase: null, publication, commonBases };
-  }
-  throw failure("Native Test published content base is outside its agreed history", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+  return { publishedBase: publication.commit, publication, commonBases };
 }
 
 function repeatedTestCommonBase(commonBases, agreedMainBase) {
