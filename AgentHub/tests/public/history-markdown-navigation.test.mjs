@@ -241,17 +241,24 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
   const file = "/D:/Synthetic/audits/dev-review/INSTALL-VERIFY-FAILED.json";
   const localPath = file.slice(1);
   const fileLink = "[INSTALL-VERIFY-FAILED.json](" + file + ")";
-  const literals = ["`" + fileLink + "`", "\\" + fileLink, "!" + fileLink, "[Unsafe](javascript:void(0))"].join(" ");
-  const clipped = "`" + fileLink + " " + "x".repeat(1650) + "`";
+  const literals = ["`" + fileLink + "`", "\\" + fileLink, "!" + fileLink, "[Unsafe](javascript:void(0))",
+    "[FTP](ftp://example.invalid/report.pdf)", "[Email](mailto:report@example.invalid.txt)"].join(" ");
+  const codeSpan = "example ` before " + fileLink;
+  const doubleTickCode = "``" + codeSpan + "``";
+  const clipped = "``" + codeSpan + " " + "x".repeat(1650) + "``";
+  const fileUri = "[File URI](file://" + file + ")";
+  const messages = [["report", fileLink + "\n\nFull report"], ["literals", literals],
+    ["double-tick", doubleTickCode], ["clipped-code", clipped], ["file-uri", fileUri]];
   const history = {
     provider: "codex", streamId: "stream-a", threadId: "thread-a",
-    start: 0, end: 3, total: 3, messageTotal: 3, version: "compact-files",
-    items: [["report", fileLink + "\n\nFull report"], ["literals", literals], ["clipped-code", clipped]]
-      .map(([id, text]) => ({
-        id, completed: true, status: "completed", terminalRevision: 1,
-        messages: [{ itemId: id + "-user", role: "user", kind: "interstream", author: "S8", text }],
-      })),
+    start: 0, end: messages.length, total: messages.length, messageTotal: messages.length, version: "compact-files",
+    items: messages.map(([id, text]) => ({
+      id, completed: true, status: "completed", terminalRevision: 1,
+      messages: [{ itemId: id + "-user", role: "user", kind: "interstream", author: "S8", text }],
+    })),
   };
+  const initial = snapshot();
+  for (const task of initial.tasks) task.projectRoot = "D:/Synthetic/audits/dev-review";
   const browser = await launchBrowser();
   t.after(() => browser.close());
   for (const width of [1280, 390]) {
@@ -260,7 +267,7 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
       const page = await browser.newPage({ viewport: { width, height: 800 }, isMobile: mobile, hasTouch: mobile });
       page.setDefaultTimeout(5000);
       try {
-        const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureHistory: history,
+        const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot: initial, fixtureHistory: history,
           initialHash: "#/chat/codex/thread-a" });
         const revealed = [];
         await page.route("**/api/workspace-file/reveal", async (route) => {
@@ -302,10 +309,15 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
         if (screenshotDir) await report.screenshot({ path: screenshotDir + "/expanded-local-file-" + width + ".png" });
         await reveal();
         assert.deepEqual(revealed, [localPath, localPath]);
-        assert.equal(await card("literals").locator(".msg-deferred-preview").textContent(), literals);
-        assert.equal(await card("literals").getByRole("link").count(), 0);
-        assert.equal(await card("clipped-code").locator(".msg-deferred-preview").textContent(), clipped.slice(0, 1600));
-        assert.equal(await card("clipped-code").getByRole("link").count(), 0);
+        for (const [id, text] of [["literals", literals], ["double-tick", doubleTickCode], ["clipped-code", clipped]]) {
+          assert.equal(await card(id).locator(".msg-deferred-preview").textContent(), text.slice(0, 1600));
+          assert.equal(await card(id).getByRole("link").count(), 0);
+        }
+        assert.equal(await card("file-uri").getByRole("link", { name: "File URI" })
+          .getAttribute("data-agent-hub-local-link"), localPath);
+        await card("double-tick").getByRole("button", { name: "Показать ещё", exact: true }).click();
+        assert.equal(await card("double-tick").locator(".msg-body code").textContent(), codeSpan);
+        assert.equal(await card("double-tick").getByRole("link").count(), 0);
         assert.deepEqual(errors, []);
       } finally {
         await page.close();

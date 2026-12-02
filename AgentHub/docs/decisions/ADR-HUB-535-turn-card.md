@@ -22,7 +22,7 @@ Inter-Stream input uses the same compact disclosure in the active timeline,
 retained timeline and standalone chat card. Before expansion it shows the
 service heading and one line of message text beside "Показать ещё". Complete
 Task and local-file links use their labels and open through the same handlers
-as in the full message. Code, partial tokens and other text stay literal.
+as in the full message. External URI schemes, code and partial tokens stay literal.
 Expansion materializes the full message with its links, attachments and actions.
 Input from the user keeps the previous height
 and disclosure behavior.

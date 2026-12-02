@@ -7590,8 +7590,9 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
         target.append(el("span", attributes));
       }
     } else if (token.startsWith("`")) {
-      const value = token.slice(1, -1);
-      const targetLink = desktopFileLink(value, fileContext);
+      const width = token.match(/^`+/u)[0].length;
+      const value = token.slice(width, -width);
+      const targetLink = width === 1 ? desktopFileLink(value, fileContext) : null;
       const code = el("code", { text: value });
       if (targetLink) {
         const link = el("a", {
@@ -8447,8 +8448,11 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
           let fileContext;
           appendReportPreviewLine(preview, sourceLine, text.length, (raw) => {
             const value = markdownLinkValue(raw);
-            return TaskReferences.link(value)
-              ?? desktopFileLink(value, fileContext ??= currentFileLinkContext(task));
+            const taskLink = TaskReferences.link(value);
+            if (taskLink) return taskLink;
+            // A URI scheme takes precedence over a file-looking extension.
+            if (/^(?!(?:file:|[a-z]:[\\/]))[a-z][a-z0-9+.-]*:/iu.test(value)) return null;
+            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task));
           });
         } else {
           preview.textContent = text;
