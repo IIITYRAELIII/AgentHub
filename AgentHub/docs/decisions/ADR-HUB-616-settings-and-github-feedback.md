@@ -20,8 +20,9 @@ Feedback reserves up to 256 receipts in the same journal, outside the ordinary
 command budget. Transport acknowledgements leave feedback receipts available
 for an exact repeat within 24 hours of report creation. Terminal feedback
 receipts retire on subsequent publication admission after the window, including
-clock skew, and stale report IDs cannot start another publication. In-flight
-receipts retain their existing effect owner. GitHub has no idempotency key on
+clock skew, and stale report IDs cannot start another publication. An expired
+interrupted publication releases its slot only when its saved process owner
+has exited. A live or unverified owner keeps its receipt. GitHub has no idempotency key on
 this endpoint. An interrupted or unconfirmed publication directs the user to
 Issues before submitting again. Existing private reports and their Dashboard
 capture remain readable and keep their existing owner.

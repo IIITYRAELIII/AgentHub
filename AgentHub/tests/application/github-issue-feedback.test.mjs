@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -90,7 +90,7 @@ test("feedback distinguishes permission refusal, rejected credentials and an unc
   }
 });
 
-async function feedbackControl(t, extension = "sqlite") {
+async function feedbackControl(t, extension = "sqlite", receiptOptions) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-issue-receipt-"));
   const file = path.join(directory, "desktop-control-receipts." + extension);
   const routers = [];
@@ -107,6 +107,7 @@ async function feedbackControl(t, extension = "sqlite") {
       },
       mutationActions: ["submit-bug-report", "send-message"],
       receiptFile: file,
+      receiptOptions,
     });
     routers.push(router);
     return router;
@@ -228,3 +229,67 @@ test("a lost SQLite publication receipt reopens as unknown and does not send Git
   assert.deepEqual(await reopened.handleDesktopControl(control()), result);
   assert.equal(calls.length, 1);
 });
+
+for (const extension of ["sqlite", "json"]) {
+  test("expired feedback only retires a known exited owner in " + extension, async (t) => {
+    const exitedPid = process.pid + 1;
+    const { open, control, send, file, calls } = await feedbackControl(t, extension, {
+      isProcessAlive: (pid) => pid !== exitedPid,
+    });
+    const router = open();
+    await send(router, "warmup");
+    const now = Date.now();
+    const old = now - githubIssueReportRetentionMs - 60_000;
+    const exitedId = reportId(old);
+    const liveId = reportId(old);
+    const futureId = reportId(now + 600_000);
+    const record = (id, phase, time, pid) => ({
+      id: "github-issue:" + id, fingerprint: "prior", action: "submit-bug-report", phase,
+      createdAtMs: time, updatedAtMs: time,
+      ...(pid ? { effectOwner: { pid, token: id }, effectStartedAtMs: time } : { result: {} }),
+    });
+    const records = [
+      ...Array.from({ length: 253 }, () => record(reportId(now), "completed", now)),
+      record(exitedId, "effect-started", old, exitedPid),
+      record(liveId, "effect-started", old, process.pid),
+      record(futureId, "effect-started", old, exitedPid),
+    ];
+    let readPhase;
+    if (extension === "sqlite") {
+      const database = new DatabaseSync(file);
+      try {
+        const insert = database.prepare(`
+          INSERT INTO durable_command_receipts (
+            id, fingerprint, action, phase, result_json, effect_owner_json,
+            effect_started_at_ms, created_at_ms, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        database.exec("BEGIN");
+        for (const r of records) insert.run(r.id, r.fingerprint, r.action, r.phase,
+          JSON.stringify(r.result ?? null), JSON.stringify(r.effectOwner ?? null),
+          r.effectStartedAtMs ?? null, r.createdAtMs, r.updatedAtMs);
+        database.exec("COMMIT");
+      } finally { database.close(); }
+      readPhase = (id) => {
+        const read = new DatabaseSync(file, { readOnly: true });
+        try {
+          return read.prepare("SELECT phase FROM durable_command_receipts WHERE id = ?").get("github-issue:" + id)?.phase;
+        } finally { read.close(); }
+      };
+    } else {
+      const journal = JSON.parse(await readFile(file, "utf8"));
+      await writeFile(file, JSON.stringify({ ...journal, records: [...journal.records, ...records] }));
+      readPhase = async (id) => JSON.parse(await readFile(file, "utf8")).records
+        .find((r) => r.id === "github-issue:" + id)?.phase;
+    }
+
+    assert.equal((await router.handleDesktopControl(control({}, { reportId: exitedId }))).unknown, true);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(await router.handleDesktopControl(control({}, { reportId: reportId() })), { issueUrl, issueNumber: 42 });
+    assert.equal(await readPhase(exitedId), undefined);
+    assert.equal(await readPhase(liveId), "effect-started");
+    assert.equal(await readPhase(futureId), "effect-started");
+    assert.equal((await router.handleDesktopControl(control({}, { reportId: exitedId }))).unknown, true);
+    assert.equal(calls.length, 1);
+  });
+}

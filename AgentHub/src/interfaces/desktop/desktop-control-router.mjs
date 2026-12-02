@@ -2,7 +2,7 @@ import { DurableCommandReceipts, commandFingerprint } from "../../infrastructure
 import { SqliteDurableCommandReceipts } from "../../infrastructure/persistence/sqlite-durable-command-receipts.mjs";
 import { clientCommandBoundaryTraceSpans } from "../../application/client-command-trace.mjs";
 import {
-  expiredGitHubIssueReport, githubIssueReportId, githubIssueReportInWindow, githubIssueReportRetentionMs,
+  expiredGitHubIssueReport, githubIssueReportExpired, githubIssueReportId, githubIssueReportInWindow, githubIssueReportRetentionMs,
   unconfirmedGitHubIssueReport,
 } from "../../application/github-issue-feedback.mjs";
 
@@ -30,6 +30,8 @@ const FEEDBACK_RECEIPTS = Object.freeze({
   action: FEEDBACK_ACTION, maxItems: 256, retentionMs: githubIssueReportRetentionMs,
   expiredResult: (id, now) => githubIssueReportInWindow(id.slice(FEEDBACK_RECEIPT_PREFIX.length), now)
     ? null : expiredGitHubIssueReport(),
+  canRetireInterrupted: (id, now) => id.startsWith(FEEDBACK_RECEIPT_PREFIX)
+    && githubIssueReportExpired(id.slice(FEEDBACK_RECEIPT_PREFIX.length), now),
 });
 const REMOTE_FEEDBACK_SOURCES = new Set(["telegram-mini-app", "trusted-device"]);
 const RECEIPT_SHAPE = "__agentHubControlReceiptShape";

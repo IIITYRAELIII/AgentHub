@@ -3,7 +3,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { DurableCommandRetryableError } from "./durable-command-receipts.mjs";
+import { canRetireInterruptedReceipt, DurableCommandRetryableError } from "./durable-command-receipts.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
 const PENDING_PHASES = new Set(["prepared", "effect-started"]);
@@ -342,10 +342,20 @@ export class SqliteDurableCommandReceipts {
   #requireCapacity(database, retained, now) {
     const policy = this.#retainedAction;
     if (retained) {
+      const cutoff = now - policy.retentionMs;
       database.prepare(`
         DELETE FROM durable_command_receipts
         WHERE action = ? AND phase IN ('completed', 'reconciled', 'failed') AND updated_at_ms < ?
-      `).run(policy.action, now - policy.retentionMs);
+      `).run(policy.action, cutoff);
+      const interrupted = database.prepare(`
+        SELECT id, phase, effect_owner_json FROM durable_command_receipts
+        WHERE action = ? AND phase = 'effect-started' AND updated_at_ms < ?
+      `).all(policy.action, cutoff);
+      const remove = database.prepare("DELETE FROM durable_command_receipts WHERE id = ?");
+      for (const row of interrupted) {
+        const record = { id: row.id, phase: row.phase, effectOwner: parseJson(row.effect_owner_json) };
+        if (canRetireInterruptedReceipt(record, policy, now, this.#isProcessAlive)) remove.run(row.id);
+      }
       const { count } = database.prepare(`
         SELECT COUNT(*) AS count FROM durable_command_receipts WHERE action = ?
       `).get(policy.action);

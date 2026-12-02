@@ -33,6 +33,14 @@ function defaultProcessAlive(pid) {
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 const pendingPhases = new Set(["prepared", "effect-started"]);
 
+export function canRetireInterruptedReceipt(record, policy, now, isProcessAlive) {
+  const { pid, token } = record.effectOwner ?? {};
+  // A stale timer alone cannot prove the process stopped its external effect.
+  return record.phase === "effect-started" && Number.isSafeInteger(pid) && pid > 0
+    && typeof token === "string" && token.length > 0
+    && policy.canRetireInterrupted?.(record.id, now) && !isProcessAlive(pid);
+}
+
 export class DurableCommandReceipts {
   #file;
   #maxItems;
@@ -312,7 +320,8 @@ export class DurableCommandReceipts {
       let count = 0;
       for (const [id, item] of this.#records) {
         if (!this.#isRetained(item.action)) continue;
-        if (!pendingPhases.has(item.phase) && item.updatedAtMs < now - policy.retentionMs) {
+        if (item.updatedAtMs < now - policy.retentionMs && (!pendingPhases.has(item.phase)
+          || canRetireInterruptedReceipt(item, policy, now, this.#isProcessAlive))) {
           this.#records.delete(id);
         } else {
           count += 1;

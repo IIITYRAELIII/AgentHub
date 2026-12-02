@@ -23,9 +23,18 @@ export function githubIssueReportId(value) {
     ? value.toLowerCase() : "";
 }
 
+function reportTimestamp(reportId) {
+  const id = githubIssueReportId(reportId);
+  return Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16);
+}
+
 export function githubIssueReportInWindow(reportId, now = Date.now()) {
-  const createdAt = Number.parseInt(reportId.slice(0, 8) + reportId.slice(9, 13), 16);
+  const createdAt = reportTimestamp(reportId);
   return createdAt >= now - replayWindowMs && createdAt <= now + clockSkewMs;
+}
+
+export function githubIssueReportExpired(reportId, now) {
+  return reportTimestamp(reportId) < now - replayWindowMs;
 }
 
 export function expiredGitHubIssueReport() {
