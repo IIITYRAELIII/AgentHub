@@ -506,10 +506,11 @@ replay its own content delta.
 The original successful Integrate receipt, native journal, selected result,
 Claim, repository and exact dev merge must bind that same approved main. Keep
 the composition, published and retained-content bases from the confirmed
-PreRelease. Reread the original evidence at promotion, on resume and when
-validating the prepared or retained append. This compatibility applies to
+PreRelease. Full rebuilds use this same proof for each exact selected result
+whose Claim predates the reviewed main. Reread the original evidence at
+promotion, on resume and when validating the prepared or retained selection.
+This compatibility applies to
 retained versioned Tasks from before source-only projection.
-
 
 ## Native content and conflict preservation
 

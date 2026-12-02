@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 
 import { TaskBoardService } from "../../src/application/task-board-service.mjs";
+import * as legacyClaimGit from "../../src/domain/task-git-reference.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
 import { TaskCompositionPlanService } from "../../src/application/task-composition-plan-service.mjs";
 import { TaskIntegrationService } from "../../src/application/task-integration-service.mjs";
@@ -620,7 +621,9 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
   const published = await git(f.primary, "rev-parse", "main");
   f.publication.repositories[0].revision = published;
   const environment = { ...process.env, LOCALAPPDATA: path.join(f.root, "local-app-data") };
-  await reviewedPublicationState.writePublicationState(f.publication, reviewedPublicationState.publicationStateFile(environment));
+  const publicationFile = reviewedPublicationState.publicationStateFile(environment);
+  await mkdir(path.dirname(publicationFile), { recursive: true });
+  await writeFile(publicationFile, JSON.stringify({ ...f.publication, generationId: "reviewed-rebuild-fixture" }), { flag: "wx" });
   const owner = new TaskIntegrationGitService({ dataDir: path.join(f.root, "data"), environment });
   f.releasePreflight.releaseGitWorkspaces = owner;
   const accept = (task, operationId) => f.lifecycle.updateWorkflowStatus({
@@ -631,6 +634,17 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
   await accept(early, "accept-early");
   const legacy = await owner.frozenCandidate(f.primary);
   const dev = await f.taskGitWorkspaces.prepareDev(f.primary);
+  const incoming = f.store.create({ text: "Older Claim after another Task returns", bucket: "workspace", workspaceId: f.workspace.id });
+  const branch = legacyClaimGit.taskBranchName(incoming.id, f.primary, incoming.taskNumber);
+  const incomingRoot = path.join(f.root, "legacy-task");
+  await git(f.primary, "worktree", "add", "-b", branch, incomingRoot, published);
+  const repositoryRoot = await git(f.primary, "rev-parse", "--show-toplevel");
+  await git(f.primary, "update-ref", "refs/agent-hub/task-bases/" + incoming.id + "/" + legacyClaimGit.taskRepositoryKey(repositoryRoot), published);
+  const updatedMetadata = { name: "agent-hub", version: "2026.9.16" };
+  await writeFile(path.join(f.primary, "AgentHub", "package.json"), JSON.stringify(updatedMetadata));
+  await writeFile(path.join(f.primary, "AgentHub", "package-lock.json"), JSON.stringify({
+    ...updatedMetadata, packages: { "": updatedMetadata },
+  }));
   await writeFile(path.join(f.primary, "reviewed-main.txt"), "reviewed main\n");
   await commit(f.primary, "Advance reviewed main without publishing");
   await git(f.primary, "push", "origin", "main");
@@ -648,7 +662,35 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
   assert.equal((await owner.migratePreReleaseWorktree({ ...migration, expectedDigest: preview.digest })).phase, "succeeded");
   const retained = await f.testedTask("Retained from reviewed main", "retained.txt", "retained\n");
   const withdrawn = await f.testedTask("Returned for correction", "withdrawn.txt", "withdrawn\n");
-  const incoming = await f.testedTask("New Accept after return", "incoming.txt", "incoming\n");
+  await git(incomingRoot, "merge", "--ff-only", reviewedMain);
+  await writeFile(path.join(incomingRoot, "incoming.txt"), "incoming\n");
+  await commit(incomingRoot, "Exact result from an older Claim");
+  const incomingResultCommit = await git(incomingRoot, "rev-parse", "HEAD");
+  const incomingIntegrateId = "test-" + incoming.id;
+  const before = await git(dev.projectRoot, "rev-parse", "HEAD");
+  await git(dev.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "merge", "--no-ff", "--no-edit", incomingResultCommit);
+  const target = await git(dev.projectRoot, "rev-parse", "HEAD");
+  const targetTree = await git(dev.projectRoot, "rev-parse", "HEAD^{tree}");
+  // This is a legacy Integrate captured before the current Test projection.
+  // Seed the original Git and SQLite bindings, then use an ordinary Accept.
+  const recordFile = nativeIntegrationRecordFile(path.join(f.root, "data"), incoming.id, f.primary, incomingIntegrateId);
+  await mkdir(path.dirname(recordFile), { recursive: true });
+  await writeFile(recordFile, JSON.stringify({
+    version: 1, kind: "native-task-integration-v1", phase: "prepared", operationId: incomingIntegrateId,
+    before, target, targetTree, mainCommit: reviewedMain,
+    snapshot: { taskId: incoming.id, repositoryRoot: f.primary, branch, baseCommit: published,
+      headCommit: incomingResultCommit },
+    nativeHistoryAuthority: { claimBase: published, agreedMainBase: reviewedMain, baseline: null, adoptions: [] },
+  }));
+  await f.store.beginLifecycleTransition(incoming.id, { operationId: incomingIntegrateId, targetWorkflowStatus: "testing",
+    expectedRevision: f.taskBoard.task(incoming.id).revision });
+  await f.store.commitWorkflowTransition({ operationId: incomingIntegrateId,
+    gitReferences: [{ projectRoot: f.primary, branch, resultCommit: incomingResultCommit }],
+    evidence: { outcome: "integrated", resultCommit: incomingResultCommit, devHeadCommit: target,
+      response: { gitWorkspace: { branch, headCommit: incomingResultCommit, baseCommit: published },
+        gitIntegration: { integrated: true, devHeadCommit: target } } },
+  });
   const resultFor = task => f.taskBoard.task(task.id).gitReferences[0].resultCommit;
   const retainedResult = resultFor(retained);
   const incomingResult = resultFor(incoming);
@@ -668,18 +710,21 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
     try { return db.prepare(sql)[method](...args); }
     finally { db.close(); }
   };
-  const originalReceipt = receiptQuery("SELECT * FROM hub_task_lifecycle_outcomes WHERE operation_id = ?", "get", integrateId);
-  assert.equal(JSON.parse(originalReceipt.result_json).evidence.response.gitWorkspace.baseCommit, reviewedMain);
-  const deleteReceipt = () => receiptQuery("DELETE FROM hub_task_lifecycle_outcomes WHERE operation_id = ?", "run", integrateId);
+  const readReceipt = id => receiptQuery("SELECT * FROM hub_task_lifecycle_outcomes WHERE operation_id = ?", "get", id);
+  const originalReceipt = readReceipt(incomingIntegrateId);
+  assert.equal(JSON.parse(readReceipt(integrateId).result_json).evidence.response.gitWorkspace.baseCommit, reviewedMain);
+  assert.equal(JSON.parse(originalReceipt.result_json).evidence.response.gitWorkspace.baseCommit, published);
+  const deleteReceipt = () => receiptQuery("DELETE FROM hub_task_lifecycle_outcomes WHERE operation_id = ?", "run", incomingIntegrateId);
   const persistReceipt = payload => receiptQuery(`INSERT OR REPLACE INTO hub_task_lifecycle_outcomes
     (operation_id, task_id, kind, result_json, completed_at_ms) VALUES (?, ?, ?, ?, ?)`,
-    "run", integrateId, originalReceipt.task_id, originalReceipt.kind, payload, originalReceipt.completed_at_ms);
+    "run", incomingIntegrateId, originalReceipt.task_id, originalReceipt.kind, payload, originalReceipt.completed_at_ms);
   const prepare = owner.prepareCandidate.bind(owner);
   for (const [operationId, changeReceipt] of [
     ["rebuild-missing-receipt", deleteReceipt],
     ["rebuild-changed-receipt", () => {
       const altered = JSON.parse(originalReceipt.result_json);
-      altered.evidence.resultCommit = published;
+      // The plan still selects the same result and revision.
+      altered.evidence.extraFixtureField = true;
       persistReceipt(JSON.stringify(altered));
     }],
   ]) {
@@ -692,7 +737,7 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
       return input.commitPrepared(...args);
     } });
     try {
-      await assert.rejects(accept(incoming, operationId), /Committed Integrate receipt/u);
+      await assert.rejects(accept(incoming, operationId), /Committed Integrate receipt|Original Integrate agreed main evidence changed/u);
       assert.equal(reachedPromoted, true);
       assert.equal(f.taskBoard.task(incoming.id).workflowStatus, "testing");
       assert.equal(f.taskBoard.lifecycleOutcome(operationId), null);
@@ -710,6 +755,10 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
   assert.equal(manifest.baseCommit, published);
   assert.equal(manifest.baseProvenance.publishedBaseCommit, published);
   assert.equal(manifest.commonGitAppend, undefined);
+  assert.equal(manifest.reviewedRebuild.main, reviewedMain);
+  assert.deepEqual(manifest.reviewedRebuild.integrates.map(({ taskId, resultCommit, operationId }) =>
+    ({ taskId, resultCommit, operationId })), [{ taskId: incoming.id, resultCommit: incomingResult, operationId: incomingIntegrateId }]);
+  assert.equal(manifest.tasks.find(task => task.taskId === incoming.id).baseCommit, published);
   assert.deepEqual(new Map(manifest.tasks.map(task => [task.taskId, task.resultCommit])), new Map([
     [early.id, resultFor(early)], [retained.id, retainedResult], [incoming.id, incomingResult],
   ]));
@@ -723,6 +772,12 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
     baseProvenance: manifest.baseProvenance });
   assert.equal(validation.tree, candidate.tree);
   assert.deepEqual(validation.taskIds, [early.id, retained.id, incoming.id].sort());
+  try {
+    deleteReceipt();
+    await assert.rejects(owner.validateCandidate({ projectRoot: f.primary, workspaceId: f.workspace.id,
+      planRevision: manifest.planRevision, frozenTasks: manifest.tasks, approvedBaseCommit: published,
+      baseProvenance: manifest.baseProvenance }), /Original Integrate agreed main evidence changed/u);
+  } finally { persistReceipt(originalReceipt.result_json); }
 });
 
 test("cold PreRelease validation and original Accept use the exact reviewed Integrate", async t => {
@@ -1005,6 +1060,120 @@ test("ordinary Accept refuses to remove a previously accepted result from a conf
   assert.equal(f.taskBoard.task(first.id).workflowStatus, "awaiting_implementation");
   assert.equal(f.taskBoard.task(second.id).workflowStatus, "testing");
   assert.equal(f.taskBoard.lifecycleOutcome("discard-retained"), null);
+});
+
+test("disjoint Accept rechecks retained conflict evidence before Task CAS", async t => {
+  const f = await fixture(t, { maintenance: true });
+  await writeFile(path.join(f.primary, "CHANGELOG.md"), "Published release notes\n");
+  await commit(f.primary, "Publish release notes");
+  await git(f.primary, "push", "origin", "main");
+  f.publication.repositories[0].revision = await git(f.primary, "rev-parse", "main");
+  const environment = { ...process.env, LOCALAPPDATA: path.join(f.root, "local-app-data") };
+  const publicationFile = reviewedPublicationState.publicationStateFile(environment);
+  await mkdir(path.dirname(publicationFile), { recursive: true });
+  await writeFile(publicationFile, JSON.stringify({ ...f.publication, generation: "retained-conflict-fixture" }), { flag: "wx" });
+  f.releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: path.join(f.root, "data"), environment,
+    readAcceptedAwaitOutcome: id => f.store.lifecycleOutcome(id) });
+  f.releasePreflight.releaseGitWorkspaces = f.releaseGitWorkspaces;
+  await activateCommonPreRelease(f, "retained-conflict-layout");
+  const first = await f.testedTask("First", "first.txt", "first\n");
+  const bridge = await f.testedTask("Bridge", "bridge.txt", "bridge\n");
+  const next = await f.testedTask("Next", "disjoint.txt", "next\n");
+  const accept = (task, operationId) => f.lifecycle.updateWorkflowStatus({
+    taskId: task.id, status: "awaiting_implementation", operationId,
+  });
+  const firstId = "accept-first";
+  await accept(first, firstId);
+  const original = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const manifest = JSON.parse(await readFile(original.manifestFile, "utf8"));
+  const retained = manifest.merges[0];
+  const parents = (await git(f.primary, "show", "-s", "--format=%P", retained.commit)).split(" ");
+  assert.equal(parents[1], retained.resultCommit);
+
+  // Seed the durable evidence a rebuild would leave. The successor runs the
+  // real Git promotion and Task CAS, independently of the clean-context gate.
+  const historyId = "historical-conflict-accept";
+  const evidenceDir = path.dirname(original.manifestFile);
+  const journalFile = path.join(path.dirname(original.releaseRoot), "native-preparation.json");
+  const checkpoint = JSON.parse(await readFile(original.checkpointFile, "utf8"));
+  const journal = JSON.parse(await readFile(journalFile, "utf8"));
+  const encode = value => JSON.stringify(value, null, 2) + "\n";
+  const binding = { ...retained.resolution?.binding, commit: retained.commit, tree: original.tree, parents };
+  const history = { ...manifest, merges: [{ ...retained, resolution: { binding } }] };
+  const historyHash = createHash("sha256").update(encode(history)).digest("hex");
+  await writeFile(path.join(evidenceDir, historyHash + ".json"), encode(history));
+
+  const rebuilt = { ...history, retainedReleasePaths: ["first.txt"],
+    acceptedResolutionSource: { requestId: historyId, manifestHash: historyHash,
+      head: original.preReleaseHead, tree: original.tree } };
+  delete rebuilt.commonGitAppend;
+  rebuilt.merges = [{ ...retained, resolution: { binding: { ...binding, acceptedResolution: {
+    taskId: first.id, resultCommit: retained.resultCommit, manifestHash: historyHash,
+    commit: retained.commit, tree: original.tree, parents,
+  } } } }];
+  const rebuiltHash = createHash("sha256").update(encode(rebuilt)).digest("hex");
+  const rebuiltFile = path.join(evidenceDir, rebuiltHash + ".json");
+  await writeFile(rebuiltFile, encode(rebuilt));
+  await writeFile(original.checkpointFile, encode({ ...checkpoint, manifestHash: rebuiltHash, manifestFile: rebuiltFile }));
+  await writeFile(journalFile, encode({ ...journal, manifestHash: rebuiltHash }));
+
+  const query = (sql, method, ...args) => {
+    const db = new DatabaseSync(f.databaseFile);
+    try { return db.prepare(sql)[method](...args); }
+    finally { db.close(); }
+  };
+  const firstRow = query("SELECT * FROM hub_task_lifecycle_outcomes WHERE operation_id = ?", "get", firstId);
+  const originalOutcome = JSON.parse(firstRow.result_json);
+  const historyOutcome = structuredClone(originalOutcome);
+  Object.assign(historyOutcome.evidence.nativeAwaitProof, { operationId: historyId, manifestHash: historyHash });
+  const restoreHistory = () => query(
+    "INSERT INTO hub_task_lifecycle_outcomes (operation_id, task_id, kind, result_json, completed_at_ms) VALUES (?, ?, ?, ?, ?)",
+    "run", historyId, first.id, firstRow.kind, JSON.stringify(historyOutcome), firstRow.completed_at_ms,
+  );
+  restoreHistory();
+  originalOutcome.evidence.nativeAwaitProof.manifestHash = rebuiltHash;
+  query("UPDATE hub_task_lifecycle_outcomes SET result_json = ? WHERE operation_id = ?",
+    "run", JSON.stringify(originalOutcome), firstId);
+
+  // Keep the witness one immutable manifest link behind the fast prefix.
+  await accept(bridge, "accept-bridge");
+  const previousCheckpoint = await readFile(original.checkpointFile);
+  const previousHead = await git(f.primary, "rev-parse", "PreRelease");
+  const previous = JSON.parse(previousCheckpoint);
+  const previousManifest = JSON.parse(await readFile(previous.manifestFile, "utf8"));
+  assert.equal(previousManifest.commonGitAppend.previousManifestHash, rebuiltHash);
+
+  let taskCas = 0;
+  let promoted = false;
+  const commitTask = f.taskBoard.commitWorkflowTransition.bind(f.taskBoard);
+  f.taskBoard.commitWorkflowTransition = (...args) => {
+    taskCas++;
+    return commitTask(...args);
+  };
+  const prepare = f.releaseGitWorkspaces.prepareCandidate.bind(f.releaseGitWorkspaces);
+  f.releaseGitWorkspaces.prepareCandidate = input => prepare({ ...input, commitPrepared: async (...args) => {
+    assert.notEqual(args[0].preReleaseHead, previousHead);
+    assert.equal(await git(f.primary, "rev-parse", "PreRelease"), args[0].preReleaseHead);
+    promoted = true;
+    query("DELETE FROM hub_task_lifecycle_outcomes WHERE operation_id = ?", "run", historyId);
+    return input.commitPrepared(...args);
+  } });
+  try {
+    await assert.rejects(accept(next, "accept-disjoint-missing-outcome"), /Historical PreRelease resolution outcome changed/u);
+    assert.equal(promoted, true);
+    assert.equal(taskCas, 0);
+    assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
+    assert.equal(f.taskBoard.lifecycleOutcome("accept-disjoint-missing-outcome"), null);
+    assert.equal(await git(f.primary, "rev-parse", "PreRelease"), previousHead);
+    assert.deepEqual(await readFile(original.checkpointFile), previousCheckpoint);
+  } finally {
+    f.releaseGitWorkspaces.prepareCandidate = prepare;
+    if (!f.taskBoard.lifecycleOutcome(historyId)) restoreHistory();
+  }
+  assert.equal((await accept(next, "accept-disjoint-restored-outcome")).task.workflowStatus, "awaiting_implementation");
+  assert.equal(taskCas, 1);
+  assert.notEqual(await git(f.primary, "rev-parse", "PreRelease"), previousHead);
+  assert.equal(await git(f.primary, "show", "PreRelease:disjoint.txt"), "next");
 });
 
 test("ordinary Accept refuses to lose an accepted edit at a rename destination", async t => {

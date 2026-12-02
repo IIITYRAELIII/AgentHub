@@ -59,11 +59,12 @@ export async function runtimeMaintenance(action, input) {
         throw new Error("PreRelease maintenance requires the release-enabled Workspace for this project");
       }
       const projectRoot = canonicalPath(configuredRoot);
-      const owner = new TaskIntegrationGitService({ dataDir,
-        readPreparationAuthority: root => catalog.preparationIsolationAuthority(root) });
-      if (action === "prerelease-build-pin") return await owner.pinPreReleaseBuild({ ...input, projectRoot });
       const tasks = new TaskBoardStore({ databaseFile, readOnly: true });
       try {
+        const owner = new TaskIntegrationGitService({ dataDir,
+          readPreparationAuthority: root => catalog.preparationIsolationAuthority(root),
+          readAcceptedAwaitOutcome: id => tasks.lifecycleOutcome(id) });
+        if (action === "prerelease-build-pin") return await owner.pinPreReleaseBuild({ ...input, projectRoot });
         return await owner.migratePreReleaseWorktree({ ...input, projectRoot,
           readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root) });
       } finally { tasks.close(); }
