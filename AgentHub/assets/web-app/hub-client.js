@@ -254,20 +254,39 @@ permissionButton?.addEventListener("click", async () => {
   catch { agentHub.toast("Браузер не разрешил уведомления"); }
   syncAnswerPermission();
 });
+let latestChime;
+async function playAnswerSound() {
+  const sound = document.querySelector("[data-answer-notification-sound]");
+  if (!sound) return false;
+  let deadline;
+  try {
+    sound.currentTime = 0;
+    const playing = sound.play().then(() => true);
+    latestChime = playing;
+    // A background browser can defer playback until the tab becomes visible.
+    // Deliver the notification even if its media promise stays pending.
+    const deferred = new Promise(resolve => {
+      deadline = setTimeout(() => {
+        if (latestChime === playing) sound.pause();
+        resolve(false);
+      }, 1000);
+    });
+    return await Promise.race([playing, deferred]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(deadline);
+  }
+}
 const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
   finalIdentity: readMarker.finalIdentity,
-  notify(task, final) {
+  async notify(task, final) {
     const stream = [task.workspaceName, task.streamName].filter(Boolean).join(" - ") || taskDisplayTitle(task);
     const label = `Ответ готов · ${stream}`;
-    const sound = document.querySelector("[data-answer-notification-sound]");
-    const canPlay = sound && navigator.userActivation?.hasBeenActive !== false;
-    if (canPlay) {
-      sound.currentTime = 0;
-      void sound.play().catch(() => {});
-    }
+    const playing = playAnswerSound();
     if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream });
     else if (notifications?.permission === "granted") {
-      try { new notifications(label, { silent: Boolean(canPlay), tag: readMarker.finalIdentity(final) }); }
+      try { new notifications(label, { silent: await playing, tag: readMarker.finalIdentity(final) }); }
       catch { agentHub.toast(label); }
     } else agentHub.toast(label);
   },
