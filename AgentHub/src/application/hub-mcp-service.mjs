@@ -396,6 +396,7 @@ function compactTask(task) {
     bucket: task.bucket,
     status: task.status,
     workflowStatus: task.workflowStatus,
+    ...(task.releaseWorkflowStatus != null ? { releaseWorkflowStatus: task.releaseWorkflowStatus } : {}),
     ...(task.blockedBy ? { blockedBy: task.blockedBy } : {}),
     workspaceId: task.workspaceId,
     streamId: task.streamId,
@@ -784,8 +785,9 @@ export class HubMcpService {
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
         dependency_override_reason: { type: "string", maxLength: 2000, description: "Only for an explicit user instruction to bypass a prerequisite release wait, e.g. Task consolidation. Persist that instruction here; ordinary start is not an override." },
       }, ["task_id"]),
-      tool("hub_task_status_update", "Change Task workflow status. Integrate (`testing`) integrates the exact result into dev. Accept (`awaiting_implementation`) composes it into PreRelease and leaves the Task in Test if composition fails. Integrate, Accept and Done require exact Git evidence.", {
+      tool("hub_task_status_update", "Change Task workflow status. Use status_mode=manual only for an explicit user instruction to set the status without Git or release effects. With the mode omitted, Integrate, Accept and verified Done use their existing Git and release evidence.", {
         task_id: { type: "string" },
+        status_mode: { type: "string", enum: ["manual"], description: "Explicit user-selected workflow status. Cannot be combined with integration or delivery evidence." },
         manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Confirmed manual release identity for Done with exact Task/status CAS; does not create an Integrate reference.", properties: {
           revision: { type: "string", pattern: "^[a-f0-9]{40}$" }, releaseId: { type: "string" }, manifestSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
         } },
@@ -1134,7 +1136,8 @@ export class HubMcpService {
           && existing.result?.receiptCompacted === true && !existing.result.cleanupToken)
           || (existing.status === "unknown" && cleanupConfirmationOriginal(existing, true)));
       recoveringCleanup = Boolean(cleanupRecovery);
-      const continuation = toolName === "hub_task_operation_cancel" && this.taskOperationInterruption
+      const continuation = (existing.status === "unknown" && this.#manualTaskStatusOutcome(existing, args))
+        || toolName === "hub_task_operation_cancel" && this.taskOperationInterruption
         || toolName === TASK_COMPLETE_BATCH
         || this.#reconciliationContinuation(toolName, args, existing) || custodyContinuation;
       if (!cleanupRecovery && (!continuation || existing.status !== "unknown" || this.#pendingMutations.has(requestId))) {
@@ -1450,7 +1453,8 @@ export class HubMcpService {
       case "hub_task_claim":
         return this.#claimTask(context, args);
       case "hub_task_status_update":
-        return this.#updateTaskWorkflowStatus(context, args);
+        return args.status_mode === undefined
+          ? this.#updateTaskWorkflowStatus(context, args) : this.#updateManualTaskStatus(context, args);
       case "hub_task_operation_cancel": {
         if (!this.taskOperationInterruption) throw new Error("Task cancellation is unavailable");
         return this.taskOperationInterruption.cancel({ actor: { workspaceId: context.workspaceId,
@@ -2090,6 +2094,51 @@ export class HubMcpService {
       throw new Error(active.length ? "current provider Thread has ambiguous active runs" : "current provider Thread has no exact active run");
     }
     return active[0];
+  }
+
+  async #updateManualTaskStatus(context, args) {
+    const allowed = new Set(["context_token", "request_id", "task_id", "status", "status_mode",
+      "expected_task_revision", "expected_workflow_status"]);
+    let status, expectedWorkflowStatus = null;
+    try {
+      if (args.status_mode !== "manual" || Object.keys(args).some(key => !allowed.has(key))) {
+        throw new Error("Manual status cannot include release or integration arguments");
+      }
+      status = normalizedTaskWorkflowStatus(args.status);
+      if (args.expected_workflow_status !== undefined) {
+        expectedWorkflowStatus = normalizedTaskWorkflowStatus(args.expected_workflow_status);
+      }
+      if (args.expected_task_revision !== undefined
+          && (!Number.isSafeInteger(args.expected_task_revision) || args.expected_task_revision < 1)) {
+        throw new Error("Invalid expected Task revision");
+      }
+    } catch (error) {
+      throw new TaskInputValidationError(error.message, { cause: error });
+    }
+    const task = this.#task(context, args.task_id);
+    const updated = await this.taskLifecycle.updateManualWorkflowStatus({
+      taskId: task.id, operationId: args.request_id, status, expectedWorkflowStatus,
+      expectedRevision: args.expected_task_revision, argumentsHash: argumentsHash(args),
+    });
+    return compactTask(updated);
+  }
+
+  #manualTaskStatusOutcome(receipt, args, outcome = undefined) {
+    if (receipt.toolName !== "hub_task_status_update" || receipt.taskExecution?.cancellation
+        || args?.status_mode !== "manual" || argumentsHash(args) !== receipt.argumentsHash) return null;
+    outcome ??= this.taskBoard.lifecycleOutcome?.(receipt.requestId);
+    if (outcome?.kind !== "workflow" || outcome.operationId !== receipt.requestId
+        || outcome.taskId !== args.task_id || outcome.result?.task?.workflowStatus !== args.status
+        || outcome.result.evidence?.outcome !== "manual_status"
+        || outcome.result.evidence.argumentsHash !== receipt.argumentsHash) return null;
+    return compactTask(outcome.result.task);
+  }
+
+  async #settleManualTaskStatus(receipt, result) {
+    return this.workspaceCatalog.completeUnknownMcpOperation(receipt.requestId, {
+      workspaceId: receipt.workspaceId, toolName: receipt.toolName, result,
+      reconciliation: { kind: "manual-workflow-status-outcome-v1", taskId: result.id, taskRevision: result.revision },
+    });
   }
 
   async #updateTaskWorkflowStatus(context, {
@@ -3112,6 +3161,10 @@ export class HubMcpService {
         throw terminal;
       }
     }
+    if (started.status === "unknown" && !this.#pendingMutations.has(requestId)) {
+      const manualStatus = this.#manualTaskStatusOutcome(started, args);
+      if (manualStatus) return (await this.#settleManualTaskStatus(started, manualStatus)).result;
+    }
     if (started.status === "unknown" && !custodyConsume && !custodyStage && !interruption && !workflowReconciliationContinuation && !batchContinuation) {
       throw new Error(`MCP operation outcome is unknown; reconcile authoritatively before retrying request_id ${requestId}`);
     }
@@ -3444,6 +3497,15 @@ export class HubMcpService {
     const context = { ...caller, workspaceId: original.workspaceId };
     const captured = execution?.arguments;
     const verifiedArgs = captured && argumentsHash(captured) === original.argumentsHash ? captured : null;
+    if (original.toolName === "hub_task_status_update" && verifiedArgs?.status_mode === "manual") {
+      this.#task(context, taskId);
+      if (original.status === "succeeded") return { resolved: true, outcome: "succeeded", operationId, result: original.result };
+      const result = original.status === "unknown" && !transition
+        && this.#manualTaskStatusOutcome(original, verifiedArgs, outcome);
+      if (!result) refuse("Original manual status has no committed workflow outcome");
+      await this.#settleManualTaskStatus(original, result);
+      return { resolved: true, outcome: "succeeded", operationId, result };
+    }
     const args = { ...supplied, task_id: taskId };
     if (supplied.task_id == null && original.status === "unknown" && !transition && verifiedArgs
         && verifiedArgs.request_id === operationId && verifiedArgs.task_id === taskId

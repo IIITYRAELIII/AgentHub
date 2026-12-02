@@ -1,5 +1,14 @@
 # MCP-001 — Bounded Agent Hub tool bridge
 
+Explicit user instructions may call `hub_task_status_update` with `status_mode: "manual"`
+and any supported workflow status. Omit release, cutover and integration inputs
+in this mode. Optional expected revision and status compare against the visible
+card. An exact repeated request retains the original result. A lost terminal
+receipt can be reconciled only from the same atomic workflow outcome without
+running a workflow again. Omitting `status_mode` retains ordinary Integrate,
+Accept, return and evidence-based Done. Manual Done leaves Close separate.
+See ADR-HUB-628 and REL-001.
+
 `hub_task_complete` supports explicit `manual_delivery` with exact
 revision/release/manifest hash and the configured installation root. Existing
 authenticated mutation, original receipt, preview token and Task CAS remain

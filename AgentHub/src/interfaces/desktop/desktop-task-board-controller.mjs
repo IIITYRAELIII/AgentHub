@@ -1,3 +1,4 @@
+import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 import { realpath, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -202,10 +203,18 @@ export class DesktopTaskBoardController {
   async status(params, context = {}) {
     if (!this.taskLifecycle) throw new Error("Task lifecycle service is unavailable");
     const operationId = String(params.operationId ?? context.commandId ?? "").trim();
-    const run = () => this.taskLifecycle.updateWorkflowStatus({ taskId: params.id, status: params.status, operationId });
+    const taskId = params.id;
+    const manual = params.statusMode === "manual";
+    const parameters = manual ? { status_mode: "manual" } : {};
+    const run = () => manual
+      ? this.taskLifecycle.updateManualWorkflowStatus({
+        taskId, status: params.status, operationId,
+        argumentsHash: mcpArgumentsHash({ task_id: taskId, status: params.status, request_id: operationId, ...parameters }),
+      })
+      : this.taskLifecycle.updateWorkflowStatus({ taskId, status: params.status, operationId });
     const result = this.hubMcpService
       ? await this.hubMcpService.runDesktopTaskOperation(this.taskBoard.task(params.id), operationId, params.status, run,
-        { receiptOnly: context.taskOperationReceipt === true }) : await run();
+        { receiptOnly: context.taskOperationReceipt === true, parameters }) : await run();
     if (result?.taskOperation || result?.admission?.status === "not_admitted") return result;
     return { ...await this.#boardMutationSnapshot(params), lifecycleResult: result };
   }

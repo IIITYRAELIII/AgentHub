@@ -155,6 +155,11 @@ export class TaskLifecycleService {
     return task;
   }
 
+  #workflowTask(taskId) {
+    const task = this.#task(taskId);
+    return task.releaseWorkflowStatus == null ? task : { ...task, workflowStatus: task.releaseWorkflowStatus };
+  }
+
   #projectRoot(task) {
     const workspace = task.workspaceId ? this.workspaceCatalog.workspace(task.workspaceId) : null;
     const stream = task.streamId ? this.workspaceCatalog.stream(task.streamId) : null;
@@ -216,6 +221,10 @@ export class TaskLifecycleService {
       ? this.taskGitWorkspaces.withOperationTrace({ operationId, taskId }, run) : run();
   }
 
+  async updateManualWorkflowStatus(options) {
+    return this.#mutation(() => this.taskBoard.commitManualWorkflowStatus(options), options.operationId);
+  }
+
   async updateWorkflowStatus(options = {}) {
     const operation = () => this.#updateWorkflowStatusTraced(options);
     return this.taskGitWorkspaces?.withOperationTrace
@@ -266,7 +275,7 @@ export class TaskLifecycleService {
   }
 
   async #updateWorkflowStatusTraced(options) {
-    const task = this.#task(options.taskId);
+    const task = this.#workflowTask(options.taskId);
     if (options.manualDelivery) {
       if (options.status !== "done") throw Error("Manual delivery proof applies only to workflow Done");
       return this.#updateWorkflowStatusLocked(options);
@@ -286,7 +295,7 @@ export class TaskLifecycleService {
       if (result !== needsAwaitOwnership) return result;
       // The Task may have entered Await while this invocation was queued.
       // Drop Task ownership before taking the Workspace lease in its usual order.
-      const current = this.#task(options.taskId);
+      const current = this.#workflowTask(options.taskId);
       workspace = current.workspaceId ? this.workspaceCatalog.workspace(current.workspaceId) : null;
       if (workspace?.settings?.releaseWorkflowEnabled !== true) {
         return this.#updateWorkflowStatusLocked(options);
@@ -936,7 +945,7 @@ export class TaskLifecycleService {
     if (handoff && (!releaseWorkflow || status !== "testing" || expectedRevision == null
         || expectedWorkflowStatus !== "in_progress")) throw new Error("Native absorption requires exact Integrate admission");
     const operation = (lease = {}) => {
-      const task = this.#task(taskId);
+      const task = this.#workflowTask(taskId);
       if (ordinaryTestWorkspaceId != null && (
         task.workspaceId !== ordinaryTestWorkspaceId
         || this.workspaceCatalog.workspace(task.workspaceId)?.settings?.releaseWorkflowEnabled !== true
@@ -980,7 +989,7 @@ export class TaskLifecycleService {
 
     initialNativeTestSource = null, initialNativeTestRecovery = false, nativeAwaitRecovery = null,
   } = {}, { releaseWorkflow = false, lease = {}, ordinaryTest = false } = {}) {
-      const task = this.#task(taskId);
+      const task = this.#workflowTask(taskId);
       if (task.status === "done") throw Error("Closed Tasks are an archive");
       this.taskBoard.assertTaskWorkOpen?.(taskId);
       const workflowStatus = String(status ?? "").trim();
@@ -1104,7 +1113,7 @@ export class TaskLifecycleService {
           // Only a rolled-back admission can use this fresh CAS observation.
           // A failed observation cannot replace the original persistence error.
           let current;
-          try { current = this.#task(task.id); } catch { throw error; }
+          try { current = this.#workflowTask(task.id); } catch { throw error; }
           if ((expectedRevision != null && current.revision !== Number(expectedRevision))
               || (expectedWorkflowStatus != null && current.workflowStatus !== String(expectedWorkflowStatus).trim())) {
             return this.#refuseWorkflowAdmission({ taskId: task.id, admissionReceipt, projectRoot,
@@ -1281,7 +1290,7 @@ export class TaskLifecycleService {
           throw new Error("Task Git workspace is unavailable; workflow status was not changed");
         }
         const validateOrdinaryTask = ordinaryTest ? () => {
-          if (!sameTaskWorkflowState(this.#task(task.id), task)) throw new Error("Task changed while Integrate was prepared");
+          if (!sameTaskWorkflowState(this.#workflowTask(task.id), task)) throw new Error("Task changed while Integrate was prepared");
         } : null;
         const testInput = {
           operationId,
