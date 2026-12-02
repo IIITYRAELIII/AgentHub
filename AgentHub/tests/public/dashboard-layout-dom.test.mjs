@@ -365,6 +365,10 @@ test("Chat and Dashboard drag use the durable Task order and retain the Stream",
     const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
     await page.addInitScript(() => localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true"));
     await openFixture(page);
+    await page.evaluate(() => window.AgentHub.setTasks([{
+      id: "stream", title: "Nova", workspaceId: "one", streamId: "stream", streamName: "Nova",
+      provider: "codex", threadId: "fixture-thread", selected: true,
+    }]));
     const payload = () => ({
       tasks: store.list({ includeDone: false }),
       workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream",
@@ -397,7 +401,7 @@ test("Chat and Dashboard drag use the durable Task order and retain the Stream",
     assert.equal(store.task(newer.id).streamId, "stream");
     assert.deepEqual(await ids(stream), [older.id, newer.id]);
 
-    await page.evaluate(() => { document.documentElement.dataset.view = "dashboard"; });
+    await page.locator('[data-view-button="dashboard"]').click();
     await page.locator('[data-task-board-view="workspaces"]').click();
     const column = page.locator('[data-board-column-id="workspace:one"]');
     assert.deepEqual(await ids(column), [workspaceTask.id, older.id, newer.id]);
@@ -410,7 +414,7 @@ test("Chat and Dashboard drag use the durable Task order and retain the Stream",
     store = new TaskBoardStore({ databaseFile });
     await snapshot();
     assert.deepEqual(await ids(column), [newest.id, workspaceTask.id, newer.id, older.id]);
-    await page.evaluate(() => { document.documentElement.dataset.view = "chat"; });
+    await page.locator('[data-view-button="chat"]').click();
     assert.deepEqual(await ids(stream), [newest.id, newer.id, older.id]);
     assert.deepEqual(await ids(other), [workspaceTask.id]);
   } finally { await browser.close(); }
