@@ -155,6 +155,9 @@ by the tail when the queue is empty. Explicit message addresses, including repea
 journal arrows, take precedence. The first visible chat frame uses the resolved position.
 Queued layout work yields to navigation and user scroll intent. Only a previously
 pinned reader follows the new bottom. Opening or switching alone preserves the queue.
+In an open chat, updates to reasoning and answer text below the viewport keep
+the current reading position. When a live answer becomes durable, the same
+provider/Thread/turn and body offset locate the reader in its history card.
 
 The Server page exposes the private sync endpoint through its existing
 configuration save/cancel flow. Only HTTP(S) URLs without embedded credentials,
@@ -290,6 +293,8 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
 - Technical identifier presentation preserves complete Markdown links, including
   commit/runtime labels and punctuation inside their targets. Link-bearing lines
   remain in the message body rather than being split into technical rows.
+  Prose mentioning a commit and its SHA renders as ordinary Markdown in live
+  and stored messages, including lines introduced by "Коммит:".
 
 - An idle Stream header shows its saved model setting for the matching provider;
   an exact active user turn shows that turn's model. Legacy Threads without
