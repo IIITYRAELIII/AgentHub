@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { TaskCleanupConfirmationRejectedError, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
+import { RETAINED_ARCHIVE_TOKEN_PREFIX, TaskCleanupConfirmationRejectedError, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
 import { selectedCompositionFields, selectedAbsorptionHandoff, normalizedSelectedAbsorption,
   assertSelectedAbsorptionTasks, originalNativeAbsorption } from "../domain/task-selected-composition.mjs";
 import { realpathSync } from "node:fs";
@@ -90,7 +90,7 @@ function samePath(left, right) {
 }
 
 function confirmation(task, action, preview) {
-  const cleanupToken = createHash("sha256").update(JSON.stringify({
+  const digest = createHash("sha256").update(JSON.stringify({
     action,
     taskId: task.id,
     revision: task.revision,
@@ -113,12 +113,15 @@ function confirmation(task, action, preview) {
       publishedCleanupReferences: preview.publishedCleanupReferences ?? [] } : {}),
     deleting: preview.deleting ?? [],
     ...(preview.archive ? { archive: true, retainArtifacts: preview.retainArtifacts, remainingArtifacts: preview.remainingArtifacts } : {}),
+    ...(preview.retainedWithoutCleanup ? { retainedWithoutCleanup: true } : {}),
   })).digest("hex");
   return {
     confirmationRequired: true,
     action,
-    cleanupToken,
-    warning: action === "delete"
+    cleanupToken: preview.retainedWithoutCleanup ? RETAINED_ARCHIVE_TOKEN_PREFIX + digest : digest,
+    warning: preview.retainedWithoutCleanup
+      ? "Archive closes the card and preserves its Task Git artifacts and workflow status."
+      : action === "delete"
       ? "Delete permanently destroys the listed Task Git artifacts, including unpublished work."
       : "Complete closes the Task and removes only exact results already contained in published main.",
     task,
@@ -2374,12 +2377,29 @@ export class TaskLifecycleService {
     });
   }
 
-  async #archiveTask({ taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, originalArguments }) {
+  async #archiveTask({ taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts,
+    inventoryRetainedArtifacts, originalArguments }) {
     const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
     if (outcome?.taskId === taskId && outcome.kind === "complete" && outcome.result?.evidence?.archive
         && JSON.stringify(outcome.result.evidence.originalArguments) === JSON.stringify(originalArguments)) {
-      return outcome.result.result.confirmationRequired ? outcome.result.result
+      return outcome.result.result.confirmationRequired || outcome.result.evidence.retainedWithoutCleanup ? outcome.result.result
         : { ...outcome.result.result, archive: { remainingArtifacts: outcome.result.evidence.remainingArtifacts }, cleanupToken: expectedCleanupToken };
+    }
+    if (retainArtifacts && !inventoryRetainedArtifacts && !this.taskBoard.lifecycleTransition?.(operationId)) {
+      const task = this.#task(taskId);
+      const plan = confirmation(task, "complete", {
+        archive: true, retainArtifacts: true, retainedWithoutCleanup: true, remainingArtifacts: [],
+      });
+      if (!confirmCleanup) return plan;
+      if (expectedCleanupToken === plan.cleanupToken) {
+        return this.#mutation(() => this.taskBoard.commitRetainedArchive({
+          id: task.id, operationId, expectedRevision: task.revision, originalArguments,
+          cleanupToken: plan.cleanupToken,
+        }), operationId);
+      }
+    }
+    if (String(expectedCleanupToken ?? "").startsWith(RETAINED_ARCHIVE_TOKEN_PREFIX)) {
+      throw new TaskCleanupConfirmationRejectedError(taskId, "complete");
     }
     return this.#withLock(taskId, async lease => {
       const task = this.#task(taskId);
@@ -2487,6 +2507,7 @@ export class TaskLifecycleService {
 
   async complete({
     taskId, operationId, confirmCleanup = false, expectedCleanupToken = null, retainArtifacts = false,
+    inventoryRetainedArtifacts = false,
     absorbedIntoTaskId = null, absorptionMode = null, completionMode = null, publishedDelivery = null, manualDelivery = null, retainedRepositories = [], originalArguments = null, completedOperationRequestId = null,
     abandonedRelease = null, assertReleaseInactive = null,
   } = {}) {
@@ -2506,7 +2527,7 @@ export class TaskLifecycleService {
       confirmCleanup, expectedCleanupToken, abandonedRelease, originalArguments, assertReleaseInactive });
     if (completionMode === "close") return this.#closeTask({ taskId, operationId, originalArguments });
     if (completionMode === "archive") return this.#archiveTask({
-      taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, originalArguments,
+      taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, inventoryRetainedArtifacts, originalArguments,
     });
     if (completionMode === "manual_delivery") return this.#completeManualDelivery({ taskId, operationId,
       confirmCleanup, expectedCleanupToken, manualDelivery, originalArguments, retainedRepositories, completedOperationRequestId });

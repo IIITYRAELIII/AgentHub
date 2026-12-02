@@ -33,7 +33,8 @@ const TASK_MUTATIONS = new Set([
   "applyTriage", "markTriageFailed", "retryTriage", "move", "reassignWorkspace",
   "assignWorkspaceTaskNumbers", "moveColumn", "setNotesComment", "prepareStart",
   "admitPreparedStart", "cancelPreparedStart", "fencePreparedStartCancellation",
-  "completePreparedStartCancellation", "recoverRejectedStart", "markStarted", "complete", "setWorkflowStatus", "claim",
+  "completePreparedStartCancellation", "recoverRejectedStart", "markStarted", "complete",
+  "commitRetainedArchive", "reassignCard", "setWorkflowStatus", "claim",
   "requestWorkflowStatus", "beginLifecycleTransition", "admitInterruptedAwaitPromotion", "recordWorkflowAdmissionRefusal", "recordUnadmittedAwaitRefusal", "failLifecycleTransition", "resumeConfirmedDeleteTransition",
   "commitWorkflowTransition", "commitManualWorkflowStatus", "commitSquashTransferTransition", "rollbackWorkflowOutcome", "recordArchivePreview", "finalizeCleanupTransition", "recordTaskTurn",
   "recordTaskGitReference", "adoptLegacyGitReference", "remove", "setCaptureEnabled",
@@ -46,7 +47,7 @@ const TASK_MANAGED_EFFECTS = new Set(["deliverChecklistEvents"]);
 
 const TASK_READS = new Set([
   "task", "list", "retentionTasks", "pendingTriage", "orderedColumnIds", "notesComment", "claimedTaskForTurn",
-  "claimBindingForOperation",
+  "claimBindingForOperation", "assignmentOutcome",
   "assertTaskWorkOpen", "lifecycleTransition", "lifecycleOutcome", "releaseTasks", "releaseTasksSnapshot", "integrateReceiptForRelease", "captureEnabled", "mutationDiagnostics", "close",
   "selectedCompositionForRelease",
   "committedNativeTestForDev",

@@ -31,6 +31,14 @@ function fixture({ interruptAfterCreate = false, gitWorktree = false, started = 
   };
   const taskBoard = {
     task: () => ({ ...task, sourceDetails: { ...task.sourceDetails } }),
+    reassignCard: ({ workspaceId, streamId, operationId, expectedRevision, previousAvailable, newStream }) => {
+      assert.equal(task.revision, expectedRevision);
+      const previousStreamId = task.streamId;
+      if (newStream) workspaceCatalog.createStream({ id: streamId, workspaceId, ...newStream });
+      Object.assign(task, { streamId, revision: task.revision + 1 });
+      calls.push(["assign", operationId, streamId, previousStreamId]);
+      return { task: { ...task }, previousStreamId, launchAllowed: previousAvailable && task.status === "started" };
+    },
     prepareStart: ({ workspaceId, streamId, streamName, requestId, reassign = false }) => {
       if (task.startRequestId && task.startRequestId !== requestId && !reassign) {
         throw new Error("Task launch is already pending; retry it with the original request_id");
@@ -110,6 +118,11 @@ function fixture({ interruptAfterCreate = false, gitWorktree = false, started = 
       return stream;
     },
     activeThread: (streamId) => threads.get(streamId) ?? null,
+    resolveThread: ({ provider, threadId }) => {
+      const stream = [...streams.values()].find(candidate => candidate.threads?.some(thread =>
+        thread.provider === provider && thread.threadId === threadId));
+      return stream ? { streamId: stream.id } : null;
+    },
   };
   let shouldInterrupt = interruptAfterCreate;
   const launch = new TaskBoardLaunchService({
@@ -404,7 +417,7 @@ test("TaskBoardLaunchService compensates a failed planned Stream before any Task
   assert.equal(calls.filter(([kind]) => kind === "command").length, 0);
 });
 
-test("TaskBoardLaunchService preserves the executor until durable reassignment succeeds", async () => {
+test("TaskBoardLaunchService commits reassignment before a safe existing launch", async () => {
   const { launch, task, calls, streams } = fixture({ started: true });
   streams.set("stream-new", { id: "stream-new", workspaceId: "workspace-1", name: "New" });
 
@@ -417,27 +430,43 @@ test("TaskBoardLaunchService preserves the executor until durable reassignment s
     launchRequestId: "reassign-1",
   });
 
-  assert.deepEqual(calls.find(([kind]) => kind === "prepare"), [
-    "prepare", "reassign-1", "stream-new", true, "stream-old",
+  assert.deepEqual(calls[0], [
+    "assign", "reassign-1", "stream-new", "stream-old",
   ]);
   assert.equal(calls.find(([kind]) => kind === "send")[1].text, "Пришли результат в Release Manager.");
   assert.equal(task.streamId, "stream-new");
   assert.equal(result.task.streamId, "stream-new");
 });
 
-test("TaskBoardLaunchService rejects reassignment while the executor has work in progress", async () => {
+test("TaskBoardLaunchService transfers the card without a launch while the old executor is busy", async () => {
   for (const busy of [
     { activeRuns: [{ streamId: "stream-old" }] },
     { deferredInputs: [{ provider: "codex", threadId: "thread-old" }] },
   ]) {
     const { launch, calls, streams } = fixture({ started: true, ...busy });
     streams.set("stream-new", { id: "stream-new", workspaceId: "workspace-1", name: "New" });
-    await assert.rejects(() => launch.start({
+    const result = await launch.start({
       id: "board-1", workspaceId: "workspace-1", streamId: "stream-new", reassign: true,
       launchRequestId: "reassign-busy",
-    }), /активный ход или очередь/u);
-    assert.equal(calls.length, 0);
+    });
+    assert.equal(result.task.streamId, "stream-new");
+    assert.equal(result.assignment.launchStatus, "separate-start");
+    assert.deepEqual(calls.map(([kind]) => kind), ["assign"]);
   }
+});
+
+test("Explicit reassignment text for a busy old Thread uses a context reference without selecting or launching", async () => {
+  const { launch, calls, streams, threads } = fixture({ started: true, activeRuns: [{ provider: "codex", threadId: "thread-old" }] });
+  streams.set("stream-new", { id: "stream-new", workspaceId: "workspace-1", name: "New" });
+  threads.set("stream-new", { streamId: "stream-new", provider: "codex", threadId: "thread-new" });
+  const result = await launch.start({
+    id: "board-1", workspaceId: "workspace-1", streamId: "stream-new", reassign: true,
+    launchRequestId: "busy-notify", message: "Please wait until handoff.",
+  });
+  assert.deepEqual(calls.map(([kind]) => kind), ["assign", "send"]);
+  assert.equal(calls[1][1].text, "Please wait until handoff.");
+  assert.deepEqual(calls[1][1].taskReferences, [{ taskId: "board-1", intent: "context" }]);
+  assert.equal(result.assignment.launchStatus, "separate-start");
 });
 
 test("TaskBoardLaunchService applies only explicit settings to a new Stream", async () => {

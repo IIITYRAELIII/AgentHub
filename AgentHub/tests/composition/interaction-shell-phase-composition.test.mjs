@@ -207,6 +207,13 @@ function mcpTaskLaunchFixture() {
       return { ...task };
     },
     cancelPreparedStart: () => { throw new Error("not used"); },
+    reassignCard: ({ id, streamId, expectedRevision, previousAvailable }) => {
+      const task = tasks.get(id);
+      assert.equal(task.revision, expectedRevision);
+      const previousStreamId = task.streamId;
+      Object.assign(task, { streamId, revision: task.revision + 1 });
+      return { task: { ...task }, previousStreamId, launchAllowed: previousAvailable };
+    },
     markStarted: ({
       id, workspaceId: taskWorkspaceId, streamId, requestId, attemptId, expectedRevision,
     }) => {
