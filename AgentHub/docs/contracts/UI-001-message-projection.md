@@ -43,12 +43,13 @@ does not create a phantom row. Identical polling states do not repeatedly
 announce; terminal outcomes announce once. See ADR-HUB-121.
 
 The Server accounts panel projects the shared GitHub account's public identity and
-connected/disconnected/expired state. Connect, reconnect and disconnect use protected
-local control; remote clients cannot start or poll authorization. Primary sign-in
-is GitHub OAuth in the default browser, including from VS Code. The existing
+connected/disconnected/expired state. Connect, reconnect and disconnect use the
+existing authenticated Hub control. A signed-in Hub client can start, poll or
+cancel GitHub OAuth from either a local or a remote session (ADR-HUB-610).
+Primary sign-in is GitHub OAuth in the browser, including from VS Code. The existing
 "?" disclosure next to the GitHub title contains the explanatory text and opens
 by hover, keyboard or touch. Actual state, action, errors and pending confirmation
-remain visible. The short-lived authorization URL comes only from the local start
+remain visible. The short-lived authorization URL comes only from the authenticated start
 response and stays in page memory across snapshot refresh. No manual code is required.
 The private PKCE verifier and token never enter the page. Cancellation/replacement fences late responses. Credentials
 are never persisted as a client draft, command receipt or shared snapshot. A failed

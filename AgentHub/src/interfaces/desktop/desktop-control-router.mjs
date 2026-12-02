@@ -16,8 +16,7 @@ const DEFAULT_DESKTOP_MAX_RESPONSE_BYTES = 3_500_000;
  * the loopback VS Code webview session. The last two are assigned only by the
  * loopback server after verifying a token derived from the local web secret,
  * never taken from request parameters. Every other source is remote and must
- * not mint credentials or rewrite the server configuration, however well
- * authenticated it is.
+ * not execute local-only commands, such as rewriting server configuration.
  */
 const PRIVILEGED_CONTROL_SOURCES = Object.freeze(["desktop-control", "local-mini-app", "local-vscode-webview"]);
 const RECEIPT_SHAPE = "__agentHubControlReceiptShape";

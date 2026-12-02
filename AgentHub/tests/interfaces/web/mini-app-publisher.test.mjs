@@ -579,7 +579,7 @@ test("Mini App publisher preserves retry guidance from a capacity response", asy
   }
 });
 
-test("Mini App publisher relays context compaction allowed by the Worker", async () => {
+test("Mini App publisher relays context compaction and GitHub sign-in allowed by the Worker", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-control-compact-"));
   const secretFile = path.join(root, "sync.secret");
   const id = "018f6c86-3f34-7a31-8f27-16f5b96cce12";
@@ -597,6 +597,12 @@ test("Mini App publisher relays context compaction allowed by the Worker", async
             userId: "42",
             action: "compact-context",
             params: { provider: "codex", threadId: "thread-1" },
+          }, {
+            id: "018f6c86-3f34-7a31-8f27-16f5b96cce13",
+            userId: "42",
+            source: "trusted-device",
+            action: "connect-github-account",
+            params: {},
           }],
         });
       }
@@ -608,10 +614,12 @@ test("Mini App publisher relays context compaction allowed by the Worker", async
     },
   });
   try {
-    assert.equal(await publisher.pollControl(), 1);
-    assert.equal(handled.length, 1);
-    assert.equal(handled[0].action, "compact-context");
-    assert.deepEqual(handled[0].params, { provider: "codex", threadId: "thread-1" });
+    assert.equal(await publisher.pollControl(), 2);
+    const compact = handled.find(request => request.action === "compact-context");
+    const github = handled.find(request => request.action === "connect-github-account");
+    assert.deepEqual(compact.params, { provider: "codex", threadId: "thread-1" });
+    assert.deepEqual(github.params, {});
+    assert.equal(github.context.source, "trusted-device");
   } finally {
     await publisher.close();
     await rm(root, { recursive: true, force: true });

@@ -2110,6 +2110,24 @@ test("Worker relay rejects unsupported actions, attachments, and unsigned servic
     },
   });
 
+  const attemptId = "018f6c86-3f34-7a31-8f27-16f5b96cce17";
+  const githubActions = [
+    ["connect-github-account", {}],
+    ["poll-github-account-login", { attemptId }],
+    ["cancel-github-account-login", { attemptId }],
+    ["disconnect-github-account", {}],
+  ];
+  for (const [index, [action, expectedParams]] of githubActions.entries()) {
+    const id = "018f6c86-3f34-7a31-8f27-16f5b96cce2" + index;
+    const params = { attemptId, token: "synthetic-credential-must-not-be-queued" };
+    const accepted = await enqueue({ id, action, params });
+    assert.equal(accepted.status, 202);
+    const queued = await storage.get("control:command:" + id);
+    assert.equal(queued.userId, "42");
+    assert.equal(queued.source, "telegram-mini-app");
+    assert.deepEqual(queued.params, expectedParams);
+  }
+
   let response = await enqueue({
     id: "018f6c86-3f34-7a31-8f27-16f5b96cce12",
     action: "shell",
