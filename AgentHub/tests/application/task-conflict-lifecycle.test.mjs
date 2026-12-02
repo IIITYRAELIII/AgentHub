@@ -20,7 +20,7 @@ const exec = promisify(execFile);
 async function git(cwd, ...args) {
   return String((await exec("git", args, { cwd, windowsHide: true })).stdout).trim();
 }
-async function fixture(t, { wipOverrides = false } = {}) {
+async function fixture(t, { wipOverrides = false, trackedWipRules = null } = {}) {
   // The native Windows Job proof adds a full digest and an atomic-write suffix.
   const root = await mkdtemp(path.join(os.tmpdir(), "ah-cl-"));
   const primary = path.join(root, "primary");
@@ -28,6 +28,10 @@ async function fixture(t, { wipOverrides = false } = {}) {
   await git(primary, "init", "--initial-branch=main");
   await writeFile(path.join(primary, "app.txt"), "main\n");
   if (wipOverrides) await writeFile(path.join(primary, ".gitignore"), "!/WIP/\n!/WIP/**\n");
+  if (trackedWipRules) {
+    await mkdir(path.join(primary, "WIP"));
+    await writeFile(path.join(primary, "WIP", ".gitignore"), trackedWipRules);
+  }
   await git(primary, "add", ".");
   await git(primary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "main");
   const databaseFile = path.join(root, "tasks.sqlite");
@@ -182,6 +186,25 @@ test("real conflict saves a terminal failed lifecycle with file and revision evi
   assert.equal(await readFile(path.join(a.root, "app.txt"), "utf8"), "A\n");
   assert.equal(await git(f.primary, "rev-parse", "dev"), devBefore);
   assert.equal(f.timings.find(event => event.operationId === "test-b" && event.stage === "workflow" && event.phase === "end").outcome, "error");
+});
+
+test("Task preparation distinguishes complete tracked WIP rules from a scratch exception", async t => {
+  for (const allowScratch of [false, true]) {
+    const rules = "*\n!.gitignore\n" + (allowScratch ? "!scratch.txt\n" : "");
+    const f = await fixture(t, { wipOverrides: true, trackedWipRules: rules });
+    const prepare = () => f.create("Tracked WIP rules");
+    if (allowScratch) {
+      await assert.rejects(prepare(), /Tracked WIP\/\.gitignore does not ignore all scratch files/u);
+      const [task] = f.store.list();
+      const [workspace] = await f.taskGitWorkspaces.describe(task.id);
+      assert.equal((await readFile(path.join(workspace.projectRoot, "WIP", ".gitignore"), "utf8")).replaceAll("\r\n", "\n"), rules);
+    } else {
+      const prepared = await prepare();
+      await writeFile(path.join(prepared.root, "WIP", "scratch.txt"), "temporary work");
+      await git(prepared.root, "add", "-A");
+      assert.equal(await git(prepared.root, "diff", "--cached", "--name-only"), "");
+    }
+  }
 });
 
 test("detached conflict re-prepares when a publication appears before dev cutover", async (t) => {

@@ -3423,7 +3423,9 @@ export class TaskGitWorkspaceService {
     const ignored = target => gitMaybe(["check-ignore", "--no-index", "--", target], { cwd: worktree });
     await lease.assertOwned();
     await mkdir(scratch, { recursive: true });
-    if (await ignored(relative + "/")) return;
+    // Without a trailing slash Git checks the directory entry itself, not
+    // the local patterns for children of WIP.
+    if (await ignored(relative)) return;
 
     // A worktree-local WIP rule takes precedence over tracked ancestor rules.
     // The wildcard ignores this control file itself and every scratch child.
@@ -3436,7 +3438,10 @@ export class TaskGitWorkspaceService {
       throw Error("WIP ignore must be a plain local file");
     }
     const rules = file ? await readFile(ignoreFile, "utf8") : "";
-    if (rules.split(/\r?\n/u).filter(line => line && !line.startsWith("#")).at(-1) !== "*") {
+    const patterns = rules.split(/\r?\n/u);
+    const allChildren = patterns.findLastIndex(pattern => pattern === "*" || pattern === "/*");
+    const admitsScratch = pattern => pattern.startsWith("!") && pattern !== "!.gitignore" && pattern !== "!/.gitignore";
+    if (allChildren < 0 || patterns.slice(allChildren + 1).some(admitsScratch)) {
       const tracked = await this.#runOwned(["ls-files", "--", relative + "/.gitignore"], { cwd: worktree, lease });
       if (tracked) throw Error("Tracked WIP/.gitignore does not ignore all scratch files");
       await lease.assertOwned();
