@@ -95,6 +95,15 @@ const CLAIM_REPOSITORY_GUARD_NO_EFFECT_VERSION = "task-git-repository-guard-unde
 const commandGuardOwnership = Symbol("commandGuardOwnership");
 const nativeRepositoryGuards = new WeakSet();
 const CLAIM_REPOSITORY_GUARD_ERROR_PREFIX = "Task Git repository blocked: unresolved process-tree guard requires operator proof";
+const nativeGuardId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
+
+function nativeGuardRecoveryProofMatches(guard, proof) {
+  const { guardId } = guard;
+  if (proof?.kind === "windows-owned-job-retired") return ownsWindowsTaskProcessProof(guardId, proof.completion);
+  if (proof?.kind === "windows-owned-job-fenced-before-execution") return ownsWindowsTaskLaunchPermit(guardId, proof.permit);
+  return proof?.kind === "windows-owned-job-retired-without-result" && guard.jobProtocol === NAMED_WINDOWS_TASK_JOB
+    && ownsNamedWindowsTaskRetirement(guardId, proof.retirement);
+}
 
 async function writeSelectedRecord(pathname, value) {
   const temporary = `${pathname}.tmp-${randomUUID()}`;
@@ -1898,12 +1907,48 @@ export class TaskGitWorkspaceService {
     return { guardId, recordBase: this.#processRecoveryFile(taskId, "native-" + guardId) };
   }
 
+  async #cancelledNativeRecoveryReceipts(taskId, operationId) {
+    const root = path.join(this.dataDir, "task-process-tree-recoveries");
+    const entries = await readdir(root, { withFileTypes: true })
+      .catch(error => { if (error.code === "ENOENT") return []; throw error; });
+    const receipts = [];
+    for (const entry of entries) {
+      const scope = entry.name;
+      if (!entry.isDirectory() || (scope !== taskId && !scope.startsWith("repository-"))) continue;
+      const dir = path.join(root, scope);
+      const files = await readdir(dir, { withFileTypes: true }).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      for (const file of files) {
+        if (!file.isFile() || !/^[a-f0-9]{64}\.json$/u.test(file.name)) continue;
+        const receipt = await readFile(path.join(dir, file.name), "utf8").then(JSON.parse).catch(error => {
+          if (error.code === "ENOENT" || error instanceof SyntaxError) return null;
+          throw error;
+        });
+        const guard = receipt?.guard;
+        if (receipt?.version !== 2 || guard?.version !== 2 || guard.operationId !== operationId
+          || (scope === taskId ? (guard.operationTaskId ?? taskId) !== taskId : guard.operationTaskId !== taskId)) continue;
+        if (guard.taskId !== scope || receipt.taskId !== scope || guard.guardId !== receipt.guardId
+          || typeof guard.guardId !== "string" || !nativeGuardId.test(guard.guardId)
+          || typeof guard.repositoryRoot !== "string" || !path.isAbsolute(guard.repositoryRoot)
+          || !samePath(guard.repositoryRoot, receipt.repositoryRoot)
+          || (scope !== taskId && !repositoryGitGuardOwner(scope, guard.repositoryRoot))
+          || file.name !== path.basename(this.#processRecoveryFile(scope, guard.guardId))
+          || !nativeGuardRecoveryProofMatches(guard, receipt.proof)) {
+          throw new Error("Task Git process-tree recovery evidence identity changed");
+        }
+        receipts.push({ recovered: true, reused: true, guard, proof: receipt.proof });
+      }
+    }
+    return receipts;
+  }
+
   async recoverCancelledProcessTreeGuardsOwned(taskId, { operationId, lease } = {}) {
     await requiredGuardLease(lease).assertOwned();
     const directories = await readdir(path.join(this.dataDir, "task-process-tree-guards"), { withFileTypes: true })
       .catch(error => { if (error.code === "ENOENT") return []; throw error; });
     const id = normalizedTaskId(taskId);
-    const receipts = [];
     for (const directory of directories.filter(entry => entry.isDirectory())) {
       for (const file of await this.#processGuards(directory.name)) {
         const guard = await readFile(file, "utf8").then(JSON.parse).catch(error => {
@@ -1912,12 +1957,14 @@ export class TaskGitWorkspaceService {
         });
         if (guard?.version !== 2 || guard.operationId !== operationId || !guard.repositoryRoot
           || (directory.name !== id && guard.operationTaskId !== id)) continue;
-        receipts.push(await this.recoverProcessTreeGuard(taskId, {
+        await this.recoverProcessTreeGuard(taskId, {
           repositoryRoot: guard.repositoryRoot, guardId: guard.guardId, operationId,
           guardOwner: directory.name, lease,
-        }));
+        });
       }
     }
+    const receipts = await this.#cancelledNativeRecoveryReceipts(id, operationId);
+    await lease.assertOwned();
     return receipts;
   }
 
@@ -2022,7 +2069,7 @@ export class TaskGitWorkspaceService {
       const nativeGuardIdentity = (value) => value?.version === 2
         && value.taskId === guardOwner && samePath(value.repositoryRoot, repositoryRoot)
         && (!shared || (value.operationTaskId ?? null) === task)
-        && typeof guardId === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(guardId)
+        && typeof guardId === "string" && nativeGuardId.test(guardId)
         && value.guardId === guardId && (repositoryOnly
           ? (value.operationId ?? null) === operationId : !operationId || value.operationId === operationId);
       const exactNativeRecovery = priorRecovery?.version === 2
@@ -2031,13 +2078,7 @@ export class TaskGitWorkspaceService {
         && (!guard || JSON.stringify(guard) === JSON.stringify(priorRecovery.guard))
         && priorRecovery.taskId === guardOwner && priorRecovery.guardId === guardId
         && samePath(priorRecovery.repositoryRoot, repositoryRoot)
-        && ((priorRecovery.proof?.kind === "windows-owned-job-retired"
-          && ownsWindowsTaskProcessProof(guardId, priorRecovery.proof.completion))
-          || (priorRecovery.proof?.kind === "windows-owned-job-fenced-before-execution"
-            && ownsWindowsTaskLaunchPermit(guardId, priorRecovery.proof.permit))
-          || (priorRecovery.proof?.kind === "windows-owned-job-retired-without-result"
-            && priorRecovery.guard.jobProtocol === NAMED_WINDOWS_TASK_JOB
-            && ownsNamedWindowsTaskRetirement(guardId, priorRecovery.proof.retirement)));
+        && nativeGuardRecoveryProofMatches(priorRecovery.guard, priorRecovery.proof);
       if (!guard) {
         if (!exactPriorRecovery() && !exactNativeRecovery) {
           if (changed) throw new Error("Git recovery selection changed");

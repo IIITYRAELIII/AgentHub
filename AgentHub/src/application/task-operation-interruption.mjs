@@ -160,18 +160,20 @@ export class TaskOperationInterruption {
     }
     const finalize = async lease => {
       await lease.assertOwned();
-      const jobRecoveries = [];
+      let selectedRecovery, jobRecoveries;
       try {
         if (guardRecovery) {
           if (!old?.cancellation || old.cancellation.cancellationRequestId !== cancellationRequestId) {
             throw new Error("Guard recovery requires the exact requested cancellation");
           }
-          jobRecoveries.push(await this.taskGit.recoverProcessTreeGuard(taskId,
-            { ...guardRecovery, operationId: operationRequestId, lease }));
+          selectedRecovery = await this.taskGit.recoverProcessTreeGuard(taskId,
+            { ...guardRecovery, operationId: operationRequestId, lease });
         }
-        jobRecoveries.push(...(await this.taskGit.recoverCancelledProcessTreeGuardsOwned?.(taskId, {
+        jobRecoveries = await this.taskGit.recoverCancelledProcessTreeGuardsOwned?.(taskId, {
           operationId: operationRequestId, lease,
-        }) ?? []));
+        }) ?? [];
+        if (selectedRecovery && !jobRecoveries.some(item => item.guard.taskId === selectedRecovery.guard.taskId
+          && item.guard.guardId === selectedRecovery.guard.guardId)) jobRecoveries.push(selectedRecovery);
       } catch (error) {
         if (error?.code !== "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING") throw error;
         return publicCancellation({ ...cancellation, waitingFor: "windows-owned-job-retirement" });

@@ -206,9 +206,30 @@ for (const mode of ["running", "completed"]) {
     // Missing process receipts do not imply Git success. The exact named Job
     // can separately prove that the stopped invocation can no longer write.
     const admissionFile = proofFile.replace(/\.finished$/u, ".admitted");
+    let sharedGuard, replacement, sharedFile;
     if (mode === "running") {
       await rename(proofFile, proofFile + ".held");
       await writeFile(admissionFile, "{");
+      const lost = await f.workspaces.recoverProcessTreeGuard(taskId, { repositoryRoot, guardId: guard.guardId, operationId });
+      assert.equal(lost.proof.kind, "windows-owned-job-retired-without-result");
+      assert.equal(await optionalFile(guardFile), null);
+      assert.equal(reopened.catalog.mcpOperation(operationId).taskExecution.cancellation.phase, "requested");
+
+      const repoKey = taskRepositoryKey(repositoryRoot);
+      const scope = "repository-native-" + repoKey;
+      sharedGuard = { ...guard, taskId: scope, guardId: randomUUID() };
+      sharedFile = path.join(dataDir, "task-process-tree-guards", scope, repoKey + ".json");
+      const sharedReceiptDir = path.join(dataDir, "task-process-tree-recoveries", scope);
+      await Promise.all([mkdir(path.dirname(sharedFile), { recursive: true }), mkdir(sharedReceiptDir, { recursive: true })]);
+      await writeFile(sharedFile, JSON.stringify(sharedGuard));
+      const permit = createHash("sha256").update("native-" + sharedGuard.guardId).digest("hex") + ".json.permit";
+      await writeFile(path.join(sharedReceiptDir, permit), JSON.stringify({ version: 1, guardId: sharedGuard.guardId }));
+      const shared = await f.workspaces.recoverProcessTreeGuard(taskId, {
+        repositoryRoot, guardId: sharedGuard.guardId, operationId, guardOwner: scope,
+      });
+      assert.equal(shared.proof.kind, "windows-owned-job-fenced-before-execution");
+      replacement = { ...sharedGuard, guardId: randomUUID(), operationId: "another-operation" };
+      await writeFile(sharedFile, JSON.stringify(replacement));
     }
     const settled = await reconcile("available");
     assert.equal(settled.resolved, true);
@@ -219,6 +240,10 @@ for (const mode of ["running", "completed"]) {
     assert.equal(stopped.taskExecution.cancellation.phase, "stopped");
     assert.equal(stopped.taskExecution.cancellation.cancellationRequestId, original.cancellationRequestId);
     assert.deepEqual(stopped.taskExecution.cancellation.retirement.retiredWindowsGuardIds, [guard.guardId]);
+    if (sharedGuard) {
+      assert.deepEqual(stopped.taskExecution.cancellation.retirement.fencedWindowsGuardIds, [sharedGuard.guardId]);
+      assert.deepEqual(JSON.parse(await readFile(sharedFile, "utf8")), replacement);
+    }
     assert.equal(stopped.taskExecution.cancellation.retirement.gitReadback.matchesIntent, true);
     assert.equal(reopened.tasks.lifecycleTransition(operationId).phase, "failed");
     assert.equal(reopened.tasks.lifecycleOutcome(operationId), null);
