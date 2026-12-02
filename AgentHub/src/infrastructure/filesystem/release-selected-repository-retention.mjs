@@ -8,6 +8,9 @@ import { nativeCaptureRetirementEvidence } from "../persistence/native-capture-r
 import { inventoryNativeCapture, nativePhysicalIdentity } from "./native-capture-inventory.mjs";
 import { measureNativeCaptureAllocation, retireSealedNativeCapture } from "./sealed-native-capture.mjs";
 import { withSealedRuntimeExecutor } from "./sealed-runtime-executor.mjs";
+import { assertPlainIsolationPath } from "./preparation-git-isolation.mjs";
+import { assertOwnedLinkedCheckout, RELEASE_WORKTREE_KIND, sameReleasePath } from "./release-worktree.mjs";
+import { assertTechnicalGroupProcessQuiescent } from "../process/technical-disposal-processes.mjs";
 import { measureTaskOperation, recordTaskOperationTiming, withTaskOperationTiming } from "../process/task-operation-timing.mjs";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -39,6 +42,174 @@ async function metadata(file) {
     throw Error("Selected repository metadata changed");
   }
   return { value: JSON.parse(bytes), sha256: hash(bytes) };
+}
+
+
+function sharedClosePaths(layout, captureId) {
+  if (!/^[a-f0-9]{24}$/u.test(captureId)) throw Error("Invalid shared Accept capture ID");
+  const capture = path.join(layout.root, "native-merges", captureId);
+  return { capture, repository: path.join(capture, "repository"), journal: path.join(capture, "merge.json") };
+}
+
+async function sharedCloseJournal(layout, task, captureId) {
+  const paths = sharedClosePaths(layout, captureId);
+  await assertPlainIsolationPath(paths.capture);
+  const journal = await metadata(paths.journal);
+  const { identity, objectStorage, merges, head } = journal.value;
+  const [selected] = identity?.tasks ?? [];
+  if (journal.value.version !== 1 || identity?.policy !== "main-selected-git-merge-v1"
+      || identity.workspaceId !== task.workspaceId || identity.commonGitAppend?.taskId !== task.id
+      || identity.tasks.length !== 1 || selected?.taskId !== task.id
+      || hash(JSON.stringify(identity, null, 2) + "\n").slice(0, 24) !== captureId
+      || objectStorage?.kind !== RELEASE_WORKTREE_KIND || !path.isAbsolute(objectStorage.gitDir ?? "")
+      || !sameReleasePath(path.dirname(objectStorage.gitDir), path.join(layout.receipt.plan.primaryGitCommonDir, "worktrees"))
+      || journal.value.next !== 1 || journal.value.conflict || journal.value.merging || journal.value.provisioningObjects
+      || journal.value.reuseIntent || journal.value.reuseTransportIntent
+      || merges?.length !== 1 || merges[0].resolved !== true || merges[0].taskId !== task.id
+      || merges[0].resultCommit !== selected.resultCommit || merges[0].commit !== head || !/^[a-f0-9]{40}$/u.test(head)) return null;
+  return { ...paths, head, gitDir: objectStorage.gitDir, journalSha256: journal.sha256,
+    reason: "Agent Hub PreRelease conflict " + taskGitIdentityHash(identity) };
+}
+
+// Physical target pins are written to the original Close intent by its caller.
+// The legacy standalone owner and its explicit archive disposition stay separate.
+export async function planSharedReleaseCopiesForClose({ layout, task, repositoryRoot }) {
+  const nativeRoot = path.join(layout.root, "native-merges");
+  await assertPlainIsolationPath(nativeRoot);
+  const entries = await readdir(nativeRoot, { withFileTypes: true }).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const copies = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^[a-f0-9]{24}$/u.test(entry.name)) continue;
+    try {
+      const paths = sharedClosePaths(layout, entry.name);
+      const root = await directory(paths.repository).catch(missing);
+      if (!root) continue; // Direct object-only Accept has no checkout.
+      const candidate = await sharedCloseJournal(layout, task, entry.name);
+      if (!candidate) continue;
+      await assertPlainIsolationPath(candidate.repository);
+      await assertPlainIsolationPath(candidate.gitDir);
+      const lock = await lstat(path.join(candidate.gitDir, "locked"));
+      if (!lock.isFile() || lock.isSymbolicLink()
+          || (await readFile(path.join(candidate.gitDir, "locked"), "utf8")).trim() !== candidate.reason) continue;
+      copies.push({ repositoryRoot, captureId: entry.name, journalSha256: candidate.journalSha256,
+        migrationDigest: layout.receipt.digest, root, gitDir: candidate.gitDir, registration: await directory(candidate.gitDir) });
+    } catch {
+      // A foreign, changing or incomplete capture has no automatic disposition.
+    }
+  }
+  return copies;
+}
+
+async function worktreeCommits(gitDir, head) {
+  const object = /^[a-f0-9]{40}$/u;
+  const commits = new Set([head]);
+  const originalFile = path.join(gitDir, "ORIG_HEAD");
+  const originalInfo = await lstat(originalFile).catch(missing);
+  if (originalInfo && (!originalInfo.isFile() || originalInfo.isSymbolicLink() || originalInfo.size > 64)) {
+    throw Error("Shared Accept original HEAD is unavailable");
+  }
+  const original = originalInfo ? await readFile(originalFile, "utf8") : null;
+  if (original !== null) {
+    if (!object.test(original.trim())) throw Error("Shared Accept original HEAD is invalid");
+    commits.add(original.trim());
+  }
+  const file = path.join(gitDir, "logs", "HEAD");
+  await assertPlainIsolationPath(path.dirname(file));
+  const info = await lstat(file).catch(missing);
+  if (info) {
+    if (!info.isFile() || info.isSymbolicLink() || info.size > 512 * 1024) throw Error("Shared Accept HEAD log is unavailable");
+    for (const line of (await readFile(file, "utf8")).split(/\r?\n/u).filter(Boolean)) {
+      const pair = line.split(" ", 2);
+      if (pair.length !== 2 || !pair.every(oid => object.test(oid))) throw Error("Shared Accept HEAD log is invalid");
+      for (const oid of pair) if (oid !== "0".repeat(40)) commits.add(oid);
+    }
+  }
+  return [...commits];
+}
+
+export async function retireSharedReleaseCopyForClose({ layout, task, target, gitAt, assertCurrent, assertUnpinned }) {
+  const owned = await sharedCloseJournal(layout, task, target.captureId);
+  if (!owned || owned.journalSha256 !== target.journalSha256 || layout.receipt.digest !== target.migrationDigest
+      || !sameReleasePath(owned.gitDir, target.gitDir)) throw Error("Shared Accept Close authority changed");
+  const { repository, gitDir, head, reason } = owned;
+  const primaryRoot = target.repositoryRoot;
+  const commonDir = layout.receipt.plan.primaryGitCommonDir;
+  const present = async () => ({ root: await directory(repository).catch(missing), registration: await directory(gitDir).catch(missing) });
+  const assertAdmitted = async () => {
+    await assertCurrent();
+    await assertPlainIsolationPath(repository);
+    await assertPlainIsolationPath(gitDir);
+    const fresh = await sharedCloseJournal(layout, task, target.captureId);
+    if (fresh?.journalSha256 !== target.journalSha256) throw Error("Shared Accept journal changed");
+    const physical = await present();
+    if (physical.root && !equal(physical.root, target.root)
+        || physical.registration && !equal(physical.registration, target.registration)) throw Error("Shared Accept worktree was replaced");
+    return physical;
+  };
+  const initial = await assertAdmitted();
+  if (!initial.root && !initial.registration) return "already-removed";
+  if (!initial.root || !initial.registration) throw Error("Shared Accept worktree removal is incomplete");
+
+  const git = (args, options) => gitAt(repository, args, options);
+  const primaryGit = (args, options) => gitAt(primaryRoot, args, options);
+  const lockFile = path.join(gitDir, "locked");
+  const locked = await lstat(lockFile).catch(missing);
+  if (!sameReleasePath(await assertOwnedLinkedCheckout({ root: repository, primaryRoot, commonDir, reason,
+    gitAt, allowUnlocked: locked === null }), gitDir)) throw Error("Shared Accept linked registration changed");
+
+  // A linked capture has no independent object store. Retain private Git state,
+  // in-progress operations, ignored files and unanchored HEAD/reflog commits.
+  for (const name of ["objects", "config.worktree", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "AUTO_MERGE",
+    "rebase-apply", "rebase-merge", "sequencer", "index.lock", "HEAD.lock", "packed-refs"]) {
+    if (await lstat(path.join(gitDir, name)).catch(missing)) throw Error("Shared Accept has private or unfinished Git state");
+  }
+  const refs = path.join(gitDir, "refs");
+  await assertPlainIsolationPath(refs);
+  if ((await readdir(refs).catch(error => { if (error.code === "ENOENT") return []; throw error; })).length) {
+    throw Error("Shared Accept has private worktree refs");
+  }
+  if ((await readFile(path.join(gitDir, "HEAD"), "utf8")).trim() !== head
+      || await git(["rev-parse", "HEAD^{commit}"]) !== head
+      || await git(["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"])) {
+    throw Error("Shared Accept has uncommitted or different work");
+  }
+  const commits = await worktreeCommits(gitDir, head);
+  if (await primaryGit(["rev-list", "--max-count=1", "--stdin"], { input: [
+    ...commits, "^refs/heads/PreRelease", "^refs/heads/main", "",
+  ].join("\n") })) throw Error("Shared Accept contains unanchored Git commits");
+
+  await assertUnpinned(repository);
+  await assertTechnicalGroupProcessQuiescent(repository);
+  await assertAdmitted();
+  const currentLock = await lstat(lockFile).catch(missing);
+  if (Boolean(currentLock) !== Boolean(locked) || (currentLock
+      && (!currentLock.isFile() || currentLock.isSymbolicLink() || (await readFile(lockFile, "utf8")).trim() !== reason))) {
+    throw Error("Shared Accept worktree lock changed");
+  }
+  try {
+    if (currentLock) await primaryGit(["worktree", "unlock", "--", repository]);
+    // Git enforces the final cleanliness check again when it removes the exact
+    // worktree. The primary HEAD, index, shared objects and refs stay untouched.
+    if ((await readFile(path.join(gitDir, "HEAD"), "utf8")).trim() !== head
+        || !equal(await worktreeCommits(gitDir, head), commits)
+        || await git(["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"])) {
+      throw Error("Shared Accept changed before removing its worktree");
+    }
+    await primaryGit(["worktree", "remove", "--", repository], { timeoutMs: 120_000 });
+  } catch (error) {
+    const current = await assertAdmitted();
+    if (!current.root && !current.registration) return "removed";
+    if (current.root && current.registration && !await lstat(lockFile).catch(missing)) {
+      await primaryGit(["worktree", "lock", "--reason", reason, "--", repository]);
+    }
+    throw error;
+  }
+  const remaining = await assertAdmitted();
+  if (remaining.root || remaining.registration) throw Error("Shared Accept removal lacks physical readback");
+  return "removed";
 }
 
 // Explicit technical-copy disposition only. It neither certifies the old

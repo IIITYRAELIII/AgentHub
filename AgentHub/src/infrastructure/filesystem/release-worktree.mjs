@@ -59,7 +59,7 @@ export async function activeReleaseWorktree(dataDir, primaryRoot) {
   return { ...layout, managedRoot, receipt };
 }
 
-export async function assertOwnedLinkedCheckout({ root, primaryRoot, commonDir, reason, gitAt }) {
+export async function assertOwnedLinkedCheckout({ root, primaryRoot, commonDir, reason, gitAt, allowUnlocked = false }) {
   await assertPlainIsolationPath(root);
   const pointer = await lstat(path.join(root, ".git"));
   if (!pointer.isFile() || pointer.isSymbolicLink()) throw new Error("Expected an owned linked release worktree");
@@ -72,11 +72,18 @@ export async function assertOwnedLinkedCheckout({ root, primaryRoot, commonDir, 
   if (!sameReleasePath(root, top) || sameReleasePath(root, primaryRoot)
       || !sameReleasePath(common, commonDir) || !sameReleasePath(primaryCommon, common)
       || !sameReleasePath(path.dirname(gitDir), path.join(common, "worktrees"))
-      || !sameReleasePath((await readFile(path.join(gitDir, "gitdir"), "utf8")).trim(), path.join(root, ".git"))
-      || (await readFile(path.join(gitDir, "locked"), "utf8")).trim() !== reason) {
+      || !sameReleasePath((await readFile(path.join(gitDir, "gitdir"), "utf8")).trim(), path.join(root, ".git"))) {
     throw new Error("Release worktree custody does not match the registered Git repository");
   }
   await assertPlainIsolationPath(gitDir);
+  const lockFile = path.join(gitDir, "locked");
+  const lock = await lstat(lockFile).catch(error => {
+    if (error.code === "ENOENT" && allowUnlocked) return null;
+    throw error;
+  });
+  if (lock && (!lock.isFile() || lock.isSymbolicLink() || (await readFile(lockFile, "utf8")).trim() !== reason)) {
+    throw new Error("Release worktree lock does not match its owner");
+  }
   return gitDir;
 }
 
