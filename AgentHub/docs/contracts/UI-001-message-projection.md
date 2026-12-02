@@ -1177,7 +1177,9 @@ With the Stream section expanded, its list contains Tasks bound to the selected
 Stream and the Workspace list contains the remaining Tasks. When the Stream
 section is collapsed, the Workspace list shows every eligible Task in that
 Workspace once, in the same order (ADR-HUB-615). Each header collapses its own
-section.
+section. The browser saves each section's collapsed state separately for each
+Workspace. All Streams of a Workspace use those preferences, including after
+a reload. Sections start expanded where no Workspace preference has been set.
 The separator divides the available space equally by default and stores the
 user's share by Workspace in browser storage. Switching Streams or collapsing
 a section preserves the share. Each list scrolls within its allocated space.

@@ -2870,7 +2870,7 @@
   }
 
   const boardProjection = { rebuild: true, cards: new Map() };
-  const panelProjection = { rebuild: true, cards: new Map() };
+  const panelProjection = { rebuild: true, cards: new Map(), streamCollapsed: false };
   let panelHeadingDirty = true;
   let boardPaintGeneration = 0;
   let boardWasVisible = false;
@@ -2934,8 +2934,10 @@
     syncWorkspacePanelHeading();
     // The rail layout owns collapse independently of the panel's HTML hidden flag.
     if (workspacePanel.hidden || activityRail?.hasAttribute("data-task-column-collapsed")) return;
-    if (panelProjection.rebuild) {
-      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail", renderWorkspacePanelContent);
+    const streamCollapsed = streamTaskSection?.hasAttribute("data-section-collapsed") ?? false;
+    if (panelProjection.rebuild || panelProjection.streamCollapsed !== streamCollapsed) {
+      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail", () => renderWorkspacePanelContent(streamCollapsed));
+      panelProjection.streamCollapsed = streamCollapsed;
     } else if (panelProjection.cards.size) {
       window.AgentHubCommandTrace.measure("ui-render", "task-board-rail-card-update", () => {
         pointerPanelTaskDrag.cancelForRerender(panelProjection.cards);
@@ -3080,9 +3082,9 @@
     panelHeadingDirty = false;
   }
 
-  function renderWorkspacePanelContent() {
+  function renderWorkspacePanelContent(streamCollapsed) {
     const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId, {
-      streamCollapsed: streamTaskSection?.hasAttribute("data-section-collapsed"),
+      streamCollapsed,
     });
     const destination = `workspace:${state.selectedWorkspaceId}`;
     pointerPanelTaskDrag.cancelForRerender();
@@ -3199,7 +3201,6 @@
   }, { passive: true });
   if (typeof MutationObserver === "function") {
     const visibilityObserver = new MutationObserver((records) => {
-      if (records.some((record) => record.target === streamTaskSection)) invalidateProjection(panelProjection);
       syncVisibleProjection();
       if (records.some((record) => record.attributeName === "data-view")) {
         clearScopeTaskDrop();
