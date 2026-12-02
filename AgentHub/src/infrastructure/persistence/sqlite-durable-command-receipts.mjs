@@ -3,7 +3,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { DurableCommandRetryableError } from "./durable-command-receipts.mjs";
+import { canRetireInterruptedReceipt, DurableCommandRetryableError } from "./durable-command-receipts.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
 const PENDING_PHASES = new Set(["prepared", "effect-started"]);
@@ -72,6 +72,7 @@ export class SqliteDurableCommandReceipts {
   #legacyFile;
   #maxItems;
   #maxPending;
+  #retainedAction;
   #database = null;
   #initializing = null;
   #inFlight = new Map();
@@ -90,6 +91,7 @@ export class SqliteDurableCommandReceipts {
     legacyFile = null,
     maxItems = 2_000,
     maxPending = 500,
+    retainedAction = null,
     isProcessAlive = defaultProcessAlive,
     effectWaitMs = 25,
     effectWaitTimeoutMs = 30_000,
@@ -103,6 +105,7 @@ export class SqliteDurableCommandReceipts {
     this.#legacyFile = legacyFile ? path.resolve(legacyFile) : null;
     this.#maxItems = Math.max(100, Math.trunc(maxItems) || 2_000);
     this.#maxPending = Math.max(10, Math.trunc(maxPending) || 500);
+    this.#retainedAction = retainedAction;
     this.#isProcessAlive = isProcessAlive;
     this.#effectWaitMs = Math.max(1, Math.trunc(effectWaitMs) || 25);
     this.#effectWaitTimeoutMs = Math.max(this.#effectWaitMs, Math.trunc(effectWaitTimeoutMs) || 30_000);
@@ -292,7 +295,8 @@ export class SqliteDurableCommandReceipts {
     const commandId = String(id ?? "").trim();
     if (!commandId) return false;
     return this.#transaction((database) => (
-      database.prepare("DELETE FROM durable_command_receipts WHERE id = ?").run(commandId).changes > 0
+      database.prepare("DELETE FROM durable_command_receipts WHERE id = ? AND action IS NOT ?")
+        .run(commandId, this.#retainedAction?.action ?? null).changes > 0
     ));
   }
 
@@ -301,8 +305,8 @@ export class SqliteDurableCommandReceipts {
     if (!value) return 0;
     return this.#transaction((database) => database.prepare(`
       DELETE FROM durable_command_receipts
-      WHERE substr(id, 1, ?) = ?
-    `).run(value.length, value).changes);
+      WHERE substr(id, 1, ?) = ? AND action IS NOT ?
+    `).run(value.length, value, this.#retainedAction?.action ?? null).changes);
   }
 
   async #settle(commandId, fingerprint, { result, phase = "completed", error = null, effectToken = null }, traceContext) {
@@ -335,8 +339,52 @@ export class SqliteDurableCommandReceipts {
     return decision.result;
   }
 
+  #requireCapacity(database, retained, now) {
+    const policy = this.#retainedAction;
+    if (retained) {
+      const cutoff = now - policy.retentionMs;
+      database.prepare(`
+        DELETE FROM durable_command_receipts
+        WHERE action = ? AND phase IN ('completed', 'reconciled', 'failed') AND updated_at_ms < ?
+      `).run(policy.action, cutoff);
+      const interrupted = database.prepare(`
+        SELECT id, phase, effect_owner_json FROM durable_command_receipts
+        WHERE action = ? AND phase = 'effect-started' AND updated_at_ms < ?
+      `).all(policy.action, cutoff);
+      const remove = database.prepare("DELETE FROM durable_command_receipts WHERE id = ?");
+      for (const row of interrupted) {
+        const record = { id: row.id, phase: row.phase, effectOwner: parseJson(row.effect_owner_json) };
+        if (canRetireInterruptedReceipt(record, policy, now, this.#isProcessAlive)) remove.run(row.id);
+      }
+      const { count } = database.prepare(`
+        SELECT COUNT(*) AS count FROM durable_command_receipts WHERE action = ?
+      `).get(policy.action);
+      if (count >= policy.maxItems) throw new Error("durable retained receipt capacity is exhausted");
+      return;
+    }
+    const excluded = policy?.action ?? null;
+    const pending = database.prepare(`
+      SELECT COUNT(*) AS count FROM durable_command_receipts
+      WHERE phase IN ('prepared', 'effect-started') AND action IS NOT ?
+    `).get(excluded).count;
+    if (pending >= this.#maxPending) {
+      throw new Error("durable command receipt capacity is exhausted by unresolved effects");
+    }
+    const terminal = database.prepare(`
+      SELECT COUNT(*) AS count FROM durable_command_receipts
+      WHERE phase NOT IN ('prepared', 'effect-started') AND action IS NOT ?
+    `).get(excluded).count;
+    if (terminal >= this.#maxItems) {
+      throw new Error("durable command receipt capacity is exhausted by unacknowledged results");
+    }
+  }
+
   async #execute({ commandId, requestFingerprint, action, effect, reconcile }, deadline, traceContext) {
     const decision = await this.#transaction((database) => {
+      const now = Date.now();
+      const retained = this.#retainedAction && action === this.#retainedAction.action;
+      const expiredResult = retained ? this.#retainedAction.expiredResult(commandId, now) : null;
+      if (expiredResult) return { kind: "result", result: expiredResult };
       const record = this.#readRecord(database, commandId);
       if (record && record.fingerprint !== requestFingerprint) {
         throw new Error("durable command receipt fingerprint conflict");
@@ -350,23 +398,7 @@ export class SqliteDurableCommandReceipts {
           ? { kind: "wait" }
           : { kind: "reconcile", record };
       }
-      if (!record) {
-        const pendingCount = Number(database.prepare(`
-          SELECT COUNT(*) AS count FROM durable_command_receipts
-          WHERE phase IN ('prepared', 'effect-started')
-        `).get().count);
-        if (pendingCount >= this.#maxPending) {
-          throw new Error("durable command receipt capacity is exhausted by unresolved effects");
-        }
-        const terminalCount = Number(database.prepare(`
-          SELECT COUNT(*) AS count FROM durable_command_receipts
-          WHERE phase NOT IN ('prepared', 'effect-started')
-        `).get().count);
-        if (terminalCount >= this.#maxItems) {
-          throw new Error("durable command receipt capacity is exhausted by unacknowledged results");
-        }
-      }
-      const now = Date.now();
+      if (!record) this.#requireCapacity(database, retained, now);
       const owner = { token: randomUUID(), pid: process.pid };
       if (record) {
         database.prepare(`

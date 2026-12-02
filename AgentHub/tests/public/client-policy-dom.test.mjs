@@ -19,7 +19,7 @@ test("complete WebView client schedules long operation budgets and the ordinary 
         if (message.type === "agenthub:control") window.__controlBudgets.push({ action: message.action, delay: lastDelay });
         return post(message);
       };
-      window.__dispatchClientFixture("bug-report:submit", { text: "Synthetic report", attachments: [], reportId: "fixture-report" });
+      window.__dispatchClientFixture("bug-report:submit", { title: "Synthetic report", text: "Body", accountId: 7, confirmed: true, reportId: "fixture-report" });
       window.__dispatchClientFixture("model-catalog:refresh");
       window.__dispatchClientFixture("connection:retry");
     });
