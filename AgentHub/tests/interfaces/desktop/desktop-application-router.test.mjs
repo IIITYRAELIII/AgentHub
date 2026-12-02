@@ -122,6 +122,20 @@ test("manual lock inventory and Task actions require authenticated Desktop IPC",
   assert.deepEqual(calls, ["list", "selected-start", "selected-dependency"]);
 });
 
+test("online terminal recovery reaches its owner only through authenticated Desktop IPC", async () => {
+  let runs = 0;
+  const control = router([], { overrides: {
+    reconcileTerminalCommands: async () => ({ reconciled: ++runs }),
+  } });
+  const request = { action: "reconcile-terminal-commands", params: {} };
+  for (const source of ["local-mini-app", "local-vscode-webview", "trusted-device", "telegram", undefined]) {
+    await assert.rejects(control.handleDesktopControl({ ...request, context: { source } }), /Desktop IPC/u);
+  }
+  assert.equal(runs, 0);
+  assert.deepEqual(await control.handleDesktopControl({ ...request, context: { source: "desktop-control" } }),
+    { reconciled: 1 });
+});
+
 test("Desktop model catalog refresh uses the local owner without changing Stream or Thread settings", async () => {
   const calls = [];
   const control = router(calls, { overrides: {

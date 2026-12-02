@@ -21,6 +21,7 @@ import {
   interstreamMessageDetails,
   normalizeInterstreamClientUserMessageId,
   normalizeInterstreamOrigin,
+  sameAuditedInterstreamOrigin,
   sameInterstreamOrigin,
   trustedAuditedInterstreamBodyDetails,
   trustedInterstreamMessageDetails,
@@ -98,8 +99,12 @@ function observedSnapshotIdentity(snapshot, interstreamOriginForClientMessage, k
     clientUserMessageId,
   }) : null;
   const rejectedEnvelopeIdentity = Boolean(parsedOrigin && !durableDetails && !auditedDetails);
+  // The audit of a decoded body proves the request, but lacks the sender model
+  // captured at admission. Keep the admitted origin for that same request.
+  const auditedMessageOrigin = !parsedOrigin && sameAuditedInterstreamOrigin(auditedDetails?.origin, durableOrigin)
+    ? durableOrigin : auditedDetails?.origin;
   const messageOrigin = durableDetails?.origin
-    ?? auditedDetails?.origin
+    ?? auditedMessageOrigin
     ?? (durableOrigin && !rawPrompt.trim().startsWith("<agent-hub-stream-message>")
       ? durableOrigin
       : null);

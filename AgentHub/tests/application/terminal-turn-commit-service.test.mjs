@@ -9,6 +9,7 @@ import { TerminalTurnCommitService } from "../../src/application/terminal-turn-c
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 import { ManagedRunHistoryService } from "../../src/application/managed-run-history-service.mjs";
 import { mergeActiveTaskHistory } from "../../src/application/task-history.mjs";
+import { createInterstreamMessage } from "../../src/domain/interstream-message.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { ProviderRunTerminalStore } from "../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
 import { PersistentDeliveryOutbox } from "../../src/infrastructure/persistence/delivery-outbox.mjs";
@@ -581,6 +582,115 @@ test("terminal commit drops conflicting top-level and root interstream identity"
   assert.equal(stored.payload.history.clientUserMessageId, null);
   assert.equal(stored.payload.history.messageOrigin, undefined);
   assert.equal(stored.payload.history.userMessages[0].clientUserMessageId, undefined);
+});
+
+test("live command recovery settles only the exact old origin conflict without changing history", async t => {
+  const { RuntimeStateStore } = await import("../../src/infrastructure/persistence/runtime-state-store.mjs");
+  const { messageCommandFixture } = await import("../fixtures/message-command-ledger.mjs");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-origin-recovery-"));
+  let now = Date.parse("2026-12-01T00:00:00Z");
+  const commands = new RuntimeStateStore({ dataDir, messageCommandOptions: { now: () => now } });
+  t.after(async () => { await commands.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const terminalCommits = new TerminalTurnCommitService({ store, messageCommands: commands,
+    logger: { error() {} } });
+  const activeRuns = [];
+  const delivery = new TurnEndDeliveryService({ terminalCommits, taskRuns: { values: () => activeRuns },
+    persistHistory: () => assert.fail("Recovery must not write history"),
+    projectTurn: () => assert.fail("Recovery must not schedule projection") });
+  const addCommand = async (label, identity, { foreignReceipt = false, steered = false } = {}) => {
+    const clientUserMessageId = `mcp:${label}`;
+    const origin = { workspaceId: "workspace-1", workspaceName: "Workspace", streamId: "sender",
+      streamName: "Sender", provider: "codex", sourceThreadId: "source-thread", requestId: label };
+    const runId = `run-${label}`;
+    const result = { ...identity, runId, streamId: "destination", providerAccepted: true,
+      steered, origin, clientUserMessageId };
+    const receiptResult = foreignReceipt ? { ...result, streamId: "foreign-destination" } : result;
+    await commands.saveDeferredIntake({
+      ...messageCommandFixture({ clientUserMessageId, itemId: label, fingerprint: label,
+        item: { ...identity, streamId: result.streamId }, receipt: { streamId: receiptResult.streamId, result: receiptResult } }),
+      destination: "queued",
+    });
+    await commands.transitionMessageCommand({ clientUserMessageId, state: "started", result });
+    return { clientUserMessageId, origin, runId };
+  };
+  const addTerminal = async (label, options = {}) => {
+    const identity = { provider: "codex", threadId: "thread-1", turnId: `turn-${label}` };
+    const { clientUserMessageId, origin, runId } = await addCommand(label, identity, options);
+    const status = "completed";
+    const result = await store.commit({
+      ...identity, status, finalAnswer: "The original answer",
+      payload: {
+        ...(options.payloadConflict ? { commandIdentityConflicted: true } : {}),
+        completion: { ...identity, status, runId, operationKind: "user-turn" },
+        history: { ...identity, id: runId, commandIdentityConflicted: true, operationKind: "user-turn",
+          promptPreview: createInterstreamMessage({ ...origin, text: "The original body" }),
+          providerStart: { state: "observed", turnId: identity.turnId,
+            clientUserMessageId: options.foreignStart ? "mcp:foreign" : clientUserMessageId },
+          userMessages: [
+            { itemId: clientUserMessageId, role: "user", kind: "interstream",
+              text: "The original body", sourceOccurrenceId: `codex-rollout:${"a".repeat(64)}` },
+            { role: "user", text: "Native input" },
+          ],
+        },
+      },
+    });
+    return { identity, clientUserMessageId, terminal: result.terminal, outbox: result.outbox };
+  };
+  await addCommand("expired-competitor", { provider: "codex", threadId: "thread-1", turnId: "turn-expired" });
+  now += 60 * 60 * 1000;
+  const positive = await addTerminal("exact");
+  const expired = await addTerminal("expired");
+  await addCommand("steered", positive.identity, { steered: true });
+  const foreignStart = await addTerminal("foreign-start", { foreignStart: true });
+  const foreignReceipt = await addTerminal("foreign-receipt", { foreignReceipt: true });
+  const payloadConflict = await addTerminal("payload-conflict", { payloadConflict: true });
+  const ambiguous = await addTerminal("ambiguous");
+  const active = await addTerminal("active-before-mutation");
+  const revised = await addTerminal("revised-before-mutation");
+  const originalMutation = store.withCurrentCommandRevision.bind(store);
+  store.withCurrentCommandRevision = async (value, id, operation, options) => {
+    if (id === expired.clientUserMessageId && commands.messageCommand("mcp:expired-competitor").state === "started") {
+      now = Date.parse("2026-12-04T00:30:00Z");
+      commands.configureMessageCommandExpiry({ isProtected: record => record.clientUserMessageId !== "mcp:expired-competitor" });
+      assert.equal(commands.expireMessageCommands().expired, 1);
+      const competing = commands.messageCommand("mcp:expired-competitor");
+      assert.equal(competing.state, "cancelled");
+      assert.equal(competing.result.expired, true);
+      assert.equal(competing.receipt.result.providerAccepted, true);
+    }
+    if (id === active.clientUserMessageId) {
+      activeRuns.push({ ...active.identity, turnId: null, clientUserMessageId: id, status: "running" });
+    }
+    if (id === revised.clientUserMessageId) {
+      await store.commit({ ...revised.identity, status: "completed", finalAnswer: "Newer answer",
+        payload: { completion: { clientUserMessageId: "mcp:new-owner" } } });
+    }
+    if (id === ambiguous.clientUserMessageId && !commands.messageCommand("mcp:competing")) {
+      await addCommand("competing", ambiguous.identity, { foreignReceipt: true });
+    }
+    return originalMutation(value, id, operation, options);
+  };
+  const before = commands.messageCommand(positive.clientUserMessageId);
+  assert.throws(() => delivery.reconcileConflictedCommands(() => false), /Ready runtime/u);
+  assert.deepEqual(await terminalCommits.reconcileStartupCommands(), { reconciled: 0 });
+  assert.deepEqual(await delivery.reconcileConflictedCommands(() => true), { reconciled: 1 });
+  const after = commands.messageCommand(positive.clientUserMessageId);
+  assert.equal(after.state, "completed");
+  assert.equal(after.result.terminalRevision, positive.terminal.terminalRevision);
+  assert.equal(after.revision, before.revision + 1);
+  assert.deepEqual(after.receipt, before.receipt);
+  assert.deepEqual(after.item, before.item);
+  assert.deepEqual(await terminalCommits.get(positive.identity), positive.terminal);
+  assert.equal((await store.readRevision(positive.identity)).commandAcknowledged, false);
+  for (const { clientUserMessageId } of [expired, foreignStart, foreignReceipt, payloadConflict, ambiguous, active, revised]) {
+    assert.equal(commands.messageCommand(clientUserMessageId).state, "started", clientUserMessageId);
+  }
+  for (const id of ["mcp:steered", "mcp:competing"]) {
+    assert.equal(commands.messageCommand(id).state, "started", id);
+  }
+  assert.deepEqual(await delivery.reconcileConflictedCommands(() => true), { reconciled: 0 });
+  assert.equal(commands.messageCommand(positive.clientUserMessageId).revision, after.revision);
 });
 
 test("terminal acceptance repairs one started command and sparse revisions retain its start", async t => {

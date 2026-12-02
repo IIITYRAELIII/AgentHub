@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { TaskObservationService } from "../../src/application/task-observation-service.mjs";
+import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
+import { normalizedCompletion } from "../../src/application/turn-end-notifications.mjs";
 import {
   createInterstreamMessage,
   interstreamAuditContentHash,
@@ -269,6 +271,45 @@ test("TaskObservationService replaces one source occurrence when exact identity 
   assert.equal(run.userMessages[0].clientUserMessageId, "accepted-enrichment");
   assert.equal(run.userMessages[0].text, "Accepted projection");
   assert.deepEqual(run.userMessages[0].origin, { streamId: "owning-stream" });
+});
+
+test("audited rollout body keeps the admitted sender model through terminal history", async () => {
+  const origin = {
+    kind: "interstream", workspaceId: "workspace-1", workspaceName: "Workspace",
+    streamId: "sender", streamName: "Sender", provider: "codex",
+    sourceThreadId: "source-thread", requestId: "exact-input", model: "GPT-6.2-Sol",
+  };
+  const { model: _model, ...auditOrigin } = origin;
+  const clientUserMessageId = "mcp:exact-input";
+  const body = "Original body";
+  const { service } = fixture({ interstreamOriginForClientMessage: () => ({
+    origin: auditOrigin, toolName: "hub_stream_message_send", argumentsHash: "a".repeat(64),
+    contentHash: interstreamAuditContentHash(body, { origin }),
+  }) });
+  const run = {
+    id: "run-1", provider: "codex", threadId: "thread-1", turnId: "turn-1",
+    projectRoot: "C:/workspace", clientUserMessageId, messageOrigin: origin,
+    providerStart: { state: "observed", turnId: "turn-1", clientUserMessageId },
+    rawPrompt: createInterstreamMessage({ ...origin, text: body }),
+    userMessages: [{ role: "user", text: body, clientUserMessageId, origin }],
+  };
+  service.update(run, { prompt: body, clientUserMessageId, userMessages: [
+    { role: "user", itemId: clientUserMessageId, text: body, clientUserMessageId, origin },
+    { role: "user", text: "Independent native input" },
+  ] });
+  const completion = normalizedCompletion({ ...run, status: "completed", finalAnswer: "Answer" });
+  const commits = new TerminalTurnCommitService({
+    store: { get: async () => null, commit: async value => ({ terminal: value }) },
+  });
+  const { terminal: { payload } } = await commits.commit(completion, { run });
+  assert.equal(payload.history.commandIdentityConflicted, undefined);
+  assert.deepEqual(run.messageOrigin, origin);
+  assert.equal(payload.history.clientUserMessageId, clientUserMessageId);
+  assert.equal(payload.completion.clientUserMessageId, clientUserMessageId);
+  assert.deepEqual(payload.history.userMessages, [
+    { role: "user", itemId: clientUserMessageId, text: body, clientUserMessageId, origin },
+    { role: "user", text: "Independent native input" },
+  ]);
 });
 
 test("TaskObservationService restores exact audited orphan provenance across reconnect", async () => {
