@@ -38,7 +38,9 @@ For an activated repository, Accept appends the exact Test result to the
 current PreRelease and verifies the whole accepted composition. Ordinary
 Git conflicts use a separate Hub-owned worktree in the same common directory.
 The Release Manager pins a clean, detached build worktree with its own
-immutable commit and tree. Later accepts can advance PreRelease while that
+immutable commit and tree. Pinning checks the Release Manager's exact input,
+managed checkout and ref. Accept and release verification own composition
+proof. Later accepts can advance PreRelease while that
 build retains the checked bytes. Publication stays separate and requires exact
 main and origin to match the verified build before manual delivery is confirmed.
 Legacy repositories continue using their existing ownership until migration.
