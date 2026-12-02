@@ -627,6 +627,8 @@ export function createDesktopShellComposition({
       scheduleProgressUpdate: (...args) => taskProgress.schedule(...args),
       rekeyDeferredOccupancy: (binding) => runtimeStateStore.rekeyMessageCommandOccupancy(binding),
       persistDeferredCancellation: (item, options) => runtimeStateStore.cancelDeferredInput(item, options),
+      writeComposerReservation: (...args) => runtimeStateStore.writeComposerReservation(...args),
+      updateComposerGrant: (...args) => runtimeStateStore.updateComposerGrant(...args),
       reserveDeferredSteer: (item) => runtimeStateStore.reserveDeferredSteer(item),
       findDurableDeferredInput: (identity) => runtimeStateStore.deferredInputForCancellation(identity),
       telegram,

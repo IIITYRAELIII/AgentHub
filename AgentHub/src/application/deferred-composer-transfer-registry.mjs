@@ -27,6 +27,7 @@ export class DeferredComposerTransferRegistry {
   #claims = new Map();
   #cleanup;
   #persist;
+  #persistGrant;
   #ready = Promise.resolve();
 
   #limit;
@@ -47,9 +48,19 @@ export class DeferredComposerTransferRegistry {
     this.#now = now;
   }
 
-  configure({ cleanup, persist } = {}) {
+  configure({ cleanup, persist, persistGrant } = {}) {
     if (typeof cleanup === "function") this.#cleanup = cleanup;
     if (typeof persist === "function") this.#persist = persist;
+    if (typeof persistGrant === "function") this.#persistGrant = persistGrant;
+  }
+
+  async #saveGrant(stored, options) {
+    if (stored.storage === "ledger") {
+      if (!this.#persistGrant) throw new Error("Durable composer storage is unavailable");
+      await this.#persistGrant(stored, options);
+    } else {
+      await this.#persist();
+    }
   }
 
   ready() {
@@ -80,6 +91,7 @@ export class DeferredComposerTransferRegistry {
         effectAccepted: value?.effectAccepted === true,
         cleanupCompleted: value?.cleanupCompleted === true,
         expiresAt: new Date(expiresAtMs).toISOString(),
+        ...(value.storage === "ledger" ? { storage: "ledger" } : {}),
         ...(value.ownershipPending === true ? { ownershipPending: true } : {}),
       };
       if (restored.ownershipPending) {
@@ -87,13 +99,13 @@ export class DeferredComposerTransferRegistry {
         continue;
       }
       if (expiresAtMs <= this.#now()) {
-        if (restored.cleanupCompleted) continue;
+        if (restored.cleanupCompleted && restored.storage !== "ledger") continue;
         this.#values.set(token, restored);
         expired.push(restored);
         continue;
       }
       if (this.#values.size >= this.#limit) {
-        if (!restored.cleanupCompleted) expired.push(restored.item);
+        expired.push(restored);
         continue;
       }
       this.#values.set(token, restored);
@@ -102,8 +114,9 @@ export class DeferredComposerTransferRegistry {
     this.#ready = Promise.all([
       ...expired.map(async (stored) => {
         try {
-          await cleanup(stored.item);
+          if (!stored.cleanupCompleted) await cleanup(stored.item);
           stored.cleanupCompleted = true;
+          if (stored.storage === "ledger") await this.#saveGrant(stored, { remove: true });
           if (this.#values.get(stored.token) === stored) this.#values.delete(stored.token);
         } catch {
           // Retain the expired cleanup obligation durably until cleanup succeeds.
@@ -113,6 +126,7 @@ export class DeferredComposerTransferRegistry {
         try {
           await cleanup(stored.item);
           stored.cleanupCompleted = true;
+          if (stored.storage === "ledger") await this.#saveGrant(stored);
         } catch {
           // Keep the durable cleanup obligation for the next restore.
         }
@@ -121,7 +135,7 @@ export class DeferredComposerTransferRegistry {
     await this.#ready;
   }
 
-  async remember(item, token, removeFromQueue) {
+  async remember(item, token, removeFromQueue, { ledgerOwned = false } = {}) {
     await this.#ready;
     const id = String(item?.id ?? "").trim();
     const normalizedToken = String(token ?? "").trim();
@@ -146,7 +160,8 @@ export class DeferredComposerTransferRegistry {
       effectAccepted: false,
       cleanupCompleted: false,
       expiresAt: new Date(this.#now() + this.#ttlMs).toISOString(),
-      ...(removeFromQueue ? { ownershipPending: true } : {}),
+      ...(removeFromQueue || ledgerOwned ? { ownershipPending: true } : {}),
+      ...(ledgerOwned ? { storage: "ledger" } : {}),
     });
     removeFromQueue?.();
   }
@@ -172,8 +187,9 @@ export class DeferredComposerTransferRegistry {
       try {
         if (!stored.cleanupCompleted) await this.#cleanup(stored.item);
         stored.cleanupCompleted = true;
+        if (stored.storage === "ledger") await this.#saveGrant(stored, { remove: true });
         this.#values.delete(token);
-        await this.#persist().catch(() => {});
+        if (stored.storage !== "ledger") await this.#persist().catch(() => {});
       } catch {
         // A failed cleanup keeps the expired record as a durable obligation.
       }
@@ -214,7 +230,7 @@ export class DeferredComposerTransferRegistry {
       await pendingClaim.promise;
     } else if (!stored.claimedBy) {
       stored.claimedBy = clientId;
-      const claimPromise = Promise.resolve().then(() => this.#persist());
+      const claimPromise = Promise.resolve().then(() => this.#saveGrant(stored));
       const claim = { clientId, promise: claimPromise };
       this.#claims.set(token, claim);
       try {
@@ -247,7 +263,7 @@ export class DeferredComposerTransferRegistry {
     if (!stored.effectAccepted) {
       stored.effectAccepted = true;
       try {
-        await this.#persist();
+        await this.#saveGrant(stored);
       } catch {
         stored.effectAccepted = false;
         return false;
@@ -257,7 +273,7 @@ export class DeferredComposerTransferRegistry {
       try {
         await this.#cleanup(stored.item);
         stored.cleanupCompleted = true;
-        await this.#persist().catch(() => {});
+        await this.#saveGrant(stored).catch(() => {});
       } catch {
         // The consumed identity remains durable and restore retries cleanup.
       }
@@ -275,9 +291,16 @@ export class DeferredComposerTransferRegistry {
     return structuredClone(stored.item);
   }
 
+  pendingLedgerGrant({ id, token }) {
+    const stored = this.#values.get(token);
+    return stored?.id === id && stored.storage === "ledger" && stored.ownershipPending === true
+      ? structuredClone(stored) : null;
+  }
+
   snapshot() {
     return [...this.#values.values()]
-      .filter((value) => Date.parse(value.expiresAt) > this.#now() || !value.cleanupCompleted)
+      .filter((value) => value.storage !== "ledger"
+        && (Date.parse(value.expiresAt) > this.#now() || !value.cleanupCompleted))
       .map((value) => structuredClone(value));
   }
 }

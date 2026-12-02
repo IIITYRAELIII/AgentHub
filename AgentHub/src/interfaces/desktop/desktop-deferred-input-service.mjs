@@ -108,7 +108,7 @@ export class DesktopDeferredInputService {
         checkComposer: true,
         composerToken: item.composerTransfer?.token,
       }));
-      if (action === "composer-prepare") return this.#prepareComposerTransfer(item, save);
+      if (action === "composer-prepare") return this.#prepareComposerTransfer(item, save, measure);
       if (action === "composer-commit") return this.#commitComposerTransfer(item, params.token, save, measure);
       return this.#releaseComposerTransfer(item, params.token, save, measure);
     }
@@ -409,7 +409,7 @@ export class DesktopDeferredInputService {
     };
   }
 
-  async #prepareComposerTransfer(item, save) {
+  async #prepareComposerTransfer(item, save, measure) {
     const d = this.#d;
     if (item.dispatchingAt || d.isProcessing(item.id)) {
       throw new Error("Сообщение уже отправляется и не может быть возвращено в композер");
@@ -428,14 +428,24 @@ export class DesktopDeferredInputService {
     }
     const previous = this.#itemState(item);
     const wasScheduled = d.cancelSchedule(item.id);
-    item.composerTransfer = {
+    const reservation = {
       token: String(d.createComposerTransferId()).trim(),
       paused: item.paused === true,
+      ...(d.writeComposerReservation ? { ledgerOwned: true } : {}),
     };
+    item.composerTransfer = reservation;
     item.paused = true;
     delete item.dispatchingAt;
     try {
-      await save();
+      if (d.writeComposerReservation) {
+        const owned = await measure("composer-reserve", () => d.writeComposerReservation(item, null, reservation));
+        if (!owned) {
+          delete reservation.ledgerOwned;
+          await save();
+        }
+      } else {
+        await save();
+      }
     } catch (error) {
       this.#restoreItemState(item, previous);
       if (wasScheduled) d.scheduleQueued(item, 0);
@@ -458,10 +468,18 @@ export class DesktopDeferredInputService {
     }
     const destination = d.pendingInputs.has(item.id) ? "pending" : "queued";
     d.cancelSchedule(item.id);
-    await measure("composer-transfer", () => d.composerTransfers.remember(item, normalizedToken, () => {
+    const removeFromQueue = () => {
       d.pendingInputs.delete(item.id);
       d.queuedInputs.delete(item.id);
-    }));
+    };
+    if (item.composerTransfer.ledgerOwned === true) {
+      const grant = { id: item.id, token: normalizedToken };
+      await measure("composer-transfer", () => d.composerTransfers.remember(item, normalizedToken, null, { ledgerOwned: true }));
+      const composerGrant = d.composerTransfers.pendingLedgerGrant(grant);
+      if (!composerGrant) throw new Error("Сохранённый перенос черновика не найден");
+      return this.#finishComposerTransfer(item, measure, { composerGrant, removeFromQueue });
+    }
+    await measure("composer-transfer", () => d.composerTransfers.remember(item, normalizedToken, removeFromQueue));
     try {
       await save();
     } catch (error) {
@@ -472,20 +490,24 @@ export class DesktopDeferredInputService {
     return this.#finishComposerTransfer(item, measure);
   }
 
-  async #finishComposerTransfer(item, measure, { retry = false } = {}) {
+  async #finishComposerTransfer(item, measure, { retry = false, composerGrant, removeFromQueue } = {}) {
     const d = this.#d;
     const grant = { id: item.id, token: item.composerTransfer?.token };
     let outcome;
     try {
-      outcome = await measure("composer-ledger", () => d.persistCancellation?.(item, { composerToken: grant.token }));
+      outcome = await measure("composer-ledger", () => d.persistCancellation?.(item, {
+        composerToken: grant.token, ...(composerGrant ? { composerGrant } : {}),
+      }));
+      if (composerGrant && outcome?.owned !== true) throw new Error("Перенос черновика не подтверждён");
     } catch (error) {
       // Canonical provider acceptance leaves the files with the original. Other
       // failures retain the pending grant for retry or recovery.
-      if (error?.code === "ERR_DEFERRED_CANCEL_UNCONFIRMED" && error.composerOwnershipLost === true) {
+      if (composerGrant || (error?.code === "ERR_DEFERRED_CANCEL_UNCONFIRMED" && error.composerOwnershipLost === true)) {
         d.composerTransfers.forget(grant, { onlyPending: true });
       }
       throw error;
     }
+    removeFromQueue?.();
     d.composerTransfers.confirm(grant);
     d.updateReceipt(item, "cancelled");
     if (!retry || (outcome?.owned && !outcome.duplicate)) {
@@ -515,12 +537,16 @@ export class DesktopDeferredInputService {
       throw new Error("Перенос черновика устарел; очередь не изменена");
     }
     const previous = this.#itemState(item);
-    const wasPaused = item.composerTransfer.paused === true;
+    const { paused: wasPaused, ledgerOwned } = item.composerTransfer;
+    if (ledgerOwned) {
+      const released = await measure("composer-unreserve", () => d.writeComposerReservation(item, normalizedToken, null));
+      if (!released) throw new Error("Снятие резерва черновика не подтверждено");
+    }
     delete item.composerTransfer;
     if (wasPaused) item.paused = true;
     else delete item.paused;
     try {
-      await save();
+      if (!ledgerOwned) await save();
     } catch (error) {
       await d.persistCancellation?.(item, { checkComposer: true });
       assertAvailable();

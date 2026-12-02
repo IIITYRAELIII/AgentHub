@@ -21,6 +21,7 @@ export function createDesktopRunInputComposition({
   composerTransfers.configure({
     cleanup: desktopDeferredInput.cleanupFiles,
     persist: desktopDeferredInput.saveState,
+    persistGrant: desktopDeferredInput.updateComposerGrant,
   });
   const deferredInputService = new DeferredInputService(deferredInput);
   const runConflictPolicy = new RunConflictPolicy(conflictPolicy);
