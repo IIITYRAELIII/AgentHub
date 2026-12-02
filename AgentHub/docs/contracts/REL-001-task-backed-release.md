@@ -134,11 +134,10 @@ preserves the Task record and workflow history. Desktop, Web and a bare
 hub_task_complete call use this command. It needs no publication evidence,
 runtime verification, network access or cleanup preview. The durable close
 intent lets the original operation resume if deletion was interrupted.
-For a completed shared PreRelease conflict, Close also retires the addressed
-Task’s linked checkout after its clean worktree, detached Git state, and locally
-anchored commits are verified under the existing Git and installation leases.
-It preserves the capture journal, shared objects and refs. Busy, unfinished,
-unique or unproven captures stay available and do not prevent card closure.
+Close applies the same deletion to the exact Task-owned conflict worktrees in
+shared PreRelease, including unfinished merges and local changes. The shared
+objects, repository refs and capture journals remain available. The Close owner
+verifies the Git registration and holds the owning leases before removal.
 
 The explicit legacy archive mode does not attest delivery. It can clean exact, clean,
 Task-owned branches and worktrees using the existing published-result proof
