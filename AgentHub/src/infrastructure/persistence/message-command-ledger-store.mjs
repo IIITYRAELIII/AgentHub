@@ -1191,7 +1191,13 @@ export class MessageCommandLedgerStore {
       throw new Error("Сохранённый перенос черновика не найден");
     }
     if (remove) {
-      this.#database.prepare("DELETE FROM message_command_composer_grants WHERE token = ?").run(grant.token);
+      // Mask the old snapshot token until startup sees a snapshot without it.
+      if (stored.fromRuntimeSnapshot === true) {
+        this.#database.prepare("UPDATE message_command_composer_grants SET grant_json = 'null' WHERE token = ?")
+          .run(grant.token);
+      } else {
+        this.#database.prepare("DELETE FROM message_command_composer_grants WHERE token = ?").run(grant.token);
+      }
     } else {
       const updated = { ...stored, claimedBy: grant.claimedBy,
         effectAccepted: grant.effectAccepted, cleanupCompleted: grant.cleanupCompleted };
@@ -1201,10 +1207,10 @@ export class MessageCommandLedgerStore {
   }
 
   overlayComposerGrants(value) {
-    const grants = this.#database.prepare("SELECT grant_json FROM message_command_composer_grants")
-      .all().map(row => parseJson(row.grant_json));
-    if (!grants.length) return value;
-    const tokens = new Set(grants.map(grant => grant.token));
+    const rows = this.#database.prepare("SELECT token, grant_json FROM message_command_composer_grants").all();
+    if (!rows.length) return value;
+    const tokens = new Set(rows.map(row => row.token));
+    const grants = rows.map(row => parseJson(row.grant_json)).filter(Boolean);
     return {
       ...value,
       deferredComposerTransfers: [
@@ -1318,10 +1324,21 @@ export class MessageCommandLedgerStore {
       WHERE state IN ('accepted', 'queued', 'attention-required')
         AND CASE WHEN json_valid(item_json) THEN json_extract(item_json, '$.composerTransfer.ledgerOwned') END = 1
     `).run(this.#now());
-    if (!Array.isArray(value?.deferredComposerTransfers) || !value.deferredComposerTransfers.length) return;
+    const savedGrants = Array.isArray(value?.deferredComposerTransfers) ? value.deferredComposerTransfers : [];
+    const savedTokens = new Set(savedGrants.map(grant => grant?.token));
+    const retired = this.#database.prepare(
+      "SELECT token FROM message_command_composer_grants WHERE grant_json = 'null'",
+    ).all();
+    const removeRetired = this.#database.prepare("DELETE FROM message_command_composer_grants WHERE token = ?");
+    for (const { token } of retired) if (!savedTokens.has(token)) removeRetired.run(token);
+    if (!savedGrants.length) return;
+    const existing = this.#database.prepare("SELECT 1 FROM message_command_composer_grants WHERE token = ?");
+    const importGrant = this.#database.prepare(
+      "INSERT INTO message_command_composer_grants (token, grant_json) VALUES (?, ?)",
+    );
     const queued = new Set([value.queuedInputs, value.pendingInputs]
       .flatMap(items => Array.isArray(items) ? items.map(item => item?.id) : []));
-    for (const grant of value.deferredComposerTransfers) {
+    for (const grant of savedGrants) {
       const item = grant?.item;
       if (!item || grant.blocked) continue;
       if (!grant.token || grant.id !== item.id || queued.has(item.id) || item.composerTransfer?.token !== grant.token
@@ -1329,11 +1346,20 @@ export class MessageCommandLedgerStore {
         grant.blocked = true;
         continue;
       }
+      if (existing.get(grant.token)) continue;
       try {
-        if (item.clientUserMessageId) this.cancelQueuedInput(item, {
+        const outcome = item.clientUserMessageId ? this.cancelQueuedInput(item, {
           composerToken: grant.token, legacyComposerGrant: grant.ownershipPending !== true,
-        });
+        }) : null;
         delete grant.ownershipPending;
+        if (outcome?.owned && Number.isFinite(Date.parse(grant.expiresAt))) {
+          importGrant.run(grant.token, JSON.stringify({
+            ...grant,
+            storage: "ledger",
+            fromRuntimeSnapshot: true,
+            item: { ...item, composerTransfer: { ...item.composerTransfer, ledgerOwned: true } },
+          }));
+        }
       } catch (error) {
         if (error?.code !== "ERR_DEFERRED_CANCEL_UNCONFIRMED") throw error;
         grant.blocked = true;

@@ -59,7 +59,7 @@ export class DeferredComposerTransferRegistry {
       if (!this.#persistGrant) throw new Error("Durable composer storage is unavailable");
       await this.#persistGrant(stored, options);
     } else {
-      await this.#persist();
+      await this.#persist(options?.commandId ? { commandId: options.commandId } : undefined);
     }
   }
 
@@ -230,7 +230,7 @@ export class DeferredComposerTransferRegistry {
       await pendingClaim.promise;
     } else if (!stored.claimedBy) {
       stored.claimedBy = clientId;
-      const claimPromise = Promise.resolve().then(() => this.#saveGrant(stored));
+      const claimPromise = Promise.resolve().then(() => this.#saveGrant(stored, { commandId: clientId }));
       const claim = { clientId, promise: claimPromise };
       this.#claims.set(token, claim);
       try {
@@ -263,7 +263,7 @@ export class DeferredComposerTransferRegistry {
     if (!stored.effectAccepted) {
       stored.effectAccepted = true;
       try {
-        await this.#saveGrant(stored);
+        await this.#saveGrant(stored, { commandId: clientId });
       } catch {
         stored.effectAccepted = false;
         return false;
@@ -273,7 +273,7 @@ export class DeferredComposerTransferRegistry {
       try {
         await this.#cleanup(stored.item);
         stored.cleanupCompleted = true;
-        await this.#saveGrant(stored).catch(() => {});
+        await this.#saveGrant(stored, { commandId: clientId }).catch(() => {});
       } catch {
         // The consumed identity remains durable and restore retries cleanup.
       }

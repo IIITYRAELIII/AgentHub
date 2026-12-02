@@ -177,7 +177,6 @@ export function createDesktopRunRouterWiring({
       updateReceipt: services.updateDeferredReceipt,
       persistCancellation: services.persistDeferredCancellation,
       writeComposerReservation: services.writeComposerReservation,
-      updateComposerGrant: services.updateComposerGrant,
       reserveSteer: services.reserveDeferredSteer,
       findDurableInput: services.findDurableDeferredInput,
       cleanupFiles: services.cleanupDeferredFiles,

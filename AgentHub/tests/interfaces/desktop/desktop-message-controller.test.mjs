@@ -168,6 +168,53 @@ function controller(overrides = {}) {
   });
 }
 
+test("plain desktop send bypasses composer recovery while resend observes its traced grant phases", async () => {
+  const recovery = Promise.withResolvers();
+  let readinessChecks = 0;
+  const calls = [];
+  const spans = [];
+  const service = createDesktopMessageController({
+    attachmentPaths: async () => [],
+    resolveTarget: async () => ({ provider: "codex", threadId: "thread", streamId: "stream" }),
+    receipts: new MessageReceiptRegistry(),
+    persistReceipts: () => assert.fail("durable send has no receipt snapshot"),
+    durableIntake: true,
+    runCoordinator: {
+      submitClientInput: () => assert.fail("non-durable admission"),
+      acceptClientInput: async ({ clientUserMessageId }) => {
+        calls.push(clientUserMessageId);
+        return { accepted: true, id: clientUserMessageId, queued: true };
+      },
+      steer: () => assert.fail("unexpected provider call"),
+    },
+    composerTransfers: {
+      ready: () => { readinessChecks++; return recovery.promise; },
+      resolve: value => value, claim: async value => value, consume: async () => true,
+    },
+    commandTrace: {
+      async measureBestEffort(input, operation) { spans.push(input); return operation(); },
+    },
+  });
+  const send = clientUserMessageId => service.sendMessage({ text: "fixture", clientUserMessageId });
+  const plain = send("plain");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readinessChecks, 0);
+  assert.equal((await plain).accepted, true);
+
+  const resend = service.sendMessage({
+    text: "fixture draft", clientUserMessageId: "resend", composerTransfer: { id: "old", token: "token" },
+  }, { traceWireId: "wire" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["plain"]);
+  assert.equal(readinessChecks, 1);
+  recovery.resolve();
+  assert.equal((await resend).accepted, true);
+  assert.deepEqual(calls, ["plain", "resend"]);
+  assert.deepEqual(spans.filter(span => span.commandId === "resend").map(span => span.stage),
+    ["message-target-resolution", "message-composer-ready", "message-composer-claim", "message-composer-consume"]);
+  assert.ok(spans.filter(span => span.commandId === "resend").every(span => span.metadata.wireRequestId === "wire"));
+});
+
 test("desktop message consumes an exact deferred composer grant and preserves its origin", async () => {
   const messageOrigin = {
     kind: "interstream",
