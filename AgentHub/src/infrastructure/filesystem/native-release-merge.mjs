@@ -292,6 +292,69 @@ async function testedPublication({ git, task, taskBase, projectRoot, authority, 
   return null;
 }
 
+// A migrated common PreRelease can carry a historical composition base even
+// after Integrate used the migration's approved main for this exact result.
+export async function readReviewedIntegrateMain({ git, integrateGit = git, task, projectRoot, dataDir, workspaceId,
+  reviewedMain, compositionBase, prefixHead, expected = null }) {
+  if (!reviewedMain || !task?.baseCommit || !task.integrations?.length
+      || task.baseCommit === reviewedMain || reviewedMain === compositionBase
+      || await maybe(git, ["merge-base", "--is-ancestor", compositionBase, reviewedMain]) === null
+      || await maybe(git, ["merge-base", "--is-ancestor", reviewedMain, prefixHead]) === null
+      || await maybe(git, ["merge-base", "--is-ancestor", reviewedMain, task.resultCommit]) === null) return null;
+  const databaseFile = path.join(dataDir, "journal.sqlite");
+  if (!await access(databaseFile).then(() => true, error => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  })) return null;
+  const query = callback => {
+    const store = new TaskBoardStore({ databaseFile, readOnly: true });
+    try { return callback(store); }
+    finally { store.close(); }
+  };
+  const tests = query(store => store.committedNativeTestsForResult({ ...task, projectRoot,
+    operationId: expected?.operationId }));
+  for (const test of tests) {
+    const integration = task.integrations.find(step => step.commit === test.devCommit);
+    if (!integration) continue;
+    const file = nativeIntegrationRecordFile(dataDir, task.taskId, projectRoot, test.operationId);
+    const bytes = await readFile(file).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!bytes) continue;
+    const record = JSON.parse(bytes);
+    const { snapshot, nativeHistoryAuthority: authority } = record;
+    if (record.version !== 1 || record.kind !== "native-task-integration-v1" || record.phase !== "prepared"
+        || record.operationId !== test.operationId || record.before !== integration.parent
+        || record.target !== test.devCommit || !/^[a-f0-9]{40}$/u.test(record.targetTree ?? "")
+        || record.mainCommit !== reviewedMain || authority?.agreedMainBase !== reviewedMain
+        || authority.claimBase !== task.baseCommit || authority.baseline !== null
+        || authority.sourcePublication || authority.publishedMetadata || authority.publishedHistoryMetadata
+        || !Array.isArray(authority.adoptions) || authority.adoptions.length
+        || snapshot?.taskId !== task.taskId || snapshot.baseCommit !== task.baseCommit
+        || snapshot.headCommit !== task.resultCommit || !snapshot.branch
+        || canonicalPath(snapshot.repositoryRoot ?? "") !== canonicalPath(projectRoot)) continue;
+    const readReceipt = () => query(store => store.integrateReceiptForRelease({
+      taskId: task.taskId, workspaceId, projectRoot, branch: snapshot.branch,
+      resultCommit: task.resultCommit, operationId: test.operationId,
+    }));
+    const receipt = readReceipt();
+    if (receipt?.devCommit !== test.devCommit || receipt.baseCommit !== task.baseCommit
+        || String(await integrateGit(["show", "-s", "--format=%P%n%T", test.devCommit])).replace(/\r\n/gu, "\n")
+          !== `${record.before} ${task.resultCommit}\n${record.targetTree}`) continue;
+    const binding = { operationId: test.operationId, receiptHash: receipt.recordHash,
+      journalHash: createHash("sha256").update(bytes).digest("hex") };
+    if (expected && Object.keys(binding).some(key => binding[key] !== expected[key])) return null;
+    return { binding, verify: async () => {
+      const current = await readFile(file);
+      if (!current.equals(bytes) || readReceipt()?.recordHash !== binding.receiptHash) {
+        throw failure("Original Integrate agreed main evidence changed");
+      }
+    } };
+  }
+  return null;
+}
+
 export async function assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority = null,
   testRepositoryRoot = null, onVerified = null }) {
   const evidence = onVerified ? [] : null;
@@ -1023,6 +1086,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     ? new Map(await entries(git, ["ls-tree", "-r", "-z", publication.commit])) : new Map();
   const capturedComposition = identity.policy === NATIVE_RELEASE_POLICY && identity.baseCommit === baseCommit
     && Array.isArray(identity.tasks) && taskGitIdentityHash(identity.tasks) === taskGitIdentityHash(tasks);
+  const append = identity.commonGitAppend;
   const contentBase = identity.retainedContentBase ?? identity.commonGitAppend?.contentReplayBase ?? null;
   if (contentBase && (!/^[a-f0-9]{40}$/u.test(contentBase)
       || await maybe(git, ["merge-base", "--is-ancestor", contentBase, head]) === null)) {
@@ -1056,12 +1120,24 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
   const prepareReplay = async (task, replayBefore = virtualReplay ? baseCommit : head) => {
     const projection = await taskSourceProjection(git, task);
     let replayBase = publishedBase || task.baseCommit || baseCommit;
+    const reviewedAppend = append?.reviewedIntegrate && task.taskId === append.taskId;
+    const rebuild = identity.reviewedRebuild;
+    const reviewedRebuild = rebuild?.integrates.some(entry => entry.taskId === task.taskId
+      && entry.resultCommit === task.resultCommit);
     // Descendants of the same published tree can have inherited content even
     // after the publication advances on a separate branch. Use the common
     // history of the captured base and result, never the later candidate,
     // whose ancestry already includes every selected result.
     const historicalBase = contentBase ?? (capturedComposition ? baseCommit : null);
-    if (historicalBase && !publishedBase && replayBase !== historicalBase) {
+    if (reviewedAppend || reviewedRebuild) {
+      replayBase = reviewedAppend ? append.reviewedHistoryBase : rebuild.main;
+      const boundary = reviewedAppend ? append.before : head;
+      if (!/^[a-f0-9]{40}$/u.test(replayBase ?? "")
+          || await maybe(git, ["merge-base", "--is-ancestor", replayBase, boundary]) === null
+          || await maybe(git, ["merge-base", "--is-ancestor", replayBase, task.resultCommit]) === null) {
+        throw failure("Reviewed Integrate content base is outside the candidate history");
+      }
+    } else if (historicalBase && !publishedBase && replayBase !== historicalBase) {
       replayBase = await historicalSelectedBase(git, historicalBase, { ...task, baseCommit: replayBase });
     }
     const replayInput = await taskSourceMergeInput(git, replayBefore, task.resultCommit, projection,
@@ -1201,7 +1277,7 @@ export async function assertAwaitRetainedContent({ git, tasks, awaitAppend, head
 
 export async function assertNativePreparedComposition({ git, baseCommit, tasks, merges, head, tree,
   identity = { policy: NATIVE_RELEASE_POLICY, baseCommit, tasks }, historyAuthority = null, testRepositoryRoot = null,
-  awaitAppend = null }) {
+  awaitAppend = null, readAcceptedResolution = null, acceptedResolutionGit = git }) {
   await assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority, testRepositoryRoot });
   if (awaitAppend) {
     const selected = tasks.filter(task => task.taskId === awaitAppend.taskId);
@@ -1212,13 +1288,14 @@ export async function assertNativePreparedComposition({ git, baseCommit, tasks, 
       identity: { ...identity, baseCommit: awaitAppend.before, tasks: selected } });
     return assertAwaitRetainedContent({ git, tasks, awaitAppend, head, tree });
   }
-  return assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree, identity });
+  return assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree, identity,
+    readAcceptedResolution, acceptedResolutionGit });
 }
 
 // Shared native graph proof. Storage preservation uses this proof;
 // current result and historical Task certification add selected content below.
 export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree,
-  identity }) {
+  identity, readAcceptedResolution = null, acceptedResolutionGit = git }) {
   if (!Array.isArray(merges) || merges.length !== tasks.length) throw failure("Prepared native selection changed");
   let prefix = baseCommit;
   const resolutions = [];
@@ -1229,6 +1306,7 @@ export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, h
     }
     const resolution = await verifyMergeStep(git, prefix, step.resultCommit, step.commit,
       { storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding, baseCommit,
+        taskId: task.taskId, readAcceptedResolution, acceptedResolutionGit,
         keepChangelog: ownsTaskMerge(identity) && step.keptChangelog === true, projection: await taskSourceProjection(git, task) });
     if (resolution) resolutions.push(resolution);
     prefix = step.commit;
@@ -1240,8 +1318,10 @@ export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, h
 }
 
 export async function assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree,
-  identity, manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null }) {
-  const resolutions = await assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree, identity });
+  identity, manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null,
+  readAcceptedResolution = null, acceptedResolutionGit = git }) {
+  const resolutions = await assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree, identity,
+    readAcceptedResolution, acceptedResolutionGit });
   await assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
     manualCompatibilityReview, verifyManualReview, root, retainedContent });
 }
@@ -1418,6 +1498,7 @@ export async function mergeSelectedResults({
   reuseContext = null,
   readLegacyReuseBinding = null,
   readAcceptedPrefix = null,
+  readAcceptedResolution = null,
   deferEmptyPrefixDiscovery = false,
   provisionNativeObjects = null, verifyNativeObjects = null,
   nativeResolutionReview = null, verifyManualReview = null,
@@ -1512,7 +1593,7 @@ export async function mergeSelectedResults({
     return projections.get(result);
   };
   const verifyStep = async (before, result, target, options = {}) => verifyMergeStep(git, before, result, target,
-    { baseCommit, keepChangelog, projection: await projectionFor(result), ...options });
+    { baseCommit, keepChangelog, readAcceptedResolution, projection: await projectionFor(result), ...options });
   // Proof is input to this existing journal, never to its immutable business
   // identity. Reopen must carry and reauthenticate it even when no new argument
   // is supplied. A caller cannot erase a stored review by omitting the field.
@@ -1562,7 +1643,7 @@ export async function mergeSelectedResults({
     }
     const prefix = accepted ?? await verifiedNativePrefix({ root, repository, candidates: await readCandidates(), tasks, baseCommit, gitAt, beforeTransport,
       verify: (before, result, target, step) => verifyStep(before, result, target,
-        { storedBinding: step?.resolution?.binding ?? step?.reviewedResolution?.binding }) });
+        { taskId: step?.taskId, storedBinding: step?.resolution?.binding ?? step?.reviewedResolution?.binding }) });
     if (prefix) {
       currentPrefixProof = { hash: taskGitIdentityHash(prefix), resolutions: prefix.merges.map(step => step.resolution ?? null) };
       state.reuseIntent = prefix;
@@ -1587,7 +1668,7 @@ export async function mergeSelectedResults({
         // Only the live verifier just above can supply this proof. Reopening
         // a persisted intent recomputes all its Git evidence before checkout.
         resolutions.push(fresh ? fresh.resolutions[i] : await verifyStep(before, step.resultCommit, step.commit,
-          { storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding }));
+          { taskId: step.taskId, storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding }));
         before = step.commit;
       }
       return { before, resolutions };
@@ -1622,7 +1703,7 @@ export async function mergeSelectedResults({
     const index = state.next - 1;
     const previous = index === 0 ? baseCommit : state.merges[index - 1].commit;
     await requireClean(git);
-    const resolution = await verifyStep(previous, tasks[index].resultCommit, currentHead, { ownedResolution: true });
+    const resolution = await verifyStep(previous, tasks[index].resultCommit, currentHead, { taskId: tasks[index].taskId, ownedResolution: true });
     state.merges[index] = { taskId: tasks[index].taskId, resultCommit: tasks[index].resultCommit,
       commit: currentHead, resolved: true, resolution, ...(keepChangelog ? { keptChangelog: true } : {}) };
     state.head = currentHead;
@@ -1636,7 +1717,7 @@ export async function mergeSelectedResults({
       throw failure("Native merge journal selection changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
     }
     const resolution = adopted ? adopted.resolutions[index] : await verifyStep(prefix, step.resultCommit, step.commit,
-      { storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding,
+      { taskId: step.taskId, storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding,
         keepChangelog: keepChangelog || ownsTaskMerge(identity) && step.keptChangelog === true });
     if (resolution) resolutions.push(resolution);
     prefix = step.commit;
@@ -1659,7 +1740,7 @@ export async function mergeSelectedResults({
           throw failure("Interrupted native merge has no exact automatic readback", "RELEASE_NATIVE_CHECKOUT_CHANGED");
         }
         await requireClean(git);
-        const resolution = await verifyStep(state.head, task.resultCommit, head);
+        const resolution = await verifyStep(state.head, task.resultCommit, head, { taskId: task.taskId });
         if (resolution) resolutions.push(resolution);
         state.merges.push({ taskId: task.taskId, resultCommit: task.resultCommit, commit: head,
           ...(resolution ? { resolved: true, resolution } : {}), ...(keepChangelog ? { keptChangelog: true } : {}) });
@@ -1680,7 +1761,8 @@ export async function mergeSelectedResults({
           retained = await retainedNativeConflict({ root, repository, candidates: await readCandidates(), state, task, identity, gitAt, beforeTransport,
             preservedRootPath: keepChangelog ? ROOT_CHANGELOG : null,
             verify: (before, result, target, step) => verifyStep(before, result, target,
-              { storedBinding: step?.resolution?.binding ?? step?.reviewedResolution?.binding, ownedResolution: true }) });
+              { taskId: task.taskId, storedBinding: step?.resolution?.binding ?? step?.reviewedResolution?.binding,
+                ownedResolution: true }) });
         }
         if (retained) {
           assertCurrentInputs();
@@ -1689,7 +1771,7 @@ export async function mergeSelectedResults({
               || String(await git(["rev-parse", `${retained.commit}^{tree}`])) !== retained.tree) {
             throw failure("Retained native conflict intent changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
           }
-          await verifyStep(state.head, task.resultCommit, retained.commit, { ownedResolution: true });
+          await verifyStep(state.head, task.resultCommit, retained.commit, { taskId: task.taskId, ownedResolution: true });
           state.conflict.retainedResolution = retained;
           await writeJson(stateFile, state);
           choice = { binding: retained, retained: true };
@@ -1702,7 +1784,7 @@ export async function mergeSelectedResults({
         else if (mergeHead || !state.conflict.resolution && !state.conflict.reviewedResolution && !choice.retained) {
           throw failure("Native conflict operation changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
         } else await requireClean(git);
-        const accepted = await verifyStep(state.head, task.resultCommit, choice.binding.commit, { ownedResolution: true });
+        const accepted = await verifyStep(state.head, task.resultCommit, choice.binding.commit, { taskId: task.taskId, ownedResolution: true });
         // Retain the accepted boundary BEFORE abort/checkout, so either side of
         // a lost local response is read back through this same journal.
         state.conflict.resolution = accepted;
@@ -1721,7 +1803,7 @@ export async function mergeSelectedResults({
         throw failure("Native resolution has different merge parents", "RELEASE_NATIVE_CHECKOUT_CHANGED");
       }
       await requireClean(git);
-      const resolution = await verifyStep(state.head, task.resultCommit, head, { ownedResolution: true });
+      const resolution = await verifyStep(state.head, task.resultCommit, head, { taskId: task.taskId, ownedResolution: true });
       if (resolution) resolutions.push(resolution);
       state.merges.push({ taskId: task.taskId, resultCommit: task.resultCommit, commit: head, resolved: true,
         ...(resolution ? { resolution } : {}), ...(keepChangelog ? { keptChangelog: true } : {}) });
