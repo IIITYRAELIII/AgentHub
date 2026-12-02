@@ -7454,8 +7454,8 @@ function currentFileLinkContext(task = currentTask()) {
   };
 }
 
-function desktopFileLink(raw, fileContext = currentFileLinkContext()) {
-  const resolved = resourceInteractions.resolveFileReference(raw, fileContext);
+function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
+  const resolved = resourceInteractions.resolveFileReference(raw, fileContext, options);
   if (!resolved?.localPath) return null;
   return {
     candidates: resolved.candidates,
@@ -8450,9 +8450,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
             const value = markdownLinkValue(raw);
             const taskLink = TaskReferences.link(value);
             if (taskLink) return taskLink;
-            // A URI scheme takes precedence over a file-looking extension.
-            if (/^(?!(?:file:|[a-z]:[\\/]))[a-z][a-z0-9+.-]*:/iu.test(value)) return null;
-            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task));
+            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task), { rejectExternalUris: true });
           });
         } else {
           preview.textContent = text;

@@ -242,13 +242,16 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
   const localPath = file.slice(1);
   const fileLink = "[INSTALL-VERIFY-FAILED.json](" + file + ")";
   const literals = ["`" + fileLink + "`", "\\" + fileLink, "!" + fileLink, "[Unsafe](javascript:void(0))",
-    "[FTP](ftp://example.invalid/report.pdf)", "[Email](mailto:report@example.invalid.txt)"].join(" ");
+    "[FTP](ftp://example.invalid/report.pdf)", "[Email](mailto:report@example.invalid.txt)",
+    "[FTP with port](ftp://example.invalid/report.pdf:42)", "[Number](tel:42:7)"].join(" ");
   const codeSpan = "example ` before " + fileLink;
   const doubleTickCode = "``" + codeSpan + "``";
   const clipped = "``" + codeSpan + " " + "x".repeat(1650) + "``";
   const fileUri = "[File URI](file://" + file + ")";
+  const positionedFiles = ["README.md:42", "app.js:42:7", "src/app.js:42:7"];
   const messages = [["report", fileLink + "\n\nFull report"], ["literals", literals],
-    ["double-tick", doubleTickCode], ["clipped-code", clipped], ["file-uri", fileUri]];
+    ["double-tick", doubleTickCode], ["clipped-code", clipped], ["file-uri", fileUri],
+    ...positionedFiles.map((target, index) => ["positioned-" + index, "[Source](" + target + ")"])];
   const history = {
     provider: "codex", streamId: "stream-a", threadId: "thread-a",
     start: 0, end: messages.length, total: messages.length, messageTotal: messages.length, version: "compact-files",
@@ -318,6 +321,14 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
         }
         assert.equal(await card("file-uri").getByRole("link", { name: "File URI" })
           .getAttribute("data-agent-hub-local-link"), localPath);
+        for (const [index, target] of positionedFiles.entries()) {
+          const positioned = card("positioned-" + index);
+          const expected = initial.tasks[0].projectRoot + "/" + target;
+          const anchor = (scope) => positioned.locator(scope).getByRole("link", { name: "Source" });
+          assert.equal(await anchor(".msg-deferred-preview").getAttribute("data-agent-hub-local-link"), expected);
+          await positioned.getByRole("button", { name: "Показать ещё", exact: true }).click();
+          assert.equal(await anchor(".msg-body").getAttribute("data-agent-hub-local-link"), expected);
+        }
         await card("double-tick").getByRole("button", { name: "Показать ещё", exact: true }).click();
         assert.equal(await card("double-tick").locator(".msg-body code").textContent(), codeSpan);
         assert.equal(await card("double-tick").getByRole("link").count(), 0);
