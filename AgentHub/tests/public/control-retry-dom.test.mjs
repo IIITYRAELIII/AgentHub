@@ -10,9 +10,11 @@ for (const mode of ["blank gateway", "application refusal"]) {
       const errors = await openFixture(page, { surface: "web" });
       await page.evaluate(() => { window.__agentHubFixture.mode = "accept"; });
       const requests = [];
-      await page.route("**/api/control", async route => {
+      await page.route(url => url.pathname === "/api/control", async route => {
         const body = route.request().postDataJSON();
         if (body.action !== "send-message") return route.fallback();
+        assert.ok(body.clientHttpRequestId);
+        assert.equal(new URL(route.request().url()).searchParams.get("controlTrace"), body.clientHttpRequestId);
         requests.push(body);
         if (mode === "application refusal") return route.fulfill({ status: 400, contentType: "application/json",
           body: JSON.stringify({ ok: false, error: "Synthetic application refusal" }) });
@@ -23,6 +25,7 @@ for (const mode of ["blank gateway", "application refusal"]) {
       if (mode === "blank gateway") {
         await page.waitForFunction(() => window.__agentHubFixture.log.some(value => value.action === "send-message"));
         assert.equal(requests.length, 4);
+        assert.equal(new Set(requests.map(request => request.clientHttpRequestId)).size, 4);
         for (const request of requests) {
           assert.equal(request.commandId, requests[0].commandId);
           assert.equal(request.params.clientUserMessageId, requests[0].params.clientUserMessageId);
