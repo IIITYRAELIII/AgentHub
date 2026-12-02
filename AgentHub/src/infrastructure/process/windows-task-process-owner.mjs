@@ -1,11 +1,15 @@
 import { access, readFile, rename, unlink } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { promisify } from "node:util";
 import { prepareWindowsLockDirectoryPublisher } from "./windows-lock-directory-publication.mjs";
 import { measureTaskOperationAwait } from "./task-operation-timing.mjs";
 
 let ownerIdentity;
+const execute = promisify(execFile);
+export const NAMED_WINDOWS_TASK_JOB = "named-windows-task-job-v1";
 
 async function absoluteExecutable(executable, env) {
   if (path.isAbsolute(executable)) return executable;
@@ -29,7 +33,7 @@ async function absoluteExecutable(executable, env) {
   throw new Error("Owned Windows executable was not found on PATH");
 }
 
-export async function prepareOwnedWindowsTaskProcess({ guardId, recordBase }, executable, args, { timeoutMs, env }) {
+export async function prepareOwnedWindowsTaskProcess({ guardId, recordBase, protocol }, executable, args, { timeoutMs, env }) {
   const publisher = await prepareWindowsLockDirectoryPublisher();
   const owner = await (ownerIdentity ??= publisher.inspectProcess(process.pid).then(identity => {
     if (!identity?.alive) throw new Error("Windows task process owner identity is unavailable");
@@ -39,7 +43,8 @@ export async function prepareOwnedWindowsTaskProcess({ guardId, recordBase }, ex
   const binary = await measureTaskOperationAwait("git-native-binary-await", () => publisher.ownedTaskProcessExecutable());
   return {
     executable: binary,
-    args: ["--run-owned-task-job", guardId, recordBase, String(owner.processId),
+    args: [protocol === NAMED_WINDOWS_TASK_JOB ? "--run-named-task-job" : "--run-owned-task-job",
+      guardId, recordBase, String(owner.processId),
       owner.birthFileTime, String(timeoutMs ?? 0), target, ...args],
   };
 }
@@ -86,6 +91,30 @@ export async function readOwnedWindowsTaskProcessProof({ guardId, recordBase }) 
   return finished;
 }
 
+export function ownsNamedWindowsTaskRetirement(guardId, proof) {
+  return Boolean(proof?.version === 1 && proof.guardId === guardId && proof.activeProcesses === 0
+    && ["drained", "absent"].includes(proof.state) && Object.keys(proof).length === 4);
+}
+
+export async function retireNamedWindowsTaskJob({ guardId, recordBase, protocol }) {
+  if (process.platform !== "win32" || protocol !== NAMED_WINDOWS_TASK_JOB) return null;
+  const publisher = await prepareWindowsLockDirectoryPublisher();
+  const executable = await publisher.ownedTaskProcessExecutable();
+  // The recorder publishes the permit before the immutable guard. The owner
+  // lease prevents another permit being issued for this guard, and the helper
+  // must create the exact Job and a suspended process before consuming it.
+  await rename(recordBase + ".permit", recordBase + ".retired").catch(error => {
+    if (error?.code !== "ENOENT") throw error;
+  });
+  const result = await execute(executable, ["--retire-named-task-job", guardId], {
+    windowsHide: true, timeout: 12_000, maxBuffer: 4096,
+  }).catch(() => null);
+  if (!result || result.stderr) return null;
+  await publisher.ownedTaskProcessExecutable();
+  const receipt = JSON.parse(result.stdout);
+  return ownsNamedWindowsTaskRetirement(guardId, receipt) ? receipt : null;
+}
+
 export function ownsWindowsTaskProcessProof(guardId, proof) {
   const pid = value => Number.isSafeInteger(value) && value > 0;
   const birth = value => typeof value === "string" && /^[1-9]\d{0,19}$/u.test(value);
@@ -99,5 +128,6 @@ export function ownsWindowsTaskProcessProof(guardId, proof) {
 }
 
 export async function discardOwnedWindowsTaskProcessProof({ recordBase }) {
-  await Promise.allSettled([".permit", ".started", ".fenced", ".admitted", ".finished", ".stop"].map(suffix => unlink(recordBase + suffix)));
+  await Promise.allSettled([".permit", ".started", ".fenced", ".retired", ".admitted", ".finished", ".stop"]
+    .map(suffix => unlink(recordBase + suffix)));
 }

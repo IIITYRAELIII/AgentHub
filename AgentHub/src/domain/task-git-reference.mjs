@@ -52,6 +52,16 @@ export function taskRepositoryKey(projectRoot) {
   return createHash("sha256").update(canonicalRoot(projectRoot).toLowerCase(), "utf8").digest("hex").slice(0, 12);
 }
 
+export function repositoryGitGuardOwner(guardOwner, repositoryRoot) {
+  if (typeof repositoryRoot !== "string" || !path.isAbsolute(repositoryRoot)) return null;
+  const key = taskRepositoryKey(repositoryRoot);
+  if (guardOwner === `repository-${key}`) return `task-git-dev-${key}`;
+  if (guardOwner === `repository-native-${key}`) return `native-repository-${key}`;
+  if (guardOwner === "repository-native-object-store-sha1") return "native-git-objects";
+  if (/^repository-deps-[a-f0-9]{64}$/u.test(guardOwner)) return guardOwner;
+  return null;
+}
+
 export function taskBranchName(taskId, projectRoot, taskNumber = null) {
   const numbered = normalizedTaskNumber(taskNumber);
   return numbered || `${TASK_BRANCH_PREFIX}${normalizedTaskId(taskId)}/${taskRepositoryKey(projectRoot)}`;
