@@ -498,6 +498,13 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   original rendering. The addressed read
   neither refreshes the provider nor repairs retained history. See
   ADR-HUB-598.
+  On an exact item miss, a saved native Codex final may address the one
+  retained `turnId:rollout-agent:final` of that completed turn. The local
+  rollout must prove the session, exact native completion and matching
+  terminal body. The canonical retained body must match that proof. The
+  read returns it under the locator's original identity for the same
+  versioned content, surface and selected-range checks. A direct hit
+  takes precedence. See ADR-HUB-619.
   New agent body locators use version 2. Their canonical hash binds the
   message identity and body, independently of the adjacent reasoning and
   activity groups. The rendered surface and selected range hashes are still

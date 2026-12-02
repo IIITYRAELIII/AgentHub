@@ -641,8 +641,25 @@ export function createDesktopTaskHistoryFactory({
       if (turn?.id !== source.turnId) return result;
       const messages = Array.isArray(turn.messages) ? turn.messages : [];
       const matches = messages.filter(message => message.role === source.role && message.itemId === source.itemId);
-      if (matches.length !== 1) return result;
-      const message = matches[0];
+      if (matches.length > 1) return result;
+      let message = matches[0];
+      // Older rollout history used a synthetic final ID. Only the exact native
+      // completion of this turn can prove the alias. Keep the saved locator as
+      // the response identity so its original three browser checks still apply.
+      if (!message && provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(source.itemId)
+        && turn.completed === true && !turn.active && turn.status === "completed") {
+        const finals = messages.filter(candidate => candidate.role === "agent" && candidate.kind !== "subagent"
+          && ["final", "final_answer", "finalAnswer"].includes(candidate.phase));
+        if (finals.length !== 1 || finals[0].itemId !== `${source.turnId}:rollout-agent:final`) return result;
+        const final = finals[0];
+        const nativeText = await measure("history-annotation-native-final", () =>
+          historyReader.readCodexAnnotationSource?.({
+            threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId,
+          }, turn.startedAt));
+        if (!nativeText || nativeText !== final.text) return result;
+        message = final;
+      }
+      if (!message) return result;
       const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))

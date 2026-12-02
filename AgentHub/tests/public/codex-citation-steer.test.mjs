@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
-import { readCodexTracePageInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
+import { readCodexAnnotationSourceInWorker, readCodexTracePageInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSourceText } from "../../src/providers/codex/codex-agent-message-reducer.mjs";
 import { upsertRunReasoningBlock } from "../../src/domain/run-activity.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
@@ -315,6 +315,105 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
   } finally {
     store.close();
     await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a cold saved native final opens its proven retained body and verifies each range after reload", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-native-final-"));
+  const store = new LocalTaskSyncStore({ filePath: path.join(directory, "tasks.json") });
+  const browser = await launchBrowser();
+  try {
+    await store.load();
+    const owner = { provider: "codex", threadId: "thread-a", streamId: "stream-a", projectRoot: directory };
+    const sourceTurn = "source-turn";
+    const native = "msg_original-final";
+    const retained = sourceTurn + ":rollout-agent:final";
+    const text = "Open the portal and verify the service.";
+    const file = path.join(directory, "rollout.jsonl");
+    const event = (type, fields = {}) => ({ type: "event_msg", payload: { type, turn_id: sourceTurn, ...fields } });
+    await writeFile(file, [
+      { type: "session_meta", payload: { id: owner.threadId } },
+      event("task_started"),
+      event("item_completed", { thread_id: owner.threadId, item: { type: "AgentMessage",
+        id: native, phase: "final_answer", content: [{ type: "text", text }] } }),
+      event("task_complete", { last_agent_message: text }),
+    ].map(row => JSON.stringify(row) + "\n").join(""));
+    await store.recordHistory(owner, [{ id: sourceTurn, completed: true, status: "completed", answer: text,
+      messages: [{ itemId: retained, role: "agent", phase: "final_answer", text }] }]);
+    const reads = [];
+    let readTurn = key => store.historyTurn(key);
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => owner.provider, threadId: () => owner.threadId, chatId: () => 42 },
+      catalog: { entries: () => [owner] },
+      historyReader: {
+        readTurn: key => readTurn(key),
+        readCodexAnnotationSource: key => { reads.push(key); return readCodexAnnotationSourceInWorker(file, key); },
+      },
+    });
+    const hash = value => "sha256:" + createHash("sha256").update(value).digest("hex");
+    const source = (quote, itemId = native, turnId = sourceTurn, threadId = owner.threadId) => {
+      const identity = { provider: owner.provider, threadId, turnId, itemId, role: "agent" };
+      const messageKey = ["provider", owner.provider, threadId, turnId, itemId, "agent"].join("\u001f");
+      const start = text.indexOf(quote);
+      return { version: 2, ...identity, messageKey, surfaceKind: "message-body", surfaceIndex: 0,
+        start, end: start + quote.length, selectionHash: hash(quote), surfaceHash: hash(text),
+        contentHash: hash(JSON.stringify({ version: 2, ...identity, messageKey, text })) };
+    };
+    const direct = source("service", retained);
+    assert.equal((await api({ ...owner, annotationSource: direct })).annotationSource.itemId, retained);
+    assert.equal(reads.length, 0, "direct retained link does not read the rollout");
+    assert.equal((await api({ ...owner, annotationSource: source("portal", native, "other-turn") })).annotationSource, null);
+    await assert.rejects(api({ ...owner, annotationSource: source("portal", native, sourceTurn, "other-thread") }),
+      /Invalid annotation source identity/u);
+    const good = source("portal");
+    const stored = store.historyTurn({ ...owner, turnId: sourceTurn });
+    readTurn = () => ({ ...stored, messages: [{ ...stored.messages[0], text: "Changed after capture." }] });
+    assert.equal((await api({ ...owner, annotationSource: good })).annotationSource, null);
+    readTurn = () => ({ ...stored, messages: [...stored.messages,
+      { itemId: "msg_different-final", role: "agent", phase: "final_answer", text }] });
+    assert.equal((await api({ ...owner, annotationSource: good })).annotationSource, null);
+    readTurn = key => store.historyTurn(key);
+    const cases = [
+      ["portal", good], ["service", source("service")], ["service", direct],
+      ["unknown item", source("portal", "msg_other")],
+      ["changed content", { ...good, contentHash: hash("changed body") }],
+      ["changed surface", { ...good, surfaceHash: hash("changed surface") }],
+      ["changed range", { ...good, start: good.start + 1 }],
+    ];
+    const history = { ...owner, start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "native-citation",
+      items: [{ id: "quoting-turn", completed: true, messages: [{
+        role: "user", itemId: "quoting-item", text: "Open original fragments",
+        responseAnnotations: cases.map(([text, source]) => ({ text, source })),
+      }] }] };
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5_000);
+    const errors = await openFixture(page, { fixtureHistory: history, surface: "browser", localWeb: true,
+      annotationSourceReader: params => api(params),
+    });
+    const click = index => page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`).click();
+    const highlight = page.locator(".msg-source-citation-highlight");
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      await page.evaluate(() => window.AgentHub.showSelectedTask());
+      for (const [index, quote] of [[1, "portal"], [2, "service"], [3, "service"]]) {
+        await click(index);
+        await highlight.waitFor();
+        assert.equal(await highlight.innerText(), quote);
+      }
+    }
+    const refused = page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true });
+    for (const index of [4, 5, 6, 7]) {
+      await click(index);
+      await refused.or(highlight).waitFor();
+      assert.equal(await highlight.count(), 0);
+      if (index !== 7) await refused.waitFor({ state: "hidden" });
+    }
+    assert.deepEqual(errors, []);
+    assert.equal(store.historyTurn({ ...owner, turnId: sourceTurn }).messages[0].itemId, retained);
+  } finally {
+    await browser.close();
+    store.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

@@ -13,7 +13,7 @@ import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-dir
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
-import { readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
+import { readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 
 export function createDesktopShellComposition({
   config, server = {}, diagnostics, limits, models, state, catalog,
@@ -284,6 +284,10 @@ export function createDesktopShellComposition({
       commandTrace: commandTraceService,
       hasAllowedUsers: () => Boolean(config.allowedUserIds.size),
       androidEnabled: () => Boolean(config.components.androidApp),
+      readCodexAnnotationSource: async (identity, startedAt) => {
+        const file = await findCodexRolloutPath(identity.threadId, startedAt);
+        return file ? readCodexAnnotationSourceInWorker(file, identity) : null;
+      },
       readCachedHistory,
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
