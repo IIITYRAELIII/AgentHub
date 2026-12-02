@@ -2,6 +2,41 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("commit prose stays in the live answer and in reopened history", async () => {
+  const sentence = "Коммит 646418d1 Integrate завершился за 64 секунды, уже в dev.";
+  const url = "https://example.com/commit/646418d1";
+  const text = sentence + "\n\nКоммит: `646418d1` — [описание](" + url + ")";
+  const history = { provider: "codex", streamId: "stream-a", threadId: "thread-a",
+    start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "commit-prose",
+    items: [{ id: "stored", completed: true, terminalRevision: 1,
+      messages: [{ itemId: "stored-final", phase: "final", role: "agent", text }] }] };
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const errors = await openFixture(page, { surface: "web", fixtureHistory: history });
+    const stored = page.locator('[data-chat-log] [data-turn-id="stored"] .msg-body').last();
+    await stored.waitFor();
+    await page.evaluate(text => {
+      window.AgentHub.setMessages("stream-a", []);
+      window.AgentHub.setLive("stream-a", { provider: "codex", threadId: "thread-a", turnId: "active", text });
+    }, text);
+    async function check(body) {
+      await body.waitFor();
+      const paragraphs = await body.locator("p").allTextContents();
+      assert.deepEqual(paragraphs, [sentence, "Коммит: 646418d1 — описание"]);
+      assert.equal(await body.locator(".msg-technical").count(), 0);
+      assert.equal(await body.locator("code").innerText(), "646418d1");
+      assert.equal(await body.getByRole("link", { name: "описание" }).getAttribute("href"), url);
+    }
+    await check(page.locator("[data-chat-live] [data-live-body]"));
+    await page.reload();
+    await check(stored);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("unfinished Markdown block markers keep stored history and navigation responsive", { timeout: 30_000 }, async () => {
   const initial = snapshot();
   const history = {
