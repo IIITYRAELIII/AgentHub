@@ -87,5 +87,6 @@ export class IgnoredTraceRecord {
         || ["custom_tool_call_output", "customToolCallOutput", "function_call_output", "functionCallOutput"]
           .includes(entry.payload?.type));
     if (!ignored) throw new Error("Trace record exceeds read budget");
+    return entry;
   }
 }
