@@ -10810,7 +10810,7 @@ function renderBugReportAccount() {
   if (bugReportAccount) bugReportAccount.textContent = account
     ? "Автор в GitHub: " + account.login
     : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
-  if (bugReportLogin) bugReportLogin.hidden = Boolean(account) || !githubLocalAccess;
+  if (bugReportLogin) bugReportLogin.hidden = Boolean(account);
   if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !account;
 }
 
