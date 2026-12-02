@@ -812,16 +812,28 @@
           <section class="workspace-task-section is-stream" data-stream-task-section>
             <header>
               <strong>Задачи потока</strong>
+              <button type="button" class="workspace-task-section-collapse"
+                data-stream-task-toggle aria-expanded="true" aria-controls="stream-task-list"
+                aria-label="Свернуть задачи потока" title="Свернуть задачи потока">
+                <svg data-phosphor-icon="caret-up" viewBox="0 0 256 256" aria-hidden="true">
+                  <polyline points="48 160 128 80 208 160" fill="none" stroke="currentColor"
+                    stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></polyline>
+                </svg>
+              </button>
             </header>
-            <div class="workspace-task-list" data-stream-task-list></div>
+            <div class="workspace-task-list" id="stream-task-list" data-stream-task-list></div>
           </section>
+          <div class="workspace-task-resizer" data-workspace-task-resizer role="separator" tabindex="0" hidden
+            aria-label="Изменить высоту списков задач" aria-orientation="horizontal"
+            aria-controls="stream-task-list workspace-task-list" aria-valuemin="0" aria-valuemax="100"
+            aria-valuenow="50"></div>
           <section class="workspace-task-section is-workspace" data-workspace-task-section>
             <header>
               <strong>Задачи Workspace</strong>
               <span class="workspace-task-section-actions">
                 <button type="button" data-workspace-task-dashboard>Все</button>
                 <button type="button" class="workspace-task-section-collapse"
-                  data-workspace-task-toggle aria-expanded="true"
+                  data-workspace-task-toggle aria-expanded="true" aria-controls="workspace-task-list"
                   aria-label="Свернуть задачи Workspace" title="Свернуть задачи Workspace">
                   <svg data-phosphor-icon="caret-up" viewBox="0 0 256 256" aria-hidden="true">
                     <polyline points="48 160 128 80 208 160" fill="none" stroke="currentColor"
@@ -830,7 +842,7 @@
                 </button>
               </span>
             </header>
-            <div class="workspace-task-list" data-workspace-task-list></div>
+            <div class="workspace-task-list" id="workspace-task-list" data-workspace-task-list></div>
           </section>
         </section>
         <div class="activity-column-resizer" data-activity-column-resizer role="separator"

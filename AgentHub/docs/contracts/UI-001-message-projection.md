@@ -1170,6 +1170,23 @@ coalesces timer/event refreshes; restart/page disposal invalidate old requests
 and late responses cannot replace a newer confirmed startup generation. A real
 replacement wait does not inherit the old process's stages. See ADR-0138.
 
+## Chat task lists and Dashboard order
+
+The chat rail projects the selected Workspace's Task order into two lists.
+The Stream list contains Tasks bound to the selected Stream. The Workspace
+list contains the remaining Tasks. Each header collapses its own section.
+The separator divides the available space equally by default and stores the
+user's share by Workspace in browser storage. Switching Streams or collapsing
+a section preserves the share. Each list scrolls within its allocated space.
+
+New cards enter their Dashboard location at the top. All active Task views use
+the same persisted `boardOrder` within each location. A drop in a filtered
+list repositions the Task against an exact card in that order. Reordering
+within a location preserves Stream ownership. A move to another location
+retains the existing rules for placement and Stream reassignment. Existing
+lists that already depart from their old chronological order keep that
+order. Lists still in the old default switch to newest first on upgrade.
+
 ## Task operation result projection
 
 A durable Task admission is pending, not a successful status/update/cleanup.

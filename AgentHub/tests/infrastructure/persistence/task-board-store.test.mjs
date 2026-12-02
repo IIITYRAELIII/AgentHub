@@ -236,7 +236,7 @@ test("compact board cards keep exact presentation, order and detail revision for
   assert.deepEqual(compact, wide.map(({ rawText, correctedText, description, ...card }) => ({
     ...card, text: card.title, presentationDeferred: true,
   })));
-  assert.deepEqual(compact.map(({ title }) => title), ["Current title", "Corrected title", "Raw-only legacy title"]);
+  assert.deepEqual(compact.map(({ title }) => title), ["Raw-only legacy title", "Corrected title", "Current title"]);
   assert.ok(board.card(current.id).description.length > 100_000);
   assert.deepEqual(board.snapshot({ includeDetails: true, compactPresentation: true }),
     board.snapshot({ includeDetails: true }));
@@ -1382,6 +1382,38 @@ test("Task card order persists within and between columns", async (t) => {
     [third.id, first.id],
   );
   assert.deepEqual(tasks.filter((task) => task.bucket === "notes").map((task) => task.id), [second.id]);
+});
+
+test("Task order migration reverses chronological lists once and preserves custom lists", async (t) => {
+  const store = await fixture(t);
+  const create = (workspaceId, text) => store.create({ text, bucket: "workspace", workspaceId });
+  const a = create("default", "A");
+  const b = create("default", "B");
+  const c = create("custom", "C");
+  const d = create("custom", "D");
+  const e = create("custom", "E");
+  const legacy = new DatabaseSync(store.databaseFile);
+  try {
+    legacy.exec("DELETE FROM hub_board_settings WHERE key = 'task-order-newest-first-v1'");
+    const order = legacy.prepare("UPDATE hub_board_tasks SET board_order = ? WHERE id = ?");
+    for (const [ids, location] of [[[a.id, b.id], "default"], [[d.id, c.id, e.id], "custom"]]) {
+      ids.forEach((id, rank) => order.run(rank, id));
+      assert.deepEqual(store.list().filter((task) => task.workspaceId === location).map(({ id }) => id), ids);
+    }
+  } finally { legacy.close(); }
+
+  function verify(read, defaultOrder, customOrder) {
+    assert.deepEqual(read.list().filter((task) => task.workspaceId === "default").map(({ id }) => id), defaultOrder);
+    assert.deepEqual(read.list().filter((task) => task.workspaceId === "custom").map(({ id }) => id), customOrder);
+  }
+  const migrated = new TaskBoardStore({ databaseFile: store.databaseFile });
+  try {
+    verify(migrated, [b.id, a.id], [d.id, c.id, e.id]);
+    migrated.move(a.id, { bucket: "workspace", workspaceId: "default", beforeId: b.id });
+  } finally { migrated.close(); }
+  const reopened = new TaskBoardStore({ databaseFile: store.databaseFile });
+  try { verify(reopened, [a.id, b.id], [d.id, c.id, e.id]); }
+  finally { reopened.close(); }
 });
 
 test("Workspace and Notes column order persists after reordering", async (t) => {
