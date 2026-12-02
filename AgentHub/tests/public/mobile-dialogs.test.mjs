@@ -382,7 +382,91 @@ test("Mobile dialogs scope, modal navigation, Back, drafts and responsive parity
   } finally { await browser.close(); }
 });
 
+test("Workspace archive is the last row on desktop and in the mobile drawer", async () => {
+  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  try {
+    for (const mobile of [false, true]) {
+      const context = await browser.newContext({
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+        isMobile: mobile, hasTouch: mobile,
+      });
+      const page = await context.newPage();
+      const errors = await open(page);
+      const drawer = page.locator("[data-mobile-workspace-drawer]");
+      const openList = async () => {
+        if (mobile && !await drawer.isVisible()) await page.locator("[data-mobile-workspaces-open]").click();
+      };
+      await openList();
+      const list = page.locator("[data-task-list]");
+      const archive = page.getByRole("button", { name: "Архив", exact: true });
+      const dialog = page.getByRole("dialog", { name: "Архив Workspace" });
+      const filter = page.locator("[data-task-filter]");
+      const assertLast = async () => {
+        assert.equal(await archive.count(), 1);
+        assert.equal(await archive.isVisible(), true);
+        assert.equal(await list.locator(":scope > li:last-child").getByRole("button", { name: "Архив", exact: true }).count(), 1);
+      };
+      const setOrder = (order) => page.evaluate((ids) => {
+        AgentHub.setWorkspaces([{ id: "a", name: "Alpha", streams: [] }, { id: "b", name: "Beta", streams: [] }]);
+        AgentHub.setTasks(ids.map((id, i) => {
+          const activity = new Date(Date.UTC(2026, 0, ids.length - i)).toISOString();
+          return {
+            id: id + "1", workspaceId: id, workspaceName: id === "a" ? "Alpha" : "Beta", streamId: "s-" + id,
+            title: id === "a" ? "Alpha" : "Beta", provider: "codex", selected: id === "a", running: true,
+            startedAt: activity, lastActivity: activity,
+          };
+        }));
+      }, order);
+      await assertLast();
+      for (const order of [["a", "b"], ["b", "a"]]) {
+        await setOrder(order);
+        assert.deepEqual(await list.locator(":scope > [data-workspace-select]").evaluateAll(rows => (
+          rows.map(row => row.dataset.workspaceSelect)
+        )), order);
+        await assertLast();
+      }
+      if (process.env.HUB618_CAPTURES) {
+        await mkdir(process.env.HUB618_CAPTURES, { recursive: true });
+        await page.screenshot({ path: path.join(process.env.HUB618_CAPTURES, mobile ? "archive-mobile.png" : "archive-desktop.png") });
+      }
+
+      await filter.fill("Alpha");
+      assert.equal(await list.locator("[data-workspace-select]").count(), 1);
+      await assertLast();
+      await filter.fill("No matching workspace");
+      assert.equal(await list.locator(":scope > li").count(), 1);
+      await filter.press("Tab");
+      assert.equal(await archive.evaluate(button => button === document.activeElement), true);
+      await page.keyboard.press("Enter");
+      assert.equal(await dialog.isVisible(), true);
+      assert.equal(await dialog.getByText("Архив пуст.", { exact: true }).isVisible(), true);
+      assert.equal(await page.locator("[data-workspace-card-modal]").isVisible(), false);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      if (!mobile) assert.equal(await archive.evaluate(button => button === document.activeElement), true);
+
+      await openList();
+      await filter.fill("");
+      await page.evaluate(() => {
+        AgentHub.setWorkspaces([]);
+        AgentHub.setTasks([]);
+        AgentHub.setArchivedWorkspaces([{ id: "archive-a", name: "Archived Alpha", kind: "user", streams: [] }]);
+      });
+      assert.equal(await list.locator(":scope > li").count(), 1);
+      await assertLast();
+      if (mobile) await archive.tap(); else await archive.click();
+      await dialog.getByRole("button", { name: "Восстановить", exact: true }).click();
+      assert.equal(await page.evaluate(() => window.testIntents.filter(item => item.type === "workspace:restore").at(-1)?.workspaceId),
+        "archive-a");
+      assert.equal(await dialog.getByRole("button", { name: "Удалить окончательно", exact: true }).isVisible(), true);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+  } finally { await browser.close(); }
+});
+
 test("mobile parity paths expose Workspace/archive, Stream actions and readable core glyphs", async () => {
+  await mkdir(captures, { recursive: true });
   const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
@@ -393,7 +477,7 @@ test("mobile parity paths expose Workspace/archive, Stream actions and readable 
       { id: "archived", name: "Архивный Workspace", kind: "user", streams: [] },
     ]));
     await page.locator("[data-mobile-workspaces-open]").click();
-    assert.match(await page.locator('[data-mobile-workspace-action="workspace-archive-open"]').innerText(), /\(1\)/u);
+    assert.equal(await page.locator("[data-workspace-archive-count]").innerText(), "1");
     await save("drawer-parity-390.png");
     await editFromMenu(page,page.locator('[data-workspace-select="a"] [data-mobile-workspace-edit]'));
     await save("workspace-edit-390.png");
@@ -411,7 +495,7 @@ test("mobile parity paths expose Workspace/archive, Stream actions and readable 
     await page.evaluate(() => AgentHub.navigateBack());
     await page.waitForFunction(() => !document.querySelector("[data-folder-dialog=edit]")?.open && document.activeElement?.matches('[data-mobile-folder-rename]'));
     assert.equal(await page.locator('[data-mobile-folder-row] [data-mobile-folder-rename]').evaluate((node) => document.activeElement === node), true);
-    await page.locator('[data-mobile-workspace-action="workspace-archive-open"]').click();
+    await page.getByRole("button", { name: "Архив", exact: true }).click();
     assert.equal(await page.getByRole("button", { name: "Восстановить", exact: true }).isVisible(), true);
     assert.equal(await page.getByRole("button", { name: "Удалить окончательно", exact: true }).isVisible(), true);
     await save("archive-390.png");

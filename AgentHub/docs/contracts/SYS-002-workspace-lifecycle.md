@@ -67,6 +67,9 @@ or migration authority is introduced.
   every legacy `purge_after_ms` value before archive data is projected, and no
   elapsed-time cleanup remains.
 - System Workspaces cannot be archived or permanently deleted.
+- The archive dialog opens from the last row of the Workspace list, even
+  when the archive or the filtered list is empty. The mobile drawer uses
+  the same row.
 - Permanent deletion is available only from the archive UI and requires the
   complete current Workspace name with exact case.
 - The catalog reads the current row after `BEGIN IMMEDIATE`, validates its name,
