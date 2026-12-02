@@ -18,6 +18,11 @@ export async function runtimeMaintenance(action, input) {
     throw new TypeError("Maintenance requires an absolute runtimeRoot");
   }
   if (action === "status") return runtimeStatus({ runtimeRoot: input.runtimeRoot, requireProcessEvidence: true });
+  if (action === "reconcile-terminal-commands") {
+    if (typeof input.requestId !== "string" || !input.requestId.trim()) throw new TypeError("Recovery request ID is required");
+    return callDesktopControl(action, {}, { runtimeRoot: input.runtimeRoot, commandId: input.requestId.trim(),
+      timeoutMs: 120_000 });
+  }
   if (action === "verify") return verifyInstalledRuntime(input);
   if (action === "install") return installPreparedRuntime(input);
   if (action === "package-install") return installReadyPackage(input);

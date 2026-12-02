@@ -254,6 +254,7 @@ export function createDesktopRunRouterWiring({
       claimInstallerWaitCutover: desktop.claimInstallerWaitCutover,
       wakeRefusedInstallerWait: desktop.wakeRefusedInstallerWait,
       retryStartup: desktop.retryStartup,
+      reconcileTerminalCommands: services.reconcileTerminalCommands,
       taskHistory: desktop.taskHistory,
       rateLimitHistory: desktop.rateLimitHistory,
       usageHistory: desktop.usageHistory,

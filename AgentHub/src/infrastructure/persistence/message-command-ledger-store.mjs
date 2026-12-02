@@ -1025,6 +1025,7 @@ export class MessageCommandLedgerStore {
     state,
     result = null,
     authoritativeTerminal = false,
+    requireUniqueProviderAcceptance = false,
   }) {
     const id = String(clientUserMessageId ?? "").trim();
     const nextState = String(state ?? "").trim();
@@ -1060,11 +1061,31 @@ export class MessageCommandLedgerStore {
     const serializedResult = result == null
       ? current.result == null ? null : JSON.stringify(current.result)
       : JSON.stringify(result);
+    // Test for another live claimant within the CAS, including a partial or
+    // contradictory acceptance that could not pass acceptedTerminalCommands().
+    const acceptanceGuard = requireUniqueProviderAcceptance ? `
+      AND NOT EXISTS (
+        SELECT 1 FROM message_commands AS other,
+          json_each(json_array(
+            json(CASE WHEN json_valid(other.result_json) THEN other.result_json END),
+            json(CASE WHEN json_valid(other.receipt_json) THEN other.receipt_json -> '$.result' END)
+          )) AS claim
+        WHERE other.state IN (${ACTIVE_STATES.map(() => "?").join(", ")})
+          AND other.client_user_message_id <> message_commands.client_user_message_id
+          AND CASE WHEN claim.type = 'object' THEN
+            json_extract(claim.value, '$.providerAccepted') = 1
+            AND json_extract(claim.value, '$.steered') IS NOT 1
+            AND json_extract(claim.value, '$.provider') = ?
+            AND json_extract(claim.value, '$.threadId') = ?
+            AND json_extract(claim.value, '$.turnId') = ?
+          END
+      )` : "";
     const update = this.#database.prepare(`
       UPDATE message_commands
       SET state = ?, result_json = ?, terminal_at_ms = ?, updated_at_ms = ?,
           revision = revision + 1
       WHERE client_user_message_id = ? AND state = ? AND revision = ?
+      ${acceptanceGuard}
     `).run(
       nextState,
       serializedResult,
@@ -1073,6 +1094,7 @@ export class MessageCommandLedgerStore {
       id,
       current.state,
       current.revision,
+      ...(requireUniqueProviderAcceptance ? [...ACTIVE_STATES, result.provider, result.threadId, result.turnId] : []),
     );
     if (update.changes === 0) {
       const record = this.get(id);
@@ -1319,14 +1341,16 @@ export class MessageCommandLedgerStore {
   acceptedTerminalCommands(identity = null) {
     const rows = identity
       ? this.#database.prepare(`
-        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding, occupancy_key
+        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding,
+          CAST(occupancy_key AS BLOB) AS occupancy_key_bytes
         FROM message_commands
         WHERE state = 'started'
           AND (CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.turnId') END = ?
             OR CASE WHEN json_valid(receipt_json) THEN json_extract(receipt_json, '$.result.turnId') END = ?)
       `).all(identity.turnId, identity.turnId)
       : this.#database.prepare(`
-        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding, occupancy_key
+        SELECT client_user_message_id, revision, receipt_json, result_json, occupancy_binding,
+          CAST(occupancy_key AS BLOB) AS occupancy_key_bytes
         FROM message_commands WHERE state = 'started'
       `).all();
     return rows.flatMap(row => {
@@ -1348,12 +1372,13 @@ export class MessageCommandLedgerStore {
       const resultBinding = result?.providerAccepted === true ? result : null;
       const bindings = [resultBinding, receiptBinding].filter(Boolean);
       const exactOccupancy = row.occupancy_binding === "exact";
+      const occupancyKey = row.occupancy_key_bytes == null ? null : Buffer.from(row.occupancy_key_bytes).toString("utf8");
       if ((receiptBinding && receipt.streamId && receiptBinding.streamId !== receipt.streamId)
         || (exactOccupancy && bindings.some(binding => (binding.streamId || binding.projectRoot)
-          && taskOccupancyIdentity(binding)?.key !== row.occupancy_key))) return [];
+          && taskOccupancyIdentity(binding)?.key !== occupancyKey))) return [];
       const exactReceipt = accepted.length === 2 && receipt.clientUserMessageId === row.client_user_message_id
         && evidence.runId && evidence.runId === receipt.result.runId && exactOccupancy
-        && bindings.every(binding => taskOccupancyIdentity(binding)?.key === row.occupancy_key);
+        && bindings.every(binding => taskOccupancyIdentity(binding)?.key === occupancyKey);
       return [{
         clientUserMessageId: row.client_user_message_id,
         revision: row.revision,

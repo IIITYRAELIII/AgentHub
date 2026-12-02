@@ -789,7 +789,7 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  withCurrentCommandRevision(value, commandId, operation) {
+  withCurrentCommandRevision(value, commandId, operation, { requireNoCommandIntent = false } = {}) {
     const key = identity(value);
     return this.#enqueue(async () => {
       const database = this.#database();
@@ -798,14 +798,16 @@ export class ProviderTurnTerminalStore {
         // through its command CAS so a new revision cannot invalidate the proof.
         database.exec("BEGIN IMMEDIATE");
         const row = database.prepare(`
-          SELECT terminal.terminal_revision AS revision, outbox.command_client_user_message_id AS command_id
+          SELECT terminal.terminal_revision AS revision, outbox.command_client_user_message_id AS command_id,
+            outbox.command_state
           FROM provider_turn_terminals AS terminal
           LEFT JOIN provider_turn_terminal_outbox AS outbox
             ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
             AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
           WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
         `).get(key.provider, key.threadId, key.turnId);
-        const current = row?.revision === value.terminalRevision && (!row.command_id || row.command_id === commandId);
+        const current = row?.revision === value.terminalRevision && (!row.command_id || row.command_id === commandId)
+          && (!requireNoCommandIntent || (row.command_state === "not-required" && !row.command_id));
         const outcome = current ? await operation() : null;
         database.exec("COMMIT");
         return outcome;
