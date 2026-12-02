@@ -110,12 +110,24 @@ test("shipped return protocol rolls back only when authoritative queue removal f
   const protocol = await returnProtocol();
   const events = [];
   const transfer = protocol.create({
-    prepare: async () => ({
-      token: "transfer-1", binding: { streamId: "task-1" }, draft: { text: "queued" },
-    }),
-    commit: async () => { throw new Error("disk full"); },
-    release: async () => { events.push("release"); },
-    readSnapshot: async () => ({ deferredInputs: [{ id: "queued-1" }] }),
+    prepare: async (id, traceId) => {
+      assert.deepEqual([id, traceId], ["queued-1", "edit-click"]);
+      return {
+        token: "transfer-1", binding: { streamId: "task-1" }, draft: { text: "queued" },
+      };
+    },
+    commit: async (id, token, traceId) => {
+      assert.deepEqual([id, token, traceId], ["queued-1", "transfer-1", "edit-click"]);
+      throw new Error("disk full");
+    },
+    release: async (id, token, traceId) => {
+      assert.deepEqual([id, token, traceId], ["queued-1", "transfer-1", "edit-click"]);
+      events.push("release");
+    },
+    readSnapshot: async (traceId) => {
+      assert.equal(traceId, "edit-click");
+      return { deferredInputs: [{ id: "queued-1" }] };
+    },
     itemPresent: (snapshot, id) => snapshot.deferredInputs.some((item) => item.id === id),
     bindingTaskId: (binding) => binding.streamId,
     materializeAttachment: async (value) => value,
@@ -125,7 +137,7 @@ test("shipped return protocol rolls back only when authoritative queue removal f
     notify: () => {},
   });
 
-  await assert.rejects(transfer.run({ id: "queued-1", taskId: "task-1", guard: {} }), /disk full/u);
+  await assert.rejects(transfer.run({ id: "queued-1", taskId: "task-1", guard: {}, clientTraceId: "edit-click" }), /disk full/u);
   assert.deepEqual(events, ["rollback", "release", "snapshot"]);
 });
 

@@ -2,7 +2,7 @@
 
 Use this command only for a reviewed pre-publication freeze attempt whose
 durable checkpoint is still `freezing`, or for an exact `frozen` candidate whose
-terminal publication run failed at contour validation or full tests before any
+terminal publication run failed validation before any
 publication effect.
 It is a bootstrap tool: run it from an
 independently reviewed clean checkout and bind that checkout by commit and by
@@ -49,17 +49,13 @@ reviewed upstream bytes; an ordinary future candidate rebuild retains them
 through the normal reviewed-main path.
 
 The frozen mode accepts only the versioned ordered publisher stage contract.
-Exactly one validation boundary may fail: contour failed with full tests still
-pending, or contour completed/reused and full tests failed. Every
+Only a pre-publication validation failure is eligible. Every
 artifact/Git/runtime/worker/activation/extension effect stage must be pending
 with no progress receipt. Checkpoint evidence must be the exact compatible
 current pre-effect prefix, an exact scope-compatible prior-generation prefix,
 or explicit absence. Unknown stages, mixed/foreign checkpoint scope, missing
 candidate/run binding, unsupported schema or any effect receipt reject without
 writing evidence.
-Completed contour evidence requires a current checkpoint. A retained prior
-checkpoint is accepted only when contour failed before writing it or the
-producer recorded contour as reused from that exact compatible scope.
 An existing prior checkpoint must contain a non-empty ordered pre-effect prefix
 and a non-empty fingerprint for every completed label; use the explicit absence
 flag only when the checkpoint file genuinely does not exist.

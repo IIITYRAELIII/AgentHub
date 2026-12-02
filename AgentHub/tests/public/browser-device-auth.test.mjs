@@ -5,7 +5,7 @@ import test from "node:test";
 // A reload drops the access secret from the address, so the browser device
 // client starts without it while the server still holds a valid local session.
 // These checks run the production script in a real browser against a stubbed
-// local-session endpoint; no live contour is involved.
+// local-session endpoint using the fixture server.
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
 
 async function launchEdge(chromium) {

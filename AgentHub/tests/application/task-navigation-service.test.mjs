@@ -97,6 +97,34 @@ test("stream selection applies the agent settings saved for that stream", async 
   assert.deepEqual(applied, ["stream-two"]);
 });
 
+test("selection traces failed persistence and rollback without acknowledging the changed task", async () => {
+  const stages = [];
+  const failure = new Error("save failed");
+  let attempts = 0;
+  const setup = fixture({ saveState: async () => {
+    if (++attempts === 1) throw failure;
+  } });
+  const timing = { async measure(stage, operation) {
+    try {
+      const result = await operation();
+      stages.push([stage, "succeeded"]);
+      return result;
+    } catch (error) {
+      stages.push([stage, "failed"]);
+      throw error;
+    }
+  } };
+  await assert.rejects(setup.value.activate({
+    provider: "codex", projectRoot: "D:/two", threadId: "two", taskTitle: "Two",
+  }, timing), (error) => error === failure);
+  assert.equal(setup.state.threadId, "one");
+  assert.equal(setup.state.latestDiff, "old diff");
+  assert.deepEqual(stages, [
+    ["select-state-save", "failed"],
+    ["select-state-rollback-save", "succeeded"],
+  ]);
+});
+
 test("a codex stream without saved settings seeds them from the resolved selection", async () => {
   const remembered = [];
   const setup = fixture({

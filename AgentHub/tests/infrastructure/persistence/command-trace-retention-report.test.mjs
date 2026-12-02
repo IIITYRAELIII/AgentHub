@@ -150,3 +150,38 @@ test("read-only report excludes starts from percentiles and correlates exact inc
   assert.equal(report.truncated, false);
   assert.equal(readCommandTraceReport(databaseFile, { fromMs: 0, toMs: 11_000, maxRows: 2 }).truncated, true);
 });
+
+test("an exact command report pairs monotonic timing with overlapping CPU stacks on its own runtime", async (context) => {
+  const databaseFile = await fixture(context);
+  const store = new CommandTraceSpanStore({ databaseFile, clock: () => 10_000 });
+  const identity = { instanceId: "instance-a", releaseId: "release-a" };
+  const cpu = (id, stage, observedAtMs, metadata) => span(id, {
+    commandId: "runtime:instance-a", stage, transport: "runtime", observedAtMs, metadata,
+  });
+  await store.appendMany([
+    span("other-command", { commandId: "other", metadata: identity }),
+    span("exact-request", { metadata: { ...identity, startedAtMs: 8_000, subaction: "pause",
+      operationSpanId: "save-1", wireRequestId: "wire-a", privateText: "do not output" } }),
+    cpu("prior", "runtime-cpu-sample", 7_999, { ...identity, startedAtMs: 6_000, operationSpanId: "prior" }),
+    cpu("current", "runtime-cpu-sample", 10_500, { ...identity, startedAtMs: 9_250, operationSpanId: "current", sampledMs: 800 }),
+    cpu("foreign", "runtime-cpu-sample", 10_500, { ...identity, releaseId: "release-b",
+      startedAtMs: 9_250, operationSpanId: "foreign" }),
+    cpu("next", "runtime-cpu-sample", 11_000, { ...identity, startedAtMs: 10_001, operationSpanId: "next" }),
+    cpu("stack", "runtime-cpu-hotspot", 10_501, { ...identity, operationSpanId: "current", rank: 1, sampledMs: 700,
+      stack: [{ file: "src/safe.mjs", function: "save", line: 42 }, { file: "C:/secret.txt", function: "bad" }] }),
+  ]);
+  await store.close();
+  const before = await readFile(databaseFile);
+  let output;
+  const report = runCommandTraceReport([databaseFile, "--command", "command-1"], {
+    readReport: readCommandTraceReport, nowMs: 10_501, write: (value) => { output = value; },
+  });
+  assert.deepEqual(await readFile(databaseFile), before);
+  assert.deepEqual(report.timeline.map((row) => [row.spanId, row.subaction, row.wireRequestId, row.durationMs]),
+    [["exact-request", "pause", "wire-a", 25]]);
+  assert.deepEqual(report.cpuWindows.map((window) => window.operationSpanId), ["current"]);
+  assert.deepEqual(report.cpuWindows[0].hotspots, [{
+    rank: 1, sampledMs: 700, stack: [{ file: "src/safe.mjs", function: "save", line: 42 }],
+  }]);
+  assert.doesNotMatch(output, /secret|do not output/u);
+});

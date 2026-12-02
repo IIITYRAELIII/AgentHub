@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, stat, utimes, rm, writeFile, unlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, stat, utimes, rm, writeFile, unlink, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -78,14 +78,25 @@ async function publicFixture(t) {
   await catalog.runMutation(() => catalog.bindThread({ provider: "codex", threadId: "rm", streamId: stream.id }));
   const board = new TaskBoardService({ store: raw, workspaceCatalog: catalog });
   const task = raw.create({ text: "Actual delivery", bucket: "workspace", workspaceId: workspace.id });
+  const timings = [];
   const taskGit = new TaskGitWorkspaceService({ dataDir: path.join(f.root, "data"), runtimeRoot: f.runtimeRoot,
-    recordTiming: () => {}, readManualDelivery: args => readManualTaskDelivery({ ...args, ...f.ports }) });
+    recordTiming: timing => timings.push(timing), readManualDelivery: args => readManualTaskDelivery({ ...args, ...f.ports }) });
   const managed = await taskGit.prepare({ taskId: task.id, projectRoot: f.repo, dependencyMode: "skip" });
   const lifecycle = new TaskLifecycleService({ taskBoard: board, workspaceCatalog: catalog, taskGitWorkspaces: taskGit });
   const hub = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board, taskGitWorkspaces: taskGit, taskLifecycle: lifecycle,
     workLog: { threadTurns: () => [] }, attachmentDirectory: f.root, secret: "fixture", reconcilePendingOnStartup: false });
   const token = hub.contextToken({ provider: "codex", threadId: "rm" });
-  return { ...f, raw, catalog, board, task, taskGit, managed, lifecycle, hub,
+  const confirmDelivery = async (delivery = f.input) => {
+    const dev = await taskGit.prepareDev(f.repo);
+    const result = await taskGit.synchronizeMainIntoDev({
+      projectRoot: f.repo, publishedRevision: delivery.revision,
+      manualSync: { operationId: "confirm-fixture-release", workspaceId: workspace.id,
+        expectedDevCommit: dev.headCommit, delivery },
+    });
+    assert.equal(result.integrated, true);
+    return result;
+  };
+  return { ...f, raw, catalog, board, task, taskGit, managed, lifecycle, hub, timings, confirmDelivery,
     call: (name, args) => hub.call(name, { context_token: token, ...args }) };
 }
 
@@ -847,7 +858,7 @@ test("manual sync binds all criss-cross merge bases and retains its original con
   await f.git(["merge-base", "--is-ancestor", main, resolved]);
 });
 
-test("manual Done and Complete verify delivered owned source without manufacturing a Test reference", async t => {
+test("manual Done and Complete use confirmed delivered owned source without manufacturing a Test reference", async t => {
   const f = await publicFixture(t);
   await writeFile(path.join(f.managed.projectRoot, "AgentHub/app.mjs"), "export const version = 'own-delivered-change';\n");
   const own = await f.commit(f.managed.projectRoot);
@@ -861,6 +872,7 @@ test("manual Done and Complete verify delivered owned source without manufacturi
   await f.git(["merge", "--ff-only", own]);
   await f.git(["update-ref", "refs/remotes/origin/main", own]);
   const delivery = await f.install(own);
+  await f.confirmDelivery(delivery);
   await assert.rejects(f.call("hub_task_status_update", { request_id: "wrong-status", task_id: f.task.id,
     status: "testing", manual_delivery: delivery, expected_task_revision: before.revision, expected_workflow_status: before.workflowStatus }), /Done requires exact Task\/status CAS/u);
   const ordinary = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId: before.workspaceId, name: "worker" }));
@@ -871,14 +883,14 @@ test("manual Done and Complete verify delivered owned source without manufacturi
     status: "done", manual_delivery: delivery, expected_task_revision: before.revision, expected_workflow_status: before.workflowStatus });
   assert.equal(done.workflowStatus, "done"); assert.deepEqual(f.board.task(f.task.id).gitReferences, []);
   assert.equal(f.raw.lifecycleOutcome("actual-delivery-done").result.evidence.outcome, "verified_manual_delivery");
-  assert.equal(proofs, 1);
+  assert.equal(proofs, 0);
   const args = { task_id: f.task.id, completion_mode: "manual_delivery", manual_delivery: delivery };
   const p = await f.call("hub_task_complete", { ...args, request_id: "delivered-preview" });
   assert.equal(p.preview.manualDelivery[0].sourceKind, "owned-managed-source-without-test-ref");
-  assert.equal(proofs, 1);
+  assert.equal(proofs, 0);
   const closed = await f.call("hub_task_complete", { ...args, request_id: "delivered-close", confirm_cleanup: true, expected_cleanup_token: p.cleanupToken });
   assert.equal(closed.status, "done"); assert.deepEqual(f.board.task(f.task.id).gitReferences, []);
-  assert.equal(proofs, 1);
+  assert.equal(proofs, 0);
   assert.deepEqual(await f.taskGit.describe(f.task.id), []);
   await assert.rejects(f.git(["rev-parse", "--verify", f.managed.branch]));
 });
@@ -888,6 +900,7 @@ test("release membership accepts only canonical manual Done without Test refs an
   await writeFile(path.join(f.repo, "already-published.txt"), "published context\n");
   const published = await f.commit(); await f.git(["update-ref", "refs/remotes/origin/main", published]);
   const delivery = await f.install(published);
+  await f.confirmDelivery(delivery);
   const create = text => f.raw.create({ text, workspaceId: f.task.workspaceId, bucket: "workspace" });
   const old = create("Old release"), parent = create("Delivered release");
   const add = (task, id) => f.board.updateChecklist({ id: task.id, operation: "add", text: "Delivered member",
@@ -1097,6 +1110,188 @@ async function standalonePublication(f, dataDir, { hostCRLF = false } = {}) {
   }
   return { root, git, remote, revision, delivery, markerFile, marker };
 }
+
+async function interruptSyncBeforeGuard(f, sync) {
+  const merges = path.join(f.taskGit.dataDir, "task-native-merges");
+  const block = path.join(f.taskGit.dataDir, "integration-blocks", taskRepositoryKey(f.repo) + ".json");
+  const run = f.taskGit.runCommand;
+  let journalFile;
+  f.taskGit.runCommand = async (args, options) => {
+    if (!journalFile && args.join(" ").endsWith("rev-parse --verify refs/remotes/origin/main^{commit}")) {
+      for (const entry of await readdir(merges).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      })) {
+        const file = path.join(merges, entry, "merge.json");
+        const record = await readFile(file, "utf8").then(JSON.parse, error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (record?.identity?.operationId === sync.manualSync.operationId && record.delivery) {
+          assert.equal(record.delivery.readback, undefined);
+          await assert.rejects(stat(block), { code: "ENOENT" });
+          journalFile = file;
+          throw Object.assign(Error("fixture stops after sync intent and before recovery guard"), { processTreeStopped: true });
+        }
+      }
+    }
+    return run(args, options);
+  };
+  try {
+    await assert.rejects(f.taskGit.synchronizeMainIntoDev(sync), /fixture stops after sync intent/u);
+  } finally { f.taskGit.runCommand = run; }
+  assert.ok(journalFile);
+  return { journalFile, block };
+}
+
+test("manual Done requires readback of a no-op sync even when dev already contains the release", async t => {
+  const f = await publicFixture(t);
+  const dev = await f.taskGit.prepareDev(f.repo);
+  assert.equal(dev.headCommit, f.input.revision);
+  const sync = { projectRoot: f.repo, publishedRevision: f.input.revision, manualSync: {
+    operationId: "interrupted-no-op", workspaceId: f.task.workspaceId, expectedDevCommit: dev.headCommit, delivery: f.input,
+  } };
+  const { journalFile, block } = await interruptSyncBeforeGuard(f, sync);
+  assert.equal(await f.git(["rev-parse", "refs/heads/dev"]), dev.headCommit);
+  const before = f.board.task(f.task.id);
+  const doneArgs = requestId => ({
+    request_id: requestId, task_id: f.task.id, status: "done", manual_delivery: f.input,
+    expected_task_revision: before.revision, expected_workflow_status: before.workflowStatus,
+  });
+  const mustRefuse = async requestId => {
+    await assert.rejects(f.call("hub_task_status_update", doneArgs(requestId)),
+      /Confirmed manual delivery proof is unavailable/u);
+    assert.equal(f.raw.lifecycleOutcome(requestId), null);
+    assert.equal(f.board.task(f.task.id).revision, before.revision);
+  };
+  await mustRefuse("done-before-sync-readback");
+
+  assert.equal((await f.taskGit.synchronizeMainIntoDev(sync)).integrated, true);
+  const journal = JSON.parse(await readFile(journalFile));
+  assert.deepEqual(journal.delivery.readback, {
+    version: 1, commit: dev.headCommit, tree: journal.delivery.tree, ref: "refs/heads/dev",
+  });
+  await assert.rejects(stat(block), { code: "ENOENT" });
+  assert.equal(await f.git(["rev-parse", "refs/heads/dev"]), dev.headCommit);
+  f.taskGit.readManualDelivery = () => assert.fail("Done rechecked installation");
+  const terminal = doneArgs("done-after-no-op-readback");
+  const done = await f.call("hub_task_status_update", terminal);
+  assert.equal(done.workflowStatus, "done");
+  assert.deepEqual(await f.call("hub_task_status_update", terminal), JSON.parse(JSON.stringify(done)));
+});
+
+test("manual Done refuses a dev ref move without the original sync readback", async t => {
+  const f = await publicFixture(t);
+  const dev = await f.taskGit.prepareDev(f.repo);
+  await writeFile(path.join(f.repo, "next-release.txt"), "published change\n");
+  const revision = await f.commit();
+  await f.git(["update-ref", "refs/remotes/origin/main", revision]);
+  const delivery = await f.install(revision);
+  const sync = { projectRoot: f.repo, publishedRevision: revision, manualSync: {
+    operationId: "interrupted-with-ref-move", workspaceId: f.task.workspaceId, expectedDevCommit: dev.headCommit, delivery,
+  } };
+  const { journalFile, block } = await interruptSyncBeforeGuard(f, sync);
+  const originalJournal = await readFile(journalFile);
+  const { delivery: target } = JSON.parse(originalJournal);
+  assert.notEqual(target.commit, dev.headCommit);
+  const mustRefuse = async requestId => {
+    await assert.rejects(f.call("hub_task_status_update", {
+      request_id: requestId, task_id: f.task.id, status: "done", manual_delivery: delivery,
+      expected_task_revision: f.task.revision, expected_workflow_status: f.task.workflowStatus,
+    }), /Confirmed manual delivery proof is unavailable/u);
+    assert.equal(f.raw.lifecycleOutcome(requestId), null);
+    assert.equal(f.board.task(f.task.id).revision, f.task.revision);
+  };
+  await mustRefuse("done-before-external-ref-move");
+
+  // Another Git operation moved the exact ref without updating the dev checkout.
+  await f.git(["fetch", "--no-tags", "--no-write-fetch-head", path.join(path.dirname(journalFile), "repository"), target.commit]);
+  await f.git(["update-ref", "refs/heads/dev", target.commit, dev.headCommit]);
+  const devGit = args => runTaskGitCommand(args, { cwd: dev.projectRoot });
+  assert.equal(await devGit(["rev-parse", "HEAD"]), target.commit);
+  assert.notEqual(await devGit(["write-tree"]), target.tree);
+  await assert.rejects(stat(block), { code: "ENOENT" });
+  f.taskGit.readManualDelivery = () => assert.fail("Done rechecked installation");
+  await mustRefuse("done-after-external-ref-move");
+  assert.deepEqual(await readFile(journalFile), originalJournal);
+});
+
+test("confirmed standalone delivery moves published Await to Done offline under the original ID", async t => {
+  const f = await publicFixture(t);
+  const published = await standalonePublication(f, f.taskGit.dataDir);
+  const enterAwait = (task, managed) => {
+    const operationId = "await-" + task.id;
+    f.raw.beginLifecycleTransition(task.id, {
+      operationId, targetWorkflowStatus: "awaiting_implementation", expectedRevision: task.revision,
+    });
+    return f.raw.commitWorkflowTransition({ operationId, gitReferences: [{
+      projectRoot: f.repo, branch: managed.branch, resultCommit: f.base,
+    }] });
+  };
+  const first = enterAwait(f.task, f.managed);
+  const other = f.raw.create({ text: "Another delivered Task", workspaceId: f.task.workspaceId, bucket: "workspace" });
+  const second = enterAwait(other, await f.taskGit.prepare({ taskId: other.id, projectRoot: f.repo }));
+  const args = (task, key, input = published.delivery) => ({
+    task_id: task.id, request_id: key, status: "done", manual_delivery: input,
+    expected_task_revision: task.revision, expected_workflow_status: "awaiting_implementation",
+  });
+  await assert.rejects(f.call("hub_task_status_update", args(first, "before-confirmed-sync")),
+    /Confirmed manual delivery proof is unavailable/u);
+  let installationReads = 0;
+  f.ports.verifyInstalled = async () => { installationReads++; return true; };
+  const confirmed = await f.confirmDelivery(published.delivery);
+  assert.equal(installationReads, 1);
+
+  // The supplied proof is already historical. Both the installed files and the
+  // publication transport are deliberately unavailable to the Done operations.
+  await rename(published.remote, published.remote + "-offline");
+  await rename(f.runtimeRoot + "/current.json", f.runtimeRoot + "/current-offline.json");
+  f.taskGit.readManualDelivery = () => assert.fail("Done cannot reverify the installed runtime");
+  await assert.rejects(f.call("hub_task_status_update", args(first, "wrong-confirmation", {
+    ...published.delivery, manifestSha256: "0".repeat(64),
+  })), /Confirmed manual delivery proof is unavailable/u);
+  const journal = path.join(path.dirname(confirmed.nativeRoot), "merge.json");
+  const journalBytes = await readFile(journal);
+  const blockDir = path.join(f.taskGit.dataDir, "integration-blocks");
+  const block = path.join(blockDir, taskRepositoryKey(f.repo) + ".json");
+  await mkdir(blockDir, { recursive: true });
+  await writeFile(block, JSON.stringify({ publishedDevSync: sha(JSON.stringify(JSON.parse(journalBytes).identity)) }));
+  await assert.rejects(f.call("hub_task_status_update", args(first, "sync-not-settled")),
+    /Confirmed manual delivery proof is unavailable/u);
+  await unlink(block);
+
+  const started = performance.now();
+  const operation = args(first, "confirmed-done");
+  const result = await f.call("hub_task_status_update", operation);
+  const repeated = await f.call("hub_task_status_update", operation);
+  const next = await f.call("hub_task_status_update", args(second, "confirmed-done-other-task"));
+  assert.deepEqual(repeated, JSON.parse(JSON.stringify(result)));
+  assert.equal(f.board.task(first.id).revision, first.revision + 1);
+  assert.notEqual(f.board.task(first.id).status, "done");
+  assert.equal(f.board.task(first.id).workflowStatus, "done");
+  assert.equal(f.board.task(second.id).workflowStatus, "done");
+  assert.equal(result.releaseCandidate.status, "invalidated");
+  assert.equal(next.releaseCandidate.status, "invalidated");
+  const saved = f.raw.lifecycleOutcome(operation.request_id).result.evidence.manualDelivery.manualDelivery[0].delivery;
+  assert.equal(saved.revision, published.revision);
+  assert.equal(saved.manifestSha256, published.delivery.manifestSha256);
+  assert.deepEqual(saved.resultCommits, [f.base]);
+  assert.equal(saved.releaseSync.journalSha256, sha(journalBytes));
+  const receipt = f.catalog.mcpOperation(operation.request_id);
+  assert.equal(receipt.status, "succeeded");
+  const readback = await f.call("hub_task_operation_get", { task_id: first.id,
+    operation_request_id: receipt.requestId, expected_arguments_hash: receipt.argumentsHash });
+  assert.equal(readback.taskOperation.status, "succeeded");
+  assert.deepEqual(readback.result, repeated);
+  assert.deepEqual(await readFile(journal), journalBytes);
+  assert.equal(installationReads, 1);
+  const timings = f.timings.filter(timing => ["confirmed-done", "confirmed-done-other-task"].includes(timing.operationId));
+  assert.ok(timings.some(timing => timing.stage === "manual-delivery-proof" && timing.phase === "end"));
+  assert.equal(timings.filter(timing => timing.command === "ls-remote").length, 0);
+  console.log(JSON.stringify({ proof: "confirmed-await-done", elapsedMs: performance.now() - started,
+    proofMs: timings.filter(timing => timing.stage === "manual-delivery-proof" && timing.phase === "end")
+      .map(timing => timing.durationMs), tasks: 2, extraInstallationReads: 0, remoteReads: 0 }));
+});
 
 test("manual completion proves the owned published standalone without changing protected primary or retained Task source", async t => {
   const f = await publicFixture(t), published = await standalonePublication(f, f.taskGit.dataDir);
@@ -1320,6 +1515,7 @@ test("batch Complete uses the existing delivery proof for Done before archive", 
   assert.notEqual(bad.results[0].outcome, "archived");
   assert.equal(f.board.task(f.task.id).workflowStatus, f.task.workflowStatus);
   assert.equal(f.board.task(f.task.id).status, f.task.status);
+  await f.confirmDelivery();
   const good = await f.call("hub_task_complete_batch", { request_id: "batch-verified-delivery", task_ids: [f.task.id],
     manual_delivery: f.input });
   assert.equal(good.results[0].outcome, "archived");
@@ -1368,6 +1564,7 @@ test("batch Close retains verified Done when removal fails", async t => {
     return remove(task, options);
   };
 
+  await f.confirmDelivery();
   const original = { request_id: "batch-partial-delivery", task_ids: [f.task.id, next.id], manual_delivery: f.input };
   const response = await f.call("hub_task_complete_batch", original);
   const [partial, archived] = response.results;

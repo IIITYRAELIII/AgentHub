@@ -5,8 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { promisify } from "node:util";
 import * as owner from "../../../src/infrastructure/persistence/runtime-maintenance-backup.mjs";
+import { withBackupProgressProbe } from "../../../src/interfaces/web/maintenance-startup-probe.mjs";
 import { githubGitConfig } from "../../../src/infrastructure/filesystem/github-git-profile.mjs";
 
 async function fixture(t) {
@@ -59,10 +62,19 @@ test("declared backup preserves real Git WIP and dependency junctions in place w
   await symlink(dependencies, path.join(custody, "repository", "node_modules"), process.platform === "win32" ? "junction" : "dir");
   const db = new DatabaseSync(path.join(f.data, "journal.sqlite"));
   try {
-  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE receipt(id TEXT, outcome TEXT); INSERT INTO receipt VALUES('original','unknown')");
+  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE receipt(id TEXT, outcome TEXT); INSERT INTO receipt VALUES('original','unknown'); "
+      + "CREATE TABLE backup_payload(bytes BLOB); INSERT INTO backup_payload VALUES(zeroblob(524288))");
   let proofs = 0;
+  const observed = [];
   const result = await owner.backupStoppedRuntime({ runtimeRoot: f.root, destination: f.destination,
-    assertStopped: async () => { proofs++; } });
+    assertStopped: async () => { proofs++; }, onProgress: progress => observed.push(progress) });
+  assert.ok(observed.some(sample => sample.state === "copying" && sample.totalPages > 0
+    && Number.isSafeInteger(sample.remainingPages)));
+  const terminal = observed.at(-1);
+  assert.equal(terminal.state, "completed");
+  assert.equal(terminal.filesCompleted, result.files.length);
+  assert.equal(terminal.filesTotal, result.files.length);
+  assert.ok(terminal.completedAtMs >= terminal.startedAtMs);
   assert.ok(proofs >= 2);
   assert.equal(result.scope, "runtime-durable-state-v1");
   assert.ok(result.retained.some(e => e.path === path.join("data", "task-worktrees")));
@@ -192,4 +204,56 @@ for (const scalar of ["intent.json", "snapshot.json"]) test(`custody mandatory $
   assert.equal(stopped, 1);
   assert.ok(!(await readdir(f.base)).includes("backup"));
   assert.ok((await lstat(path.join(custody, scalar))).isDirectory());
+});
+
+test("the stopped backup owner serves verified copy progress on the existing health address only", async t => {
+  const f = await fixture(t);
+  const reservation = createServer();
+  reservation.listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const { port } = reservation.address();
+  await new Promise(resolve => reservation.close(resolve));
+  await writeFile(path.join(f.root, "config.json"), JSON.stringify({
+    components: { telegram: false, androidApp: true, miniApp: false },
+    miniApp: { host: "127.0.0.1", port },
+    projectRoot: f.root, projects: [{ name: "fixture", path: f.root }],
+  }));
+  const db = new DatabaseSync(path.join(f.data, "journal.sqlite"));
+  db.exec("CREATE TABLE copy_test (name); INSERT INTO copy_test VALUES ('private-fixture')");
+  db.close();
+
+  const operationId = "fixture-backup";
+  const createdAt = new Date().toISOString();
+  const timings = [];
+  const url = `http://127.0.0.1:${port}`;
+  await withBackupProgressProbe({ runtimeRoot: f.root, operationId, createdAt, onTiming: item => timings.push(item) },
+    async onProgress => {
+      const waiting = await (await fetch(url + "/health?clientTraceId=sample")).json();
+      assert.equal(waiting.ready, false);
+      assert.equal(waiting.diagnostics.restart.operationId, operationId);
+      assert.equal(waiting.diagnostics.restart.startedAtMs, Date.parse(createdAt));
+      assert.equal(waiting.diagnostics.restart.backup.state, "preparing");
+      assert.equal((await fetch(url + "/api/control", { method: "POST" })).status, 503);
+      const copied = await owner.backupStoppedRuntime({ runtimeRoot: f.root,
+        destination: f.destination, assertStopped: async () => {}, onProgress });
+      const confirmed = await (await fetch(url + "/health")).json();
+      assert.equal(confirmed.ready, false);
+      assert.deepEqual(confirmed.diagnostics.restart.backup.filesCompleted, copied.files.length);
+      assert.equal(confirmed.diagnostics.restart.backup.state, "completed");
+      assert.doesNotMatch(JSON.stringify(confirmed), /journal\.sqlite|private-fixture/);
+    });
+  assert.deepEqual(timings.map(({ stage }) => stage),
+    ["backup-probe-bound", "backup-probe-first-health", "backup-copy-start", "backup-copy-end"]);
+  assert.equal(timings[0].listeners, 1);
+  assert.ok(timings[3].atMs >= timings[2].atMs);
+  await assert.rejects(fetch(url + "/health"));
+
+  const failure = new Error("owned backup refusal");
+  await assert.rejects(withBackupProgressProbe({ runtimeRoot: f.root, operationId, createdAt }, async () => {
+    const response = await fetch(url + "/health");
+    assert.equal(response.status, 200);
+    await response.json();
+    throw failure;
+  }), error => error === failure);
+  await assert.rejects(fetch(url + "/health"));
 });

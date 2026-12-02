@@ -1,0 +1,202 @@
+import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
+import { isInterstreamOnlyTurn, sameInterstreamOrigin, trustedAuditedInterstreamBodyDetails, trustedInterstreamMessageDetails } from "../../domain/interstream-message.mjs";
+
+// WITHOUT ROWID primary keys here contain the message and terminal payload.
+// Snapshot queries only need pending membership and the current revision.
+export function configureTerminalReadIndexes(database) {
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS terminal_current_revision
+      ON provider_turn_terminals(provider,thread_id,turn_id,terminal_revision);
+    CREATE INDEX IF NOT EXISTS terminal_pending_read_keys_by_turn
+      ON provider_turn_terminal_outbox(provider,thread_id,turn_id,terminal_revision,state)
+      WHERE state IN ('pending','projecting');
+  `);
+  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='stale_ready_answer'").get()) return;
+  database.exec("SAVEPOINT stale_ready_schema");
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS stale_ready_answer (
+        provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+        PRIMARY KEY(provider,thread_id,turn_id)
+      ) WITHOUT ROWID;
+      INSERT OR IGNORE INTO stale_ready_answer
+        SELECT i.provider,i.thread_id,i.turn_id FROM ready_answer_index i
+        CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+        WHERE t.provider=i.provider AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id
+          AND t.terminal_revision>i.revision;
+      CREATE TRIGGER IF NOT EXISTS stale_ready_terminal_update AFTER UPDATE OF terminal_revision ON provider_turn_terminals
+        WHEN NEW.terminal_revision>OLD.terminal_revision AND EXISTS (SELECT 1 FROM ready_answer_index
+          WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id AND revision<NEW.terminal_revision)
+        BEGIN
+          INSERT OR IGNORE INTO stale_ready_answer VALUES (NEW.provider,NEW.thread_id,NEW.turn_id);
+          UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1;
+        END;
+      CREATE TRIGGER IF NOT EXISTS stale_ready_index_delete AFTER DELETE ON ready_answer_index BEGIN
+        DELETE FROM stale_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
+      END;
+    `);
+    for (const [name, event] of [["insert", "INSERT"], ["update", "UPDATE OF revision"]]) {
+      database.exec(`CREATE TRIGGER IF NOT EXISTS stale_ready_index_${name} AFTER ${event} ON ready_answer_index BEGIN
+        DELETE FROM stale_ready_answer WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id;
+        INSERT INTO stale_ready_answer SELECT NEW.provider,NEW.thread_id,NEW.turn_id
+          FROM provider_turn_terminals INDEXED BY terminal_current_revision WHERE provider=NEW.provider
+            AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id AND terminal_revision>NEW.revision;
+      END;`);
+    }
+    database.exec("RELEASE stale_ready_schema");
+  } catch (error) {
+    database.exec("ROLLBACK TO stale_ready_schema; RELEASE stale_ready_schema");
+    throw error;
+  }
+}
+
+// Scalar projection of a committed terminal. Written in the terminal transaction.
+export function configureReadyAnswers(database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS ready_answer_index (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      revision INTEGER NOT NULL, completed_ms INTEGER NOT NULL, interstream INTEGER NOT NULL,
+      PRIMARY KEY (provider, thread_id, turn_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS pending_ready_answer (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      completed_ms INTEGER, interstream INTEGER, prefix TEXT,
+      PRIMARY KEY (provider, thread_id, turn_id, revision)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ready_answer_revision (
+      singleton INTEGER PRIMARY KEY CHECK (singleton=1), revision INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO ready_answer_revision VALUES (1,0);
+    CREATE INDEX IF NOT EXISTS ready_answer_order
+      ON ready_answer_index(provider, thread_id, completed_ms, turn_id);
+  `);
+  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_pending_origin'").get()) return;
+  // Keep the original ready index writable by releases that insert all six columns.
+  database.exec("SAVEPOINT ready_title_schema");
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS ready_answer_title (
+        provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+        revision INTEGER NOT NULL, prefix TEXT,
+        PRIMARY KEY (provider, thread_id, turn_id)
+      ) WITHOUT ROWID;
+      DROP INDEX IF EXISTS ready_answer_title_pending;
+      CREATE INDEX IF NOT EXISTS ready_answer_title_pending_origin
+        ON ready_answer_title(provider,thread_id,turn_id) WHERE prefix IS NULL;
+      UPDATE ready_answer_title SET prefix=NULL WHERE EXISTS (
+        SELECT 1 FROM ready_answer_index i WHERE i.provider=ready_answer_title.provider
+          AND i.thread_id=ready_answer_title.thread_id AND i.turn_id=ready_answer_title.turn_id AND i.interstream=0
+      );
+      INSERT OR IGNORE INTO ready_answer_title(provider,thread_id,turn_id,revision)
+        SELECT provider,thread_id,turn_id,revision FROM ready_answer_index WHERE interstream=0;
+      CREATE TRIGGER IF NOT EXISTS ready_answer_title_delete AFTER DELETE ON ready_answer_index BEGIN
+        DELETE FROM ready_answer_title WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
+      END;
+    `);
+    for (const event of ["INSERT", "UPDATE"]) {
+      database.exec(`CREATE TRIGGER IF NOT EXISTS ready_answer_title_${event} AFTER ${event} ON ready_answer_index BEGIN
+        INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,prefix)
+          VALUES (NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision,CASE WHEN NEW.interstream=0 THEN
+            COALESCE((SELECT substr(json_extract(last_message_json,'$.text'),1,512) FROM provider_turn_terminals
+              WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id
+                AND terminal_revision=NEW.revision),'') ELSE '' END)
+          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix;
+      END;`);
+    }
+    database.exec("RELEASE ready_title_schema");
+  } catch (error) {
+    database.exec("ROLLBACK TO ready_title_schema; RELEASE ready_title_schema");
+    throw error;
+  }
+}
+
+export function readyAnswerIsInterstream(key, payload, lookupOrigin) {
+  const history = payload.history ?? {};
+  const completion = payload.completion ?? {};
+  const run = {
+    prompt: history.promptPreview || completion.prompt,
+    clientUserMessageId: history.clientUserMessageId ?? completion.clientUserMessageId,
+    messageOrigin: history.messageOrigin ?? completion.messageOrigin,
+    userMessages: [...(completion.userMessages ?? []), ...(history.userMessages ?? [])],
+  };
+  if (isInterstreamOnlyTurn(run)) return true;
+
+  // A restored Codex turn can retain the accepted command only in providerStart
+  // and the canonical history item. Require both bindings and the audited send.
+  const start = history.providerStart;
+  const id = start?.clientUserMessageId;
+  if (!lookupOrigin || key.provider !== "codex" || start?.turnId !== key.turnId
+    || typeof id !== "string" || !id.startsWith("mcp:")) return false;
+  const root = history.userMessages?.find(message => message.role === "user");
+  if (root?.itemId !== id || [history.clientUserMessageId, completion.clientUserMessageId,
+    root.clientUserMessageId].some(alias => alias && alias !== id)) return false;
+  const evidence = lookupOrigin(id);
+  const identity = { origin: evidence, clientUserMessageId: id, audited: true };
+  const verified = trustedInterstreamMessageDetails(run.prompt, identity);
+  if (!verified || [history.messageOrigin, completion.messageOrigin, root.origin, root.messageOrigin]
+    .some(origin => origin && !sameInterstreamOrigin(origin, verified.origin))) return false;
+  const body = trustedInterstreamMessageDetails(root.text, identity) ?? trustedAuditedInterstreamBodyDetails(root.text, identity);
+  if (!body) return false;
+  return isInterstreamOnlyTurn({ ...run, messageOrigin: verified.origin, clientUserMessageId: id,
+    userMessages: run.userMessages.map(message => message === root
+      ? { ...root, origin: verified.origin, clientUserMessageId: id } : message) });
+}
+
+export function readyAnswerFields(database, key, lastMessage, payload, lookupOrigin) {
+  const history = payload.history ?? {};
+  const completion = payload.completion ?? {};
+  const time = lastMessage?.updatedAt || (lastMessage?.text && completion.completedAt == null && key.terminalRevision > 1
+    ? selectPrecedingProjectionCompletedAt(database, key, key.terminalRevision, completion.startedAt) : null);
+  const completed = Date.parse(time);
+  if (!lastMessage?.text || !Number.isFinite(completed)
+    || (history.operationKind ?? completion.operationKind ?? "user-turn") !== "user-turn"
+    || completion.aggregateOnly || completion.serviceUsageKind) {
+    return null;
+  }
+  const interstream = readyAnswerIsInterstream(key, payload, lookupOrigin)
+    || retainedInterstreamOrigin(database, key, payload, lookupOrigin);
+  return { completed_ms: completed, interstream: Number(interstream) };
+}
+
+// A sparse correction can drop the accepted inputs of a previously classified turn.
+// Keep that classification only with the same prompt and its original verified inputs.
+function retainedInterstreamOrigin(database, key, payload, lookupOrigin) {
+  const prompt = payload.history?.promptPreview || payload.completion?.prompt;
+  const hasInput = value => [value.history, value.completion].some(part => part?.providerStart?.clientUserMessageId
+    || part?.clientUserMessageId || part?.messageOrigin || part?.userMessages?.length);
+  if (!lookupOrigin || key.provider !== "codex" || key.terminalRevision <= 1 || !prompt || hasInput(payload)) return false;
+  const address = [key.provider, key.threadId, key.turnId];
+  if (!database.prepare(`SELECT 1 FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?
+    AND interstream=1 AND revision<=?`).get(...address, key.terminalRevision)) return false;
+  const earlier = database.prepare(`SELECT terminal_revision,payload_json FROM provider_turn_terminal_outbox
+    WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision<? ORDER BY terminal_revision DESC`);
+  let expected = key.terminalRevision - 1;
+  for (const row of earlier.iterate(...address, key.terminalRevision)) {
+    const previous = JSON.parse(row.payload_json);
+    if (row.terminal_revision !== expected || (previous.history?.promptPreview || previous.completion?.prompt) !== prompt) break;
+    if (hasInput(previous)) return readyAnswerIsInterstream(key, previous, lookupOrigin);
+    expected -= 1;
+  }
+  return false;
+}
+
+export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false, lookupOrigin } = {}) {
+  const fields = readyAnswerFields(database, key, lastMessage, payload, lookupOrigin);
+  const args = [key.provider, key.threadId, key.turnId];
+  const result = fields
+    ? database.prepare(`INSERT INTO ready_answer_index VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, thread_id, turn_id) DO UPDATE SET revision=excluded.revision,
+          completed_ms=excluded.completed_ms, interstream=excluded.interstream
+        WHERE revision != excluded.revision OR completed_ms != excluded.completed_ms
+          OR interstream != excluded.interstream`).run(...args, key.terminalRevision, fields.completed_ms, fields.interstream)
+    : database.prepare("DELETE FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?").run(...args);
+  if (newRevision && !fields) {
+    database.prepare(`INSERT OR REPLACE INTO pending_ready_answer
+      (provider,thread_id,turn_id,revision,completed_ms,interstream,prefix)
+      VALUES (?,?,?,?,NULL,NULL,NULL)`).run(...args, key.terminalRevision);
+  }
+  // A correction can also withdraw a pre-index answer still held by the saved projection.
+  if (result.changes || (newRevision && key.terminalRevision > 1 && !fields)) {
+    database.prepare("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1").run();
+  }
+}

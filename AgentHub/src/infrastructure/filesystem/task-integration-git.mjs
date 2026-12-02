@@ -1,3 +1,7 @@
+import { TaskGenerationTransportRetention } from "./task-generation-transport-retention.mjs";
+import { planLegacyReleaseCopiesForClose, ReleaseSelectedRepositoryRetention, retireLegacyReleaseCopyForClose } from "./release-selected-repository-retention.mjs";
+import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
+import { withRuntimeInstallationLease } from "./runtime-installation-custody.mjs";
 import { spawn } from "node:child_process";
 import { preparationIsolationLayout, assertPlainIsolationPath, withPreparationGitIsolation, preparationGitInvocation, preparationGitIsolationActive, guardedPreparationGit, preparationObjectStore, assertPreparationProcessOwned } from "./preparation-git-isolation.mjs";
 import { createHash, randomUUID } from "node:crypto";
@@ -9,27 +13,30 @@ import { TaskPreparationRejectedError } from "../../domain/task-preparation-erro
 import { assertPreparationCheckpoint } from "./release-preparation-guard.mjs";
 import { createSelectedGitBundle } from "./selected-git-bundle.mjs";
 import { runOwnedGit, TaskGitWorkspaceService } from "./task-git-workspace.mjs";
-import { readOwnGitPublicationOrigin } from "../persistence/task-publication-history.mjs";
+import { hasOwnGitPublicationReceipt, readOwnGitPublicationOrigin } from "../persistence/task-publication-history.mjs";
 import { assertInstalledLocalSourceBaseline, installedNativeHistoryBaseline, publishedMetadataContext, assertInstalledAgreedMainOrigin, assertOwnGitPublicationOrigin, assertHistoricalChangelog } from "./local-source-baseline.mjs";
 import { readNativeUpstreamAdoptions, assertNativeUpstreamOrigin } from "./native-upstream-adoption.mjs";
 import { inspectPublishedNotesArchive, archivePublishedNotesCheckout } from "./native-await-published-notes-recovery.mjs";
 import { defaultRuntimeRoot } from "./runtime-layout.mjs";
 import process from "node:process";
-import { assertContourExternalEffects, assertContourGitAvailable } from "../../ports/contour-external-effects.mjs";
 
-import { taskRepositoryKey, taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
+import { normalizedTaskId, taskRepositoryKey, taskGitIdentityHash } from "../../domain/task-git-reference.mjs";
 import { assertReleaseBaseProvenance, localSourceSelectionHash, NATIVE_MAIN_PROVENANCE, LOCAL_SOURCE_BASELINE_PROVENANCE, normalizedReleaseBaseProvenance } from "../../domain/release-base-provenance.mjs";
 import { normalizedTaskSquashTransfer } from "../../domain/task-squash-transfer.mjs";
-import { selectedCompositionFields } from "../../domain/task-selected-composition.mjs";
+import { selectedCompositionFields, selectedCompositionIdentity } from "../../domain/task-selected-composition.mjs";
 import { canonicalPath } from "./config.mjs";
 import { withInterprocessLocks, interprocessLockAdmissionTimeoutPath } from "../process/interprocess-lock.mjs";
-import { measureTaskOperation, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
+import { measureTaskOperation, recordTaskOperationTiming, taskOperationGitCommandClass } from "../process/task-operation-timing.mjs";
 import { publicationStateFile, publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
-import { assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergedResults, mergeSelectedResults, NATIVE_RELEASE_POLICY } from "./native-release-merge.mjs";
+import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
+  assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY, existingNativeMergeCapture } from "./native-release-merge.mjs";
+import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, migrationDigest,
+  PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
+  releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
 
 const RELEASE_MARKER = "agent-hub-release-clone.json";
 const RELEASE_BRANCH = "PreRelease";
-// Both layers report an unknown Await outcome: this module owns the candidate
+// Both layers report an unknown Accept outcome: this module owns the candidate
 // restore, the lifecycle owns the Task CAS readback.
 const AWAIT_UNKNOWN_OUTCOME_CODES = new Set([
   "AWAIT_PREPARATION_UNKNOWN",
@@ -38,7 +45,7 @@ const AWAIT_UNKNOWN_OUTCOME_CODES = new Set([
 
 
 function runGit(args, options = {}) {
-  return measureTaskOperation("release:git-command", () => runGitUnmeasured(args, options), { detail: true });
+  return measureTaskOperation("release:git-command", () => runGitUnmeasured(args, options), { detail: true, command: taskOperationGitCommandClass(args) });
 }
 
 function runGitUnmeasured(args, { cwd, timeoutMs = null, rawOutput = false, acceptableExitCodes = [], input = null, stdoutFd = null } = {}) {
@@ -96,19 +103,24 @@ function samePath(left, right) {
 }
 
 async function dirtyState(root) {
-  const [status, indexEntries] = await Promise.all([
+  const [status, listed] = await Promise.all([
     runGit(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
       "--ignore-submodules=none", "--no-renames"], { cwd: root }),
-    runGit(["ls-files", "--stage", "-z"], { cwd: root }),
+    runGit(["--no-optional-locks", "ls-files", "--stage", "--others", "--exclude-standard", "-t", "-z"],
+      { cwd: root, rawOutput: true }),
   ]);
-  // Preserve the existing path/fingerprint format for dirty or unmerged
-  // primary checkouts. Nothing has to be enumerated again on a clean checkout.
-  const changed = status ? await Promise.all([
+  // Retain Git's tagged index/untracked streams and exact fingerprint format.
+  const others = [], entries = [];
+  for (const record of listed.toString("utf8").split("\0").filter(Boolean)) {
+    (record.startsWith("? ") ? others : entries).push(record.slice(2) + "\0");
+  }
+  const untracked = others.join("").trim(), indexEntries = entries.join("").trim();
+  const changes = status || untracked ? await Promise.all([
     runGit(["diff", "--name-only", "-z", "--"], { cwd: root }),
     runGit(["diff", "--cached", "--name-only", "-z", "--"], { cwd: root }),
-    runGit(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: root }),
   ]) : [];
-  const paths = [...new Set(changed.flatMap(value => value.split("\0").filter(Boolean)))].sort();
+  const paths = [...new Set([...changes, untracked]
+    .flatMap(value => value.split("\0").filter(Boolean)))].sort();
   const files = [];
   for (const relativePath of paths) {
     const bytes = await readFile(path.join(root, relativePath)).catch((error) => {
@@ -245,6 +257,85 @@ function stableManifest(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
+async function assertRetainedReleaseResults(git, tasks, head, tree, prior = null) {
+  let changed;
+  const retainedContent = prior && (async (task, missing) => {
+    if (!prior.tasks.some(entry => entry.taskId === task.taskId && entry.resultCommit === task.resultCommit)) return missing;
+    changed ??= (async () => {
+      await git(["merge-base", "--is-ancestor", prior.head, head]);
+      await prior.verify();
+      const output = await git(["diff", "--name-only", "--no-renames", "-z", prior.head, head], { rawOutput: true });
+      return new Set(String(output).split("\0").filter(Boolean));
+    })();
+    const changedPaths = await changed;
+    return missing.filter(file => changedPaths.has(file));
+  });
+  await prior?.verify();
+  await assertNativeMergedResults({ git, baseCommit: head, tasks, head, tree,
+    merges: tasks.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true })),
+    identity: { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks,
+      ...(prior ? { retainedContentBase: prior.baseCommit } : {}) }, retainedContent });
+}
+
+async function changedReleasePaths(git, before, after) {
+  const output = await git(["diff", "--name-only", "--no-renames", "-z", before, after], { rawOutput: true });
+  return String(output).split("\0").filter(Boolean);
+}
+
+function releaseContentWitness(git, head, manifest, readEvidence) {
+  if (!/^[a-f0-9]{40}$/u.test(head ?? "")) throw new Error("Prepared PreRelease proof has no exact head");
+  const tasks = normalizedFrozenTasks(manifest.tasks);
+  let verified;
+  return { head, tasks, baseCommit: manifest.baseCommit, verify: () => verified ??= (async () => {
+    const tree = await git(["rev-parse", `${head}^{tree}`]);
+    await assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence });
+  })() };
+}
+
+async function readSharedReleaseEvidence(root, hash) {
+  if (!/^[a-f0-9]{64}$/u.test(hash ?? "")) throw new Error("Shared PreRelease evidence digest is invalid");
+  const bytes = await awaitEvidenceBytes(path.join(root, `${hash}.json`));
+  if (sha256(bytes) !== hash) throw new Error("Shared PreRelease proof changed");
+  return JSON.parse(bytes);
+}
+
+async function assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence }) {
+  if (manifest.worktreeMigration) {
+    const pin = manifest.worktreeMigration;
+    if (pin.head !== head || pin.tree !== tree || await git(["rev-parse", pin.retainedRef]) !== head) {
+      throw new Error("Migrated PreRelease pin changed");
+    }
+    const { worktreeMigration, ...prepared } = manifest;
+    const prior = releaseContentWitness(git, pin.preparedHead, prepared, readEvidence);
+    return assertRetainedReleaseResults(git, tasks, head, tree, prior);
+  }
+  const append = manifest.commonGitAppend ?? manifest.awaitAppend;
+  if (manifest.awaitAppend && !manifest.commonGitAppend) {
+    await assertNativeMergedResults({ git, baseCommit: manifest.awaitAppend.before,
+      tasks: tasks.filter(task => task.taskId === manifest.awaitAppend.taskId),
+      merges: manifest.merges, head, tree, identity: { policy: NATIVE_RELEASE_POLICY } });
+    return assertAwaitRetainedContent({ git, tasks, awaitAppend: manifest.awaitAppend, head, tree });
+  }
+  if (!append) {
+    return assertNativeMergedResults({ git, baseCommit: manifest.baseCommit, tasks,
+      merges: manifest.merges, head, tree, identity: { policy: NATIVE_RELEASE_POLICY,
+        baseCommit: manifest.baseCommit, tasks } });
+  }
+  const selected = tasks.filter(task => task.taskId === append.taskId);
+  if (selected.length !== 1 || !/^[a-f0-9]{40}$/u.test(append.before ?? "")) {
+    throw new Error("Shared PreRelease append proof changed");
+  }
+  if (append.contentReplayBase && append.contentReplayBase !== manifest.baseCommit) {
+    throw new Error("Shared PreRelease content base changed");
+  }
+  await assertNativeMergedResults({ git, baseCommit: append.before, tasks: selected,
+    merges: manifest.merges, head, tree, identity: { policy: NATIVE_RELEASE_POLICY, commonGitAppend: append } });
+  const prior = append.previousManifestHash
+    ? releaseContentWitness(git, append.previousHead, await readEvidence(append.previousManifestHash), readEvidence)
+    : null;
+  return assertRetainedReleaseResults(git, tasks.filter(task => task.taskId !== append.taskId), head, tree, prior);
+}
+
 function stableValue(value) {
   if (Array.isArray(value)) return value.map(stableValue);
   if (!value || typeof value !== "object") return value;
@@ -276,6 +367,10 @@ const normalizedBaseProvenance = normalizedReleaseBaseProvenance;
 // receipt cannot retroactively repair a candidate that lacks it.
 async function durablePublishedRevision(environment, primaryRoot) {
   const state = await readPublicationState(publicationStateFile(environment));
+  return publicationRevisionForRepository(state, primaryRoot);
+}
+
+function publicationRevisionForRepository(state, primaryRoot) {
   const entry = publicationStateRepositories(state ?? {}).find((item) => samePath(item.root, primaryRoot));
   return entry?.revision ?? null;
 }
@@ -333,7 +428,7 @@ async function disclosedCommit(root, commit, { localMain, originMain }) {
 }
 
 function interruptedAwaitRefusal(reason) {
-  return Object.assign(new Error(`Interrupted native Await: ${reason}`), { code: "AWAIT_PREPARATION_UNKNOWN" });
+  return Object.assign(new Error(`Interrupted native Accept: ${reason}`), { code: "AWAIT_PREPARATION_UNKNOWN" });
 }
 
 async function awaitEvidenceBytes(file, { optional = false } = {}) {
@@ -351,7 +446,7 @@ async function awaitEvidenceBytes(file, { optional = false } = {}) {
 function awaitPromotionFailure(phase, error, readbackError) {
   const describe = value => String(value?.message ?? value).slice(0, 1600);
   return Object.assign(new Error(
-    `Native Await ${phase}: ${describe(error)}; rollback/readback: ${describe(readbackError)}`,
+    `Native Accept ${phase}: ${describe(error)}; rollback/readback: ${describe(readbackError)}`,
     { cause: error }), { code: "AWAIT_PREPARATION_UNKNOWN", phase, readbackError });
 }
 
@@ -408,6 +503,20 @@ function normalizedFrozenTasks(tasks = []) {
     - (right.integrations[0]?.order ?? Number.MAX_SAFE_INTEGER)
     || left.taskId.localeCompare(right.taskId)
   ));
+}
+
+function migrationSelection(tasks) {
+  if (!Array.isArray(tasks)) throw new Error("PreRelease migration requires the exact current Await set");
+  return normalizedFrozenTasks(tasks).map(task => ({
+    taskId: task.taskId, taskRevision: task.taskRevision, resultCommit: task.resultCommit,
+    resultReleaseRevision: task.resultReleaseRevision ?? null,
+    selectedComposition: selectedCompositionIdentity(task),
+    squashTransfer: task.squashTransfer?.transferHash ?? null,
+  })).sort((a, b) => a.taskId.localeCompare(b.taskId));
+}
+
+function sameFrozenSelection(left, right) {
+  return stableManifest(migrationSelection(left)) === stableManifest(migrationSelection(right));
 }
 
 function primaryInvariantFailure(snapshot, phase) {
@@ -482,7 +591,6 @@ async function withPreparationCleanup(root, operation) {
 }
 
 export class TaskIntegrationGitService {
-  #contourExternalEffects;
   #environment;
   #validationBundle = null;
   #validationReferenceRoot = null;
@@ -496,37 +604,142 @@ export class TaskIntegrationGitService {
   #ownedInputs = [];
 
   constructor({
-    dataDir, contourExternalEffects = null, environment = process.env,
+    dataDir, environment = process.env,
     readPreparationAuthority = () => null,
     readPreparationOriginal = () => null,
   } = {}) {
-    this.#contourExternalEffects = assertContourExternalEffects(contourExternalEffects);
     this.#environment = environment;
     this.#readPreparationAuthority = readPreparationAuthority;
     this.#readPreparationOriginal = readPreparationOriginal;
     this.dataDir = canonicalPath(String(dataDir ?? ""));
     this.#publicationDataDir = this.dataDir;
-    this.#repositoryOwner = new TaskGitWorkspaceService({ dataDir: this.dataDir, contourExternalEffects });
+    this.#repositoryOwner = new TaskGitWorkspaceService({ dataDir: this.dataDir });
     this.releaseRepositoriesRoot = path.join(this.dataDir, "release-repositories");
     this.lastReconciliation = {
       checked: 0, registeredWorkspaceRoots: 0, checkpointCount: 0, repositories: [],
     };
   }
 
-  #assertAvailable(operation) {
-    assertContourGitAvailable(this.#contourExternalEffects, "release-git", operation);
+  storageRetentionOwner({ readGeneration, isStopping } = {}) {
+    return new TaskGenerationTransportRetention({ dataDir: this.dataDir, readGeneration, isStopping,
+      withGenerationLease: (key, action) => withInterprocessLocks([
+        path.join(this.dataDir, "locks", `release-generation-${key}`),
+      ], async generationLease => {
+        const root = path.join(this.dataDir, "release-gens", key);
+        const identity = await readJson(path.join(root, "identity.json"));
+        if (!identity?.repositoryRoot) throw new Error("Generation process owner identity missing");
+        return this.#repositoryOwner.withNativeRepositoryOwner({ sourceRoot: identity.repositoryRoot, repositoryRoot: root },
+          ({ lease, objects }) => withPreparationGitIsolation(this.dataDir, () => action({ ...lease,
+            assertOwned: async () => { await generationLease.assertOwned(); await lease.assertOwned(); } }), lease, objects));
+      }, { timeoutMs: 250 }),
+      gitAt: async (root, args, { lease, ...options } = {}) => {
+        await lease.assertOwned();
+        if (["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
+          "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"].some(name => process.env[name])) {
+          throw new Error("Release retention requires its ordinary local Git object/index context");
+        }
+        const result = await runGit(["--no-lazy-fetch", "--no-replace-objects", "--no-optional-locks",
+          "-c", "core.fsmonitor=false", ...args], { ...options, cwd: root });
+        await lease.assertOwned();
+        return result;
+      } });
+  }
+
+  selectedRepositoryRetentionOwner({ taskBoard, readGeneration, recordTiming, store, isStopping } = {}) {
+    const runtimeRoot = path.dirname(this.dataDir);
+    return new ReleaseSelectedRepositoryRetention({ dataDir: this.dataDir, taskBoard, readGeneration, recordTiming, store, isStopping,
+      readOriginal: id => this.#readPreparationOriginal(id),
+      assertSourceUnpinned: repository => assertNativeCaptureNotSourcePinned(runtimeRoot, repository, { readGeneration }),
+      withOwnedRepository: (candidate, taskIds, action) => this.#repositoryOwner.withTaskLocks(taskIds, taskLease => {
+        const layout = this.#legacyLayout(canonicalPath(candidate.repositoryRoot));
+        if (layout.repositoryKey !== candidate.repositoryKey) throw Error("Selected repository owner key changed");
+        return this.#repositoryOwner.withNativeRepositoryOwner({ sourceRoot: candidate.repositoryRoot,
+          repositoryRoot: layout.releaseRoot }, scope => withInterprocessLocks([
+          path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`),
+        ], releaseLease => withRuntimeInstallationLease(runtimeRoot, installation => {
+            const lease = { ...scope.lease, assertOwned: async () => {
+              await taskLease.assertOwned(); await scope.lease.assertOwned();
+              await releaseLease.assertOwned(); await installation.assertOwned();
+            } };
+            const objects = this.#repositoryOwner.createNativeObjectStore({ sourceRoot: candidate.repositoryRoot, lease, store });
+            return withPreparationGitIsolation(this.dataDir, () => action({ lease, objects,
+              git: (args, options = {}) => scope.gitAt(path.join(this.releaseRepositoriesRoot,
+                candidate.repositoryKey, "native-merges", candidate.captureId, "repository"),
+              ["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args], options),
+            }), lease, objects);
+        }), { timeoutMs: 250 }));
+      }, { timeoutMs: 250 }),
+    });
+  }
+
+
+  async #withCloseReleaseRepository(task, repository, taskLease, action, { standalone = false } = {}) {
+    await taskLease.assertOwned();
+    const primaryRoot = await repositoryRoot(repository);
+    if (!samePath(primaryRoot, repository) || this.#isolationContext || this.#readPreparationAuthority(primaryRoot)) return null;
+    const legacy = this.#legacyLayout(primaryRoot);
+    const active = standalone ? null : await activeReleaseWorktree(this.dataDir, primaryRoot);
+    if (!standalone && (!active || active.receipt.phase !== "succeeded" || active.receipt.plan.workspaceId !== task.workspaceId)) return null;
+    const layout = active ?? legacy;
+    if (standalone && !await stat(path.join(layout.root, "native-merges")).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    })) return null;
+    const timeout = { timeoutMs: 250, localWaitTimeoutMs: 250 };
+    return this.#repositoryOwner.withNativeRepositoryOwner({
+      sourceRoot: primaryRoot, repositoryRoot: legacy.releaseRoot, ...timeout,
+    }, scope => withInterprocessLocks([path.join(this.dataDir, "locks", "release-git-" + legacy.repositoryKey)], async releaseLease => {
+      const assertCurrent = async () => {
+        await taskLease.assertOwned();
+        await scope.lease.assertOwned();
+        await releaseLease.assertOwned();
+        if (active) {
+          const fresh = await activeReleaseWorktree(this.dataDir, primaryRoot);
+          if (fresh?.receipt.phase !== "succeeded" || fresh.receipt.digest !== active.receipt.digest) {
+            throw Error("Shared release migration changed during Close");
+          }
+        }
+      };
+      return withPreparationGitIsolation(this.dataDir, async () => {
+        const gitAt = (cwd, args, options) => runGit(["--no-optional-locks", ...args], { ...options, cwd });
+        await assertCurrent();
+        if (active) await assertSharedReleaseWorktree(active, gitAt);
+        return action({ layout, primaryRoot, gitAt, assertCurrent });
+      }, scope.lease, scope.objects);
+    }, timeout));
+  }
+
+  async planCloseReleaseCopies(task, { targets, lease }) {
+    const copies = [];
+    for (const repository of targets.repositories) {
+      for (const standalone of [false, true]) {
+        const selected = await this.#withCloseReleaseRepository(task, repository, lease, ({ layout, primaryRoot, gitAt }) =>
+          planLegacyReleaseCopiesForClose({ layout, task, repositoryRoot: primaryRoot, gitAt }), { standalone });
+        if (selected) copies.push(...selected);
+      }
+    }
+    return { copies };
+  }
+
+  async removeCloseReleaseCopies(task, { targets, lease }) {
+    const results = [...(targets.releaseCopies?.retained ?? [])].map(entry => ({ ...entry, status: "retained" }));
+    for (const target of targets.releaseCopies?.copies ?? []) {
+      const status = await this.#withCloseReleaseRepository(task, target.repositoryRoot, lease, ({ layout, gitAt, assertCurrent }) =>
+        retireLegacyReleaseCopyForClose({ layout, task, target, gitAt, assertCurrent }), { standalone: target.standalone });
+      if (!status) throw Error("Shared release worktree is no longer active");
+      results.push({ captureId: target.captureId, status });
+    }
+    return results;
   }
 
   async assertPrimaryInvariant(projectRoot, { phase = "release", includeDirty = true } = {}) {
-    this.#assertAvailable("assertPrimaryInvariant");
     const snapshot = await primarySnapshot(projectRoot, { includeDirty });
     assertPrimarySnapshot(snapshot, phase);
     return publicPrimaryEvidence(snapshot);
   }
 
   async withAwaitTransition(workspaceId, operation) {
-    this.#assertAvailable("withAwaitTransition");
-    if (typeof operation !== "function") throw new TypeError("Await transition operation is required");
+    if (typeof operation !== "function") throw new TypeError("Accept transition operation is required");
     const identity = sha256(String(workspaceId ?? "").trim()).slice(0, 24);
     const lock = path.join(this.dataDir, "locks", `release-await-${identity}`);
     return measureTaskOperation("release:await-boundary", () => withInterprocessLocks([lock],
@@ -545,11 +758,10 @@ export class TaskIntegrationGitService {
   async inspectMainChanges({
     projectRoot, publishedRevision, approvedLocalMainCommit = null, approvedOriginMainCommit = null,
   } = {}) {
-    this.#assertAvailable("inspectMainChanges");
     if (!preparationObjectStore()) {
       const sourceRoot = await repositoryRoot(projectRoot);
       return this.#repositoryOwner.withNativeRepositoryOwner({ sourceRoot,
-        repositoryRoot: this.#layout(sourceRoot).releaseRoot }, ({ lease, objects }) =>
+        repositoryRoot: this.#legacyLayout(sourceRoot).releaseRoot }, ({ lease, objects }) =>
         withPreparationGitIsolation(this.dataDir, () => this.inspectMainChanges({ projectRoot,
           publishedRevision, approvedLocalMainCommit, approvedOriginMainCommit }), lease, objects));
     }
@@ -565,12 +777,12 @@ export class TaskIntegrationGitService {
       measureTaskOperation(`release:main-review:${phase}`, operation, metadata);
     const primary = await measured("primary", () => primarySnapshot(projectRoot));
     assertPrimarySnapshot(primary, "main review");
-    const layout = this.#layout(primary.root);
-    const lock = path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`);
+    const lock = path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(primary.root)}`);
     return measured("lock", () => withInterprocessLocks([lock], () => measured("owned", async () => {
-      const clone = await measured("clone", () => this.#ensureClone(primary));
+      const layout = await this.#layout(primary.root);
+      const clone = await measured("clone", () => this.#ensureClone(primary, this.#ownedInputs, layout));
       const workspace = authority?.phase === "completed" ? primary.root : "workspace";
-      await measured("workspace-fetch", () => runGit(["fetch", workspace, "+refs/heads/main:refs/remotes/workspace/main"], {
+      if (!clone.shared) await measured("workspace-fetch", () => runGit(["fetch", workspace, "+refs/heads/main:refs/remotes/workspace/main"], {
         cwd: clone.releaseRoot,
         timeoutMs: null,
       }));
@@ -579,6 +791,7 @@ export class TaskIntegrationGitService {
         timeoutMs: null,
       }));
       if (await measured("baseline-check", () => gitMaybe(["cat-file", "-e", `${baseline}^{commit}`], { cwd: clone.releaseRoot })) === null) {
+        if (clone.shared) throw new Error("Published baseline is absent from the registered Git repository");
         await measured("baseline-fetch", () => runGit(["fetch", workspace, baseline], { cwd: clone.releaseRoot, timeoutMs: null }));
       }
       const localMain = primary.mainCommit;
@@ -646,7 +859,7 @@ export class TaskIntegrationGitService {
     })));
   }
 
-  #layout(primaryRoot) {
+  #legacyLayout(primaryRoot) {
     const repositoryKey = taskRepositoryKey(primaryRoot);
     const authority = this.#readPreparationAuthority(primaryRoot);
     let storage = this.releaseRepositoriesRoot;
@@ -666,8 +879,369 @@ export class TaskIntegrationGitService {
     };
   }
 
-  async #ensureClone(primary, inputs = this.#ownedInputs) {
-    const layout = this.#layout(primary.root);
+  async #layout(primaryRoot) {
+    const legacy = this.#legacyLayout(primaryRoot);
+    if (this.#isolationContext || this.#readPreparationAuthority(primaryRoot)) return legacy;
+    const shared = await activeReleaseWorktree(this.dataDir, primaryRoot);
+    if (!shared) return legacy;
+    if (shared.receipt.phase !== "succeeded") {
+      throw new Error("Continue the original PreRelease worktree migration before preparing another candidate");
+    }
+    return { ...legacy, ...shared, shared: true };
+  }
+
+  async #assertManagedReleaseCheckout(layout) {
+    const marker = layout.shared
+      ? await assertSharedReleaseWorktree(layout, (cwd, args) => runGit(args, { cwd }))
+      : await assertReleaseCloneForPublication({ repositoryRoot: layout.releaseRoot });
+    return { ...marker, releaseGitDir: marker.releaseGitDir ?? marker.releaseGitCommonDir };
+  }
+
+  async readConfirmedAwaitPrefix({ projectRoot, workspaceId, readAcceptedAwaitOutcome } = {}) {
+    return measureTaskOperation("native:await-prefix", async () => {
+      const primary = await repositoryDirectories(projectRoot);
+      if (!samePath(primary.root, projectRoot) || this.#readPreparationAuthority(primary.root)
+          || this.#isolationContext) return null;
+      const layout = await this.#layout(primary.root);
+      if (layout.shared && layout.receipt.plan.workspaceId !== workspaceId) return null;
+      const checkpointBytes = await awaitEvidenceBytes(layout.checkpointFile, { optional: true });
+      const checkpoint = checkpointBytes && JSON.parse(checkpointBytes);
+      if (checkpoint?.phase !== "prepared" || checkpoint.compositionPolicy !== NATIVE_RELEASE_POLICY) return null;
+      const journal = await readJson(path.join(layout.root, "native-preparation.json"));
+      if (journal?.phase === "prepared") {
+        throw interruptedAwaitRefusal("unresolved preparation needs its original reconciliation");
+      }
+      const { manifestHash, preReleaseHead: head, planRevision } = checkpoint;
+      const fromJournal = journal?.phase === "completed" && journal.manifestHash === manifestHash && journal.target === head;
+      const requestId = checkpoint.acceptOperationId ?? (fromJournal ? journal.requestId : null);
+      const migration = layout.shared && layout.receipt.manifestHash === manifestHash
+        && layout.receipt.plan.head === head ? layout.receipt : null;
+      const outcome = !migration && requestId ? readAcceptedAwaitOutcome(requestId) : null;
+      const proof = outcome?.result?.evidence?.nativeAwaitProof;
+      if (!migration && (outcome?.result?.task?.workflowStatus !== "awaiting_implementation" || outcome.result.rollback || !proof
+          || proof.version !== 1 || proof.operationId !== requestId || proof.workspaceId !== workspaceId
+          || !samePath(proof.repositoryRoot, primary.root) || proof.planRevision !== planRevision
+          || proof.manifestHash !== manifestHash || proof.head !== head
+          || !/^[a-f0-9]{40}$/u.test(proof.tree) || (fromJournal && proof.tree !== journal.targetTree))) return null;
+      const tree = migration?.plan.tree ?? proof.tree;
+      const manifest = await readSharedReleaseEvidence(layout.evidenceRoot, manifestHash);
+      if (manifest.workspaceId !== workspaceId || manifest.planRevision !== planRevision
+          || manifest.compositionPolicy !== NATIVE_RELEASE_POLICY || manifest.baseCommit !== checkpoint.baseCommit
+          || !samePath(manifest.primaryRoot, primary.root) || !samePath(manifest.primaryGitCommonDir, primary.commonDir)) {
+        throw new Error("Confirmed PreRelease manifest differs from its original");
+      }
+      const tasks = normalizedFrozenTasks(manifest.tasks);
+      if (!migration && !tasks.some(task => task.taskId === outcome.taskId
+          && task.resultCommit === outcome.result.evidence.resultCommit)) {
+        throw new Error("Confirmed PreRelease manifest does not contain its original result");
+      }
+      const current = await runGit(["--no-replace-objects", "rev-parse",
+        PRERELEASE_REF + "^{commit}", PRERELEASE_REF + "^{tree}"], { cwd: layout.releaseRoot });
+      if (current.split(/\r?\n/u).join(" ") !== head + " " + tree) {
+        if (layout.shared) return null; // Adopted checkout changes use the existing full proof.
+        const [currentHead] = current.split(/\r?\n/u);
+        // The slow append verifies a manual descendant against all selected results.
+        if (currentHead !== head && await gitMaybe(["--no-replace-objects", "merge-base", "--is-ancestor", head, currentHead],
+          { cwd: layout.releaseRoot }) !== null) return null;
+        throw new Error("Confirmed PreRelease ref changed");
+      }
+      recordTaskOperationTiming("native:accepted-prefix-size", { count: tasks.length });
+      return { head, tree, manifestHash, manifest, tasks, checkpointHash: sha256(checkpointBytes),
+        ...(layout.shared && layout.receipt.plan.reviewedMain ? { reviewedMain: layout.receipt.plan.reviewedMain } : {}) };
+    });
+  }
+
+  async #reviewedAppendMain(projectRoot, layout, workspaceId, publishedBase) {
+    const approval = layout.shared && layout.receipt.plan.workspaceId === workspaceId
+      ? layout.receipt.plan.reviewedMain : null;
+    if (!approval || approval.publishedBaseCommit !== publishedBase
+        || await durablePublishedRevision(this.#environment, projectRoot) !== publishedBase) return null;
+    const main = await runGit(["--no-replace-objects", "rev-parse", "refs/heads/main^{commit}"], { cwd: projectRoot });
+    return main === approval.agreedMainCommit ? main : null;
+  }
+
+  async canAppendConfirmedAwaitResult({ projectRoot, prefix, taskBaseCommit }) {
+    const baseCommit = prefix.manifest.baseCommit;
+    if (baseCommit === taskBaseCommit || await gitMaybe(["--no-replace-objects", "merge-base", "--is-ancestor",
+      taskBaseCommit, baseCommit], { cwd: projectRoot }) !== null) return true;
+    if (!prefix.reviewedMain) return false;
+    const reviewed = await this.#reviewedAppendMain(projectRoot, await this.#layout(projectRoot),
+      prefix.manifest.workspaceId, prefix.manifest.baseProvenance?.publishedBaseCommit);
+    return reviewed === taskBaseCommit;
+  }
+
+  async migratePreReleaseWorktree({ projectRoot, workspaceId, requestId, expectedDigest = null, readAwaitResults,
+    approvedLocalMainCommit = null, approvedOriginMainCommit = null } = {}) {
+    if (!workspaceId || typeof requestId !== "string" || !requestId.trim()
+        || expectedDigest !== null && !/^[a-f0-9]{64}$/u.test(expectedDigest)) {
+      throw new Error("PreRelease migration requires its Workspace, original request and exact preview digest");
+    }
+    if (typeof readAwaitResults !== "function") throw new Error("PreRelease migration requires the current Await owner");
+    const primaryRoot = await repositoryRoot(projectRoot);
+    if (!samePath(projectRoot, primaryRoot) || this.#readPreparationAuthority(primaryRoot) || this.#isolationContext) {
+      throw new Error("PreRelease migration requires the registered primary and no isolated preparation owner");
+    }
+    const legacy = this.#legacyLayout(primaryRoot), shared = sharedReleaseLayout(legacy.root);
+    return this.withAwaitTransition(workspaceId, awaitLease => this.#repositoryOwner
+      .withNativeRepositoryOwner({ sourceRoot: primaryRoot, repositoryRoot: legacy.releaseRoot }, ({ lease, objects }) =>
+        withPreparationGitIsolation(this.dataDir, () => withInterprocessLocks([
+          path.join(this.dataDir, "locks", `release-git-${legacy.repositoryKey}`),
+        ], async releaseLease => {
+          const gitAt = (cwd, args, options) => runGit(args, { ...options, cwd });
+          const primaryGit = (args, options) => gitAt(primaryRoot, args, options);
+          const sourceGit = (args, options) => gitAt(legacy.releaseRoot, args, options);
+          await assertPlainIsolationPath(shared.root);
+          const previous = await activeReleaseWorktree(this.dataDir, primaryRoot);
+          if (previous && (previous.receipt.plan.requestId !== requestId
+              || previous.receipt.plan.workspaceId !== workspaceId
+              || (previous.receipt.plan.reviewedMain?.approvedLocalMainCommit ?? null) !== approvedLocalMainCommit
+              || (previous.receipt.plan.reviewedMain?.approvedOriginMainCommit ?? null) !== approvedOriginMainCommit
+              || expectedDigest !== null && previous.receipt.digest !== expectedDigest)) {
+            throw new Error("PreRelease worktree migration already has a different original");
+          }
+          if (previous?.receipt.phase === "succeeded") return previous.receipt;
+          const readSource = async () => {
+            const source = await this.#readWorktreeMigrationSource(legacy, primaryRoot, workspaceId, requestId, readAwaitResults);
+            if (approvedLocalMainCommit === null && approvedOriginMainCommit === null) return source;
+            const publishedBaseCommit = await durablePublishedRevision(this.#environment, primaryRoot);
+            const reviewedMain = normalizedBaseProvenance({ schemaVersion: 1, kind: NATIVE_MAIN_PROVENANCE,
+              publishedBaseCommit, agreedMainCommit: source.plan.main, approvedLocalMainCommit, approvedOriginMainCommit });
+            if (reviewedMain.approvedLocalMainCommit !== reviewedMain.approvedOriginMainCommit
+                || source.manifest.baseProvenance?.publishedBaseCommit !== publishedBaseCommit
+                || (await primaryGit(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0] !== approvedOriginMainCommit) {
+              throw new Error("PreRelease migration reviewed main or published floor changed");
+            }
+            await primaryGit(["--no-replace-objects", "merge-base", "--is-ancestor", publishedBaseCommit, reviewedMain.agreedMainCommit]);
+            return { ...source, plan: { ...source.plan, reviewedMain } };
+          };
+          const original = await readSource();
+          const { plan, checkpoint, manifest } = original;
+          const digest = migrationDigest(plan);
+          if (previous && previous.receipt.digest !== digest) throw new Error("PreRelease migration source changed after intake");
+          if (expectedDigest !== null && expectedDigest !== digest) {
+            throw new Error("PreRelease migration source changed after preview");
+          }
+          try {
+            const git = plan.sourceRoot ? sourceGit : primaryGit;
+            const prior = releaseContentWitness(git, plan.preparedHead, manifest, null);
+            await prior.verify();
+            await assertRetainedReleaseResults(git, prior.tasks, plan.head, plan.tree, prior);
+          } catch (error) {
+            if (expectedDigest !== null || error.code !== "RELEASE_SELECTED_CONTENT_MISSING") throw error;
+            return { phase: "preview", plan, digest, selectedContent: {
+              status: "blocked", taskId: error.taskId, resultCommit: error.resultCommit, missingPaths: error.missingPaths,
+            } };
+          }
+          if (expectedDigest === null) return { phase: "preview", plan, digest, selectedContent: { status: "verified" } };
+          const assertCurrent = async () => {
+            await awaitLease.assertOwned();
+            await releaseLease.assertOwned();
+            await lease.assertOwned();
+            const current = await readSource();
+            if (migrationDigest(current.plan) !== digest) throw new Error("PreRelease migration source changed during transfer");
+          };
+          const branch = () => gitMaybe(["rev-parse", "--verify", `${PRERELEASE_REF}^{commit}`], { cwd: primaryRoot });
+          const worktreePresent = await lstat(shared.releaseRoot).then(() => true, error => {
+            if (error.code === "ENOENT") return false;
+            throw error;
+          });
+          if (!previous && (worktreePresent || await branch() !== null)) throw new Error("Common Git already has a PreRelease holder");
+          await assertCurrent();
+          if (!previous) await writeJsonAtomic(shared.migrationFile, { phase: "requested", plan, digest });
+          const closure = ["rev-list", "--objects", "--quiet", "--missing=print", plan.head];
+          if (plan.sourceRoot && await sourceGit(closure)) throw new Error("Original PreRelease Git history is incomplete");
+          if (plan.sourceRoot && await gitMaybe(closure, { cwd: primaryRoot }) !== "") {
+            await primaryGit(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", legacy.releaseRoot, plan.head]);
+          }
+          if (await primaryGit(closure)) throw new Error("Imported PreRelease Git history is incomplete");
+          await assertCurrent();
+          const reason = `Agent Hub PreRelease ${digest}`;
+          if (!worktreePresent) await primaryGit(["worktree", "add", "--detach", "--lock", "--reason", reason,
+            shared.releaseRoot, plan.head]);
+          const gitDir = await assertOwnedLinkedCheckout({ root: shared.releaseRoot, primaryRoot,
+            commonDir: plan.primaryGitCommonDir, reason, gitAt });
+          const git = (args, options) => gitAt(shared.releaseRoot, args, options);
+          if (await git(["rev-parse", "HEAD^{commit}"]) !== plan.head
+              || await git(["rev-parse", "HEAD^{tree}"]) !== plan.tree
+              || await git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"])) {
+            throw new Error("Migrated PreRelease worktree does not match the confirmed exact source");
+          }
+          await assertCurrent();
+          const currentBranch = await branch();
+          if (currentBranch !== null && currentBranch !== plan.head) throw new Error("Common PreRelease changed during migration");
+          const retainedRef = `refs/agent-hub/prerelease-migrations/${digest}`;
+          const retained = await gitMaybe(["rev-parse", "--verify", retainedRef], { cwd: shared.releaseRoot });
+          if (retained !== null && retained !== plan.head) throw new Error("Retained PreRelease migration ref changed");
+          const compare = (ref, present) => present ? `verify ${ref} ${plan.head}` : `create ${ref} ${plan.head}`;
+          await git(["update-ref", "--stdin"], { input: [
+            `verify refs/heads/main ${plan.main}`, compare(PRERELEASE_REF, currentBranch),
+            compare(retainedRef, retained), "",
+          ].join("\n") });
+          const symbolic = await gitMaybe(["symbolic-ref", "-q", "HEAD"], { cwd: shared.releaseRoot });
+          if (symbolic && symbolic !== PRERELEASE_REF) throw new Error("Migrated checkout has a different branch");
+          if (!symbolic) await git(["symbolic-ref", "HEAD", PRERELEASE_REF]);
+          const marker = { schemaVersion: 1, kind: RELEASE_WORKTREE_KIND, migrationDigest: digest,
+            managedRoot: this.releaseRepositoriesRoot, primaryRoot, primaryGitCommonDir: plan.primaryGitCommonDir,
+            releaseRoot: shared.releaseRoot, releaseGitDir: gitDir, releaseGitCommonDir: plan.primaryGitCommonDir };
+          const markerFile = path.join(gitDir, RELEASE_WORKTREE_MARKER);
+          const existingMarker = await readReleaseWorktreeRecord(markerFile);
+          if (existingMarker && stableManifest(existingMarker) !== stableManifest(marker)) {
+            throw new Error("PreRelease worktree marker changed after intake");
+          }
+          if (!existingMarker) await writeJsonAtomic(markerFile, marker);
+          const migratedManifest = { ...manifest, releaseRoot: shared.releaseRoot, releaseGitCommonDir: plan.primaryGitCommonDir,
+            worktreeMigration: { digest, retainedRef, head: plan.head, tree: plan.tree, preparedHead: plan.preparedHead } };
+          const manifestHash = sha256(stableManifest(migratedManifest));
+          const manifestFile = path.join(shared.evidenceRoot, `${manifestHash}.json`);
+          await writeJsonAtomic(manifestFile, migratedManifest);
+          await writeJsonAtomic(shared.checkpointFile, { ...checkpoint, phase: "prepared", preReleaseHead: plan.head,
+            manifestHash, manifestFile });
+          await assertCurrent();
+          const receipt = { phase: "succeeded", plan, digest, retainedRef, manifestHash };
+          await assertSharedReleaseWorktree({ ...shared, receipt }, gitAt);
+          if (await branch() !== plan.head || await git(["rev-parse", "HEAD^{commit}"]) !== plan.head) {
+            throw new Error("Migrated PreRelease changed before activation");
+          }
+          await writeJsonAtomic(shared.migrationFile, receipt);
+          return receipt;
+        }), lease, objects)));
+  }
+
+  async #readWorktreeMigrationSource(legacy, primaryRoot, workspaceId, requestId, readAwaitResults) {
+    if (this.#readPreparationAuthority(primaryRoot)) throw new Error("An isolated preparation owns this PreRelease");
+    const primary = await primarySnapshot(primaryRoot);
+    assertPrimarySnapshot(primary, "PreRelease worktree migration");
+    const shared = sharedReleaseLayout(legacy.root);
+    const awaitResults = migrationSelection(await readAwaitResults(workspaceId, primaryRoot));
+    const primaryPlan = { kind: RELEASE_WORKTREE_KIND, requestId, workspaceId, primaryRoot,
+      primaryGitCommonDir: primary.commonDir, main: primary.mainCommit,
+      primaryIndex: primary.dirty.indexFingerprint, primaryFiles: primary.dirty.fingerprint,
+      releaseRoot: shared.releaseRoot, awaitResults };
+    if (!await lstat(legacy.releaseRoot).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    })) {
+      if (awaitResults.length) throw new Error("Legacy PreRelease is required for the current Await set");
+      if (await lstat(legacy.checkpointFile).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      })) throw new Error("Legacy PreRelease evidence exists without its original repository");
+      const head = primary.mainCommit;
+      const tree = await runGit(["rev-parse", `${head}^{tree}`], { cwd: primaryRoot });
+      const planRevision = taskGitIdentityHash({ workspaceId, primaryRoot, main: head, tasks: [] });
+      const manifest = { schemaVersion: 2, compositionPolicy: NATIVE_RELEASE_POLICY, workspaceId, planRevision,
+        primaryRoot, primaryGitCommonDir: primary.commonDir, baseCommit: head, tasks: [], merges: [] };
+      return { plan: { ...primaryPlan, sourceRoot: null, head, tree, preparedHead: head },
+        manifest, checkpoint: { schemaVersion: 2, compositionPolicy: NATIVE_RELEASE_POLICY, planRevision, baseCommit: head } };
+    }
+    const marker = await this.#assertManagedReleaseCheckout(legacy);
+    if (!samePath(marker.primaryRoot, primaryRoot) || !samePath(marker.primaryGitCommonDir, primary.commonDir)) {
+      throw new Error("Legacy PreRelease belongs to another registered repository");
+    }
+    const journal = await awaitEvidenceBytes(path.join(legacy.root, "native-preparation.json"), { optional: true });
+    if (journal && !["completed", "rolled_back"].includes(JSON.parse(journal).phase)) {
+      throw new Error("Resolve the exact original PreRelease preparation before migration");
+    }
+    const checkpointBytes = await awaitEvidenceBytes(legacy.checkpointFile);
+    const checkpoint = JSON.parse(checkpointBytes);
+    if (!["prepared", "frozen"].includes(checkpoint.phase) || !/^[a-f0-9]{64}$/u.test(checkpoint.manifestHash ?? "")) {
+      throw new Error("Legacy PreRelease does not have confirmed prepared evidence");
+    }
+    const manifestFile = path.join(legacy.evidenceRoot, `${checkpoint.manifestHash}.json`);
+    const bytes = await awaitEvidenceBytes(manifestFile);
+    const manifest = JSON.parse(bytes);
+    if (!samePath(checkpoint.manifestFile, manifestFile) || sha256(bytes) !== checkpoint.manifestHash
+        || manifest.compositionPolicy !== NATIVE_RELEASE_POLICY || manifest.workspaceId !== workspaceId
+        || manifest.planRevision !== checkpoint.planRevision || manifest.baseCommit !== checkpoint.baseCommit
+        || !samePath(manifest.primaryRoot, primaryRoot) || !samePath(manifest.releaseRoot, legacy.releaseRoot)) {
+      throw new Error("Legacy PreRelease checkpoint and manifest disagree");
+    }
+    if (stableManifest(migrationSelection(manifest.tasks)) !== stableManifest(awaitResults)) {
+      throw new Error("Legacy PreRelease manifest differs from the current Await set");
+    }
+    const git = (args, options) => runGit(args, { ...options, cwd: legacy.releaseRoot });
+    const head = await git(["rev-parse", `${PRERELEASE_REF}^{commit}`]);
+    const tree = await git(["rev-parse", `${head}^{tree}`]);
+    const preparedHead = checkpoint.preReleaseHead;
+    const branch = await git(["symbolic-ref", "HEAD"]);
+    if (![PRERELEASE_REF, "refs/heads/main"].includes(branch) || await git(["rev-parse", "HEAD^{commit}"]) !== head
+        || await git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"])) {
+      throw new Error("Legacy PreRelease is not an exact clean checkout");
+    }
+    await git(["merge-base", "--is-ancestor", preparedHead, head]);
+    await git(["merge-base", "--is-ancestor", primary.mainCommit, head]);
+    const plan = { ...primaryPlan, sourceRoot: legacy.releaseRoot, sourceGitDir: marker.releaseGitDir,
+      head, tree, preparedHead, checkpointSha256: sha256(checkpointBytes), manifestSha256: checkpoint.manifestHash,
+      journalSha256: journal ? sha256(journal) : null };
+    return { plan, manifest, checkpoint };
+  }
+
+  async pinPreReleaseBuild({ projectRoot, workspaceId, commit, tree } = {}) {
+    if (!/^[a-f0-9]{40}$/u.test(commit ?? "") || !/^[a-f0-9]{40}$/u.test(tree ?? "")) {
+      throw new Error("An exact PreRelease build SHA and tree are required");
+    }
+    const root = await repositoryRoot(projectRoot);
+    if (!samePath(root, projectRoot)) throw new Error("PreRelease build requires the registered primary root");
+    const legacy = this.#legacyLayout(root);
+    return this.withAwaitTransition(workspaceId, awaitLease => this.#repositoryOwner
+      .withNativeRepositoryOwner({ sourceRoot: root, repositoryRoot: legacy.releaseRoot }, ({ lease, objects }) =>
+        withPreparationGitIsolation(this.dataDir, () => withInterprocessLocks([
+          path.join(this.dataDir, "locks", `release-git-${legacy.repositoryKey}`),
+        ], async releaseLease => {
+          const layout = await this.#layout(root);
+          if (!layout.shared || layout.receipt.plan.workspaceId !== workspaceId) {
+            throw new Error("PreRelease build requires an activated worktree for this Workspace");
+          }
+          const marker = await this.#assertManagedReleaseCheckout(layout);
+          const build = releaseBuildWorktree(layout, commit);
+          const gitAt = (cwd, args, options) => runGit(args, { ...options, cwd });
+          const git = (args, options) => gitAt(layout.releaseRoot, args, options);
+          const existingPin = await gitMaybe(["rev-parse", "--verify", build.ref], { cwd: layout.releaseRoot });
+          if (existingPin && (existingPin !== commit || await git(["rev-parse", `${commit}^{tree}`]) !== tree)) {
+            throw new Error("PreRelease build ref or tree changed");
+          }
+          if (!existingPin) {
+            const checkpoint = await readJson(layout.checkpointFile);
+            const manifestFile = path.join(layout.evidenceRoot, `${checkpoint.manifestHash}.json`);
+            const bytes = await awaitEvidenceBytes(manifestFile);
+            const manifest = JSON.parse(bytes);
+            if (sha256(bytes) !== checkpoint.manifestHash || !samePath(checkpoint.manifestFile, manifestFile)
+                || await git(["rev-parse", "HEAD^{commit}"]) !== commit
+                || await git(["symbolic-ref", "HEAD"]) !== PRERELEASE_REF
+                || await git(["rev-parse", "HEAD^{tree}"]) !== tree
+                || await git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"])) {
+              throw new Error("Build input is not the exact clean PreRelease checkout");
+            }
+            await git(["merge-base", "--is-ancestor", checkpoint.preReleaseHead, commit]);
+            const readEvidence = hash => readSharedReleaseEvidence(layout.evidenceRoot, hash);
+            const prior = releaseContentWitness(git, checkpoint.preReleaseHead, manifest, readEvidence);
+            await prior.verify();
+            if (commit !== checkpoint.preReleaseHead) await assertRetainedReleaseResults(git, prior.tasks, commit, tree, prior);
+            await awaitLease.assertOwned();
+            await releaseLease.assertOwned();
+            await lease.assertOwned();
+            await git(["update-ref", "--stdin"], { input: `verify ${PRERELEASE_REF} ${commit}\ncreate ${build.ref} ${commit}\n` });
+          }
+          await assertPlainIsolationPath(build.root);
+          await mkdir(path.dirname(build.root), { recursive: true });
+          if (!await stat(build.root).catch(error => {
+            if (error.code === "ENOENT") return null;
+            throw error;
+          })) await git(["worktree", "add", "--detach", "--lock", "--reason", build.reason, build.root, commit]);
+          await assertOwnedLinkedCheckout({ root: build.root, primaryRoot: root, commonDir: marker.primaryGitCommonDir,
+            reason: build.reason, gitAt });
+          if (await gitAt(build.root, ["rev-parse", "HEAD^{commit}"]) !== commit
+              || await gitAt(build.root, ["rev-parse", "HEAD^{tree}"]) !== tree
+              || await gitMaybe(["symbolic-ref", "-q", "HEAD"], { cwd: build.root }) !== null
+              || await gitAt(build.root, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"])) {
+            throw new Error("PreRelease build worktree changed");
+          }
+          return { releaseRoot: build.root, commit, tree, retainedRef: build.ref };
+        }), lease, objects)));
+  }
+
+  async #ensureClone(primary, inputs, layout) {
+    if (layout.shared) return { ...layout, ...await this.#assertManagedReleaseCheckout(layout) };
     const authority = this.#readPreparationAuthority(primary.root);
     const allowedStorage = authority ? path.join(authority.isolation.dataDir, "release-repositories") : this.releaseRepositoriesRoot;
     if (!pathInside(allowedStorage, layout.releaseRoot)) {
@@ -693,7 +1267,7 @@ export class TaskIntegrationGitService {
         const identityHash = taskGitIdentityHash({ kind: "release-input-clone-v1", repository: layout.releaseRoot,
           sourceRoot, inputs: required });
         const storage = await objects.provision({ sourceRoot, repository: layout.releaseRoot,
-          inputs: required, identityHash, reuseCompleteImport: true });
+          inputs: required, identityHash });
         await objects.assertConsumer({ repository: layout.releaseRoot, inputs: required, identityHash, storage });
         objectStorage = { inputs: required, identityHash, storage };
         await runGit(["update-ref", "--stdin"], {
@@ -762,14 +1336,13 @@ export class TaskIntegrationGitService {
   // Revalidate an exact prepared native result, including its accepted resolutions.
   // Otherwise use the ordinary composer in a disposable owned repository.
   // No live candidate/checkpoint is promoted or rolled back.
-  // The application owner holds Await/Task/dev leases and revalidates identities.
+  // The application owner holds Accept/Task/dev leases and revalidates identities.
   async validateCandidate({
     planRevision, projectRoot, workspaceId = null, frozenTasks = [],
     approvedBaseCommit = null, baseProvenance = null, validateBeforeCommit = null, commitPrepared = null,
   } = {}) {
-    this.#assertAvailable("validateCandidate");
     if (commitPrepared != null) throw new Error("Composition validation cannot commit Task acceptance");
-    const checkpoint = await readJson(this.#layout(projectRoot).checkpointFile);
+    const checkpoint = await readJson((await this.#layout(projectRoot)).checkpointFile);
     if (checkpoint?.phase === "prepared" && checkpoint.planRevision === planRevision
         && checkpoint.baseCommit === approvedBaseCommit) {
       const input = { projectRoot, workspaceId, planRevision, frozenTasks, approvedBaseCommit,
@@ -795,7 +1368,7 @@ export class TaskIntegrationGitService {
     const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "ah-composition-"));
     return withPreparationCleanup(temporaryRoot, async () => {
       const isolated = new TaskIntegrationGitService({
-        dataDir: temporaryRoot, contourExternalEffects: this.#contourExternalEffects,
+        dataDir: temporaryRoot,
         environment: this.#environment,
       });
       isolated.#publicationDataDir = this.#publicationDataDir;
@@ -820,8 +1393,8 @@ export class TaskIntegrationGitService {
 
   async #preparedGenerationSource({ projectRoot, workspaceId, planRevision, frozenTasks, approvedBaseCommit, baseProvenance, changelogContent, releaseVersion, expectedRuntimeVersion,
     exactBaseProvenance = false, verificationRoot = null }) {
-    const layout = this.#layout(projectRoot);
-    const stale = message => Object.assign(new Error(`${message}; prepare the current Await candidate through the normal owner`),
+    const layout = await this.#layout(projectRoot);
+    const stale = message => Object.assign(new Error(`${message}; prepare the current Accept candidate through the normal owner`),
       { code: "RELEASE_PREPARED_CANDIDATE_STALE" });
     return measureTaskOperation("release:prepared-source-lock", () => withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`)], async () => {
       const source = await this.frozenCandidate(projectRoot, { changelogContent }).catch(error => { throw stale(error.message); });
@@ -831,11 +1404,14 @@ export class TaskIntegrationGitService {
           baseCommit: source.baseCommit, provenance: normalizedBaseProvenance(manifest.baseProvenance, source.baseCommit),
           phase: "PUBLIC prepared generation" });
       } catch (error) { throw stale(error.message); }
-      const tasks = normalizedFrozenTasks(frozenTasks);
+      const requested = normalizedFrozenTasks(frozenTasks);
+      const captured = normalizedFrozenTasks(manifest.tasks);
+      const tasks = manifest.commonGitAppend ? captured : requested;
       if (source.checkpointPhase !== "prepared" || manifest.compositionPolicy !== NATIVE_RELEASE_POLICY
           || source.planRevision !== planRevision || source.baseCommit !== approvedBaseCommit
           || String(manifest.workspaceId ?? "") !== String(workspaceId ?? "")
-          || stableManifest(normalizedFrozenTasks(manifest.tasks)) !== stableManifest(tasks)
+          || (manifest.commonGitAppend ? !sameFrozenSelection(captured, requested)
+            : stableManifest(captured) !== stableManifest(requested))
           || (exactBaseProvenance && stableManifest(normalizedBaseProvenance(manifest.baseProvenance, source.baseCommit))
             !== stableManifest(normalizedBaseProvenance(baseProvenance, approvedBaseCommit)))
           || (manifest.baseProvenance?.publishedBaseCommit ?? null) !== (baseProvenance?.publishedBaseCommit ?? null)
@@ -849,9 +1425,24 @@ export class TaskIntegrationGitService {
       if (derived) await this.assertDerivedInstalledSourceCurrent({ projectRoot, provenance: baseProvenance, planRevision, tasks });
       const historyAuthority = await this.#nativeHistoryAuthority({ projectRoot, provenance: manifest.baseProvenance,
         planRevision, tasks, verifiedLocalSource: derived?.verified });
-      await assertNativePreparedComposition({ git, baseCommit: source.baseCommit, tasks,
+      if (manifest.worktreeMigration || manifest.commonGitAppend) {
+        const reviewedMain = await this.#reviewedAppendMain(projectRoot, layout, workspaceId,
+          manifest.baseProvenance?.publishedBaseCommit);
+        const laterClaims = reviewedMain && reviewedMain !== source.baseCommit
+          ? tasks.filter(task => task.baseCommit === reviewedMain) : [];
+        const earlierClaims = await Promise.all(tasks.filter(task => !laterClaims.includes(task)).map(async task =>
+          ({ ...task, baseCommit: await historicalSelectedBase(git, source.baseCommit, task) })));
+        await assertNativeTaskHistories({ git, baseCommit: source.baseCommit, tasks: earlierClaims,
+          historyAuthority, testRepositoryRoot: projectRoot });
+        if (laterClaims.length) await assertNativeTaskHistories({ git, baseCommit: reviewedMain,
+          tasks: laterClaims, historyAuthority: { agreedMainMetadataBase: reviewedMain, adoptions: [] },
+          testRepositoryRoot: projectRoot });
+        await assertSharedPreparedResults({ git, manifest, tasks, head: source.preReleaseHead, tree: source.tree,
+          readEvidence: hash => readSharedReleaseEvidence(path.dirname(source.manifestFile), hash) });
+      } else await assertNativePreparedComposition({ git, baseCommit: source.baseCommit, tasks,
         historyAuthority, testRepositoryRoot: projectRoot,
         merges: manifest.merges, head: source.preReleaseHead, tree: source.tree,
+        awaitAppend: manifest.awaitAppend ?? null,
         identity: { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision, baseCommit: source.baseCommit, tasks },
         });
       if (historyAuthority?.adoptions.length) await assertNativeUpstreamOrigin({
@@ -942,13 +1533,17 @@ export class TaskIntegrationGitService {
   }
 
   async deriveInstalledLocalSourceBaselineForSelection({ projectRoot, planRevision, tasks,
-    publishedRevision, adoptions = [], retainProof = false } = {}) {
-    this.#assertAvailable("deriveInstalledLocalSourceBaselineForSelection");
+    publishedRevision, adoptions = [], retainProof = false, ordinarySelection = false, agreedMainCommit = null } = {}) {
+    const needsLegacyPublication = ordinarySelection && !adoptions.length;
+    const taskIds = needsLegacyPublication ? tasks.map(task => task.taskId) : [];
+    if (needsLegacyPublication && !hasOwnGitPublicationReceipt({
+      dataDir: this.#publicationDataDir, repositoryRoot: projectRoot, publishedRevision, taskIds,
+      localMainCommit: agreedMainCommit ?? await runGit(["rev-parse", "--verify", "refs/heads/main^{commit}"], { cwd: projectRoot }),
+    })) return null;
     const initial = await primarySnapshot(projectRoot, { includeDirty: false });
-    this.#assertAvailable("assertPrimaryInvariant");
-    assertPrimarySnapshot(initial, "ordinary Await installed source binding");
+    assertPrimarySnapshot(initial, "ordinary Accept installed source binding");
     if (publishedRevision !== await durablePublishedRevision(this.#environment, initial.root)) {
-      throw new Error("Ordinary Await published baseline changed");
+      throw new Error("Ordinary Accept published baseline changed");
     }
     const git = (args, options = {}) => runGit(args, { ...options, cwd: initial.root, timeoutMs: null });
     const actual = await readNativeUpstreamAdoptions({ git, tasks, repositoryRoot: initial.root,
@@ -956,20 +1551,25 @@ export class TaskIntegrationGitService {
     const pins = actual.map(({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit }) =>
       ({ taskId, resultCommit, recordRef, recordHash, adoptedCommit, acceptedLocalMainCommit }));
     if (JSON.stringify(pins) !== JSON.stringify(adoptions)) {
-      throw new Error("Ordinary Await selected adoption evidence changed");
+      throw new Error("Ordinary Accept selected adoption evidence changed");
+    }
+    if (needsLegacyPublication) {
+      const originCommit = String(await git(["ls-remote", "origin", "refs/heads/main"])).split(/\s/u)[0];
+      if (!readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, repositoryRoot: initial.root,
+        localMainCommit: initial.mainCommit, publishedRevision, originCommit, taskIds })) return null;
     }
     let proof;
     const provenance = await installedNativeHistoryBaseline({ git,
       ...(retainProof ? { onVerified: (verified, assertCurrent) => { proof = { verified, assertCurrent }; } } : {}),
       sourceGit: (cwd, args, options = {}) => runGit(args, { ...options, cwd, timeoutMs: null }),
       repositoryRoot: initial.root, primaryMainCommit: initial.mainCommit, publishedRevision,
-      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), planRevision, tasks, adoptions: actual,
+      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment, planRevision, tasks, adoptions: actual,
       readOwnGitPublication: input => readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, ...input }) });
-    if (!provenance && pins.length) throw new Error("Ordinary adopted Await has no verified installed source baseline");
+    if (!provenance && pins.length) throw new Error("Ordinary adopted Accept has no verified installed source baseline");
     if (!provenance) return null;
     const base = { ...provenance, compositionBaseCommit: provenance.ownGitPublication?.commit ?? publishedRevision };
     if (retainProof) {
-      if (!proof?.assertCurrent) throw Error("Ordinary Await installed source proof is missing");
+      if (!proof?.assertCurrent) throw Error("Ordinary Accept installed source proof is missing");
       const verified = { ...proof.verified, provenance: Object.freeze(base) };
       this.#derivedLocalSourceProofs.set(base, { verified, assertCurrent: proof.assertCurrent,
         repositoryRoot: canonicalPath(initial.root) });
@@ -982,14 +1582,14 @@ export class TaskIntegrationGitService {
     if (!proof) return null;
     if (proof.repositoryRoot !== canonicalPath(projectRoot) || provenance.planRevision !== planRevision
         || provenance.selectionHash !== localSourceSelectionHash(tasks)) {
-      throw Error("Ordinary Await installed source proof scope changed");
+      throw Error("Ordinary Accept installed source proof scope changed");
     }
     return proof;
   }
 
   async assertDerivedInstalledSourceCurrent(request) {
     const proof = this.#derivedLocalSourceProof(request);
-    if (!proof) throw Error("Ordinary Await installed source proof is missing");
+    if (!proof) throw Error("Ordinary Accept installed source proof is missing");
     await measureTaskOperation("native:installed-source-current", proof.assertCurrent);
     return proof.verified;
   }
@@ -1005,9 +1605,7 @@ export class TaskIntegrationGitService {
   }
 
   async validateLocalSourceBaseline({ projectRoot, provenance, planRevision, tasks, originalAuthority = null } = {}) {
-    this.#assertAvailable("validateLocalSourceBaseline");
     const initial = await primarySnapshot(projectRoot);
-    this.#assertAvailable("assertPrimaryInvariant");
     assertPrimarySnapshot(initial, "local source baseline verification");
     return assertInstalledLocalSourceBaseline({ provenance, planRevision, tasks,
       readOwnGitPublication: input => readOwnGitPublicationOrigin({ dataDir: this.#publicationDataDir, ...input }),
@@ -1015,14 +1613,15 @@ export class TaskIntegrationGitService {
       repositoryRoot: initial.root,
       primaryMainCommit: initial.mainCommit,
       publishedRevision: await durablePublishedRevision(this.#environment, initial.root),
-      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }),
+      runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment,
       git: (args, options = {}) => runGit(args, { ...options, cwd: initial.root, timeoutMs: null }),
     });
   }
 
-  async #nativeHistoryAuthority({ projectRoot, provenance, planRevision, tasks, expectedPublishedMetadata = undefined, primary = null, verifiedLocalSource = null }) {
+  async #nativeHistoryAuthority({ projectRoot, provenance, planRevision, tasks, expectedPublishedMetadata = undefined,
+    expectedPublishedRevision = undefined, primary = null, verifiedLocalSource = null }) {
     return measureTaskOperation("native:history-authority", async () => {
-    // Isolated composition keeps original Test and publication receipts at the parent owner.
+    // Isolated composition keeps original Integrate and publication receipts at the parent owner.
     const dataDir = this.#publicationDataDir;
     if (provenance?.kind === LOCAL_SOURCE_BASELINE_PROVENANCE) {
       const verified = verifiedLocalSource
@@ -1042,9 +1641,17 @@ export class TaskIntegrationGitService {
     // New incoming plus an installed carry must be sealed together in the
     // existing exact local-source envelope, not inferred from a moving origin.
     if (adoptions.length) throw new Error("Native adopted history requires its exact installed-source preparation binding");
+    if (provenance?.kind !== NATIVE_MAIN_PROVENANCE && expectedPublishedRevision === undefined) return null;
+    // Read publication after the mutable Git inputs. An earlier read would miss
+    // a generation change even when the published commit stayed the same.
+    const publication = await readPublicationState(publicationStateFile(this.#environment));
+    if (expectedPublishedRevision !== undefined
+        && publicationRevisionForRepository(publication, initial.root) !== expectedPublishedRevision) {
+      throw new Error("Publication authority changed during native release preparation");
+    }
     if (provenance?.kind !== NATIVE_MAIN_PROVENANCE) return null;
-    const publishedMetadata = await publishedMetadataContext({ repositoryRoot: initial.root,
-      publication: await readPublicationState(publicationStateFile(this.#environment)),
+    const publishedMetadata = await publishedMetadataContext({ repositoryRoot: initial.root, publication,
+      verified: expectedPublishedMetadata,
       git: (args, options = {}) => runGit(args, { ...options, cwd: initial.root }) });
     if (!publishedMetadata && expectedPublishedMetadata === undefined) return null;
     if (!publishedMetadata || publishedMetadata.commit !== provenance.publishedBaseCommit
@@ -1058,17 +1665,16 @@ export class TaskIntegrationGitService {
   }
 
   async inspectNativeAwaitRecovery({ projectRoot, original, frozenTasks } = {}) {
-    this.#assertAvailable("inspectNativeAwaitRecovery");
     const primary = await primarySnapshot(projectRoot);
-    const layout = { ...this.#layout(primary.root), primaryRoot: primary.root };
+    const layout = { ...await this.#layout(primary.root), primaryRoot: primary.root };
     return withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`)], async () => {
-      await this.assertPrimaryInvariant(primary.root, { phase: "original native Await inspection" });
+      await this.assertPrimaryInvariant(primary.root, { phase: "original native Accept inspection" });
       const publishedRevision = await durablePublishedRevision(this.#environment, primary.root);
-      if (!publishedRevision) throw new Error("Original Await has no OWN publication");
+      if (!publishedRevision) throw new Error("Original Accept has no OWN publication");
       const remote = await runGit(["ls-remote", "origin", "refs/heads/main"], { cwd: primary.root });
       const originMainCommit = remote.split(/\s/u)[0];
       if (!/^[a-f0-9]{40}$/u.test(originMainCommit) || (original.originMainCommit
-          && original.originMainCommit !== originMainCommit)) throw new Error("Original Await origin pin changed");
+          && original.originMainCommit !== originMainCommit)) throw new Error("Original Accept origin pin changed");
       const identity = { ...original, originMainCommit };
       if (!original.predecessor) {
         await assertPlainIsolationPath(layout.root);
@@ -1094,14 +1700,39 @@ export class TaskIntegrationGitService {
     });
   }
 
+  async readReviewedAwaitContinuation({ projectRoot, workspaceId, operationId }) {
+    const layout = await this.#layout(projectRoot);
+    if (!layout.shared || layout.receipt.plan.workspaceId !== workspaceId) return null;
+    const bytes = await awaitEvidenceBytes(path.join(layout.root, "native-preparation.json"), { optional: true });
+    const journal = bytes && JSON.parse(bytes);
+    const reviewedHistoryBase = journal?.commonGitAppend?.reviewedHistoryBase;
+    if (journal?.phase !== "prepared" || journal.requestId !== operationId || !reviewedHistoryBase) return null;
+    try {
+      if (!/^[a-f0-9]{64}$/u.test(journal.authorityHash ?? "")) {
+        throw interruptedAwaitRefusal("original reviewed preparation authority is missing");
+      }
+      const manifest = await readSharedReleaseEvidence(layout.evidenceRoot, journal.manifestHash);
+      if (manifest.workspaceId !== workspaceId || !samePath(manifest.primaryRoot, projectRoot)
+          || manifest.baseProvenance?.kind !== NATIVE_MAIN_PROVENANCE
+          || stableManifest(manifest.commonGitAppend) !== stableManifest(journal.commonGitAppend)) {
+        throw interruptedAwaitRefusal("original reviewed manifest owner changed");
+      }
+      return { journalHash: sha256(bytes), reviewedHistoryBase, baseCommit: manifest.baseCommit,
+        baseProvenance: manifest.baseProvenance };
+    } catch (error) {
+      if (error?.code === "AWAIT_PREPARATION_UNKNOWN") throw error;
+      throw interruptedAwaitRefusal(error.message);
+    }
+  }
+
   // Read-only until the existing promotion owner has matched the complete
   // prepared identity against the current plan and native merge evidence.
   async #readInterruptedAwait(layout, primary, original, journalHash) {
     await assertPlainIsolationPath(layout.releaseRoot);
-    await assertPlainIsolationPath(path.join(layout.releaseRoot, ".git"));
-    const clone = { ...layout, ...await assertReleaseCloneForPublication({ repositoryRoot: layout.releaseRoot }) };
+    if (!layout.shared) await assertPlainIsolationPath(path.join(layout.releaseRoot, ".git"));
+    const clone = { ...layout, ...await this.#assertManagedReleaseCheckout(layout) };
     if (!samePath(clone.primaryRoot, primary.root) || !samePath(clone.primaryGitCommonDir, primary.commonDir)
-        || !samePath(clone.releaseGitCommonDir, path.join(layout.releaseRoot, ".git"))) {
+        || !layout.shared && !samePath(clone.releaseGitCommonDir, path.join(layout.releaseRoot, ".git"))) {
       throw interruptedAwaitRefusal("release clone owner changed");
     }
     const journalFile = path.join(layout.root, "native-preparation.json");
@@ -1110,20 +1741,26 @@ export class TaskIntegrationGitService {
     const oid = value => /^[a-f0-9]{40}$/u.test(value ?? "");
     const branchRef = `refs/heads/${RELEASE_BRANCH}`;
     const before = journal.before;
+    const append = journal.commonGitAppend ?? journal.awaitAppend;
+    const contained = append && before?.branch === journal.target && before?.head === journal.target;
+    const sameOwnedHead = /^[a-f0-9]{64}$/u.test(journal.authorityHash ?? "") && journal.requestId === original.operationId
+      && before?.branch === journal.target && before.head === journal.target;
     if (sha256(bytes) !== journalHash || journal.version !== 1 || journal.policy !== NATIVE_RELEASE_POLICY
         || journal.phase !== "prepared" || journal.publishedNotesArchive || journal.awaitSuccessor
         || (journal.requestId != null && journal.requestId !== original.operationId)
         || !/^[a-f0-9]{64}$/u.test(journal.manifestHash ?? "")
         || !oid(journal.target) || !oid(journal.targetTree) || !oid(before?.head)
-        || ![null, before.head].includes(before.branch) || before.head === journal.target
-        || before.checkout !== (before.branch ? branchRef : "refs/heads/main")) {
+        || (append
+          ? append.taskId !== original.taskId || !oid(append.before) || append.before !== before.branch
+          : ![null, before.head].includes(before.branch) || (before.head === journal.target && !sameOwnedHead)
+            || before.checkout !== (before.branch ? branchRef : "refs/heads/main"))) {
       throw interruptedAwaitRefusal("prepared journal or original owner changed");
     }
     const checkpointBytes = await awaitEvidenceBytes(clone.checkpointFile, { optional: true });
     const beforeBytes = before.checkpointBytes === null ? null : Buffer.from(before.checkpointBytes ?? "", "base64");
     if ((beforeBytes?.toString("base64") ?? null) !== before.checkpointBytes
         || (beforeBytes === null ? before.checkpoint !== null
-          : before.checkpoint?.phase !== "prepared" || before.checkpoint.preReleaseHead !== before.branch
+          : before.checkpoint?.phase !== "prepared" || (!append && !layout.shared && before.checkpoint.preReleaseHead !== before.branch)
             || stableManifest(JSON.parse(beforeBytes)) !== stableManifest(before.checkpoint))) {
       throw interruptedAwaitRefusal("previous checkpoint evidence differs");
     }
@@ -1137,13 +1774,14 @@ export class TaskIntegrationGitService {
     // With an old unaddressed journal we only accept the exact state before
     // updating the ref. Later recovery steps require an original-owned journal.
     const priorRef = (branch || null) === before.branch;
-    const advancedRef = !priorRef && journal.requestId === original.operationId && branch === journal.target;
-    if ((!priorRef && !advancedRef) || (checkout && (!advancedRef || checkout !== branchRef))
-        || (!oldCheckpoint && (!advancedRef || checkout !== branchRef))) {
+    const advancedRef = (!priorRef || contained) && journal.requestId === original.operationId && branch === journal.target;
+    if ((!priorRef && !advancedRef)
+        || (checkout && ((!advancedRef && !sameOwnedHead) || checkout !== branchRef))
+        || (!oldCheckpoint && ((!advancedRef && !sameOwnedHead) || checkout !== branchRef))) {
       throw interruptedAwaitRefusal("PreRelease ref, symbolic HEAD or checkpoint phase changed");
     }
     for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "index.lock"]) {
-      if (await lstat(path.join(clone.releaseGitCommonDir, name)).then(() => true, error => {
+      if (await lstat(path.join(clone.releaseGitDir, name)).then(() => true, error => {
         if (error.code === "ENOENT") return false;
         throw error;
       })) throw interruptedAwaitRefusal("unfinished Git operation in the release clone");
@@ -1158,9 +1796,8 @@ export class TaskIntegrationGitService {
   }
 
   async finalizeInterruptedAwait({ projectRoot, original, planRevision } = {}) {
-    this.#assertAvailable("finalizeInterruptedAwait");
     const primary = await primarySnapshot(projectRoot);
-    const layout = this.#layout(primary.root);
+    const layout = await this.#layout(primary.root);
     const journalFile = path.join(layout.root, "native-preparation.json");
     return withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`)], async lease => {
       await assertPlainIsolationPath(layout.root);
@@ -1188,8 +1825,7 @@ export class TaskIntegrationGitService {
   }
 
   async archivedNativeAwaitOriginal({ projectRoot, operationId } = {}) {
-    this.#assertAvailable("archivedNativeAwaitOriginal");
-    const layout = this.#layout(await repositoryRoot(projectRoot));
+    const layout = this.#legacyLayout(await repositoryRoot(projectRoot));
     return withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`)], async () => {
       const journal = await readJson(path.join(layout.root, "native-preparation.json"));
       if (!journal?.publishedNotesArchive) return null;
@@ -1246,7 +1882,7 @@ export class TaskIntegrationGitService {
     if (isolation.key !== expected.key || isolation.dataDir !== expected.dataDir) throw new Error("Isolation candidate owner identity changed");
     await assertPlainIsolationPath(expected.dataDir);
     const isolated = new TaskIntegrationGitService({ dataDir: expected.dataDir,
-      contourExternalEffects: this.#contourExternalEffects, environment: this.#environment,
+      environment: this.#environment,
       readPreparationOriginal: this.#readPreparationOriginal,
       });
     isolated.#publicationDataDir = this.#publicationDataDir;
@@ -1299,17 +1935,17 @@ export class TaskIntegrationGitService {
     frozenTasks = [], approvedBaseCommit = null, baseProvenance = null,
     validateBeforeCommit = null, preserveFrozen = false, commitPrepared = null, preparationGuard = null,
     nativeAwaitRecovery = null, forwardPreparation = null, awaitOperationId = null, admitAwaitPromotion = null,
-    readAcceptedAwaitOutcome = null,
+    readAcceptedAwaitOutcome = null, appendTaskId = null, confirmedAwaitPrefix = null, reviewedAwaitContinuation = null,
   } = {}) {
-    this.#assertAvailable("prepareCandidate");
     if (!preparationObjectStore()) {
       const sourceRoot = await repositoryRoot(projectRoot);
       return this.#repositoryOwner.withNativeRepositoryOwner({ sourceRoot,
-        repositoryRoot: this.#layout(sourceRoot).releaseRoot }, ({ lease, objects }) =>
+        repositoryRoot: this.#legacyLayout(sourceRoot).releaseRoot }, ({ lease, objects }) =>
         withPreparationGitIsolation(this.dataDir, () => this.prepareCandidate({
           planRevision, projectRoot, workspaceId, preflightRequestId, frozenTasks, approvedBaseCommit, baseProvenance,
           validateBeforeCommit, preserveFrozen, commitPrepared, preparationGuard,
-          nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome }), lease, objects));
+          nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome,
+          appendTaskId, confirmedAwaitPrefix, reviewedAwaitContinuation }), lease, objects));
     }
     const isolation = forwardPreparation?.readIsolation?.();
     if (isolation && !this.#isolationContext) return this.#prepareIsolatedCandidate({
@@ -1320,7 +1956,8 @@ export class TaskIntegrationGitService {
     if (authority && !preparationGitIsolationActive()) return withPreparationGitIsolation(authority.isolation.dataDir,
       () => this.prepareCandidate({ planRevision, projectRoot, workspaceId, preflightRequestId, frozenTasks,
         approvedBaseCommit, baseProvenance, validateBeforeCommit, preserveFrozen, commitPrepared, preparationGuard,
-        nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome }));
+        nativeAwaitRecovery, forwardPreparation, awaitOperationId, admitAwaitPromotion, readAcceptedAwaitOutcome,
+        appendTaskId, confirmedAwaitPrefix, reviewedAwaitContinuation }));
     if (authority && authority.phase !== "completed" && preflightRequestId !== authority.requestId) {
       throw new Error("Isolated original preparation still owns this candidate");
     }
@@ -1330,34 +1967,51 @@ export class TaskIntegrationGitService {
       ? normalizedBaseProvenance(baseProvenance, baseCommit) : null;
     const nativeSource = baseProvenance?.kind === NATIVE_MAIN_PROVENANCE
       ? normalizedBaseProvenance(baseProvenance, baseCommit) : null;
-    // An ordinary Await only uses committed objects from the primary.
+    // An ordinary Accept only uses committed objects from the primary.
     const ordinaryAwait = awaitOperationId && commitPrepared && !preflightRequestId
       && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard && !localSource
       && !nativeSource?.approvedLocalMainCommit && !nativeSource?.approvedOriginMainCommit;
+    if (confirmedAwaitPrefix && (!ordinaryAwait || !appendTaskId || !readAcceptedAwaitOutcome)) {
+      throw new Error("Confirmed PreRelease append requires its ordinary Accept owner");
+    }
     const primaryOptions = { includeDirty: !ordinaryAwait };
-    const initial = await primarySnapshot(projectRoot, primaryOptions);
-    assertPrimarySnapshot(initial, "native release preparation");
+    const usesCommittedAuthority = confirmedAwaitPrefix || reviewedAwaitContinuation;
+    const initial = usesCommittedAuthority ? await repositoryDirectories(projectRoot) : await primarySnapshot(projectRoot, primaryOptions);
+    if (!usesCommittedAuthority) assertPrimarySnapshot(initial, "native release preparation");
     if (!revision || !/^[a-f0-9]{40}$/u.test(baseCommit)
-        || ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) !== initial.mainCommit) {
+        || (!usesCommittedAuthority && ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) !== initial.mainCommit)) {
       throw new Error("native release requires the exact agreed local main and plan revision");
     }
-    const published = await durablePublishedRevision(this.#environment, initial.root);
+    const published = usesCommittedAuthority ? nativeSource?.publishedBaseCommit ?? null
+      : await durablePublishedRevision(this.#environment, initial.root);
     const provenance = normalizedBaseProvenance(baseProvenance ?? (published ? {
       schemaVersion: 1, kind: NATIVE_MAIN_PROVENANCE,
       publishedBaseCommit: published, agreedMainCommit: baseCommit,
     } : null), baseCommit);
     assertReleaseBaseProvenance({ publishedBaseCommit: published, baseCommit, provenance });
-    const tasks = normalizedFrozenTasks(frozenTasks);
-    const layout = this.#layout(initial.root);
-    const lock = path.join(this.dataDir, "locks", `release-git-${layout.repositoryKey}`);
+    const requestedTasks = normalizedFrozenTasks(frozenTasks);
+    const lock = path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(initial.root)}`);
     const preparationLockStarted = performance.now();
     return withInterprocessLocks([lock], async (promotionLease) => {
+      const prefix = confirmedAwaitPrefix && await this.readConfirmedAwaitPrefix({
+        projectRoot: initial.root, workspaceId, readAcceptedAwaitOutcome,
+      });
+      if (confirmedAwaitPrefix && (prefix?.manifestHash !== confirmedAwaitPrefix.manifestHash
+          || prefix?.head !== confirmedAwaitPrefix.head || prefix.checkpointHash !== confirmedAwaitPrefix.checkpointHash
+          || prefix.manifest.baseCommit !== baseCommit
+          || stableManifest(prefix.manifest.baseProvenance ?? null) !== stableManifest(provenance))) {
+        throw new Error("Confirmed PreRelease prefix changed before append");
+      }
+      const layout = await this.#layout(initial.root);
+      if (layout.shared && workspaceId !== layout.receipt.plan.workspaceId) {
+        throw new Error("Shared PreRelease belongs to another Workspace");
+      }
       recordTaskOperationTiming("preparation:candidate-lock-wait", {
         durationMs: performance.now() - preparationLockStarted,
       });
       const validateArchive = async () => {
         if (validateBeforeCommit) await validateBeforeCommit();
-        await this.assertPrimaryInvariant(initial.root, { phase: "original Await archive" });
+        await this.assertPrimaryInvariant(initial.root, { phase: "original Accept archive" });
         const current = await primarySnapshot(initial.root);
         const remote = await runGit(["ls-remote", "origin", "refs/heads/main"], { cwd: initial.root });
         if (current.mainCommit !== initial.mainCommit || current.headCommit !== initial.headCommit
@@ -1365,25 +2019,49 @@ export class TaskIntegrationGitService {
             || current.dirty.indexFingerprint !== initial.dirty.indexFingerprint
             || current.dirty.fingerprint !== initial.dirty.fingerprint
             || await durablePublishedRevision(this.#environment, initial.root) !== published
-            || remote.split(/\s/u)[0] !== nativeAwaitRecovery.originMainCommit) throw new Error("Original Await archive authority changed");
+            || remote.split(/\s/u)[0] !== nativeAwaitRecovery.originMainCommit) throw new Error("Original Accept archive authority changed");
       };
-      const interrupted = nativeAwaitRecovery?.preparedPromotion;
-      if (interrupted && (workspaceId !== nativeAwaitRecovery.workspaceId || !commitPrepared
-          || awaitOperationId !== nativeAwaitRecovery.operationId || forwardPreparation || preparationGuard
-          || !tasks.some(task => task.taskId === nativeAwaitRecovery.taskId
-            && task.resultCommit === nativeAwaitRecovery.resultCommit))) {
-        throw interruptedAwaitRefusal("original Await owner or selected result changed");
+      const branchRef = PRERELEASE_REF;
+      const journalFile = path.join(layout.root, "native-preparation.json");
+      const originalJournal = awaitOperationId && !nativeAwaitRecovery ? await readJson(journalFile) : null;
+      if (originalJournal?.phase === "prepared" && originalJournal.requestId !== awaitOperationId) {
+        throw interruptedAwaitRefusal("unresolved preparation needs its original reconciliation");
+      }
+      // The guard-based continuation can finish its own already-promoted
+      // checkpoint. Only explicit promotion admission can move an old ref.
+      const samePromotedOriginal = originalJournal?.phase === "prepared"
+        && /^[a-f0-9]{64}$/u.test(originalJournal.authorityHash ?? "") && !prefix && !forwardPreparation && !preparationGuard;
+      const original = nativeAwaitRecovery ?? (samePromotedOriginal ? {
+        operationId: awaitOperationId, workspaceId, taskId: appendTaskId,
+        resultCommit: requestedTasks.find(task => task.taskId === appendTaskId)?.resultCommit,
+        preparedPromotion: { journalHash: sha256(await awaitEvidenceBytes(journalFile)) },
+      } : null);
+      const interrupted = original?.preparedPromotion;
+      if (interrupted && (workspaceId !== original.workspaceId || !commitPrepared
+          || awaitOperationId !== original.operationId || forwardPreparation || preparationGuard
+          || !requestedTasks.some(task => task.taskId === original.taskId
+            && task.resultCommit === original.resultCommit))) {
+        throw interruptedAwaitRefusal("original Accept owner or selected result changed");
       }
       const preparedPromotion = interrupted
-        ? await this.#readInterruptedAwait(layout, initial, nativeAwaitRecovery, interrupted.journalHash)
+        ? await this.#readInterruptedAwait(layout, initial, original, interrupted.journalHash)
         : null;
-      if (awaitOperationId && !nativeAwaitRecovery) {
-        const journal = await readJson(path.join(layout.root, "native-preparation.json"));
-        if (journal?.phase === "prepared" && journal.requestId !== awaitOperationId) {
-          throw interruptedAwaitRefusal("unresolved preparation needs its original reconciliation");
-        }
+      if (reviewedAwaitContinuation && (!samePromotedOriginal
+          || interrupted.journalHash !== reviewedAwaitContinuation.journalHash
+          || originalJournal.commonGitAppend?.reviewedHistoryBase !== reviewedAwaitContinuation.reviewedHistoryBase)) {
+        throw interruptedAwaitRefusal("original reviewed preparation changed");
       }
-      const archive = nativeAwaitRecovery && !interrupted ? await archivePublishedNotesCheckout({
+      if (samePromotedOriginal && (preparedPromotion.oldCheckpoint || preparedPromotion.branch !== originalJournal.target
+          || preparedPromotion.checkout !== PRERELEASE_REF)) {
+        throw interruptedAwaitRefusal("original still requires promotion admission");
+      }
+      const sealedManifest = preparedPromotion?.journal.authorityHash
+        ? await readSharedReleaseEvidence(layout.evidenceRoot, preparedPromotion.journal.manifestHash) : null;
+      const tasks = sealedManifest ? normalizedFrozenTasks(sealedManifest.tasks) : requestedTasks;
+      if (sealedManifest && !sameFrozenSelection(tasks, requestedTasks)) {
+        throw interruptedAwaitRefusal("original selected results changed");
+      }
+      const archive = nativeAwaitRecovery && !interrupted && !layout.shared ? await archivePublishedNotesCheckout({
         layout: { ...layout, primaryRoot: initial.root }, original: nativeAwaitRecovery.predecessor ?? nativeAwaitRecovery,
         successor: nativeAwaitRecovery.predecessor ? nativeAwaitRecovery : null,
         frozenTasks: tasks, publishedRevision: published, validate: validateArchive,
@@ -1393,14 +2071,28 @@ export class TaskIntegrationGitService {
       }) : null;
       // Forward custody never recreates a missing clone or rewrites its marker
       // before accounting for the original effects. Missing/partial stays put.
-      if (forwardPreparation && nativeAwaitRecovery) throw new Error("Forward preparation cannot archive another Await original");
-      const clone = preparedPromotion?.clone ?? (forwardPreparation && !this.#isolationContext
-        ? { ...layout, ...await assertReleaseCloneForPublication({ repositoryRoot: layout.releaseRoot }) }
-        : await this.#ensureClone(initial, [baseCommit, ...tasks.map(task => task.resultCommit)]));
+      if (forwardPreparation && nativeAwaitRecovery) throw new Error("Forward preparation cannot archive another Accept original");
+      const clone = preparedPromotion?.clone ?? (prefix || forwardPreparation && !this.#isolationContext
+        ? { ...layout, ...await this.#assertManagedReleaseCheckout(layout) }
+        : await this.#ensureClone(initial, [baseCommit, ...tasks.map(task => task.resultCommit)], layout));
+      if (prefix && (!samePath(clone.primaryRoot, initial.root)
+          || !samePath(clone.primaryGitCommonDir, initial.commonDir))) {
+        throw new Error("Confirmed PreRelease repository changed before append");
+      }
       if (this.#isolationContext) await this.#assertIsolationClone(clone, this.#isolationContext);
       const git = (args, options = {}) => runGit(args, { ...options, cwd: clone.releaseRoot, timeoutMs: null });
       const checkpoint = preparedPromotion ? preparedPromotion.journal.before.checkpoint
         : await readJson(clone.checkpointFile);
+      if (!commitPrepared && !preparationGuard && !forwardPreparation && !nativeAwaitRecovery
+          && checkpoint?.planRevision === revision && checkpoint.baseCommit === baseCommit) {
+        const prepared = await this.frozenCandidate(initial.root);
+        if (prepared.manifest.commonGitAppend || clone.shared) {
+          if (!sameFrozenSelection(prepared.manifest.tasks, tasks)) throw new Error("Prepared PreRelease selection changed");
+          if (validateBeforeCommit) await validateBeforeCommit();
+          return { ...prepared, branch: RELEASE_BRANCH, independentGitCommonDir: !clone.shared,
+            frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId) };
+        }
+      }
       if (forwardPreparation) {
         if (!preparationGuard || !preflightRequestId || typeof commitPrepared !== "function"
             || typeof forwardPreparation.observeEffects !== "function") throw new Error("Forward preparation owning boundaries are incomplete");
@@ -1504,7 +2196,7 @@ export class TaskIntegrationGitService {
             originalAuthority: this.#historicalChangelogOriginal(localSource),
             repositoryRoot: initial.root, adoptionGit: (args, options = {}) => runGit(args, { ...options, cwd: initial.root }),
             primaryMainCommit: current.mainCommit, publishedRevision: published, planRevision: revision,
-            tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }) });
+            tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment });
           await validateBeforeCommit();
           const result = { ...source, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId),
             reused: true, forwardAdoptedOriginal: true };
@@ -1522,7 +2214,7 @@ export class TaskIntegrationGitService {
             || await runGit(["symbolic-ref", "HEAD"], { cwd: clone.releaseRoot }) !== "refs/heads/main"
             || await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: clone.releaseRoot })
             || await gitMaybe(["rev-parse", "refs/heads/PreRelease^{commit}"], { cwd: clone.releaseRoot })) {
-          throw Object.assign(new Error("Failed Await successor requires an exact fresh clone"), { code: "AWAIT_PREPARATION_UNKNOWN" });
+          throw Object.assign(new Error("Failed Accept successor requires an exact fresh clone"), { code: "AWAIT_PREPARATION_UNKNOWN" });
         }
       }
       if (preserveFrozen && ["freezing", "frozen"].includes(checkpoint?.phase)) throw new ReleaseCandidateFrozenError();
@@ -1548,12 +2240,14 @@ export class TaskIntegrationGitService {
       // owner completed, ordinary later selections read their exact objects
       // from the registered primary without changing either repository's config.
       const workspace = authority?.phase === "completed" && !forwardPreparation ? initial.root : "workspace";
+      const incoming = prefix ? tasks.find(task => task.taskId === appendTaskId) : null;
+      if (prefix && !incoming) throw new Error("Confirmed PreRelease append requires its exact result");
       // Operational source objects are verification inputs, not merge bases.
       await measureTaskOperation("native:release-inputs", async () => {
         const commits = [...new Set([baseCommit, ...(localSource ? [localSource.sourceBaseCommit] : []),
-          ...tasks.map(task => task.resultCommit)])];
+          ...(prefix ? [incoming.resultCommit] : tasks.map(task => task.resultCommit))])];
         const trackingMain = "refs/remotes/workspace/main";
-        const queries = [...commits, trackingMain];
+        const queries = prefix ? commits : [...commits, trackingMain];
         const available = String(await git(["--no-replace-objects", "cat-file",
           "--batch-check=%(objectname) %(objecttype)"], { input: queries.join("\n") + "\n" })).split(/\r?\n/u);
         if (available.length !== queries.length) throw new Error("Native release input lookup is malformed");
@@ -1562,11 +2256,17 @@ export class TaskIntegrationGitService {
           if (missing.length) throw interruptedAwaitRefusal("exact prepared input is missing");
           return;
         }
-        const trackingChanged = available.at(-1) !== initial.mainCommit + " commit";
+        if (clone.shared) {
+          if (missing.length) throw new Error("An exact PreRelease input is missing from the shared Git repository");
+          return;
+        }
+        const trackingChanged = !prefix && available.at(-1) !== initial.mainCommit + " commit";
         if (!trackingChanged && !missing.length) return;
         const refspecs = [...(trackingChanged ? ["+refs/heads/main:" + trackingMain] : []), ...missing];
-        await git(["-c", "fetch.unpackLimit=1", "fetch", "--prune", workspace, "--stdin"],
-          { input: refspecs.join("\n") + "\n" });
+        const fetch = prefix
+          ? ["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", initial.root, "--stdin"]
+          : ["fetch", "--prune", workspace, "--stdin"];
+        await git(["-c", "fetch.unpackLimit=1", ...fetch], { input: refspecs.join("\n") + "\n" });
       });
       const derivedRequest = { projectRoot: initial.root, provenance: baseProvenance, planRevision: revision, tasks };
       const derived = this.#derivedLocalSourceProof(derivedRequest);
@@ -1582,24 +2282,149 @@ export class TaskIntegrationGitService {
           primaryMainCommit: (await primarySnapshot(initial.root)).mainCommit,
           publishedRevision: await durablePublishedRevision(this.#environment, initial.root),
           planRevision: revision, tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }),
+          environment: this.#environment,
         })) : null);
       if (derived) await assertLocalSourceCurrent();
-      const historyRequest = { projectRoot: initial.root, provenance, planRevision: revision, tasks };
-      const historyAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, primary: initial, verifiedLocalSource });
-      if (historyAuthority?.publishedMetadata) historyRequest.expectedPublishedMetadata = historyAuthority.publishedMetadata;
       const historyGit = (args, options) => git(["--no-replace-objects", ...args], options);
+      const historyIncoming = prefix && incoming.baseCommit && incoming.baseCommit !== baseCommit
+        && await gitMaybe(["--no-replace-objects", "merge-base", "--is-ancestor",
+          incoming.resultCommit, prefix.head], { cwd: initial.root }) !== null
+        ? { ...incoming, baseCommit: await historicalSelectedBase(historyGit, baseCommit, incoming) } : incoming;
+      const incomingPaths = prefix ? await changedReleasePaths(historyGit, historyIncoming.baseCommit || baseCommit, incoming.resultCommit) : null;
+      const needsReviewedMain = prefix?.reviewedMain && incoming.baseCommit !== baseCommit
+        && await gitMaybe(["--no-replace-objects", "merge-base", "--is-ancestor", incoming.baseCommit, baseCommit],
+          { cwd: initial.root }) === null;
+      const reviewedHistoryBase = preparedPromotion?.journal.commonGitAppend?.reviewedHistoryBase
+        ?? (needsReviewedMain ? incoming.baseCommit : null);
+      const verifyReviewedHistoryBase = async () => {
+        if (reviewedHistoryBase && await this.#reviewedAppendMain(initial.root, await this.#layout(initial.root),
+          workspaceId, provenance?.publishedBaseCommit) !== reviewedHistoryBase) {
+          if (reviewedAwaitContinuation) throw interruptedAwaitRefusal("reviewed main or publication changed before the original Accept");
+          throw new Error("Confirmed PreRelease reviewed main changed before Accept");
+        }
+      };
+      await verifyReviewedHistoryBase();
+      const needsHistoryAuthority = !prefix || incomingPaths.some(file => file !== "CHANGELOG.md"
+        && /(?:^|\/)(?:CHANGELOG\.md|package(?:-lock)?\.json)$/iu.test(file));
+      const historyTasks = prefix ? [historyIncoming] : reviewedHistoryBase
+        ? tasks.filter(task => task.taskId === appendTaskId) : tasks;
+      const historyRequest = { projectRoot: initial.root, provenance, planRevision: revision, tasks: historyTasks };
+      const historyAuthority = reviewedHistoryBase ? { agreedMainMetadataBase: reviewedHistoryBase, adoptions: [] }
+        : needsHistoryAuthority ? await this.#nativeHistoryAuthority({
+        ...historyRequest, primary: prefix ? undefined : initial, verifiedLocalSource,
+      }) : null;
+      if (historyAuthority?.publishedMetadata) historyRequest.expectedPublishedMetadata = historyAuthority.publishedMetadata;
       let assertLegacyMetadataCurrent;
       await measureTaskOperation("native:task-histories", () => assertNativeTaskHistories({
-        git: historyGit, baseCommit, tasks, historyAuthority, testRepositoryRoot: initial.root,
+        git: historyGit, baseCommit: reviewedHistoryBase ?? baseCommit, tasks: historyTasks, historyAuthority, testRepositoryRoot: initial.root,
         onVerified: recheck => { assertLegacyMetadataCurrent = recheck; },
       }));
-      const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision, baseCommit, tasks };
-      const mergeRoot = path.join(layout.root, "native-merges", sha256(stableManifest(identity)).slice(0, 24));
+      // Reading an unchanged Await set must retain an already accepted append.
+      // Set changes (including Return) still enter their existing rebuild path.
+      if (!appendTaskId && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard
+          && !preflightRequestId && checkpoint?.phase === "prepared" && checkpoint.planRevision === revision
+          && checkpoint.baseCommit === baseCommit && stableManifest(checkpoint.baseProvenance ?? null) === stableManifest(provenance)
+          && /^[a-f0-9]{64}$/u.test(checkpoint.manifestHash ?? "")) {
+        const bytes = await readFile(path.join(clone.evidenceRoot, checkpoint.manifestHash + ".json"));
+        const manifest = JSON.parse(bytes);
+        if (manifest.awaitAppend && sha256(bytes) === checkpoint.manifestHash
+            && manifest.workspaceId === workspaceId && sameFrozenSelection(manifest.tasks, tasks)) {
+          const retained = await this.frozenCandidate(initial.root);
+          await assertAwaitRetainedContent({ git: historyGit, tasks, awaitAppend: manifest.awaitAppend,
+            head: retained.preReleaseHead, tree: retained.tree });
+          await validateBeforeCommit?.();
+          const result = { ...retained, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId), reused: true };
+          if (commitPrepared) await commitPrepared(result);
+          return result;
+        }
+      }
+      const commonGitAppend = preparedPromotion?.journal.commonGitAppend ?? ((clone.shared || prefix) && commitPrepared
+          && awaitOperationId && appendTaskId && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard ? {
+        before: await git(["rev-parse", `${PRERELEASE_REF}^{commit}`]), taskId: appendTaskId,
+        previousManifestHash: checkpoint.manifestHash, previousHead: checkpoint.preReleaseHead,
+        contentReplayBase: baseCommit,
+        ...(reviewedHistoryBase ? { reviewedHistoryBase } : {}),
+      } : null);
+      const readEvidence = hash => readSharedReleaseEvidence(clone.evidenceRoot, hash);
+      const prior = commonGitAppend ? releaseContentWitness(historyGit, commonGitAppend.previousHead,
+        prefix?.manifest ?? await readEvidence(commonGitAppend.previousManifestHash), readEvidence) : null;
+      if (commonGitAppend && !preparedPromotion) {
+        const head = await git(["rev-parse", "HEAD^{commit}"]);
+        if (head !== commonGitAppend.before || await git(["symbolic-ref", "HEAD"]) !== PRERELEASE_REF) {
+          throw new Error("Shared PreRelease checkout is not attached at the candidate head");
+        }
+        if (prefix) {
+          if (head !== prefix.head || checkpoint.manifestHash !== prefix.manifestHash
+              || checkpoint.preReleaseHead !== prefix.head) throw new Error("Confirmed PreRelease advanced during append");
+        } else {
+          await git(["merge-base", "--is-ancestor", checkpoint.preReleaseHead, head]);
+          await git(["merge-base", "--is-ancestor", baseCommit, head]);
+        }
+        const selected = new Map(tasks.map(task => [task.taskId, task.resultCommit]));
+        if (prior.tasks.some(task => selected.get(task.taskId) !== task.resultCommit)) {
+          throw new Error("Shared PreRelease prior selection changed before append");
+        }
+      }
+      const beforeAppend = !commonGitAppend && appendTaskId && awaitOperationId && commitPrepared && !preparedPromotion && !nativeAwaitRecovery
+        && !preflightRequestId && !forwardPreparation && !preparationGuard
+        ? await git(["rev-parse", "--verify", "--quiet", `${branchRef}^{commit}`], { acceptableExitCodes: [1] }) : null;
+      const awaitAppend = preparedPromotion?.journal.awaitAppend
+        ?? (beforeAppend ? { before: beforeAppend, taskId: appendTaskId } : null);
+      const append = commonGitAppend ?? awaitAppend;
+      const mergeBase = append?.before ?? baseCommit;
+      const mergeTasks = append ? tasks.filter(task => task.taskId === append.taskId) : tasks;
+      if (append && mergeTasks.length !== 1) throw new Error("PreRelease requires one exact Test result");
+      const identity = { policy: NATIVE_RELEASE_POLICY, workspaceId, planRevision: revision,
+        baseCommit: mergeBase, tasks: mergeTasks, ...(commonGitAppend ? { commonGitAppend } : awaitAppend ? { awaitAppend } : {}) };
+      const retainedTasks = commonGitAppend ? tasks.filter(task => task.taskId !== commonGitAppend.taskId) : [];
+      let releasePaths = sealedManifest?.retainedReleasePaths;
+      const verifyCommonRetained = (git, head, tree) => commonGitAppend ? measureTaskOperation("native:await-retained", async () => {
+        if (prefix) {
+          const retained = new Set(prefix.manifest.retainedReleasePaths);
+          if (!prefix.manifest.retainedReleasePaths) {
+            for (const file of await changedReleasePaths(historyGit, baseCommit, prefix.head)) retained.add(file);
+            for (const task of prefix.tasks) {
+              for (const file of await changedReleasePaths(historyGit, task.baseCommit ?? baseCommit, task.resultCommit)) {
+                retained.add(file);
+              }
+            }
+          }
+          const changed = await changedReleasePaths(git, prefix.head, head);
+          releasePaths = [...new Set([...retained, ...changed, ...incomingPaths])].sort();
+          // The previous terminal proof already verifies its exact tree. Only
+          // changes to that selected path set can invalidate the saved proof.
+          if (!changed.some(file => retained.has(file))) return;
+          // Replay may carry an accepted edit to a rename destination outside the prior path index.
+          if (clone.shared && Array.isArray(prefix.manifest.retainedReleasePaths)
+              && stableManifest(retainedTasks) === stableManifest(prefix.tasks)) {
+            return measureTaskOperation("native:await-retained-delta",
+              () => assertRetainedReleasePathDelta({ git: historyGit, tasks: retainedTasks, head, tree,
+                contentBase: prior.baseCommit, paths: changed, prefix: { head: prefix.head, tree: prefix.tree } }));
+          }
+        }
+        await assertRetainedReleaseResults(git, retainedTasks, head, tree, prior);
+      }) : undefined;
+      const mergeKey = sha256(stableManifest(identity));
+      const captureId = mergeKey.slice(0, 24);
+      const legacyMergeRoot = path.join(layout.root, "native-merges", captureId);
+      const legacyCapture = appendTaskId && await existingNativeMergeCapture(legacyMergeRoot, identity);
+      // Reopen an issued capture in place. New Accept scratch belongs to its
+      // incoming Task, even while the authoritative PreRelease is standalone.
+      const mergeRoot = appendTaskId && !legacyCapture
+        ? path.join(this.dataDir, "task-worktrees", normalizedTaskId(appendTaskId),
+          "accept", taskRepositoryKey(initial.root), captureId)
+        : legacyMergeRoot;
+      const preparedTargetRef = `refs/agent-hub/await-prepared/${mergeKey}`;
+      const verifyRetained = (git, head, tree) => awaitAppend
+        ? measureTaskOperation("native:await-retained-content", () => assertAwaitRetainedContent({
+          git, tasks, awaitAppend, head, tree,
+        })) : null;
       const canWitness = typeof readAcceptedAwaitOutcome === "function" && awaitOperationId && commitPrepared
         && !nativeAwaitRecovery && !forwardPreparation && !preparationGuard && !localSource;
-      const proofAuthority = canWitness ? taskGitIdentityHash({ repositoryRoot: initial.root,
-        primaryGitCommonDir: initial.commonDir, baseProvenance: provenance, historyAuthority }) : null;
-      const readAcceptedPrefix = canWitness && checkpoint?.phase === "prepared" ? () =>
+      const proofAuthority = sealedManifest ? preparedPromotion.journal.authorityHash : canWitness
+        ? taskGitIdentityHash({ repositoryRoot: initial.root, primaryGitCommonDir: initial.commonDir,
+          baseProvenance: provenance, historyAuthority }) : null;
+      const readAcceptedPrefix = !append && canWitness && checkpoint?.phase === "prepared" ? () =>
         measureTaskOperation("native:accepted-prefix", async () => {
           const bytes = await awaitEvidenceBytes(path.join(layout.root, "native-preparation.json"), { optional: true });
           const previous = bytes && JSON.parse(bytes);
@@ -1614,10 +2439,10 @@ export class TaskIntegrationGitService {
               || !proof || stableManifest(proof) !== stableManifest(expected)) return null;
           if (!/^[a-f0-9]{64}$/u.test(expected.manifestHash) || !/^[a-f0-9]{40}$/u.test(expected.tree)) return null;
           const manifestFile = path.join(clone.evidenceRoot, expected.manifestHash + ".json");
-          if (!samePath(checkpoint.manifestFile, manifestFile)) throw new Error("Accepted Await manifest path changed");
+          if (!samePath(checkpoint.manifestFile, manifestFile)) throw new Error("Accepted PreRelease manifest path changed");
           await assertPlainIsolationPath(clone.evidenceRoot);
           const manifestBytes = await awaitEvidenceBytes(manifestFile);
-          if (sha256(manifestBytes) !== expected.manifestHash) throw new Error("Accepted Await manifest changed");
+          if (sha256(manifestBytes) !== expected.manifestHash) throw new Error("Accepted PreRelease manifest changed");
           const old = JSON.parse(manifestBytes);
           const oldTasks = normalizedFrozenTasks(old.tasks);
           // Keep Windows Git argv bounded. Larger prefixes use the existing
@@ -1638,7 +2463,7 @@ export class TaskIntegrationGitService {
                 && /^[a-f0-9]{40}$/u.test(step.commit))) return null;
           const current = await git(["--no-replace-objects", "rev-parse", "refs/heads/PreRelease^{commit}", "refs/heads/PreRelease^{tree}"]);
           if (current.split(/\r?\n/u).join(" ") !== expected.head + " " + expected.tree) {
-            throw new Error("Accepted Await PreRelease ref changed");
+            throw new Error("Accepted PreRelease PreRelease ref changed");
           }
           recordTaskOperationTiming("native:accepted-prefix-size", { count: oldTasks.length });
           return { head: expected.head, tree: expected.tree, merges: old.merges,
@@ -1647,7 +2472,7 @@ export class TaskIntegrationGitService {
             sourceJournalHash: sha256(bytes) };
         }) : null;
       const readLegacyReuseBinding = async () => measureTaskOperation("native:legacy-prepared-verify", async () => {
-        if (checkpoint?.phase !== "prepared" || checkpoint.baseCommit !== baseCommit
+        if (append || checkpoint?.phase !== "prepared" || checkpoint.baseCommit !== baseCommit
             || stableManifest(checkpoint.baseProvenance ?? null) !== stableManifest(provenance ?? null)) return null;
         const retained = await this.frozenCandidate(initial.root);
         const manifestBytes = await readFile(retained.manifestFile);
@@ -1675,6 +2500,7 @@ export class TaskIntegrationGitService {
         }
         return { root: oldRoot, identityHash: taskGitIdentityHash(oldIdentity), head: retained.preReleaseHead,
           tree: retained.tree, journalHash: sha256(bytes), mergesHash: taskGitIdentityHash(old.merges),
+          ordinaryGitObjects: state.ordinaryGitObjects === true, merges: old.merges,
           verifyInRepository: retainedGit => assertNativePreparedComposition({ git: retainedGit, baseCommit,
             tasks: oldTasks, merges: old.merges, head: retained.preReleaseHead, tree: retained.tree,
              identity: oldIdentity, historyAuthority: oldAuthority, testRepositoryRoot: initial.root }),
@@ -1686,31 +2512,102 @@ export class TaskIntegrationGitService {
         const state = JSON.parse(await awaitEvidenceBytes(path.join(mergeRoot, "merge.json")));
         const { target: head, targetTree: tree } = preparedPromotion.journal;
         if (state.version !== 1 || stableManifest(state.identity) !== stableManifest(identity)
-            || state.next !== tasks.length || state.conflict || state.merging || state.provisioningObjects
+            || state.next !== mergeTasks.length || state.conflict || state.merging || state.provisioningObjects
             || state.head !== head) throw interruptedAwaitRefusal("completed native selection differs");
-        await preparationObjectStore().withInputMath({
-          sourceRoot: clone.releaseRoot, inputs: [head, baseCommit, ...tasks.map(task => task.resultCommit)],
-        }, ({ repository }) => assertNativeMergedResults({
-          git: (args, options = {}) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repository }),
-          baseCommit, tasks, merges: state.merges, head, tree, identity,
-        }));
-        return { head, tree, merges: state.merges };
+        if (state.ordinaryGitObjects === true || clone.shared) {
+          await assertNativeMergedResults({ git: historyGit, baseCommit: mergeBase, tasks: mergeTasks, merges: state.merges, head, tree, identity });
+          await verifyRetained(historyGit, head, tree);
+        } else {
+          await preparationObjectStore().withInputMath({
+            sourceRoot: clone.releaseRoot, inputs: [head, mergeBase, ...mergeTasks.map(task => task.resultCommit)],
+          }, async ({ repository }) => {
+            const git = (args, options = {}) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repository });
+            await assertNativeMergedResults({ git, baseCommit: mergeBase, tasks: mergeTasks, merges: state.merges, head, tree, identity });
+            await verifyRetained(git, head, tree);
+          });
+        }
+        return { head, tree, merges: state.merges,
+          ...(state.ordinaryGitObjects === true ? { preparedTargetRef } : {}) };
       };
-      const composition = preparedPromotion ? await readPreparedComposition() : await mergeSelectedResults({
-        root: mergeRoot, sourceRoot: clone.releaseRoot, baseCommit, tasks, identity,
-        reuseContext: { repositoryRoot: initial.root, primaryGitCommonDir: initial.commonDir,
+      let directComposition = null, acceptedPrefix;
+      if (!preparedPromotion) {
+        const stateFile = path.join(mergeRoot, "merge.json");
+        await assertPlainIsolationPath(mergeRoot);
+        const saved = await awaitEvidenceBytes(stateFile, { optional: true });
+        const state = saved ? JSON.parse(saved) : null;
+        if (state?.ordinaryGitObjects === true) {
+          if (state.version !== 1 || stableManifest(state.identity) !== stableManifest(identity)
+              || state.next !== mergeTasks.length || state.conflict || state.merging || state.provisioningObjects) {
+            throw interruptedAwaitRefusal("completed native selection differs");
+          }
+          const { head, tree, merges } = state;
+          await assertNativeMergedResults({ git: historyGit, baseCommit: mergeBase, tasks: mergeTasks, merges, head, tree, identity });
+          await verifyRetained(historyGit, head, tree);
+          directComposition = { head, tree, merges, preparedTargetRef };
+        } else if (!state && awaitOperationId && commitPrepared && !nativeAwaitRecovery
+            && !forwardPreparation && !preparationGuard) {
+          acceptedPrefix = await readAcceptedPrefix?.();
+          if (!awaitAppend && checkpoint && !acceptedPrefix) {
+            const legacy = await readLegacyReuseBinding();
+            if (legacy?.ordinaryGitObjects) {
+              await legacy.verifyInRepository(historyGit);
+              if (!await legacy.unchanged()) throw new Error("Retained prepared prefix custody changed");
+              acceptedPrefix = { head: legacy.head, tree: legacy.tree, merges: legacy.merges };
+              recordTaskOperationTiming("native:prefix-reused", { count: legacy.merges.length });
+            }
+          }
+          if (append || !checkpoint || acceptedPrefix) {
+            directComposition = await prepareNativeGitObjects({
+              git: historyGit, baseCommit: mergeBase, tasks: mergeTasks, identity, prefix: acceptedPrefix,
+            });
+            if (directComposition) {
+              const { head, tree, merges } = directComposition;
+              await verifyRetained(historyGit, head, tree);
+              await git(["update-ref", preparedTargetRef, head]);
+              await mkdir(mergeRoot, { recursive: true });
+              await writeJsonAtomic(stateFile, { version: 1, identity, next: mergeTasks.length,
+                head, tree, merges, ordinaryGitObjects: true });
+              directComposition.preparedTargetRef = preparedTargetRef;
+            }
+          }
+        }
+      }
+      const conflictWorktree = async ({ repository, identityHash }, provision) => {
+        const gitAt = (cwd, args) => runGit(args, { cwd });
+        const reason = `Agent Hub PreRelease conflict ${identityHash}`;
+        await assertPlainIsolationPath(repository);
+        if (provision && !await stat(repository).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        })) await git(["worktree", "add", "--detach", "--lock", "--reason", reason, repository, mergeBase]);
+        const gitDir = await assertOwnedLinkedCheckout({ root: repository, primaryRoot: initial.root,
+          commonDir: initial.commonDir, reason, gitAt });
+        return { kind: RELEASE_WORKTREE_KIND, gitDir };
+      };
+      const composition = preparedPromotion ? await readPreparedComposition() : directComposition ?? await mergeSelectedResults({
+        root: mergeRoot, sourceRoot: clone.releaseRoot, baseCommit: mergeBase, tasks: mergeTasks, identity,
+        reuseContext: append || clone.shared ? null : { repositoryRoot: initial.root, primaryGitCommonDir: initial.commonDir,
           baseProvenance: provenance ?? null, historyAuthority: historyAuthority ?? null },
         readLegacyReuseBinding,
-        readAcceptedPrefix,
-        deliveredHead: checkpoint?.preReleaseHead ?? null,
-        deferEmptyPrefixDiscovery: Boolean(awaitOperationId && !checkpoint && !forwardPreparation
+        readAcceptedPrefix: acceptedPrefix === undefined ? readAcceptedPrefix : () => acceptedPrefix,
+        deliveredHead: append ? null : checkpoint?.preReleaseHead ?? null,
+        deferEmptyPrefixDiscovery: Boolean(append || awaitOperationId && !checkpoint && !forwardPreparation
           && !preparationGuard && !nativeAwaitRecovery),
         gitAt: (cwd, args, options = {}) => runGit(args, { ...options, cwd, timeoutMs: null }),
         readJson, writeJson: writeJsonAtomic,
-        provisionNativeObjects: input => preparationObjectStore().provision({ ...input, reusableSource: clone.objectStorage ?? null,
+        provisionNativeObjects: input => clone.shared ? conflictWorktree(input, true) : preparationObjectStore().provision({ ...input,
           identityHash: taskGitIdentityHash({ repository: input.repository, identityHash: input.identityHash }) }),
-        verifyNativeObjects: input => preparationObjectStore().assertConsumer({ ...input,
-          identityHash: taskGitIdentityHash({ repository: input.repository, identityHash: input.identityHash }) }),
+        verifyNativeObjects: async input => {
+          if (!clone.shared) return preparationObjectStore().assertConsumer({ ...input,
+            identityHash: taskGitIdentityHash({ repository: input.repository, identityHash: input.identityHash }) });
+          if (stableManifest(await conflictWorktree(input, false)) !== stableManifest(input.storage)) {
+            throw new Error("Shared native merge worktree custody changed");
+          }
+        },
+      }).then(async composition => {
+        await verifyRetained((args, options) => runGit(["--no-replace-objects", ...args],
+          { ...options, cwd: composition.root }), composition.head, composition.tree);
+        return composition;
       }).catch(error => {
         // Only private native staging has changed at this boundary. Keep its
         // issued checkout for resolution without making a definite conflict
@@ -1727,6 +2624,13 @@ export class TaskIntegrationGitService {
         }
         throw error;
       });
+      if (commonGitAppend) {
+        const git = composition.root
+          ? (args, options) => runGit(["--no-replace-objects", ...args], { ...options, cwd: composition.root })
+          : historyGit;
+        const verifyRetained = (head, tree) => verifyCommonRetained(git, head, tree);
+        await verifyRetained(composition.head, composition.tree);
+      }
       // Exact approved tree follows the verified native ordered merge history.
       // Legacy per-file owned-union projection is not a native authority.
       if (preparationGuard && (composition.tree !== preparationGuard.approvedTree
@@ -1745,7 +2649,7 @@ export class TaskIntegrationGitService {
         }
         cutover = manifest.cutover ?? null;
       } else {
-        cutover = archive?.cutover ?? await this.#nativeCutover(clone, checkpoint);
+        cutover = prefix ? prefix.manifest.cutover : archive?.cutover ?? await this.#nativeCutover(clone, checkpoint);
       }
       const manifest = {
         schemaVersion: 2, compositionPolicy: NATIVE_RELEASE_POLICY,
@@ -1761,13 +2665,13 @@ export class TaskIntegrationGitService {
         releaseRoot: clone.releaseRoot, releaseGitCommonDir: clone.releaseGitCommonDir,
         baseCommit, ...(provenance ? { baseProvenance: provenance } : {}),
         tasks, merges: composition.merges,
+        ...(releasePaths ? { retainedReleasePaths: releasePaths } : {}),
+        ...(commonGitAppend ? { commonGitAppend } : awaitAppend ? { awaitAppend } : {}),
         ...(cutover ? { cutover } : {}),
       };
       const manifestText = stableManifest(manifest);
       const manifestHash = sha256(manifestText);
       const manifestFile = path.join(clone.evidenceRoot, `${manifestHash}.json`);
-      const branchRef = `refs/heads/${RELEASE_BRANCH}`;
-      const journalFile = path.join(layout.root, "native-preparation.json");
       let journal = preparedPromotion?.journal ?? await readJson(journalFile);
       if (preparedPromotion && journal.manifestHash !== manifestHash) {
         throw interruptedAwaitRefusal("original prepared manifest, publication or selected set differs");
@@ -1776,12 +2680,13 @@ export class TaskIntegrationGitService {
         schemaVersion: 2, phase: "prepared", compositionPolicy: NATIVE_RELEASE_POLICY,
         planRevision: revision, manifestHash, manifestFile, baseCommit,
         ...(provenance ? { baseProvenance: provenance } : {}), preReleaseHead: composition.head,
+        ...(canWitness || preparedPromotion?.journal.authorityHash ? { acceptOperationId: awaitOperationId } : {}),
         ...(preflightRequestId ? { preflightRequestId: String(preflightRequestId) } : {}),
         ...(preparationGuard ? { preparationIdentity: manifest.preparationIdentity } : {}),
       };
       let interruptedJournalHash = interrupted?.journalHash;
       const readPromotion = async () => {
-        const current = await this.#readInterruptedAwait(layout, initial, nativeAwaitRecovery, interruptedJournalHash);
+        const current = await this.#readInterruptedAwait(layout, initial, original, interruptedJournalHash);
         await assertPlainIsolationPath(clone.evidenceRoot);
         const existingManifest = await awaitEvidenceBytes(manifestFile, { optional: true });
         if ((existingManifest && !existingManifest.equals(Buffer.from(manifestText)))
@@ -1794,7 +2699,10 @@ export class TaskIntegrationGitService {
         return current;
       };
       const verifyPromotedCheckout = async () => {
-        if ((await readPromotion()).oldCheckpoint) throw interruptedAwaitRefusal("new checkpoint was not confirmed");
+        const current = await readPromotion();
+        if (current.oldCheckpoint || current.branch !== composition.head || current.checkout !== branchRef) {
+          throw interruptedAwaitRefusal("original still requires promotion admission");
+        }
       };
       if (archive && journal?.phase === "published-notes-archived") journal = null;
       if (journal && journal.phase !== "completed" && journal.phase !== "rolled_back"
@@ -1802,12 +2710,39 @@ export class TaskIntegrationGitService {
         throw Object.assign(new Error("A different native preparation remains unresolved"), { code: "AWAIT_PREPARATION_UNKNOWN" });
       }
       const validate = async ({ final = false } = {}) => measureTaskOperation("native:promotion-authority", async () => {
-        if (typeof validateBeforeCommit === "function") await validateBeforeCommit({ final });
+        if (typeof validateBeforeCommit === "function") {
+          await validateBeforeCommit({ final, ...(ordinaryAwait && canWitness ? { deferGitBaseValidation: true } : {}) });
+        }
         await validatePreparationMain();
+        await verifyReviewedHistoryBase();
+        if (reviewedAwaitContinuation) {
+          await promotionLease.assertOwned();
+          await assertPreparationProcessOwned();
+          if (assertLegacyMetadataCurrent) await assertLegacyMetadataCurrent();
+          return;
+        }
+        if (prefix) {
+          await promotionLease.assertOwned();
+          await assertPreparationProcessOwned();
+          const expected = final ? sha256(stableManifest(nextCheckpoint)) : prefix.checkpointHash;
+          const liveCheckpoint = await awaitEvidenceBytes(clone.checkpointFile, { optional: true });
+          if (!liveCheckpoint || sha256(liveCheckpoint) !== expected) {
+            throw Object.assign(new Error("Confirmed PreRelease checkpoint changed during append"),
+              { code: "AWAIT_PREPARATION_UNKNOWN" });
+          }
+          if (assertLegacyMetadataCurrent) await assertLegacyMetadataCurrent();
+          if (needsHistoryAuthority && !reviewedHistoryBase) {
+            const currentAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, expectedPublishedRevision: published });
+            if (taskGitIdentityHash(currentAuthority) !== taskGitIdentityHash(historyAuthority)) {
+              throw new Error("Native Task history authority changed during release preparation");
+            }
+          }
+          return;
+        }
         const current = await primarySnapshot(initial.root, primaryOptions);
         assertPrimarySnapshot(current, "native release promotion");
         if (current.mainCommit !== ((localSource ?? nativeSource)?.agreedMainCommit ?? baseCommit) || current.headCommit !== initial.headCommit
-            || current.branchRef !== initial.branchRef
+            || current.branchRef !== initial.branchRef || !samePath(current.commonDir, initial.commonDir)
             || (!ordinaryAwait && (current.dirty.indexFingerprint !== initial.dirty.indexFingerprint
               || current.dirty.fingerprint !== initial.dirty.fingerprint))) {
           throw new Error("Registered primary changed during native release preparation");
@@ -1819,26 +2754,28 @@ export class TaskIntegrationGitService {
             throw new Error("reviewed main authority changed during native PreRelease preparation");
           }
         }
-        if (await durablePublishedRevision(this.#environment, initial.root) !== published) {
-          throw new Error("Publication authority changed during native release preparation");
-        }
         if (assertLegacyMetadataCurrent) await assertLegacyMetadataCurrent();
         if (verifiedLocalSource) await assertLocalSourceCurrent();
-        else {
-          const currentAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, primary: current });
+        if (nativeAwaitRecovery) {
+          const remote = await git(["ls-remote", "origin", "refs/heads/main"]);
+          if (remote.split(/\s/u)[0] !== nativeAwaitRecovery.originMainCommit) {
+            throw Object.assign(new Error("Original Accept origin pin changed"), { code: "AWAIT_PREPARATION_UNKNOWN" });
+          }
+        }
+        if (verifiedLocalSource) {
+          if (await durablePublishedRevision(this.#environment, current.root) !== published) {
+            throw new Error("Publication authority changed during native release preparation");
+          }
+        } else if (!reviewedHistoryBase) {
+          const currentAuthority = await this.#nativeHistoryAuthority({ ...historyRequest, primary: current,
+            expectedPublishedRevision: published });
           if (taskGitIdentityHash(currentAuthority) !== taskGitIdentityHash(historyAuthority)) {
             throw new Error("Native Task history authority changed during release preparation");
           }
         }
-        if (nativeAwaitRecovery) {
-          const remote = await git(["ls-remote", "origin", "refs/heads/main"]);
-          if (remote.split(/\s/u)[0] !== nativeAwaitRecovery.originMainCommit) {
-            throw Object.assign(new Error("Original Await origin pin changed"), { code: "AWAIT_PREPARATION_UNKNOWN" });
-          }
-        }
       });
       const checkoutTrees = new Map([[composition.head, composition.tree]]);
-      const requireCheckout = async (head) => {
+      const requireCheckout = async (head, attached = false) => {
         if (!checkoutTrees.has(head)) {
           checkoutTrees.set(head, await git(["--no-replace-objects", "rev-parse", `${head}^{tree}`]));
         }
@@ -1847,7 +2784,7 @@ export class TaskIntegrationGitService {
           "--no-ahead-behind", "-z", "--untracked-files=all", "--ignore-submodules=none"],
         { rawOutput: true })).split("\0").filter(Boolean);
         if (!status.includes("# branch.oid " + head) || status.some(row => !row.startsWith("# branch."))
-            || indexTree !== checkoutTrees.get(head)) {
+            || (attached && !status.includes("# branch.head " + RELEASE_BRANCH)) || indexTree !== checkoutTrees.get(head)) {
           throw Object.assign(new Error("Native release checkout changed; foreign bytes retained"), { code: "AWAIT_PREPARATION_UNKNOWN" });
         }
       };
@@ -1858,11 +2795,16 @@ export class TaskIntegrationGitService {
       // A fetch only imports objects. Check the live inputs after it, just
       // before creating the new journal and changing the checkout.
       if (!newOrdinaryPromotion) await validate();
-      if (reused) {
+      if (samePromotedOriginal) {
+        // Guard-only recovery may settle the promoted candidate but has no Git promotion permit.
+        await verifyPromotedCheckout();
+      } else if (reused) {
         if (await git(["rev-parse", `${branchRef}^{commit}`]) !== composition.head) throw new Error("Native candidate ref changed");
         await requireCheckout(composition.head);
       } else {
-        if (!preparedPromotion) await git(["-c", "fetch.unpackLimit=1", "fetch", "--no-tags", composition.root, composition.head]);
+        if (!preparedPromotion && !directComposition && !clone.shared && append?.before !== composition.head) {
+          await git(["-c", "fetch.unpackLimit=1", "fetch", "--no-tags", composition.root, composition.head]);
+        }
         if (!journal || ["completed", "rolled_back"].includes(journal.phase)) {
           const before = {
             head: await git(["rev-parse", "HEAD^{commit}"]),
@@ -1874,10 +2816,20 @@ export class TaskIntegrationGitService {
               throw error;
             }))?.toString("base64") ?? null,
           };
+          if (append && before.branch !== append.before) throw new Error("PreRelease changed during Accept append");
           await requireCheckout(before.head);
           if (newOrdinaryPromotion) await validate();
+          if (canWitness) {
+            // The original can read its sealed manifest even if interrupted
+            // before the ref and checkpoint write.
+            await mkdir(clone.evidenceRoot, { recursive: true });
+            if (!await fileExists(manifestFile)) await writeFile(manifestFile, manifestText, { flag: "wx", encoding: "utf8" });
+            else if (sha256(await awaitEvidenceBytes(manifestFile)) !== manifestHash) throw new Error("Native manifest changed");
+          }
           journal = { version: 1, policy: NATIVE_RELEASE_POLICY, phase: "prepared",
             manifestHash, target: composition.head, targetTree: composition.tree, before,
+            ...(commonGitAppend ? { commonGitAppend } : awaitAppend ? { awaitAppend } : {}),
+            ...(canWitness ? { authorityHash: proofAuthority } : {}),
             ...(preflightRequestId || awaitOperationId
               ? { requestId: String(preflightRequestId ?? awaitOperationId) } : {}),
             ...(archive ? { requestId: nativeAwaitRecovery.operationId, publishedNotesArchive: archive.descriptor,
@@ -1925,7 +2877,8 @@ export class TaskIntegrationGitService {
           await git(["update-ref", branchRef, composition.head, journal.before.branch || "0".repeat(40)]);
         }
         if (preparedPromotion) await readPromotion();
-        if (current?.checkout !== branchRef) await git(["symbolic-ref", "HEAD", branchRef]);
+        if (current?.checkout !== branchRef
+            && !(head === composition.head && journal.before.checkout === branchRef)) await git(["symbolic-ref", "HEAD", branchRef]);
         await requireCheckout(composition.head);
         promotionPhase = "checkpoint persistence";
         await mkdir(clone.evidenceRoot, { recursive: true });
@@ -1956,21 +2909,22 @@ export class TaskIntegrationGitService {
         manifestHash, manifestFile, planRevision: revision, manifest, frozenTasks: tasks,
         mergedTaskIds: tasks.map((task) => task.taskId), reused,
         independentGitCommonDir: !samePath(clone.releaseGitCommonDir, initial.commonDir),
-        ...(canWitness ? { nativeAwaitProof: {
+        ...(canWitness || preparedPromotion?.journal.authorityHash ? { nativeAwaitProof: {
           version: 1, operationId: awaitOperationId, workspaceId, repositoryRoot: initial.root, planRevision: revision,
-          manifestHash, head: composition.head, tree: composition.tree, authorityHash: proofAuthority,
+          manifestHash, head: composition.head, tree: composition.tree,
+          authorityHash: proofAuthority,
         } } : {}),
         releaseGitCommonDir: clone.releaseGitCommonDir, primaryGitCommonDir: initial.commonDir,
         primaryPreserved: true, legacyLinkedHolders: initial.legacyLinkedHolders,
-        ...((nativeAwaitRecovery || localSource) ? { verifyNativeAwaitAuthority: async () => {
-          await validate();
+        ...((preparedPromotion || nativeAwaitRecovery || localSource || reviewedHistoryBase) ? { verifyNativeAwaitAuthority: async () => {
+          await validate(reviewedHistoryBase && prefix ? { final: true } : undefined);
           if (preparedPromotion) await verifyPromotedCheckout();
         } } : {}),
       };
       const finalInputsChecked = canWitness && typeof validateBeforeCommit === "function";
       try {
         await validate({ final: finalInputsChecked });
-        await requireCheckout(composition.head);
+        await requireCheckout(composition.head, Boolean(prefix));
         if (preparedPromotion) await verifyPromotedCheckout();
         // Forward completion must not outlive unfinished native bookkeeping.
         // The same in-memory rollback boundary and lease remain live; on an
@@ -2011,14 +2965,19 @@ export class TaskIntegrationGitService {
             { code: "AWAIT_PREPARATION_UNKNOWN", cause: error });
         }
       }
+      if (!reused && composition.preparedTargetRef) {
+        // The completed journal and PreRelease branch now own reachability.
+        // Cleanup cannot change the outcome of an already committed Accept.
+        try { await git(["update-ref", "-d", composition.preparedTargetRef, composition.head]); }
+        catch { recordTaskOperationTiming("native:prepared-ref-cleanup", { outcome: "retained" }); }
+      }
       return result;
     });
   }
 
   async initialNativeTestCandidate(projectRoot) {
-    this.#assertAvailable("initialNativeTestCandidate");
     const primary = await primarySnapshot(projectRoot);
-    const layout = this.#layout(primary.root);
+    const layout = await this.#layout(primary.root);
     const bytes = await readFile(layout.checkpointFile).catch(error => {
       if (error.code === "ENOENT") return null;
       throw error;
@@ -2032,12 +2991,11 @@ export class TaskIntegrationGitService {
   }
 
   async #readFrozenCandidate(projectRoot, { changelogContent = undefined, allowAbsent = false, metadataPreview = false } = {}) {
-    this.#assertAvailable("frozenCandidate");
     const authority = this.#readPreparationAuthority(canonicalPath(projectRoot));
     if (authority && !preparationGitIsolationActive()) return withPreparationGitIsolation(authority.isolation.dataDir,
       () => this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent, metadataPreview }));
     const primary = await primarySnapshot(projectRoot, { includeDirty: false });
-    const layout = this.#layout(primary.root);
+    const layout = await this.#layout(primary.root);
     const checkpoint = await readJson(layout.checkpointFile);
     if (allowAbsent && checkpoint === null) return null;
     if (!checkpoint?.planRevision || !checkpoint?.manifestHash
@@ -2058,11 +3016,11 @@ export class TaskIntegrationGitService {
     if (stableManifest(manifestBaseProvenance) !== stableManifest(checkpointBaseProvenance)) {
       throw new Error("release checkpoint reviewed-main provenance disagrees with its immutable manifest");
     }
-    const marker = await assertReleaseCloneForPublication({ repositoryRoot: layout.releaseRoot });
+    const marker = await this.#assertManagedReleaseCheckout(layout);
     if (authority || this.#isolationContext) await this.#assertIsolationClone({ ...layout, ...marker },
       authority?.isolation ?? this.#isolationContext);
     for (const operation of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "index.lock"]) {
-      const pending = await lstat(path.join(marker.releaseGitCommonDir, operation)).catch((error) => {
+      const pending = await lstat(path.join(marker.releaseGitDir, operation)).catch((error) => {
         if (error.code === "ENOENT") return null;
         throw error;
       });
@@ -2131,6 +3089,11 @@ export class TaskIntegrationGitService {
       throw new Error("release checkpoint Workspace identity disagrees with the immutable manifest");
     }
     const manifestTasks = normalizedFrozenTasks(manifest.tasks ?? []);
+    if (manifest.worktreeMigration || manifest.commonGitAppend) {
+      await assertSharedPreparedResults({ git: (args, options) => runGit(args, { ...options, cwd: layout.releaseRoot }),
+        manifest, tasks: manifestTasks, head: releaseHead, tree: releaseTree,
+        readEvidence: hash => readSharedReleaseEvidence(layout.evidenceRoot, hash) });
+    }
     if (manifestBaseProvenance?.historicalChangelog) {
       await assertHistoricalChangelog({ provenance: manifestBaseProvenance, tasks: manifestTasks,
         repositoryRoot: primary.root, originalAuthority: this.#historicalChangelogOriginal(manifestBaseProvenance),
@@ -2165,6 +3128,8 @@ export class TaskIntegrationGitService {
         ...(manifestBaseProvenance ? { baseProvenance: manifestBaseProvenance } : {}),
         ...(manifest.compositionPolicy ? { compositionPolicy: manifest.compositionPolicy } : {}),
         ...(manifest.merges ? { merges: manifest.merges } : {}),
+        ...(manifest.awaitAppend ? { awaitAppend: { ...manifest.awaitAppend } } : {}),
+        ...(manifest.commonGitAppend ? { commonGitAppend: manifest.commonGitAppend } : {}),
         ...(manifest.cutover ? { cutover: manifest.cutover } : {}),
         ...(manifest.preparedCandidate ? { preparedCandidate: manifest.preparedCandidate } : {}),
         ...(manifest.publication ? { publication: structuredClone(manifest.publication) } : {}),
@@ -2190,7 +3155,6 @@ export class TaskIntegrationGitService {
   }
 
   async reconcile({ projectRoots = [] } = {}) {
-    this.#assertAvailable("reconcile");
     const entries = await readdir(this.releaseRepositoriesRoot, { withFileTypes: true }).catch((error) => {
       if (error?.code === "ENOENT") return [];
       throw error;
@@ -2231,16 +3195,16 @@ export class TaskIntegrationGitService {
         const snapshot = await primarySnapshot(requestedRoot);
         if (auditedRoots.some((item) => samePath(item, snapshot.root))) continue;
         auditedRoots.push(snapshot.root);
-        const layout = this.#layout(snapshot.root);
+        const layout = await this.#layout(snapshot.root);
         let checkpoint = checkpoints.find((item) => samePath(item.manifest.primaryRoot, snapshot.root)) ?? null;
-        if (this.#readPreparationAuthority(snapshot.root)) {
+        if (layout.shared || this.#readPreparationAuthority(snapshot.root)) {
           const selected = await readJson(layout.checkpointFile);
           const selectedManifest = selected?.manifestFile ? await readJson(selected.manifestFile) : null;
           checkpoint = selectedManifest ? { repositoryKey: layout.repositoryKey, checkpointFile: layout.checkpointFile,
             checkpoint: selected, manifest: selectedManifest } : null;
         }
         const failure = primaryInvariantFailure(snapshot, "startup reconciliation");
-        const legacyFailure = snapshot.legacyLinkedHolders.length
+        const legacyFailure = snapshot.legacyLinkedHolders.some(holder => !layout.shared || !samePath(holder.path, layout.releaseRoot))
           ? `legacy linked release holder detected for registered primary Workspace (${snapshot.root})`
           : null;
         if (failure || legacyFailure) {
@@ -2282,7 +3246,7 @@ export class TaskIntegrationGitService {
             || !samePath(checkpoint.manifest.releaseRoot, layout.releaseRoot)) {
             throw new Error(`release checkpoint does not match the expected managed layout (${layout.releaseRoot})`);
           }
-          const marker = await assertReleaseCloneForPublication({ repositoryRoot: layout.releaseRoot });
+          const marker = await this.#assertManagedReleaseCheckout(layout);
           if (!samePath(marker.primaryRoot, snapshot.root)
             || !samePath(marker.primaryGitCommonDir, snapshot.commonDir)) {
             throw new Error(`managed release clone ownership does not match the registered primary Workspace (${snapshot.root})`);

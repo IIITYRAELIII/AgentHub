@@ -15,7 +15,44 @@ import { runTaskGitCommand } from "../../../src/infrastructure/filesystem/task-g
 import { withTaskOperationTiming, measureTaskOperation, createTaskOperationTimingBatchRecorder }
   from "../../../src/infrastructure/process/task-operation-timing.mjs";
 
+
 const execute = promisify(execFile);
+
+test("generation timing covers real promotion/freeze and retains rejection and primary", { timeout: 120_000 }, async t => {
+  const f = await fixture(t, { versioned: true });
+  const selected = await f.result("timed", "timed.txt", "selected\n");
+  const prepared = await f.service.prepareCandidate(f.request([selected], "timed-plan"));
+  const batches = [];
+  const record = createTaskOperationTimingBatchRecorder(events => batches.push(events));
+  const request = { ...f.request([selected], "timed-plan"), operationId: "timed-original", generation: 1,
+    changelogContent: Buffer.from("consolidated notes\n") };
+  const result = await withTaskOperationTiming({ operationId: request.operationId, generation: 1, record },
+    () => f.service.prepareGeneration(request));
+  assert.equal(result.checkpointPhase, "frozen");
+  assert.equal(result.generation, 1);
+  assert.deepEqual(result.frozenTasks, [{ ...selected, integrations: [] }]);
+  const success = batches.flat();
+  for (const stage of ["release:prepared-source", "release:validate-prepared", "release:promotion-validate",
+    "release:promotion-checkout", "release:freeze-admission", "release:freeze-workspace-acquired",
+    "release:freeze-owned", "release:freeze-base", "release:freeze-candidate", "release:freeze-callback"]) {
+    assert.ok(success.some(event => event.stage === stage), `missing actual boundary ${stage}`);
+  }
+  const admission = success.findIndex(e => e.stage === "release:freeze-admission" && e.phase === "start");
+  const acquired = success.findIndex(e => e.stage === "release:freeze-workspace-acquired");
+  const owned = success.findIndex(e => e.stage === "release:freeze-owned" && e.phase === "start");
+  assert.ok(admission < acquired && acquired < owned, "admission and protected work have distinct observed boundaries");
+  const before = await readFile(path.join(path.dirname(prepared.releaseRoot), "checkpoint.json"));
+  await assert.rejects(withTaskOperationTiming({ operationId: request.operationId, generation: 2, record },
+    () => f.service.freezePublicationCandidate({ projectRoot: f.primary, workspaceId: "fixture",
+      expectedPlanRevision: "wrong-plan" })), /plan|revision/iu);
+  assert.deepEqual(await readFile(path.join(path.dirname(prepared.releaseRoot), "checkpoint.json")), before);
+  const events = batches.flat();
+  assert.equal(events.filter(e => e.stage === "trace-summary").length, 2);
+  assert.equal(events.find(e => e.generation === 2 && e.stage === "workflow" && e.phase === "end").outcome, "error");
+  assert.ok(!JSON.stringify(events).includes(f.primary), "timing contains no repository path");
+  assert.equal(await git(f.primary, "rev-parse", "HEAD"), f.base);
+  assert.equal(await git(f.primary, "status", "--porcelain=v1"), "");
+});
 async function git(root, ...args) {
   return measureTaskOperation("fixture:git", async () => String((await execute("git", args, { cwd: root, windowsHide: true })).stdout).trim(), { detail: true });
 }

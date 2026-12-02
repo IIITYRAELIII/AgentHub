@@ -1,4 +1,3 @@
-import { assertCodexRolloutReadAllowed } from "../../infrastructure/filesystem/test-contour-rollout-policy.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import path from "node:path";
@@ -30,6 +29,7 @@ import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
   readCodexRolloutActivityInWorker,
+  readCodexTerminalRolloutInWorker,
   readCodexAdmissionActivityInWorker,
 } from "./codex-rollout-activity-worker-client.mjs";
 
@@ -156,26 +156,48 @@ export async function rolloutObservationGeneration(
   filePath,
   info,
   maximumBytes = CODEX_ROLLOUT_PROVENANCE_BYTES,
+  { handle: heldFile = null, maxFirstRecordBytes = 0, expectedSessionId, onRead } = {},
 ) {
-  assertCodexRolloutReadAllowed("rolloutObservationGeneration");
   const size = Math.max(0, Number(info?.size) || 0);
   if (!size) return "";
   const length = Math.min(size, Math.max(1, Number(maximumBytes) || CODEX_ROLLOUT_PROVENANCE_BYTES));
-  const handle = await open(filePath, "r");
+  const handle = heldFile ?? await open(filePath, "r");
   try {
     const head = Buffer.alloc(length);
     const { bytesRead: headBytes } = await handle.read(head, 0, length, 0);
+    onRead?.(headBytes);
     const tailStart = Math.max(0, size - length);
     const tail = Buffer.alloc(size <= length ? 0 : length);
     const tailBytes = tail.length
       ? (await handle.read(tail, 0, tail.length, tailStart)).bytesRead
       : 0;
+    onRead?.(tailBytes);
     const lines = completeJsonlLines(head.subarray(0, headBytes), { startsAtZero: true });
+    if (headBytes === length && !lines.length && length < size && maxFirstRecordBytes > length) {
+      const fragments = [head];
+      const limit = Math.min(size, maxFirstRecordBytes + 1);
+      for (let offset = length; offset < limit;) {
+        const fragment = Buffer.allocUnsafe(Math.min(length, limit - offset));
+        const { bytesRead } = await handle.read(fragment, 0, fragment.length, offset);
+        onRead?.(bytesRead);
+        if (!bytesRead) break;
+        const bytes = fragment.subarray(0, bytesRead);
+        const newline = bytes.indexOf(0x0a);
+        if (newline >= 0) {
+          fragments.push(bytes.subarray(0, newline));
+          const rawLine = Buffer.concat(fragments);
+          lines.push(rawLine.at(-1) === 0x0d ? rawLine.subarray(0, -1) : rawLine);
+          break;
+        }
+        fragments.push(bytes);
+        offset += bytesRead;
+      }
+    }
     if (tailBytes) {
       lines.push(...completeJsonlLines(tail.subarray(0, tailBytes), { startsAtZero: false }));
     }
     const session = rolloutSessionMeta(lines);
-    if (!session) return "";
+    if (!session || (expectedSessionId && session.sessionId !== expectedSessionId)) return "";
     return createHash("sha256")
       .update("codex-rollout-session-meta\0")
       .update(session.sessionId)
@@ -183,7 +205,7 @@ export async function rolloutObservationGeneration(
       .update(session.canonical)
       .digest("hex");
   } finally {
-    await handle.close();
+    if (!heldFile) await handle.close();
   }
 }
 
@@ -379,6 +401,8 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
   if (item) {
     const phase = String(item.phase ?? "").trim();
     if (phase) {
+      const previous = metadata.latestAgentMessages.get(turnId);
+      if (phase === "partial_answer" && ["final", "final_answer", "finalAnswer"].includes(previous?.phase)) return;
       const rawText = String(message);
       const rawProviderText = rawText.slice(-CODEX_AGENT_MESSAGE_CHARS);
       const nativeProjection = bindResponseAnnotationTarget(codexAssistantResponseProjection(rawProviderText),
@@ -396,6 +420,7 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
         metadata.latestAgentMessages.delete(metadata.latestAgentMessages.keys().next().value);
       }
     } else metadata.latestAgentMessages.delete(turnId);
+    if (phase === "partial_answer") return;
   }
   const previous = String(metadata.latestMessages.get(turnId) ?? "").trim();
   const retainedFragment = previous === value || previous.endsWith(`\n\n${value}`);
@@ -702,6 +727,19 @@ function pendingGeneratedImageCallOwner(metadata, callId) {
   return typeof owner === "string" ? owner : "";
 }
 
+function pendingGeneratedImageOwners(calls) {
+  const turnIds = new Set();
+  let ambiguous = false;
+  for (const [, owner] of calls ?? []) {
+    if (typeof owner === "string") turnIds.add(owner);
+    else if (owner?.state === AMBIGUOUS_GENERATED_IMAGE_CALL_OWNER.state) ambiguous = true;
+  }
+  return {
+    ...(turnIds.size ? { pendingGeneratedImageTurnIds: [...turnIds] } : {}),
+    ...(ambiguous ? { ambiguousGeneratedImageOwner: true } : {}),
+  };
+}
+
 function consumePendingGeneratedImageCall(metadata, callId, turnId) {
   if (!callId || !turnId) return;
   const currentOwner = metadata.pendingGeneratedImageCalls.get(callId);
@@ -822,7 +860,7 @@ export function codexTraceEntry(entry, sequence = 0) {
   const phase = String(payload.phase ?? "").trim();
   const reasoning = payload.type === "message"
     && payload.role === "assistant"
-    && ["analysis", "commentary", "reasoning"].includes(phase)
+    && ["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)
     ? rolloutResponseText(payload)
     : payload.type === "reasoning"
       ? rolloutReasoningSummary(payload)
@@ -830,7 +868,8 @@ export function codexTraceEntry(entry, sequence = 0) {
   const activity = reasoning ? null : rolloutToolActivity(entry);
   if (!reasoning && !activity) return null;
   return reasoning ? {
-    id: `${payload.type === "message" ? "commentary" : "reasoning"}:${boundedTraceId(payload.id ?? sequence)}`,
+    id: `${phase === "partial_answer" ? phase : payload.type === "message" ? "commentary" : "reasoning"}:${boundedTraceId(payload.id ?? sequence)}`,
+    ...(payload.type === "message" && ["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
     ...(normalizedResponseAnnotationItemId(payload.id) ? { sourceItemId: normalizedResponseAnnotationItemId(payload.id) } : {}),
     reasoning, activities: [],
   } : { id: `activity:${activity.id}`, reasoning: "", activities: [activity] };
@@ -866,9 +905,10 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
       const group = mutableGroup(current);
       group.reasoning = reasoning;
       if (projected.sourceItemId) group.sourceItemId = projected.sourceItemId;
+      if (projected.phase) group.phase = projected.phase;
     }
     else {
-      const group = { id, reasoning, activities: [], ...(projected.sourceItemId ? { sourceItemId: projected.sourceItemId } : {}) };
+      const group = { ...projected, activities: [] };
       const target = responseAnnotationTargetForMessages(metadata.userMessages.get(turnId));
       if (target) group.responseAnnotationTarget = target;
       groups.push(group);
@@ -1163,7 +1203,7 @@ function observeCodexEntry(
   }
   if (entry?.type === "event_msg" && entry.payload?.type === "agent_message") {
     const messageTurnId = turnId || (activeTurnIds.size === 1 ? [...activeTurnIds][0] : "");
-    const providerMessage = String(entry.payload?.message ?? "");
+    const providerMessage = entry.payload?.phase === "partial_answer" ? "" : String(entry.payload?.message ?? "");
     const visibleMessage = visibleCodexAssistantText(providerMessage).trim();
     if (messageTurnId && visibleMessage) {
       rememberCodexTurnMessage(metadata, messageTurnId, providerMessage);
@@ -1393,6 +1433,7 @@ export function parseCodexRolloutActivity(text, options = {}) {
       : {}),
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
     userMessages: Object.fromEntries(metadata.userMessages),
+    ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.generatedImageSources.size
       ? { generatedImageSources: Object.fromEntries(metadata.generatedImageSources) }
       : {}),
@@ -1411,7 +1452,6 @@ export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId
   tailBytes = CODEX_ROLLOUT_TAIL_BYTES,
   maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
 } = {}) {
-  assertCodexRolloutReadAllowed("readCodexCompletedTurnAnswer");
   if (!rolloutPath || !threadId || !turnId) return "";
   const handle = await open(rolloutPath, "r");
   try {
@@ -1465,7 +1505,6 @@ export async function readCodexRolloutActivityOnCurrentThread(
     activityOnly = false,
   } = {},
 ) {
-  if (String(rolloutPath ?? "").trim()) assertCodexRolloutReadAllowed("readCodexRolloutActivityOnCurrentThread");
   const normalized = String(rolloutPath ?? "").trim();
   const requestedTerminalTurnId = String(exactTerminalTurnId ?? "").trim();
   const shouldPinCache = () => pinCache === true || pinCacheState?.requested === true;
@@ -1497,7 +1536,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
   } catch (error) {
     if (error?.code === "ENOENT") {
       return {
-        ...(activityOnly ? { sourceUnavailable: true } : {}),
+        sourceUnavailable: true,
         running: false,
         activeTurnIds: [],
         activeVscodeTurnIds: [],
@@ -1521,6 +1560,8 @@ export async function readCodexRolloutActivityOnCurrentThread(
     throw error;
   }
   if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
+  // An empty rollout can be the gap before Codex writes the new history.
+  const sourceAvailability = info.size === 0 ? { sourceUnavailable: true } : null;
   if (nowMs - info.mtimeMs > freshnessMs) {
     const cached = cachedActivity(normalized, shouldPinCache());
     return ({
@@ -1535,6 +1576,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
         new Map(cached?.lastSeenAtByTurnId ?? []),
       ),
       lastActivityAtMs: info.mtimeMs,
+      ...sourceAvailability,
       model: cached?.model || null,
       reasoningEffort: cached?.reasoningEffort || null,
       latestTurnId: cached?.latestTurnId || null,
@@ -1548,6 +1590,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
         : {}),
       userMessages: Object.fromEntries(cached?.userMessages ?? []),
       generatedImageSources: Object.fromEntries(cached?.generatedImageSources ?? []),
+      ...pendingGeneratedImageOwners(cached?.pendingGeneratedImageCalls),
       ...(cached?.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
@@ -1582,6 +1625,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
         nowMs,
       ),
       lastActivityAtMs: info.mtimeMs,
+      ...sourceAvailability,
       model: cached.model || null,
       reasoningEffort: cached.reasoningEffort || null,
       latestTurnId: cached.latestTurnId || null,
@@ -1599,6 +1643,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
       ),
       userMessages: Object.fromEntries(cached.userMessages ?? []),
       generatedImageSources: Object.fromEntries(cached.generatedImageSources ?? []),
+      ...pendingGeneratedImageOwners(cached.pendingGeneratedImageCalls),
       ...(cached.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
@@ -1952,6 +1997,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
       nowMs,
     ),
     lastActivityAtMs: info.mtimeMs,
+    ...sourceAvailability,
     model: metadata.model || null,
     reasoningEffort: metadata.reasoningEffort || null,
     latestTurnId: metadata.latestTurnId || null,
@@ -1967,6 +2013,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
     userMessages: Object.fromEntries(metadata.userMessages),
     generatedImageSources: Object.fromEntries(metadata.generatedImageSources),
+    ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.activityGroups.size
       ? { activityGroups: Object.fromEntries(metadata.activityGroups) }
       : {}),
@@ -2004,13 +2051,15 @@ function codexActivityReadKey(rolloutPath, {
 }
 
 export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineAt) {
-  assertCodexRolloutReadAllowed("readCodexAdmissionActivity");
   return readCodexAdmissionActivityInWorker(rolloutPath, `${codexActivityReadPathKey(rolloutPath)}\0${threadId}`, threadId, deadlineAt);
+}
+
+export function readCodexTerminalAttachmentActivity(rolloutPath, options, onTiming) {
+  return readCodexTerminalRolloutInWorker(rolloutPath, options, onTiming);
 }
 
 export function readCodexRolloutActivity(rolloutPath, options = {}) {
   if (String(rolloutPath ?? "").trim()) {
-    try { assertCodexRolloutReadAllowed("readCodexRolloutActivity"); } catch (error) { return Promise.reject(error); }
   }
   const normalized = String(rolloutPath ?? "").trim();
   const {

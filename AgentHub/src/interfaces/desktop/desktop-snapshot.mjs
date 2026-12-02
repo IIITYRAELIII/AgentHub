@@ -12,6 +12,7 @@ import {
   interstreamOriginAuthor,
   isInterstreamOnlyTurn,
   normalizeInterstreamOrigin,
+  sameInterstreamOrigin,
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
@@ -75,13 +76,24 @@ export function workspaceBindingForTask(task, workspaces) {
 }
 
 function deferredMessageProjection(item, deferred, receipts) {
-  const display = receiptUserDisplay(receipts.forMessage?.(item), item);
+  const receipt = receipts.forMessage?.(item);
+  const display = receiptUserDisplay(receipt, item);
   const rawText = display?.text ?? deferred.editableText?.(item.input) ?? deferred.inputPreview(item.input);
   const rawPreview = display?.text ?? deferred.inputPreview(item.input);
   const identity = {
     origin: item.messageOrigin,
     clientUserMessageId: item.clientUserMessageId,
   };
+  if (display && receipt.result.displayTextKind === "interstream-body") {
+    const origin = confirmedInterstreamOrigin("", identity);
+    return {
+      text: rawText,
+      preview: rawPreview,
+      ...(sameInterstreamOrigin(origin, receiptUserOrigin(receipt, item))
+        ? { author: interstreamOriginAuthor(origin), origin }
+        : {}),
+    };
+  }
   const textInterstream = trustedInterstreamMessageDetails(rawText, identity);
   const previewInterstream = trustedInterstreamMessageDetails(rawPreview, identity);
   const origin = confirmedInterstreamOrigin(rawText, identity)
@@ -91,6 +103,19 @@ function deferredMessageProjection(item, deferred, receipts) {
     preview: displayUserPrompt(previewInterstream?.text ?? rawPreview),
     ...(origin ? { author: interstreamOriginAuthor(origin), origin } : {}),
   };
+}
+
+function liveReceiptBody(receipt, display, identity, observedOrigin, sourceText) {
+  if (!display || receipt.result.displayTextKind !== "interstream-body") return null;
+  const origin = confirmedInterstreamOrigin("", {
+    origin: receiptUserOrigin(receipt, identity),
+    clientUserMessageId: identity.clientUserMessageId,
+  });
+  const compatible = origin && (!observedOrigin || sameInterstreamOrigin(origin, observedOrigin))
+    && (sourceText === display.text || confirmedInterstreamOrigin(sourceText, {
+      origin, clientUserMessageId: identity.clientUserMessageId,
+    }));
+  return { text: display.text, origin: compatible ? origin : null };
 }
 
 export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle = item?.taskTitle ?? null) {
@@ -138,6 +163,7 @@ export function createDesktopSnapshotFactory({
   telemetry = {},
   board = {},
   server = {},
+  commandTrace = null,
   readState = null,
   revision = null,
   monotonicNow = () => performance.now(),
@@ -172,6 +198,7 @@ export function createDesktopSnapshotFactory({
       return boardStateCache;
     }
     const state = {
+      workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
       workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
       archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
       boardTasks: board.snapshot?.({ compactPresentation: true }) ?? [],
@@ -193,8 +220,6 @@ export function createDesktopSnapshotFactory({
     if (!provider || !threadId) return null;
     const turnId = String(entry.turnId ?? "").trim();
     if (provider.toLowerCase() === "codex" && !turnId) return null;
-    const lastAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
-    if (turnId && turnId === lastAnswerTurnId) return null;
     const lastActivityAtMs = Number(entry.lastActivityAtMs);
     const startedAtMs = Date.parse(String(entry.startedAt ?? ""));
     const lastAnswerAtMs = Date.parse(String(lastMessage?.updatedAt ?? ""));
@@ -277,10 +302,12 @@ export function createDesktopSnapshotFactory({
       const clientUserMessageId = String(receipt?.clientUserMessageId ?? "").trim();
       const result = receipt?.result;
       if (!provider || !threadId || !clientUserMessageId || !result) return [];
-      const receiptOrigin = confirmedInterstreamOrigin(String(result.displayText ?? ""), {
-        origin: result.origin,
-        clientUserMessageId,
-      });
+      const displayText = String(result.displayText ?? "");
+      const identity = { origin: result.origin, clientUserMessageId };
+      // Older receipts stored the provider envelope in the display field.
+      const literalBody = result.displayTextKind === "interstream-body";
+      const envelope = !literalBody && result.origin ? trustedInterstreamMessageDetails(displayText, identity) : null;
+      const receiptOrigin = envelope?.origin ?? confirmedInterstreamOrigin(literalBody ? "" : displayText, identity);
       const receiptAuthor = receiptOrigin
         ? interstreamOriginAuthor(receiptOrigin) || String(result.author ?? "").trim()
         : "";
@@ -318,7 +345,7 @@ export function createDesktopSnapshotFactory({
         turnId: result.turnId ?? null,
         deliveredAt: result.deliveredAt ?? null,
         message: result.message ?? null,
-        displayText: String(result.displayText ?? ""),
+        displayText: envelope?.text ?? displayText,
         // The receipt leaves this owner already confirmed: a raw stored origin
         // that its own message cannot confirm never reaches the client, so every
         // surface downstream shares one trust rule instead of re-deriving it.
@@ -387,15 +414,18 @@ export function createDesktopSnapshotFactory({
 
   function desktopRunSnapshot(run, { compactSnapshot = false, operationKind = "" } = {}) {
     if (!run) return null;
-    const promptDisplay = receiptUserDisplay(receipts.forMessage?.(run), run)?.text ?? run.promptPreview;
-    const promptInterstream = trustedInterstreamMessageDetails(promptDisplay, {
+    const promptReceipt = receipts.forMessage?.(run);
+    const promptDisplay = receiptUserDisplay(promptReceipt, run);
+    const promptBody = liveReceiptBody(promptReceipt, promptDisplay, run, run.messageOrigin, run.promptPreview);
+    const promptText = promptDisplay?.text ?? run.promptPreview;
+    const promptIdentity = {
       origin: run.messageOrigin,
       clientUserMessageId: run.clientUserMessageId,
-    });
-    const promptOrigin = confirmedInterstreamOrigin(promptDisplay, {
-      origin: run.messageOrigin,
-      clientUserMessageId: run.clientUserMessageId,
-    });
+    };
+    const promptOrigin = promptBody ? promptBody.origin : confirmedInterstreamOrigin(promptText, promptIdentity);
+    const prompt = promptBody?.text ?? displayUserPrompt(
+      trustedInterstreamMessageDetails(promptText, promptIdentity)?.text ?? promptText,
+    );
     const responseItem = (Array.isArray(run.responseItems) ? run.responseItems : [])
       .find((item) => String(item?.id ?? "") === String(run.responseItemId ?? ""));
     const responseProjection = codexAssistantResponseProjection(
@@ -446,7 +476,7 @@ export function createDesktopSnapshotFactory({
       stage: String(run.progressStage ?? "Выполняется…"),
       ...(run.providerStart ? { providerStart: structuredClone(run.providerStart) } : {}),
       ...(isInterstreamOnlyTurn(run) ? { interstreamOnly: true } : {}),
-      prompt: displayUserPrompt(promptInterstream?.text ?? promptDisplay),
+      prompt,
       ...(promptOrigin ? {
         promptAuthor: interstreamOriginAuthor(promptOrigin),
         promptOrigin,
@@ -464,37 +494,31 @@ export function createDesktopSnapshotFactory({
             ?? "",
         ).trim();
         const displayIdentity = { provider: run.provider, threadId: run.threadId, clientUserMessageId };
-        const displayReceipt = role === "user" ? receipts.forMessage?.(displayIdentity) ?? turnReceipt : null;
+        const receipt = role === "user" && clientUserMessageId
+          ? receipts.forMessage?.(displayIdentity) ?? turnReceipt
+          : null;
         // The provider echo carries the origin only after the run enrichment
         // settles. Until then the exact receipt of this message is the
         // authoritative source, so the first frame already names its author and
         // renders the body instead of the raw transport envelope.
-        const directOrigin = message?.origin
-          ?? message?.messageOrigin
-          ?? (role === "user" ? receiptUserOrigin(displayReceipt, displayIdentity) : null);
+        const observedOrigin = message?.origin ?? message?.messageOrigin;
+        const directOrigin = observedOrigin ?? receiptUserOrigin(receipt, displayIdentity);
+        const display = receiptUserDisplay(receipt, displayIdentity);
+        const body = liveReceiptBody(receipt, display, displayIdentity, observedOrigin, rawText);
         const displayText = role === "user"
-          ? receiptUserDisplay(displayReceipt, displayIdentity)?.text
-            ?? userDisplayText(message.userDisplay, displayIdentity) ?? rawText
+          ? display?.text ?? userDisplayText(message.userDisplay, displayIdentity) ?? rawText
           : rawText;
-        const interstream = role === "user" ? trustedInterstreamMessageDetails(displayText, {
-          origin: directOrigin,
-          clientUserMessageId,
-        }) : null;
+        const interstream = role === "user" && !body
+          ? trustedInterstreamMessageDetails(displayText, { origin: directOrigin, clientUserMessageId })
+          : null;
         const origin = role === "user"
-          ? confirmedInterstreamOrigin(displayText, { origin: directOrigin, clientUserMessageId })
+          ? body ? body.origin : confirmedInterstreamOrigin(displayText, { origin: directOrigin, clientUserMessageId })
           : normalizeInterstreamOrigin(directOrigin);
         const text = role === "user"
-          ? displayUserPrompt(interstream?.text ?? displayText)
+          ? body?.text ?? displayUserPrompt(interstream?.text ?? displayText)
           : rawText.trim();
         const rootUserMessage = role === "user"
           && clientUserMessageId === String(run.clientUserMessageId ?? "").trim();
-        const receipt = role === "user" && clientUserMessageId
-          ? receipts.forMessage?.({
-            provider: run.provider,
-            threadId: run.threadId,
-            clientUserMessageId,
-          }) ?? turnReceipt
-          : null;
         const receiptAttachments = Array.isArray(receipt?.result?.attachments)
           ? receipt.result.attachments
           : [];
@@ -559,7 +583,7 @@ export function createDesktopSnapshotFactory({
       responseAttachments: Array.isArray(run.responseAttachments)
         ? run.responseAttachments.map((attachment) => ({ ...attachment }))
         : [],
-      ...(responseProjection.text.trim() && !["analysis", "commentary", "reasoning"].includes(responseItem?.phase)
+      ...(responseProjection.text.trim() && !["analysis", "commentary", "reasoning", "partial_answer"].includes(responseItem?.phase)
         && responseProjection.responseAnnotationReferences.length
         ? {
           responseAnnotationReferences: responseProjection.responseAnnotationReferences,
@@ -609,6 +633,7 @@ export function createDesktopSnapshotFactory({
 
   function desktopTaskSnapshot(entry, {
     accountId = "", compactSnapshot = false, computeUnread = true, onProjection = null,
+    catalogTerminalReads = null,
   } = {}) {
     const displayTitle = taskDisplayTitle(entry);
     const task = {
@@ -629,12 +654,20 @@ export function createDesktopSnapshotFactory({
     // is registered. A matching terminal run remains authoritative and is not
     // converted back into an active one.
     const lastMessage = tasks.savedLastMessage(task);
-    const run = boundRun ?? catalogActiveRun(entry, lastMessage);
+    const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
+    const catalogTurnId = String(entry.turnId ?? "").trim();
+    let catalogTurnFinished = Boolean(catalogTurnId && catalogTurnId === savedAnswerTurnId);
+    if (!catalogTurnFinished && catalogTurnId && !boundRun
+      && (entry.running || entry.activityUnknown) && readState?.hasTerminalTurn) {
+      const identity = { provider: task.provider, threadId: task.threadId, turnId: catalogTurnId };
+      catalogTurnFinished = Boolean(readState.hasTerminalTurn(identity));
+      catalogTerminalReads?.push({ identity, finished: catalogTurnFinished });
+    }
+    const run = boundRun ?? (catalogTurnFinished ? null : catalogActiveRun(entry, lastMessage));
     const context = desktopContextSnapshot(entry.threadId, run?.turnId, entry.contextUsage);
     const internalMaintenanceObserver = isInternalMaintenanceObserver(run, context);
     const runActive = taskRunIsActive(run);
     const runTurnId = String(run?.turnId ?? "").trim();
-    const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
     const savedCompletionMatchesRun = Boolean(
       runActive
       && runTurnId
@@ -690,7 +723,7 @@ export function createDesktopSnapshotFactory({
       model: visibleRun?.model ?? entry.model ?? null,
       selected,
       running: Boolean(visibleRun) && visibleRun.activityUnknown !== true,
-      activityUnknown: visibleRun ? visibleRun.activityUnknown === true : entry.activityUnknown === true,
+      activityUnknown: visibleRun ? visibleRun.activityUnknown === true : entry.activityUnknown === true && !catalogTurnFinished,
       executionOwner: visibleRun?.executionOwner ?? entry.executionOwner ?? null,
       runtime: visibleRun?.appServer ?? (entry.executionOwner
         ? tasks.executionRuntimeLabel(entry.executionOwner)
@@ -749,7 +782,8 @@ export function createDesktopSnapshotFactory({
     messageReceiptsVersion = "",
     messagePinsVersion = "",
     messageReceiptIds = [],
-  } = {}) {
+    clientTraceId = "",
+  } = {}, requestContext = null) {
     if (!Array.isArray(messageReceiptIds) || messageReceiptIds.some(id => typeof id !== "string" || !id.trim())) {
       throw new TypeError("messageReceiptIds must contain exact command identities");
     }
@@ -772,6 +806,14 @@ export function createDesktopSnapshotFactory({
       // known state now and let the following poll receive the refreshed list.
       scheduleCatalogRefresh(refresh);
     }
+    const settingsTraceId = traceId(clientTraceId) || traceId(requestContext?.commandId);
+    void server.refreshSettings?.(settingsTraceId && commandTrace ? (component, outcome, duration, loop) => {
+      commandTrace.recordBestEffort?.({
+        commandId: settingsTraceId, stage: "snapshot-server-setting", outcome,
+        transport: requestContext?.source || "desktop-control", monotonicDurationMs: duration,
+        metadata: { component, ...loop },
+      });
+    } : null);
     const cacheKey = versionCacheKey({ accountId, compactSnapshot, snapshotProtocol: protocol });
     const revisionParams = { accountId, compactSnapshot, snapshotProtocol: protocol };
     const requestedCollectionVersions = {
@@ -798,6 +840,9 @@ export function createDesktopSnapshotFactory({
       && cached.revision === beforeRevision
       && cached.receiptRequestKey === receiptRequestKey
       && collectionVersionsMatch(cached.collectionVersions)
+      // A terminal without an answer can change the catalog fallback alone.
+      && cached.catalogTerminalReads.every(({ identity, finished }) =>
+        Boolean(readState.hasTerminalTurn(identity)) === finished)
     ) {
       return finishTiming({ notModified: true, version: knownVersion }, true);
     }
@@ -823,9 +868,10 @@ export function createDesktopSnapshotFactory({
         running: false,
       }]);
     }
+    const catalogTerminalReads = [];
     const taskSnapshots = entries.map((entry) => {
       const task = desktopTaskSnapshot(entry, {
-        accountId, compactSnapshot, computeUnread: !projectTask,
+        accountId, compactSnapshot, computeUnread: !projectTask, catalogTerminalReads,
         onProjection: (diagnostic) => { snapshotTiming.selectedProjection = diagnostic; },
       });
       return projectTask ? projectTask(task) : task;
@@ -897,6 +943,7 @@ export function createDesktopSnapshotFactory({
     }));
     const snapshot = {
       apiVersion: protocol,
+      workspaceFolders: boardState.workspaceFolders,
       workspaces,
       archivedWorkspaces,
       boardTasks,
@@ -1052,7 +1099,7 @@ export function createDesktopSnapshotFactory({
     const afterRevision = await sourceRevision(revisionParams);
     snapshotTiming.revisionAfterMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     if (beforeRevision !== null && beforeRevision === afterRevision) {
-      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey });
+      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey, catalogTerminalReads });
     } else {
       versionCache.delete(cacheKey);
     }

@@ -56,7 +56,10 @@ const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
+const responseAnnotationBodyOwners = new WeakMap();
 let activeSourceCitationCleanup = null;
+let sourceCitationNavigation = 0;
+let recoveredCitationSource = null;
 let messageDisclosureFrame = 0;
 const journal = document.querySelector("[data-journal]");
 const journalView = document.querySelector("[data-journal-view]");
@@ -72,6 +75,96 @@ const themeSelect = document.querySelector("[data-theme-select]");
 const backgroundSelect = document.querySelector("[data-background-select]");
 const backgroundMotionToggle = document.querySelector("[data-background-motion-toggle]");
 const chatBackgroundToggle = document.querySelector("[data-chat-background-toggle]");
+const readyReadButtons = document.querySelectorAll("[data-ready-read-mode]");
+const readyReadModeKey = "agent-hub.ready-read-mode";
+let readyReadMode = "auto";
+try {
+  if (localStorage.getItem(readyReadModeKey) === "manual") readyReadMode = "manual";
+} catch { /* WebView session only. */ }
+
+function renderReadyReadMode() {
+  for (const button of readyReadButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.readyReadMode === readyReadMode));
+  }
+}
+renderReadyReadMode();
+const observedReadyEnds = new Map();
+const readyEndsByQueue = new WeakMap();
+let readyEndFrame = null;
+const readyEndObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
+  const visible = new Map();
+  for (const { target, isIntersecting, intersectionRatio } of entries) {
+    if (!isIntersecting || intersectionRatio < 1 || !target.isConnected || document.hidden
+      || readyReadMode !== "auto" || root.dataset.view !== "chat") continue;
+    const observed = observedReadyEnds.get(target);
+    const card = target.parentElement;
+    if (!observed || card.dataset.turnId !== observed.final.turnId
+      || Number(card.dataset.terminalRevision) !== observed.final.revision
+      || target.closest("[data-stream-chat-task-id]")?.dataset.streamChatTaskId !== observed.id) continue;
+    const rect = target.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    if (card.contains(hit) && (!visible.has(observed.id) || observed.index > visible.get(observed.id).index)) {
+      visible.set(observed.id, observed);
+    }
+  }
+  for (const observed of visible.values()) emit("answer:seen", observed);
+}, { threshold: 1 }) : null;
+
+function syncReadyEnds() {
+  if (!readyEndObserver || readyEndFrame !== null || readyReadMode !== "auto") return;
+  readyEndFrame = requestAnimationFrame(() => {
+    readyEndFrame = null;
+    const next = new Set();
+    if (readyReadMode === "auto" && !document.hidden && root.dataset.view === "chat") {
+      for (const pane of document.querySelectorAll("[data-stream-chat-task-id]")) {
+        const id = pane.dataset.streamChatTaskId;
+        const task = state.tasks.find(item => item.id === id);
+        if (!task?.readyAnswers?.length) continue;
+        let finals = readyEndsByQueue.get(task.readyAnswers);
+        if (!finals) {
+          finals = new Map(task.readyAnswers.map((final, index) => [final.turnId, { id, final, index }]));
+          readyEndsByQueue.set(task.readyAnswers, finals);
+        }
+        for (const end of pane.querySelectorAll("[data-answer-end]")) {
+          const card = end.parentElement.dataset;
+          const record = finals.get(card.turnId);
+          const final = record?.final;
+          if (!final || card.provider !== final.provider || card.threadId !== final.threadId
+            || Number(card.terminalRevision) !== final.revision) continue;
+          next.add(end);
+          const previous = observedReadyEnds.get(end);
+          observedReadyEnds.set(end, record);
+          if (previous?.id === id && previous.final.turnId === final.turnId
+            && previous.final.threadId === final.threadId && previous.final.provider === final.provider
+            && previous.final.revision === final.revision) continue;
+          readyEndObserver.unobserve(end);
+          readyEndObserver.observe(end);
+        }
+      }
+    }
+    for (const end of observedReadyEnds.keys()) if (!next.has(end)) {
+      readyEndObserver.unobserve(end);
+      observedReadyEnds.delete(end);
+    }
+  });
+}
+
+function resetReadyEnds() {
+  readyEndObserver?.disconnect();
+  observedReadyEnds.clear();
+  syncReadyEnds();
+}
+for (const button of readyReadButtons) {
+  button.addEventListener("click", () => {
+    if (readyReadMode === button.dataset.readyReadMode) return;
+    readyReadMode = button.dataset.readyReadMode;
+    renderReadyReadMode();
+    try { localStorage.setItem(readyReadModeKey, readyReadMode); } catch { /* WebView session only. */ }
+    resetReadyEnds();
+  });
+}
+document.addEventListener("visibilitychange", resetReadyEnds);
+document.addEventListener("close", resetReadyEnds, true);
 const journalGroupingButtons = [...document.querySelectorAll("[data-journal-grouping]")];
 const journalStreamGroupToggle = document.querySelector("[data-journal-stream-group-toggle]");
 const journalPrimaryColumn = document.querySelector("[data-journal-primary-column]");
@@ -283,10 +376,49 @@ const serverState = document.querySelector("[data-server-state]");
 const serverStateNote = document.querySelector("[data-server-state-note]");
 const serverStateDot = document.querySelector("[data-server-state-dot]");
 const serverFacts = document.querySelector("[data-server-facts]");
+const localWindowAction = document.querySelector("[data-local-window-action]");
+if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) {
+  localWindowAction.hidden = false;
+  const button = localWindowAction.querySelector("button");
+  const status = localWindowAction.querySelector("[role=status]");
+  button.addEventListener("click", async () => {
+    status.textContent = "";
+    const panel = window.open("", "agent-hub-emergency-panel");
+    if (!panel) {
+      status.textContent = "Allow pop-ups to open the emergency panel.";
+      return;
+    }
+    panel.focus();
+    const awaitingPanel = () => {
+      try { return !panel.closed && panel.location.href === "about:blank"; }
+      catch { return false; }
+    };
+    if (!awaitingPanel()) return;
+    button.disabled = true;
+    try {
+      await protectedLocalSessionReady;
+      const response = await fetch("/api/local-window", {
+        method: "POST",
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw new Error("The emergency panel could not start.");
+      if (awaitingPanel()) {
+        panel.location.replace("http://127.0.0.1:47831/");
+      }
+    } catch {
+      // Keep the named tab at the same origin so the next click can retry.
+      if (awaitingPanel() && panel.document.body) {
+        panel.document.body.textContent = "The emergency panel could not start. Click Emergency Panel again to retry.";
+      }
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
 const serverComponents = document.querySelector("[data-server-components]");
 const serverAccounts = document.querySelector("[data-server-accounts]");
 const githubAccountPanel = document.querySelector("[data-github-account]");
-let githubLocalAccess = false;
 const serverConfig = document.querySelector("[data-server-config]");
 
 const dialog = document.querySelector("[data-text-dialog]");
@@ -387,6 +519,7 @@ const localSessionReady = Promise.all([
 window.AgentHubLocalSessionReady = localSessionReady;
 const vscodeMode = Boolean(window.__agentHubVscode);
 let mobileDialogs = null;
+let folderCatalogController = null;
 const telegramPlatform = String(telegram?.platform ?? "").toLowerCase();
 const mobileTelegramPlatforms = new Set(["android", "ios"]);
 const compactSurfaceWidth = 860;
@@ -1519,8 +1652,8 @@ const listeners = new Map();
 /* Действие пользователя во внешний мир. Backend подключается двумя способами:
  *   document.addEventListener("agenthub:intent", (e) => …e.detail…)
  *   AgentHub.on("message:send", (detail) => …)  */
-function emit(type, detail = {}) {
-  return window.AgentHubCommandTrace.intent(type, detail, () => emitIntent(type, detail));
+function emit(type, detail = {}, commandId) {
+  return window.AgentHubCommandTrace.intent(type, detail, () => emitIntent(type, detail), commandId);
 }
 
 function emitIntent(type, detail) {
@@ -1552,8 +1685,14 @@ function createDirectoryField(input) {
 const workspaceWorkingDirectoryField = createDirectoryField(workspaceCardWorkingDirectory);
 const streamWorkingDirectoryField = createDirectoryField(dialogWorkingDirectory);
 
+function emitAttachmentOpen(detail, sourceEvent) {
+  const interaction = window.AgentHubCommandTrace.interactionFor(sourceEvent);
+  emit("attachment:open", { ...detail, interaction }, interaction?.commandId);
+}
+
 document.addEventListener("agenthub:attachment-open", (event) => {
-  emit("attachment:open", event.detail ?? {});
+  const { sourceEvent, ...detail } = event.detail ?? {};
+  emitAttachmentOpen(detail, sourceEvent);
 });
 
 /* ------------------------------------------------------------- состояние UI */
@@ -1566,7 +1705,7 @@ const state = {
   selectedId: null,
   messages: new Map(),   // taskId -> message[]
   messageRenderLimits: new Map(), // taskId -> visible newest-message count
-  messageScrollStates: new Map(), // scalar position, evicted with its canonical page
+  messageScrollStates: new Map(), // session-only scalar anchor per catalog binding
   taskDiffs: new Map(),  // taskId -> { text, open }
   historyPagination: new Map(), // taskId -> { hasOlder, loading }
   live: new Map(),       // taskId -> live | null
@@ -1937,6 +2076,7 @@ function removeComposerTask(taskId) {
   discardAttachmentPreviews(id);
   attachmentOperationSequences.delete(id);
   clearPendingAnnotation(id);
+  dismissAnnotationFailure(id);
 }
 
 function captureComposerTaskOperation(taskId = state.selectedId) {
@@ -1965,6 +2105,7 @@ function advanceComposerAsyncOperationFence(taskId) {
   if (!id) return;
   attachmentOperationSequences.set(id, (attachmentOperationSequences.get(id) ?? 0) + 1);
   clearPendingAnnotation(id);
+  dismissAnnotationFailure(id);
   discardAttachmentPreviews(id);
 }
 
@@ -2466,6 +2607,8 @@ function persistWorkspaceFolders() {
 }
 
 function workspaceFolderCatalogNames() {
+  const canonical = folderCatalogController?.names();
+  if (canonical) return canonical;
   restoreWorkspaceFolders();
   const names = window.AgentHubStreamTabs.workspaceFolderNames(
     state.workspaces,
@@ -2478,39 +2621,11 @@ function workspaceFolderCatalogNames() {
   return names;
 }
 
-function createWorkspaceFolder(requestedName) {
-  const folderName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(requestedName);
-  if (!folderName) return false;
-  const duplicate = workspaceFolderCatalogNames().find((name) => (
-    name.toLocaleLowerCase("ru") === folderName.toLocaleLowerCase("ru")
-  ));
-  if (duplicate) {
-    showToast(`Папка «${duplicate}» уже существует`);
-    return false;
-  }
-  state.workspaceFolderNames.add(folderName);
-  persistWorkspaceFolders();
-  renderTasks();
-  showToast(`Папка «${folderName}» создана`);
-  return true;
-}
-
-function renameWorkspaceFolderCatalog(fromFolderName, toFolderName) {
-  const fromName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(fromFolderName);
-  const toName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(toFolderName);
-  if (!fromName || !toName || fromName === toName) return false;
-  restoreWorkspaceFolders();
-  state.workspaceFolderNames.delete(fromName);
-  state.workspaceFolderNames.add(toName);
-  persistWorkspaceFolders();
-  restoreCollapsedWorkspaceFolders();
-  for (const oldKey of [fromName, `folder:${fromName}`]) {
-    if (!state.collapsedWorkspaceFolders.delete(oldKey)) continue;
-    state.collapsedWorkspaceFolders.add(`folder:${toName}`);
-  }
-  persistCollapsedWorkspaceFolders();
-  renderTasks();
-  return true;
+async function createWorkspaceFolder(requestedName) {
+  const name = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(requestedName);
+  if (!name || !folderCatalogController?.ready) return false;
+  const receipt = await folderCatalogController.createFolder(name);
+  return receipt?.status === "succeeded";
 }
 
 function populateWorkspaceFolderSelect(selectedName = "") {
@@ -2519,9 +2634,18 @@ function populateWorkspaceFolderSelect(selectedName = "") {
   const names = workspaceFolderCatalogNames();
   workspaceCardFolder.replaceChildren(
     el("option", { value: "", text: "Без папки — общий список" }),
-    ...names.map((name) => el("option", { value: name, text: name })),
+    ...names.map((name) => { const folder = folderCatalogController?.folder(name); return el("option", {
+      value: name, text: name, "data-folder-id": folder?.id ?? "", "data-folder-revision": String(folder?.revision ?? ""),
+    }); }),
   );
   workspaceCardFolder.value = names.includes(normalizedSelected) ? normalizedSelected : "";
+  workspaceCardFolder.dataset.initialName = normalizedSelected;
+  workspaceCardFolder.dataset.sourceFolderId = folderCatalogController?.folder(normalizedSelected)?.id ?? "";
+}
+
+function workspaceCardFolderTarget() {
+  const option = workspaceCardFolder?.selectedOptions[0];
+  return option?.value ? { id: option.dataset.folderId, revision: Number(option.dataset.folderRevision) } : null;
 }
 
 function renderWorkspaceArchive() {
@@ -3729,7 +3853,10 @@ function setView(view, { persist = true, activate = true } = {}) {
 
 function setViewContent(view, { persist = true, activate = true } = {}) {
   const next = navigationTabs.isStandaloneNavigationTab(view) ? view : "chat";
+  const enteringChat = next === "chat" && root.dataset.view !== "chat";
+  if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   root.dataset.view = next;
+  resetReadyEnds();
   for (const button of document.querySelectorAll("[data-view-button]")) {
     button.setAttribute("aria-pressed", String(button.dataset.viewButton === next));
   }
@@ -3748,8 +3875,14 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
             : "Диалоги";
   }
   syncMobileNav();
+  window.AgentHubTaskBoard?.syncVisibleProjection?.();
   if (activate) activateView(next);
   if (persist) persistNavigationTab();
+  if (enteringChat && activeChatId) {
+    const saved = savedChatPosition(currentTask());
+    if (saved && !saved.pinned) restoreRetainedChatScroll(saved);
+    else pinChatToBottom();
+  }
   if (next === "chat") scheduleUnderfilledHistoryLoad();
 }
 
@@ -3869,6 +4002,7 @@ function renderTasks() {
 }
 
 function renderTasksContent() {
+  const folderRenderFocus = folderCatalogController?.beforeRender();
   const filter = (taskFilter.value ?? "").trim().toLowerCase();
   const visible = state.tasks.filter((task) => {
     if (!filter) return true;
@@ -3883,26 +4017,10 @@ function renderTasksContent() {
   const hasWorkspace = workspaceTasks.length > 0
     || (surface === "mobile" && !vscodeMode && state.workspaces.length > 0);
   if (hasWorkspace) {
-    const groups = new Map();
-    for (const task of workspaceTasks) {
-      const key = workspaceKey(task);
-      if (!groups.has(key)) groups.set(key, {
-        id: key,
-        name: task.workspaceName || task.title || "Без названия",
-        kind: task.workspaceKind ?? "user",
-        folderName: task.workspaceSettings?.catalogFolder ?? "",
-        tasks: [],
-      });
-      groups.get(key).tasks.push(task);
-    }
-    if (surface === "mobile" && !vscodeMode) {
-      for (const workspace of state.workspaces) {
-        if (!groups.has(workspace.id) && (!filter || workspace.name.toLowerCase().includes(filter))) {
-          groups.set(workspace.id, { id: workspace.id, name: workspace.name,
-            kind: workspace.kind ?? "user", folderName: workspace.settings?.catalogFolder ?? "", tasks: [] });
-        }
-      }
-    }
+    const catalogGroups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, workspaceTasks, {
+      includeEmpty: surface === "mobile" && !vscodeMode, filter,
+    });
+    const groups = new Map(catalogGroups.map(group => [group.id, group]));
     visibleCount = groups.size + unassignedTasks.length;
     /* Поиск ищет по всему списку сразу, поэтому при фильтре деление на ленту
        и каталог только мешает: показываем плоский результат. */
@@ -3943,6 +4061,8 @@ function renderTasksContent() {
   resumeAdoptedCardAnimations();
   renderActivityRail();
   mobileDialogs?.sync();
+  folderCatalogController?.decorate();
+  folderCatalogController?.afterRender(folderRenderFocus);
 }
 
 function workspaceStreams(tasks) {
@@ -4010,11 +4130,12 @@ function streamMaintenanceKind(task) {
 function renderTaskWorkspaceFolder(folder) {
   restoreCollapsedWorkspaceFolders();
   const folderKey = String(folder.key ?? folder.name ?? "").trim();
-  const open = window.AgentHubStreamTabs.workspaceFolderOpen(
+  const canonicalOpen = window.AgentHubStreamTabs.workspaceFolderOpen(
     folder,
     state.collapsedWorkspaceFolders,
     workspaceKey(currentTask()),
   );
+  const open = folderCatalogController?.keepClosed(folder.name) ? false : canonicalOpen;
   const items = folder.items ?? [];
   const running = items.some((item) => (item.tasks ?? []).some((task) => task?.running));
   const unread = items.some((item) => (item.tasks ?? []).some((task) => task?.unread));
@@ -4023,6 +4144,7 @@ function renderTaskWorkspaceFolder(folder) {
     class: "task-workspace-folder",
     "data-workspace-folder": folderKey,
     "data-workspace-folder-name": folder.name,
+    "data-workspace-folder-id": folderCatalogController?.folder(folder.name)?.id ?? null,
     "data-workspace-folder-kind": folder.type,
     "data-selected": selected ? "" : null,
     "data-running": running ? "" : null,
@@ -4116,7 +4238,7 @@ function streamAttentionKind(task, now = Date.now()) {
   if (task?.activityUnknown) return "unknown";
   if (task?.unread && !task?.running) return "completed";
   if (task?.running) return "running";
-  if (task?.openQuestion || streamMaintenanceKind(task)) return "running";
+  if (task?.openQuestion || window.AgentHubStreamTabs.maintenanceStatusLabel(task)) return "running";
   const activityTime = streamActivityTime(task);
   const recentWindow = activityRecentPeriodMinutes * 60_000;
   if (recentWindow > 0 && activityTime > 0 && Math.max(0, now - activityTime) <= recentWindow) {
@@ -4164,7 +4286,7 @@ function streamEffectAttributes(tasks) {
   const ready = tasks.filter(task => task?.unread);
   return {
     "data-interstream-run": active.length && active.every(task => task.interstreamRun) ? "" : null,
-    "data-interstream-ready": ready.length && ready.every(task => task.latestFinal?.interstreamOnly) ? "" : null,
+    "data-interstream-ready": ready.length && ready.every(task => (task.readyFinal ?? task.latestFinal)?.interstreamOnly) ? "" : null,
     "data-open-question": tasks.some(task => task?.openQuestion) ? "" : null,
   };
 }
@@ -4231,7 +4353,7 @@ function renderStreamStatusCard(task, title, presentation) {
       ]),
       el("span", { class: "stream-tab-meta" }, [
         task?.activityUnknown
-          ? el("span", { class: "task-runtime", text: presentation.statusLabel }) : null,
+          ? el("span", { class: "task-runtime", text: "Состояние уточняется" }) : null,
         el("span", { class: "task-agent", text: presentation.agentLabel }),
         task?.modelLabel
           ? el("span", {
@@ -4262,6 +4384,40 @@ function savedActivityRailCollapsed() {
 }
 
 let activityRailCollapsed = savedActivityRailCollapsed();
+let activityRailTraceContext = null;
+let observedRailCards = new Map();
+
+function traceActivityRail() {
+  if (!activityRailTraceContext || !activityStreamList || !activityRecentList) return;
+  const { models, sources, documentInstanceId, serverReleaseId, snapshotVersion, requestTraceId } = activityRailTraceContext;
+  const next = new Map();
+  for (const [section, list] of [["active", activityStreamList], ["recent", activityRecentList]]) {
+    for (const card of list.children) {
+      const model = models.get(card.dataset.activityTaskId);
+      if (!model) continue;
+      const source = sources.get(model.id);
+      const facts = {
+        section, provider: model.provider, streamId: model.streamId, threadId: model.threadId,
+        compactionTurnId: model.context?.compaction?.turnId,
+        turnId: source?.run?.turnId, finalTurnId: source?.latestFinal?.turnId ?? source?.lastAnswerTurnId,
+        terminalRevision: source?.latestFinal?.revision ?? source?.lastAnswerRevision,
+        snapshotRunning: source?.running, snapshotUnknown: source?.activityUnknown,
+        snapshotUnread: source?.unread,
+        ...window.AgentHubStreamTabs.activityRailReasons(model),
+      };
+      const signature = JSON.stringify(facts);
+      const previous = observedRailCards.get(model.streamId);
+      next.set(model.streamId, { section, signature });
+      if (previous?.signature === signature) continue;
+      window.AgentHubCommandTrace.record("ui-render", "activity-rail-card", 0,
+        requestTraceId || documentInstanceId, {
+          ...facts, previousSection: previous?.section ?? "absent",
+          documentInstanceId, serverReleaseId, snapshotVersion, requestTraceId,
+        });
+    }
+  }
+  observedRailCards = next;
+}
 
 function applyActivityRailState({ persist = false } = {}) {
   activityRail?.toggleAttribute("data-collapsed", activityRailCollapsed);
@@ -4345,6 +4501,7 @@ function renderActivityRail() {
   };
   activityStreamList.replaceChildren(...sections.active.map(renderEntry));
   activityRecentList.replaceChildren(...sections.recent.map(renderEntry));
+  traceActivityRail();
   resumeAdoptedCardAnimations();
   applyActivityRailState();
 }
@@ -4365,6 +4522,7 @@ function visibleWorkspaceStreamTasks() {
 }
 
 let streamTabsOverflowFrame = 0;
+let activeStreamTabDrag = null;
 
 function scheduleStreamTabsOverflow() {
   window.cancelAnimationFrame(streamTabsOverflowFrame);
@@ -4407,13 +4565,22 @@ function syncStreamTabsOverflow() {
 function renderStreamTabs() {
   if (!streamTabs) return;
   const selected = currentTask();
+  const workspaceId = workspaceKey(selected);
+  if (activeStreamTabDrag && workspaceId === activeStreamTabDrag.workspaceId
+    && streamOrderMode === "manual") {
+    // Reparenting a native drag source breaks the browser gesture, including
+    // when an overflow button is rebuilt by a live catalog update.
+    activeStreamTabDrag.renderPending = true;
+    for (const id of transientAnswerArrivalTaskIds) activeStreamTabDrag.arrivals.add(id);
+    return;
+  }
+  activeStreamTabDrag = null;
   if (!selected || !String(selected.workspaceId ?? "").trim()) {
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     delete streamTabs.dataset.workspaceId;
     return;
   }
-  const workspaceId = workspaceKey(selected);
   reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
   const overflowMenuOpen = window.AgentHubStreamTabs.preserveStreamOverflowMenuOpen(
     streamTabs.dataset.workspaceId,
@@ -4581,6 +4748,7 @@ function publishVisibleStreamTasks(tasks) {
 
 const { ChatScrollController, shouldLoadOlderPage } = window.AgentHubChatScroll;
 const chatScrollControllers = new WeakMap();
+let pendingLiveReadingPosition = null;
 
 function scrollContainerIsNearBottom(scroll) {
   return chatScrollControllers.get(scroll)?.isNearBottom() ?? true;
@@ -4591,13 +4759,46 @@ function syncChatScrollDownButton(scroll, button) {
   chatScrollControllers.get(scroll)?.sync();
 }
 
-function bindChatScrollDown(scroll, button) {
+const answerQueueLists = new WeakMap();
+
+function renderAnswerQueue(list, task) {
+  if (!list) return;
+  const answers = task?.readyAnswers ?? [];
+  const previous = answerQueueLists.get(list);
+  const same = (answer, other) => answer.turnId === other?.turnId && answer.threadId === other.threadId
+    && answer.provider === other.provider && answer.revision === other.revision
+    && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt && answer.title === other.title;
+  if (previous && previous.id === task?.id && previous.answers.length === answers.length
+    && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
+  answerQueueLists.set(list, { id: task?.id, answers });
+  syncReadyEnds();
+  list.replaceChildren();
+  list.scrollTop = 0;
+  let count = 0;
+  const appendPage = () => {
+    const batch = answers.slice(count, count + 32);
+    count += batch.length;
+    list.append(...batch.map(final => {
+      const label = final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
+      const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
+        title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
+        "data-ready-turn": final.turnId });
+      button.addEventListener("click", () => emit("answer:open", { id: task.id, final }));
+      return button;
+    }));
+  };
+  appendPage();
+  list.onscroll = () => {
+    if (count < answers.length && list.scrollHeight - list.clientHeight - list.scrollTop < 64) appendPage();
+  };
+}
+
+function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
+    onUserIntent: scroll === chatScroll ? () => { pendingLiveReadingPosition = null; } : null,
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
-    onReturnBottom: scroll === chatScroll
-      ? () => emit("history:return-bottom", { taskId: state.selectedId })
-      : null,
+    onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
 }
 
@@ -4620,7 +4821,7 @@ function createChatScrollDownButton(scroll, task = null) {
     el("span", { class: "chat-scroll-label", text: "Вниз" }),
     el("span", { class: "chat-scroll-count", hidden: true, text: "0" }),
   ]);
-  bindChatScrollDown(scroll, button);
+  bindChatScrollDown(scroll, button, task?.id);
   chatScrollControllers.get(scroll)?.setWorking(task?.running === true);
   return button;
 }
@@ -4712,7 +4913,9 @@ function renderStreamChatPreview(task) {
     state.activeMessagePinByStream.set(String(task.streamId), pin.id);
     jumpToMessagePin(pin);
   });
-  preview.append(head, ...(shelf ? [shelf] : []), scroll, scrollDown);
+  const answerList = el("div", { class: "chat-answer-list" });
+  renderAnswerQueue(answerList, task);
+  preview.append(head, ...(shelf ? [shelf] : []), scroll, el("div", { class: "chat-navigation-stack" }, [answerList, scrollDown]));
   window.requestAnimationFrame(() => {
     chatScrollControllers.get(scroll)?.pinNow();
   });
@@ -4752,6 +4955,7 @@ function renderStreamChatDeck() {
       const preview = renderStreamChatPreview(shown[index]);
       preview.style.order = String(index);
       existing.replaceWith(preview);
+      syncReadyEnds();
       return;
     }
   }
@@ -4774,6 +4978,7 @@ function renderStreamChatDeck() {
   streamChatColumns.toggleAttribute("data-multi-stream", shown.length > 1);
   streamChatColumns.style.setProperty("--stream-chat-count", String(Math.max(1, shown.length)));
   renderedStreamChatDeckKey = deckKey;
+  syncReadyEnds();
 }
 
 function refreshSupplementaryStreamChat(taskId) {
@@ -4892,13 +5097,12 @@ taskList.addEventListener("dblclick", (event) => {
 });
 taskList.addEventListener("keydown", (event) => {
   if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-    if (surface === "mobile" && !vscodeMode) return;
     const workspace = event.target.closest("[data-workspace-select]");
     if (workspace) {
       event.preventDefault();
       const rect = workspace.getBoundingClientRect();
       openWorkspaceContextMenu(
-        { clientX: rect.left + 12, clientY: rect.top + 36 },
+        { clientX: rect.left + 12, clientY: rect.top + 36, target: event.target, currentTarget: taskList },
         workspace.dataset.workspaceSelect,
       );
       return;
@@ -4908,7 +5112,7 @@ taskList.addEventListener("keydown", (event) => {
       event.preventDefault();
       const rect = folder.getBoundingClientRect();
       openWorkspaceFolderContextMenu(
-        { clientX: rect.left + 12, clientY: rect.top + 36 },
+        { clientX: rect.left + 12, clientY: rect.top + 36, target: event.target, currentTarget: taskList },
         folder.dataset.workspaceFolderName,
       );
       return;
@@ -4929,24 +5133,14 @@ taskList.addEventListener("toggle", (event) => {
   const folderKey = String(details.dataset.workspaceFolderDetails ?? "").trim();
   if (!folderKey) return;
   restoreCollapsedWorkspaceFolders();
-  if (details.open) state.collapsedWorkspaceFolders.delete(folderKey);
-  else state.collapsedWorkspaceFolders.add(folderKey);
+  const id = details.closest("[data-workspace-folder-id]")?.dataset.workspaceFolderId;
+  for (const key of [folderKey,...(id ? [`folder-id:${id}`] : [])]) {
+    if (details.open) state.collapsedWorkspaceFolders.delete(key);
+    else state.collapsedWorkspaceFolders.add(key);
+  }
   persistCollapsedWorkspaceFolders();
 }, true);
 
-function moveWorkspaceToFolder(workspaceId, folderName) {
-  const workspace = workspaceCatalogItem(workspaceId);
-  const mutation = window.AgentHubStreamTabs.workspaceFolderMutation(workspace, folderName);
-  if (!mutation) return;
-  const current = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(
-    workspace?.settings?.catalogFolder,
-  );
-  if (current === mutation.folderName) return;
-  emit("workspace:folder-move", {
-    workspaceId: mutation.workspaceId,
-    folderName: mutation.folderName,
-  });
-}
 activityRailToggle?.addEventListener("click", () => {
   activityRailCollapsed = !activityRailCollapsed;
   applyActivityRailState({ persist: true });
@@ -5410,6 +5604,7 @@ function ensureWorkspaceContextMenu() {
     hidden: true,
   });
   document.body.append(workspaceContextMenu);
+  attachWorkspaceMenuKeyboard(workspaceContextMenu,closeWorkspaceContextMenu);
   workspaceContextMenu.addEventListener("click", async (event) => {
     const action = event.target.closest("[data-workspace-menu-action]");
     if (!action) return;
@@ -5418,6 +5613,7 @@ function ensureWorkspaceContextMenu() {
     const kind = String(action.dataset.workspaceMenuAction ?? "");
     closeWorkspaceContextMenu();
     if (kind === "edit") openWorkspaceCard(workspaceId);
+    if (kind === "move") folderCatalogController?.openMove(workspaceId, workspaceContextMenu.origin);
   });
   return workspaceContextMenu;
 }
@@ -5437,6 +5633,10 @@ function renderWorkspaceContextMenu(menu, workspace) {
       "data-workspace-menu-action": "edit",
       text: "Редактировать…",
     }),
+    el("span", { class: "resource-context-menu-divider", role: "separator" }),
+    el("button", { type: "button", role: "menuitem", class: "stream-context-action",
+      "data-workspace-menu-action": "move", text: "Переместить в папку…",
+      disabled: !folderCatalogController?.ready || workspace.kind === "system" || folderCatalogController?.blocked({ workspaceId: workspace.id }) }),
   );
 }
 
@@ -5448,12 +5648,15 @@ function openWorkspaceContextMenu(event, workspaceId) {
   const workspace = workspaceCatalogItem(workspaceId);
   renderWorkspaceContextMenu(menu, workspace);
   menu.dataset.workspaceId = String(workspaceId);
+  menu.origin = event.target?.closest?.("[data-mobile-workspace-edit], [data-workspace-select]") || event.currentTarget || document.activeElement;
+  menu.anchorRect = menu.origin?.getBoundingClientRect?.();
+  (event.currentTarget?.closest?.("dialog[open]") || document.body).append(menu);
   menu.hidden = false;
   const left = Math.max(8, Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8));
   const top = Math.max(8, Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8));
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
-  menu.querySelector("button")?.focus();
+  menu.querySelector("button")?.focus({ preventScroll: true });
 }
 
 function ensureWorkspaceFolderContextMenu() {
@@ -5467,36 +5670,50 @@ function ensureWorkspaceFolderContextMenu() {
     type: "button",
     role: "menuitem",
     class: "stream-context-action",
-    "data-workspace-folder-menu-action": "rename",
-    text: "Переименовать папку…",
-  })]);
+    "data-workspace-folder-menu-action": "edit",
+    text: "Редактировать папку…",
+  }), el("span", { class: "resource-context-menu-divider", role: "separator" }),
+  el("button", { type: "button", role: "menuitem", class: "stream-context-action folder-catalog-danger",
+    "data-workspace-folder-menu-action": "remove", text: "Удалить папку…" })]);
   document.body.append(workspaceFolderContextMenu);
+  attachWorkspaceMenuKeyboard(workspaceFolderContextMenu,closeWorkspaceFolderContextMenu);
   workspaceFolderContextMenu.addEventListener("click", async (event) => {
     const action = event.target.closest("[data-workspace-folder-menu-action]");
     if (!action) return;
     event.preventDefault();
-    const currentName = String(workspaceFolderContextMenu.dataset.folderName ?? "");
+    const origin = workspaceFolderContextMenu.origin;
     closeWorkspaceFolderContextMenu();
-    if (action.dataset.workspaceFolderMenuAction !== "rename") return;
-    await renameWorkspaceFolder(currentName);
+    const folder = folderCatalogController?.folderById(workspaceFolderContextMenu.dataset.folderId);
+    if (!folder || folderCatalogController.blocked({ folderId: folder.id })) return;
+    if (action.dataset.workspaceFolderMenuAction === "remove") {
+      await folderCatalogController.openRemove(folder.id, origin); return;
+    }
+    openFolderEditor(folder.name, origin);
   });
   return workspaceFolderContextMenu;
 }
 
-async function renameWorkspaceFolder(folderName) {
-  const currentName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(folderName);
-  if (!currentName) return;
-  const requestedName = await askText({ title: "Новое название папки", value: currentName });
-  if (requestedName == null) return;
-  const plan = window.AgentHubStreamTabs.workspaceFolderRenamePlan(
-    state.workspaces, currentName, requestedName, workspaceFolderCatalogNames(),
-  );
-  if (!plan) return;
-  if (plan.duplicateFolderName) {
-    showToast(`Папка «${plan.duplicateFolderName}» уже существует`);
-    return;
-  }
-  emit("workspace:folder-rename", plan);
+function attachWorkspaceMenuKeyboard(menu,close) {
+  menu.addEventListener("keydown",event => {
+    if (event.key === "Escape") {
+      event.preventDefault(); event.stopPropagation(); close();
+      const target = menu.origin?.isConnected ? menu.origin : taskList.querySelector("summary,[data-workspace-select]");
+      target?.focus?.({ preventScroll: true }); return;
+    }
+    if (!["ArrowDown","ArrowUp","Home","End"].includes(event.key)) return;
+    event.preventDefault(); event.stopPropagation();
+    const items = [...menu.querySelectorAll("button:not(:disabled)")];
+    const index = items.indexOf(document.activeElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+      : (index + (event.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+    items[next]?.focus({ preventScroll: true });
+  });
+}
+
+function openFolderEditor(folderName, origin = document.activeElement) {
+  const folder = folderCatalogController?.folder(window.AgentHubStreamTabs.normalizeWorkspaceFolderName(folderName));
+  if (!folder || folderCatalogController.blocked({ folderId: folder.id })) return;
+  folderCatalogController.openFolderEditor(folder.id, origin);
 }
 
 function openWorkspaceFolderContextMenu(event, folderName) {
@@ -5506,12 +5723,18 @@ function openWorkspaceFolderContextMenu(event, folderName) {
   closeWorkspaceContextMenu();
   const menu = ensureWorkspaceFolderContextMenu();
   menu.dataset.folderName = normalizedName;
+  menu.origin = event.target?.closest?.("[data-mobile-folder-rename], summary") || event.currentTarget || document.activeElement;
+  menu.anchorRect = menu.origin?.getBoundingClientRect?.();
+  (event.currentTarget?.closest?.("dialog[open]") || document.body).append(menu);
+  const folder = folderCatalogController?.folder(normalizedName);
+  menu.dataset.folderId = folder?.id ?? "";
+  for (const button of menu.querySelectorAll("button")) button.disabled = !folder || folderCatalogController.blocked({ folderId: folder.id });
   menu.hidden = false;
   const left = Math.max(8, Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8));
   const top = Math.max(8, Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8));
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
-  menu.querySelector("button")?.focus();
+  menu.querySelector("button")?.focus({ preventScroll: true });
 }
 
 function workspaceMenuOptions(currentWorkspaceId) {
@@ -5679,42 +5902,55 @@ window.addEventListener("resize", closeWorkspaceFolderContextMenu);
 window.addEventListener("resize", scheduleStreamTabsOverflow);
 document.addEventListener("scroll", (event) => {
   if (!streamContextMenu?.contains(event.target)) closeStreamContextMenu();
-  if (!workspaceContextMenu?.contains(event.target)) closeWorkspaceContextMenu();
-  if (!workspaceFolderContextMenu?.contains(event.target)) closeWorkspaceFolderContextMenu();
+  const moved = (menu) => {
+    const before = menu?.anchorRect, after = menu?.origin?.getBoundingClientRect?.();
+    return before && after && (Math.abs(before.top - after.top) > 1 || Math.abs(before.left - after.left) > 1);
+  };
+  if (!workspaceContextMenu?.contains(event.target) && moved(workspaceContextMenu)) closeWorkspaceContextMenu();
+  if (!workspaceFolderContextMenu?.contains(event.target) && moved(workspaceFolderContextMenu)) closeWorkspaceFolderContextMenu();
 }, true);
 
-let draggedStreamId = "";
 streamTabs?.addEventListener("dragstart", (event) => {
   if (streamOrderMode !== "manual") {
     event.preventDefault();
     return;
   }
   const tab = event.target.closest("[data-stream-tab-id]");
-  draggedStreamId = String(tab?.dataset.streamTabId ?? "");
-  if (!draggedStreamId) event.preventDefault();
-  else event.dataTransfer?.setData("text/plain", draggedStreamId);
+  const streamId = String(tab?.dataset.streamTabId ?? "");
+  if (!streamId) {
+    event.preventDefault();
+    return;
+  }
+  activeStreamTabDrag = {
+    tab, streamId, workspaceId: tab.dataset.workspaceId,
+    renderPending: false, dropped: false, arrivals: new Set(),
+  };
+  event.dataTransfer?.setData("text/plain", streamId);
 });
 streamTabs?.addEventListener("dragover", (event) => {
   if (TaskReferences.hasTransfer(event.dataTransfer)) return;
-  if (!draggedStreamId || !event.target.closest("[data-stream-tab-id]")) return;
+  const target = event.target.closest("[data-stream-tab-id][data-workspace-id]");
+  if (!activeStreamTabDrag || !target || target.dataset.workspaceId !== activeStreamTabDrag.workspaceId) return;
   event.preventDefault();
 });
 streamTabs?.addEventListener("drop", (event) => {
   if (TaskReferences.hasTransfer(event.dataTransfer)) return;
   if (streamOrderMode !== "manual") return;
   const target = event.target.closest("[data-stream-tab-id][data-workspace-id]");
-  const streamId = draggedStreamId || event.dataTransfer?.getData("text/plain") || "";
-  draggedStreamId = "";
-  if (!target || !streamId) return;
+  const drag = activeStreamTabDrag;
+  if (!drag || drag.dropped || !target || target.dataset.workspaceId !== drag.workspaceId) return;
+  const { streamId, workspaceId } = drag;
+  drag.dropped = true;
   event.preventDefault();
   suppressStreamTabClick = true;
-  const workspaceId = String(target.dataset.workspaceId ?? "");
   const targetId = String(target.dataset.streamTabId ?? "");
   if (targetId === streamId) return;
   const streams = workspaceStreams(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
+  if (!streams.some((stream) => stream.id === streamId)) return;
   const order = orderedWorkspaceStreams(streams, workspaceId).map((stream) => stream.id)
     .filter((id) => id !== streamId);
   const targetIndex = order.indexOf(targetId);
+  if (targetIndex < 0) return;
   const rect = target.getBoundingClientRect();
   const insertAfter = target.classList.contains("stream-overflow-item")
     ? event.clientY > rect.top + rect.height / 2
@@ -5723,10 +5959,22 @@ streamTabs?.addEventListener("drop", (event) => {
   const beforeStreamId = order[order.indexOf(streamId) + 1] ?? null;
   emit("stream:move", { streamId, workspaceId, beforeStreamId });
 });
-streamTabs?.addEventListener("dragend", () => {
-  draggedStreamId = "";
+document.addEventListener("dragend", (event) => {
+  const drag = activeStreamTabDrag;
+  if (!drag || event.target.closest("[data-stream-tab-id]") !== drag.tab) return;
+  activeStreamTabDrag = null;
   window.setTimeout(() => { suppressStreamTabClick = false; }, 0);
-});
+  if (!drag.renderPending) return;
+  const arrivals = transientAnswerArrivalTaskIds;
+  transientAnswerArrivalTaskIds = new Set(arrivals);
+  for (const task of state.tasks) {
+    if (task.unread && task.latestFinal && drag.arrivals.has(task.id)) {
+      transientAnswerArrivalTaskIds.add(task.id);
+    }
+  }
+  try { renderStreamTabs(); }
+  finally { transientAnswerArrivalTaskIds = arrivals; }
+}, true);
 
 function ensureTaskStreamVisible(task) {
   if (!task || !String(task.workspaceId ?? "").trim()) return;
@@ -5776,6 +6024,16 @@ function selectTaskFromUi(id, {
   preservePane = false,
 } = {}) {
   if (!id) return;
+  const selectionStarted = performance.now();
+  const target = state.tasks.find(task => task.id === id);
+  const saved = savedChatPosition(target);
+  const hasSavedMessage = saved?.pinned || (saved && (!saved.anchor.id
+    || state.messages.get(id)?.some(message => message.id === saved.anchor.id)));
+  const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
+  if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
+    emit("task:select", { id, selectionStarted });
+    return;
+  }
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
@@ -5791,7 +6049,7 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
-  emit("task:select", { id });
+  emit("task:select", { id, selectionStarted });
 }
 
 /* ================================================================== чат */
@@ -6040,7 +6298,9 @@ function renderChat({ preserveStreamTabs = false } = {}) {
 
 function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
-  const historyBinding = JSON.stringify([workspaceKey(task), streamKey(task), task?.provider, task?.threadId]);
+  const historyBinding = chatBinding(task);
+  chatScrollControllers.get(chatScroll)?.setWorking(task?.running === true);
+  renderAnswerQueue(document.querySelector("[data-chat-answer-list]"), task);
   const hasTask = Boolean(task);
   if (!hasTask) {
     chatEmpty.hidden = false;
@@ -6069,17 +6329,16 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   const taskChanged = activeChatId !== task.id
     || activeChatHistoryBinding !== historyBinding
     || String(chatLog.dataset.messageOwnerKey ?? "") !== String(task.id ?? "");
-  if (taskChanged && activeChatId && state.messages.has(activeChatId)
-    && String(chatLog.dataset.messageOwnerKey ?? "") === activeChatId) {
-    state.messageScrollStates.set(activeChatId, {
-      binding: activeChatHistoryBinding,
-      anchor: captureChatAnchor(),
-      distance: Math.max(0, chatScroll.scrollHeight - chatScroll.clientHeight - chatScroll.scrollTop),
-      pinned: scrollContainerIsNearBottom(chatScroll),
-    });
+  if (taskChanged) {
+    rememberChatPosition();
   }
   if (activeChatId && (activeChatId !== task.id || activeChatHistoryBinding !== historyBinding)) {
-    clearPendingAnnotation(activeChatId);
+    const operation = pendingAnnotationOperations.get(activeChatId);
+    if (activeChatId === task.id && operation?.preview) {
+      showAnnotationFailure(activeChatId, operation, "Источник цитаты сменился. Выдели фрагмент заново.");
+    } else {
+      clearPendingAnnotation(activeChatId);
+    }
   }
   if (taskChanged) chatScrollControllers.get(chatScroll)?.noteUserIntent();
 
@@ -6087,7 +6346,8 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   renderStreamChatHeader(task);
   renderMessagePinShelf();
   for (const stop of chatStops) {
-    const preparing = contextMaintenancePreparing(task);
+    const preparing = contextMaintenancePreparing(task)
+      || (task?.maintenance?.reason === "automatic-post-turn-rotation" && task.maintenance.phase === "measuring");
     stop.hidden = !task.running && !task.canStop && !preparing;
     stop.title = preparing ? "Отменить подготовку обслуживания контекста" : "Остановить ход";
     stop.setAttribute("aria-label", stop.title);
@@ -6099,15 +6359,18 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   // нижний якорь рисуем уже после layout, поэтому открытый чат не остаётся выше.
   renderStreamChatDeck();
 
+  let restoredScroll = null;
   if (taskChanged) {
     activeChatId = task.id;
     activeChatHistoryBinding = historyBinding;
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
-    const savedScroll = state.messageScrollStates.get(task.id);
-    const restoredScroll = savedScroll?.binding === historyBinding ? savedScroll : null;
+    restoredScroll = savedChatPosition(task);
     renderMessages({ forceBottom: !restoredScroll, restoredScroll });
   }
   renderLive();
+  // Both streams share the viewport. The restored offset can be clamped
+  // until the destination's live turn has replaced the outgoing one.
+  if (restoredScroll && !restoredScroll.pinned) restoreRetainedChatScroll(restoredScroll);
   renderApprovals();
   renderQueue();
   renderComposerQuickMessages();
@@ -6251,7 +6514,7 @@ function positionContextUsage() {
 }
 
 function chatIsNearBottom() {
-  return scrollContainerIsNearBottom(chatScroll);
+  return !chatScrollControllers.get(chatScroll)?.holdReadingPosition && scrollContainerIsNearBottom(chatScroll);
 }
 
 function pinChatToBottom() {
@@ -6279,6 +6542,7 @@ let attachmentViewerReturnFocus = null;
 let attachmentViewerGeneration = 0;
 let attachmentViewerLoadTimer = null;
 let attachmentViewerDeadlineAt = 0;
+let attachmentViewerTrace = null;
 const ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS = Math.max(
   1,
   Number(window.__agentHubAttachmentViewerLoadTimeoutMs) || 30_000,
@@ -6297,6 +6561,7 @@ function attachmentViewerLoadAuthority({
   return Object.freeze({
     current,
     owned: current && remainingMs > 0,
+    clientTraceId: current ? attachmentViewerTrace?.id : null,
     generation: attachmentViewerGeneration,
     index: attachmentViewerIndex,
     deadlineAt: attachmentViewerDeadlineAt,
@@ -6321,7 +6586,33 @@ function clearAttachmentViewerLoad() {
   attachmentViewerImage.onerror = null;
 }
 
+function startAttachmentViewerTrace(interaction) {
+  const trace = window.AgentHubCommandTrace;
+  attachmentViewerTrace = {
+    id: interaction?.commandId ?? trace.newId(),
+    started: interaction?.started ?? trace.now(),
+    sourceStarted: null,
+  };
+}
+
+function finishAttachmentViewerTrace(outcome, failureKind) {
+  const attempt = attachmentViewerTrace;
+  attachmentViewerTrace = null;
+  if (!attempt) return null;
+  const trace = window.AgentHubCommandTrace;
+  const ended = trace.now();
+  const metadata = failureKind ? { failureKind } : {};
+  if (attempt.sourceStarted !== null) {
+    trace.record("ui-render", "attachment-viewer-source", ended - attempt.sourceStarted,
+      attempt.id, metadata, Date.now(), outcome);
+  }
+  trace.record("ui-render", "attachment-viewer-load", ended - attempt.started,
+    attempt.id, metadata, Date.now(), outcome);
+  return attempt;
+}
+
 function disposeAttachmentViewerResource(generation = attachmentViewerGeneration) {
+  finishAttachmentViewerTrace("cancelled", "superseded");
   document.dispatchEvent(new CustomEvent("agenthub:attachment-viewer-dispose", {
     detail: { generation, index: attachmentViewerIndex },
   }));
@@ -6333,17 +6624,24 @@ function setAttachmentViewerLoading(message = "Загрузка…", error = fal
   attachmentViewerLoading.hidden = false;
 }
 
-function settleAttachmentViewerLoad({ generation, index, loaded, message = "" }) {
+function settleAttachmentViewerLoad({ generation, index, loaded, message = "", failureKind = "error" }) {
   if (!attachmentViewerOpen
     || generation !== attachmentViewerGeneration
     || index !== attachmentViewerIndex) return false;
   const loadedInTime = loaded && performance.now() <= attachmentViewerDeadlineAt;
+  const attempt = finishAttachmentViewerTrace(loadedInTime ? "succeeded" : "failed",
+    loadedInTime ? undefined : loaded ? "timeout" : failureKind);
   if (!loadedInTime) disposeAttachmentViewerResource(generation);
   clearAttachmentViewerLoad();
   if (loadedInTime) {
     attachmentViewerImage.hidden = false;
     attachmentViewerLoading.hidden = true;
     attachmentViewerLoading.classList.remove("is-error");
+    if (attempt) {
+      window.AgentHubCommandTrace.afterPaint("ui-render", "attachment-viewer-paint",
+        attempt.started, attempt.id, {}, null,
+        () => attachmentViewerLoadAuthority({ generation, index }).current && !attachmentViewerImage.hidden);
+    }
     return true;
   }
   attachmentViewerImage.removeAttribute("src");
@@ -6369,6 +6667,7 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       index,
       loaded: false,
       message: "Изображение не загрузилось вовремя",
+      failureKind: "timeout",
     });
   }, Math.max(1, authority.remainingMs));
   const resource = String(source ?? "").trim();
@@ -6384,11 +6683,12 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       message: attachmentViewerGallery[index]?.loadError ?? "Не удалось загрузить изображение",
     });
   };
+  if (attachmentViewerTrace) attachmentViewerTrace.sourceStarted = window.AgentHubCommandTrace.now();
   attachmentViewerImage.src = resource;
   return true;
 }
 
-function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0 } = {}) {
+function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction } = {}) {
   if (!attachmentViewerOpen) attachmentViewerReturnFocus = document.activeElement;
   disposeAttachmentViewerResource();
   attachmentViewerGallery = resourceInteractions.imageGallery(
@@ -6401,6 +6701,7 @@ function openAttachmentViewer({ dataUrl = "", name = "Изображение", g
   const generation = attachmentViewerGeneration;
   attachmentViewerDeadlineAt = performance.now() + ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS;
   attachmentViewerOpen = true;
+  startAttachmentViewerTrace(interaction);
   attachmentViewer.hidden = false;
   if (!attachmentViewer.open) {
     if (typeof attachmentViewer.showModal === "function") attachmentViewer.showModal();
@@ -6450,11 +6751,12 @@ function failAttachmentViewer({
   message = "Не удалось загрузить изображение",
   index = attachmentViewerIndex,
   generation = attachmentViewerGeneration,
+  failureKind,
 } = {}) {
-  return settleAttachmentViewerLoad({ generation, index, loaded: false, message });
+  return settleAttachmentViewerLoad({ generation, index, loaded: false, message, failureKind });
 }
 
-function moveAttachmentViewer(direction) {
+function moveAttachmentViewer(direction, event) {
   if (!attachmentViewerOpen) return false;
   const nextIndex = resourceInteractions.moveGalleryIndex(
     attachmentViewerIndex,
@@ -6467,6 +6769,7 @@ function moveAttachmentViewer(direction) {
   attachmentViewerGeneration += 1;
   const generation = attachmentViewerGeneration;
   attachmentViewerDeadlineAt = performance.now() + ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS;
+  startAttachmentViewerTrace(window.AgentHubCommandTrace.interactionFor(event));
   const attachment = attachmentViewerGallery[attachmentViewerIndex];
   const dataUrl = String(attachment?.dataUrl ?? "");
   syncAttachmentViewerControls();
@@ -6532,8 +6835,8 @@ function navigateBack() {
 }
 
 attachmentViewerClose.addEventListener("click", closeAttachmentViewer);
-attachmentViewerPrevious.addEventListener("click", () => moveAttachmentViewer(-1));
-attachmentViewerNext.addEventListener("click", () => moveAttachmentViewer(1));
+attachmentViewerPrevious.addEventListener("click", (event) => moveAttachmentViewer(-1, event));
+attachmentViewerNext.addEventListener("click", (event) => moveAttachmentViewer(1, event));
 modalOverlays?.installDismissibleOverlay({
   dialog: attachmentViewer,
   content: attachmentViewerStage,
@@ -6605,11 +6908,42 @@ document.addEventListener("touchend", (event) => {
 }, { passive: true });
 document.addEventListener("touchcancel", () => { swipeStart = null; }, { passive: true });
 
-function captureChatAnchor() {
+function chatBinding(task) {
+  return JSON.stringify([workspaceKey(task), streamKey(task), task?.provider, task?.threadId]);
+}
+
+function savedChatPosition(task) {
+  const saved = state.messageScrollStates.get(task?.id);
+  if (!saved || saved.binding !== chatBinding(task)) return null;
+  // Follow the tail while reading. On return, keep the old reading position
+  // when new answers have accumulated below it.
+  return saved.pinned && Array.isArray(task.readyAnswers) ? { ...saved, pinned: false, holdReadingPosition: true } : saved;
+}
+
+function rememberChatPosition() {
+  if (!activeChatId || chatScroll.clientHeight <= 0
+    || chatLog.dataset.messageOwnerKey !== activeChatId) return;
+  const pinned = scrollContainerIsNearBottom(chatScroll);
+  const anchor = captureChatAnchor({ includeLive: true });
+  if (pendingLiveReadingPosition?.binding === activeChatHistoryBinding && anchor.liveOffset == null) return;
+  if (!anchor.id && anchor.liveOffset == null) return;
+  const message = state.messages.get(activeChatId)?.find(item => item.id === anchor.id);
+  state.messageScrollStates.set(activeChatId, {
+    binding: activeChatHistoryBinding, anchor,
+    historyOrder: message?.historyOrder, turnId: message?.turnId, pinned,
+  });
+}
+
+function captureChatAnchor({ includeLive = false } = {}) {
   const viewportTop = chatScroll.getBoundingClientRect().top;
-  const message = [...chatLog.querySelectorAll("[data-message-id]")].find(
-    (node) => node.getBoundingClientRect().bottom >= viewportTop,
-  );
+  const messages = [...chatLog.querySelectorAll("[data-message-id]")];
+  const firstVisible = messages.find(node => node.getBoundingClientRect().bottom >= viewportTop);
+  // The live turn follows the history. Its preceding message still locates
+  // the reader after a prepend, even when that message is above the viewport.
+  const readingLive = includeLive && !firstVisible && !chatLive.hidden;
+  const message = firstVisible ?? (readingLive ? messages.at(-1) : null);
+  const live = readingLive && state.live.get(activeChatId);
+  const body = live && chatLive.querySelector("[data-live-body]:not([hidden])");
   return {
     // Keep an absolute fallback too.  A history page may legitimately contain
     // only hidden/system items, in which case its former visual anchor is not
@@ -6617,11 +6951,28 @@ function captureChatAnchor() {
     // the reader to the beginning of the chat.
     scrollTop: chatScroll.scrollTop,
     scrollHeight: chatScroll.scrollHeight,
+    ...(readingLive ? {
+      liveOffset: chatLive.getBoundingClientRect().top - viewportTop,
+      liveTurnId: live?.turnId,
+      ...(body && live.provider && live.threadId && live.turnId ? {
+        liveProvider: live.provider, liveThreadId: live.threadId,
+        bodyOffset: body.getBoundingClientRect().top - viewportTop,
+      } : {}),
+    } : {}),
     ...(message ? {
       id: message.dataset.messageId,
       offset: message.getBoundingClientRect().top - viewportTop,
     } : {}),
   };
+}
+
+function afterCurrentChatLayout(apply) {
+  const owner = chatLog.dataset.messageOwnerKey;
+  const controller = chatScrollControllers.get(chatScroll);
+  const generation = controller?.animationGeneration;
+  window.requestAnimationFrame(() => {
+    if (chatLog.dataset.messageOwnerKey === owner && controller?.animationGeneration === generation) apply();
+  });
 }
 
 function restoreChatAnchor(anchor) {
@@ -6634,7 +6985,7 @@ function restoreChatAnchor(anchor) {
       chatScroll.scrollTop = anchor.scrollTop + addedHeight;
     };
     applyFallback();
-    window.requestAnimationFrame(applyFallback);
+    afterCurrentChatLayout(applyFallback);
     return;
   }
   const apply = () => {
@@ -6642,29 +6993,53 @@ function restoreChatAnchor(anchor) {
     chatScroll.scrollTop += message.getBoundingClientRect().top - scrollTop - anchor.offset;
   };
   apply();
-  window.requestAnimationFrame(apply);
+  afterCurrentChatLayout(apply);
 }
 
 function restoreRetainedChatScroll(snapshot) {
   const controller = chatScrollControllers.get(chatScroll);
+  controller?.noteUserIntent();
+  if (controller) controller.holdReadingPosition = snapshot.holdReadingPosition === true;
   const owner = chatLog.dataset.messageOwnerKey;
   const generation = controller?.animationGeneration;
+  if (snapshot.anchor?.bodyOffset != null && !snapshot.pinned
+    && !retainedLiveFinal(state.messages.get(activeChatId), snapshot.anchor)) {
+    pendingLiveReadingPosition = snapshot;
+  }
   const apply = () => {
     if (chatLog.dataset.messageOwnerKey !== owner || activeChatHistoryBinding !== snapshot.binding
       || controller?.animationGeneration !== generation) return;
     const anchor = snapshot.anchor;
-    const message = [...chatLog.querySelectorAll("[data-message-id]")]
-      .find((node) => node.dataset.messageId === anchor?.id);
-    // Keep the same visible message across append/prepend. If it disappeared,
-    // retain the old top position instead of following an unrelated new tail.
-    if (message) {
+    const messages = [...chatLog.querySelectorAll("[data-message-id]")];
+    const message = messages.find(node => node.dataset.messageId === anchor?.id);
+    const final = retainedLiveFinal(state.messages.get(activeChatId), anchor);
+    const finalBody = final && messages.find(node => node.dataset.messageId === final.id)?.querySelector(".msg-body");
+    if (anchor?.liveOffset != null && !chatLive.hidden
+      && anchor.liveTurnId === state.live.get(activeChatId)?.turnId) {
+      chatScroll.scrollTop += chatLive.getBoundingClientRect().top
+        - chatScroll.getBoundingClientRect().top - anchor.liveOffset;
+    } else if (finalBody) {
+      chatScroll.scrollTop += finalBody.getBoundingClientRect().top
+        - chatScroll.getBoundingClientRect().top - anchor.bodyOffset;
+    } else if (message) {
       chatScroll.scrollTop += message.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.offset;
-    } else chatScroll.scrollTop = anchor?.scrollTop ?? 0;
+    } else {
+      controller?.pinNow();
+      return;
+    }
     controller?.afterMutation({ pinned: false });
   };
   apply();
   window.requestAnimationFrame(apply);
+}
+
+function retainedLiveFinal(messages, anchor) {
+  if (anchor?.bodyOffset == null) return null;
+  return messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
+    && Number(message.terminalRevision) > 0 && message.provider === anchor.liveProvider
+    && message.threadId === anchor.liveThreadId && message.turnId === anchor.liveTurnId
+    && (!message.phase || message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)));
 }
 
 function matchesMessageTarget(message, { turnId, itemId, provider, threadId, role } = {}) {
@@ -6676,8 +7051,11 @@ function matchesMessageTarget(message, { turnId, itemId, provider, threadId, rol
 }
 
 function renderedMessageTarget(identity) {
+  const turnTarget = identity?.turnTarget;
   return [...chatLog.querySelectorAll("[data-item-id]")].find((node) => (
     matchesMessageTarget(node.dataset, identity)
+    && (!turnTarget || (node.dataset.provider === turnTarget.provider && node.dataset.threadId === turnTarget.threadId
+      && (!turnTarget.revision || Number(node.dataset.terminalRevision) === turnTarget.revision)))
   )) ?? null;
 }
 
@@ -6693,10 +7071,10 @@ function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   const highlight = identity.workspaceSearch ? "data-search-match" : "data-pin-highlight";
   target.setAttribute(highlight, "");
   target.tabIndex = -1;
-  target.scrollIntoView({ block: "center", behavior });
+  target.scrollIntoView({ block: identity.turnTarget ? "start" : "center", behavior });
   target.focus({ preventScroll: true });
   scrollController?.completeExactNavigation(navigationGeneration);
-  if (messagePinStatus && !identity.workspaceSearch) messagePinStatus.textContent = "Закреплённое сообщение показано";
+  if (messagePinStatus && !identity.workspaceSearch && !identity.turnTarget) messagePinStatus.textContent = "Закреплённое сообщение показано";
   window.setTimeout(() => target.removeAttribute(highlight), 4_000);
   return true;
 }
@@ -6869,11 +7247,13 @@ function patchRenderedMessage(node, message) {
     ? node
     : node.querySelector?.("article.msg, details.msg");
   if (!article) return;
+  bindResponseAnnotationBody(article, message, state.selectedId);
   article.dataset.messageId = message.id ?? "";
   article.dataset.turnId = message.turnId ?? "";
   article.dataset.provider = message.provider ?? article.dataset.provider ?? "";
   article.dataset.threadId = message.threadId ?? "";
   article.dataset.terminalRevision = String(Number(message.terminalRevision) || 0);
+  syncAnswerEnd(article, message);
   article.dataset.itemId = message.itemId ?? "";
   article.dataset.deliveryState = message.deliveryState ?? "";
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
@@ -6955,7 +7335,8 @@ function createRenderedMessage(spec) {
 }
 
 function renderMessages(options = {}) {
-  return window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options));
+  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options));
+  syncReadyEnds();
 }
 
 function renderMessagesContent({
@@ -6970,9 +7351,16 @@ function renderMessagesContent({
   const taskId = String(task?.id ?? "");
   renderStreamChatHeader(task);
   const scrollController = chatScrollControllers.get(chatScroll);
+  if (exactNavigation) pendingLiveReadingPosition = null;
+  if (!restoredScroll && pendingLiveReadingPosition?.binding === activeChatHistoryBinding
+    && retainedLiveFinal(state.messages.get(taskId), pendingLiveReadingPosition.anchor)) {
+    restoredScroll = pendingLiveReadingPosition;
+    pendingLiveReadingPosition = null;
+    preserveTop = false;
+  }
   const scrollSnapshot = exactNavigation ? null : restoredScroll ?? scrollController?.capture();
   const stickToBottom = !exactNavigation
-    && (forceBottom || scrollSnapshot?.pinned || (!restoredScroll && chatIsNearBottom()));
+    && (scrollSnapshot?.pinned || (!restoredScroll && (forceBottom || chatIsNearBottom())));
   // Обновление истории после финального ответа использует preserveTop. У низа
   // якорь первого видимого сообщения оставлял зазор после новой карточки.
   // Якорь нужен только читателю, который уже ушёл выше по истории.
@@ -6994,8 +7382,9 @@ function renderMessagesContent({
     ? tailLimit
     : (state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT);
   const readingAnchor = anchor ?? (!stickToBottom && restoredScroll?.anchor);
-  if (readingAnchor?.id && allMessages.length > visibleLimit) {
-    const index = allMessages.findIndex(message => message.id === readingAnchor.id);
+  if (readingAnchor && allMessages.length > visibleLimit) {
+    const id = retainedLiveFinal(allMessages, readingAnchor)?.id ?? readingAnchor.id;
+    const index = id ? allMessages.findIndex(message => message.id === id) : -1;
     if (index >= 0 && index < allMessages.length - visibleLimit) {
       visibleLimit = allMessages.length - index;
       state.messageRenderLimits.set(taskId, visibleLimit);
@@ -7026,7 +7415,7 @@ function renderMessagesContent({
     else if (anchor) restoreChatAnchor(anchor);
     else if (stickToBottom) pinChatToBottom();
     else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-    else window.requestAnimationFrame(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
+    else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
     scheduleUnderfilledHistoryLoad();
     return;
   }
@@ -7082,7 +7471,7 @@ function renderMessagesContent({
   }
   else if (stickToBottom) pinChatToBottom();
   else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-  else window.requestAnimationFrame(() => scrollController?.afterMutation(scrollSnapshot, {
+  else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, {
     preserveDistance: true,
     newItemsCount: newTailMessages,
   }));
@@ -7267,11 +7656,15 @@ function appendLocalResourceOverflow(target, link, targetLink, name) {
   target.append(control);
 }
 
-function markdownLink(raw, fileContext = currentFileLinkContext()) {
+function markdownLinkValue(raw) {
   const source = String(raw ?? "").trim();
-  const value = source.startsWith("<") && source.endsWith(">")
+  return source.startsWith("<") && source.endsWith(">")
     ? source.slice(1, -1).trim()
     : source;
+}
+
+function markdownLink(raw, fileContext = currentFileLinkContext()) {
+  const value = markdownLinkValue(raw);
   const taskReferenceLink = TaskReferences.link(value);
   if (taskReferenceLink) return taskReferenceLink;
   const imageLink = projectedImageLink(value, fileContext.attachments);
@@ -7316,6 +7709,32 @@ function codexFileCitation(raw) {
   const name = path.replaceAll("\\", "/").split("/").filter(Boolean).at(-1) || "Файл";
   const location = [attributes.sheet, attributes.range].filter(Boolean).join(" · ");
   return { path, label: location ? `${name} · ${location}` : name };
+}
+
+function appendMarkdownLinkToken(target, token, resolveLink) {
+  const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
+  const destination = parts?.[2] ?? "";
+  const title = destination.endsWith('"')
+    ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
+    : null;
+  const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
+  const targetLink = parts && resolveLink(linkDestination);
+  if (!targetLink) {
+    target.append(document.createTextNode(token));
+    return;
+  }
+  const link = el("a", {
+    href: targetLink.href,
+    target: targetLink.taskId ? null : "_blank",
+    rel: targetLink.taskId ? null : "noopener noreferrer",
+    text: parts[1],
+    title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
+  });
+  if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
+  if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
+  if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
+  target.append(link);
+  appendLocalResourceOverflow(target, link, targetLink, parts[1]);
 }
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
@@ -7373,33 +7792,55 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
       appendInlineMarkdown(emphasis, token.slice(1, -1), fileContext);
       target.append(emphasis);
     } else {
-      const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
-      const destination = parts?.[2] ?? "";
-      const title = destination.endsWith('"')
-        ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
-        : null;
-      const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
-      const targetLink = markdownLink(linkDestination, fileContext);
-      if (targetLink) {
-        const link = el("a", {
-          href: targetLink.href,
-          target: targetLink.taskId ? null : "_blank",
-          rel: targetLink.taskId ? null : "noopener noreferrer",
-          text: parts[1],
-          title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
-        });
-        if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
-        if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
-        if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
-        target.append(link);
-        appendLocalResourceOverflow(target, link, targetLink, parts[1]);
-      } else {
-        target.append(document.createTextNode(token));
-      }
+      appendMarkdownLinkToken(target, token, value => markdownLink(value, fileContext));
     }
     cursor = match.index + token.length;
   }
   target.append(document.createTextNode(text.slice(cursor)));
+}
+
+function appendReportPreviewLine(target, line) {
+  let cursor = 0;
+  for (const { index, token } of MessageView.inlineMarkdownTokens(line)) {
+    const before = line.slice(0, index);
+    if ((before.match(/\\+$/u)?.[0].length ?? 0) % 2) continue;
+    if (token.startsWith("*")) {
+      const width = token.startsWith("**") ? 2 : 1;
+      target.append(line.slice(cursor, index + width));
+      appendReportPreviewLine(target, token.slice(width, -width));
+      target.append(token.slice(-width));
+    } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
+      target.append(line.slice(cursor, index));
+      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+    } else {
+      continue;
+    }
+    cursor = index + token.length;
+  }
+  target.append(line.slice(cursor));
+}
+
+function renderDeferredMessagePreview(target, source, message) {
+  const preview = el("p", { class: "msg-deferred-preview" });
+  if (message.kind !== "interstream" || !/agent-hub:\/\/task\//iu.test(source)) {
+    preview.textContent = source;
+  } else {
+    let fence = null;
+    const lines = source.split(/(\r\n?|\n)/u);
+    for (let index = 0; index < lines.length; index += 2) {
+      if (index) preview.append(lines[index - 1]);
+      const line = lines[index];
+      if (fence) {
+        preview.append(line);
+        if (MessageView.markdownFenceEnd(line, fence)) fence = null;
+      } else if ((fence = MessageView.markdownFenceStart(line))) {
+        preview.append(line);
+      } else {
+        appendReportPreviewLine(preview, line);
+      }
+    }
+  }
+  target.append(preview);
 }
 
 function markdownTableCells(line) {
@@ -7552,8 +7993,8 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     if (isVisualizationLine(line)) {
       const { provider, threadId, streamId, turnId, itemId } = visualizationOwner;
       const load = provider === "codex" && threadId && streamId && turnId && itemId
-        ? (markerHash) => new Promise((resolve, reject) => emit("history:visualization", {
-            provider, threadId, streamId, turnId, itemId, markerHash, resolve, reject,
+        ? (markerHash, clientTraceId) => new Promise((resolve, reject) => emit("history:visualization", {
+            provider, threadId, streamId, turnId, itemId, markerHash, clientTraceId, resolve, reject,
           }))
         : null;
       target.append(visualization.card(line, load));
@@ -7713,11 +8154,14 @@ function syncDeferredDisclosure(details) {
   deferredDisclosureControllers.get(details)?.sync();
 }
 
-function activityFeedNode(activities) {
+function activityFeedNode(activities, { groupId = "", open = false } = {}) {
   const values = Array.isArray(activities) ? activities : [];
   if (!values.length) return null;
   const content = el("div", { class: "activity-list", "data-deferred-disclosure-content": "" });
-  const details = el("details", { class: "activity-feed" }, [
+  const details = el("details", {
+    class: "activity-feed",
+    ...(groupId ? { "data-trace-group-id": groupId, open } : {}),
+  }, [
     activityDisclosureSummary({ count: values.length }),
     content,
   ]);
@@ -7771,9 +8215,17 @@ function traceReasoningNode(group, identity = null) {
   return node;
 }
 
+function traceOutputNodes(group, identity) {
+  const label = group.phase === "partial_answer" ? "Промежуточный ответ" : "";
+  const body = traceReasoningNode(group, identity);
+  if (!label) return [body];
+  return [el("div", { class: "turn-trace-phase", "data-phase": group.phase, text: label }), body];
+}
+
 function requestTracePage(identity, tracePage, commandId) {
   const boundIdentity = { ...identity, streamId: identity.streamId || currentTask()?.streamId };
-  return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity, tracePage, commandId, resolve, reject }));
+  return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity,
+    tracePage: { ...tracePage, sourceProof: "turn-range-v1" }, commandId, resolve, reject }));
 }
 
 function traceArchiveNode(identity) {
@@ -7786,37 +8238,51 @@ function traceArchiveNode(identity) {
   ]);
   let page = null;
   let pending = false;
+  const trace = window.AgentHubCommandTrace;
   const offsets = [];
-  async function load(offset, direction = "initial") {
+  async function load(offset, direction = "initial", interaction = null) {
     if (pending) return;
     pending = true;
+    const commandId = interaction?.commandId ?? trace.newId();
+    const started = interaction?.started ?? trace.now();
     previous.disabled = next.disabled = true;
     status.textContent = "Загрузка…";
     try {
       const result = await requestTracePage(identity, {
         turnId: identity.turnId, offset,
         ...(page ? { generation: page.generation, sourceSize: page.sourceSize, sourceHash: page.sourceHash } : {}),
-      });
-      if (!details.isConnected) return;
+      }, commandId);
+      if (!details.isConnected) {
+        trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "cancelled");
+        return;
+      }
       if (direction === "next") offsets.push(page.offset);
       if (direction === "previous") offsets.pop();
       page = result;
       content.replaceChildren(...page.groups.map((group) => el("section", {}, [
-        ...(group.reasoning ? [traceReasoningNode(group, identity)] : []),
+        ...(group.reasoning ? traceOutputNodes(group, identity) : []),
         ...group.activities.map(activityItemNode),
       ])));
       status.textContent = "";
+      trace.afterPaint("ui-render", "trace-page-paint", started, commandId, { direction, groupCount: page.groups.length },
+        null, () => details.isConnected && details.open && page === result);
     } catch (error) {
       if (details.isConnected) status.textContent = error.message || "Не удалось прочитать этапы";
+      trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "failed");
     } finally {
       pending = false;
       previous.disabled = !offsets.length;
       next.disabled = page?.nextOffset == null;
     }
   }
-  details.addEventListener("toggle", () => { if (details.open && !page) void load(0); });
-  previous.addEventListener("click", () => void load(offsets.at(-1), "previous"));
-  next.addEventListener("click", () => void load(page.nextOffset, "next"));
+  let openInteraction = null;
+  details.querySelector("summary").addEventListener("click", event => { openInteraction = trace.interactionFor(event); });
+  details.addEventListener("toggle", () => {
+    if (details.open && !page) void load(0, "initial", openInteraction);
+    openInteraction = null;
+  });
+  previous.addEventListener("click", event => void load(offsets.at(-1), "previous", trace.interactionFor(event)));
+  next.addEventListener("click", event => void load(page.nextOffset, "next", trace.interactionFor(event)));
   return details;
 }
 
@@ -7831,17 +8297,26 @@ function traceOmissionNode(groups, identity = null) {
     : el("div", { class: "turn-trace-omission", text: "Показаны последние этапы" });
 }
 
-function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = [], identity = null } = {}) {
-  const content = turnTraceContent(values);
-  const blocks = content.reasoningBlocks.map((reasoning, index) => {
-    const section = el("section", {
-      class: "turn-trace-block",
-      "data-trace-index": String(index),
+function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(), identity = null } = {}) {
+  const omission = traceOmissionNode(values, identity);
+  if (values.some(group => group.phase === "partial_answer")) {
+    const blocks = values.map((group, index) => {
+      const output = group.reasoning ? traceOutputNodes(group, identity) : [];
+      const activities = activityFeedNode(group.activities, {
+        groupId: group.id, open: openGroupIds.has(group.id),
+      });
+      return el("section", {
+        class: "turn-trace-block",
+        "data-trace-index": String(index),
+      }, activities ? [...output, activities] : output);
     });
-    const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
-    section.append(reasoningNode);
-    return section;
-  });
+    return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
+  }
+  const content = turnTraceContent(values);
+  const blocks = values.filter(group => String(group.reasoning ?? "").trim()).map((group, index) => el("section", {
+    class: "turn-trace-block",
+    "data-trace-index": String(index),
+  }, traceOutputNodes(group, identity)));
   if (content.activities.length) {
     const activityContent = el("div", {
       class: "activity-list",
@@ -7862,13 +8337,13 @@ function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = [], identi
       target.replaceChildren(...content.activities.map(activityItemNode));
     }));
   }
-  const omission = traceOmissionNode(values, identity);
   return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
 }
 
 function turnTraceNode(groups, identity = null) {
   const values = visibleTurnTraceGroups(groups);
   if (!values.length) return null;
+  if (identity?.traceOnly || values.some(group => group.phase === "partial_answer")) return turnTraceGroupsNode(values, { identity });
   const activityCount = values.reduce((total, group) => total + (group.activities?.length ?? 0), 0);
   const content = turnTraceContent(values);
   const summary = turnTraceSummary({
@@ -7887,12 +8362,11 @@ function turnTraceNode(groups, identity = null) {
   return configureDeferredDisclosure(details, expanded, (target) => {
     const omission = traceOmissionNode(values, identity);
     if (omission) target.append(omission);
-    content.reasoningBlocks.forEach((reasoning, index) => {
-      const reasoningNode = traceReasoningNode(values.filter((group) => String(group.reasoning ?? "").trim())[index], identity);
+    values.filter(group => String(group.reasoning ?? "").trim()).forEach((group, index) => {
       target.append(el("section", {
         class: "turn-trace-block",
         "data-trace-index": String(index),
-      }, [reasoningNode]));
+      }, traceOutputNodes(group, identity)));
     });
     if (content.activities.length) {
       target.append(el("div", { class: "activity-list" }, content.activities.map(activityItemNode)));
@@ -7999,6 +8473,15 @@ function syncMessagePinActions() {
   }
 }
 
+function syncAnswerEnd(article, message) {
+  const isFinal = message.role === "agent" && message.kind !== "subagent" && message.terminalRevision > 0
+    && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+      || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
+  const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
+  if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
+  else if (!isFinal) end?.remove();
+}
+
 function renderMessage(message, { readOnly = false, task = currentTask() } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
@@ -8021,6 +8504,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     ...(subagent ? { "data-subagent-response": true } : {}),
   });
 
+  if (!readOnly) bindResponseAnnotationBody(article, message, task?.id);
   const author = renderedMessageAuthor(message, role);
   const head = el(subagent ? "summary" : "div", { class: "msg-head" }, [
     subagent
@@ -8088,10 +8572,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     body.dataset.deferredMessageBody = "";
     configureDeferredUserMessageBody(body, {
       expanded: Boolean(message.id && expandedUserMessageIds.has(message.id)),
-      renderPreview: (target) => target.append(el("p", {
-        class: "msg-deferred-preview",
-        text: deferredPreview,
-      })),
+      renderPreview: (target) => renderDeferredMessagePreview(target, deferredPreview, message),
       renderFull: renderBody,
     });
   } else renderBody(body);
@@ -8111,11 +8592,12 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
   }
-  const actions = readOnly ? null : renderMessageActions(message, role);
+  const actions = readOnly || message.traceOnly ? null : renderMessageActions(message, role);
   if (subagent) {
     if (actions) article.append(actions);
     return article;
   }
+  syncAnswerEnd(article, message);
   if (!actions) return article;
   return el("div", { class: `msg-stack msg-stack-${role}` }, [article, actions]);
 }
@@ -8139,7 +8621,10 @@ document.addEventListener("click", (event) => {
   const responseAnnotation = event.target.closest("button[data-response-annotation-source]");
   if (responseAnnotation) {
     event.preventDefault();
-    void focusResponseCitationSource(responseAnnotation);
+    const trace = window.AgentHubCommandTrace;
+    const interaction = trace.interactionFor(event);
+    void openResponseCitationSource(responseAnnotation, interaction?.commandId ?? trace.newId(),
+      interaction?.started ?? trace.now());
     return;
   }
   const responseCitation = event.target.closest("button[data-response-citation-target]");
@@ -8189,7 +8674,9 @@ document.addEventListener("click", (event) => {
     if (preview) {
       event.preventDefault();
       const name = preview.name || "Изображение";
+      const interaction = window.AgentHubCommandTrace.interactionFor(event);
       const generation = openAttachmentViewer({
+        interaction,
         gallery: [{
           name,
           type: "image/*",
@@ -8197,7 +8684,7 @@ document.addEventListener("click", (event) => {
           loadError: "Не удалось открыть изображение: файл недоступен или формат не поддерживается",
         }],
       });
-      if (preview.localPath) emit("resource:image-preview", { localPath, name, generation });
+      if (preview.localPath) emit("resource:image-preview", { localPath, name, generation }, interaction?.commandId);
       return;
     }
   }
@@ -8258,15 +8745,23 @@ function renderResponseCitation(citation) {
   const control = MessageView.responseCitationControl(citation);
   return el(control.tagName, {
     class: control.className,
+    ...(control.unavailable ? {
+      role: "group",
+      "aria-label": `${control.label}. ${control.unavailable}`,
+    } : {}),
     ...(control.interactive ? {
       type: "button",
       "data-response-citation-index": String(control.index),
       "data-response-citation-target": control.targetMessageKey,
+      ...(control.originalQuote ? { "data-response-citation-original-quote": control.originalQuote } : {}),
       title: control.quote ? `Перейти к цитате: ${control.quote}` : "Перейти к цитате",
     } : {}),
   }, [
     el("span", { class: "msg-response-citation-label", text: control.label }),
     control.quote ? el("span", { class: "msg-response-citation-quote", text: control.quote }) : null,
+    // Keep diagnostics out of the signed textContent and legacy UTF-16 ranges.
+    control.unavailable ? el("span", { class: "msg-response-citation-quote",
+      "data-citation-unavailable": control.unavailable, "aria-hidden": "true" }) : null,
   ]);
 }
 
@@ -8413,6 +8908,7 @@ function sourceMessageProjection(source) {
 }
 
 function renderedResponseAnnotationSourceRoot(renderedKey) {
+  if (!renderedKey) return null;
   const historyRoot = Array.from(chatLog.children).find((node) => node.dataset?.messageKey === renderedKey);
   if (historyRoot) return historyRoot;
   return chatLive.dataset?.messageKey === renderedKey ? chatLive : null;
@@ -8434,15 +8930,94 @@ function materializeDeferredCitationSource(article, surfaceKind) {
   else syncDeferredUserMessageBody(body, true);
 }
 
-async function focusResponseCitationSource(button) {
+async function openResponseCitationSource(button, commandId, started) {
+  const trace = window.AgentHubCommandTrace;
+  const traceCitation = Boolean(responseCitationSources.get(button)?.source?.traceGroupId);
+  const taskId = state.selectedId;
+  const streamId = currentTask()?.streamId;
+  const threadId = currentTask()?.threadId;
+  const navigation = ++sourceCitationNavigation;
+  const current = () => navigation === sourceCitationNavigation && button.isConnected
+    && taskId === state.selectedId && streamId === currentTask()?.streamId
+    && threadId === currentTask()?.threadId;
+  activeSourceCitationCleanup?.();
+  recoveredCitationSource?.remove();
+  recoveredCitationSource = null;
+  let decision = "source-unconfirmed";
+  try {
+    const surface = await focusResponseCitationSource(button, { current, streamId, commandId });
+    if (surface) {
+      if (traceCitation) trace.afterPaint("ui-render", "trace-citation-paint", started, commandId, {}, null,
+        () => current() && surface.isConnected && surface.hasAttribute("data-response-citation-source-focus"));
+      return;
+    }
+  } catch {
+    decision = "source-read-failed";
+  }
+  if (!current()) return;
+  if (traceCitation) trace.record("ui-render", "trace-citation-paint", trace.now() - started,
+    commandId, {}, Date.now(), "failed");
+  responseAnnotationRefusal(decision, commandId);
+  showToast(decision === "source-read-failed"
+    ? "Не удалось загрузить источник цитаты. Попробуй ещё раз."
+    : "Не удалось подтвердить исходный фрагмент цитаты.");
+}
+
+async function verifiedCitationSurface(surface, source, contentDigest) {
+  const range = domRangeFromOffsets(surface, source.start, source.end);
+  if (!range) return false;
+  const rendered = surface.textContent;
+  const [contentHash, surfaceHash, selectionHash] = await Promise.all([
+    contentDigest,
+    responseAnnotationSha256(rendered),
+    responseAnnotationSha256(range.toString().trim()),
+  ]);
+  return surface.textContent === rendered
+    && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash });
+}
+
+async function matchingCitationSurface(message, surface, source, verifiedContentHash) {
+  const contentDigest = verifiedContentHash ?? responseAnnotationSha256(responseAnnotationSourceContent(message, source));
+  if (await verifiedCitationSurface(surface, source, contentDigest)) return surface;
+
+  // Previously saved offsets include the old card text. Reconstruct that
+  // presentation only for an exact source read, leaving the current card alone.
+  const selector = "[data-response-citation-original-quote]";
+  if (await contentDigest !== source.contentHash || !surface.querySelector(selector)) return null;
+  const original = surface.cloneNode(true);
+  for (const card of original.querySelectorAll(selector)) {
+    const text = card.dataset.responseCitationOriginalQuote;
+    const quote = card.querySelector(".msg-response-citation-quote");
+    if (quote) quote.textContent = text;
+    else card.append(el("span", { class: "msg-response-citation-quote", text }));
+    delete card.dataset.responseCitationOriginalQuote;
+  }
+  return await verifiedCitationSurface(original, source, contentDigest) ? original : null;
+}
+
+async function loadCitationBody(source, streamId, commandId) {
+  if (!streamId || source.role !== "agent" || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0) return null;
+  const message = await new Promise((resolve, reject) =>
+    emit("history:annotation-source", { source, streamId, commandId, resolve, reject }));
+  if (responseAnnotationSourceIdentity(message, source)?.messageKey !== source.messageKey) return null;
+  const contentHash = await responseAnnotationSha256(responseAnnotationSourceContent(message, source));
+  if (contentHash !== source.contentHash) return null;
+  const context = [...(message.precedingAnnotations ?? []), message];
+  const surface = el("div", { class: "msg-body" });
+  renderAgentResponseBody(surface, { ...message,
+    responseCitationPresentations: MessageView.responseCitationPresentations(context, context.length - 1),
+  }, message.text);
+  return matchingCitationSurface(message, surface, source, contentHash);
+}
+
+async function focusResponseCitationSource(button, { current, streamId, commandId }) {
   const target = responseCitationSources.get(button);
   const source = normalizedResponseAnnotationSource(target?.source);
   if (!source) return false;
   let projection = sourceMessageProjection(source);
-  if (!projection) return false;
-  const renderedKey = MessageView.messageKey(projection.message, projection.index);
+  const renderedKey = projection ? MessageView.messageKey(projection.message, projection.index) : "";
   const rootNode = renderedResponseAnnotationSourceRoot(renderedKey);
-  const article = rootNode?.matches?.("article.msg, details.msg")
+  let article = rootNode?.matches?.("article.msg, details.msg")
     ? rootNode
     : rootNode?.querySelector?.("article.msg, details.msg");
   materializeDeferredCitationSource(article, source.surfaceKind);
@@ -8460,32 +9035,33 @@ async function focusResponseCitationSource(button) {
       { ...projection.message, activityGroups: [group] }, source,
     );
     if (!previewContent || await responseAnnotationSha256(previewContent) !== source.contentHash) {
-      try {
-        const page = await requestTracePage(projection.message, { turnId: source.turnId, groupId: source.traceGroupId });
-        if (!article.isConnected) return false;
-        if (page.groups?.length !== 1 || page.groups[0].id !== source.traceGroupId) return false;
-        group = traceGroupWithCitationContext(page.groups[0], projection.message);
-        const candidate = { ...projection.message, activityGroups: [group] };
-        if (await responseAnnotationSha256(responseAnnotationSourceContent(candidate, source)) !== source.contentHash) return false;
-        article.querySelector("[data-citation-trace]")?.remove();
-        recoveredTraceSurface = traceReasoningNode(group, projection.message);
-        const target = el("section", { "data-citation-trace": "" }, [recoveredTraceSurface]);
-        article.append(target);
-      } catch { return false; }
+      const page = await requestTracePage(projection.message, { turnId: source.turnId, groupId: source.traceGroupId }, commandId);
+      if (!current() || !article.isConnected) return false;
+      if (page.groups?.length !== 1 || page.groups[0].id !== source.traceGroupId) return false;
+      group = traceGroupWithCitationContext(page.groups[0], projection.message);
+      recoveredTraceSurface = traceReasoningNode(group, projection.message);
     }
     projection = { ...projection, message: { ...projection.message, activityGroups: [group] } };
   }
-  const surface = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
-  if (!article || !surface) return false;
-  const range = domRangeFromOffsets(surface, source.start, source.end);
-  if (!range) return false;
-  const [contentHash, surfaceHash, selectionHash] = await Promise.all([
-    responseAnnotationSha256(responseAnnotationSourceContent(projection.message, source)),
-    responseAnnotationSha256(surface.textContent),
-    responseAnnotationSha256(range.toString().trim()),
-  ]);
-  if (!article.isConnected || !responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash })) return false;
-  activeSourceCitationCleanup?.();
+  const candidate = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
+  let surface = article && candidate ? await matchingCitationSurface(projection.message, candidate, source) : null;
+  if (!current()) return false;
+  if (!article?.isConnected) surface = null;
+  if (!surface || (surface !== candidate && !recoveredTraceSurface)) {
+    surface ??= await loadCitationBody(source, streamId, commandId);
+    if (!surface || !current()) return false;
+    const quotingArticle = button.closest("article.msg, details.msg");
+    if (!quotingArticle) return false;
+    article = el("article", { class: "msg msg-agent", "aria-label": "Исходное сообщение цитаты" }, [
+      el("div", { class: "msg-annotation-label", text: "Исходное сообщение цитаты" }),
+      surface,
+    ]);
+    quotingArticle.before(article);
+    recoveredCitationSource = article;
+  } else if (recoveredTraceSurface) {
+    article.querySelector("[data-citation-trace]")?.remove();
+    article.append(el("section", { "data-citation-trace": "" }, [surface]));
+  }
   const highlight = highlightResponseAnnotationRange(surface, source.start, source.end);
   if (!highlight) return false;
   const previousTabIndex = surface.getAttribute("tabindex");
@@ -8509,7 +9085,7 @@ async function focusResponseCitationSource(button) {
   };
   activeSourceCitationCleanup = cleanup;
   timeout = window.setTimeout(cleanup, 1_800);
-  return true;
+  return surface;
 }
 
 function focusResponseCitation(button) {
@@ -8581,6 +9157,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     ? { ...liveMessage, streamId: liveMessage.streamId || task?.streamId }
     : null;
   node.dataset.messageKey = MessageView.messageKey(liveMessage, historyMessages.length);
+  bindResponseAnnotationBody(node, liveMessage, task?.id);
   const renderParts = window.AgentHubLiveCardRender.liveCardRenderParts({
     visibleText,
     standaloneReasoning,
@@ -8928,7 +9505,7 @@ function renderQueueForTask(taskId, container) {
       entry.state === "paused" && entry.waitReason === "task-running"
         ? el("div", { class: "queue-status", text: 'Сообщение на паузе; нажми "Продолжить", чтобы вернуть его в очередь.' }) : null,
       entry.waitReason === "provider-thread-active"
-        ? el("div", { class: "queue-status", text: "Thread занят внешним процессом; сообщение сохранено. Состояние проверяется автоматически." })
+        ? el("div", { class: "queue-status", text: "Сообщение в очереди. Hub проверяет, свободен ли чат." })
         : entry.waitReason === "provider-temporarily-unavailable"
           ? el("div", { class: "queue-status", text: "Связь с Codex временно недоступна; сообщение сохранено и будет отправлено автоматически." })
           : entry.waitReason === "context-maintenance" || entry.conflictKind === "context-maintenance"
@@ -9507,16 +10084,20 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
               : null,
           ])]);
     if (readOnly && !missing) {
-      thumb.addEventListener("click", () => emit("attachment:open", {
+      thumb.addEventListener("click", (event) => emitAttachmentOpen({
         attachment: item,
         gallery,
         index: image ? gallery.indexOf(item) : index,
-      }));
+      }, event));
       if (!image) thumb.__agentHubResource = { kind: "attachment", attachment: item };
     } else if (image && !missing) {
       thumb.addEventListener("click", (event) => {
         if (event.target.closest("[data-attachment-index]")) return;
-        openAttachmentViewer({ gallery, index: gallery.indexOf(item) });
+        openAttachmentViewer({
+          gallery,
+          index: gallery.indexOf(item),
+          interaction: window.AgentHubCommandTrace.interactionFor(event),
+        });
       });
     }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item);
@@ -9806,6 +10387,7 @@ let pendingAnnotationSelection = null;
 let lastAnnotationSelection = null;
 let lastTouchSelectionAt = 0;
 const pendingAnnotationOperations = new Map();
+const annotationFailurePreviews = new Map();
 const TOUCH_CONTEXT_MENU_WINDOW_MS = 3_000;
 
 function currentAnnotations() {
@@ -9824,9 +10406,11 @@ function currentAnnotationPreview() {
 
 function renderAnnotations() {
   const preview = currentAnnotationPreview();
+  const failure = annotationFailurePreviews.get(state.selectedId);
   annotationsBox.replaceChildren();
-  annotationsBox.hidden = annotations.length === 0 && !preview;
+  annotationsBox.hidden = annotations.length === 0 && !preview && !failure;
   annotations.forEach(appendAnnotation);
+  if (failure) annotationsBox.append(failure);
   if (preview) annotationsBox.append(preview);
 }
 
@@ -9855,6 +10439,11 @@ function appendAnnotation(annotation, index) {
 }
 
 annotationsBox.addEventListener("click", (event) => {
+  if (event.target.closest("[data-dismiss-annotation-failure]")) {
+    dismissAnnotationFailure(state.selectedId);
+    composerInput.focus({ preventScroll: true });
+    return;
+  }
   if (event.target.closest("[data-cancel-annotation-preview]") && currentAnnotationPreview()) {
     clearPendingAnnotation(state.selectedId);
     composerInput.focus({ preventScroll: true });
@@ -9955,7 +10544,8 @@ function selectedQuotableSelection() {
     endSurface: scope.endSurface,
   });
   if (!quote) return null;
-  return { quote, message: scope.message, surface: scope.startSurface, offsets };
+  return { quote, message: scope.message, surface: scope.startSurface, offsets,
+    bodyOwner: responseAnnotationBodyOwners.get(scope.message) };
 }
 
 function selectedQuotableSelectionAt(target) {
@@ -9975,7 +10565,8 @@ function selectedQuotableSelectionAt(target) {
     endSurface: boundary.surface,
   });
   if (!quote) return null;
-  return { quote, message: boundary.message, surface: boundary.surface, offsets };
+  return { quote, message: boundary.message, surface: boundary.surface, offsets,
+    bodyOwner: responseAnnotationBodyOwners.get(boundary.message) };
 }
 
 function normalizedAnnotationQuote(value) {
@@ -10033,6 +10624,40 @@ function sourceMessageForSelection(selection) {
   return { message: group ? { ...messages[index], ...(groupIdentity ? { itemId: groupIdentity.itemId } : {}), activityGroups: [group] } : messages[index], root: renderedRoot };
 }
 
+function bindResponseAnnotationBody(article, message, taskId) {
+  if (!taskId || !["user", "agent"].includes(message.role)) return;
+  const identity = responseAnnotationSourceIdentity(message);
+  responseAnnotationBodyOwners.set(article, {
+    taskId, identity, text: String(message.text ?? ""),
+    providerIdentity: identity?.clientUserMessageId ? responseAnnotationSourceIdentity(message, {}) : identity,
+  });
+}
+
+function isMessageBodySelection(selection) {
+  return ["user", "agent"].includes(selection?.message?.dataset.role)
+    && selection.surface?.classList.contains("msg-body");
+}
+
+function sourceMessageForBodySelection(selection, onMissing) {
+  const owner = selection.bodyOwner;
+  if (!owner) return onMissing("source-dom-binding-missing");
+  if (owner.taskId !== state.selectedId) return onMissing("source-replaced");
+  const { identity } = owner;
+  if (!identity) return onMissing("item-identity-unavailable");
+  const rendered = responseAnnotationBodyOwners.get(selection.message);
+  const renderedIdentity = identity.clientUserMessageId ? rendered?.identity : rendered?.providerIdentity;
+  if (rendered?.taskId !== owner.taskId || renderedIdentity?.messageKey !== identity.messageKey
+      || rendered.text !== owner.text) return onMissing("source-replaced");
+  // Pin keys and live/history UI keys do not identify the selected source.
+  const matches = selectedResponseAnnotationSourceMessages().filter(message =>
+    responseAnnotationSourceIdentity(message, identity)?.messageKey === identity.messageKey);
+  if (!matches.length) return onMissing("source-projection-missing");
+  if (matches.length > 1) return onMissing("source-projection-ambiguous");
+  const [message] = matches;
+  if (String(message.text ?? "") !== owner.text) return onMissing("source-body-changed");
+  return { message, identity };
+}
+
 function responseAnnotationRefusal(decision, commandId) {
   try {
     window.AgentHubCommandTrace?.record("ui-interaction", "annotation-source", 0, commandId,
@@ -10046,13 +10671,15 @@ async function responseAnnotationFromSelection(selection, commandId) {
   const quote = normalizedAnnotationQuote(selection?.quote);
   const captured = selection?.traceSource;
   if (captured && captured.taskId !== state.selectedId) return refuse("source-replaced");
-  const projection = captured?.projection ?? sourceMessageForSelection(selection);
-  const identity = responseAnnotationSourceIdentity(projection?.message);
+  const messageBody = isMessageBodySelection(selection);
+  const projection = captured?.projection ?? (messageBody
+    ? sourceMessageForBodySelection(selection, refuse) : sourceMessageForSelection(selection));
+  const identity = projection?.identity ?? responseAnnotationSourceIdentity(projection?.message);
   const locator = captured?.locator ?? responseAnnotationSurfaceLocator(selection?.message, selection?.surface);
   const start = Number(selection?.offsets?.start);
   const end = Number(selection?.offsets?.end);
   if (!quote) return refuse("empty-selection");
-  if (!projection) return refuse("source-unavailable");
+  if (!projection) return messageBody ? null : refuse("source-unavailable");
   if (!identity) return refuse("item-identity-unavailable");
   if (!locator) return refuse("surface-unavailable");
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return refuse("invalid-range");
@@ -10062,6 +10689,9 @@ async function responseAnnotationFromSelection(selection, commandId) {
   const selectedSurfaceText = captured?.text ?? String(sourceSurface.textContent ?? "");
   const selectedNativeItemId = captured?.nativeItemId ?? traceDetailSources.get(sourceSurface)?.sourceItemId;
   const selectedPrefix = selectedSurfaceText.trimEnd();
+  if (messageBody && domRangeFromOffsets(sourceSurface, start, end)?.toString().trim() !== quote) {
+    return refuse("selected-range-mismatch");
+  }
   // An exact native group can keep growing or move into collapsed history.
   // Verify ownership and the captured rendering even if its DOM was replaced.
   const currentTraceSelection = () => {
@@ -10086,14 +10716,23 @@ async function responseAnnotationFromSelection(selection, commandId) {
     if (!sourceSurface.textContent.startsWith(selectedPrefix)) return refuse("rendered-prefix-mismatch");
     if (domRangeFromOffsets(sourceSurface, start, end)?.toString().trim() !== quote) return refuse("selected-range-mismatch");
   }
+  const version = locator.surfaceKind === "message-body" && identity.role === "agent"
+    ? window.AgentHubMessageDisclosure.BODY_ANNOTATION_SOURCE_VERSION : 1;
+  const sourceIdentity = { ...locator, ...identity, version };
+  const sourceContent = responseAnnotationSourceContent(sourceMessage, sourceIdentity);
   const [contentHash, surfaceHash, selectionHash] = await Promise.all([
-    responseAnnotationSha256(responseAnnotationSourceContent(sourceMessage, { ...locator, itemId: identity.itemId })),
+    responseAnnotationSha256(sourceContent),
     responseAnnotationSha256(sourceSurface.textContent),
     responseAnnotationSha256(quote),
   ]);
+  if (messageBody) {
+    const current = sourceMessageForBodySelection(selection, () => null);
+    if (!current || sourceSurface.textContent !== selectedSurfaceText
+        || responseAnnotationSourceContent(current.message, sourceIdentity) !== sourceContent) return refuse("source-replaced");
+  }
   if (locator.traceGroupId && identity.provider === "codex" && !currentTraceSelection()) return refuse("source-replaced");
   const source = normalizedResponseAnnotationSource({
-    version: 1,
+    version,
     ...identity,
     ...locator,
     start,
@@ -10123,6 +10762,35 @@ function clearPendingAnnotation(taskId) {
   }
 }
 
+function dismissAnnotationFailure(taskId) {
+  const preview = annotationFailurePreviews.get(taskId);
+  if (!preview) return;
+  annotationFailurePreviews.delete(taskId);
+  if (preview.isConnected) {
+    preview.remove();
+    annotationsBox.hidden = annotationsBox.childElementCount === 0;
+  }
+}
+
+function showAnnotationFailure(taskId, operation, message) {
+  clearPendingAnnotation(taskId);
+  const preview = operation.preview;
+  if (!preview) return false;
+  const status = preview.querySelector('[role="status"]');
+  status.textContent = message;
+  status.setAttribute("role", "alert");
+  const dismiss = preview.querySelector("[data-cancel-annotation-preview]");
+  dismiss.removeAttribute("data-cancel-annotation-preview");
+  dismiss.setAttribute("data-dismiss-annotation-failure", "");
+  dismissAnnotationFailure(taskId);
+  annotationFailurePreviews.set(taskId, preview);
+  if (state.selectedId === taskId) {
+    annotationsBox.append(preview);
+    annotationsBox.hidden = false;
+  }
+  return true;
+}
+
 async function addAnnotation(selection) {
   const quote = normalizedAnnotationQuote(selection?.quote);
   if (!quote) {
@@ -10132,6 +10800,7 @@ async function addAnnotation(selection) {
   const operation = captureComposerTaskOperation();
   if (!operation || pendingAnnotationOperations.has(operation.taskId)) return false;
   const { taskId } = operation;
+  dismissAnnotationFailure(taskId);
   const trace = window.AgentHubCommandTrace;
   const commandId = trace.currentId() || trace.newId();
   const started = trace.now();
@@ -10167,18 +10836,24 @@ async function addAnnotation(selection) {
     next = responseAnnotationRefusal("source-error", commandId);
   }
   const owned = isPending();
-  if (owned) clearPendingAnnotation(taskId);
   if (!owned || !isSelectedOperation()) {
+    if (owned && state.selectedId === taskId) {
+      showAnnotationFailure(taskId, operation, "Источник цитаты сменился. Выдели фрагмент заново.");
+    } else if (owned) {
+      clearPendingAnnotation(taskId);
+    }
     trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
       { decision: "superseded" }, Date.now(), "cancelled");
     return false;
   }
   if (!next) {
-    showToast("Не удалось подтвердить источник выделенного фрагмента.");
+    const message = "Не удалось подтвердить источник выделенного фрагмента.";
+    if (!showAnnotationFailure(taskId, operation, message)) showToast(message);
     trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
       { decision: "source-refused" }, Date.now(), "failed");
     return false;
   }
+  clearPendingAnnotation(taskId);
   const current = composerDraftSnapshot(taskId);
   if (current.annotations.some((annotation) => duplicateResponseAnnotation(annotation, next))) {
     showToast("Этот фрагмент уже добавлен.");
@@ -10556,7 +11231,11 @@ function renderBugReportAttachments() {
     ]);
     card.addEventListener("click", (event) => {
       if (event.target.closest("[data-bug-report-remove]")) return;
-      openAttachmentViewer({ gallery: bugReportAttachments, index });
+      openAttachmentViewer({
+        gallery: bugReportAttachments,
+        index,
+        interaction: window.AgentHubCommandTrace.interactionFor(event),
+      });
     });
     return card;
   }));
@@ -10705,6 +11384,7 @@ workspaceCardForm?.addEventListener("submit", (event) => {
     emit("workspace:create", {
       name,
       folderName: workspaceCardFolder?.value ?? "",
+      folderTarget: workspaceCardFolderTarget(),
       comment: workspaceCardComment.value.trim(),
       workingDirectory: workspaceCardWorkingDirectory.value.trim(),
       taskPrefix: workspaceCardTaskPrefix.value.trim(),
@@ -10726,6 +11406,9 @@ workspaceCardForm?.addEventListener("submit", (event) => {
     workspaceId: workspace.id,
     name,
     folderName: workspaceCardFolder?.value ?? "",
+    folderTarget: workspaceCardFolderTarget(),
+    sourceFolderId: workspaceCardFolder?.dataset.sourceFolderId || null,
+    folderChangedByUser: workspaceCardFolder?.value !== workspaceCardFolder?.dataset.initialName,
     comment: workspaceCardComment.value.trim(),
     workingDirectory: workspaceCardWorkingDirectory.value.trim(),
     taskPrefix: workspaceCardTaskPrefix.value.trim(),
@@ -10947,6 +11630,7 @@ function closePanel() {
   window.setTimeout(() => {
     settingsPanel.hidden = true;
     panelScrim.hidden = true;
+    resetReadyEnds();
   }, 220);
   if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
 }
@@ -11441,8 +12125,14 @@ function renderServerStatus(payload = {}) {
       ? "Локальный процесс Agent Hub отвечает."
       : "Состояние процесса пока недоступно.";
   serverStateDot?.toggleAttribute("data-online", active);
+  const runtimeVersion = payload.runtimeVersion ?? processInfo.runtimeVersion;
+  const versionLabel = runtimeVersion?.version
+    ? [runtimeVersion.version, runtimeVersion.launchBranch,
+      Number.isSafeInteger(runtimeVersion.buildNumber) ? `сборка ${runtimeVersion.buildNumber}` : null]
+      .filter(Boolean).join(" · ")
+    : processInfo.versionLabel || (processInfo.version ? `v${processInfo.version}` : "—");
   serverFacts.replaceChildren(
-    serverFact("Версия", processInfo.versionLabel || (processInfo.version ? `v${processInfo.version}` : "—")),
+    serverFact("Версия", versionLabel),
     serverFact("PID", processInfo.pid ? String(processInfo.pid) : "—"),
     serverFact("Запущен", formatServerStartedAt(processInfo.startedAt)),
     serverFact("Работает", formatRunningDuration(processInfo.startedAt)),
@@ -11462,7 +12152,7 @@ function renderServerStatus(payload = {}) {
     component.note ? el("small", { text: component.note }) : null,
   ].filter(Boolean))) : [el("span", { class: "setting-empty", text: "Компоненты не определены" })]));
   renderServerAccounts(payload.accounts);
-  window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, payload.githubAccount, emit, githubLocalAccess);
+  window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, payload.githubAccount, emit);
   /* Одно название вроде «Очередь входящих» ничего не объясняет, поэтому у
      плитки есть пояснение под значением и та же строка в подсказке. */
   const entries = Array.isArray(payload.configuration) ? payload.configuration : [];
@@ -11560,6 +12250,9 @@ let serverAutostartState = {};
 
 function renderAutostartEntry(autostart = {}) {
   const supported = autostart.supported !== false;
+  const label = localWindowAction && !localWindowAction.hidden
+    ? "Start Agent Hub and Emergency Panel at sign-in"
+    : "Автозапуск Agent Hub";
   const hint = supported
     ? ""
     : "Управление автозапуском доступно только в Windows.";
@@ -11573,11 +12266,11 @@ function renderAutostartEntry(autostart = {}) {
   const switchControl = el("label", { class: "server-config-switch-control" }, [
     input,
     el("span", { class: "switch-track", "aria-hidden": true }),
-    el("span", { class: "switch-text", text: "Автозапуск Agent Hub" }),
+    el("span", { class: "switch-text", text: label }),
   ]);
   return el("div", {
     class: `server-config-row server-config-toggle${supported ? "" : " is-disabled"}`,
-    title: hint || "Автозапуск Agent Hub",
+    title: hint || label,
     "aria-disabled": supported ? null : "true",
   }, [
     switchControl,
@@ -11884,7 +12577,13 @@ document.addEventListener("click", (event) => {
   handleAction(action, trigger, event);
 });
 
-async function handleAction(action, trigger) {
+function emitQueueAction(type, detail, event) {
+  const trace = window.AgentHubCommandTrace;
+  const clientTraceId = trace.interactionFor(event)?.commandId ?? trace.newId();
+  emit(type, { ...detail, clientTraceId }, clientTraceId);
+}
+
+async function handleAction(action, trigger, event) {
   const taskId = trigger.closest("[data-stream-chat-task-id]")?.dataset.streamChatTaskId
     || state.selectedId;
   switch (action) {
@@ -11893,7 +12592,7 @@ async function handleAction(action, trigger) {
       break;
     case "workspace-folder-new": {
       const folderName = await askText({ title: "Название папки Workspace" });
-      if (folderName) createWorkspaceFolder(folderName);
+      if (folderName) await createWorkspaceFolder(folderName);
       break;
     }
     case "workspace-new":
@@ -11952,36 +12651,36 @@ async function handleAction(action, trigger) {
       emit("activity:clear-ready", { interstreamOnly: action === "clear-ready-interstream" });
       break;
     case "queue-remove":
-      emit("queue:remove", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:remove", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-accept":
-      emit("queue:accept", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:accept", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-steer":
-      emit("queue:steer", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:steer", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-edit": {
       const entry = (state.queue.get(taskId) ?? []).find((item) => item.id === trigger.dataset.queueId);
       if (!entry) break;
       const guard = queueComposerTransfer.begin(taskId);
-      if (guard) emit("queue:edit", { taskId, id: entry.id, guard });
+      if (guard) emitQueueAction("queue:edit", { taskId, id: entry.id, guard }, event);
       break;
     }
     case "queue-move":
-      emit("queue:move", {
+      emitQueueAction("queue:move", {
         taskId,
         id: trigger.dataset.queueId,
         direction: trigger.dataset.direction,
-      });
+      }, event);
       break;
     case "queue-pause":
-      emit("queue:pause", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:pause", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-resume":
-      emit("queue:resume", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:resume", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "queue-retry":
-      emit("queue:retry", { taskId, id: trigger.dataset.queueId });
+      emitQueueAction("queue:retry", { taskId, id: trigger.dataset.queueId }, event);
       break;
     case "hub-restart":
       emit("hub:restart", {});
@@ -12037,7 +12736,46 @@ document.addEventListener("click", (event) => {
 
 /* ============================================ контракт для backend (render) */
 
+folderCatalogController = window.AgentHubWorkspaceFolders.create({
+  rail: taskList, getWorkspaces: () => state.workspaces,
+  isMobile: () => surface === "mobile" && !vscodeMode,
+  storageKey: `agent-hub:folder-operations:v1:${draftStorageSurface()}`,
+  toast: showToast,
+  focusResult({ kind, origin, record, receipt }) {
+    const visible = node => node?.isConnected && node.getClientRects?.().length;
+    const workspaceRow = id => [...taskList.querySelectorAll("[data-workspace-select]")].find(node => node.dataset.workspaceSelect === id);
+    let target;
+    if (kind === "success" && record?.input.action === "remove") {
+      const members = receipt.result.members;
+      const id = members.find(item => item.id === workspaceKey(currentTask()))?.id ?? members[0]?.id;
+      target = id ? workspaceRow(id) : null;
+      if (!target) {
+        const rows = [...taskList.querySelectorAll('.task-workspace-folder-summary')];
+        target = rows[Math.min(record.meta.folderIndex ?? 0, rows.length - 1)]
+          || document.querySelector('[data-action="workspace-folder-new"]');
+      }
+    } else if (kind === "success" && record?.input.action === "rename") {
+      const row = [...taskList.querySelectorAll("[data-workspace-folder-id]")]
+        .find(row=>row.dataset.workspaceFolderId === record.meta.folderId);
+      target = row?.querySelector("[data-mobile-folder-rename]") || row?.querySelector("summary");
+    } else if (kind === "success" && record?.input.action === "move") {
+      const row = workspaceRow(record.meta.workspaceId);
+      target = visible(row) ? row : [...taskList.querySelectorAll('[data-workspace-folder-name]')]
+        .find(item => item.dataset.workspaceFolderName === record.meta.targetName)?.querySelector("summary");
+    } else target = origin || record?.meta.origin || workspaceRow(record?.meta.workspaceId);
+    if (!visible(target)) target = document.querySelector("[data-folder-notices] button") || taskList.querySelector("[tabindex],button,summary");
+    if (visible(target)) {
+      if (kind === "success" || kind === "failure") target.scrollIntoView({ block: "nearest" });
+      (target.querySelector?.("[data-mobile-workspace-select]") || target).focus({ preventScroll: true });
+    }
+  },
+});
+
 const AgentHub = {
+  workspaceFolders: folderCatalogController,
+  workspaceFolderCatalogNames,
+  legacyWorkspaceFolderNames() { restoreWorkspaceFolders(); return [...state.workspaceFolderNames]; },
+  acknowledgeWorkspaceFolderImport() { state.workspaceFolderNames.clear(); persistWorkspaceFolders(); },
   /** Подписка на действия пользователя. */
   on(type, handler) {
     if (!listeners.has(type)) listeners.set(type, new Set());
@@ -12077,6 +12815,7 @@ const AgentHub = {
     const unchanged = state.connection === value && state.connectionBlockingCount === blockingCount;
     if (unchanged) return;
     state.connection = value;
+    if (value === "online") resetReadyEnds();
     state.connectionBlockingCount = blockingCount;
     window.dispatchEvent(new CustomEvent("agenthub:connection-state", {
       detail: { status: value, blockingCount },
@@ -12096,7 +12835,8 @@ const AgentHub = {
   /** Полный список задач. Каждая задача: { id, title, provider, agentLabel,
    *  modelLabel, reasoningLabel, modeLabel, runtimeLabel, project, status, statusLabel,
    *  lastActivity, unread, running, selected }. */
-  setTasks(tasks) {
+  setTasks(tasks, railTraceContext = null) {
+    activityRailTraceContext = railTraceContext;
     const nextTasks = Array.isArray(tasks) ? tasks.slice() : [];
     const previousTasks = state.tasks;
     const selected = nextTasks.find((task) => task.selected);
@@ -12119,7 +12859,10 @@ const AgentHub = {
     );
     const nextTaskIds = new Set(nextTasks.map((task) => String(task?.id ?? "").trim()).filter(Boolean));
     for (const previousTask of previousTasks) {
-      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) removeComposerTask(previousTask.id);
+      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) {
+        removeComposerTask(previousTask.id);
+        state.messageScrollStates.delete(previousTask.id);
+      }
     }
     if (state.workspaceMessageSearch.open && nextSelectedTask
       && state.workspaceMessageSearch.workspaceId !== workspaceKey(nextSelectedTask)) {
@@ -12136,7 +12879,10 @@ const AgentHub = {
       });
       if (workspaceMessageSearchInput) workspaceMessageSearchInput.value = "";
     }
-    if (!taskDataChanged && !selectionChanged) return;
+    if (!taskDataChanged && !selectionChanged) {
+      traceActivityRail();
+      return;
+    }
     transientAnswerArrivalTaskIds = window.AgentHubStreamTabs.answerArrivalTaskIds(
       nextTasks,
       observedAnswerFinalIdentityByTaskId,
@@ -12153,6 +12899,7 @@ const AgentHub = {
     }
     try {
       if (navigationChanged || selectionChanged) renderTasks();
+      else traceActivityRail();
       const chatNeedsRender = selectionChanged || selectedTaskChanged || nextTasks.some((task) => (
         task.id !== nextSelectedId
         && state.visibleStreamTaskIds.includes(task.id)
@@ -12167,13 +12914,29 @@ const AgentHub = {
       transientAnswerArrivalTaskIds = new Set();
     }
   },
-  setWorkspaces(workspaces, columnOrder = []) {
+  setWorkspaces(workspaces, columnOrder = [], catalog = null) {
+    const foldersChanged = folderCatalogController.setCatalog(catalog);
     const nextWorkspaces = Array.isArray(workspaces) ? workspaces.slice() : [];
     const nextColumnOrder = Array.isArray(columnOrder) ? columnOrder.slice() : [];
-    if (sameData(state.workspaces, nextWorkspaces)
+    if (!foldersChanged && sameData(state.workspaces, nextWorkspaces)
       && sameData(state.workspaceColumnOrder, nextColumnOrder)) return;
     state.workspaces = nextWorkspaces;
     state.workspaceColumnOrder = nextColumnOrder;
+    if (foldersChanged) {
+      restoreCollapsedWorkspaceFolders();
+      const names = new Set(folderCatalogController.names());
+      const folders = folderCatalogController.folders();
+      const closed = folders.filter(folder => state.collapsedWorkspaceFolders.has(`folder-id:${folder.id}`)
+        || state.collapsedWorkspaceFolders.has(`folder:${folder.name}`) || state.collapsedWorkspaceFolders.has(folder.name));
+      state.collapsedWorkspaceFolders.clear();
+      for (const folder of closed) {
+        state.collapsedWorkspaceFolders.add(`folder-id:${folder.id}`);
+        state.collapsedWorkspaceFolders.add(`folder:${folder.name}`);
+      }
+      persistCollapsedWorkspaceFolders();
+      window.AgentHubTaskBoard?.setWorkspaceFolderCatalog?.([...names]);
+      renderTasks();
+    }
     mobileDialogs?.sync();
     if (journalRendered) updateJournalStreamCount();
   },
@@ -12184,7 +12947,6 @@ const AgentHub = {
     renderWorkspaceArchive();
     mobileDialogs?.sync();
   },
-  renameWorkspaceFolderCatalog,
   openDialogSettings,
   /** Точечное обновление задачи (статус, время, непрочитанное). */
   patchTask(id, patch) {
@@ -12237,25 +12999,77 @@ const AgentHub = {
       renderStreamChatHeader(currentTask());
     } else refreshSupplementaryStreamChat(taskId);
   },
+  savedChatPosition(id) {
+    return savedChatPosition(state.tasks.find(task => task.id === id));
+  },
+  settleChatReadingPosition(id, { sourceFresh }) {
+    const controller = chatScrollControllers.get(chatScroll);
+    if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
+    const queued = currentTask()?.readyAnswers?.at(-1);
+    // A cached page (including notModified) and the pre-navigation snapshot
+    // can both describe the old tail while completed answers are catching up.
+    if (sourceFresh !== true && (!queued || controller.isNearBottom())) return;
+    if (queued && !state.messages.get(id)?.some(message => message.role === "agent"
+      && message.threadId === queued.threadId && message.turnId === queued.turnId
+      && message.terminalRevision === queued.revision)) return;
+    controller.holdReadingPosition = false;
+    controller.sync();
+  },
+  focusLoadedAnswer(exact, itemId) {
+    return focusRenderedMessage({ ...exact, itemId }, { behavior: "instant" });
+  },
+  hasVisibleAnswer(final) {
+    const view = chatScroll.getBoundingClientRect();
+    return [...chatLog.querySelectorAll('[data-role="agent"][data-turn-id]')].some(node => {
+      if (node.dataset.threadId !== final.threadId || node.dataset.provider !== final.provider
+        || node.dataset.turnId !== final.turnId || Number(node.dataset.terminalRevision) !== final.revision) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.bottom > view.top && rect.top < view.bottom;
+    });
+  },
+  restoreChatPosition(snapshot) {
+    if (snapshot?.binding !== activeChatHistoryBinding) return false;
+    if (snapshot.pinned) pinChatToBottom();
+    else {
+      const messages = state.messages.get(state.selectedId) ?? [];
+      const id = retainedLiveFinal(messages, snapshot.anchor)?.id ?? snapshot.anchor.id;
+      const index = id ? messages.findIndex(message => message.id === id) : -1;
+      if (index >= 0 && messages.length - index > (state.messageRenderLimits.get(state.selectedId) ?? INITIAL_MESSAGE_RENDER_LIMIT)) {
+        state.messageRenderLimits.set(state.selectedId, messages.length - index);
+        renderMessages({ restoredScroll: snapshot });
+      } else restoreRetainedChatScroll(snapshot);
+    }
+    return true;
+  },
+  pinChatToBottom,
   releaseTaskHistory(taskId) {
     if (taskId === state.selectedId || state.visibleStreamTaskIds.includes(taskId)) return false;
     state.messages.delete(taskId);
     state.historyPagination.delete(taskId);
     state.messageRenderLimits.delete(taskId);
-    state.messageScrollStates.delete(taskId);
     return true;
   },
   setMessagesForExactNavigation(taskId, messages, exactNavigation) {
     const next = Array.isArray(messages) ? messages.slice() : [];
+    let expanded = false;
+    if (exactNavigation.turnTarget) {
+      const index = next.findIndex(message => message.turnId === exactNavigation.turnId
+        && message.threadId === exactNavigation.turnTarget.threadId && message.itemId === exactNavigation.itemId);
+      const limit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+      if (index >= 0 && next.length - index > limit) {
+        state.messageRenderLimits.set(taskId, next.length - index);
+        expanded = true;
+      }
+    }
     const sameMessages = state.messages.has(taskId) && sameData(state.messages.get(taskId), next);
     const selectedSurfaceOwned = taskId === state.selectedId
       && String(chatLog.dataset.messageOwnerKey ?? "") === String(taskId ?? "");
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
-      if (sameMessages && selectedSurfaceOwned && !exactNavigation.workspaceSearch) {
+      if (sameMessages && selectedSurfaceOwned && !expanded && !exactNavigation.workspaceSearch) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        focusRenderedMessage(exactNavigation, { behavior: reducedMotion ? "auto" : "smooth" });
+        focusRenderedMessage(exactNavigation, { behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth" });
       } else {
         renderMessages({ exactNavigation });
       }
@@ -12279,10 +13093,12 @@ const AgentHub = {
     const next = Array.isArray(messages) ? messages.slice() : [];
     const previous = state.messages.get(taskId) ?? [];
     const sameMessages = state.messages.has(taskId) && sameData(previous, next);
-    const prependedCount = sameMessages ? 0 : MessageView.prependedMessageCount(previous, next);
+    const visibleLimit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+    const prependedCount = sameMessages || previous.length === 0
+      ? 0 : MessageView.prependedMessageCount(previous, next);
     const previousTail = MessageView.messageTailPagination(
       previous.length,
-      state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT,
+      visibleLimit,
       MESSAGE_RENDER_PAGE_SIZE,
     );
     const selectedSurfaceOwned = taskId === state.selectedId
@@ -12293,7 +13109,7 @@ const AgentHub = {
     if (prependedCount > 0 && previousTail.hiddenCount === 0) {
       state.messageRenderLimits.set(
         taskId,
-        previousTail.visibleCount + Math.min(prependedCount, MESSAGE_RENDER_PAGE_SIZE),
+        Math.max(visibleLimit, previousTail.visibleCount + Math.min(prependedCount, MESSAGE_RENDER_PAGE_SIZE)),
       );
     }
     if (taskId === state.selectedId) {
@@ -12472,7 +13288,6 @@ const AgentHub = {
   /** running=true подсвечивает индикатор и показывает «Стоп». */
   setRunning(taskId, running) {
     this.patchTask(taskId, { running: Boolean(running) });
-    if (taskId === state.selectedId) chatScrollControllers.get(chatScroll)?.setWorking(Boolean(running));
   },
   setApprovals(taskId, approvals) {
     const next = Array.isArray(approvals) ? approvals : [];
@@ -12607,11 +13422,7 @@ const AgentHub = {
   setGitHubAccount(payload, error = "") {
     if (payload) lastServerPayload = { ...(lastServerPayload ?? {}), githubAccount: payload };
     window.AgentHubGitHubAccountPanel?.finish(githubAccountPanel, error);
-    window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit, githubLocalAccess);
-  },
-  setGitHubLocalAccess(value) {
-    githubLocalAccess = value === true;
-    window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit, githubLocalAccess);
+    window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit);
   },
   setGitHubLogin(login) {
     window.AgentHubGitHubAccountPanel?.setLogin(githubAccountPanel, login);
@@ -18793,8 +19604,9 @@ mobileDialogs = window.AgentHubMobileDialogs.create({
   openSettings: openPanel,
   transientLayers: [streamContextMenu, workspaceContextMenu, workspaceFolderContextMenu,
     annotationContextMenu, resourceContextMenu, composerEmojiPicker?.layer, dialog, settingsPanel, workspaceMessageSearch],
-  openWorkspaceCard, workspaceDialog: workspaceCardModal, renameWorkspaceFolder,
-  textDialog: dialog, cancelTextDialog: () => closeDialog(null),
+  openWorkspaceCard, workspaceDialog: workspaceCardModal,
+  openWorkspaceMenu: (event, id) => openWorkspaceContextMenu(event, id),
+  openFolderMenu: (event, name) => openWorkspaceFolderContextMenu(event, name),
   createStream: (workspaceId) => emit("stream:new", { workspaceId }),
   retryConnection: () => emit("connection:retry", { taskId: state.selectedId }),
   closeNative: (opened) => {

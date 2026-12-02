@@ -18,8 +18,10 @@ function createRolloutWorkerClient(admission = false) {
   function failWorker(activeWorker, error) {
     if (worker !== activeWorker) return;
     worker = null;
-    for (const [requestId, request] of pending) {
-      pending.delete(requestId);
+    const requests = [...pending.values()];
+    pending.clear();
+    for (const request of requests) {
+      request.reportTiming?.(null, "failed");
       request.reject(error);
     }
   }
@@ -36,7 +38,7 @@ function createRolloutWorkerClient(admission = false) {
       }
       if (message?.ok) {
         settlePending(requestId, (request, result) => {
-          try { request.timing?.(message.timing, "succeeded"); } catch { /* Diagnostics only. */ }
+          request.reportTiming?.(message.timing, "succeeded");
           request.resolve(result);
         },
             admission ? { activity: message.result, timing: message.timing } : message.result);
@@ -44,7 +46,7 @@ function createRolloutWorkerClient(admission = false) {
         settlePending(
           requestId,
           (request, error) => {
-            try { request.timing?.(message.timing, "failed"); } catch { /* Diagnostics only. */ }
+            request.reportTiming?.(message.timing, "failed");
             request.reject(error);
           },
           Object.assign(new Error(message?.error?.message || "Codex rollout activity worker failed"), {
@@ -68,28 +70,52 @@ function createRolloutWorkerClient(admission = false) {
   }
 
   function requestWorker(operation, payload, timing) {
-    const activeWorker = ensureWorker();
+    const queueDepth = pending.size;
+    const timed = typeof timing === "function";
+    const requestedAt = timed ? performance.now() : 0;
+    const reportTiming = timed ? (result, outcome) => {
+      try {
+        timing(result ? { ...result, queueDepth } : {
+          queueDepth,
+          elapsedMs: Math.max(0, performance.now() - requestedAt),
+        }, outcome);
+      } catch { /* Diagnostics only. */ }
+    } : null;
+    let activeWorker;
+    try {
+      activeWorker = ensureWorker();
+      activeWorker.ref();
+    } catch (error) {
+      reportTiming?.(null, "failed");
+      throw error;
+    }
     const requestId = ++nextRequestId;
-    activeWorker.ref();
     return new Promise((resolve, reject) => {
-      pending.set(requestId, { resolve, reject, timing });
+      pending.set(requestId, { resolve, reject, reportTiming });
       try {
         activeWorker.postMessage({
           requestId, operation, ...payload,
-          ...(admission || timing ? { sentAt: performance.timeOrigin + performance.now() } : {}),
+          ...(admission || timed ? { sentAt: performance.timeOrigin + performance.now() } : {}),
         });
       } catch (error) {
-        settlePending(requestId, (request, reason) => request.reject(reason), error);
+        settlePending(requestId, (request, reason) => {
+          request.reportTiming?.(null, "failed");
+          request.reject(reason);
+        }, error);
       }
     });
   }
-  return { request: requestWorker, prepare: ensureWorker };
+  return { request: requestWorker, prepare: ensureWorker, busy: () => pending.size > 0 };
 }
 
-const { request: requestWorker } = createRolloutWorkerClient();
+const { request: requestWorker, busy: rolloutWorkerBusy } = createRolloutWorkerClient();
+// Reuse the shared cache if idle. Live terminal reads must not queue behind
+// background history and accounting reads on that worker.
+const { request: requestTerminalWorker, busy: terminalWorkerBusy } = createRolloutWorkerClient();
 const { request: requestAdmissionWorker, prepare: prepareAdmissionWorker } = createRolloutWorkerClient(true);
 // Interactive exact reads cannot wait behind background rollout scans or page browsing.
 const { request: requestExactTraceWorker } = createRolloutWorkerClient();
+const { request: requestVisualizationWorker } = createRolloutWorkerClient();
 
 const MAX_ADMISSION_READS = 8;
 const admissionReads = new Map();
@@ -120,6 +146,11 @@ export function readCodexRolloutActivityInWorker(rolloutPath, options = {}) {
   return requestWorker("read", { rolloutPath, options });
 }
 
+export function readCodexTerminalRolloutInWorker(rolloutPath, options, timing) {
+  const request = rolloutWorkerBusy() || terminalWorkerBusy() ? requestTerminalWorker : requestWorker;
+  return request("read", { rolloutPath, options }, timing);
+}
+
 export function pinCodexRolloutActivityCacheInWorker(rolloutPath) {
   return requestWorker("pin-cache", { rolloutPath });
 }
@@ -133,6 +164,6 @@ export function readCodexTracePageInWorker(rolloutPath, options, timing) {
   return request("trace-page", { rolloutPath, options }, timing);
 }
 
-export function readCodexVisualizationInWorker(rolloutPath, options) {
-  return requestWorker("visualization", { rolloutPath, options });
+export function readCodexVisualizationInWorker(rolloutPath, options, timing) {
+  return requestVisualizationWorker("visualization", { rolloutPath, options }, timing);
 }

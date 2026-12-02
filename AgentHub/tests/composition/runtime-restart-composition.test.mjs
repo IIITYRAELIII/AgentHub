@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { RestartRequestService } from "../../src/application/restart-request-service.mjs";
+import { StorageRetentionService } from "../../src/application/storage-retention-service.mjs";
 import { createRuntimeRestartComposition } from "../../src/composition/runtime-restart-composition.mjs";
 import { restartRequestProjection, restartUiProjection } from "../../src/domain/maintenance-operation.mjs";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
@@ -196,6 +197,9 @@ test("deferred restart recovery settles durable cutover before readiness and per
   const setRequest = (value) => { request = value; };
   const noop = async () => {};
   const events = [];
+  const recoverySave = Promise.withResolvers();
+  const recoverySaved = Promise.withResolvers();
+  let next;
   const service = new RestartRequestService({
     operationStore: store,
     currentTarget: () => target,
@@ -204,7 +208,12 @@ test("deferred restart recovery settles durable cutover before readiness and per
     currentChatId: () => null,
     updateOffset: () => 0,
     processingUpdateId: () => null,
-    saveState: noop,
+    saveState: async () => {
+      if (request === null && store.get(operation.operationId).status === "failed") {
+        recoverySave.resolve();
+        await recoverySaved.promise;
+      }
+    },
     announceDesktop: noop,
     sendTelegram: noop,
     performRestart: noop,
@@ -213,7 +222,7 @@ test("deferred restart recovery settles durable cutover before readiness and per
   const { runtimeRestart } = createRuntimeRestartComposition({
     getRestartRequest: getRequest,
     setRestartRequest: setRequest,
-    failRestartOperation: (error) => service.fail(undefined, error),
+    failRestartOperation: (error, evidence, id) => service.fail(id, error, evidence),
     saveState: noop,
     updateOffset: () => 0,
     hasBlockingWork: () => false,
@@ -231,7 +240,7 @@ test("deferred restart recovery settles durable cutover before readiness and per
       acquire: async () => events.push("lock"),
       markReady: async () => {
         assert.equal(store.get(operation.operationId).status, "failed");
-        assert.equal(request, null);
+        assert.equal(request.operationId, next.operationId);
         events.push("ready");
       },
     },
@@ -254,7 +263,15 @@ test("deferred restart recovery settles durable cutover before readiness and per
   });
 
   // Deferred cutover bypasses RestartRequestService.#perform; recovery must own settlement.
-  await runtimeRestart.recoverPrevious(new Error("replacement did not acquire lock"), { lockReleased: true });
+  const recovery = runtimeRestart.recoverPrevious(new Error("replacement did not acquire lock"), { lockReleased: true });
+  try {
+    await recoverySave.promise;
+    next = await service.fromDesktop();
+    assert.equal(next.accepted, true);
+  } finally {
+    recoverySaved.resolve();
+    await recovery;
+  }
 
   const reopenedStore = new MaintenanceOperationStore({ dataDir: directory });
   const recovered = reopenedStore.get(operation.operationId);
@@ -263,10 +280,111 @@ test("deferred restart recovery settles durable cutover before readiness and per
   assert.equal(recovered.metadata.error, "replacement did not acquire lock");
   assert.deepEqual(recovered.blockers, []);
   assert.equal(restartUiProjection(recovered).pending, false);
-  assert.equal(reopenedStore.activeFor({ kind: "restart", ...target }), null);
+  assert.equal(reopenedStore.activeFor({ kind: "restart", ...target }).operationId, next.operationId);
   assert.deepEqual(events, ["lock", "provider-start", "provider-initialize", "message", "ready", "timers"]);
-  const next = await service.fromDesktop();
-  assert.equal(next.accepted, true);
   assert.notEqual(next.operationId, operation.operationId);
   assert.equal(reopenedStore.get(operation.operationId).revision, recovered.revision);
+});
+
+test("a Desktop restart admitted during the previous refusal gets its own cutover", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-restart-settlement-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new MaintenanceOperationStore({ dataDir: directory });
+  const target = { streamId: "stream", threadId: "thread" };
+  const original = store.create({ kind: "restart", ...target,
+    metadata: { notifyTelegram: true, chatId: 1, messageId: 11 } });
+  let request = restartRequestProjection(original);
+  let stopping = false;
+  let wiring;
+  const getRequest = () => request;
+  const setRequest = value => { request = value; };
+  const isStopping = () => stopping;
+  const retained = Promise.withResolvers();
+  const listEntered = Promise.withResolvers();
+  const saveEntered = Promise.withResolvers();
+  const saveReleased = Promise.withResolvers();
+  const saveState = async () => {
+    if (request === null && store.get(original.operationId).status === "failed") {
+      saveEntered.resolve();
+      await saveReleased.promise;
+    }
+  };
+  const retention = new StorageRetentionService({
+    store, isStopping,
+    readContext: () => ({ ready: true, releaseId: "release" }),
+    withLease: fn => fn({ assertOwned() {} }),
+    owners: [{
+      id: "fixture-owner",
+      async list() {
+        listEntered.resolve();
+        await retained.promise;
+        return { items: [], done: true };
+      },
+      preview: () => assert.fail("list returned no items"),
+      prune: () => assert.fail("list returned no items"),
+      reconcile: () => assert.fail("list returned no items"),
+    }],
+  });
+  const scheduled = [];
+  const notifications = [];
+  const began = [];
+  const noop = async () => {};
+  const service = new RestartRequestService({
+    operationStore: store, currentTarget: () => target, getRequest, setRequest, isStopping, saveState,
+    currentChatId: () => 1, blockingWorkCount: () => 0, updateOffset: () => 0,
+    announceDesktop: noop, scheduleRestart: callback => scheduled.push(callback),
+    performRestart: (...args) => wiring.performRestart(...args),
+  });
+  wiring = createRuntimeRestartWiring({
+    taskRuns: { values: () => [] }, runCoordinator: { hasPendingAdmission: () => false },
+    agentProviders: {}, backgroundJobs: { activeSize: 0 }, streamMaintenance: { activeCount: () => 0 },
+    getRestartRequest: getRequest, isStopping, restartRequestService: service,
+    runtimeRestart: {
+      getRestartRequest: getRequest, setRestartRequest: setRequest, isStopping, storageRetention: retention,
+      failRestartOperation: (error, evidence, operationId) => service.fail(operationId, error, evidence),
+      setStopping: value => { stopping = value; },
+      beginStopping: () => { began.push(request.operationId); stopping = true; return true; },
+      updateOffset: () => 0, setWaiting: value => service.setWaiting(value), saveState,
+      stopRuntimeTimers: () => retention.stop(), mediaController: { stop() {} },
+      telegram: async (_method, data) => { notifications.push(data); },
+      updateRestartMessage: (...args) => wiring.updateRestartMessage(...args),
+    },
+  });
+  const controller = wiring.runtimeRestart;
+  const ok = async () => ({ ok: true });
+  controller.resources = { quiesce: ok, drain: ok, close: ok, releaseLock: ok, recover: ok, finalize: ok };
+  controller.launchReplacement = async () => ({ lock: { pid: 42 }, attempt: 1 });
+  controller.finishSuccessfulReplacement = noop;
+  controller.logger = { log() {}, error() {} };
+  const flight = retention.runOnce();
+  let first;
+  let second;
+  try {
+    await listEntered.promise;
+    first = service.performScheduled(original.operationId);
+    await saveEntered.promise;
+    assert.equal(request, null);
+    const next = await service.fromDesktop();
+    assert.equal(next.accepted, true);
+    assert.equal(scheduled.length, 1);
+    assert.equal(request.operationId, next.operationId);
+    assert.equal(store.getReadonly(next.operationId).status, "requested");
+    second = service.performScheduled(next.operationId);
+    await Promise.resolve();
+    assert.deepEqual(began, []);
+    retained.resolve();
+    await flight;
+    saveReleased.resolve();
+    assert.equal((await first).status, "aborted");
+    assert.equal(request?.operationId, next.operationId);
+    assert.equal((await second).status, "replaced");
+    assert.deepEqual(began, [next.operationId]);
+    assert.equal(store.getReadonly(original.operationId).status, "failed");
+    assert.equal(store.getReadonly(next.operationId).phase, "cutover");
+    assert.deepEqual(notifications.map(data => data.message_id), [11]);
+  } finally {
+    retained.resolve();
+    saveReleased.resolve();
+    await Promise.allSettled([flight, first, second]);
+  }
 });

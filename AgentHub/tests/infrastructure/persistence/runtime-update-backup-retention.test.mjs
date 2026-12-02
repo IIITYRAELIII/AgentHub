@@ -6,9 +6,10 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
-import { createStorageRetentionComposition } from "../../../src/composition/storage-retention-composition.mjs";
+import { createStorageRetentionComposition, withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { backupStoppedRuntime } from "../../../src/infrastructure/persistence/runtime-maintenance-backup.mjs";
 import { deleteVerifiedWindowsEntry } from "../../../src/infrastructure/persistence/windows-delete-verified-entry.mjs";
+import { acknowledgeScopedBackupDeletionFault, withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const quiet = { log() {}, warn() {}, error() {} };
@@ -40,8 +41,14 @@ async function fixture(t, { states = [], copies = 6 } = {}) {
   const emptyOwner = id => ({ id, list: async () => ({ items: [], done: true }), preview: async () => ({}),
     prune: () => assert.fail("unrelated retention"), reconcile: () => assert.fail("unrelated reconciliation") });
   const composition = () => createStorageRetentionComposition({ config: { dataDir: data }, store,
-    taskGitWorkspaces: { storageRetentionOwner: () => emptyOwner("native-merge-transport") },
-    releaseGitWorkspaces: { storageRetentionOwner: () => emptyOwner("release-generation-transport") },
+    taskGitWorkspaces: {
+      storageRetentionOwner: () => emptyOwner("native-merge-transport"),
+      artifactRetentionOwner: () => emptyOwner("task-git-artifact"),
+    },
+    releaseGitWorkspaces: {
+      storageRetentionOwner: () => emptyOwner("release-generation-transport"),
+      selectedRepositoryRetentionOwner: () => emptyOwner("release-selected-repository"),
+    },
     releaseOperations: {}, taskBoard: {}, timers: { schedule() {}, clear() {} },
     readReady: () => true, readBusy: () => false, isStopping: () => false,
     health: { setDiagnosticSource() {} },
@@ -57,6 +64,45 @@ async function fixture(t, { states = [], copies = 6 } = {}) {
   const count = async () => (await Promise.all(backups.map(p => lstat(p).then(() => 1, e => { if (e.code === "ENOENT") return 0; throw e; })))).reduce((a, b) => a + b, 0);
   return { base, root, data, store, backups, make, composition, count };
 }
+
+test("backup inventory lets a foreground callback run between indexed pages", async (t) => {
+  const f = await fixture(t);
+  const events = [];
+  const store = {
+    listPackageBackupOriginsReadonly(options) {
+      const page = f.store.listPackageBackupOriginsReadonly(options);
+      events.push(page.items.length);
+      if (!options.after) setImmediate(() => events.push("foreground"));
+      return page;
+    },
+    listInstallerStorageEvidenceReadonly: f.store.listInstallerStorageEvidenceReadonly.bind(f.store),
+    latestStorageArtifactReadonly: f.store.latestStorageArtifactReadonly.bind(f.store),
+  };
+  const { owner } = await f.make({ store });
+  const page = await owner.list({ limit: 8 });
+  assert.deepEqual(events, [4, "foreground", 2]);
+  assert.deepEqual(page.items.map(item => item.id), ["update-0"]);
+  assert.equal(await f.count(), 6);
+});
+
+test("backup inventory protects each original that names the same directory", async (t) => {
+  const f = await fixture(t);
+  const original = f.store.getReadonly("update-0");
+  const operationId = "update-0-alias";
+  const binding = { ...original.metadata.packageHandoff.binding, operationId };
+  const alias = f.store.create({ operationId, kind: "restart", streamId: original.streamId, threadId: original.threadId,
+    status: "running", createdAt: original.createdAt, metadata: {
+      packageHandoff: { ...original.metadata.packageHandoff, binding, sha256: digest(binding) },
+      packageBackup: original.metadata.packageBackup
+    } });
+  f.store.settle(alias.operationId, { succeeded: true });
+  const { owner } = await f.make();
+  const page = await owner.list({ limit: 8 });
+  assert.equal(owner.status().knownBackups, 7);
+  assert.equal(owner.status().protected, 2);
+  assert.deepEqual(page.items.map(item => item.id), ["update-1", "update-2"]);
+  assert.equal(await f.count(), 6);
+});
 
 test("ordinary after-ready storage owner automatically retires six confirmed update backups to five across scratch roots", async t => {
   const f = await fixture(t), originals = Array.from({ length: 6 }, (_, i) => f.store.getReadonly(`update-${i}`));
@@ -154,6 +200,67 @@ test("failed delete with existing entry stays UNKNOWN and is not blindly retried
   assert.equal(calls, 1); assert.equal(await f.count(), 6);
   assert.equal(owner.status().limitMet, false);
   assert.equal(f.store.latestStorageArtifactReadonly(owner.id, "update-0").status, "reconciling");
+});
+
+test("one scoped native producer retires exact entries of the same backup child", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const originals = [];
+  const { owner, service } = await f.make({ deleteEntry: async (target, identity, options) => {
+    originals.push(options.operationId);
+    return deleteVerifiedWindowsEntry(target, identity, options);
+  } });
+  await withSealedRuntimeExecutor(() => service.runOnce());
+  const result = f.store.latestStorageArtifactReadonly(owner.id, "update-0");
+  assert.equal(result.status, "succeeded");
+  assert.ok(originals.length > 1);
+  assert.deepEqual([...new Set(originals)], [result.operationId]);
+  assert.equal(await f.count(), 5);
+  assert.equal(owner.status().limitMet, true);
+});
+
+test("a scoped backup fault blocks relaunch and is only acknowledged for its own operation", { skip: process.platform !== "win32" }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "verified-backup-native-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "file");
+  await writeFile(target, "original remains");
+  const info = await lstat(target, { bigint: true });
+  const identity = { dev: info.dev, ino: info.ino, size: info.size, directory: false };
+  const options = { operationId: "same-original" };
+  const run = operationId => withSealedRuntimeExecutor(async () => {
+    let nativeFault;
+    await assert.rejects(deleteVerifiedWindowsEntry(target, { ...identity, size: 0 }, options), error => {
+      nativeFault = error;
+      return /identity mismatch: size/u.test(error.message);
+    });
+    acknowledgeScopedBackupDeletionFault(operationId, nativeFault);
+    await assert.rejects(deleteVerifiedWindowsEntry(target, identity, options), error => error === nativeFault);
+  });
+  await run(options.operationId);
+  await assert.rejects(run("different-original"), /identity mismatch: size/u);
+  assert.equal(await readFile(target, "utf8"), "original remains");
+});
+
+test("the last backup producer's handled native fault preserves the retention pass result", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  let calls = 0;
+  const { owner, service } = await f.make({ deleteEntry: async (target, identity, options) => {
+    calls++;
+    return deleteVerifiedWindowsEntry(target, { ...identity, size: BigInt(identity.size) + 1n }, options);
+  } });
+  service.withLease = operation => withStorageRetentionLease(f.data, operation);
+
+  const result = await service.runOnce();
+  const child = f.store.latestStorageArtifactReadonly(owner.id, "update-0");
+  assert.equal(result.state, "idle");
+  assert.equal(result.pending, 1);
+  assert.equal(result.removed, 0);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.outcome, "unknown");
+  assert.equal(await f.count(), 6);
+
+  await service.runOnce();
+  assert.equal(calls, 1);
+  assert.equal(f.store.latestStorageArtifactReadonly(owner.id, "update-0").operationId, child.operationId);
 });
 
 test("ancestor replacement with a junction preserves foreign bytes before the native deletion port", async t => {

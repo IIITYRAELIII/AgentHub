@@ -51,6 +51,29 @@ const USER_ANNOTATION_SOURCE = {
   surfaceIndex: 0,
 };
 
+test("queued history writes let the hub handle I/O between commits", async (t) => {
+  const filePath = await storeFile();
+  const store = new LocalTaskSyncStore({ filePath });
+  await store.load();
+  t.after(async () => {
+    store.close();
+    await rm(path.dirname(filePath), { recursive: true, force: true });
+  });
+  const other = { ...task, threadId: `${task.threadId}-next` };
+  const turn = (id) => [{ id, status: "completed", completed: true, answer: id }];
+  const observed = Promise.withResolvers();
+  const first = store.recordHistory(task, turn("first"), null, undefined, {
+    onTiming: () => setImmediate(() => observed.resolve([
+      store.history(task).map((entry) => entry.id),
+      store.history(other).map((entry) => entry.id),
+    ])),
+  });
+  const second = store.recordHistory(other, turn("second"));
+  const [during] = await Promise.all([observed.promise, first, second]);
+  assert.deepEqual(during, [["first"], []]);
+  assert.deepEqual(store.history(other).map((entry) => entry.id), ["second"]);
+});
+
 test("task read model resolves exact durable pin candidates", async (t) => {
   const filePath = await storeFile();
   const store = new LocalTaskSyncStore({ filePath });
@@ -512,6 +535,57 @@ test("local task sync restores the latest model from the journal projection", as
   await store.load();
   assert.equal(store.catalog()[0].model, "gpt-5.6-sol");
   store.close();
+});
+
+test("history repair keeps exact journal matches from both task and provider threads", async () => {
+  const filePath = await storeFile();
+  const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
+  const store = new LocalTaskSyncStore({ filePath, databaseFile });
+  await store.load();
+  const database = new DatabaseSync(databaseFile);
+  try {
+    database.exec(`
+      CREATE TABLE journal_records (
+        provider TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        task_thread_id TEXT NOT NULL,
+        completed_at_ms INTEGER,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY (provider, thread_id, turn_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX journal_records_task_idx
+        ON journal_records(provider, task_thread_id, completed_at_ms DESC);
+    `);
+    const add = database.prepare(`
+      INSERT INTO journal_records VALUES (?, ?, ?, ?, NULL, ?)
+    `);
+    for (const [provider, threadId, turnId, taskThreadId, prompt] of [
+      [task.provider, task.threadId, "direct", task.threadId, "direct journal prompt"],
+      [task.provider, task.threadId, "shared", "different-task", "direct revision"],
+      [task.provider, "z-native-thread", "shared", task.threadId, "attached revision"],
+      [task.provider, "z-native-thread", "attached", task.threadId, "attached journal prompt"],
+      [task.provider, "zz-unrelated", "shared", "other-task", "unrelated prompt"],
+      ["claude", task.threadId, "direct", task.threadId, "another provider prompt"],
+    ]) {
+      add.run(provider, threadId, turnId, taskThreadId, JSON.stringify({ status: "completed", prompt }));
+    }
+
+    await store.recordHistory(task, ["direct", "shared", "attached", "missing"].map((id) => ({
+      id, prompt: "local prompt", status: "completed", completed: true,
+    })));
+
+    const prompts = Object.fromEntries(store.history(task).map((turn) => [turn.id, turn.prompt]));
+    assert.deepEqual(prompts, {
+      direct: "direct journal prompt",
+      shared: "attached revision",
+      attached: "attached journal prompt",
+      missing: "local prompt",
+    });
+  } finally {
+    database.close();
+    store.close();
+  }
 });
 
 test("local task sync preserves durable message metadata and attachments", async () => {
@@ -1562,6 +1636,65 @@ test("startup searches only changed journal records and commits the cursor with 
     .results.map((item) => item.turnId), ["history"]);
   assert.deepEqual(store.searchMessages({ references: [task], query: "followingneedle" })
     .results.map((item) => item.turnId), ["following"]);
+});
+
+test("incremental journal search preserves SQLite order for wide dates, nulls and BINARY ties", async (t) => {
+  const filePath = await storeFile();
+  const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  let store = new LocalTaskSyncStore({ filePath, databaseFile });
+  let database;
+  t.after(async () => {
+    store.close();
+    journal.close();
+    database?.close();
+    await rm(path.dirname(filePath), { recursive: true, force: true });
+  });
+  await journal.upsertRecords([{
+    provider: task.provider, threadId: task.threadId, taskThreadId: task.threadId,
+    projectRoot: task.projectRoot, turnId: "seed", status: "completed",
+    completedAt: "2026-09-06T10:01:00.000Z", body: "Seed document",
+  }]);
+  await store.load();
+  store.close();
+
+  database = new DatabaseSync(databaseFile);
+  database.exec(`
+    DROP TRIGGER journal_projection_insert;
+    CREATE TABLE journal_search_insert_order (sequence INTEGER PRIMARY KEY, turn_id TEXT);
+    CREATE TRIGGER audit_journal_search_insert AFTER INSERT ON task_message_search_documents
+    WHEN NEW.source = 'journal'
+    BEGIN INSERT INTO journal_search_insert_order (turn_id) VALUES (NEW.turn_id); END;
+  `);
+  const write = database.prepare(`
+    INSERT INTO journal_records (provider, thread_id, task_thread_id, project_root,
+      turn_id, completed_at_ms, changed_revision, record_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const increment = async (cases) => {
+    const previous = Number(database.prepare("SELECT value FROM journal_store_meta WHERE key='revision'").get().value);
+    for (const [id, completed] of cases) {
+      write.run(task.provider, task.threadId, task.threadId, task.projectRoot, id, completed,
+        previous + 1, JSON.stringify({ body: "Journal search document" }));
+    }
+    database.prepare("UPDATE journal_store_meta SET value=? WHERE key='revision'").run(String(previous + 1));
+    const expected = database.prepare(`
+      SELECT turn_id FROM journal_records WHERE changed_revision=?
+      ORDER BY completed_at_ms, provider, thread_id, turn_id
+    `).all(previous + 1);
+    store = new LocalTaskSyncStore({ filePath, databaseFile });
+    await store.load();
+    assert.deepEqual(database.prepare(
+      "SELECT turn_id FROM journal_search_insert_order ORDER BY sequence",
+    ).all(), expected);
+    store.close();
+    database.exec("DELETE FROM journal_search_insert_order");
+  };
+
+  await increment([
+    ["astral-\u{10000}", 0n], ["astral-\uE000", 0n], ["integer-a", 9007199254740993n],
+    ["integer-z", 9007199254740992n], ["negative", -1n], ["undated", null], ["fraction", 0.5],
+  ]);
+  await increment([["legacy-string", "unknown"], ["legacy-number", 0n]]);
 });
 
 test("message search indexes more than one hundred intermediate messages in one turn", async () => {

@@ -17,6 +17,7 @@ export function createDesktopReadComposition({
   } = createDesktopSnapshotFactory({
     ...snapshot,
     readState: {
+      hasTerminalTurn: (identity) => readModel.readStateStore.hasTerminalTurn?.(identity),
       hasUnread: (answer) => taskHasUnreadAnswer(answer, readModel.readStateStore.get(answer)),
     },
   });

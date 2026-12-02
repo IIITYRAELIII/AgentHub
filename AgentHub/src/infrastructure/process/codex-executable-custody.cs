@@ -82,7 +82,9 @@ public sealed class AgentHubCodexBundleCustody : IDisposable {
           if (!String.Equals(actual, hashes[i], StringComparison.OrdinalIgnoreCase)) {
             if (String.Equals(names[i], recordedMainName, StringComparison.OrdinalIgnoreCase))
               throw new RecordedMainChangedException();
-            if (!String.IsNullOrEmpty(recordedMainName)) throw new RecordedMemberChangedException();
+            if (!String.IsNullOrEmpty(recordedMainName)) {
+              throw new RecordedMemberChangedException();
+            }
             throw new InvalidDataException("Codex bundle member SHA-256 changed");
           }
         }

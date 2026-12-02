@@ -94,6 +94,25 @@ test("Stream-only selection refuses a missing authoritative head instead of sele
   assert.equal(calls.some(([kind]) => kind === "activate"), false);
 });
 
+test("selection timing follows the exact activation and excludes a deferred snapshot", async () => {
+  const { service, calls } = fixture();
+  const stages = [];
+  const timing = {
+    sync(stage, run) { stages.push(stage); return run(); },
+    measure(stage, run) { stages.push(stage); return run(); },
+  };
+  const activate = service.activateBinding;
+  service.activateBinding = (binding, receivedTiming) => {
+    assert.equal(receivedTiming, timing);
+    return activate(binding);
+  };
+  const response = await service.select({ streamId: "stream-1", deferSnapshot: true }, { selectionTiming: timing });
+  assert.deepEqual(response, { selectionChanged: true, snapshotDeferred: true });
+  assert.equal(calls.find(([kind]) => kind === "activate")[1].threadId, "thread-1");
+  assert.ok(!calls.some(([kind]) => kind === "snapshot"));
+  assert.deepEqual(stages, ["select-catalog-lookup", "select-catalog-background-refresh", "select-activate"]);
+});
+
 test("explicit Stream reference cannot select a foreign or unknown Thread", async () => {
   const { service, calls } = fixture();
   for (const reference of [
@@ -195,6 +214,61 @@ test("a quote exceeding the whole envelope fails after one bounded history read"
   service.taskHistory = async (params) => { reads += 1; throw new TaskHistoryResponseBudgetError(params.maxResponseBytes); };
   await assert.rejects(service.openTask({ streamId: "stream-1" }), { code: "TASK_HISTORY_RESPONSE_BUDGET_EXCEEDED" });
   assert.equal(reads, 1);
+});
+
+test("ready-answer button opens its revision during an active run without building the global snapshot", async () => {
+  const { service } = fixture();
+  service.committedAnswer = identity => ({ ...identity, text: "first unread answer", terminalRevision: 2,
+    taskThreadId: identity.threadId, updatedAt: "2026-11-28T22:10:28Z" });
+  service.readTurn = () => assert.fail("committed answer must be read by identity");
+  service.dispatchCommand = (name, params, context) => {
+    assert.equal(name, "task.select");
+    return service.select(params, context);
+  };
+  service.snapshot = () => assert.fail("global snapshot blocks the ready-answer button");
+  const result = await service.openTurn({ streamId: "stream-1", turnId: "first-unread", answerRevision: 2 });
+  assert.equal(result.snapshotDeferred, true);
+  assert.equal(result.history.params.refreshSource, false);
+  assert.equal(result.focusedTurn.turnId, "first-unread");
+  assert.equal(result.focusedTurn.terminalRevision, 2);
+  assert.equal(result.focusedTurn.answer, "first unread answer");
+});
+
+test("queued turn uses its current Thread binding when the catalog shows a different root", async () => {
+  const { service, calls } = fixture();
+  const root = "C:/workspace/project";
+  service.threadsForStream = () => [
+    { provider: "codex", threadId: "thread-1", projectRoot: root },
+    { provider: "codex", threadId: "other-thread", projectRoot: "C:/other" },
+  ];
+  service.currentThread = () => service.threadsForStream()[0];
+  let recordRoot = "C:/other";
+  service.committedAnswer = identity => ({ ...identity, projectRoot: recordRoot,
+    terminalRevision: 1, text: "queued answer", updatedAt: "2026-11-29T12:00:00Z" });
+  const request = { streamId: "stream-1", turnId: "ready-turn", answerRevision: 1 };
+  await assert.rejects(service.openTurn(request), /Ход не относится/u);
+  assert.equal(calls.some(([name]) => name === "dispatch"), false);
+  recordRoot = root;
+  const result = await service.openTurn(request);
+  assert.equal(result.focusedTurn.turnId, request.turnId);
+  assert.equal(result.focusedTurn.answer, "queued answer");
+});
+
+test("a retained catalog entry cannot use the current Thread root after rotation", async () => {
+  const { service, calls } = fixture();
+  const old = service.catalog()[0];
+  const current = { ...old, threadId: "thread-2" };
+  const root = "C:/bound-project";
+  service.catalog = () => [old, current];
+  service.refreshCatalog = async () => service.catalog();
+  service.threadsForStream = () => [old, current].map(entry => ({ ...entry, projectRoot: root }));
+  service.currentThread = () => ({ ...current, projectRoot: root });
+  service.committedAnswer = identity => ({ ...identity, projectRoot: root,
+    terminalRevision: 1, text: "ready", updatedAt: "2026-11-29T12:00:00Z" });
+  const request = { streamId: old.streamId, provider: old.provider, taskThreadId: old.threadId,
+    turnId: "ready-turn", answerRevision: 1 };
+  await assert.rejects(service.openTurn(request), /Ход не относится/u);
+  assert.equal(calls.some(([name]) => name === "dispatch" || name === "history"), false);
 });
 
 test("openTurn defers oversized snapshot while retaining exact focused-message identity", async () => {
@@ -441,14 +515,18 @@ test("Desktop task open overlaps exact history with selection and skips its sync
     return { selected: true };
   };
   service.dispatchCommand = async (_type, params, context) => service.select(params, context);
-  service.taskHistory = async () => {
+  const measured = [];
+  const historyTiming = { measure(stage, operation) { measured.push(stage); return operation(); } };
+  service.taskHistory = async (_params, context) => {
+    assert.equal(context.historyTiming, historyTiming);
     historyStarted = true;
     await history.promise;
     return { turns: [{ id: "turn-cached" }] };
   };
 
-  const pending = service.openTask({ streamId: "stream-1" });
+  const pending = service.openTask({ streamId: "stream-1" }, { historyTiming });
   await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(measured, ["open-task-binding", "open-task-selection"]);
   assert.equal(selectionStarted, true);
   assert.equal(historyStarted, true);
   assert.equal(snapshots, 0);
@@ -712,6 +790,34 @@ test("Desktop turn open hydrates one exact cold receipt-backed user message", as
   assert.equal(result.focusedTurn.messages.length, 1);
   assert.equal(result.focusedTurn.messages[0].itemId, "cold-command-b");
   assert.equal(calls.some(([name]) => name === "dispatch"), true);
+});
+
+test("Desktop focused user message retains its exact history attachment", async () => {
+  const { service } = fixture();
+  const selectedAttachment = { id: "image-own.png", name: "image.png", type: "image/png" };
+  const otherAttachment = { ...selectedAttachment, id: "image-other.png" };
+  const itemId = "user-selected";
+  service.searchMessage = () => ({
+    provider: "codex", threadId: "thread-1", turnThreadId: "thread-1", turnId: "turn-1",
+    itemId, role: "user", text: "same", attachmentNames: ["image.png"],
+  });
+  service.taskHistory = async () => ({ items: [{
+    id: "turn-1", provider: "codex", threadId: "thread-1",
+    messages: [
+      { itemId: "user-other", role: "user", text: "same", attachments: [otherAttachment] },
+      { itemId, role: "user", text: "same", attachments: [selectedAttachment] },
+    ],
+  }] });
+  const open = () => service.openTurn({
+    streamId: "stream-1", provider: "codex", taskThreadId: "thread-1", turnThreadId: "thread-1",
+    turnId: "turn-1", itemId, role: "user",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify((await open()).focusedTurn.messages[0].attachments)), [selectedAttachment]);
+  service.taskHistory = async () => ({ items: [{
+    id: "other-turn", provider: "codex", threadId: "thread-1",
+    messages: [{ itemId, role: "user", text: "same", attachments: [otherAttachment] }],
+  }] });
+  assert.deepEqual((await open()).focusedTurn.messages[0].attachments, [{ name: "image.png" }]);
 });
 
 test("Desktop turn open fails closed for missing or conflicting cold message identity", async () => {

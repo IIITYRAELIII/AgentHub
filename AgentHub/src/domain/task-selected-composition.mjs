@@ -70,7 +70,7 @@ export function normalizedSelectedAbsorption(value) {
 }
 
 // A correction repeats the latest handoff. A fresh absorption extends the
-// prior committed Test, so older handoffs remain independently addressable.
+// prior committed Integrate, so older handoffs remain independently addressable.
 export function originalNativeAbsorption(proof) {
   const previous = proof?.absorptionHistory;
   return previous && JSON.stringify(previous.absorptionInput) === JSON.stringify(proof.absorptionInput)
@@ -141,13 +141,13 @@ export function normalizedSelectedComposition(value) {
         || !/^[0-9a-f]{64}$/u.test(proof.descriptorHash ?? "")
         || createHash("sha256").update(JSON.stringify({ ...proof, descriptorHash: undefined }))
           .digest("hex") !== proof.descriptorHash || !proof.absorptionInput) {
-      throw selectedCompositionRequiredError("native Test descriptor identity/hash changed");
+      throw selectedCompositionRequiredError("native Integrate descriptor identity/hash changed");
     }
     normalizedSelectedAbsorption(proof.absorptionInput);
     const d = selectedAbsorptionHandoff({ requestId: proof.absorptionInput.requestId,
       text: proof.absorptionInput.text }).declaration;
     if (d.survivorTaskId !== proof.taskId || d.baseCommit !== proof.taskBaseCommit) {
-      throw selectedCompositionRequiredError("native Test absorbed identity changed");
+      throw selectedCompositionRequiredError("native Integrate absorbed identity changed");
     }
     if (proof.absorptionHistory) {
       const previous = normalizedSelectedComposition(proof.absorptionHistory);
@@ -189,7 +189,7 @@ export function selectedCompositionFields(task) {
   if (task?.selectedComposition == null && !task?.selectedCompositionRequired) return {};
   const proof = normalizedSelectedComposition(task?.selectedComposition);
   if (proof.taskId !== task.taskId || proof.taskCommit !== task.resultCommit) {
-    throw selectedCompositionRequiredError("Task/result differs from durable selected Test");
+    throw selectedCompositionRequiredError("Task/result differs from durable selected Integrate");
   }
   return { selectedCompositionRequired: true, selectedComposition: proof };
 }

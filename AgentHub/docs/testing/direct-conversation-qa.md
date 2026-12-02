@@ -41,7 +41,7 @@ their canonical presentation.
 Run from the AgentHub directory:
 
 ```sh
-node --test --test-concurrency=1 tests/public/compact-conversation-dom.test.mjs tests/public/dialogs-context-dom.test.mjs tests/public/composer-keyboard-dom.test.mjs tests/public/composer-shortcuts-dom.test.mjs tests/public/composer-shortcuts.test.mjs tests/public/stream-tabs-controller.test.mjs tests/infrastructure/browser/test-contour-ui-smoke.test.mjs
+node --test --test-concurrency=1 tests/public/compact-conversation-dom.test.mjs tests/public/dialogs-context-dom.test.mjs tests/public/composer-keyboard-dom.test.mjs tests/public/composer-shortcuts-dom.test.mjs tests/public/composer-shortcuts.test.mjs tests/public/stream-tabs-controller.test.mjs
 node --test --test-skip-pattern="every shipped theme" tests/public/mobile-dialogs.test.mjs
 ```
 
@@ -100,7 +100,7 @@ serialization stay unchanged. A real locked SQLite fixture covers exact failure
 propagation and the following queued write.
 
 Earlier dated results in `design-qa.md` describe their original source snapshots.
-They do not establish current combined-result acceptance, actual Test admission,
+They do not establish current combined-result acceptance, actual Integrate admission,
 production delivery or a physical-device accessibility audit. The combined
 source, affected checks and incoming decision are recorded separately.
 

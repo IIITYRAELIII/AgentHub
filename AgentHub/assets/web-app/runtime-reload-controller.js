@@ -47,6 +47,7 @@
       prepare,
       apply,
       onDeferred = () => {},
+      canAttempt = () => true,
       setTimer = window.setTimeout.bind(window),
       clearTimer = window.clearTimeout.bind(window),
       retryDelayMs = DEFAULT_RETRY_DELAY_MS,
@@ -56,6 +57,7 @@
       this.prepare = prepare;
       this.apply = apply;
       this.onDeferred = onDeferred;
+      this.canAttempt = canAttempt;
       this.setTimer = setTimer;
       this.clearTimer = clearTimer;
       this.retryDelayMs = Math.max(50, Number(retryDelayMs) || DEFAULT_RETRY_DELAY_MS);
@@ -71,6 +73,10 @@
 
     attempt() {
       if (!this.pending) return false;
+      if (!this.canAttempt()) {
+        this.scheduleRetry();
+        return false;
+      }
       if (this.prepare() === false) {
         if (!this.deferredNotified) {
           this.deferredNotified = true;

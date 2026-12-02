@@ -716,6 +716,13 @@ def assert_offline_root(selected, root, identity):
         raise RuntimeError("Selected offline runtime root changed")
 
 
+def node_path(value: Path) -> str:
+    name = str(value)
+    if os.name == "nt" and name.startswith("\\\\?\\"):
+        return "\\\\" + name[8:] if name.startswith("\\\\?\\UNC\\") else name[4:]
+    return name
+
+
 def install_recipient_package(args, *, offline=None):
     args.scratch_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="agenthub-package-", dir=windows_filesystem_path(args.scratch_root)) as temporary:
@@ -746,11 +753,6 @@ def install_recipient_package(args, *, offline=None):
         if not node:
             raise RuntimeError("Node.js runtime with node:sqlite is required; no npm or compiler is needed")
         subprocess.run([node, "-e", "require('node:sqlite')"], check=True, capture_output=True)
-        # Python extraction/cleanup uses the extended filesystem namespace;
-        # Node's entry-point resolver accepts the ordinary absolute spelling.
-        entry = str(scratch/"verified/install-prepared.mjs")
-        if os.name == "nt" and entry.startswith("\\\\?\\"):
-            entry = "\\\\" + entry[8:] if entry.startswith("\\\\?\\UNC\\") else entry[4:]
         # Explicit offline update only; the existing owner checks live/unknown
         # process evidence. No automatic start, stop, autostart or retry.
         if offline is None:
@@ -758,13 +760,29 @@ def install_recipient_package(args, *, offline=None):
         else:
             root, identity = offline
             assert_offline_root(args.runtime_root, root, identity)
-        result = subprocess.run([node, entry,
-                                 "rollback" if args.rollback else "install", str(root),
-                                 *(["--project-root", str(args.project_root.resolve())] if args.project_root else [])],
-                                check=False, env={k: v for k, v in os.environ.items()
-                                                  if not k.startswith("AGENT_HUB_PUBLICATION_")})
-        if result.returncode:
-            raise RuntimeError("Installation did not report success; inspect the existing runtime owner before retrying")
+        if args.rollback:
+            result = subprocess.run([node, node_path(scratch/"verified/install-prepared.mjs"), "rollback", str(root)],
+                                    check=False, env=clean_installer_environment())
+            if result.returncode:
+                raise RuntimeError("Rollback did not report success; inspect the existing runtime owner before retrying")
+        else:
+            script = scratch/"installer-owner.mjs"
+            script.write_text(OWNER_MODULE, encoding="utf-8")
+            def invoke(action, value=None):
+                command = [node, node_path(script), node_path(scratch/"verified"), str(root), "offline-install", action]
+                if value is not None or action == "package-preflight":
+                    input_file = scratch/("input-"+action+".json")
+                    _write_record(input_file, value)
+                    command.append(node_path(input_file))
+                result = subprocess.run(command, check=False, capture_output=True, encoding="utf-8",
+                                        env=clean_installer_environment())
+                if result.returncode:
+                    raise RuntimeError("Installation owner "+action+" failed: "+result.stderr.strip())
+                return json.loads(result.stdout)
+            previous = invoke("previous") if (root/"current.json").exists() else None
+            package = invoke("package-preflight", previous)
+            invoke("package-install", dict(previous=previous,package=package,
+                   projectRoot=str(args.project_root.resolve()) if args.project_root else None))
         print(f"Package {descriptor['releaseId']} processed. Runtime was not started.")
 
 
@@ -920,7 +938,7 @@ class WorkerDispatchError(RuntimeError):
 
 
 WORKER_DISPATCH_STAGES = (
-    "prepare-worker", "working-directory", "native-api", "caller-job-check",
+    "prepare-scratch", "prepare-worker", "working-directory", "native-api", "caller-job-check",
     "creation-intent", "wmi-launch", "wmi-reply",
     "worker-identity", "worker-security", "worker-job-check", "worker-thread",
     "record-worker-proof", "resume-thread",
@@ -1041,6 +1059,10 @@ try {$b=[Text.UTF8Encoding]::new($false).GetBytes($v);$f.Write($b,0,$b.Length);$
             checks["reason"] = "wmi-reply-invalid"
             raise ValueError("Invalid Windows process provider return value")
         if return_value != 0:
+            pid = reply.get("pid")
+            if "pid" not in reply or (pid is not None and (type(pid) is not int or pid != 0)):
+                checks["reason"] = "wmi-reply-invalid"
+                raise ValueError("Windows process provider returned conflicting creation evidence")
             checks["reason"] = "wmi-create-refused"
             raise RuntimeError("Windows process provider refused creation: "+str(reply.get("returnValue")))
         if type(reply.get("pid")) is not int or reply["pid"] <= 0:
@@ -1262,13 +1284,14 @@ class RetirementScopeChanged(RuntimeError):
     """The updater has no authority to retire or replace the current Host."""
 
 
-def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=None, expected_host=None):
+def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=None, expected_host=None, before_effect=None):
     c, w, k = native_api(); records = []
     retained = scope.setdefault("handles",{}) if scope is not None else {}
     known_rows = scope.setdefault("rows",{}) if scope is not None else {}
     authorized = scope.setdefault("authorized",set()) if scope is not None else set()
     started = time.monotonic(); deadline = started + 45
-    metrics = dict(snapshotCalls=0, snapshotMs=0, captureMs=0, terminateMs=0, waitMs=0, captured=0)
+    metrics = dict(snapshotCalls=0, snapshotMs=0, captureMs=0, terminateMs=0, waitMs=0, captured=0,
+                   nativeStopAttempted=False)
     def budget():
         if time.monotonic() >= deadline:
             raise RuntimeError("Selected process retirement did not converge")
@@ -1288,8 +1311,11 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             metrics["snapshotMs"] += (time.monotonic()-before)*1000
     def emit(outcome):
         if trace:
-            trace(dict(stage="stop-selected", outcome=outcome, **metrics,
-                       elapsedMs=(time.monotonic()-started)*1000, retired=len(records)))
+            try:
+                trace(dict(stage="stop-selected", outcome=outcome, **metrics,
+                           elapsedMs=(time.monotonic()-started)*1000, retired=len(records)))
+            except Exception:
+                pass  # Timing must not replace the native retirement result.
     def native_failure(pid,handle,identity,error):
         if trace:
             trace(dict(stage="native-error",pid=pid,handle=int(handle),**identity,
@@ -1412,11 +1438,15 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             if capture:
                 capture([dict(pid=pid,**identity,parentPid=int(known_rows[pid]["ParentProcessId"]),
                               parentCreated=edges.get(pid,(None,None))[1]) for pid,_,identity in live])
+            if before_effect:
+                before_effect()
+                before_effect = None
             authorized.update(pid for pid,_,_ in live)
             before = time.monotonic()
             pending={}
             for pid, handle, identity in sorted(live,key=lambda item:depth(item[0]),reverse=True):
                 budget()
+                metrics["nativeStopAttempted"] = True
                 try: records.append(terminate_retained(pid,handle,identity))
                 except OSError as error:
                     native_failure(pid,handle,identity,error)
@@ -1439,6 +1469,8 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                     records.append(dict(pid=pid,**identity,alreadyExited=True,afterNativeError=pending[pid].winerror))
             metrics["waitMs"] += (time.monotonic()-before)*1000
     except BaseException:
+        if scope is not None:
+            scope["refusedBeforeNativeStop"] = not metrics["nativeStopAttempted"]
         emit("failed")
         raise
     finally:
@@ -1759,14 +1791,15 @@ def choose_install_mode(value, chooser=None):
     return selected[0]
 
 
-def wait_for_current_turns(probe, operation_id, expected, record=lambda value: None, delay=time.sleep):
+def wait_for_current_turns(probe, operation_id, expected, record=lambda value: None, delay=time.sleep, claim=None):
     """Observe the existing run/admission owner; never infer idle from failure."""
-    while True:
-        health = probe()
+    def read_state(health):
         state = health.get("installerCutover") or {}
         if (not health.get("live") or not health.get("ready") or health.get("process") != expected
                 or state.get("protocol") != 1 or state.get("operationId") != operation_id
-                or state.get("mode") != "wait" or state.get("admissionClosed") is not True):
+                or state.get("mode") != "wait" or type(state.get("admissionClosed")) is not bool
+                or (claim is None and not state["admissionClosed"])
+                or (claim is not None and state.get("waitAdmissionProtocol") != 2)):
             raise RuntimeError("Cannot confirm waiting installation identity/admission; no force stop authorized")
         counts = [state.get("activeCount"), state.get("unknownCount")]
         if any(type(count) is not int or count < 0 for count in counts) or type(state.get("pendingAdmission")) is not bool:
@@ -1774,7 +1807,23 @@ def wait_for_current_turns(probe, operation_id, expected, record=lambda value: N
         record(state)
         if state["unknownCount"]:
             raise RuntimeError("Current turn activity is unknown; wait cannot become force")
-        if not state["activeCount"] and not state["pendingAdmission"]: return state
+        return state
+
+    while True:
+        observation = probe()
+        if observation is None:
+            delay(1)
+            continue
+        state = read_state(observation)
+        if not state["activeCount"] and not state["pendingAdmission"]:
+            if not state["admissionClosed"]:
+                observation = claim()
+                if observation is None:
+                    delay(1)
+                    continue
+                state = read_state(observation)
+            if state["admissionClosed"] and not state["activeCount"] and not state["pendingAdmission"]:
+                return state
         delay(1)
 
 
@@ -1786,13 +1835,130 @@ import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 const [pkg,root,id,action,input] = process.argv.slice(2);
 const load = p => import(pathToFileURL(path.join(pkg,'runtime',p)).href);
-if(action==='previous') {
-  const pointer=JSON.parse(await fs.readFile(path.join(root,'current.json'),'utf8'));
-  const {verifyRuntimeManifest}=await load('src/infrastructure/filesystem/runtime-manifest-verifier.mjs');
-  await verifyRuntimeManifest(path.join(root,'releases',pointer.current),pointer.current);
+if (["previous", "package-preflight", "package-install"].includes(action)) {
   const {createHash}=await import('node:crypto');
-  const manifest=await fs.readFile(path.join(root,'releases',pointer.current,'runtime-manifest.json'));
-  console.log(JSON.stringify({releaseId:pointer.current,manifestSha256:createHash('sha256').update(manifest).digest('hex')}));
+  const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const releaseIdPattern=/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  const releases=path.join(root,'releases');
+  const inside=(directory,entry)=>{
+    const rel=path.relative(directory,entry);
+    return rel==='' || (!rel.startsWith('..'+path.sep) && rel!=='..' && !path.isAbsolute(rel));
+  };
+  if(!path.isAbsolute(root) || !path.isAbsolute(pkg) || root===path.parse(root).root
+    || inside(root,pkg) || inside(pkg,root)) throw Error('Runtime and package scratch roots must be separate');
+  const {verifyRuntimeManifest}=await load('src/infrastructure/filesystem/runtime-manifest-verifier.mjs');
+  async function statOrMissing(file) {
+    return fs.lstat(file).catch(error=>{ if(error.code==='ENOENT') return null; throw error; });
+  }
+  async function verifyPlainDirectories(directory) {
+    for(let current=directory;;current=path.dirname(current)) {
+      const info=await statOrMissing(current);
+      if(info && (!info.isDirectory() || info.isSymbolicLink())) throw Error('Unsafe installation directory');
+      if(current===path.dirname(current)) break;
+    }
+  }
+  async function readPrevious() {
+    const pointer=await fs.readFile(path.join(root,'current.json'),'utf8')
+      .then(JSON.parse,error=>{ if(error.code==='ENOENT') return null; throw error; });
+    if(pointer===null) return null;
+    if(!releaseIdPattern.test(pointer.current ?? '')) throw Error('Invalid current release ID');
+    const directory=path.join(releases,pointer.current);
+    await verifyPlainDirectories(directory);
+    await verifyRuntimeManifest(directory,pointer.current);
+    const raw=await fs.readFile(path.join(directory,'runtime-manifest.json'));
+    return {releaseId:pointer.current,manifestSha256:hash(raw)};
+  }
+  function samePrevious(actual,expected) {
+    return actual?.releaseId===expected?.releaseId && actual?.manifestSha256===expected?.manifestSha256;
+  }
+  if(action==='previous') {
+    const previous=await readPrevious();
+    if(!previous) throw Error('Current runtime is missing');
+    console.log(JSON.stringify(previous));
+    process.exit(0);
+  }
+  const supplied=JSON.parse(await fs.readFile(input,'utf8'));
+  const manifest=await fs.readFile(path.join(pkg,'runtime','runtime-manifest.json'));
+  const descriptor=await fs.readFile(path.join(pkg,'package-manifest.json'));
+  const selected=JSON.parse(manifest), declared=JSON.parse(descriptor);
+  if(declared.schema!==1 || !releaseIdPattern.test(selected.releaseId ?? '') || declared.releaseId!==selected.releaseId
+    || declared.version!==selected.releaseVersion)
+    throw Error('Selected runtime and package identities differ');
+  const {manifestVersionIdentity}=await load('src/domain/agent-hub-version.mjs');
+  manifestVersionIdentity(selected);
+  const proof={releaseId:selected.releaseId,manifestSha256:hash(manifest),descriptorSha256:hash(descriptor)};
+  const target=path.join(releases,selected.releaseId);
+  const {runtimeManifestMatchesPackage}=await load('src/domain/runtime-package-identity.mjs');
+  async function verifyTargetIfPresent() {
+    await verifyPlainDirectories(target);
+    if(!await statOrMissing(target)) return false;
+    const installed=await fs.readFile(path.join(target,'runtime-manifest.json'));
+    if(!runtimeManifestMatchesPackage(installed,manifest)) throw Error('Release ID already exists with different bytes');
+    await verifyRuntimeManifest(target,selected.releaseId);
+    return true;
+  }
+  const {installPreparedRuntime,activateRuntime,runtimeStatus}=await load('src/runtime/runtime-manager.mjs');
+  const {protectRuntimeDirectory,protectRuntimeConfig}=await load('src/infrastructure/filesystem/runtime-security.mjs');
+  const {withPublicationLock}=await load('src/infrastructure/process/publication-lock.mjs');
+  const {initialRuntimeProjectConfiguration}=await load('src/infrastructure/filesystem/config.mjs');
+  if([verifyRuntimeManifest,runtimeManifestMatchesPackage,installPreparedRuntime,activateRuntime,runtimeStatus,
+    protectRuntimeDirectory,protectRuntimeConfig,withPublicationLock,initialRuntimeProjectConfiguration]
+    .some(port=>typeof port!=='function')) throw Error('Selected package has no compatible installation primitives');
+  const previous=await readPrevious();
+  const expected=action==='package-preflight'?supplied:supplied.previous;
+  if(!samePrevious(previous,expected)) throw Error('Selected runtime changed before package installation');
+  await verifyTargetIfPresent();
+  if(action==='package-preflight') {
+    console.log(JSON.stringify(proof));
+    process.exit(0);
+  }
+  if(Object.keys(proof).some(key=>proof[key]!==supplied.package?.[key])) throw Error('Selected package changed after preflight');
+  async function requireStopped() {
+    const status=await runtimeStatus({runtimeRoot:root,requireProcessEvidence:true});
+    if(status.running) throw Error('Runtime is running; use the existing owner stopped-writer window');
+  }
+  const source=path.join(pkg,'runtime');
+  const {randomUUID}=await import('node:crypto');
+  const {constants}=await import('node:fs');
+  await requireStopped();
+  await fs.mkdir(root,{recursive:true});
+  await protectRuntimeDirectory(root);
+  await withPublicationLock(async()=>{
+    await requireStopped();
+    if(!samePrevious(await readPrevious(),expected)) throw Error('Selected current changed before installation');
+    await fs.mkdir(releases,{recursive:true});
+    await protectRuntimeDirectory(releases);
+    if(!await verifyTargetIfPresent()) {
+      const staging=path.join(releases,'.distribution-'+randomUUID());
+      try {
+        await fs.cp(source,staging,{recursive:true,errorOnExist:true,force:false});
+        await verifyRuntimeManifest(staging,selected.releaseId);
+        if(hash(await fs.readFile(path.join(staging,'runtime-manifest.json')))!==proof.manifestSha256)
+          throw Error('Staged package manifest changed');
+        await requireStopped();
+        await fs.rename(staging,target);
+      } finally { await fs.rm(staging,{recursive:true,force:true}); }
+    }
+    const config=path.join(root,'config.json');
+    const configInfo=await statOrMissing(config);
+    if(configInfo && (!configInfo.isFile() || configInfo.isSymbolicLink())) throw Error('Unsafe private config');
+    if(!configInfo) {
+      const template=path.join(pkg,'config.example.json');
+      if(supplied.projectRoot) {
+        const value=initialRuntimeProjectConfiguration(JSON.parse(await fs.readFile(template,'utf8')),supplied.projectRoot);
+        await fs.writeFile(config,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
+      } else await fs.copyFile(template,config,constants.COPYFILE_EXCL);
+      await protectRuntimeConfig(config);
+    }
+    async function beforeCommit() {
+      await requireStopped();
+      if(!samePrevious(await readPrevious(),expected)) throw Error('Current changed during installation');
+    }
+    await installPreparedRuntime({runtimeRoot:root,releaseRoot:target,releaseId:selected.releaseId,
+      beforeStableLauncherCommit:beforeCommit,beforePointerCommit:beforeCommit});
+    await activateRuntime({sourceRoot:target,runtimeRoot:root,retireLegacyConfig:false,retireWorkspaceRuntime:false});
+  },{lockTarget:path.join(root,'publication'),timeoutMs:10000});
+  console.log(JSON.stringify({installed:selected.releaseId,restarted:false}));
   process.exit(0);
 }
 if(action==='codex-preflight') {
@@ -1857,13 +2023,23 @@ async function assertReadyEndpoint(health, releaseId, hostPid, hostCreated) {
   }
   execFileSync(value.python,args,{windowsHide:true,stdio:'pipe'});
 }
-if(action==='wait-probe') {
+if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   const {callDesktopControl}=await load('src/infrastructure/process/desktop-control.mjs');
-  console.log(JSON.stringify(await callDesktopControl('runtime-health',{}, {runtimeRoot:root,timeoutMs:5000})));
+  const command={'wait-probe':'runtime-health','wait-close':'installer-wait-cutover','wait-wake':'installer-wait-wake'}[action];
+  const params=action==='wait-probe'?{}:{operationId:id,...(action==='wait-close'?
+    {process:value.process,oldProcesses:value.oldProcesses}:{})};
+  const runtimeRoot=value.launchRoot ?? root;
+  if(path.relative(root,await fs.realpath(runtimeRoot))!=='') throw Error('Installer IPC runtime address changed');
+  try {
+    console.log(JSON.stringify(await callDesktopControl(command,params,{runtimeRoot,timeoutMs:5000})));
+  } catch (error) {
+    if (action==='wait-wake' || error.message!=='Desktop control request timed out') throw error;
+    console.log(JSON.stringify({observation:'timeout'}));
+  }
   process.exit(0);
 } else if(action==='codex-preflight-blocked') {
   const {isCodexPreflightRejectionMessage}=await load('src/infrastructure/process/codex-executable.mjs');
-  if(!op || op.status!=='running' || !['installer-waiting','installer-stopping'].includes(op.phase)
+  if(!op || op.status!=='running' || !['installer-waiting','installer-preparing','installer-stopping'].includes(op.phase)
      || !op.metadata?.autonomousInstaller || value.status!=='blocked'
      || !['pin-unavailable','no-eligible-trusted-codex','automatic-update-disabled'].includes(value.reason)
      || !isCodexPreflightRejectionMessage(value.rejection)) throw Error('Invalid Codex pre-stop refusal');
@@ -1872,13 +2048,27 @@ if(action==='wait-probe') {
     {expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Codex pre-stop checkpoint changed'); op=changed.operation;
 } else if(action==='wait-failed') {
-  if(!op || op.phase!=='installer-waiting' || op.metadata?.autonomousInstaller?.mode!=='wait')
-    throw Error('Not a pre-stop waiting original');
-  const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
-    metadata:{autonomousWaitError:value}},{expectedRevision:op.revision}));
-  if(!changed.applied) throw Error('Waiting refusal checkpoint changed'); op=changed.operation;
+  op=await mutate(()=>{
+    let current=store.get(id);
+    for(;;) {
+      const binding=current?.metadata?.autonomousInstaller;
+      if(current?.status==='failed' && current.phase==='installer-wait-refused') return current;
+      if(current?.status!=='running' || binding?.mode!=='wait'
+        || (current.phase!=='installer-waiting'
+          && !(current.phase==='installer-stopping' && binding.waitAdmissionProtocol===2)
+          && !(current.phase==='installer-retiring' && binding.waitAdmissionProtocol===2
+            && binding.nativeStopFence===1 && binding.workerPid===process.ppid)))
+        throw Error('Not a pre-stop waiting original');
+      const changed=store.transition(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
+        metadata:{autonomousWaitError:value}},{expectedRevision:current.revision});
+      if(changed.applied) return changed.operation;
+      if(changed.reason!=='stale-revision') throw Error('Waiting refusal checkpoint changed');
+      current=changed.operation;
+    }
+  });
 } else if(action==='wait-complete') {
-  if(!op || op.phase!=='installer-waiting' || op.metadata?.autonomousInstaller?.mode!=='wait')
+  if(!op || op.phase!=='installer-waiting' || op.metadata?.autonomousInstaller?.mode!=='wait'
+     || op.metadata.autonomousInstaller.waitAdmissionProtocol===2)
     throw Error('Not a waiting original');
   if(process.platform==='win32' && (await fs.realpath(op.metadata.autonomousInstaller.runtimeRoot)).toLowerCase()!==root.toLowerCase())
     throw Error('Waiting admission root changed before stopping');
@@ -1892,7 +2082,32 @@ if(action==='wait-probe') {
     throw Error('Waiting admission root is outside the selected runtime');
   if(!op) op=await mutate(()=>store.create({operationId:id,kind:'restart',streamId:'agent-hub-installer',
     threadId:value.mode && process.platform==='win32'?(value.physicalRuntimeRoot ? value.runtimeRoot : root).toLowerCase():root,
-    status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-stopping',metadata:{autonomousInstaller:value}}));
+    status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}}));
+} else if(action==='force-begin-refused') {
+  const {isDeepStrictEqual}=await import('node:util');
+  if(!isDeepStrictEqual(op,value.expectedOriginal) || op?.status!=='running'
+    || !['installer-preparing','installer-stopping'].includes(op.phase)
+    || op.metadata?.autonomousInstaller?.mode!=='force'
+    || op.metadata.autonomousInstaller.workerPid!==process.ppid)
+    throw Error('Force refusal does not own the original before native stop');
+  const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'force-refused',
+    phase:'installer-force-refused-before-stop',metadata:{autonomousError:value.error}},
+    {expectedRevision:op.revision}));
+  if(!changed.applied) throw Error('Force refusal checkpoint changed');
+  op=changed.operation;
+} else if(['force-begin','native-stop-begin','apply-begin'].includes(action)) {
+  const [before,after]={
+    'force-begin':['installer-preparing','installer-stopping'],
+    'native-stop-begin':['installer-stopping','installer-retiring'],
+    'apply-begin':['installer-backed-up','installer-applying'],
+  }[action];
+  const binding=op?.metadata?.autonomousInstaller;
+  if(op?.status!=='running' || op.phase!==before || !binding
+    || (action==='native-stop-begin' && (binding.nativeStopFence!==1 || binding.workerPid!==process.ppid)))
+    throw Error('Installer effect checkpoint does not own this phase');
+  const changed=await mutate(()=>store.transition(id,{phase:after},{expectedRevision:op.revision}));
+  if(!changed.applied) throw Error('Installer effect checkpoint changed');
+  op=changed.operation;
 } else if(action==='resume-prestop' || action==='resume-partialstop') {
   const {isDeepStrictEqual}=await import('node:util');
   if(!isDeepStrictEqual(op,value.expectedOriginal)) throw Error('Original changed before resume CAS');
@@ -1906,16 +2121,25 @@ if(action==='wait-probe') {
   if(!changed.applied) throw Error('Pre-stop continuation CAS refused'); op=changed.operation;
 } else if(action==='backup') {
   const {backupStoppedRuntime}=await load('src/infrastructure/persistence/runtime-maintenance-backup.mjs');
-  const proof=await backupStoppedRuntime({runtimeRoot:root,destination:value.destination,
-    onCreated:async scope=>{
-      const {installerBackupIntent}=await load('src/infrastructure/persistence/autonomous-installer-storage.mjs');
-      const attempt=await installerBackupIntent(scope);
-      const saved=await mutate(()=>store.transition(id,{metadata:{autonomousBackupAttempt:attempt}},{expectedRevision:op.revision}));
-      if(!saved.applied) throw Error('Backup creation checkpoint refused'); op=saved.operation;
-    },
-    assertStopped:async()=>execFileSync(value.python,[value.installer,'--assert-stopped',root],{windowsHide:true,stdio:'pipe'})});
-  const {sealRuntimeUpdateBackup}=await load('src/infrastructure/persistence/runtime-update-backup-retention.mjs');
-  const sealed=await sealRuntimeUpdateBackup(proof);
+  const projection='src/interfaces/web/maintenance-startup-probe.mjs';
+  const descriptor=JSON.parse(await fs.readFile(path.join(pkg,'package-manifest.json'),'utf8'));
+  // Older verified packages still own the same stopped backup without a viewer.
+  const withBackupProgressProbe=descriptor.files.some(file=>file.path==='runtime/'+projection)
+    ? (await load(projection)).withBackupProgressProbe : (_options,copy)=>copy();
+  const sealed=await withBackupProgressProbe({runtimeRoot:root,operationId:id,createdAt:op.createdAt,
+    onTiming:timing=>appendFileSync(path.join(path.dirname(process.argv[1]),'stop-timing.jsonl'),
+      JSON.stringify({operationId:id,...timing})+'\n')},async onProgress=>{
+    const proof=await backupStoppedRuntime({runtimeRoot:root,destination:value.destination,onProgress,
+      onCreated:async scope=>{
+        const {installerBackupIntent}=await load('src/infrastructure/persistence/autonomous-installer-storage.mjs');
+        const attempt=await installerBackupIntent(scope);
+        const saved=await mutate(()=>store.transition(id,{metadata:{autonomousBackupAttempt:attempt}},{expectedRevision:op.revision}));
+        if(!saved.applied) throw Error('Backup creation checkpoint refused'); op=saved.operation;
+      },
+      assertStopped:async()=>execFileSync(value.python,[value.installer,'--assert-stopped',root],{windowsHide:true,stdio:'pipe'})});
+    const {sealRuntimeUpdateBackup}=await load('src/infrastructure/persistence/runtime-update-backup-retention.mjs');
+    return sealRuntimeUpdateBackup(proof);
+  });
   const changed=await mutate(()=>store.transition(id,{phase:'installer-backed-up',metadata:{autonomousBackup:sealed}},{expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Original backup checkpoint refused'); op=changed.operation;
 } else if(action==='restore') {
@@ -1944,7 +2168,9 @@ if(action==='wait-probe') {
   process.exit(0);
 } else if(action==='previous-ready') {
   const {callDesktopControl}=await load('src/infrastructure/process/desktop-control.mjs');
-  const health=await callDesktopControl('runtime-health',{}, {runtimeRoot:root,timeoutMs:5000});
+  const runtimeRoot=value.launchRoot ?? root;
+  if(path.relative(root,await fs.realpath(runtimeRoot))!=='') throw Error('Previous runtime address changed');
+  const health=await callDesktopControl('runtime-health',{}, {runtimeRoot,timeoutMs:5000});
   if(!health.live || !health.ready || health.process.pid!==value.oldProcesses[1].pid
     || health.process.releaseId!==value.previous.releaseId) throw Error('Previous Ready identity changed');
   await assertReadyEndpoint(health,value.previous.releaseId,value.oldProcesses[0].pid,value.oldProcesses[0].created);
@@ -1957,9 +2183,11 @@ if(action==='wait-probe') {
   const {waitForRuntimeReplacement}=await load('src/runtime/publication-readiness.mjs');
   const {processIsAlive}=await load('src/infrastructure/process/process-liveness.mjs');
   const {callDesktopControl}=await load('src/infrastructure/process/desktop-control.mjs');
+  const runtimeRoot=value.launchRoot ?? root;
+  if(path.relative(root,await fs.realpath(runtimeRoot))!=='') throw Error('Replacement runtime address changed');
   let startupFailed=false, signatureRejection=null;
   try {
-    await waitForRuntimeReplacement({runtimeRoot:root,expectedReleaseId:value.releaseId,timeoutMs:Number.POSITIVE_INFINITY,
+    await waitForRuntimeReplacement({runtimeRoot,expectedReleaseId:value.releaseId,timeoutMs:Number.POSITIVE_INFINITY,
       probe:async(...args)=>{
         const health=await callDesktopControl(...args);
         const diagnostic=health.diagnostics?.codexExecutableUpdate?.recordedSignatureRejection;
@@ -1979,7 +2207,7 @@ if(action==='wait-probe') {
     }
     throw error;
   }
-  const health=await callDesktopControl('runtime-health',{}, {runtimeRoot:root,timeoutMs:10000});
+  const health=await callDesktopControl('runtime-health',{}, {runtimeRoot,timeoutMs:10000});
   await assertReadyEndpoint(health,value.releaseId,value.hostPid,value.hostCreated);
   const lock=JSON.parse(await fs.readFile(path.join(root,'data/bot.lock'),'utf8'));
   const recovered=action==='recovered';
@@ -2001,17 +2229,47 @@ if(action==='wait-probe') {
   if(!changed.applied) throw Error('Original Ready checkpoint refused'); op=changed.operation;
   await storageWake();
 } else if(action==='unknown') {
-  if(op && !['succeeded','failed'].includes(op.status)) op=(await mutate(()=>store.transition(id,{status:'reconciling',outcome:'unknown',
-    phase:'installer-recovery-required',metadata:{autonomousError:value}},{expectedRevision:op.revision}))).operation;
+  if(op && !['succeeded','failed'].includes(op.status)) {
+    const {previousNodePid, ...diagnostic}=value;
+    const previousReleaseId=op.metadata?.autonomousInstaller?.previous?.releaseId;
+    const preApply=Number.isSafeInteger(previousNodePid) && previousNodePid>0 && previousReleaseId
+      && ['installer-stopping','installer-retiring','installer-backed-up'].includes(op.phase);
+    const changed=await mutate(()=>store.transition(id,{status:'reconciling',outcome:'unknown',
+      phase:'installer-recovery-required',metadata:{autonomousError:diagnostic,
+        ...(preApply?{autonomousPreApplyFailure:{schema:1,previousNodePid,previousReleaseId}}:{})}},
+      {expectedRevision:op.revision}));
+    if(!changed.applied) throw Error('Installer recovery checkpoint changed');
+    op=changed.operation;
+  }
 } else if(action!=='read') throw Error('Unknown installer owner action');
 console.log(JSON.stringify(op));
 '''
+
+
+def windows_logon_account():
+    # WMI can start a worker with a deliberately reduced environment. Resolve
+    # the SAM account from the effective Windows token, including its domain.
+    import ctypes as c
+    from ctypes import wintypes as w
+    read_name = c.WinDLL("secur32", use_last_error=True).GetUserNameExW
+    read_name.argtypes = [c.c_int, w.LPWSTR, c.POINTER(w.ULONG)]
+    read_name.restype = c.c_ubyte
+    name = c.create_unicode_buffer(32768)
+    size = w.ULONG(len(name))
+    if not read_name(2, name, c.byref(size)):
+        raise c.WinError(c.get_last_error())
+    domain, separator, user = name.value.partition("\\")
+    if not separator or not domain or not user:
+        raise RuntimeError("Cannot resolve the installer Windows logon account")
+    return domain, user
 
 
 def clean_installer_environment():
     allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC", "OS", "TEMP", "TMP",
                "USERPROFILE", "LOCALAPPDATA", "APPDATA", "USERNAME", "USERDOMAIN", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"}
     result = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    if os.name == "nt":
+        result["USERDOMAIN"], result["USERNAME"] = windows_logon_account()
     result.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     return result
 
@@ -2038,13 +2296,15 @@ def autonomous_worker(request_file):
     retirement_scope = {}
     replacement_host = None
     codex_preflight = None
-    environment = clean_installer_environment()
     log = (cache/"worker.log").open("a", encoding="utf-8")
     def stage(name):
         print(time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())+" "+name,file=log,flush=True)
     def stop_trace(value):
-        with (cache/"stop-timing.jsonl").open("a",encoding="utf-8") as out:
-            out.write(json.dumps(dict(operationId=request["operationId"],**value))+"\n")
+        try:
+            with (cache/"stop-timing.jsonl").open("a",encoding="utf-8") as out:
+                out.write(json.dumps(dict(operationId=request["operationId"],**value))+"\n")
+        except OSError:
+            pass  # The operation and flushed stop-target capture own recovery.
     def stop_capture(value):
         with (cache/"stop-targets.jsonl").open("a",encoding="utf-8") as out:
             out.write(json.dumps(dict(operationId=request["operationId"],processes=value))+"\n")
@@ -2052,7 +2312,12 @@ def autonomous_worker(request_file):
     node = shutil.which("node"); package = cache/"verified"
     def owner(action, value=None):
         data = cache/("input-"+action+".json")
-        if value is not None: _write_record(data,value)
+        if value is not None:
+            if action in ("wait-probe", "wait-close", "wait-wake") and data.exists():
+                if _read_record(data) != value:
+                    raise RuntimeError("Retained installer IPC input changed")
+            else:
+                _write_record(data,value)
         before = time.monotonic()
         result = subprocess.run([node,str(cache/"installer-owner.mjs"),str(package),str(root),request["operationId"],action,
                                  *([str(data)] if value is not None else [])],
@@ -2062,8 +2327,16 @@ def autonomous_worker(request_file):
             (cache/("owner-"+action+".stderr")).write_text(result.stderr,encoding="utf-8")
             raise RuntimeError("Installer owner "+action+" exited "+str(result.returncode))
         return json.loads(result.stdout)
+
+    def wake_admission(runtime_root):
+        try:
+            owner("wait-wake", dict(launchRoot=str(runtime_root)))
+        except (OSError,RuntimeError,ValueError) as error:
+            stage("wait-wake-error "+str(error))
+
     try:
         lock.enter_context(installer_runtime_mutex(root))
+        environment = clean_installer_environment()
         worker_proof = verified_worker_scope(root, cache, worker_handle)
         job_scope = worker_proof.get("retirementScope")
         _write_record(cache/"worker-started.json",worker_proof)
@@ -2084,22 +2357,40 @@ def autonomous_worker(request_file):
                                          for key in ("releaseId", "manifestSha256")):
             raise RuntimeError("Selected runtime changed before installation admission")
         _write_record(cache/"previous.json",previous)
+        old = read_update_original(root,request["operationId"])
+        if old is not None and not request.get("resumePartial") and not request.get("resume"):
+            stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
+        stage("checking-package-before-stop")
+        verified_package = owner("package-preflight",previous)
+        package_input = cache/"input-package-install.json"
+        _write_record(package_input,dict(previous=previous,package=verified_package))
         mode = request["mode"]
         if mode not in INSTALL_MODES: raise ValueError("Missing explicit installation mode")
         wait_process = None
+        atomic_wait_admission = False
         admission_root = root
         previous_launch_root = None
         previous_processes = None
         previous_observed_stopped = False
         if mode == "wait":
-            # Old APIs cannot promise a fenced drain. Never silently fall back
-            # to force; keep the old Hub running and offer the explicit mode.
-            support = owner("wait-probe")
+            # A wait timeout is an observation failure. Keep the exact Ready
+            # process and launch address as authority before trying IPC again.
+            previous_processes, (previous_launch_root, admission_root) = ready_process_proof(root,previous,with_roots=True)
+            while True:
+                support = owner("wait-probe",dict(launchRoot=str(admission_root)))
+                if support.get("observation") != "timeout":
+                    break
+                if ready_process_proof(root,previous,with_roots=True) != (previous_processes,(previous_launch_root,admission_root)):
+                    raise RuntimeError("Waiting Hub changed during IPC timeout")
+                recheck_job_scope()
+                stop_trace(dict(stage="wait-ipc-retry",action="initial-probe"))
+                time.sleep(1)
             if (not support.get("live") or not support.get("ready")
-                    or support.get("installerCutover",{}).get("protocol") != 1):
+                    or support.get("installerCutover",{}).get("protocol") != 1
+                    or support["installerCutover"].get("waitAdmissionProtocol") != 2):
                 raise RuntimeError("This Hub cannot confirm wait-current mode; choose --mode force explicitly")
             wait_process = support.get("process")
-            previous_processes, (previous_launch_root, admission_root) = ready_process_proof(root,previous,with_roots=True)
+            atomic_wait_admission = True
             if not wait_process or wait_process.get("pid") != previous_processes[1]["pid"]:
                 raise RuntimeError("Waiting endpoint is not the selected native Hub")
         else:
@@ -2112,14 +2403,15 @@ def autonomous_worker(request_file):
                 except (OSError,RuntimeError,ValueError,KeyError): pass
                 else: previous_observed_stopped = True
         binding = dict(runtimeRoot=str(root),archiveSha256=file_hash(archive),releaseId=descriptor["releaseId"],previous=previous,
-                       mode=mode,
+                       mode=mode,nativeStopFence=1,
                        installerSha256=request["installerSha256"],workerPid=os.getpid(),
                        packageManifestSha256=file_hash(package/"package-manifest.json"),
                        storageScope=dict(cache=_directory_identity(cache),worker=worker_proof,
                                          requestSha256=file_hash(request_file)))
         if admission_root != root:
             binding.update(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root))
-        old = read_update_original(root,request["operationId"])
+        if atomic_wait_admission:
+            binding["waitAdmissionProtocol"] = 2
         if request.get("resumePartial"):
             if old != request["resumePartial"]["original"]: raise RuntimeError("Original changed before partial-stop continuation")
             proof = verify_partial_stop_resume(root,Path(request["resumePartial"]["cache"]),old)
@@ -2132,8 +2424,6 @@ def autonomous_worker(request_file):
             if previous != proof["previous"] or binding["archiveSha256"] != old["metadata"]["autonomousInstaller"]["archiveSha256"]:
                 raise RuntimeError("Continuation package or previous release changed")
             owner("resume-prestop",proof)
-        elif old is not None:
-            stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
         else:
             if mode != "wait":
                 recheck_job_scope()
@@ -2149,19 +2439,64 @@ def autonomous_worker(request_file):
             return
         if mode == "wait":
             waiting = True; stage("waiting-current-turns")
-            settled = wait_for_current_turns(lambda: owner("wait-probe"),request["operationId"],wait_process,
-                record=lambda state: stop_trace(dict(stage="waiting-current-turns",state=state)))
-            proof, current_roots = ready_process_proof(root,previous,with_roots=True)
-            if proof != previous_processes or current_roots != (previous_launch_root, admission_root):
-                raise RuntimeError("Waiting Hub changed before stop")
-            recheck_job_scope()
-            owner("wait-complete",dict(process=wait_process,state=settled,oldProcesses=proof))
+            def verify_waiting_process():
+                proof, current_roots = ready_process_proof(root,previous,with_roots=True)
+                if proof != previous_processes or current_roots != (previous_launch_root, admission_root):
+                    raise RuntimeError("Waiting Hub changed before stop")
+                recheck_job_scope()
+                return proof
+
+            def observe_wait_ipc(action, value):
+                health = owner(action,value)
+                if health.get("observation") == "timeout":
+                    verify_waiting_process()
+                    stop_trace(dict(stage="wait-ipc-retry",action=action))
+                    return None
+                return health
+
+            def claim_waiting_runtime():
+                proof = verify_waiting_process()
+                return observe_wait_ipc("wait-close",dict(process=wait_process,oldProcesses=proof,
+                    launchRoot=str(admission_root)))
+
+            wait_for_current_turns(
+                lambda: observe_wait_ipc("wait-probe",dict(launchRoot=str(admission_root))),
+                request["operationId"],wait_process,
+                record=lambda state: stop_trace(dict(stage="waiting-current-turns",state=state)),
+                claim=claim_waiting_runtime)
+            verify_waiting_process()
             waiting = False
+        if mode == "force" and not request.get("resume") and not request.get("resumePartial"):
+            try:
+                owner("force-begin")
+            except (OSError, RuntimeError, ValueError) as error:
+                # There has been no native stop call. The same journal row may
+                # already say stopping if the owner exited after committing CAS.
+                try:
+                    original = read_update_original(root,request["operationId"])
+                    if (original and original.get("status") == "running"
+                            and original.get("phase") in ("installer-preparing","installer-stopping")
+                            and original.get("metadata",{}).get("autonomousInstaller") == binding):
+                        owner("force-begin-refused",dict(expectedOriginal=original,
+                            error=dict(code=type(error).__name__,diagnostic=str(error)[:1000])))
+                        wake_admission(previous_launch_root or root)
+                except (OSError, RuntimeError, ValueError) as checkpoint_error:
+                    stage("force-refusal-checkpoint-error "+str(checkpoint_error))
+                raise
         admitted = True; stage("stopping-selected-runtime")
+        launch_environment = dict(environment, AGENT_HUB_STARTUP_PRESENTATION_ID=request["operationId"])
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)
-        stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
-                                expected_host=expected_previous_host)
+        try:
+            historical = request.get("resume") or request.get("resumePartial")
+            stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
+                                    expected_host=expected_previous_host,
+                                    before_effect=None if historical else lambda: owner("native-stop-begin"))
+        except BaseException:
+            if atomic_wait_admission and retirement_scope.get("refusedBeforeNativeStop") is True:
+                waiting = True
+                admitted = False
+            raise
         if previous_observed_stopped and not stopped:
             previous_launch_root = root
         _write_record(cache/"retired.json",dict(processes=stopped))
@@ -2169,24 +2504,29 @@ def autonomous_worker(request_file):
         owner("backup",dict(destination=str(cache/"backup"),python=sys.executable,installer=str(Path(__file__).resolve())))
         stage("installing-verified-package")
         stop_selected(root,inspect_only=True)
+        owner("apply-begin")
         install_started = True
         with (cache/"install.stdout").open("w",encoding="utf-8") as out, (cache/"install.stderr").open("w",encoding="utf-8") as err:
-            subprocess.run([node,str(package/"install-prepared.mjs"),"install",str(root)],check=True,
+            subprocess.run([node,str(cache/"installer-owner.mjs"),str(package),str(root),
+                            request["operationId"],"package-install",str(package_input)],check=True,
                            stdout=out,stderr=err,env=environment,creationflags=0x08000000)
         stage("starting-new-host")
         _write_record(cache/"launch-intent.json",dict(releaseId=descriptor["releaseId"],installerPid=os.getpid()))
         with (cache/"host.stdout").open("w",encoding="utf-8") as out, (cache/"host.stderr").open("w",encoding="utf-8") as err:
-            host=subprocess.Popen([str(root/"AgentHub.RuntimeHost.exe")],cwd=str(root),env=environment,
+            host=subprocess.Popen([str(root/"AgentHub.RuntimeHost.exe")],cwd=str(root),env=launch_environment,
                                   stdin=subprocess.DEVNULL,stdout=out,stderr=err,creationflags=0x08000000)
         replacement_host = root_process_identity(host.pid, int(host._handle))
         ready=owner("ready",dict(releaseId=descriptor["releaseId"],hostPid=host.pid,hostCreated=replacement_host["created"],
                                 python=sys.executable,installer=str(Path(__file__).resolve()),codexPreflight=codex_preflight))
         _write_record(cache/"result.json",ready); stage("ready")
+        wake_admission(root)
     except BaseException as error:
         stage("error "+type(error).__name__+": "+str(error))
         if waiting:
             # A failed observation is not permission to kill/restore a live Hub.
             owner("wait-failed",dict(code=type(error).__name__,diagnostic=str(error)[:1000]))
+            if atomic_wait_admission:
+                wake_admission(admission_root)
         if admitted and previous and not isinstance(error, RetirementScopeChanged):
             # The synchronous installer child is already joined. Retire only
             # this selected installation, restore verified prior code through
@@ -2198,8 +2538,10 @@ def autonomous_worker(request_file):
                     except (OSError,RuntimeError,ValueError,KeyError): still_ready = None
                     if still_ready:
                         restored=owner("previous-ready",dict(previous=previous,oldProcesses=still_ready,
-                            python=sys.executable,installer=str(Path(__file__).resolve())))
-                        _write_record(cache/"result.json",restored); stage("previous-version-still-ready"); return
+                            launchRoot=str(previous_launch_root or root),python=sys.executable,installer=str(Path(__file__).resolve())))
+                        _write_record(cache/"result.json",restored); stage("previous-version-still-ready")
+                        wake_admission(previous_launch_root or root)
+                        return
                 retirement_unknown = False
                 try:
                     expected_host = (replacement_host or job_scope["host"]) if job_scope is not None else None
@@ -2228,18 +2570,25 @@ def autonomous_worker(request_file):
                 stop_selected(root,inspect_only=True)
                 _write_record(cache/"recovery-launch-intent.json",previous)
                 with (cache/"recovery.stdout").open("w",encoding="utf-8") as out, (cache/"recovery.stderr").open("w",encoding="utf-8") as err:
-                    recovered_host=subprocess.Popen([str(previous_launch_root/"AgentHub.RuntimeHost.exe")],cwd=str(previous_launch_root),env=environment,
+                    recovered_host=subprocess.Popen([str(previous_launch_root/"AgentHub.RuntimeHost.exe")],cwd=str(previous_launch_root),env=launch_environment,
                         stdin=subprocess.DEVNULL,stdout=out,stderr=err,creationflags=0x08000000)
                 restored=owner("recovered",dict(releaseId=previous["releaseId"],hostPid=recovered_host.pid,
                     hostCreated=process_identity(int(recovered_host._handle))["created"],python=sys.executable,
-                    installer=str(Path(__file__).resolve()),retirementUnknown=retirement_unknown,codexPreflight=codex_preflight))
+                    launchRoot=str(previous_launch_root),installer=str(Path(__file__).resolve()),
+                    retirementUnknown=retirement_unknown,codexPreflight=codex_preflight))
                 _write_record(cache/"result.json",restored)
                 stage("previous-version-ready")
+                wake_admission(previous_launch_root)
                 return
             except BaseException as recovery_error:
                 stage("recovery-error "+str(recovery_error))
         if admitted:
-            try: owner("unknown",dict(code=type(error).__name__,diagnostic=str(error)[:1000]))
+            try:
+                diagnostic = dict(code=type(error).__name__,diagnostic=str(error)[:1000])
+                if not install_started and previous_processes:
+                    diagnostic["previousNodePid"] = previous_processes[1]["pid"]
+                owner("unknown",diagnostic)
+                wake_admission(previous_launch_root or root)
             except BaseException as checkpoint_error: stage("checkpoint-error "+str(checkpoint_error))
         _write_record(cache/"failure.json",dict(code=type(error).__name__,diagnostic=str(error)[:1000],effectsAdmitted=admitted))
         raise
@@ -2289,8 +2638,6 @@ def autonomous_main():
     mode = choose_install_mode(args.mode)
     if (args.resume_prestop or args.resume_partialstop) and mode != "force":
         parser.error("Historical stop continuation requires explicit --mode force")
-    scratch=args.scratch_root.resolve(); scratch.mkdir(parents=True,exist_ok=True); _plain_chain(scratch)
-    if scratch.is_relative_to(root) or root.is_relative_to(scratch): raise ValueError("Installer scratch must be outside the selected runtime")
     if args.archive and (not args.sha256 or not re.fullmatch('[0-9a-f]{64}',args.sha256)): parser.error("--archive requires exact --sha256")
     selection=dict(runtimeRoot=str(root),runtimeIdentity=_directory_identity(root),release=args.release,
                    archive=str(args.archive.resolve(strict=True)) if args.archive else None,sha256=args.sha256,
@@ -2304,6 +2651,16 @@ def autonomous_main():
         parser.error("Continuation requires one mode, exact original and archive input")
     if (original is not None and not (args.resume_prestop or args.resume_partialstop)) or args.update_status:
         print(json.dumps(original_status(op,original))); return
+    try:
+        scratch = args.scratch_root.resolve()
+        if scratch.is_relative_to(root) or root.is_relative_to(scratch):
+            raise ValueError("Installer scratch must be outside the selected runtime")
+        scratch.mkdir(parents=True, exist_ok=True)
+        _plain_chain(scratch)
+    except (OSError, ValueError, RuntimeError) as error:
+        report_worker_dispatch_failure(selection, dict(
+            stage="prepare-scratch", windowsBuild=sys.getwindowsversion().build,
+            workerIdentityVerified=False, resumeAttempted=False, winerror=getattr(error, "winerror", None)), False)
     cache=scratch/('agenthub-autonomous-'+hashlib.sha256((str(root)+'\0'+op).encode()).hexdigest()[:32])
     if args.resume_prestop or args.resume_partialstop:
         completed_key = "autonomousPartialResume" if args.resume_partialstop else "autonomousResume"

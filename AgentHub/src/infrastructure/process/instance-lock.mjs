@@ -191,6 +191,7 @@ export class SingleInstanceGuard {
         endpoint: pipeName(this.#dataDir),
         releaseId: this.#releaseId,
         restartOperationId: this.#restartOperationId,
+        localStartOperationId: process.env.AGENT_HUB_LOCAL_START_OPERATION_ID ?? null,
         ready,
       })}\n`;
     await this.#handle.truncate(0);

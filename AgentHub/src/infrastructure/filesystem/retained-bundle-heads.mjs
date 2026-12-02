@@ -42,7 +42,7 @@ export function readBundleHeads(binding) {
   return heads;
 }
 
-export async function bundleHeadsAnchored(git, heads) {
+export async function bundleHeadsAnchored(git, heads, { commitRoots = null, additionalCommits = [] } = {}) {
   // Object presence alone is not retention across ordinary future Git GC.
   // Preserve original annotated tag objects, not only their peeled commits.
   const objects = String(await git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
@@ -50,12 +50,15 @@ export async function bundleHeadsAnchored(git, heads) {
   })).split(/\r?\n/u);
   if (objects.length !== heads.length || objects.some((item, i) => !new RegExp(`^${heads[i].split(" ")[0]} (commit|tag)$`, "u").test(item))) return false;
   const commits = objects.filter(item => item.endsWith(" commit")).map(item => item.split(" ")[0]);
-  if (commits.length && await git(["rev-list", "--max-count=1", "--stdin", "--not", "--all"], {
-    input: commits.join("\n") + "\n",
+  const roots = commitRoots ?? ["--all"];
+  const commitsToCheck = [...new Set([...commits, ...additionalCommits])];
+  if (commitsToCheck.length && await git(["rev-list", "--max-count=1", "--stdin", "--not", ...roots], {
+    input: commitsToCheck.join("\n") + "\n",
   })) return false;
   const tags = heads.filter((item, i) => objects[i].endsWith(" tag"));
   if (tags.length) {
-    if (tags.some(item => !item.split(" ")[1].startsWith("refs/"))) return false;
+    const namespace = commitRoots ? "refs/tags/" : "refs/";
+    if (tags.some(item => !item.split(" ")[1].startsWith(namespace))) return false;
     let refs;
     try { refs = String(await git(["show-ref", "--verify", "--", ...tags.map(item => item.split(" ")[1])])).split(/\r?\n/u); }
     catch { return false; }

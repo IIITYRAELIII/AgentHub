@@ -134,19 +134,24 @@ export class StreamContextMaintenanceService {
     return this.maintainAfterTurn(run);
   }
 
-  cancelPreparing(target) {
+  cancelPreparing(target, { reservationId = null, wakeQueue = true } = {}) {
     const reservation = this.registry.entry(target);
     if (!reservation) return null;
+    if (reservationId && reservation.reservationId !== reservationId) {
+      return { accepted: false, state: "selection-changed" };
+    }
     if (!["automatic-post-turn", "automatic-post-turn-rotation"].includes(reservation.reason)
-      || reservation.phase !== "preparing"
+      || !(reservation.phase === "preparing"
+        || (reservation.reason === "automatic-post-turn-rotation" && reservation.phase === "measuring"))
       || this.maintenanceProvider(target)?.compactions?.isRunning?.(normalized(target.threadId))) {
       return { accepted: false, message: "Обслуживание контекста уже запущено; его остановка не подтверждена" };
     }
     const released = this.registry.end(reservation);
-    if (released) this.#wakeQueue(target);
-    return { accepted: released, message: released
+    if (released && wakeQueue) this.#wakeQueue(target);
+    if (!released) return { accepted: false, message: "Подготовка обслуживания контекста уже завершилась" };
+    return { accepted: true, message: wakeQueue
       ? "Подготовка обслуживания контекста отменена. Очередь продолжит работу."
-      : "Подготовка обслуживания контекста уже завершилась" };
+      : "Подготовка обслуживания контекста отменена." };
   }
 
   async maintainAfterTurn(run) {
@@ -160,9 +165,16 @@ export class StreamContextMaintenanceService {
     let queueTarget = run;
     let compactionId = null;
     try {
-      const idleOperationId = reservation.reason === "automatic-post-turn-rotation"
-        ? this.#completedTurnCompaction(run)?.id : null;
-      if (await this.#traceStep(idleOperationId, "context-rotation-idle-wait", () => this.provider.waitForTurnIdle?.(run, run.turnId, {
+      const rotating = reservation.reason === "automatic-post-turn-rotation";
+      if (!rotating) {
+        const beforePercent = contextUsagePercent(this.latestContextUsage(run.threadId, run.provider));
+        if (beforePercent === null || beforePercent <= Number(this.autoCompactThreshold())) {
+          return { compacted: false, beforePercent };
+        }
+      }
+      const idleOperationId = rotating ? this.#completedTurnCompaction(run)?.id : run.clientUserMessageId;
+      const idleStage = rotating ? "context-rotation-idle-wait" : "context-compaction-idle-wait";
+      if (await this.#traceStep(idleOperationId, idleStage, () => this.provider.waitForTurnIdle?.(run, run.turnId, {
         timeoutMs: 5_000,
       })) === false) {
         return { compacted: false, deferred: true, reason: "turn-still-active" };
@@ -173,7 +185,9 @@ export class StreamContextMaintenanceService {
       if (reservation.reason === "automatic-post-turn-rotation") {
         compactionId = this.#completedTurnCompaction(run)?.id ?? null;
         if (!compactionId) throw new Error("Завершённая свёртка текущего хода больше недоступна");
+        this.registry.update(reservation, { phase: "measuring" });
         await this.#estimatedContextAfterCompaction(run, compactionId);
+        if (!this.registry.entry(reservation)) return { compacted: true, cancelled: true };
         const compaction = this.#completedTurnCompaction(run);
         if (!compaction) throw new Error("Завершённая свёртка текущего хода больше недоступна");
         compactionId = compaction.id;
@@ -200,7 +214,9 @@ export class StreamContextMaintenanceService {
             afterPercent,
           };
         }
-        this.registry.update?.(reservation, { reason: "automatic-rotation", phase: "starting" });
+        if (!this.registry.update(reservation, { reason: "automatic-rotation", phase: "starting" })) {
+          return { compacted: true, cancelled: true };
+        }
         const rotated = await this.#traceStep(compaction.id, "context-rotation-execute", () => this.provider.rotateCompacted(run, {
           compactionId: compaction.id,
           settlement: compaction,
@@ -210,25 +226,23 @@ export class StreamContextMaintenanceService {
         compactionId = null;
         return { compacted: true, rotated: true, deferredRotation: true, afterPercent, ...rotated };
       }
-      const before = this.latestContextUsage(run.threadId, run.provider);
-      const beforePercent = contextUsagePercent(before);
+      const beforePercent = contextUsagePercent(this.latestContextUsage(run.threadId, run.provider));
       if (beforePercent === null || beforePercent <= Number(this.autoCompactThreshold())) {
         return { compacted: false, beforePercent };
       }
-      this.registry.update?.(reservation, { phase: "starting" });
-      const started = await this.provider.start(run, {
-        captureRawItem: true,
-        origin: "automatic",
-        beforePercent,
-      });
+      if (!this.registry.update(reservation, { phase: "starting" })) {
+        return { compacted: false, cancelled: true };
+      }
+      const started = await this.#traceStep(run.clientUserMessageId, "context-compaction-start-request", () => (
+        this.provider.start(run, { captureRawItem: true, origin: "automatic", beforePercent })
+      ));
       if (!started.accepted) return { compacted: false, reason: started.message };
       compactionId = started.compactionId;
       this.registry.update?.(reservation, { phase: "running" });
       this.provider.compactions.annotate?.(run.threadId, compactionId, { beforePercent });
-      const settled = await this.provider.compactions.waitForSettlement(
-        run.threadId,
-        started.compactionId,
-      );
+      const settled = await this.#traceStep(run.clientUserMessageId, "context-compaction-settlement-wait", () => (
+        this.provider.compactions.waitForSettlement(run.threadId, started.compactionId)
+      ));
       if (settled?.status !== "completed") {
         throw new Error(settled?.status === "timeout"
           ? "Автосвёртка контекста не завершилась вовремя"
@@ -249,7 +263,9 @@ export class StreamContextMaintenanceService {
         compactionId = null;
         return { compacted: true, rotated: false, beforePercent, afterPercent };
       }
-      this.registry.update?.(reservation, { reason: "automatic-rotation", phase: "starting" });
+      if (!this.registry.update(reservation, { reason: "automatic-rotation", phase: "starting" })) {
+        return { compacted: true, cancelled: true };
+      }
       this.#traceDecision(started.compactionId, run, afterPercent);
       const rotated = await this.#traceStep(started.compactionId, "context-rotation-execute", () => this.provider.rotateCompacted(run, {
         compactionId: started.compactionId,
@@ -268,7 +284,9 @@ export class StreamContextMaintenanceService {
       }
       return { compacted, rotated: false, error: error.message };
     } finally {
-      if (compactionId) this.provider.discardCompactionTransfer(run.threadId, compactionId);
+      if (compactionId && this.registry.entry(reservation)) {
+        this.provider.discardCompactionTransfer(run.threadId, compactionId);
+      }
       if (this.registry.end(reservation)) this.#wakeQueue(queueTarget);
     }
   }

@@ -7,10 +7,10 @@ export function createStatePersistenceComposition({
   pinnedTaskTitlesFile,
   taskMetadata,
 }) {
-  function saveState() {
+  function saveState(options) {
     rememberProviderSettings();
     selectionStore.rememberCurrentThread();
-    return runtimeStateCoordinator.save();
+    return runtimeStateCoordinator.save(options);
   }
 
   function savePinnedTaskTitles() {

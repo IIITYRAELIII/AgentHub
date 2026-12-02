@@ -2,6 +2,7 @@ import { commandClientContext, commandTaskTarget } from "../../application/appli
 import { createDesktopControlRouter } from "./desktop-control-router.mjs";
 
 const MUTATION_ACTIONS = Object.freeze([
+  "mutate-workspace-folder",
   "select-task", "send-message", "new-task", "rotate-stream", "create-stream",
   "update-setting", "rename-task", "archive-task", "cancel-run",
   "refresh-model-catalog",
@@ -16,12 +17,14 @@ const MUTATION_ACTIONS = Object.freeze([
   "usage-sync", "usage-sync-status", "usage-sync-now", "usage-sync-invite", "usage-sync-enroll",
   "usage-sync-device-label",
   "message-pin-set", "message-pins-clear",
+  "reconcile-terminal-commands",
 ]);
 
 const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
   "refresh-model-catalog",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
+  "reconcile-terminal-commands",
 ]);
 
 /**
@@ -36,10 +39,6 @@ const LOCAL_ONLY_ACTIONS = Object.freeze([
   "attachment-upload",
   "update-server-configuration",
   "start-provider-login",
-  "connect-github-account",
-  "disconnect-github-account",
-  "poll-github-account-login",
-  "cancel-github-account-login",
   "submit-provider-login-code",
   "refresh-model-catalog",
   "cancel-provider-login",
@@ -90,6 +89,32 @@ export function createDesktopApplicationRouter({
       snapshot: handlers.snapshot,
       "refresh-model-catalog": handlers.refreshModelCatalog,
       "runtime-health": handlers.runtimeHealth,
+      "manual-lock-inventory": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Lock inventory requires authenticated Desktop IPC");
+        return handlers.manualLockInventory(params);
+      },
+      "manual-cancel-prepared-start": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Start cancellation requires authenticated Desktop IPC");
+        return handlers.cancelDesktopPreparedStart(params);
+      },
+      "manual-cancel-dependency-wait": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Dependency cancellation requires authenticated Desktop IPC");
+        return handlers.cancelDesktopDependencyWait(params);
+      },
+      "reconcile-terminal-commands": (_params, context) => {
+        if (context?.source !== "desktop-control") {
+          throw new Error("Terminal command recovery requires authenticated Desktop IPC");
+        }
+        return handlers.reconcileTerminalCommands();
+      },
+      "installer-wait-cutover": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Installer wait requires authenticated Desktop IPC");
+        return handlers.claimInstallerWaitCutover(params);
+      },
+      "installer-wait-wake": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Installer wait requires authenticated Desktop IPC");
+        return handlers.wakeRefusedInstallerWait(params);
+      },
       "retry-startup": (params) => {
         if (!handlers.retryStartup) throw new Error("Повтор запуска недоступен в этой версии");
         return handlers.retryStartup(params);
@@ -131,8 +156,7 @@ export function createDesktopApplicationRouter({
         if (!handlers.startProviderLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
         return handlers.startProviderLogin(params);
       },
-      // Secret input deliberately bypasses command receipts/fingerprints. Like
-      // provider login codes it is accepted only on the protected local route.
+      // GitHub browser OAuth uses authenticated Hub control and no durable receipts.
       "connect-github-account": (params) => {
         if (!handlers.connectGitHub) throw new Error("Подключение GitHub недоступно");
         return handlers.connectGitHub(params);
@@ -175,6 +199,10 @@ export function createDesktopApplicationRouter({
       "rename-workspace": (params, context) => dispatch("workspace.rename", params, context),
       "update-workspace-settings": (params, context) => dispatch("workspace.settings.update", params, context),
       "move-workspace-to-folder": (params, context) => dispatch("workspace.folder.move", params, context),
+      "workspace-folder-catalog": (params, context) => dispatch("workspace.folder.catalog", params, context),
+      "workspace-folder-preview": (params, context) => dispatch("workspace.folder.preview", params, context),
+      "workspace-folder-result": (params, context) => dispatch("workspace.folder.result", params, context),
+      "mutate-workspace-folder": (params, context) => dispatch("workspace.folder.command", params, context),
       "rename-workspace-folder": (params, context) => dispatch("workspace.folder.rename", params, context),
       "update-workspace-rules": (params, context) => dispatch("workspace.developer-rules.update", params, context),
       "create-workspace": (params, context) => dispatch("workspace.create", params, context),

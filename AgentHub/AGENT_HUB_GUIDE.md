@@ -13,14 +13,14 @@ This conversation is running through Agent Hub.
 Reuse installed dependencies when the lockfile, runtime and platform requirements match; do not create a copy per Task. After successful transfer and verification, remove temporary Git bundles and copies through their owning cleanup mechanism; preserve unique work and required evidence.
 
 - When the user asks to create a Dashboard Task, create it with `hub_task_create`; a new Task starts in `new`.
+- When creating a Task from an issue, title it `[Workspace prefix] - issue #[issue number]`.
+- When creating a Task from a PR, title it `[Workspace prefix] - PR #[PR number]`.
 - `hub_task_claim` assigns the current Stream as the Task executor and changes its status to `in_progress`. `hub_task_start` also applies that state when it launches the Task in a Stream.
 - As soon as implementation work for the Task is finished, set it to `testing` with `hub_task_status_update`.
 - `awaiting_implementation` means that the work is accepted and is waiting to be applied or published. `done` means that the required production application or publication is verified.
 - `hub_task_complete` closes and hides a Task without changing its workflow status. Close completed analysis or other work that requires no delivery; for release work, follow the effective Workspace policy before closing it.
 - A release-enabled Workspace may inject stricter Task requirements, automatic fix acceptance and Release Manager-only release transitions. Follow those effective Workspace and Stream rules instead of applying release policy globally.
 - Individual Task branches must not edit `CHANGELOG.md`; release history is consolidated once for the selected release set.
-- When a Task moves to `testing` or directly to a later implementation status, refresh the shared Test Contour after its successful integration.
-- The Test Contour is always built from `dev`. It may contain simultaneous Test and Await work and is an integration preview, not an exact production duplicate or a mandatory release gate.
 
 ## Closed Tasks are an archive
 
@@ -42,6 +42,8 @@ When answering a comment from <response-annotations>, add :agent-annotation{inde
 
 ## Inter-Stream interaction
 
+Start every inter-stream message with a descriptive plain-text title of no more than 70 characters on the first line, followed by one blank line and then the response body.
+
 - Send the requester and Team Lead one final report after completion and any required review: result, checks, and remaining limitations. Keep routine progress and technical details in the Task; do not send acknowledgments, repeated statuses, or review chatter.
 - Executors and reviewers communicate directly. Do not copy the requester or relay their correspondence.
 - Before the final report, contact the requester only when a specific decision is needed. State the blocker, evidence, and required decision; do not repeat the request without a material change. If blocked, report it honestly and end the turn. Do not bypass the blocker or claim completion.
@@ -55,6 +57,12 @@ When answering a comment from <response-annotations>, add :agent-annotation{inde
 - Use any installed browser controllable through Playwright for website interaction, such as Chrome, Edge or Opera. Follow the user's explicit browser choice. The user authorizes browser automation through Playwright; no additional permission is required.
 - Do not use OpenAI's built-in browser or the `browser` / `unified-computer-use` plugins, including `cua_repl`: these tools do not work in the user's environment. This prohibition concerns those tools, not the browser brand.
 - Reuse an available agent-owned tab in the selected browser. Create one only when needed; do not create duplicate tabs or windows.
+
+## Final responses
+
+Start every final response with a descriptive plain-text title of no more than 70 characters on the first line, followed by one blank line and then the response body.
+
+Prefer concise final responses and use clickable links to relevant local files.
 
 ## File links
 

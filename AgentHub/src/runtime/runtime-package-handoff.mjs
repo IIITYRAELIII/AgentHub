@@ -8,10 +8,11 @@ import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { access } from "node:fs/promises";
 import { RUNTIME_RESTART_SCOPE } from "../domain/maintenance-operation.mjs";
+import { withBackupProgressProbe } from "../interfaces/web/maintenance-startup-probe.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
 import { assertRuntimeExternalDirectory, backupStoppedRuntime, preflightRuntimeBackupDestination, preflightRuntimeBackupScope } from "../infrastructure/persistence/runtime-maintenance-backup.mjs";
 import { sealRuntimeUpdateBackup } from "../infrastructure/persistence/runtime-update-backup-retention.mjs";
-import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
+import { verifyExistingRuntimePackage, verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
 import { assertPackageFiles, capturePackageRuntime, packageBindingDigest, packageDigest,
   packageFile, packageDirectory, verifyPublicPackageTarget } from "../infrastructure/filesystem/runtime-package-target.mjs";
@@ -19,13 +20,79 @@ import { waitForReplacementLock, directWindowsLauncherInvocation } from "./runti
 import { waitForRuntimeReplacement } from "./publication-readiness.mjs";
 import { runtimeManifestMatchesPackage, packageHandoffBinding, packageRestartInput, packageResumeInput } from "../domain/runtime-package-identity.mjs";
 import { assertOldPackageCurrent } from "../infrastructure/filesystem/runtime-package-current.mjs";
-import { assertAgentHubUpgrade } from "../domain/agent-hub-version.mjs";
+import { manifestVersionIdentity } from "../domain/agent-hub-version.mjs";
 import { callDesktopControl } from "../infrastructure/process/desktop-control.mjs";
 import { runtimeStatus } from "./runtime-manager.mjs";
 
 const execute = promisify(execFile);
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const terminal = (operation) => ["succeeded", "failed"].includes(operation?.status);
+
+// Reuse the SHA-pinned recipient's verified ZIP reader. The current Node
+// owner alone installs, and Python joins it before removing its extraction.
+const extractAndInstallPackage = String.raw`
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+
+installer, installer_sha, archive, archive_sha, scratch, *installation = sys.argv[1:]
+installer_path = Path(installer)
+code = installer_path.read_bytes()
+if hashlib.sha256(code).hexdigest() != installer_sha:
+    raise ValueError("Admitted package reader changed")
+reader = types.ModuleType("agent_hub_verified_archive_reader")
+reader.__file__ = installer
+sys.modules[reader.__name__] = reader
+exec(compile(code, installer, "exec"), reader.__dict__)
+with tempfile.TemporaryDirectory(prefix="verified-package-", dir=scratch) as temporary:
+    package = Path(temporary)/"verified"
+    descriptor = reader.extract_verified(Path(archive), archive_sha, package)
+    if not installation:
+        manifest = (package/"runtime/runtime-manifest.json").read_bytes()
+        print(json.dumps({"schema": 1, "kind": "verified-package-input", "releaseId": descriptor["releaseId"],
+                          "packageManifestSha256": hashlib.sha256((package/"package-manifest.json").read_bytes()).hexdigest(),
+                          "runtimeManifestSha256": hashlib.sha256(manifest).hexdigest(),
+                          "runtimeManifestBase64": base64.b64encode(manifest).decode("ascii")}))
+    else:
+        node, source, binding = installation
+        environment = {key: value for key, value in os.environ.items()
+                       if key.upper() not in ("NODE_OPTIONS", "NODE_PATH")}
+        installed = subprocess.run([node, "--input-type=module", "--eval", source, str(package), binding],
+                                   env=environment, check=False)
+        sys.exit(installed.returncode)
+`;
+
+function readVerifiedPackageArgs({ archive, installer }, scratchRoot) {
+  return ["-I", "-B", "-c", extractAndInstallPackage, installer.file, installer.sha256,
+    archive.file, archive.sha256, scratchRoot];
+}
+
+async function installStoppedPackage(binding) {
+  const installSource = `
+    import { installReadyPackage } from ${JSON.stringify(new URL("./ready-package-installation.mjs", import.meta.url).href)};
+    import { assertOldPackageCurrent } from ${JSON.stringify(new URL("../infrastructure/filesystem/runtime-package-current.mjs", import.meta.url).href)};
+    const [packageRoot, serialized] = process.argv.slice(1);
+    const binding = JSON.parse(serialized);
+    await installReadyPackage({ packageRoot, runtimeRoot: binding.runtimeRoot, command: "install" }, {
+      expectedPackage: binding.target,
+      assertCurrent: () => assertOldPackageCurrent(binding),
+    });
+  `;
+  try {
+    await execute("python", [...readVerifiedPackageArgs(binding.target, binding.scratchRoot),
+      process.execPath, installSource, JSON.stringify(binding)],
+    { cwd: binding.scratchRoot, windowsHide: true, maxBuffer: 1024 * 1024 });
+  } catch (error) {
+    if (typeof error.stderr === "string" && error.stderr.trim()) error.message = error.stderr.trim();
+    throw error;
+  }
+}
 
 function assertRetainedPackageRequest(input, evidence, root, existing) {
   if (!existing) throw new Error("Original package is missing");
@@ -76,9 +143,7 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
   const scratch = await packageDirectory(scratchRoot);
   await preflightRuntimeBackupDestination({ runtimeRoot: current.runtimeRoot,
     destination: path.join(scratchRoot, "backup") });
-  const inspection = await inspect("python", [target.installer.file, "--archive", target.archive.file,
-    "--sha256", target.archive.sha256, "--runtime-root", current.runtimeRoot,
-    "--scratch-root", path.join(scratchRoot, "inspection"), "--inspect-package"], {
+  const inspection = await inspect("python", readVerifiedPackageArgs(target, scratchRoot), {
     windowsHide: true, encoding: "utf8", maxBuffer: 12 * 1024 * 1024,
   });
   const inspected = JSON.parse(inspection.stdout);
@@ -89,7 +154,7 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
   const manifestFile = path.join(scratchRoot, "runtime-manifest.public.json");
   await writeFile(manifestFile, publicManifest, { flag: "wx" });
   target.runtimeManifest = await packageFile(manifestFile);
-  await assertPackageUpgrade({ ...current, target });
+  await assertPackagePreflight({ ...current, target });
   const hostCopy = path.join(scratchRoot, "AgentHub.RuntimeHost.exe");
   await copyFile(current.old.launcher.file, hostCopy, constants.COPYFILE_EXCL);
   if ((await packageFile(hostCopy)).sha256 !== current.old.launcher.sha256) {
@@ -111,24 +176,23 @@ export async function packageCheckpoint(store, operationId, phase, metadata = {}
 
 export { assertOldPackageCurrent };
 
-// Use the installer's existing domain policy on its exact inspected manifest.
-// This is repeated while admission is open, before the stopping fence. The
-// stopped installer still rechecks; early eligibility never grants cutover.
-export async function assertPackageUpgrade(binding) {
+// Verify both owners before retirement. The stopped installer independently
+// checks the selected payload and current installation.
+export async function assertPackagePreflight(binding) {
   await assertOldPackageCurrent(binding);
-  const oldRaw = await readFile(path.join(binding.runtimeRoot, "releases", binding.old.releaseId, "runtime-manifest.json"));
   const nextRaw = await readFile(binding.target.runtimeManifest.file);
   if (packageDigest(nextRaw) !== binding.target.runtimeManifest.sha256) throw new Error("Admitted target manifest changed");
   const next = JSON.parse(nextRaw);
   if (next.releaseId !== binding.target.releaseId || next.releaseVersion !== binding.target.version
     || next.publicationRevision !== binding.target.sourceCommit) throw new Error("Target version/source binding changed");
-  assertAgentHubUpgrade(JSON.parse(oldRaw), next, { sameArtifact: runtimeManifestMatchesPackage(oldRaw, nextRaw) });
+  manifestVersionIdentity(next);
+  await verifyExistingRuntimePackage(path.join(binding.runtimeRoot, "releases", next.releaseId), next.releaseId, nextRaw);
 }
 
 export async function preflightPackageRestart(request) {
   const binding = packageHandoffBinding(request);
   await assertPackageFiles(binding.target);
-  await assertPackageUpgrade(binding);
+  await assertPackagePreflight(binding);
   await preflightRuntimeBackupScope({ runtimeRoot: binding.runtimeRoot });
   await assertPackageScratch(binding);
 }
@@ -213,7 +277,7 @@ export async function startPackageBootstrap(requestFile, { spawnImpl = spawn, re
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(pointer.current ?? "")
     || instance.releaseId !== pointer.current || instance.ready !== true || !Number.isSafeInteger(instance.pid)
     || instance.pid <= 0 || typeof instance.instanceToken !== "string") throw new Error("Old ready instance is unavailable");
-  await assertPackageUpgrade({ runtimeRoot: root, dataDir: path.join(root, "data"),
+  await assertPackagePreflight({ runtimeRoot: root, dataDir: path.join(root, "data"),
     roots: { runtime: await packageDirectory(root), data: await packageDirectory(path.join(root, "data")) },
     old: { releaseId: pointer.current, currentSha256: packageDigest(pointerRaw),
       manifestSha256: packageDigest(await readFile(path.join(root, "releases", pointer.current, "runtime-manifest.json"))) }, target });
@@ -611,10 +675,7 @@ export async function waitForPackageReplacement({ store, binding, replacement,
 }
 
 export async function continuePackageRestart({ store, operationId, assertRetired,
-  install = async (binding) => execute("python", [binding.target.installer.file,
-    "--archive", binding.target.archive.file, "--sha256", binding.target.archive.sha256,
-    "--runtime-root", binding.runtimeRoot, "--scratch-root", binding.scratchRoot],
-  { cwd: binding.scratchRoot, windowsHide: true, maxBuffer: 1024 * 1024 }),
+  install = installStoppedPackage,
   backup = backupStoppedRuntime, verifyInstalled = verifyInstalledPackage,
   launch = async (binding) => {
     const invocation = directWindowsLauncherInvocation({ launcher: path.join(binding.runtimeRoot,
@@ -640,16 +701,22 @@ export async function continuePackageRestart({ store, operationId, assertRetired
   await validateFiles(binding.target);
   await assertPackageScratch(binding);
   await packageCheckpoint(store, operationId, "package-backup");
-  const snapshot = await backup({ runtimeRoot: binding.runtimeRoot,
-    destination: path.join(binding.scratchRoot, "backup"), assertStopped: assertRetired });
-  await packageCheckpoint(store, operationId, "package-installing", { packageBackup: await sealRuntimeUpdateBackup(snapshot) });
+  const backupTiming = [];
+  const packageBackup = await withBackupProgressProbe({
+    runtimeRoot: binding.runtimeRoot, operationId, createdAt: current.createdAt, onTiming: timing => backupTiming.push(timing),
+  }, async onProgress => {
+    const snapshot = await backup({ runtimeRoot: binding.runtimeRoot, onProgress,
+      destination: path.join(binding.scratchRoot, "backup"), assertStopped: assertRetired });
+    return sealRuntimeUpdateBackup(snapshot);
+  });
+  await packageCheckpoint(store, operationId, "package-installing", { packageBackup, backupTiming });
   await assertRetired();
   await validateOld(binding);
   await validateFiles(binding.target);
   try {
-    await install(binding); // Unchanged public installer repeats stopped/upgrade checks.
+    await install(binding);
   } catch (error) {
-    // execFile joins the exact Python process. Signal/timeout/transport/buffer
+    // execFile joins the recipient reader and its stopped installation owner. Signal/timeout/transport/buffer
     // errors do not establish its outcome and cannot authorize another launch.
     installerFailed = [1, 2].includes(error.code) && !error.signal && !error.killed;
     throw error;

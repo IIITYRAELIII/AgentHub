@@ -10,7 +10,7 @@ import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-re
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 
-test("a visible final is acknowledged while the previous chat's obsolete history is still held on the server", {
+for (const mode of ["auto", "manual"]) test(`a visible final is acknowledged in ${mode} while the previous chat's history is held`, {
   timeout: 30_000,
 }, async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-read-marker-http-"));
@@ -107,6 +107,7 @@ test("a visible final is acknowledged while the previous chat's obsolete history
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     await context.addCookies([{ name: "agent_hub_device", value: cookie, url, httpOnly: true, sameSite: "Strict" }]);
     const page = await context.newPage();
+    if (mode === "manual") await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
     page.on("pageerror", error => browserErrors.push(error.message));
     let previousRequestCancelled = false;
     page.on("requestfailed", request => {
@@ -137,6 +138,7 @@ test("a visible final is acknowledged while the previous chat's obsolete history
     await optionalStarted.promise;
     historyReleased.resolve();
     await page.locator('[data-role="agent"][data-turn-id="exact-final"]').first().waitFor({ timeout: 7_000 });
+    if (mode === "manual") await page.locator('[data-chat-answer-list] [data-ready-turn="exact-final"]').click();
     await page.waitForFunction(() => {
       const tab = document.querySelector('[data-stream-task-id="stream-b"]');
       const card = document.querySelector('[data-activity-task-id="stream-b"]');

@@ -6,7 +6,7 @@ import { startCodexAgentMessage, appendCodexAgentMessageDelta, hydrateCodexAgent
 import { TurnEndNotificationRegistry } from '../../src/application/turn-end-notifications.mjs';
 import { ManagedRunHistoryService } from '../../src/application/managed-run-history-service.mjs';
 
-const raw=':agent-annotation{index="1"} Answer :codex-annotation{index="1"} continued\n`literal :agent-annotation{index="2"}`';
+const raw=':agent-annotation[index="1"] Answer :codex-annotation{index="1"} continued\n`literal :agent-annotation{index="2"}`';
 const refs=[{index:1,position:{start:0,end:8}}];
 const user='User literal :agent-annotation{index="2"} and :codex-annotation{index="3"}';
 export function annotationTranscript(answer=raw,prompt=user) {
@@ -37,9 +37,9 @@ test('generic annotations project Claude observed transcript and preserve litera
 test('generic annotations keep Codex live partial replay and hydrate tied to the original item',()=>{
   const run={};
   startCodexAgentMessage(run,{turnId:'turn-1',item:{id:'agent-1',type:'agentMessage',text:''}});
-  appendCodexAgentMessageDelta(run,{turnId:'turn-1',itemId:'agent-1',delta:':agent-annotation{index="'});
+  appendCodexAgentMessageDelta(run,{turnId:'turn-1',itemId:'agent-1',delta:':agent-annotation[index="'});
   assert.equal(run.responseText,'');
-  appendCodexAgentMessageDelta(run,{turnId:'turn-1',itemId:'agent-1',delta:'1"} Answer '});
+  appendCodexAgentMessageDelta(run,{turnId:'turn-1',itemId:'agent-1',delta:'1"] Answer '});
   appendCodexAgentMessageDelta(run,{turnId:'turn-1',itemId:'agent-1',delta:'Answer :codex-annotation{index="1"} continued',hydrationReplay:true});
   assert.equal(run.responseItemId,'agent-1'); assert.deepEqual(run.responseAnnotationReferences,refs);
   assert.equal((run.responseText.match(/Answer/gu)??[]).length,1);

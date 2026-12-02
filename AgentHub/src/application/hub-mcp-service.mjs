@@ -1,4 +1,4 @@
-import { TaskOperationInterruption, INTERRUPTIBLE_TASK_TOOLS, taskOperationInterrupted } from "./task-operation-interruption.mjs";
+import { TaskOperationInterruption, taskOperationInterruptible, taskOperationInterrupted } from "./task-operation-interruption.mjs";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { TaskCleanupConfirmationRejectedError, archivedArtifactCapsule, archivedArtifactPreview, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
 import { constants } from "node:fs";
@@ -7,16 +7,17 @@ import path from "node:path";
 
 import { MAX_ATTACHMENT_BYTES, attachmentContentType, attachmentMetadataFromId, taskAttachmentDescriptors, createAttachmentStorageName } from "../domain/attachment-files.mjs";
 import { createInterstreamOrigin, createInterstreamMessage, interstreamAuditContentHash, interstreamDisplayText } from "../domain/interstream-message.mjs";
-import { canonicalMcpValue, mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
+import { boundedMcpText, canonicalMcpValue, mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../domain/claim-forward-custody.mjs";
+import { rejectedTaskStartCommand, rejectedTaskStartDestination, rejectedTaskStartReplay, rejectedTaskStartResult } from "../domain/rejected-task-start.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 import { normalizedInitialNativeTest } from "../domain/task-git-reference.mjs";
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
-import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
+import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
 import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationConflictError, TaskAwaitIntegrationError, TaskWithdrawalDependencyError, TaskWithdrawalBusyError, TaskSquashTransferRejectedError } from "./task-lifecycle-service.mjs";
-import { TaskOperationReconciliationService } from "./task-operation-reconciliation-service.mjs";
+import { stoppedWorkflowReceipt, TaskOperationReconciliationService } from "./task-operation-reconciliation-service.mjs";
 import { TaskIntegrationRejectedError } from "./task-lifecycle-service.mjs";
 import { createWorkspaceCatalogMutationOwner } from "./sqlite-mutation-owner.mjs";
 import { McpAdmissionContentionError } from "../domain/mcp-admission-contention.mjs";
@@ -49,6 +50,12 @@ function completionError(error) {
   return { name: String(error?.name ?? "Error").slice(0, 100),
     code: /^[A-Z0-9_]{1,64}$/u.test(error?.code ?? "") ? error.code : null,
     message: String(error?.message ?? error ?? "Unknown failure").slice(0, 4000) };
+}
+
+function completionReceiptOwner(receipt, ownerId) {
+  const keys = ["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"];
+  return { identity: { ...Object.fromEntries(keys.map(key => [key, receipt[key]])),
+    actorKind: receipt.actorKind ?? "provider" }, ownerId };
 }
 
 function definiteMcpMutationFailure(error) {
@@ -99,8 +106,8 @@ function requiredMethod(value, name) {
 }
 
 function requiredText(value, name, maximumLength = 10_000) {
-  const text = String(value ?? "").trim();
-  if (!text || text.length > maximumLength || text.includes("\0")) throw new Error(`invalid ${name}`);
+  const text = boundedMcpText(value, maximumLength);
+  if (!text) throw new Error(`invalid ${name}`);
   return text;
 }
 
@@ -496,7 +503,7 @@ export class HubMcpService {
   constructor({
     workspaceCatalog, taskBoard, workLog, attachmentDirectory, secret, releasePreflight,
     taskGitWorkspaces = null, taskLifecycle = null,
-    taskOperationReconciliation = null, claimCustodyRuntime = null,
+    taskOperationReconciliation = null, claimCustodyRuntime = null, withLaunchMessageCommand = null,
     measureOperation = async (_stage, operation) => operation(),
     reconcilePendingOnStartup = true,
     recordCommandTrace = () => {},
@@ -529,6 +536,7 @@ export class HubMcpService {
     this.recordCommandTrace = recordCommandTrace;
     this.taskGitWorkspaces = taskGitWorkspaces;
     this.claimCustodyRuntime = claimCustodyRuntime;
+    this.withLaunchMessageCommand = withLaunchMessageCommand;
     this.taskLifecycle = taskLifecycle ?? new TaskLifecycleService({
       taskBoard, workspaceCatalog: this.workspaceCatalog, taskGitWorkspaces, releasePreflight,
     });
@@ -783,9 +791,9 @@ export class HubMcpService {
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
         confirm_launch: { type: "boolean", description: "Allow automatic launch when the previous executor is available. Omit to change only the assignment." },
       }, ["task_id"]),
-      tool("hub_task_launch_cancel", "Cancel an exact unlaunched new-Stream Task start before another assignment.", {
+      tool("hub_task_launch_cancel", "Recover an exact prepared Task start or an existing-Stream Start rejected before provider dispatch.", {
         task_id: { type: "string" },
-        launch_request_id: { type: "string", description: "Original hub_task_start request_id retained by the prepared Task." },
+        launch_request_id: { type: "string", description: "Original hub_task_start request_id retained by the starting Task." },
         expected_task_revision: { type: "integer", minimum: 1 },
         confirm_cancel: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id", "launch_request_id", "expected_task_revision"]),
@@ -795,9 +803,9 @@ export class HubMcpService {
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
         dependency_override_reason: { type: "string", maxLength: 2000, description: "Only for an explicit user instruction to bypass a prerequisite release wait, e.g. Task consolidation. Persist that instruction here; ordinary start is not an override." },
       }, ["task_id"]),
-      tool("hub_task_status_update", "Change workflow status only after exact Git result evidence is integrated. Test/Await/Done fail closed when no result or integration fails. Await also composes the accepted result into PreRelease before it commits: a composition conflict leaves the Task in Test with the last good candidate.", {
+      tool("hub_task_status_update", "Change Task workflow status. Integrate (`testing`) integrates the exact result into dev. Accept (`awaiting_implementation`) composes it into PreRelease and leaves the Task in Test if composition fails. Integrate, Accept and Done require exact Git evidence.", {
         task_id: { type: "string" },
-        manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Actual manual-delivery proof for Done with exact Task/status CAS; does not create a Test reference.", properties: {
+        manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Confirmed manual release identity for Done with exact Task/status CAS; does not create an Integrate reference.", properties: {
           revision: { type: "string", pattern: "^[a-f0-9]{40}$" }, releaseId: { type: "string" }, manifestSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
         } },
         status: { type: "string", enum: ["new", "in_progress", "blocked", "testing", "awaiting_implementation", "done"] },
@@ -815,7 +823,7 @@ export class HubMcpService {
         selected_proof_bundle_path: { type: "string", description: "Immutable selected-composition proof bundle; preview has no live Git or lifecycle effect." },
         selected_proof_bundle_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
         selected_published_resolution: { type: "object", description: "Historical original reconciliation envelope; new selected materialization admission is closed." },
-        selected_absorption_handoff: { type: "object", description: "Compatibility field for explicit historical absorption. Ordinary Task branch merges use Test on the final commit." },
+        selected_absorption_handoff: { type: "object", description: "Compatibility field for explicit historical absorption. Ordinary Task branch merges use Integrate on the final commit." },
         selected_proof_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         selected_preview_request_id: { type: "string", description: "Exact original preview request_id on confirmation." },
         expected_selected_preview_hash: { type: "string", pattern: "^[0-9a-f]{64}$", description: "Omit for preview; exact returned hash is required for confirmation." },
@@ -832,7 +840,7 @@ export class HubMcpService {
             offset: { type: "integer", minimum: 0 },
           }, description: "Read one bounded page of an omitted archive preview. Include the exact operation arguments hash and Task id." },
       }, ["operation_request_id"]),
-      tool("hub_task_operation_cancel", "Stop one exact claim/Test/Await worker, preserving its original receipt and prior unknown effects. Historical workers require verified retirement; a requested cancellation is not yet stopped.", {
+      tool("hub_task_operation_cancel", "Stop one exact claim/Integrate/Accept worker, preserving its original receipt and prior unknown effects. Historical workers require verified retirement; a requested cancellation is not yet stopped.", {
         task_id: { type: "string" }, operation_request_id: { type: "string" },
         request_id: { type: "string" }, expected_arguments_hash: { type: "string" },
         expected_task_revision: { type: "integer" }, confirm_cancel: { type: "boolean" },
@@ -845,6 +853,14 @@ export class HubMcpService {
         operation_request_id: { type: "string" },
         expected_arguments_hash: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Optional legacy pin for the exact original arguments hash." },
         runtime_witness: { type: "object", description: "Existing trusted exact native retirement witness for a malformed original owned by a previous runtime." },
+        dependency_input_recovery: { type: "object", additionalProperties: false,
+          description: "Seal one retained dependency input from a stopped dependency Claim. Requires an explicit distinct request_id, task_id and expected_arguments_hash. No installation or Task changes.",
+          required: ["project_root", "lockfile", "fingerprint", "marker_sha256"],
+          properties: {
+            project_root: { type: "string" }, lockfile: { type: "string", description: "Package lockfile relative to the managed project root." },
+            fingerprint: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            marker_sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+          } },
         claim_custody: { type: "object", description: "Explicit forward ownership recovery. The default requires proof of legacy retirement. Isolated-source-v1 stages an independent full-object source/ref authority and fences legacy SQL writers. Two distinct exact request IDs.",
           properties: { action: { type: "string", enum: ["prepare", "fence"] },
             admission: { type: "string", enum: ["isolated-source-v1"] },
@@ -864,7 +880,7 @@ export class HubMcpService {
         cutover_projector_sha256: { type: "string", description: "Required only to reproduce an original local cutover receipt." },
         cutover_source_task_id: { type: "string", description: "Required only when the original local cutover used a separate source Task." },
         cutover_source_task_revision: { type: "integer", minimum: 1, description: "Required only when the original local cutover used a separate source Task." },
-        initial_native_test: { type: "object", description: "Complete original local initial native Test identity, for terminal reconciliation only. Pending source recovery uses the existing local cutover entry." },
+        initial_native_test: { type: "object", description: "Complete original local initial native Integrate identity, for terminal reconciliation only. Pending source recovery uses the existing local cutover entry." },
         native_resolution_review: { type: "object", description: "Supply exactly the reviewed resolution argument of the original status request." },
         squash_source_task_id: { type: "string" },
         squash_source_task_revision: { type: "integer", minimum: 1 },
@@ -885,7 +901,7 @@ export class HubMcpService {
         selected_proof_bundle_path: { type: "string" },
         selected_proof_bundle_sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
         selected_published_resolution: { type: "object", description: "Historical original reconciliation envelope; new selected materialization admission is closed." },
-        selected_absorption_handoff: { type: "object", description: "Exact original saved/stopped handoff for native or admitted historical Test reconciliation." },
+        selected_absorption_handoff: { type: "object", description: "Exact original saved/stopped handoff for native or admitted historical Integrate reconciliation." },
         selected_proof_commit: { type: "string", pattern: "^[0-9a-f]{40}$" },
         selected_preview_request_id: { type: "string" },
         expected_selected_preview_hash: { type: "string", pattern: "^[0-9a-f]{64}$" },
@@ -907,7 +923,7 @@ export class HubMcpService {
         task_id: { type: "string" },
         confirm_cleanup: { type: "boolean", description: "Optional legacy selector. Supplying the preview token selects confirmation." },
         expected_cleanup_token: { type: "string" },
-        absorbed_into_task_id: { type: "string", description: "Surviving tested Task that contains the source work. The source must already be returned from Test/Await." },
+        absorbed_into_task_id: { type: "string", description: "Surviving tested Task that contains the source work. The source must already be returned from Test or Await status." },
         absorption_mode: { type: "string", enum: ["published_duplicate"], description: "An open zero-own-delta source whose survivor is already Done and exactly published." },
         completion_mode: { type: "string", enum: ["close", "published_release_service", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"], description: "Archive retains history and workflow status. Manual delivery verifies actual delivery. Abandoned release service preserves exact failed release history." },
         retain_artifacts: { type: "boolean", description: "Use true with explicit archive to keep Task Git artifacts. Confirm using the exact preview token." },
@@ -1010,11 +1026,12 @@ export class HubMcpService {
   #taskOperationReadback(_actor, { operation_request_id: operationId, expected_arguments_hash: expectedHash,
     original_arguments: originalArguments, task_id: taskId } = {}) {
     const id = requiredText(operationId, "original operation id", 200);
+    const originalMatchesId = originalArguments == null || boundedMcpText(originalArguments.request_id, 200) === id;
     const row = this.workspaceCatalog.mcpOperation(id);
     if (!row) {
       // A fresh authenticated point-read is not historical admission/effect
       // authority. Never fabricate FAILED, UNKNOWN, NO_EFFECT or replay rights.
-      if (originalArguments != null && originalArguments.request_id !== id) {
+      if (!originalMatchesId) {
         throw new Error("Task operation original arguments differ");
       }
       return { taskOperation: null, result: null,
@@ -1022,7 +1039,7 @@ export class HubMcpService {
     }
     if (!this.taskOperationCanSubmit(row.toolName)) throw new Error("Original receipt is not a Task operation");
     if ((expectedHash != null && expectedHash !== row.argumentsHash)
-      || (originalArguments != null && (originalArguments.request_id !== id || argumentsHash(originalArguments) !== row.argumentsHash))) {
+      || !originalMatchesId || (originalArguments != null && argumentsHash(originalArguments) !== row.argumentsHash)) {
       throw new Error("Task operation original arguments differ");
     }
     const boundTask = row.taskExecution?.taskId ?? row.result?.task?.id ?? row.result?.id;
@@ -1041,7 +1058,7 @@ export class HubMcpService {
       taskId: boundTask ?? null, status: row.status, terminal, active, execution,
       ...(progress ? { progress } : {}),
       ...(row.taskExecution?.completionFailure ? { completionFailure: row.taskExecution.completionFailure } : {}),
-      canCancel: INTERRUPTIBLE_TASK_TOOLS.has(row.toolName) && !terminal && cancellation?.phase !== "stopped",
+      canCancel: taskOperationInterruptible(row.toolName, row.taskExecution?.arguments) && !terminal && cancellation?.phase !== "stopped",
       phase: cancellation?.phase ?? lifecycle?.phase ?? (terminal ? row.status : active ? "executing" : "not-observed-here"),
       createdAtMs: row.createdAtMs, completedAtMs: row.completedAtMs,
       elapsedMs: Math.max(0, (row.completedAtMs ?? Date.now()) - row.createdAtMs), error: row.error,
@@ -1091,9 +1108,27 @@ export class HubMcpService {
     });
   }
 
+  cancelDesktopPreparedStart({ taskId, launchRequestId, expectedRevision, cancellationRequestId }) {
+    const task = this.#taskById(taskId);
+    const original = this.workspaceCatalog.mcpOperation(launchRequestId);
+    if (original?.toolName === "hub_task_start" && original.status === "failed"
+      && original.result?.cancelled === true && original.result.taskId === task.id
+      && original.result.cancellationRequestId === cancellationRequestId && task.startRequestId !== launchRequestId) {
+      return { task: compactTask(task), state: "start-cancelled", launchRequestId };
+    }
+    return this.#cancelTaskLaunch({ actorKind: "authenticated-user" }, {
+      task_id: taskId, launch_request_id: launchRequestId, expected_task_revision: expectedRevision,
+      request_id: cancellationRequestId,
+    });
+  }
+
   #reconciliationContinuation(toolName, args, receipt) {
-    return toolName === "hub_task_operation_reconcile" && receipt?.status === "unknown"
-      && args.request_id !== args.operation_request_id;
+    if (receipt?.status !== "unknown") return false;
+    if (toolName === "hub_task_launch_cancel") {
+      const originalId = boundedMcpText(args.launch_request_id, 200);
+      return Boolean(originalId && rejectedTaskStartReplay(this.workspaceCatalog.mcpOperation(originalId), args));
+    }
+    return toolName === "hub_task_operation_reconcile" && args.request_id !== args.operation_request_id;
   }
 
   async #submitTaskOperation(context, toolName, args, invoke) {
@@ -1193,8 +1228,8 @@ export class HubMcpService {
       if (typeof this.workspaceCatalog.recordMcpOperationCompletionFailure === "function") {
         diagnosticOutcome = "failed";
         const receipt = await this.workspaceCatalog.recordMcpOperationCompletionFailure(started.requestId, {
-          identity: { ...Object.fromEntries(["workspaceId", "streamId", "provider", "threadId", "toolName", "argumentsHash", "createdAtMs"]
-            .map(key => [key, started[key]])), actorKind: started.actorKind ?? "provider" }, ownerId, diagnostic,
+          ...completionReceiptOwner(started, ownerId), diagnostic,
+          settlement: failure.receiptSettlement ?? null,
         });
         if (["succeeded", "failed"].includes(receipt?.status)) { diagnosticOutcome = "terminal-winner"; return; }
         saved = Boolean(receipt?.taskExecution?.completionFailure);
@@ -1220,7 +1255,9 @@ export class HubMcpService {
   async submitTaskOperation(name, args = {}) {
     if (!this.taskOperationCanSubmit(name)) return this.call(name, args);
     const context = this.#authorize(args.context_token);
-    if (name === "hub_task_operation_reconcile" && args.request_id == null) args = { ...args, request_id: randomUUID() };
+    if (name === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
+      args = { ...args, request_id: randomUUID() };
+    }
     return this.#submitTaskOperation(context, name, args, onAdmission => this.call(name, args, { onAdmission }));
   }
 
@@ -1228,11 +1265,12 @@ export class HubMcpService {
     // Local API lifetime only: join an already admitted exact worker. This
     // neither invokes #mutate nor starts/resumes/reconciles any operation.
     const context = this.#authorize(originalArguments.context_token);
+    const requestId = requiredText(originalArguments.request_id, "original operation id", 200);
     const read = () => this.#taskOperationReadback(context, {
-      operation_request_id: originalArguments.request_id,
+      operation_request_id: requestId,
       original_arguments: originalArguments,
     });
-    const pending = this.#pendingMutations.get(originalArguments.request_id);
+    const pending = this.#pendingMutations.get(requestId);
     let readError;
     try { read(); } catch (error) {
       if (!pending) throw error;
@@ -1260,7 +1298,9 @@ export class HubMcpService {
     await this.#startupReconciliation;
     const context = this.#authorize(args.context_token);
     const toolName = String(name ?? "");
-    if (toolName === "hub_task_operation_reconcile" && args.request_id == null) args = { ...args, request_id: randomUUID() };
+    if (toolName === "hub_task_operation_reconcile" && args.request_id == null && args.dependency_input_recovery == null) {
+      args = { ...args, request_id: randomUUID() };
+    }
     if (MUTATING_TOOLS.has(toolName)) {
       // Check the durable successor envelope before occupying its request ID.
       if (toolName === "hub_task_claim" && args.forward_custody_request_id && !this.workspaceCatalog.mcpOperation(args.request_id)) {
@@ -1284,22 +1324,22 @@ export class HubMcpService {
     if (args.initial_native_test != null) {
       const identity = normalizedInitialNativeTest(args.initial_native_test);
       if (argumentsHash({ initial_native_test: identity }) !== argumentsHash({ initial_native_test: args.initial_native_test })) {
-        throw new Error("Initial native Test requires canonical exact source arguments");
+        throw new Error("Initial native Integrate requires canonical exact source arguments");
       }
       if (args.status !== "testing" || args.expected_workflow_status !== "in_progress"
           || !Number.isInteger(args.expected_task_revision) || args.expected_task_revision < 1
           || Object.keys(args).some(key => !["context_token", "request_id", "task_id", "status",
             "expected_task_revision", "expected_workflow_status", "initial_native_test", "native_resolution_review"].includes(key))) {
-        throw new Error("Initial native Test requires exact ordinary Progress CAS and no other cutover family");
+        throw new Error("Initial native Integrate requires exact ordinary Progress CAS and no other cutover family");
       }
       if (typeof verifySource !== "function" || typeof inspectInstalledNativeOwner !== "function") {
-        throw new Error("Initial native Test requires the existing local source inspection entrypoint");
+        throw new Error("Initial native Integrate requires the existing local source inspection entrypoint");
       }
       const original = this.workspaceCatalog.mcpOperation?.(args.request_id);
       if (original && (original.workspaceId !== context.workspaceId || original.streamId !== context.streamId
           || original.provider !== context.provider || original.threadId !== context.auditThreadId
           || original.toolName !== "hub_task_status_update" || original.argumentsHash !== argumentsHash(args))) {
-        throw new Error("Initial native Test original caller or arguments changed");
+        throw new Error("Initial native Integrate original caller or arguments changed");
       }
       const source = { kind: "initial-native-test", identity, verifySource, inspectInstalledNativeOwner,
         authority: { workspaceId: context.workspaceId, streamId: context.streamId,
@@ -1311,7 +1351,7 @@ export class HubMcpService {
           expectedWorkflowStatus: args.expected_workflow_status, initialNativeTest: identity,
           verifyInitialNativeTest: source,
         });
-        if (!recovered.resolved) throw new Error(`Initial native Test original remains UNKNOWN: ${recovered.error ?? "readback incomplete"}`);
+        if (!recovered.resolved) throw new Error(`Initial native Integrate original remains UNKNOWN: ${recovered.error ?? "readback incomplete"}`);
       }
       return this.#mutate(context, "hub_task_status_update", args, () => this.#updateTaskWorkflowStatus(context, args, { source }));
     }
@@ -1987,6 +2027,8 @@ export class HubMcpService {
       return this.taskGitWorkspaces.withTaskLock(task.id, async lease => {
         const guarded = this.#claimLease(lease, task.id, operationId);
         await guarded.assertOwned();
+        if (this.#task(context, taskId).status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
+        this.taskBoard.assertTaskWorkOpen?.(taskId);
         assertAssignedCustody(this.#task(context, taskId));
         // An ordinary claim may have become the executor while this one waited.
         if (namespace) await this.#requireClaimExecutorIdle(context, args, this.#task(context, taskId));
@@ -2120,7 +2162,7 @@ export class HubMcpService {
       stage: "task-workflow-input-validation", outcome: "succeeded", monotonicDurationMs: performance.now() - validationStarted,
       metadata: { valid: 1 } }); pending?.catch?.(() => {}); } catch {}
     if (initialNativeTest != null && source?.kind !== "initial-native-test") {
-      throw new TaskInputValidationError("Initial native Test requires the supported local cutover entrypoint");
+      throw new TaskInputValidationError("Initial native Integrate requires the supported local cutover entrypoint");
     }
     if ((sourceTaskId != null || sourceTaskRevision != null) && !source) {
       throw new Error("Cross-Task cutover requires the supported local cutover entrypoint");
@@ -2143,12 +2185,12 @@ export class HubMcpService {
       throw new TaskInputValidationError("Manual delivery Done cannot combine another integration input");
     }
     if (selectedRequested) {
-      throw Object.assign(new TaskInputValidationError("New selected materialization is closed; use ordinary native Git Test and isolated conflict resolution"),
+      throw Object.assign(new TaskInputValidationError("New selected materialization is closed; use ordinary native Git Integrate and isolated conflict resolution"),
         { code: "TASK_NATIVE_GIT_REQUIRED" });
     }
     if (selectedAbsorptionHandoff != null && (workflowStatus !== "testing" || squashRequested || source
         || expectedRevision == null || expectedWorkflowStatus !== "in_progress")) {
-      throw new TaskInputValidationError("Native absorption requires exact ordinary Test CAS from Progress");
+      throw new TaskInputValidationError("Native absorption requires exact ordinary Integrate CAS from Progress");
     }
     if (squashRequested) {
       if (squashValues.some((value) => value == null)) {
@@ -2321,6 +2363,7 @@ export class HubMcpService {
       absorptionMode, completionMode: mode, publishedDelivery, manualDelivery, retainedRepositories, completedOperationRequestId, retainArtifacts,
       ...(context.inventoryRetainedArchive === true ? { inventoryRetainedArtifacts: true } : {}),
       abandonedRelease,
+      assertReleaseInactive: id => this.taskGitWorkspaces.assertHistoricalReleaseInactive(id),
       originalArguments: ["close", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"].includes(mode)
         ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== "context_token")) : null,
     });
@@ -2613,6 +2656,11 @@ export class HubMcpService {
     const normalizedLaunchRequestId = requiredText(launchRequestId, "launch request id", 200);
     const normalizedCancellationRequestId = requiredText(cancellationRequestId, "request id", 200);
     const revision = Number(expectedTaskRevision);
+    const original = this.workspaceCatalog.mcpOperation?.(normalizedLaunchRequestId);
+    const replay = rejectedTaskStartReplay(original, {
+      task_id: task.id, request_id: normalizedCancellationRequestId, expected_task_revision: revision,
+    });
+    if (replay) return rejectedTaskStartResult(task.id, replay);
     if (!Number.isSafeInteger(revision) || revision < 1 || revision !== Number(task.revision)) {
       throw new Error("Task revision changed before launch cancellation");
     }
@@ -2621,10 +2669,26 @@ export class HubMcpService {
       || task.startRequestId !== normalizedLaunchRequestId
     ) throw new Error("Task does not retain the exact prepared launch owner");
     const destinationStreamId = requiredText(task.startDestinationStreamId, "planned destination Stream id", 300);
+    if (task.startEffectState === "admitted") {
+      if (this.#pendingMutations.has(normalizedLaunchRequestId) || typeof this.withLaunchMessageCommand !== "function"
+          || rejectedTaskStartDestination(original, task) !== destinationStreamId) {
+        throw new Error("Task Start effects already admitted; exact rejected intake evidence is required");
+      }
+      const commandId = "mcp:" + normalizedLaunchRequestId;
+      const settled = await this.taskBoard.recoverRejectedStart({
+        id: task.id, original, cancellationRequestId: normalizedCancellationRequestId,
+        expectedRevision: revision, expectedAttemptId: task.startEffectOwnerId,
+        withRejection: operation => this.withLaunchMessageCommand(commandId, record => {
+          const proof = rejectedTaskStartCommand(original, task, record);
+          if (!proof) throw new Error("Admitted Start intake rejection is absent or has changed");
+          return operation(proof);
+        }),
+      });
+      return rejectedTaskStartResult(task.id, settled.recovery);
+    }
     if (this.workspaceCatalog.stream(destinationStreamId)) {
       throw new Error("launch cancellation cannot prove that no destination Stream effect exists");
     }
-    const original = this.workspaceCatalog.mcpOperation?.(normalizedLaunchRequestId);
     if (!original || original.toolName !== "hub_task_start") {
       throw new Error("original Task launch receipt was not found");
     }
@@ -3109,7 +3173,7 @@ export class HubMcpService {
         if (existingRefusal) throw new TaskLifecycleNoEffectError(existingRefusal);
         const committedClaimReadback = custodyConsume && started.replayed
           && Boolean(this.taskBoard.claimBindingForOperation(requestId));
-        const result = this.taskOperationInterruption && INTERRUPTIBLE_TASK_TOOLS.has(toolName)
+        const result = this.taskOperationInterruption && taskOperationInterruptible(toolName, args)
           ? await this.taskOperationInterruption.run(started, args,
             () => committedClaimReadback ? this.#claimTask(context, args, { committedReadbackOnly: true }) : operation(started),
             { committedClaimReadback })
@@ -3124,11 +3188,14 @@ export class HubMcpService {
         if (workflowReconciliationContinuation) {
           // An unresolved read is informative, but it cannot settle the older control receipt.
           if (result.resolved === false) return result;
+          const recoveredStart = toolName === "hub_task_launch_cancel" ? result.cancelledLaunch : null;
+          const originalRequestId = recoveredStart?.requestId ?? args.operation_request_id;
           const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
             workspaceId: context.workspaceId, toolName, result,
             reconciliation: { kind: "task-operation-reconciliation-control-v1",
-              originalRequestId: args.operation_request_id,
-              originalArgumentsHash: this.workspaceCatalog.mcpOperation(args.operation_request_id)?.argumentsHash ?? null,
+              originalRequestId,
+              originalArgumentsHash: recoveredStart?.argumentsHash
+                ?? this.workspaceCatalog.mcpOperation(originalRequestId)?.argumentsHash ?? null,
               previousReceipt: started },
           });
           return completed.result;
@@ -3159,11 +3226,19 @@ export class HubMcpService {
           try { return action(); }
           catch (persistenceError) { throw completionPersistenceFailure(persistenceError); }
         };
-        const persist = async action => {
+        const persist = async (action, receiptSettlement = null) => {
           const settlementStartedAt = performance.now();
           let settlementError = null;
           try { return await action(); }
-          catch (persistenceError) { settlementError = persistenceError; throw completionPersistenceFailure(persistenceError); }
+          catch (persistenceError) {
+            settlementError = persistenceError;
+            const wrapped = completionPersistenceFailure(persistenceError);
+            if (toolName === "hub_task_status_update" && receiptSettlement
+                && [5, 6].includes(Number(persistenceError.errcode) & 0xff)) {
+              completionFailure.receiptSettlement = receiptSettlement;
+            }
+            throw wrapped;
+          }
           finally {
             this.#recordFailureTiming(requestId, "task-operation-failure-settlement", settlementStartedAt,
               settlementError ? "failed" : "succeeded", settlementError);
@@ -3210,7 +3285,7 @@ export class HubMcpService {
           await persist(() => this.workspaceCatalog.markMcpOperationUnknown?.(
             requestId,
             new Error(`effect completed but durable receipt failed: ${error.message}`),
-          ));
+          ), "unknown");
           throw new Error(`MCP effect completed but receipt reconciliation is required for request_id ${requestId}`, { cause: error });
         }
         const claimRefusal = toolName === "hub_task_claim"
@@ -3243,7 +3318,14 @@ export class HubMcpService {
           throw error;
         }
         if (definiteMcpMutationFailure(error)) {
-          await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error));
+          const beforeWorkflow = error instanceof TaskLifecycleBeginRejectedError
+            && error.cause instanceof TaskLifecycleBeginContentionError;
+          if (beforeWorkflow) {
+            const owner = completionReceiptOwner(started, admittedExecution?.ownerId);
+            await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error, null, owner), "failed");
+          } else {
+            await persist(() => this.workspaceCatalog.failMcpOperation(requestId, error));
+          }
           throw error;
         }
         const durableLifecycle = ["hub_task_start", "hub_task_reassign"].includes(toolName)
@@ -3261,7 +3343,7 @@ export class HubMcpService {
           await persist(() => this.workspaceCatalog.markMcpOperationUnknown?.(
             requestId,
             new Error(`mutation effect is not authoritatively disproved: ${error.message}`),
-          ));
+          ), "unknown");
         }
         throw error;
       } finally {
@@ -3311,6 +3393,42 @@ export class HubMcpService {
     };
   }
 
+  async #recoverDependencyInput(caller, args, original, refuse) {
+    const recovery = args.dependency_input_recovery;
+    const task = args.task_id && this.taskBoard.task(args.task_id);
+    const fields = ["project_root", "lockfile", "fingerprint", "marker_sha256"];
+    if (Object.keys(args).some(key => !["context_token", "request_id", "operation_request_id", "task_id",
+      "expected_arguments_hash", "dependency_input_recovery"].includes(key))
+        || !task || args.request_id === original.requestId || args.expected_arguments_hash !== original.argumentsHash
+        || original.toolName !== "hub_task_claim" || original.workspaceId !== task.workspaceId
+        || original.workspaceId !== caller.workspaceId || original.streamId !== caller.streamId
+        || original.provider !== caller.provider || original.threadId !== caller.auditThreadId
+        || !["ensure", "verify"].includes(original.taskExecution?.arguments?.dependency_mode ?? "ensure")) {
+      refuse("Dependency input recovery requires the exact original dependency Claim and caller");
+    }
+    if (!recovery || Object.keys(recovery).length !== fields.length
+        || fields.some(key => typeof recovery[key] !== "string" || !recovery[key].length
+          || recovery[key].length > 4096 || recovery[key].includes("\0"))
+        || ![recovery.fingerprint, recovery.marker_sha256].every(value => /^[a-f0-9]{64}$/u.test(value))) {
+      refuse("Exact dependency input recovery identity is required");
+    }
+    let stopped;
+    try { stopped = stoppedWorkflowReceipt(original, task, { allowStoppedProjection: true }); }
+    catch (error) { refuse(error.message); }
+    if (!stopped || !this.taskGitWorkspaces?.recoverDependencyInput) {
+      refuse("Dependency input recovery requires an available owner and a durably stopped Claim");
+    }
+    const proof = await this.taskGitWorkspaces.recoverDependencyInput({
+      taskId: task.id, taskNumber: task.taskNumber,
+      registeredProjectRoot: this.#taskProjectRoot(caller),
+      projectRoot: recovery.project_root, lockfile: recovery.lockfile,
+      fingerprint: recovery.fingerprint, markerSha256: recovery.marker_sha256,
+      original: { requestId: original.requestId, argumentsHash: original.argumentsHash,
+        createdAtMs: original.createdAtMs, stoppedAtMs: original.taskExecution.cancellation.stoppedAtMs },
+    });
+    return { resolved: true, outcome: "dependency-input-recovered", operationId: original.requestId, ...proof };
+  }
+
   #claimAdmissionRefusal(receipt, taskId = null) {
     const proof = claimAdmissionNoEffectEvidence(receipt, taskId);
     if (!proof || typeof this.taskBoard.claimBindingForOperation !== "function"
@@ -3340,6 +3458,9 @@ export class HubMcpService {
       refuse("Original operation arguments differ");
     }
     if (this.#pendingMutations.has(operationId)) refuse("Original workflow worker is still active");
+    if (supplied.dependency_input_recovery != null) {
+      return this.#recoverDependencyInput(caller, supplied, original, refuse);
+    }
     if (supplied.claim_custody != null) return this.#claimCustody(caller, { ...supplied, task_id: taskId });
     if (!this.taskOperationCanSubmit(original.toolName)) refuse("Original receipt is not a Task operation");
     if (supplied.task_id == null && ["succeeded", "failed"].includes(original.status)) {
@@ -3633,7 +3754,7 @@ export class HubMcpService {
     const deliveredTaskId = abandoned ? evidence.releaseService.source?.taskId
       : captured?.completion_mode === "manual_delivery" ? evidence?.manualDelivery?.taskId : evidence?.publishedDelivery?.taskId;
     if (!original || original.workspaceId !== context.workspaceId || original.toolName !== "hub_task_complete"
-        || deliveredTaskId !== args.task_id || !captured
+        || (!abandoned && deliveredTaskId !== args.task_id) || !captured
         || captured.task_id !== args.task_id || captured.request_id !== original.requestId
         || !["published_delivery", "operational", "manual_delivery", "abandoned_release_service"].includes(captured.completion_mode) || !taskCleanupIsConfirmed(captured)
         || argumentsHash(captured) !== original.argumentsHash

@@ -5,7 +5,7 @@ import path from "node:path";
 export const PUBLISHED_NOTES_ARCHIVE = "published-native-await-archive-v1";
 const sha = value => createHash("sha256").update(value).digest("hex");
 const encode = value => JSON.stringify(value);
-const refuse = message => { throw Object.assign(new Error(`Native Await archive: ${message}`), { code: "AWAIT_PREPARATION_UNKNOWN" }); };
+const refuse = message => { throw Object.assign(new Error(`Native Accept archive: ${message}`), { code: "AWAIT_PREPARATION_UNKNOWN" }); };
 const samePath = (a, b) => process.platform === "win32"
   ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
 const exists = file => lstat(file).then(() => true, error => { if (error.code === "ENOENT") return false; throw error; });

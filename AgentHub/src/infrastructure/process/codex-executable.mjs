@@ -294,13 +294,14 @@ export async function verifyRecordedCodexExecutable(candidate, {
   }
   const info = await statImpl(canonicalPath);
   if (!info.isFile()) throw new Error("Codex executable candidate is not a file");
-  if (candidate.bundle && !validCodexBundle(candidate.bundle)) {
+  const recordedBundle = candidate.bundle;
+  if (recordedBundle && !validCodexBundle(recordedBundle)) {
     throw new Error("Recorded Codex bundle identity is invalid");
   }
   // A full recorded bundle is hashed once by native custody before any probe.
   // A legacy main-only record must still establish the main digest separately.
   let verifiedMainSha256;
-  if (!candidate.bundle || inspectBundle !== inspectCodexExecutableBundle) {
+  if (!recordedBundle || inspectBundle !== inspectCodexExecutableBundle) {
     verifiedMainSha256 = await measure("recordedMainHashMs", () => hashFile(canonicalPath, { measure }));
     if (verifiedMainSha256 !== candidate.sha256) {
       throw new Error("Recorded Codex executable SHA-256 changed");

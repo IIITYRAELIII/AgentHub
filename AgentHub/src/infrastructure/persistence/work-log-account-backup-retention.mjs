@@ -5,6 +5,10 @@ import { DatabaseSync } from "node:sqlite";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { deleteVerifiedWindowsEntry } from "./windows-delete-verified-entry.mjs";
 
+// Explicit operational disposition of legacy rollback points is separate from
+// automatic receipt retention. It never registers a historical migration.
+export { WorkLogAccountLegacyDisposition } from "./work-log-account-legacy-disposition.mjs";
+
 const TABLE = "work_log_account_backup_receipts";
 const KEEP = 3;
 const MAX_PRUNE_CANDIDATES = 3;

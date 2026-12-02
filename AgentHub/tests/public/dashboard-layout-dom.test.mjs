@@ -97,6 +97,147 @@ const tasks = [
   task("7", { status: "done", workflowStatus: "done" }),
 ];
 
+test("Dashboard renders current cards on first reveal and updates only addressed rows", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    for (const width of [1280, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 840 } });
+      try {
+        await openFixture(page, { grouping: "on" });
+        const evidence = await page.evaluate(async ({ tasks, workspaces }) => {
+          const root = document.documentElement;
+          const board = document.querySelector("[data-task-board-columns]");
+          const rail = document.querySelector("[data-workspace-task-list]");
+          const card = (id) => board.querySelector(`[data-board-task-id="${id}"]`);
+          const title = (id) => card(id)?.querySelector(".board-task-title")?.textContent;
+          const view = (name) => document.querySelector(`[data-view-button="${name}"]`).click();
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+          const boardApi = window.AgentHubTaskBoard;
+          const payload = { tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream" };
+          boardApi.setSnapshot(payload);
+          const initial = { view: root.dataset.view, surface: root.dataset.surface,
+            boardCards: board.querySelectorAll("[data-board-task-id]").length,
+            railCards: rail.querySelectorAll("[data-board-task-id]").length };
+          const patchTask = (updates) => {
+            payload.tasks = payload.tasks.map(task => task.id === "1"
+              ? { ...task, ...updates, revision: task.revision + 1 } : task);
+            boardApi.setSnapshot(payload);
+          };
+          patchTask({ title: "Latest before reveal" });
+          view("dashboard");
+          await frame();
+          const first = { view: root.dataset.view, title: title("1"),
+            cards: board.querySelectorAll("[data-board-task-id]").length };
+          const railBefore = rail.querySelector('[data-board-task-id="1"]');
+          const other = card("2");
+          const column = other.closest("[data-board-column-id]");
+          other.focus();
+          patchTask({ title: "Visible update" });
+          const update = { title: title("1"), keepsOther: card("2") === other,
+            keepsColumn: card("2").closest("[data-board-column-id]") === column,
+            keepsFocus: document.activeElement === other,
+            hiddenRailChanged: rail.querySelector('[data-board-task-id="1"]') !== railBefore };
+          view("chat");
+          patchTask({ title: "First hidden update" });
+          patchTask({ title: "Second hidden update" });
+          const boardTitleWhileHidden = title("1");
+          view("dashboard");
+          await frame();
+          const afterHidden = { title: title("1"), keepsOther: card("2") === other };
+          patchTask({ workflowStatus: "testing" });
+          const afterMove = { status: card("1").querySelector("[data-workflow-status]").dataset.workflowStatus,
+            cards: board.querySelectorAll("[data-board-task-id]").length };
+          return { initial, first, update, boardTitleWhileHidden, afterHidden, afterMove };
+        }, { tasks, workspaces });
+        assert.equal(evidence.initial.view, "chat");
+        assert.equal(evidence.initial.boardCards, 0);
+        assert.equal(evidence.initial.railCards, evidence.initial.surface === "mobile" ? 0 : 3);
+        assert.deepEqual(evidence.first, { view: "dashboard", title: "Latest before reveal", cards: 6 });
+        assert.deepEqual(evidence.update, { title: "Visible update", keepsOther: true, keepsColumn: true,
+          keepsFocus: true, hiddenRailChanged: false });
+        assert.equal(evidence.boardTitleWhileHidden, "Visible update");
+        assert.deepEqual(evidence.afterHidden, { title: "Second hidden update", keepsOther: true });
+        assert.deepEqual(evidence.afterMove, { status: "testing", cards: 6 });
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Collapsed separate task column defers card updates but keeps its count current", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true"));
+    await openFixture(page);
+    const evidence = await page.evaluate(async ({ tasks, workspaces }) => {
+      const panel = document.querySelector("[data-workspace-task-panel]");
+      const toggle = document.querySelector("[data-activity-task-toggle]");
+      const heading = toggle.querySelector("[data-activity-task-heading]");
+      const card = (id) => panel.querySelector(`[data-board-task-id="${id}"]`);
+      const title = (id) => card(id)?.querySelector(".board-task-title")?.textContent;
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const snapshot = { tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream" };
+      const update = (id, values) => {
+        snapshot.tasks = snapshot.tasks.map(task => task.id === id
+          ? { ...task, ...values, revision: task.revision + 1 } : task);
+        window.AgentHubTaskBoard.setSnapshot(snapshot);
+      };
+      window.AgentHubTaskBoard.setSnapshot(snapshot);
+      await frame();
+      const target = card("1");
+      const neighbor = card("2");
+      const initial = { ready: !!target && !!neighbor, count: heading.textContent, toggleVisible: !toggle.hidden };
+      const records = [];
+      const observer = new MutationObserver(batch => records.push(...batch));
+      observer.observe(panel, { childList: true, subtree: true });
+      const readHidden = () => ({
+        display: getComputedStyle(panel).display, count: heading.textContent,
+        replaces: records.splice(0).length, keepsTarget: card("1") === target,
+      });
+      toggle.click();
+      await frame();
+      update("1", { title: "First hidden update" });
+      await frame();
+      const first = readHidden();
+      update("1", { title: "Second hidden update" });
+      await frame();
+      const second = readHidden();
+      toggle.click();
+      await frame();
+      const reopened = { display: getComputedStyle(panel).display,
+        title: title("1"), keepsNeighbor: card("2") === neighbor };
+      toggle.click();
+      await frame();
+      records.length = 0;
+      update("2", { status: "done" });
+      await frame();
+      const changedCount = { writes: records.length, count: heading.textContent, keepsNeighbor: card("2") === neighbor };
+      toggle.click();
+      await frame();
+      const afterCount = { title: title("1"), neighborRemoved: !card("2") };
+      observer.disconnect();
+      return { initial, first, second, reopened, changedCount, afterCount };
+    }, { tasks: [task("1"), task("2")], workspaces });
+    assert.deepEqual(evidence.initial, { ready: true, count: "Задачи (2)", toggleVisible: true });
+    for (const hidden of [evidence.first, evidence.second]) {
+      assert.deepEqual(hidden, { display: "none", count: "Задачи (2)", replaces: 0, keepsTarget: true });
+    }
+    assert.notEqual(evidence.reopened.display, "none");
+    assert.equal(evidence.reopened.title, "Second hidden update");
+    assert.equal(evidence.reopened.keepsNeighbor, true);
+    assert.deepEqual(evidence.changedCount, { writes: 0, count: "Задачи (1)", keepsNeighbor: true });
+    assert.deepEqual(evidence.afterCount, { title: "Second hidden update", neighborRemoved: true });
+  } finally {
+    await browser.close();
+  }
+});
+
 async function setBoard(page, boardWorkspaces = workspaces) {
   await page.evaluate(({ tasks, workspaces }) => {
     document.documentElement.dataset.view = "dashboard";
@@ -638,7 +779,8 @@ test("Backlog stays separate in every scope and hides status in docked and modal
     await openFixture(page);
     await setBoard(page, workspaces.map((workspace) => ({ ...workspace, settings: { catalogFolder: "Team" } })));
     const board = page.locator('[data-task-board-columns]');
-    assert.equal(await page.locator('[data-board-scope="all"]').textContent(), 'Все задачи · 6');
+    assert.equal(await page.locator('[data-board-scope="all"] .task-workspace-folder-count').textContent(), '6');
+    assert.equal(await page.locator('[data-board-scope="all"]').getAttribute('aria-label'), 'Все задачи, 6 текущих задач');
     for (const scope of ['all', 'workspace:one', 'folder:Team', 'notes']) {
       await page.locator(`[data-board-scope="${scope}"]`).click();
       assert.equal(await board.locator('[data-board-task-id="5"]').count(), 1);
@@ -679,28 +821,30 @@ test("Dashboard preserves scope, create, filter and native drop commands", async
     assert.equal(await board.locator('[data-board-task-id="6"]').count(), 1, "workflow Done remains visible until closed");
     assert.equal(await board.locator('[data-board-task-id="1"]').getAttribute("draggable"), "true");
     const scopes = await page.locator("[data-task-board-scopes] button").allTextContents();
-    assert.match(scopes[1], /Заметки/u);
-    assert.match(scopes[2], /DevOps/u);
-    await page.getByRole("button", { name: /^Agent HUB ·/u }).click();
+    assert.match(scopes[1], /Бэклог/u);
+    assert.match(scopes[2], /Заметки/u);
+    await page.getByRole("button", { name: /^Agent HUB,/u }).click();
     assert.equal(await board.locator('[data-board-task-id="3"]').count(), 0);
     assert.equal(await board.locator('[data-board-task-id="4"]').count(), 0);
     assert.equal(await board.locator('[data-board-task-id="5"]').count(), 1);
     await page.getByRole("button", { name: "Создать", exact: true }).click();
     assert.equal(await board.locator(".task-board-inline-create textarea").isVisible(), true);
-    await page.getByRole("button", { name: /^Заметки ·/u }).click();
+    await page.getByRole("button", { name: /^Заметки,/u }).click();
     assert.equal(await board.locator('[data-board-task-id="4"]').count(), 1);
     assert.equal(await board.locator('[data-board-task-id="1"]').count(), 0);
-    await page.getByRole("button", { name: /^Все задачи ·/u }).click();
+    await page.getByRole("button", { name: /^Все задачи,/u }).click();
     assert.deepEqual(await dropTask(page, "1", page.locator('.is-status-testing')), { type: "status", id: "1", status: "testing" });
     const actionCount = await page.evaluate(() => window.__boardActions.length);
     await dropTask(page, "1", page.locator('.is-status-testing'));
     assert.equal(await page.evaluate(() => window.__boardActions.length), actionCount, "one pending status operation");
     await page.evaluate(() => window.AgentHubTaskBoard.finishAction({ type: "status", id: "1", succeeded: true }));
-    assert.deepEqual(await dropTask(page, "1", page.getByRole("button", { name: /^DevOps ·/u }), { confirmMove: true }), { type: "move", id: "1", bucket: "workspace", workspaceId: "two", beforeId: null });
+    await page.locator('[data-task-board-view="workspaces"]').click();
+    assert.deepEqual(await dropTask(page, "1", board.locator('[data-board-destination="workspace:two"]'), { confirmMove: true }), { type: "move", id: "1", bucket: "workspace", workspaceId: "two", beforeId: null });
     await page.evaluate(() => window.AgentHubTaskBoard.finishAction({ ...window.__boardActions.at(-1), succeeded: true }));
-    await page.getByRole("button", { name: /^Agent HUB ·/u }).click();
+    await page.getByRole("button", { name: /^Agent HUB,/u }).click();
     assert.deepEqual(await dropTask(page, "1", page.locator(".is-backlog")), { type: "move", id: "1", bucket: "backlog", beforeId: null });
-    await page.getByRole("button", { name: /^Все задачи ·/u }).click();
+    await page.getByRole("button", { name: /^Все задачи,/u }).click();
+    await page.locator('[data-task-board-view="statuses"]').click();
     assert.equal(await page.locator("[data-task-board-filter-controls]").isVisible(), true);
     await page.locator('[data-task-board-settings-toggle]').click();
     await page.locator('[data-task-status-language="ru"]').click();
@@ -802,7 +946,7 @@ test("Dashboard groups existing folders, selects their Workspaces and opens the 
     assert.equal(await rows.locator('[data-board-task-id="4"]').count(), 0);
     assert.equal(await rows.locator('[data-board-task-id="3"]').count(), 1);
     assert.equal(await rows.locator('.is-backlog').count(), 1);
-    const toggle = page.getByRole('button', { name: 'Выбрать Workspace в папке Команда' });
+    const toggle = page.locator('[data-board-folder-toggle="folder:Команда"]');
     const member = sidebar.locator('[data-board-scope="workspace:one"]');
     await toggle.click();
     assert.equal(await member.isVisible(), false);
@@ -844,14 +988,18 @@ test("Dashboard groups existing folders, selects their Workspaces and opens the 
     assert.equal(await dialog.isVisible(), true, 'outside dismissal retains the panel');
     assert.equal(await dialog.evaluate((el) => el.matches(':modal')), false);
     await page.keyboard.press('Escape');
-    assert.deepEqual(await dropTask(page, '1', sidebar.locator('[data-board-scope="workspace:two"]'), { confirmMove: true }),
+    await page.locator('[data-board-scope="all"]').click();
+    await page.locator('[data-task-board-view="workspaces"]').click();
+    assert.equal(await sidebar.locator('[data-board-scope="folder:Команда"]').getAttribute('data-board-destination'), null);
+    assert.deepEqual(await dropTask(page, '1', sidebar.locator('[data-board-destination="workspace:two"]'), { confirmMove: true }),
       { type: 'move', id: '1', bucket: 'workspace', workspaceId: 'two', beforeId: null });
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await sidebar.isVisible(), false);
-    const mobileScope = page.locator('[data-task-board-scope-select]');
+    const mobileScope = page.locator('[data-task-board-scope-trigger]');
     const mobileControl = await mobileScope.locator('..').boundingBox();
     assert.ok(mobileControl.x >= 0 && mobileControl.x + mobileControl.width <= 390);
-    await mobileScope.selectOption('workspace:two', { force: true });
+    await mobileScope.click();
+    await page.locator('[data-task-board-scopes] [data-board-scope="workspace:two"]').click();
     assert.equal(await rows.locator('[data-board-task-id="1"]').count(), 0);
     assert.equal(await rows.locator('[data-board-task-id="3"]').count(), 1);
     await setBoard(page, workspaces);

@@ -8,6 +8,8 @@ import { claimCustodyFixture } from "../fixtures/claim-custody-public-fixture.mj
 import { runTaskGitCommand } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
+import { cancelStoppedTaskOperation } from "../../src/runtime/manual-lock-task-owner.mjs";
+import { SingleInstanceGuard } from "../../src/infrastructure/process/instance-lock.mjs";
 
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
 function cancel(f, original = f.original, overrides = {}) {
@@ -94,6 +96,69 @@ test("queued claim is cancelled without entering prepare; another Task lock owne
   assert.equal(prepared, 0);
   release.resolve(); await lock;
   assert.equal((await stopping).phase, "stopped");
+});
+
+test("manual cancellation of Close preserves the worktree and joins the original wait", async t => {
+  const f = await claimCustodyFixture(t);
+  const held = deferred(), release = deferred(), queued = deferred(), requested = deferred();
+  const lock = f.workspaces.withTaskLock(f.prior.id, async () => { held.resolve(); await release.promise; });
+  t.after(() => release.resolve());
+  await held.promise;
+  const realLock = f.workspaces.withTaskLock.bind(f.workspaces);
+  f.workspaces.withTaskLock = (...args) => { queued.resolve(); return realLock(...args); };
+  f.workspaces.planCloseArtifactsOwned = async () => assert.fail("Cancelled Close entered Git planning");
+  f.hub.taskLifecycle = new TaskLifecycleService({
+    taskBoard: f.tasks, workspaceCatalog: f.catalog, taskGitWorkspaces: f.workspaces,
+  });
+  const request = f.rawCatalog.requestTaskOperationInterruption.bind(f.rawCatalog);
+  f.rawCatalog.requestTaskOperationInterruption = (...args) => {
+    const result = request(...args);
+    requested.resolve();
+    return result;
+  };
+  const args = { context_token: f.managerToken, task_id: f.prior.id, request_id: "queued-close" };
+  const rejected = assert.rejects(f.hub.call("hub_task_complete", args), /explicitly interrupted/u);
+  await queued.promise;
+  const original = f.catalog.mcpOperation(args.request_id);
+  const stop = cancel(f, original, { original_arguments: args });
+  await requested.promise;
+  await rejected;
+  release.resolve();
+  await lock;
+  assert.equal((await stop).phase, "stopped");
+  assert.notEqual(f.tasks.task(f.prior.id).status, "done");
+  assert.equal(f.catalog.mcpOperation(args.request_id).status, "failed");
+  assert.equal(await runTaskGitCommand(["rev-parse", "HEAD"], { cwd: f.source.projectRoot }), f.source.headCommit);
+});
+
+test("offline Task cancellation refuses the running instance and then completes the same aware original", async t => {
+  const f = await claimCustodyFixture(t, { databaseName: "data/journal.sqlite" });
+  const id = "offline-claim";
+  const args = { request_id: id, task_id: f.prior.id };
+  await f.catalog.beginMcpOperation({
+    requestId: id, workspaceId: f.original.workspaceId, streamId: f.original.streamId,
+    provider: f.original.provider, threadId: f.original.threadId, toolName: "hub_task_claim",
+    argumentsHash: mcpArgumentsHash(args),
+  });
+  await f.catalog.bindTaskOperationExecution(id, f.hub.taskOperationInterruption.binding(args));
+  await f.catalog.markMcpOperationUnknown(id, new Error("owning Hub stopped before acknowledgement"));
+  const dataDir = path.join(f.root, "data");
+  const request = { dataDir, requestId: "offline-cancel", original: {
+    taskId: f.prior.id, requestId: id, argumentsHash: mcpArgumentsHash(args), revision: f.prior.revision,
+  } };
+  const guard = new SingleInstanceGuard({ dataDir, lockFile: path.join(dataDir, "bot.lock") });
+  await guard.acquire();
+  try { await assert.rejects(cancelStoppedTaskOperation(request), /still live or unknown/u); }
+  finally { await guard.release(); }
+  const before = f.catalog.mcpOperation(id);
+  assert.ok(!before.taskExecution.cancellation);
+  const result = await cancelStoppedTaskOperation(request);
+  assert.equal(result.cancellation.phase, "stopped");
+  const repeated = await cancelStoppedTaskOperation(request);
+  assert.equal(repeated.cancellation.phase, "stopped");
+  assert.equal(repeated.cancellation.requestId, id);
+  assert.deepEqual(historical(f.catalog.mcpOperation(id)), historical(before));
+  assert.equal(await runTaskGitCommand(["rev-parse", "HEAD"], { cwd: f.source.projectRoot }), f.source.headCommit);
 });
 
 test("cancellation checks exact arguments and records a different caller's identity", async t => {

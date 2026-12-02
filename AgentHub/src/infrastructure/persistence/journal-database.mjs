@@ -81,6 +81,8 @@ function configure(database) {
       ON journal_turn_index(workspace_id, completed_at_ms DESC, turn_ref);
     CREATE INDEX IF NOT EXISTS journal_turn_index_provider_idx
       ON journal_turn_index(provider, completed_at_ms DESC, turn_ref);
+    CREATE INDEX IF NOT EXISTS journal_turn_index_identity_idx
+      ON journal_turn_index(provider, thread_id, turn_id, completed_at_ms DESC, turn_ref);
     CREATE TABLE IF NOT EXISTS journal_records (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -706,38 +708,6 @@ export class JournalDatabase {
     }
   }
 
-  async testContourJournalCheckpoint() {
-    const value = storeMetadataValue(await this.#open(), "test_contour_journal_checkpoint_v1");
-    if (value.length > 4096) throw new Error("Oversized Test Contour journal checkpoint");
-    return value;
-  }
-
-  async acknowledgeTestContourJournalPage({ expectedCheckpoint, nextCheckpoint }) {
-    if (typeof nextCheckpoint !== "string" || nextCheckpoint.length > 4096) {
-      throw new Error("Invalid Test Contour journal checkpoint");
-    }
-    const next = JSON.parse(nextCheckpoint);
-    const database = await this.#open();
-    database.exec("BEGIN IMMEDIATE");
-    try {
-      const current = storeMetadataValue(database, "test_contour_journal_checkpoint_v1");
-      const revision = revisionOf(database);
-      // Capture target revision after durable import. A lost ACK is idempotent.
-      const candidate = JSON.stringify({ ...next, targetRevision: revision });
-      if (current !== expectedCheckpoint) {
-        let previous;
-        try { previous = JSON.parse(current); } catch { /* CAS fails below. */ }
-        if (!previous || JSON.stringify({ ...previous, targetRevision: next.targetRevision }) !== nextCheckpoint) {
-          const error = new Error("Test Contour journal checkpoint changed before acknowledgement");
-          error.code = "TEST_CONTOUR_CHECKPOINT_CONFLICT";
-          throw error;
-        }
-      } else writeStoreMetadataValue(database, "test_contour_journal_checkpoint_v1", candidate);
-      database.exec("COMMIT");
-      return { revision };
-    } catch (error) { database.exec("ROLLBACK"); throw error; }
-  }
-
   async ledgerStatus() {
     const database = await this.#open();
     return {
@@ -907,7 +877,8 @@ export class JournalDatabase {
       const indexRow = database.prepare(`
         SELECT turn_ref AS turnRef, completed_at_ms AS completedAtMs
         FROM journal_turn_index
-        WHERE provider = ? AND thread_id = ? AND turn_id = ? LIMIT 1
+        WHERE provider = ? AND thread_id = ? AND turn_id = ?
+        ORDER BY completed_at_ms DESC, turn_ref LIMIT 1
       `).get(identity.provider, identity.threadId, identity.turnId);
       const usageRow = tableExists(database, "usage_sync_events") ? database.prepare(`
         SELECT * FROM usage_sync_events WHERE event_id = ? LIMIT 1
@@ -1020,7 +991,6 @@ export class JournalDatabase {
       `).run(String(Number(ledger?.version) || LEDGER_VERSION));
       revision = advanceRevision(database);
       writeStoreMetadataValue(database, "journal_ingest_reset_revision", revision);
-      database.prepare("DELETE FROM journal_store_meta WHERE key = 'test_contour_journal_checkpoint_v1'").run();
       database.exec("COMMIT");
     } catch (error) {
       database.exec("ROLLBACK");
@@ -1157,10 +1127,7 @@ export class JournalDatabase {
         deleted += Number(remove.run(value.provider, value.threadId, value.turnId).changes) || 0;
       }
       revision = deleted ? advanceRevision(database) : revisionOf(database);
-      if (deleted) {
-        writeStoreMetadataValue(database, "journal_ingest_reset_revision", revision);
-        database.prepare("DELETE FROM journal_store_meta WHERE key = 'test_contour_journal_checkpoint_v1'").run();
-      }
+      if (deleted) writeStoreMetadataValue(database, "journal_ingest_reset_revision", revision);
       database.exec("COMMIT");
     } catch (error) {
       database.exec("ROLLBACK");

@@ -39,6 +39,25 @@ function fixture({
   return { service, calls };
 }
 
+test("direct final identity survives successive interstream completions and journal restore", () => {
+  const { service } = fixture();
+  const run = { provider: "codex", threadId: "test-thread", projectRoot: "C:/workspace" };
+  const origin = { kind: "interstream", workspaceId: "w", workspaceName: "W", streamId: "other",
+    streamName: "Other", provider: "codex", sourceThreadId: "origin", requestId: "priority-run" };
+  const sub = { ...run, messageOrigin: origin, clientUserMessageId: "mcp:priority-run",
+    prompt: createInterstreamMessage({ ...origin, text: "check" }) };
+  const updatedAt = "2026-11-24T05:00:00.000Z";
+  service.rememberLastMessage({ ...sub, turnId: "sub0" }, "zero", { updatedAt });
+  service.rememberLastMessage({ ...run, turnId: "mine" }, "direct", { updatedAt, terminalRevision: 2 });
+  for (const turnId of ["sub1", "sub2"]) service.rememberLastMessage({ ...sub, turnId }, "sub", { updatedAt });
+  const restored = fixture().service;
+  restored.restoreLastMessages(service.lastMessageSnapshot());
+  assert.equal(restored.lastMessageRecord(run).interstreamOnly, true);
+  assert.deepEqual(restored.lastMessageRecord(run).lastDirectFinal, { turnId: "mine", updatedAt, terminalRevision: 2 });
+  restored.rememberLastMessage({ ...run, turnId: "mine2" }, "next", { updatedAt });
+  assert.equal(restored.lastMessageRecord(run).lastDirectFinal, undefined);
+});
+
 test("RunJournalService owns bounded last-message state by task identity", () => {
   const { service } = fixture();
   const task = (threadId) => ({ provider: "codex", projectRoot: "C:/workspace", threadId });
@@ -373,6 +392,9 @@ test("RunJournalService keeps legacy files when no ledger exists", async () => {
   const missing = new Error("missing");
   missing.code = "ENOENT";
   const { service, calls } = fixture({ statImpl: async () => { throw missing; } });
-  assert.equal(await service.initialize(), null);
-  assert.equal(calls.some(([name]) => name === "retire"), false);
+  assert.equal(await service.initialize({
+    pending: [],
+    completions: Array.from({ length: 1000 }, () => ({ message: null })),
+  }), null);
+  assert.deepEqual(calls.map(([name]) => name), ["project"]);
 });

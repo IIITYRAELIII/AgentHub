@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
+import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
+import { configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
+import { terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
@@ -14,6 +17,21 @@ const NON_TERMINAL_STATUSES = new Set(["active", "inprogress", "running", "finis
 const COMPLETION_WRITER_REQUIRES_LOCK = Symbol("completion-writer-requires-lock");
 const TERMINAL_PAYLOAD_METADATA_MIGRATION_LIMIT = 200;
 const TERMINAL_PAYLOAD_METADATA_SAMPLE_CHARS = (2 * 1024 * 1024) + 1;
+
+// An empty outbox payload references the current terminal with the exact same
+// revision. Older revisions retain their own bytes in the outbox.
+const OUTBOX_COLUMNS = `
+  outbox.provider, outbox.thread_id, outbox.turn_id, outbox.terminal_revision,
+  outbox.state, outbox.attempt_count, outbox.last_error,
+  COALESCE(NULLIF(outbox.payload_json, ''), terminal.payload_json) AS payload_json,
+  outbox.command_state, outbox.command_client_user_message_id, outbox.command_last_error,
+  outbox.command_updated_at, outbox.telegram_state, outbox.telegram_intent_json,
+  outbox.telegram_delivery_id, outbox.telegram_last_error, outbox.telegram_updated_at,
+  outbox.created_at, outbox.updated_at
+`;
+const CURRENT_TERMINAL_PAYLOAD = `
+  LEFT JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
+`;
 
 function text(value) {
   return String(value ?? "").trim();
@@ -106,6 +124,7 @@ function terminalRow(row) {
 
 function outboxRow(row) {
   if (!row) return null;
+  if (row.payload_json == null) throw new Error("Terminal outbox payload reference has no exact revision");
   const state = String(row.state);
   if (!OUTBOX_STATES.has(state)) throw new Error(`invalid terminal outbox state ${state}`);
   const telegramState = String(row.telegram_state ?? "not-requested");
@@ -143,6 +162,7 @@ function outboxRow(row) {
 }
 
 function configure(database) {
+  configureReadyAnswers(database);
   database.exec(`
     CREATE TABLE IF NOT EXISTS provider_turn_terminals (
       provider TEXT NOT NULL,
@@ -181,11 +201,25 @@ function configure(database) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (provider, thread_id, turn_id, terminal_revision)
     ) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS pending_ready_answer_retired AFTER UPDATE OF state ON provider_turn_terminal_outbox
+      WHEN OLD.state IN ('pending','projecting') AND NEW.state NOT IN ('pending','projecting') BEGIN
+      DELETE FROM pending_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id
+        AND turn_id=OLD.turn_id AND revision=OLD.terminal_revision;
+    END;
+    CREATE TRIGGER IF NOT EXISTS pending_ready_answer_deleted AFTER DELETE ON provider_turn_terminal_outbox BEGIN
+      DELETE FROM pending_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id
+        AND turn_id=OLD.turn_id AND revision=OLD.terminal_revision;
+    END;
+    CREATE TRIGGER IF NOT EXISTS pending_ready_answer_corrected
+      AFTER UPDATE OF last_message_json,payload_json,terminal_revision ON provider_turn_terminals BEGIN
+      DELETE FROM pending_ready_answer WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
+    END;
     CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_pending_idx
       ON provider_turn_terminal_outbox(state, created_at, provider, thread_id, turn_id, terminal_revision);
     CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_projection_retry_idx
       ON provider_turn_terminal_outbox(state, updated_at, created_at, provider, thread_id, turn_id, terminal_revision);
   `);
+  configureTerminalReadIndexes(database);
   const terminalColumns = new Set(database.prepare("PRAGMA table_info(provider_turn_terminals)").all()
     .map((column) => String(column.name)));
   if (!terminalColumns.has("payload_bytes")) {
@@ -228,30 +262,42 @@ function configure(database) {
   ]) {
     if (!columns.has(name)) database.exec(`ALTER TABLE provider_turn_terminal_outbox ADD COLUMN ${name} ${definition};`);
   }
+  // The terminal writer stamps every command decision, including not-required.
+  // Only unstamped rows from before the command channel need their payload inspected.
+  const legacyCommandId = `COALESCE(
+    NULLIF(payload_json -> '$.history.clientUserMessageId', 'null'),
+    payload_json -> '$.completion.clientUserMessageId'
+  )`;
+  const legacyCommandCandidate = `command_state = 'not-required' AND command_updated_at IS NULL
+    AND CASE WHEN json_valid(payload_json) THEN ${legacyCommandId} NOT IN ('null', '""') ELSE 0 END`;
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_legacy_command_idx
+      ON provider_turn_terminal_outbox(provider, thread_id, turn_id, terminal_revision)
+      WHERE ${legacyCommandCandidate};
+  `);
   const legacyCommandRows = database.prepare(`
-    SELECT provider, thread_id, turn_id, terminal_revision, outbox.payload_json
-    FROM provider_turn_terminal_outbox AS outbox
+    SELECT provider, thread_id, turn_id, terminal_revision, legacy.command_id_json
+    FROM (
+      SELECT provider, thread_id, turn_id, terminal_revision, ${legacyCommandId} AS command_id_json
+      FROM provider_turn_terminal_outbox INDEXED BY provider_turn_terminal_outbox_legacy_command_idx
+      WHERE ${legacyCommandCandidate}
+    ) AS legacy
     JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
-    WHERE command_state = 'not-required'
   `).all();
   const migrateCommand = database.prepare(`
-    UPDATE provider_turn_terminal_outbox
-    SET command_state = 'intent', command_client_user_message_id = ?, command_updated_at = ?
+    UPDATE provider_turn_terminal_outbox AS o
+    SET command_state = ?, command_client_user_message_id = ?, command_updated_at = ?
     WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
-      AND command_state = 'not-required'
+      AND command_state = 'not-required' AND command_updated_at IS NULL
+      AND EXISTS (SELECT 1 FROM provider_turn_terminals t
+        WHERE (t.provider, t.thread_id, t.turn_id, t.terminal_revision) =
+          (o.provider, o.thread_id, o.turn_id, o.terminal_revision))
   `);
   const migrationAt = new Date().toISOString();
   for (const row of legacyCommandRows) {
-    const payload = parseJson(row.payload_json, {});
-    const clientUserMessageId = boundedClientUserMessageId(
-      payload?.history?.clientUserMessageId ?? payload?.completion?.clientUserMessageId,
-    );
-    if (clientUserMessageId) {
-      migrateCommand.run(
-        clientUserMessageId, migrationAt,
-        row.provider, row.thread_id, row.turn_id, row.terminal_revision,
-      );
-    }
+    const id = boundedClientUserMessageId(parseJson(row.command_id_json));
+    migrateCommand.run(id ? "intent" : "not-required", id || null, migrationAt,
+      row.provider, row.thread_id, row.turn_id, row.terminal_revision);
   }
   database.exec(`
     CREATE INDEX IF NOT EXISTS provider_turn_terminal_outbox_command_intent_idx
@@ -273,41 +319,11 @@ function selectTerminal(database, key) {
 
 function selectOutbox(database, key) {
   return outboxRow(database.prepare(`
-    SELECT provider, thread_id, turn_id, terminal_revision, state, attempt_count,
-      last_error, payload_json, command_state, command_client_user_message_id,
-      command_last_error, command_updated_at, telegram_state, telegram_intent_json,
-      telegram_delivery_id, telegram_last_error, telegram_updated_at, created_at, updated_at
-    FROM provider_turn_terminal_outbox
-    WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+    SELECT ${OUTBOX_COLUMNS}
+    FROM provider_turn_terminal_outbox AS outbox
+    ${CURRENT_TERMINAL_PAYLOAD}
+    WHERE outbox.provider = ? AND outbox.thread_id = ? AND outbox.turn_id = ? AND outbox.terminal_revision = ?
   `).get(key.provider, key.threadId, key.turnId, Number(key.terminalRevision)));
-}
-
-function selectPrecedingProjectionCompletedAt(database, key, revision, startedAt) {
-  const earlier = database.prepare(`
-    SELECT older.payload_json, older.created_at, current.status
-    FROM provider_turn_terminals AS current
-    JOIN provider_turn_terminal_outbox AS older
-      ON older.provider = current.provider AND older.thread_id = current.thread_id
-      AND older.turn_id = current.turn_id AND older.terminal_revision = current.terminal_revision - 1
-    WHERE current.provider = ? AND current.thread_id = ? AND current.turn_id = ?
-      AND current.terminal_revision = ?
-  `).get(key.provider, key.threadId, key.turnId, revision);
-  if (!earlier) return null;
-  const payload = parseJson(earlier.payload_json);
-  const completion = payload?.completion;
-  const ids = payload?.identity;
-  if (ids?.terminalRevision !== revision - 1
-    || ids.provider !== key.provider || ids.threadId !== key.threadId || ids.turnId !== key.turnId
-    || completion?.provider !== key.provider || completion.threadId !== key.threadId
-    || completion.turnId !== key.turnId || completion.status !== earlier.status) return null;
-  const completedAt = completion.completedAt;
-  if (typeof completedAt !== "string") return null;
-  const completed = Date.parse(completedAt);
-  const started = Date.parse(startedAt ?? "");
-  const recorded = Date.parse(earlier.created_at);
-  return Number.isFinite(completed) && Number.isFinite(recorded)
-    && completed <= recorded && (!Number.isFinite(started) || completed >= started)
-    ? completedAt : null;
 }
 
 function selectCompletionTime(database, terminal, startedAt = terminal?.payload?.completion?.startedAt) {
@@ -334,7 +350,8 @@ export class ProviderTurnTerminalStore {
   #mutationTimeoutMs;
   #configured = false;
 
-  constructor({ dataDir, mutationTimeoutMs = 5_000 }) {
+  constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin }) {
+    this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("ProviderTurnTerminalStore dataDir is required");
     this.#dataDir = dataDir;
     this.#mutationTimeoutMs = Math.max(1, Number(mutationTimeoutMs) || 5_000);
@@ -358,6 +375,158 @@ export class ProviderTurnTerminalStore {
     } catch (error) {
       database.close();
       throw error;
+    }
+  }
+
+  async backfillReadyAnswerTitles({ signal } = {}) {
+    await this.#repairStaleReadyAnswers(signal);
+    let changed;
+    do {
+      signal?.throwIfAborted();
+      changed = await this.#enqueue(() => {
+        signal?.throwIfAborted();
+        const db = this.#database();
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          // Old index entries predate both the title and recovery of audited root messages.
+          // Only inspect terminal payloads off the Ready path, in the same bounded page.
+          const candidates = this.lookupInterstreamOrigin ? db.prepare(`WITH pending AS (
+              SELECT provider,thread_id,turn_id,revision FROM ready_answer_title WHERE prefix IS NULL LIMIT 8
+            ) SELECT p.provider,p.thread_id AS threadId,p.turn_id AS turnId,t.payload_json FROM pending p
+              JOIN provider_turn_terminals t USING(provider,thread_id,turn_id)
+              WHERE p.revision=t.terminal_revision AND json_extract(t.payload_json,'$.history.providerStart.clientUserMessageId') LIKE 'mcp:%'`).all() : [];
+          const result = db.prepare(`UPDATE ready_answer_title AS h SET prefix=COALESCE((
+              SELECT substr(json_extract(t.last_message_json,'$.text'),1,512) FROM provider_turn_terminals t
+              WHERE t.provider=h.provider AND t.thread_id=h.thread_id AND t.turn_id=h.turn_id
+                AND t.terminal_revision=h.revision),'')
+            WHERE (provider,thread_id,turn_id) IN (
+              SELECT provider,thread_id,turn_id FROM ready_answer_title WHERE prefix IS NULL LIMIT 8
+            )`).run();
+          for (const candidate of candidates) {
+            if (readyAnswerIsInterstream(candidate, JSON.parse(candidate.payload_json), this.lookupInterstreamOrigin)) {
+              db.prepare(`UPDATE ready_answer_index SET interstream=1 WHERE provider=? AND thread_id=? AND turn_id=? AND interstream=0`)
+                .run(candidate.provider, candidate.threadId, candidate.turnId);
+            }
+          }
+          if (result.changes) db.exec("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1");
+          db.exec("COMMIT");
+          return result.changes;
+        } finally {
+          db.close();
+        }
+      });
+      if (changed === 8) await new Promise(resolve => setImmediate(resolve));
+    } while (changed === 8);
+    await this.#backfillPendingAnswers(signal);
+  }
+
+  async #repairStaleReadyAnswers(signal) {
+    let after = ["", "", ""];
+    while (true) {
+      const rows = await this.#enqueue(() => {
+        signal?.throwIfAborted();
+        const db = this.#database();
+        try {
+          // Walk compact keys without reserving the writer. Recheck under the write lock.
+          const candidates = db.prepare(`SELECT provider,thread_id,turn_id FROM stale_ready_answer
+            WHERE (provider,thread_id,turn_id) > (?,?,?) ORDER BY provider,thread_id,turn_id LIMIT 8`).all(...after);
+          if (!candidates.length) return candidates;
+          db.exec("BEGIN IMMEDIATE");
+          const stale = db.prepare(`SELECT t.terminal_revision,t.last_message_json,t.payload_json
+            FROM provider_turn_terminals t JOIN ready_answer_index i USING(provider,thread_id,turn_id)
+            WHERE t.provider=? AND t.thread_id=? AND t.turn_id=? AND i.revision<t.terminal_revision`);
+          for (const { provider, thread_id: threadId, turn_id: turnId } of candidates) {
+            const row = stale.get(provider, threadId, turnId);
+            if (row) indexReadyAnswer(db, { provider, threadId, turnId, terminalRevision: row.terminal_revision },
+              JSON.parse(row.last_message_json), JSON.parse(row.payload_json), { lookupOrigin: this.lookupInterstreamOrigin });
+          }
+          db.exec("COMMIT");
+          return candidates;
+        } finally { db.close(); }
+      });
+      if (rows.length < 8) return;
+      const last = rows.at(-1);
+      after = [last.provider, last.thread_id, last.turn_id];
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
+  async #backfillPendingAnswers(signal) {
+    // Pre-index terminals remain readable before this post-Ready pass. Never
+    // acknowledge their outbox or move a reader's cursor during migration.
+    let after = ["", "", "", 0];
+    while (true) {
+      const rows = await this.#enqueue(() => {
+        signal?.throwIfAborted();
+        const db = this.#database();
+        try {
+          db.exec("BEGIN");
+          const candidates = db.prepare(`WITH page AS MATERIALIZED (
+              SELECT o.provider,o.thread_id,o.turn_id,o.terminal_revision
+              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+              JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+                USING(provider,thread_id,turn_id,terminal_revision)
+              WHERE o.state IN ('pending','projecting')
+                AND (o.provider,o.thread_id,o.turn_id,o.terminal_revision) > (?,?,?,?)
+                AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
+                  AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)
+                AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
+                  AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)
+              ORDER BY o.provider,o.thread_id,o.turn_id,o.terminal_revision LIMIT 8
+            ) SELECT page.*,t.last_message_json,t.payload_json FROM page
+              JOIN provider_turn_terminals t USING(provider,thread_id,turn_id,terminal_revision)
+              ORDER BY page.provider,page.thread_id,page.turn_id,page.terminal_revision`).all(...after);
+          const summaries = [];
+          for (const row of candidates) {
+            const key = { provider: row.provider, threadId: row.thread_id, turnId: row.turn_id,
+              terminalRevision: row.terminal_revision };
+            let message, payload;
+            try {
+              message = JSON.parse(row.last_message_json);
+              payload = JSON.parse(row.payload_json);
+            } catch (error) {
+              if (error instanceof SyntaxError) continue;
+              throw error;
+            }
+            let missingOrigin = false;
+            const fields = readyAnswerFields(db, key, message, payload, id => {
+              const evidence = this.lookupInterstreamOrigin?.(id);
+              missingOrigin = !evidence;
+              return evidence;
+            });
+            // An absent external receipt may still arrive. Keep that exact
+            // row on the compatibility reader until its origin is decidable.
+            if (!missingOrigin) summaries.push({ ...key, completed: fields?.completed_ms ?? null,
+              interstream: fields?.interstream ?? null,
+              // Preserve the exact 512 UTF-16 units used by readyAnswerTitle,
+              // including a surrogate pair cut at the boundary.
+              prefix: fields && !fields.interstream ? Buffer.from(String(message.text).slice(0, 512), "utf16le") : null });
+          }
+          db.exec("COMMIT");
+          if (summaries.length) {
+            signal?.throwIfAborted();
+            db.exec("BEGIN IMMEDIATE");
+            const insert = db.prepare(`INSERT OR IGNORE INTO pending_ready_answer
+              SELECT $provider,$threadId,$turnId,$terminalRevision,$completed,$interstream,$prefix
+              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+              JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+                USING(provider,thread_id,turn_id,terminal_revision)
+              WHERE o.provider=$provider AND o.thread_id=$threadId AND o.turn_id=$turnId
+                AND o.terminal_revision=$terminalRevision AND o.state IN ('pending','projecting')
+                AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
+                  AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)`);
+            for (const summary of summaries) insert.run(summary);
+            db.exec("COMMIT");
+          }
+          const last = candidates.at(-1);
+          if (last) after = [last.provider, last.thread_id, last.turn_id, last.terminal_revision];
+          return candidates.length;
+        } finally {
+          db.close();
+        }
+      });
+      if (rows < 8) return;
+      await new Promise(resolve => setImmediate(resolve));
     }
   }
 
@@ -500,8 +669,27 @@ export class ProviderTurnTerminalStore {
           ...revisionIdentity,
           identity: `${key.provider}\0${key.threadId}\0${key.turnId}\0${terminalRevision}`,
         } : null;
+        const incomingCommand = terminalMessageCommandEvidence(basePayload, key);
+        const previousCommand = terminalMessageCommandEvidence(current?.payload, key);
+        const earlierRunId = current?.payload?.history?.id ?? current?.payload?.completion?.runId;
+        const incomingRunId = basePayload?.history?.id ?? basePayload?.completion?.runId;
+        const kind = basePayload?.history?.operationKind ?? basePayload?.completion?.operationKind;
+        const priorKind = current?.payload?.history?.operationKind ?? current?.payload?.completion?.operationKind;
+        const incompatibleCommand = previousCommand.id && (
+          (incomingCommand.id && incomingCommand.id !== previousCommand.id)
+          || (incomingRunId && earlierRunId && incomingRunId !== earlierRunId)
+          || (kind && priorKind && kind !== priorKind));
+        const retainStart = !incomingCommand.conflicted && !previousCommand.conflicted && !incompatibleCommand
+          && !basePayload?.history?.providerStart && previousCommand.start
+          && (!incomingCommand.id || incomingCommand.id === previousCommand.id)
+          && (!incomingRunId || incomingRunId === earlierRunId)
+          && (!kind || kind === "user-turn") && (!priorKind || priorKind === "user-turn");
         const payload = {
           ...basePayload,
+          ...(incompatibleCommand ? { commandIdentityConflicted: true } : {}),
+          ...(retainStart ? { history: { ...basePayload.history, provider: key.provider,
+            threadId: key.threadId, turnId: key.turnId, providerStart: previousCommand.start,
+            ...(earlierRunId ? { id: earlierRunId } : {}) } } : {}),
           identity: revisionIdentity,
           terminalRevision,
           lastMessage: revisionLastMessage,
@@ -512,10 +700,22 @@ export class ProviderTurnTerminalStore {
           identity: revisionIdentity,
           channel: "telegram",
         } : null;
-        const commandClientUserMessageId = boundedClientUserMessageId(
-          basePayload?.history?.clientUserMessageId ?? basePayload?.completion?.clientUserMessageId,
-        );
+        const commandClientUserMessageId = terminalMessageCommandEvidence(payload, key).id;
         const payloadJson = JSON.stringify(payload);
+        if (current) {
+          // Preserve the prior revision's raw bytes before replacing its owner.
+          // A full legacy outbox payload is already an independent revision.
+          database.prepare(`
+            UPDATE provider_turn_terminal_outbox AS outbox
+            SET payload_json = (
+              SELECT terminal.payload_json FROM provider_turn_terminals AS terminal
+              WHERE terminal.provider = outbox.provider AND terminal.thread_id = outbox.thread_id
+                AND terminal.turn_id = outbox.turn_id AND terminal.terminal_revision = outbox.terminal_revision
+            )
+            WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+              AND payload_json = ''
+          `).run(key.provider, key.threadId, key.turnId, current.terminalRevision);
+        }
         database.prepare(`
           INSERT INTO provider_turn_terminals (
             provider, thread_id, turn_id, terminal_revision, status, final_answer,
@@ -536,6 +736,7 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
+        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
           SET state = CASE
@@ -567,10 +768,9 @@ export class ProviderTurnTerminalStore {
             last_error, payload_json, command_state, command_client_user_message_id,
             command_updated_at, telegram_state, telegram_intent_json,
             telegram_updated_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, 'pending', 0, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           key.provider, key.threadId, key.turnId, terminalRevision,
-          payloadJson,
           commandClientUserMessageId ? "intent" : "not-required",
           commandClientUserMessageId || null,
           committedAt,
@@ -595,11 +795,131 @@ export class ProviderTurnTerminalStore {
       ? this.#withCompletionLock(key, () => commit(true)) : result);
   }
 
+  readStatuses({ provider, threadId, turnIds }) {
+    const statuses = new Map();
+    if (!turnIds.length) return statuses;
+    let database;
+    try {
+      database = openRuntimeDatabase(this.#dataDir, { readOnly: true });
+      const select = database.prepare(`SELECT status FROM provider_turn_terminals
+        WHERE provider = ? AND thread_id = ? AND turn_id = ?`);
+      for (const turnId of turnIds) {
+        const key = identity({ provider, threadId, turnId });
+        const row = select.get(key.provider, key.threadId, key.turnId);
+        if (row) statuses.set(key.turnId, row.status);
+      }
+    } catch (error) {
+      // An unopened or transiently unavailable ledger proves no terminal.
+      if (error?.code !== "ERR_SQLITE_ERROR") throw error;
+    } finally {
+      database?.close();
+    }
+    return statuses;
+  }
+
   get(value) {
     const key = identity(value);
     return this.#enqueue(() => {
       const database = this.#database();
       try { return selectTerminal(database, key); } finally { database.close(); }
+    });
+  }
+
+  readRevision(value, { includeCommandId = false } = {}) {
+    const key = identity(value);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        const row = database.prepare(`
+          SELECT terminal.terminal_revision AS revision, outbox.command_state, outbox.command_last_error,
+                 outbox.command_client_user_message_id AS command_id
+          FROM provider_turn_terminals AS terminal
+          LEFT JOIN provider_turn_terminal_outbox AS outbox
+            ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
+            AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
+          WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
+        `).get(key.provider, key.threadId, key.turnId);
+        return row ? {
+          terminalRevision: Number(row.revision),
+          commandAcknowledged: row.command_state === "acked" && !row.command_last_error,
+          ...(includeCommandId ? { commandId: row.command_id ?? "" } : {}),
+        } : null;
+      } finally { database.close(); }
+    });
+  }
+
+  withCurrentCommandRevision(value, commandId, operation, { requireNoCommandIntent = false } = {}) {
+    const key = identity(value);
+    return this.#enqueue(async () => {
+      const database = this.#database();
+      try {
+        // The ledger uses a separate SQLite file. Hold the terminal writer
+        // through its command CAS so a new revision cannot invalidate the proof.
+        database.exec("BEGIN IMMEDIATE");
+        const row = database.prepare(`
+          SELECT terminal.terminal_revision AS revision, outbox.command_client_user_message_id AS command_id,
+            outbox.command_state
+          FROM provider_turn_terminals AS terminal
+          LEFT JOIN provider_turn_terminal_outbox AS outbox
+            ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
+            AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
+          WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
+        `).get(key.provider, key.threadId, key.turnId);
+        const current = row?.revision === value.terminalRevision && (!row.command_id || row.command_id === commandId)
+          && (!requireNoCommandIntent || (row.command_state === "not-required" && !row.command_id));
+        const outcome = current ? await operation() : null;
+        database.exec("COMMIT");
+        return outcome;
+      } catch (error) {
+        try { database.exec("ROLLBACK"); } catch {}
+        throw error;
+      } finally {
+        database.close();
+      }
+    }, commandId);
+  }
+
+  commandRecoveryEvidence(value, terminalRevision) {
+    const key = identity(value);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        const row = database.prepare(`
+          SELECT
+            json_extract(payload_json, '$.commandIdentityConflicted') AS conflict,
+            json_extract(payload_json, '$.identity.provider') AS provider,
+            json_extract(payload_json, '$.identity.threadId') AS thread_id,
+            json_extract(payload_json, '$.identity.turnId') AS turn_id,
+            json_extract(payload_json, '$.terminalRevision') AS revision,
+            json_extract(payload_json, '$.completion.clientUserMessageId') AS completion_id,
+            json_extract(payload_json, '$.completion.runId') AS run_id,
+            json_extract(payload_json, '$.history.commandIdentityConflicted') AS history_conflict,
+            json_extract(payload_json, '$.history.clientUserMessageId') AS history_id,
+            json_extract(payload_json, '$.history.id') AS history_run_id,
+            json_extract(payload_json, '$.history.provider') AS history_provider,
+            json_extract(payload_json, '$.history.threadId') AS history_thread_id,
+            json_extract(payload_json, '$.history.turnId') AS history_turn_id,
+            json_extract(payload_json, '$.history.providerStart') AS provider_start
+          FROM provider_turn_terminal_outbox
+          WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+            AND json_valid(payload_json)
+        `).get(key.provider, key.threadId, key.turnId, terminalRevision);
+        if (!row) return null;
+        if (row.provider !== key.provider || row.thread_id !== key.threadId || row.turn_id !== key.turnId
+          || row.revision !== terminalRevision || (row.run_id && row.history_run_id && row.run_id !== row.history_run_id)) {
+          return { conflicted: true };
+        }
+        const { id, conflicted } = terminalMessageCommandEvidence({
+          commandIdentityConflicted: row.conflict === 1,
+          completion: { clientUserMessageId: row.completion_id },
+          history: {
+            commandIdentityConflicted: row.history_conflict === 1,
+            clientUserMessageId: row.history_id, provider: row.history_provider,
+            threadId: row.history_thread_id, turnId: row.history_turn_id, providerStart: parseJson(row.provider_start),
+          },
+        }, key);
+        return { id, conflicted, runId: row.run_id ?? row.history_run_id };
+      } finally { database.close(); }
     });
   }
 
@@ -662,17 +982,18 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  startupPendingCommands() {
+  startupPendingCommands({ after = null } = {}) {
     return this.#enqueue(() => {
       const database = this.#database();
       try {
         return database.prepare(`
-          SELECT outbox.* FROM provider_turn_terminal_outbox AS outbox
-          JOIN provider_turn_terminals USING (provider, thread_id, turn_id, terminal_revision)
+          SELECT ${OUTBOX_COLUMNS} FROM provider_turn_terminal_outbox AS outbox
+          JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
           WHERE command_state = 'intent'
+            ${after ? "AND (outbox.provider, outbox.thread_id, outbox.turn_id) > (?, ?, ?)" : ""}
           ORDER BY provider, thread_id, turn_id, terminal_revision
           LIMIT 100
-        `).all().map(outboxRow);
+        `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
       } finally {
         database.close();
       }
@@ -686,11 +1007,9 @@ export class ProviderTurnTerminalStore {
       const database = this.#database();
       try {
         return database.prepare(`
-          SELECT provider, thread_id, turn_id, terminal_revision, state, attempt_count,
-            last_error, payload_json, command_state, command_client_user_message_id,
-            command_last_error, command_updated_at, telegram_state, telegram_intent_json,
-            telegram_delivery_id, telegram_last_error, telegram_updated_at, created_at, updated_at
-          FROM provider_turn_terminal_outbox
+          SELECT ${OUTBOX_COLUMNS}
+          FROM provider_turn_terminal_outbox AS outbox
+          ${CURRENT_TERMINAL_PAYLOAD}
           WHERE ${filter}
           ORDER BY created_at, provider, thread_id, turn_id, terminal_revision
           LIMIT ?
@@ -706,11 +1025,9 @@ export class ProviderTurnTerminalStore {
       const database = this.#database();
       try {
         return database.prepare(`
-          SELECT provider, thread_id, turn_id, terminal_revision, state, attempt_count,
-            last_error, payload_json, command_state, command_client_user_message_id,
-            command_last_error, command_updated_at, telegram_state, telegram_intent_json,
-            telegram_delivery_id, telegram_last_error, telegram_updated_at, created_at, updated_at
-          FROM provider_turn_terminal_outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
+          SELECT ${OUTBOX_COLUMNS}
+          FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
+          ${CURRENT_TERMINAL_PAYLOAD}
           WHERE state = 'pending'
           ORDER BY updated_at, created_at, provider, thread_id, turn_id, terminal_revision
           LIMIT ?
@@ -804,7 +1121,7 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  acknowledgeCommand(value, { error = "" } = {}) {
+  acknowledgeCommand(value, { error = "", recoveredClientUserMessageId = "", readback = true } = {}) {
     const key = { ...identity(value), terminalRevision: Number(value?.terminalRevision) };
     if (!Number.isSafeInteger(key.terminalRevision) || key.terminalRevision < 1) {
       throw new Error("terminal command acknowledgement requires terminalRevision");
@@ -815,14 +1132,15 @@ export class ProviderTurnTerminalStore {
         const now = new Date().toISOString();
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
-          SET command_state = 'acked', command_last_error = ?, command_updated_at = ?, updated_at = ?
+          SET command_state = 'acked', command_last_error = ?, command_updated_at = ?, updated_at = ?,
+              command_client_user_message_id = COALESCE(command_client_user_message_id, NULLIF(?, ''))
           WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
-            AND command_state IN ('intent', 'acked')
+            AND (command_state IN ('intent', 'acked') OR (command_state = 'not-required' AND ? <> ''))
         `).run(
-          error || null, now, now,
-          key.provider, key.threadId, key.turnId, key.terminalRevision,
+          error || null, now, now, recoveredClientUserMessageId,
+          key.provider, key.threadId, key.turnId, key.terminalRevision, recoveredClientUserMessageId,
         );
-        return selectOutbox(database, key);
+        return readback ? selectOutbox(database, key) : null;
       } finally {
         database.close();
       }
@@ -834,15 +1152,15 @@ export class ProviderTurnTerminalStore {
     if (!Number.isSafeInteger(key.terminalRevision) || key.terminalRevision < 1) {
       throw new Error("terminal outbox transition requires terminalRevision");
     }
+    const resolvedCompletedAt = state === "delivered" && key.provider === "codex"
+      ? terminalCompletionTime(value.resolvedCompletedAt) : "";
     return this.#enqueue(() => {
       const database = this.#database();
       try {
-        const resolvedCompletedAt = state === "delivered" && key.provider === "codex"
-          ? terminalCompletionTime(value.resolvedCompletedAt) : "";
         let terminal = null;
         let indexCompletedAt = "";
+        if (state === "delivered") database.exec("BEGIN IMMEDIATE");
         if (resolvedCompletedAt) {
-          database.exec("BEGIN IMMEDIATE");
           terminal = selectTerminal(database, key);
           const completion = terminal?.payload?.completion;
           indexCompletedAt = terminalCompletionTime(completion?.completedAt, completion?.startedAt)
@@ -864,18 +1182,24 @@ export class ProviderTurnTerminalStore {
           state, lastError || null, now,
           key.provider, key.threadId, key.turnId, key.terminalRevision,
         );
-        const outbox = Number(result.changes) === 1 ? selectOutbox(database, key) : null;
-        if (resolvedCompletedAt) {
-          if (outbox && terminal.lastMessage) {
+        const changed = Number(result.changes) === 1;
+        const outbox = changed ? selectOutbox(database, key) : null;
+        if (state === "delivered") {
+          if (resolvedCompletedAt && outbox && terminal.lastMessage) {
             const lastMessage = { ...terminal.lastMessage, updatedAt: indexCompletedAt };
             database.prepare(`
               UPDATE provider_turn_terminals SET last_message_json = ?
               WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
             `).run(JSON.stringify(lastMessage), key.provider, key.threadId, key.turnId, key.terminalRevision);
+            indexReadyAnswer(database, key, lastMessage, terminal.payload, { lookupOrigin: this.lookupInterstreamOrigin });
+          } else if (outbox && !database.prepare(`SELECT 1 FROM ready_answer_index
+            WHERE provider=? AND thread_id=? AND turn_id=? AND revision=?`)
+            .get(key.provider, key.threadId, key.turnId, key.terminalRevision)) {
+            indexReadyAnswer(database, key, outbox.payload.lastMessage, outbox.payload, { lookupOrigin: this.lookupInterstreamOrigin });
           }
           database.exec("COMMIT");
         }
-        return outbox;
+        return changed ? selectOutbox(database, key) : null;
       } catch (error) {
         if (database.isTransaction) {
           try { database.exec("ROLLBACK"); } catch (cleanupError) {

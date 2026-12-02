@@ -4,6 +4,7 @@ import { appendFile, copyFile, mkdir, readFile, rm, stat } from "node:fs/promise
 import { createInterface } from "node:readline";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 
 import { writeTextAtomic } from "./state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
@@ -595,6 +596,184 @@ function configureRateLimitDatabase(database) {
   `);
 }
 
+export function readRateLimitHistoryFromDatabase(database, options = {}) {
+  const normalizedRange = normalizeRateLimitRange(options.range);
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const fromMs = rateLimitRangeStartMs(normalizedRange, nowMs);
+  const maximum = Math.max(50, Math.min(1_200, Number(options.maxPointsPerSeries) || 600));
+  const timeClause = fromMs == null
+    ? "observed_ms <= ?"
+    : "observed_ms BETWEEN ? AND ?";
+  const timeParameters = fromMs == null ? [nowMs] : [fromMs, nowMs];
+  // Each snapshot contains all series for its provider. Sample each
+  // provider independently in SQL, retaining the first and last sample
+  // and at most `maximum` snapshots per provider/account. Read the full
+  // payload only after the SQL windows have selected representative IDs.
+  const rows = database.prepare(`
+    WITH filtered AS (
+      SELECT id, observed_ms, provider, account_key
+      FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
+      WHERE ${timeClause}
+    ), numbered AS (
+      SELECT *,
+        ROW_NUMBER() OVER (
+          PARTITION BY provider, account_key ORDER BY observed_ms, id
+        ) AS sequence_number,
+        COUNT(*) OVER (PARTITION BY provider, account_key) AS total_count
+      FROM filtered
+    ), bucketed AS (
+      SELECT *, CASE
+        WHEN total_count <= ? THEN sequence_number - 1
+        ELSE CAST(((sequence_number - 1) * (? - 1)) / NULLIF(total_count - 1, 0) AS INTEGER)
+      END AS sample_bucket
+      FROM numbered
+    ), representatives AS (
+      SELECT *,
+        ROW_NUMBER() OVER (
+          PARTITION BY provider, account_key, sample_bucket
+          ORDER BY observed_ms, id
+        ) AS bucket_sequence
+      FROM bucketed
+    )
+    SELECT snapshot.id, snapshot.observed_at, snapshot.provider, snapshot.account_key,
+      snapshot.account_label, snapshot.account_type, snapshot.account_plan, snapshot.response_json
+    FROM representatives
+    CROSS JOIN rate_limit_snapshots AS snapshot ON snapshot.id = representatives.id
+    WHERE representatives.bucket_sequence = 1
+    ORDER BY representatives.observed_ms, representatives.id
+  `).all(...timeParameters, maximum, maximum);
+  const latestCodex = database.prepare(`
+    SELECT id, observed_at, provider, account_key, account_label, account_type,
+      account_plan, response_json FROM rate_limit_snapshots
+    WHERE id = (
+      SELECT id FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
+      WHERE provider = 'codex' AND observed_ms <= ?
+      ORDER BY observed_ms DESC, id DESC LIMIT 1
+    )
+  `).get(nowMs);
+  // For a bounded range, only the last event at/before its start can
+  // influence the first transition. Keep the historical -1 cutoff for all.
+  const cutoff = fromMs ?? -1;
+  const boundary = database.prepare(`
+    WITH snapshot_seed AS (
+      SELECT observed_ms, id AS stable_order, 0 AS event_priority
+      FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
+      WHERE provider = 'codex' AND observed_ms <= :cutoff
+      ORDER BY observed_ms DESC, id DESC LIMIT 1
+    ), manual_seed AS (
+      SELECT observed_ms, observed_ms AS stable_order, 1 AS event_priority
+      FROM rate_limit_account_events WHERE observed_ms <= :cutoff
+      ORDER BY observed_ms DESC LIMIT 1
+    ), seed AS (
+      SELECT * FROM snapshot_seed UNION ALL SELECT * FROM manual_seed
+      ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC LIMIT 1
+    )
+    SELECT seed.observed_ms,
+      COALESCE(snapshot.account_key, manual.account_key) AS account_key
+    FROM seed
+    LEFT JOIN rate_limit_snapshots AS snapshot
+      ON seed.event_priority = 0 AND snapshot.id = seed.stable_order
+    LEFT JOIN rate_limit_account_events AS manual
+      ON seed.event_priority = 1 AND manual.observed_ms = seed.stable_order
+  `).get({ cutoff });
+  const seed = fromMs == null ? null : boundary;
+
+  // The time index covers the window inputs, including snapshot rowid.
+  // Fetch display metadata only for changes and the latest row per account.
+  const accountTimeline = (timeFilter) => `
+    SELECT observed_ms, account_key, 0 AS event_priority, id AS stable_order
+    FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
+    WHERE provider = 'codex' AND ${timeFilter}
+    UNION ALL
+    SELECT observed_ms, account_key, 1 AS event_priority, observed_ms AS stable_order
+    FROM rate_limit_account_events WHERE ${timeFilter}
+  `;
+  const transitions = database.prepare(`
+    WITH timeline AS (${accountTimeline("observed_ms > :cutoff AND observed_ms <= :now")}),
+    ordered AS (
+      SELECT *,
+        LAG(account_key, 1, :boundaryKey) OVER (
+          ORDER BY observed_ms, event_priority, stable_order
+        ) AS previous_account_key
+      FROM timeline
+    )
+    SELECT observed_ms, account_key
+    FROM ordered
+    WHERE previous_account_key IS NULL OR account_key <> previous_account_key
+    ORDER BY observed_ms, event_priority, stable_order
+  `).all({ cutoff, now: nowMs, boundaryKey: boundary?.account_key ?? null });
+  const knownAccounts = database.prepare(`
+    WITH timeline AS (${accountTimeline("observed_ms <= :now AND account_key <> ''")}),
+    ranked AS (
+      SELECT *,
+        ROW_NUMBER() OVER (
+          PARTITION BY account_key
+          ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC
+        ) AS account_sequence
+      FROM timeline
+    )
+    SELECT ranked.account_key,
+      COALESCE(snapshot.account_label, manual.account_label) AS account_label,
+      COALESCE(snapshot.account_type, manual.account_type) AS account_type,
+      COALESCE(snapshot.account_plan, manual.account_plan) AS account_plan
+    FROM ranked
+    LEFT JOIN rate_limit_snapshots AS snapshot
+      ON ranked.event_priority = 0 AND snapshot.id = ranked.stable_order
+    LEFT JOIN rate_limit_account_events AS manual
+      ON ranked.event_priority = 1 AND manual.observed_ms = ranked.stable_order
+    WHERE ranked.account_sequence = 1
+    ORDER BY account_label, ranked.account_key
+  `).all({ now: nowMs });
+  if (latestCodex && !rows.some((row) => row.id === latestCodex.id)) rows.unshift(latestCodex);
+  const history = historyFromRecords(rows.map((row) => ({
+    observedAt: row.observed_at,
+    provider: row.provider,
+    account: row.account_key ? {
+      key: row.account_key,
+      label: row.account_label,
+      type: row.account_type,
+      planType: row.account_plan,
+    } : null,
+    response: JSON.parse(row.response_json),
+  })), { ...options, range: normalizedRange, nowMs });
+  const accountActivity = accountActivityFromSnapshots((seed ? [seed, ...transitions] : transitions).map((row) => ({
+    observedMs: row.observed_ms,
+    account: row.account_key ? { key: row.account_key } : null,
+  })), { fromMs, toMs: nowMs });
+  return {
+    ...history,
+    accounts: knownAccounts.map((row) => ({
+      key: row.account_key,
+      label: row.account_label,
+      type: row.account_type,
+      planType: row.account_plan,
+    })),
+    accountActivity: accountActivity.activity,
+  };
+}
+
+function readRateLimitHistoryOffThread(databaseFile, options) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./rate-limit-history-reader-worker.mjs", import.meta.url), {
+      workerData: { databaseFile, options },
+    });
+    let reply;
+    worker.once("message", (message) => { reply = message; });
+    worker.once("error", reject);
+    worker.once("exit", (code) => {
+      if (code !== 0 || !reply) {
+        reject(new Error(`Rate-limit history worker exited without a result (code ${code})`));
+      } else if (reply.error) {
+        reject(Object.assign(new Error(reply.error.message), {
+          code: reply.error.code, errcode: reply.error.errcode,
+        }));
+      } else {
+        resolve(reply.result);
+      }
+    });
+  });
+}
+
 export class RateLimitHistoryStore {
   #database = null;
   #databaseFile;
@@ -859,147 +1038,15 @@ export class RateLimitHistoryStore {
 
   read(options = {}) {
     return this.#enqueue(async () => {
-      const database = await this.#open();
-      const normalizedRange = normalizeRateLimitRange(options.range);
-      const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
-      const fromMs = rateLimitRangeStartMs(normalizedRange, nowMs);
-      const { latestCodex, rows, activityRows, knownAccounts } = await this.#retryBusy(() => {
-        const maximum = Math.max(50, Math.min(1_200, Number(options.maxPointsPerSeries) || 600));
-        const timeClause = fromMs == null
-          ? "observed_ms <= ?"
-          : "observed_ms BETWEEN ? AND ?";
-        const timeParameters = fromMs == null ? [nowMs] : [fromMs, nowMs];
-        // Each snapshot contains all series for its provider. Sample each
-        // provider independently in SQL, retaining the first and last sample
-        // and at most `maximum` representative snapshots per provider. This
-        // keeps JSON parsing and response memory bounded even for range=all.
-        const rows = database.prepare(`
-          WITH filtered AS (
-            SELECT id, observed_at, observed_ms, provider, account_key, account_label,
-              account_type, account_plan, response_json
-            FROM rate_limit_snapshots
-            WHERE ${timeClause}
-          ), numbered AS (
-            SELECT *,
-              ROW_NUMBER() OVER (
-                PARTITION BY provider, account_key ORDER BY observed_ms, id
-              ) AS sequence_number,
-              COUNT(*) OVER (PARTITION BY provider, account_key) AS total_count
-            FROM filtered
-          ), bucketed AS (
-            SELECT *, CASE
-              WHEN total_count <= ? THEN sequence_number - 1
-              ELSE CAST(((sequence_number - 1) * (? - 1)) / NULLIF(total_count - 1, 0) AS INTEGER)
-            END AS sample_bucket
-            FROM numbered
-          ), representatives AS (
-            SELECT *,
-              ROW_NUMBER() OVER (
-                PARTITION BY provider, account_key, sample_bucket
-                ORDER BY observed_ms, id
-              ) AS bucket_sequence
-            FROM bucketed
-          )
-          SELECT id, observed_at, provider, account_key, account_label, account_type,
-            account_plan, response_json
-          FROM representatives
-          WHERE bucket_sequence = 1
-          ORDER BY observed_ms, id
-        `).all(...timeParameters, maximum, maximum);
-        const latestCodex = database.prepare(`
-        SELECT id, observed_at, provider, account_key, account_label, account_type,
-          account_plan, response_json FROM rate_limit_snapshots
-        WHERE provider = 'codex' AND observed_ms <= ? ORDER BY observed_ms DESC, id DESC LIMIT 1
-      `).get(nowMs);
-        const accountTimeline = `
-          SELECT observed_at, observed_ms, account_key, account_label,
-            account_type, account_plan, 0 AS event_priority, id AS stable_order
-          FROM rate_limit_snapshots
-          WHERE provider = 'codex'
-          UNION ALL
-          SELECT observed_at, observed_ms, account_key, account_label,
-            account_type, account_plan, 1 AS event_priority, observed_ms AS stable_order
-          FROM rate_limit_account_events
-        `;
-        const seed = fromMs == null ? null : database.prepare(`
-          WITH timeline AS (${accountTimeline})
-          SELECT observed_at, observed_ms, account_key, account_label,
-            account_type, account_plan
-          FROM timeline
-          WHERE observed_ms <= ?
-          ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC LIMIT 1
-        `).get(fromMs);
-        const transitions = database.prepare(`
-          WITH timeline AS (${accountTimeline}), ordered AS (
-            SELECT observed_at, observed_ms, account_key, account_label,
-              account_type, account_plan, event_priority, stable_order,
-              LAG(account_key) OVER (
-                ORDER BY observed_ms, event_priority, stable_order
-              ) AS previous_account_key
-            FROM timeline
-            WHERE observed_ms <= ?
-          )
-          SELECT observed_at, observed_ms, account_key, account_label,
-            account_type, account_plan
-          FROM ordered
-          WHERE observed_ms > ? AND (
-            previous_account_key IS NULL OR account_key <> previous_account_key
-          )
-          ORDER BY observed_ms, event_priority, stable_order
-        `).all(nowMs, fromMs == null ? -1 : fromMs);
-        const knownAccounts = database.prepare(`
-          WITH timeline AS (${accountTimeline}), ranked AS (
-            SELECT account_key, account_label, account_type, account_plan,
-              ROW_NUMBER() OVER (
-                PARTITION BY account_key
-                ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC
-              ) AS account_sequence
-            FROM timeline
-            WHERE account_key <> '' AND observed_ms <= ?
-          )
-          SELECT account_key, account_label, account_type, account_plan
-          FROM ranked WHERE account_sequence = 1
-          ORDER BY account_label, account_key
-        `).all(nowMs);
-        return {
-          latestCodex,
-          rows,
-          activityRows: seed ? [seed, ...transitions] : transitions,
-          knownAccounts,
-        };
-      });
-      if (latestCodex && !rows.some((row) => row.id === latestCodex.id)) rows.unshift(latestCodex);
-      const history = historyFromRecords(rows.map((row) => ({
-        observedAt: row.observed_at,
-        provider: row.provider,
-        account: row.account_key ? {
-          key: row.account_key,
-          label: row.account_label,
-          type: row.account_type,
-          planType: row.account_plan,
-        } : null,
-        response: JSON.parse(row.response_json),
-      })), { ...options, range: normalizedRange, nowMs });
-      const accountActivity = accountActivityFromSnapshots(activityRows.map((row) => ({
-        observedAt: row.observed_at,
-        observedMs: row.observed_ms,
-        account: row.account_key ? {
-          key: row.account_key,
-          label: row.account_label,
-          type: row.account_type,
-          planType: row.account_plan,
-        } : null,
-      })), { fromMs, toMs: nowMs });
-      return {
-        ...history,
-        accounts: knownAccounts.map((row) => ({
-          key: row.account_key,
-          label: row.account_label,
-          type: row.account_type,
-          planType: row.account_plan,
-        })),
-        accountActivity: accountActivity.activity,
+      await this.#open();
+      const nowMs = Number(options.nowMs);
+      const request = {
+        range: normalizeRateLimitRange(options.range),
+        nowMs: Number.isFinite(nowMs) ? nowMs : Date.now(),
+        maxPointsPerSeries: Number(options.maxPointsPerSeries) || 600,
       };
+      // Keep the existing store ordering while the read runs off the Hub event loop.
+      return this.#retryBusy(() => readRateLimitHistoryOffThread(this.#databaseFile, request));
     });
   }
 

@@ -1,15 +1,15 @@
 # Agent Hub Server
 
-Native source delivery after a normal Test/Await return uses existing
+Native source delivery after a normal return from Test or Await uses existing
 `task:await-cutover` with `--returned-native-test` instead of
 `--initial-native-test`, plus `--expected-returned-result-commit` naming the
 preserved unique accepted result. All exact source/tree/branch, Task CAS/caller,
 main/dev/publication/candidate/plan/runtime arguments and `--confirm-cutover`
-remain required. SQL verifies successful Test and normal-return originals itself;
+remain required. SQL verifies successful Integrate and normal-return originals itself;
 Git requires descendant source. This does not clear refs, rewrite receipts, publish
 or install. Retry UNKNOWN with its original request and arguments. Verified installed
 native capability closes new bootstrap admissions and retains historical recovery;
-ordinary Test subsequently uses that installed owner.
+ordinary Integrate subsequently uses that installed owner.
 
 Ранние этапы запуска сохраняют строки `[startup]` в существующем `agent-hub.log`
 до открытия SQLite и запуска фоновых обработчиков. Строки связываются через PID,
@@ -136,10 +136,6 @@ SDK без пользовательского сообщения и вызова
 - `mini-app` — Telegram Mini App; автоматически включает `telegram`;
 - `android-app` — отдельное Android-приложение, не связанное с Telegram ID;
 - `shared-dashboard-bot` — единый командный Telegram-бот для добавления карточек в личный Dashboard каждого участника.
-- `test-contour` — изолированная кандидатная сборка с локальным Web UI,
-  отдельным VS Code-расширением, браузерным smoke и списком моделей
-  Luna/Fake Codex;
-  production runtime, hooks и Telegram не используются.
 
 ### Вопросы агента
 
@@ -160,127 +156,8 @@ SDK без пользовательского сообщения и вызова
 означает, что этот сценарий пройден. Выключенные профили печатают причину пропуска.
 
 
-Для проверки именно готового Windows-артефакта без повторной сборки используйте
-[проверку замены runtime](docs/release-artifact-acceptance.md). Её результат
-отдельно перечисляет подтверждённые сценарии и пробелы production parity.
+### Браузерные проверки
 
-### Тестовый контур
-
-Компонент устанавливается отдельно и не меняет production runtime:
-
-```powershell
-python install.py --enable-component test-contour
-```
-
-`npm run contour:refresh` находит управляемый worktree ветки `dev`, фиксирует
-его точный `HEAD`, собирает эти исходники в отдельный immutable runtime и
-запускает его на `127.0.0.1:8877`. `npm run contour:open` открывает
-локальный UI, `npm run contour:status` показывает candidate release и модель,
-`npm run contour:stop` останавливает только контур. Повторный `contour:refresh`
-сохраняет его изолированные данные и быстро поднимает новую кандидатную сборку
-без полного набора тестов.
-
-Установщик также ставит независимое расширение `agent-hub.agent-hub-test-contour`
-с командами `agentHubTestContour.*`. Оно подключается только к
-`AgentHub-TestContour`, имеет собственную Activity Bar-кнопку и не разделяет
-состояние панели с production-расширением.
-
-```powershell
-npm run contour:refresh
-npm run contour:clone-data
-npm run contour:open
-npm run contour:verify
-```
-
-Для многошаговой ручной проверки сначала подготовьте нужную версию и получите
-её точные `operationId`, `source.headCommit` и `releaseId` через
-`npm run contour:status -- --json`. Затем запустите foreground-команду удержания:
-
-```powershell
-npm run contour:lock -- --owner S2 --owner-provider codex --owner-thread <threadId> --owner-turn <claimedTurnId> --request-id manual-check-1 --expected-operation <operationId> --expected-head <headCommit> --expected-release <releaseId> --json
-```
-
-Команда печатает `acquisitionId` и `releaseToken`, а затем остаётся запущенной,
-удерживая тот же per-root interprocess lock, которым пользуются `refresh`,
-`stop`, `verify`, clone/adopt и uninstall. В другом терминале можно проверить
-владельца командой `npm run contour:lock-status -- --json`. `threadId` берётся
-из текущего Agent Hub context, а `claimedTurnId` — из результата штатного
-`hub_task_claim` этого же хода; helper до захвата подтверждает эту точную
-активную запись в основном Hub и продолжает следить за её terminal receipt.
-Для нестандартной установки путь к её data directory задаётся явно через
-`--owner-runtime-data <path>`; по умолчанию используется штатный production
-Agent Hub. Сразу после
-завершения, ошибки или отмены проверки освободите именно этот захват:
-
-```powershell
-npm run contour:unlock -- --request-id manual-check-1 --acquisition <acquisitionId> --release-token <releaseToken> --json
-```
-
-Повтор команды с тем же `request-id` возвращает тот же захват или его уже
-завершённую квитанцию. Чужой либо устаревший unlock не освобождает новый lock.
-Обычные `refresh`, `stop` и `verify` не обходят ручной захват: они ждут тот же
-lease до 10 минут, после чего завершаются ошибкой ожидания, если тестовая сессия
-ещё не освободила контур. Это ожидание не является отдельной очередью операций.
-В `lock-status` состояние `stale` означает лишь, что сохранённая ручная
-квитанция больше не совпадает с текущим operation lock; вложенное поле `lock`
-нужно проверить отдельно, потому что другой refresh/stop/verify всё ещё может
-владеть корнем.
-Foreground-владелец освобождает lock при штатном unlock и обработанной отмене;
-provider-run terminal ledger привязанного хода (`completed`, `failed` или
-`aborted`) для Codex и Claude, включая отмену хода при всё ещё живом helper,
-также штатно завершает удержание. Для Codex сохраняется и прежний terminal
-receipt. Простое исчезновение active-run без точного terminal evidence считается
-неизвестным исходом и lock не снимает. После
-аварийной смерти самого helper его PID следующий владелец восстанавливает
-канонический lock только по подтверждённой смерти, а не по возрасту или
-heartbeat. Захват делается после подготовки и повторно сверяет точную версию и
-активность хода уже внутри lock, закрывая обе гонки. Не удерживайте его во время
-разработки, исправлений, локальных тестов, ревью или ожидания человека.
-
-`contour:clone-data` делает согласованный SQLite backup текущего production
-`journal.sqlite`, сохраняет прежнюю базу контура и запускает контур с копией.
-Workspace, Stream, Dashboard, журнал, статистика и история лимитов сохраняются;
-все Stream переводятся на `fake-codex`, боевые provider thread-id
-отвязываются, а runtime/project-пути активных ходов заменяются synthetic project
-контура. Immutable release archive/evidence не переписывается. Provider task read model очищается, чтобы startup не привязал
-production Thread заново; завершённая история остаётся в каноническом журнале.
-Транспортный `runtime.sqlite`, receipts, locks и секреты не копируются.
-Каждый Workspace получает рабочую директорию synthetic project контура и
-выключенный release workflow: иначе Stream с пустой рабочей директорией
-унаследовал бы production-путь Workspace. Исторические Task Git-ссылки сохраняют
-Task, ветку и result commit, но их репозиторий переназначается на несуществующий
-путь `detached-git/<ключ репозитория>` внутри контура. Поэтому удаление или
-закрытие клонированной Task падает в контуре и не удаляет ветки и refs в
-production-репозитории.
-
-Для проверки восстановления с исходными Workspace/Stream/Thread, очередью и
-квитанциями добавлен [recording-контур](docs/recording-contour.md). Он использует
-общий снимок трёх SQLite и JSON-очередей, отдельную рабочую копию и локальный
-провайдер с явными результатами сценария. Обычный `clone-data` не заменяет этот
-сценарий и отказывается изменять уже подготовленный recording-контур.
-
-Test Contour всегда один и собирается из локальной ветки `dev`. Task-ветки
-попадают в него после перехода в `Awaiting implementation`; отдельные runtime
-для веток не создаются. Статус контура хранит точный показанный head `dev`.
-Новая candidate-сборка подготавливается до остановки текущего runtime, поэтому
-ошибка Git или подготовки не гасит уже работающий контур.
-
-Обычный boot/default контура использует `fake-codex`, а в том же списке моделей
-Stream доступна `gpt-5.6-luna`: она обращается к Codex и расходует лимиты аккаунта.
-Spark исключён из новых запусков. Fake Codex работает только внутри
-marker-owned Test Contour: любой отправленный ему пользовательский ход
-завершается локальным ответом `Принято`, поэтому им можно проверять intake,
-очередь, live/history projection, финал и доставку без вызова модели. Внутренний
-stdio-мультиплексор сохраняет один provider identity `codex`, но маршрутизирует
-каждый turn по выбранной модели; production runtime этот fake не использует.
-
-`contour:verify` заново собирает candidate, запускает headless Edge, проверяет
-загрузку и переключение основных экранов, отправляет сообщение через настоящий
-Web UI локальному `fake-codex` и сохраняет screenshot вне Git в каталоге
-компонента. Независимые проверки запускаются с явным
-аргументом `--test-contour`, после автоматических тестов и до первого внешнего
-deploy. Без этого аргумента релиз не требует установленный компонент и
-пропускает контур.
 Для локальной автоматизации Web UI в `devDependencies` закреплён
 `playwright@1.62.1`. Он запускает установленный Microsoft Edge через канал
 `msedge`; отдельный Chromium скачивать командой `playwright install` не нужно.
@@ -298,14 +175,6 @@ Google Chrome. Для изолированной QA-копии Chrome опера
 LOCALAPPDATA. Без явного QA-файла остаётся обычный Chrome channel; отсутствие
 браузера означает отказ проверки, а не SKIP. Установка браузера, изменение
 профилей пользователя и глобальных политик этим файлом не выполняются.
-
-Telegram внутри контура полностью loopback-синтетический, Sentry выключен, а
-Codex получает только отдельный synthetic project с `workspace-write`.
-Контур обрабатывает собственные Codex rollout и каждые пять минут записывает
-Codex-лимиты в свою SQLite; фоновый опрос Claude в Codex-only контуре выключен.
-Для авторизации в отдельный `codex-home` контура копируется только локальный
-`auth.json`; production sessions, archived sessions, config, hooks и MCP туда не
-переносятся.
 
 `mini-app` и `android-app` автоматически запускают общий внутренний Web App. Worker, quick tunnel и прямой HTTPS-шлюз являются способами его публикации; голосовой ввод и озвучка включаются своими настройками.
 При публикации через Worker общий транспорт Telegram Mini App, Android App и Web App использует короткие подписанные запросы с клиентской паузой. Durable Objects не держат long poll и могут гибернировать между запросами, что не расходует free-tier duration во время ожидания. Текущее состояние интерфейса публикуется отдельно одной версионированной snapshot-проекцией на разрешённого пользователя и читается через `/api/snapshot`, не создавая сохраняемую команду на каждый UI-poll. Изменяющие команды остаются в Durable-очереди, но выбираются по ограниченному временному индексу доступности; завершённая история не сканируется при постановке, ожидании результата и получении следующей команды.
@@ -404,7 +273,7 @@ Hub фиксирует весь Task-worktree локальным commit, пол�
 Конфликт merge показывается явно, но не запрещает выбранный пользователем статус.
 
 Если принятый локальный `main` уже ушёл вперёд опубликованного коммита, а
-управляемый `dev` сохранил результаты других Test, оператор сначала отдельно
+управляемый `dev` сохранил результаты других операций Integrate, оператор сначала отдельно
 сверяет и принимает точные новые коммиты `main`. Затем доступна одна явная
 операция `npm run release:policy -- task-dev-bootstrap enable --project-root
 <repository> --accepted-main <sha> --expected-dev <sha> --published-revision
@@ -421,7 +290,7 @@ Hub фиксирует весь Task-worktree локальным commit, пол�
 
 Механизм выпуска удалён. Настройки "Ветки задач" и "Приёмка задач"
 сохраняют управляемые Task-ветки и полномочия приёмки; release API/worker они не
-включают. Test интегрирует результат в dev, Await — в PreRelease с прежними
+включают. Integrate интегрирует результат в dev и устанавливает Test. Accept интегрирует результат в PreRelease и устанавливает Await с прежними
 проверками содержимого, истории, полномочий и CAS. Сохранённые пользовательские
 правила и исторические данные автоматически не переписываются.
 
@@ -494,7 +363,7 @@ Workspace; заголовки статусов общие и закреплен�
 в `dev`, а затем одним CAS обновляет workflow-статус и Git references. Empty diff
 возвращается как `no_result`; конфликт или ошибка Git сохраняют прежние статус и
 references. `Awaiting implementation` не создаёт новый result: он проверяет уже
-принадлежащий Test результат и его интеграцию, включает его в композицию
+результат операции Integrate и его интеграцию, включает его в композицию
 `PreRelease` и только после успеха фиксирует статус одним CAS. `Done` опирается
 на проверенную публикацию и не создаёт результат. `Done` становится
 release-completion evidence только после проверенного production-релиза.

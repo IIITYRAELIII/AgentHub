@@ -11,6 +11,104 @@ async function attach(page, size = 2 * 1024 * 1024 + 7) {
 }
 async function persisted(page) { return page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), draftKey); }
 
+async function openLiveQueueFixture(page, { steerAccepted } = {}) {
+  const current = snapshot();
+  Object.assign(current.tasks[0], { running: true, run: {
+    turnId: "running-turn", operationKind: "user-turn", projectionState: "active",
+  } });
+  await openFixture(page, { fixtureSnapshot: current });
+  await page.evaluate((steerAccepted) => {
+    const bridge = window.__agentHubVscode;
+    const post = bridge.postMessage;
+    const respond = (message, result, error) => queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
+      data: { type: "agenthub:control-result", id: message.id, ok: !error, result, error },
+    })));
+    let replyToSteer;
+    let steerReplied = false;
+    window.__queueControlCalls = [];
+    bridge.postMessage = (message) => {
+      if (message.action === "send-message") {
+        window.__queueControlCalls.push(message);
+        return;
+      }
+      if (message.action === "snapshot") {
+        if (steerReplied) respond(message, null, "Fixture snapshot read failed");
+        return;
+      }
+      if (message.action === "deferred-input") {
+        window.__queueControlCalls.push(message);
+        if (message.params.action === "steer") {
+          replyToSteer = () => {
+            steerReplied = true;
+            const { clientUserMessageId, threadId } = window.__queueControlCalls[0].params;
+            if (steerAccepted) {
+              respond(message, { accepted: true, steered: true, turnId: "running-turn", threadId, clientUserMessageId });
+            } else {
+              respond(message, null, "Fixture steer refused");
+            }
+          };
+        } else {
+          respond(message, { accepted: true });
+        }
+        return;
+      }
+      post(message);
+    };
+    window.__replyToSteer = () => replyToSteer();
+    window.__confirmQueueAdmission = () => {
+      const send = window.__queueControlCalls[0];
+      const { provider, threadId, streamId, clientUserMessageId } = send.params;
+      const id = "exact-admitted-item";
+      respond(send, { accepted: false, deferred: true, queued: true, reason: "task-running",
+        provider, threadId, streamId, clientUserMessageId, id,
+        queueAdmission: { id, createdAt: new Date().toISOString(), queueOrder: 17 } });
+    };
+  }, steerAccepted);
+  await page.locator("[data-composer-input]").fill("Queue this before any refresh");
+  await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
+  await page.waitForFunction(() => window.__queueControlCalls.length === 1);
+  assert.equal(await page.locator(".queue-item [data-action='queue-pause']").count(), 0);
+  await page.evaluate(() => window.__confirmQueueAdmission());
+  const row = page.locator(".queue-item[data-queue-id='exact-admitted-item']");
+  await row.locator("[data-action='queue-edit']").waitFor({ state: "visible", timeout: 5_000 });
+  return row;
+}
+
+test("an exact queue admission enables its controls before the next snapshot", { timeout: 20_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const row = await openLiveQueueFixture(page);
+    await row.locator("[data-action='queue-pause']").click();
+    await page.waitForFunction(() => window.__queueControlCalls.length === 2);
+    assert.deepEqual(await page.evaluate(() => {
+      const { id, action } = window.__queueControlCalls[1].params;
+      return { id, action };
+    }), { id: "exact-admitted-item", action: "pause" });
+  } finally {
+    await browser.close();
+  }
+});
+
+for (const steerAccepted of [true, false]) {
+  test(`exact queue admission stays ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} when snapshot fails`, { timeout: 20_000 }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage();
+      const row = await openLiveQueueFixture(page, { steerAccepted });
+      await row.locator("[data-action='queue-steer']").click();
+      await page.waitForFunction(() => window.__queueControlCalls.length === 2);
+      assert.equal(await page.locator(".queue-item").count(), 0);
+      await page.evaluate(() => window.__replyToSteer());
+      await page.waitForFunction(() => window.__toastHistory.some(message => message.includes("Fixture snapshot read failed")));
+      assert.equal(await page.locator(".queue-item").count(), steerAccepted ? 0 : 1);
+      if (!steerAccepted) assert.equal(await row.locator("[data-action='queue-steer']").isEnabled(), true);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
 test("upload hides header actions only while active and keeps the separate queue", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -152,7 +250,9 @@ test("browser resumes an unreceived begin under one upload and message identity 
     await page.locator("[data-composer]").evaluate((form) => form.requestSubmit());
     await page.locator("[data-upload-resume]").waitFor({ state: "visible" });
     await firstTraceFailure.promise;
-    assert.ok((await page.evaluate(() => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]"))).length > 0,
+    const retainedUpload = (id) => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]")
+      .some((event) => event.stage === "attachment-upload" && event.metadata?.uploadId === id);
+    assert.ok(await page.evaluate(retainedUpload, original),
       "failed telemetry remains in bounded browser storage");
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);
     await page.locator("[data-upload-resume]").click();
@@ -163,7 +263,8 @@ test("browser resumes an unreceived begin under one upload and message identity 
     const uploads = await page.evaluate(() => JSON.parse(localStorage.getItem("fixture:upload-log") ?? "[]"));
     assert.equal(uploads.filter((entry) => entry.method === "POST" && !entry.id).length, 1);
     assert.ok(uploads.every((entry) => !entry.id || entry.id === original));
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]").length === 0);
+    await page.waitForFunction(id => !JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]")
+      .some((event) => event.stage === "attachment-upload" && event.metadata?.uploadId === id), original);
     const spans = batches.filter((event) => event.stage === "attachment-upload");
     assert.ok(spans.some((event) => event.metadata.action === "pause-wait"));
     assert.ok(spans.some((event) => event.metadata.action === "begin-recovery"));

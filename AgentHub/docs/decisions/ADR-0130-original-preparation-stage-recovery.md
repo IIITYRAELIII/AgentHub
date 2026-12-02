@@ -42,7 +42,7 @@ from current state or an administrative approval.
 The independent accepted-main bootstrap keeps its existing publication,
 generation, ancestry, preservation, process and lease/CAS guards. Its preview
 and execution are separate from preparation recovery. No shared dev, primary,
-runtime, Contour, publication or cleanup effects belong to this source change.
+runtime, publication or cleanup effects belong to this source change.
 
 Removal condition: no special historical inference exists to retain. NULL
 stages remain readable indefinitely as unknown history. Additional recovery

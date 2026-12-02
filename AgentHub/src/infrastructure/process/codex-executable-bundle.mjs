@@ -84,7 +84,7 @@ export async function inspectCodexExecutableBundle(candidate, {
     });
   });
   files.sort((left, right) => left.name.localeCompare(right.name, "en"));
-  const recordedMainName = recordedFiles || verifiedMainSha256 !== undefined ? mainName : undefined;
+  const recordedMainName = recordedFiles !== null || verifiedMainSha256 !== undefined ? mainName : undefined;
   if ((recordedMainName && !files.some(file => file.name === recordedMainName))
       || (expectedBundle && !sameBundleFiles(files, expectedBundle.files))) {
     // Preserve the main mismatch outcome even when another bundle member disappeared.

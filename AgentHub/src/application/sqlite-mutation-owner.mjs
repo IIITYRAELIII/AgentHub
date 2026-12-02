@@ -3,7 +3,8 @@ import { assertTaskOperationExecuting } from "../ports/task-operation-execution-
 
 const WORKSPACE_MUTATIONS = new Set([
   "ensureExperiments", "createWorkspace", "createWorkspaceWithStream", "renameWorkspace", "updateWorkspaceComment",
-  "updateWorkspaceSettings", "moveWorkspaceToFolder", "renameWorkspaceFolder",
+  "updateWorkspaceSettings",
+  "workspaceFolderCommand", "previewWorkspaceFolderDeletion",
   "archiveWorkspace", "restoreWorkspace", "deleteArchivedWorkspace",
   "updateWorkspaceDeveloperRules", "recordWorkspaceEvent", "beginMcpOperation",
   "bindMcpOperationInterstreamContentHash", "bindTaskOperationExecution", "requestTaskOperationInterruption", "finishTaskOperationInterruption",
@@ -18,6 +19,7 @@ const WORKSPACE_MUTATIONS = new Set([
 ]);
 
 const WORKSPACE_READS = new Set([
+  "workspaceFolderCatalog", "workspaceFolderCommandResult",
   "archivedWorkspaces", "releaseWorkflowEnabledForThread", "workspaceDeveloperRules", "workspaceEvents", "findDeletePreviewForOriginal",
   "claimCustodyForOriginal", "claimCustodyForTask", "claimCustodyNamespaceForTask", "claimCustodyTaskSnapshot", "mcpOperation", "pendingMcpOperations", "mcpOperations", "interstreamOriginForClientMessage", "preparationIsolationAuthority",
   "workspace", "workspaceBySystemKey", "stream", "streamDeveloperRules", "developerRulesForThread",
@@ -31,7 +33,8 @@ const TASK_MUTATIONS = new Set([
   "applyTriage", "markTriageFailed", "retryTriage", "move", "reassignWorkspace",
   "assignWorkspaceTaskNumbers", "moveColumn", "setNotesComment", "prepareStart",
   "admitPreparedStart", "cancelPreparedStart", "fencePreparedStartCancellation",
-  "completePreparedStartCancellation", "markStarted", "complete", "commitRetainedArchive", "reassignCard", "setWorkflowStatus", "claim",
+  "completePreparedStartCancellation", "recoverRejectedStart", "markStarted", "complete",
+  "commitRetainedArchive", "reassignCard", "setWorkflowStatus", "claim",
   "requestWorkflowStatus", "beginLifecycleTransition", "admitInterruptedAwaitPromotion", "recordWorkflowAdmissionRefusal", "recordUnadmittedAwaitRefusal", "failLifecycleTransition", "resumeConfirmedDeleteTransition",
   "commitWorkflowTransition", "commitSquashTransferTransition", "rollbackWorkflowOutcome", "recordArchivePreview", "finalizeCleanupTransition", "recordTaskTurn",
   "recordTaskGitReference", "adoptLegacyGitReference", "remove", "setCaptureEnabled",
@@ -43,9 +46,9 @@ const TASK_MUTATIONS = new Set([
 const TASK_MANAGED_EFFECTS = new Set(["deliverChecklistEvents"]);
 
 const TASK_READS = new Set([
-  "task", "list", "pendingTriage", "orderedColumnIds", "notesComment", "claimedTaskForTurn",
+  "task", "list", "retentionTasks", "pendingTriage", "orderedColumnIds", "notesComment", "claimedTaskForTurn",
   "claimBindingForOperation", "assignmentOutcome",
-  "lifecycleTransition", "lifecycleOutcome", "releaseTasks", "captureEnabled", "mutationDiagnostics", "close",
+  "assertTaskWorkOpen", "lifecycleTransition", "lifecycleOutcome", "releaseTasks", "releaseTasksSnapshot", "integrateReceiptForRelease", "captureEnabled", "mutationDiagnostics", "close",
   "selectedCompositionForRelease",
   "committedNativeTestForDev",
   "returnedNativeTestPriorResult",

@@ -16,6 +16,11 @@ function requiredFunction(value, name) {
   return value;
 }
 
+const TRACED_ACTIONS = new Set([
+  "move", "pause", "resume", "steer", "cancel", "queue", "retry", "new", "force",
+  "composer-prepare", "composer-commit", "composer-release", "edit",
+]);
+
 export class DesktopDeferredInputService {
   #d;
   #actions = new Map();
@@ -37,7 +42,7 @@ export class DesktopDeferredInputService {
     this.#d.createComposerTransferId ??= randomUUID;
   }
 
-  handle(params, context = null) {
+  handle(params, context = null, trace = null) {
     const id = String(params.id ?? "");
     const action = String(params.action ?? "");
     if (!id) throw new Error("Не указан идентификатор сообщения");
@@ -47,7 +52,16 @@ export class DesktopDeferredInputService {
       ? `${action}\0${String(params.text ?? "").trim()}`
       : action === "move" ? `${action}\0${String(params.direction ?? "")}`
       : action === "cancel" ? `${action}\0${String(params.clientUserMessageId ?? "")}` : action;
-    return this.#withAction(id, actionKey, () => this.#execute(id, action, params, context));
+    const commandTrace = this.#d.commandTrace;
+    const measure = trace?.commandId && commandTrace?.measureBestEffort
+      ? (phase, operation) => commandTrace.measureBestEffort({
+        commandId: trace.commandId, transport: trace.transport, stage: `deferred-${phase}`,
+        metadata: { action: "deferred-input", subaction: TRACED_ACTIONS.has(action) ? action : "unknown",
+          ...(trace.wireRequestId ? { wireRequestId: trace.wireRequestId } : {}) },
+      }, operation)
+      : (_phase, operation) => operation();
+    return measure("action", () => this.#withAction(id, actionKey,
+      () => measure("execute", () => this.#execute(id, action, params, context, measure))));
   }
 
   #withAction(id, action, operation) {
@@ -64,12 +78,15 @@ export class DesktopDeferredInputService {
     });
   }
 
-  async #execute(id, action, params, context) {
+  async #execute(id, action, params, context, measure) {
     const d = this.#d;
-    await d.composerTransfers.ready?.();
+    const save = () => measure("state-save", () => d.saveState());
+    await measure("composer-ready", () => d.composerTransfers.ready());
     const projectedItem = d.pendingInputs.get(id) ?? d.queuedInputs.get(id);
     const item = projectedItem ?? (action === "cancel"
-      ? await d.findDurableInput?.({ id, clientUserMessageId: params.clientUserMessageId }) : null);
+      ? await measure("durable-lookup", () => d.findDurableInput?.({
+        id, clientUserMessageId: params.clientUserMessageId,
+      })) : null);
     if (item && params.clientUserMessageId && item.clientUserMessageId !== params.clientUserMessageId) {
       throw new Error("Идентификатор исходного сообщения не совпадает");
     }
@@ -81,9 +98,9 @@ export class DesktopDeferredInputService {
       if (completed?.steered === true) return completed;
       throw new Error("Сохранённое сообщение уже обработано");
     }
-    if (action === "composer-prepare") return this.#prepareComposerTransfer(item);
-    if (action === "composer-commit") return this.#commitComposerTransfer(item, params.token);
-    if (action === "composer-release") return this.#releaseComposerTransfer(item, params.token);
+    if (action === "composer-prepare") return this.#prepareComposerTransfer(item, save);
+    if (action === "composer-commit") return this.#commitComposerTransfer(item, params.token, save, measure);
+    if (action === "composer-release") return this.#releaseComposerTransfer(item, params.token, save);
     if (item.composerTransfer) {
       throw new Error("Сообщение уже возвращается в композер");
     }
@@ -110,7 +127,7 @@ export class DesktopDeferredInputService {
         [siblings[index], siblings[nextIndex]] = [siblings[nextIndex], siblings[index]];
         siblings.forEach((candidate, order) => { candidate.queueOrder = order; });
         try {
-          await d.saveState();
+          await save();
         } catch (error) {
           for (const [candidate, descriptors] of previous) this.#restoreItemState(candidate, descriptors);
           throw error;
@@ -128,7 +145,7 @@ export class DesktopDeferredInputService {
       delete item.lastErrorCode;
       delete item.recheckRequested;
       try {
-        await d.saveState();
+        await save();
       } catch (error) {
         this.#restoreItemState(item, previous);
         if (wasScheduled) d.scheduleQueued(item, 0);
@@ -143,7 +160,7 @@ export class DesktopDeferredInputService {
       delete item.lastError;
       delete item.lastErrorCode;
       if (item.waitReason === "provider-thread-active") item.recheckRequested = true;
-      await d.saveState();
+      await save();
       d.scheduleQueued(item, 0);
       return {
         accepted: true,
@@ -161,30 +178,40 @@ export class DesktopDeferredInputService {
         throw new Error("Сообщение уже отправляется; изменить текущий ход нельзя");
       }
       const destination = d.queuedInputs.has(id) ? "queued" : "pending";
-      d.cancelSchedule(id);
+      const previous = this.#itemState(item);
+      const wasScheduled = d.cancelSchedule(id);
       d.pendingInputs.delete(id);
       d.queuedInputs.delete(id);
       item.manualAction = "steer";
       d.pendingInputs.set(id, item);
-      await d.saveState();
       try {
-        const result = await d.steerActiveInput({
+        const owned = await measure("steer-reservation", () => d.reserveSteer?.(item));
+        if (owned !== true) await save();
+      } catch (error) {
+        d.pendingInputs.delete(id);
+        this.#restoreItemState(item, previous);
+        (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
+        if (wasScheduled) d.scheduleQueued(item, 0);
+        throw error;
+      }
+      try {
+        const result = await measure("provider-steer", () => d.steerActiveInput({
           input: item.input,
           target: this.#binding(item),
           clientUserMessageId: item.clientUserMessageId,
-        });
+        }));
         d.pendingInputs.delete(id);
         delete item.manualAction;
         d.updateReceipt(item, "steered", result);
-        await d.saveState();
-        await d.updateMessage(item, "⚠️ Сообщение добавлено в текущий ход.");
+        await save();
+        await measure("presentation", () => d.updateMessage(item, "⚠️ Сообщение добавлено в текущий ход."));
         d.scheduleNext(item);
         return { accepted: true, ...result };
       } catch (error) {
         d.pendingInputs.delete(id);
         delete item.manualAction;
         (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
-        await d.saveState();
+        await save();
         if (destination === "queued") d.scheduleQueued(item, 500);
         throw error;
       }
@@ -196,7 +223,7 @@ export class DesktopDeferredInputService {
       const destination = d.pendingInputs.has(id) ? "pending" : "queued";
       // The canonical transition owns cancellation. A missing RAM projection is
       // never recreated when the durable owner refuses or cannot confirm it.
-      const cancelled = await d.persistCancellation?.(item);
+      const cancelled = await measure("durable-cancel", () => d.persistCancellation?.(item));
       if (!projectedItem && cancelled?.owned !== true) {
         throw new Error("Отмена исходного сообщения не подтверждена");
       }
@@ -204,7 +231,7 @@ export class DesktopDeferredInputService {
       d.pendingInputs.delete(id);
       d.queuedInputs.delete(id);
       try {
-        if (cancelled?.owned !== true) await d.saveState();
+        if (cancelled?.owned !== true) await save();
       } catch (error) {
         (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
         if (wasScheduled) d.scheduleQueued(item, 0);
@@ -214,9 +241,9 @@ export class DesktopDeferredInputService {
         cancellationScope: "future-hub-dispatch", providerEffectOutcome: "unknown",
       });
       if (!cancelled?.duplicate) {
-        await d.cleanupFiles(item);
-        await d.updateMessage(item, "❌ Сохранённое сообщение отменено.");
-        d.scheduleNext(item);
+        await measure("attachment-cleanup", () => d.cleanupFiles(item));
+        await measure("presentation", () => d.updateMessage(item, "❌ Сохранённое сообщение отменено."));
+        if (!(context?.source === "desktop-control" && params.manualLockRelease === true)) d.scheduleNext(item);
       }
       return { accepted: true, id, clientUserMessageId: item.clientUserMessageId,
         cancelled: true, cancellationScope: "future-hub-dispatch",
@@ -238,7 +265,7 @@ export class DesktopDeferredInputService {
       delete item.laneReleased;
       d.queuedInputs.set(id, item);
       try {
-        await d.saveState();
+        await save();
       } catch (error) {
         d.queuedInputs.delete(id);
         this.#restoreItemState(item, previous);
@@ -246,7 +273,7 @@ export class DesktopDeferredInputService {
         throw error;
       }
       d.updateReceipt(item, "queued");
-      await d.updateMessage(item, `⏳ Сообщение поставлено в очередь потока «${item.taskTitle}».`);
+      await measure("presentation", () => d.updateMessage(item, `⏳ Сообщение поставлено в очередь потока «${item.taskTitle}».`));
       d.scheduleQueued(item, 500);
       return { accepted: true, message: "Сообщение поставлено в очередь" };
     }
@@ -267,13 +294,13 @@ export class DesktopDeferredInputService {
       delete item.manualPaused;
       delete item.recheckRequested;
       d.pendingInputs.set(id, item);
-      await d.saveState();
+      await save();
       try {
-        await d.selectTask(binding, d.clientContext(context, "desktop"));
-        const createResult = await d.dispatchCommand("task.create", {
+        await measure("select", () => d.selectTask(binding, d.clientContext(context, "desktop")));
+        const createResult = await measure("create", () => d.dispatchCommand("task.create", {
           provider: binding.provider,
           streamId: binding.streamId,
-        }, d.clientContext(context, "desktop"));
+        }, d.clientContext(context, "desktop")));
         const selectedTask = d.selectedTask();
         const createdTask = createResult?.createdTask ?? {};
         const newTarget = {
@@ -285,7 +312,7 @@ export class DesktopDeferredInputService {
           threadId: createdTask.threadId ?? selectedTask.threadId,
           taskTitle: createdTask.taskTitle ?? createdTask.title ?? d.activeTitle(),
         };
-        const startedRun = await d.startDeferred({
+        const startedRun = await measure("provider-start", () => d.startDeferred({
           ...item,
           ...newTarget,
           input: item.input,
@@ -293,7 +320,7 @@ export class DesktopDeferredInputService {
           forceSpeechButton: item.forceSpeechButton === true,
           persistentFiles: item.persistentFiles === true,
           telegramDeliveryRequested: false,
-        });
+        }));
         if (startedRun && item.persistentFiles) {
           startedRun.messageAttachments = d.describeAttachments(item.temporaryFiles);
         }
@@ -301,15 +328,16 @@ export class DesktopDeferredInputService {
         delete item.manualAction;
         delete item.waitReason;
         d.updateReceipt(item, "started", startedRun);
-        await d.saveState();
-        await d.updateMessage(item, `🆕 Сообщение отправлено в новый поток «${d.activeTitle()}».`);
+        await save();
+        await measure("presentation", () => d.updateMessage(item, `🆕 Сообщение отправлено в новый поток «${d.activeTitle()}».`));
         d.scheduleNext(item);
-        return { accepted: true, message: "Сообщение отправлено в новый поток", snapshot: await d.snapshot() };
+        return { accepted: true, message: "Сообщение отправлено в новый поток",
+          snapshot: await measure("snapshot", () => d.snapshot()) };
       } catch (error) {
         d.pendingInputs.delete(id);
         delete item.manualAction;
         (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
-        await d.saveState();
+        await save();
         if (destination === "queued") d.scheduleQueued(item, 500);
         throw error;
       }
@@ -317,8 +345,8 @@ export class DesktopDeferredInputService {
     if (!d.pendingInputs.has(id)) throw new Error("Сообщение уже находится в очереди");
     if (action === "force") {
       if (item.allowForce !== true) throw new Error("Принудительный запуск для этого сообщения не разрешён");
-      await d.selectTask(binding, d.clientContext(context, "desktop"));
-      const outcome = await d.startTurn(item.input, item.temporaryFiles ?? [], {
+      await measure("select", () => d.selectTask(binding, d.clientContext(context, "desktop")));
+      const outcome = await measure("provider-start", () => d.startTurn(item.input, item.temporaryFiles ?? [], {
         forceSpeechButton: item.forceSpeechButton === true,
         target: {
           ...binding, chatId: item.chatId, modelId: item.modelId, reasoningId: item.reasoningId,
@@ -328,14 +356,14 @@ export class DesktopDeferredInputService {
         allowUnknownExternalActivity: item.conflictKind === "activity-unknown",
         persistentFiles: item.persistentFiles === true,
         telegramDeliveryRequested: false,
-      });
+      }));
       if (outcome?.deferred) throw new Error("Условие безопасного запуска всё ещё не выполнено");
       const startedRun = d.runForTask(binding);
       if (startedRun && item.persistentFiles) startedRun.messageAttachments = d.describeAttachments(item.temporaryFiles);
       d.pendingInputs.delete(id);
       d.updateReceipt(item, "started", startedRun);
-      await d.saveState();
-      await d.updateMessage(item, `⚠️ Сообщение отправлено в поток «${item.taskTitle}».`);
+      await save();
+      await measure("presentation", () => d.updateMessage(item, `⚠️ Сообщение отправлено в поток «${item.taskTitle}».`));
       d.scheduleNext(item);
       return { accepted: true, message: "Сообщение принудительно запущено" };
     }
@@ -370,7 +398,7 @@ export class DesktopDeferredInputService {
     };
   }
 
-  async #prepareComposerTransfer(item) {
+  async #prepareComposerTransfer(item, save) {
     const d = this.#d;
     if (item.dispatchingAt || d.isProcessing(item.id)) {
       throw new Error("Сообщение уже отправляется и не может быть возвращено в композер");
@@ -396,7 +424,7 @@ export class DesktopDeferredInputService {
     item.paused = true;
     delete item.dispatchingAt;
     try {
-      await d.saveState();
+      await save();
     } catch (error) {
       this.#restoreItemState(item, previous);
       if (wasScheduled) d.scheduleQueued(item, 0);
@@ -411,7 +439,7 @@ export class DesktopDeferredInputService {
     };
   }
 
-  async #commitComposerTransfer(item, token) {
+  async #commitComposerTransfer(item, token, save, measure) {
     const d = this.#d;
     const normalizedToken = String(token ?? "").trim();
     if (!normalizedToken || item.composerTransfer?.token !== normalizedToken) {
@@ -419,23 +447,23 @@ export class DesktopDeferredInputService {
     }
     const destination = d.pendingInputs.has(item.id) ? "pending" : "queued";
     d.cancelSchedule(item.id);
-    await d.composerTransfers.remember(item, normalizedToken);
+    await measure("composer-transfer", () => d.composerTransfers.remember(item, normalizedToken));
     d.pendingInputs.delete(item.id);
     d.queuedInputs.delete(item.id);
     try {
-      await d.saveState();
+      await save();
     } catch (error) {
       d.composerTransfers.forget({ id: item.id, token: normalizedToken });
       (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(item.id, item);
       throw error;
     }
     d.updateReceipt(item, "cancelled");
-    await d.updateMessage(item, "✏️ Сообщение возвращено в основной композер.");
+    await measure("presentation", () => d.updateMessage(item, "✏️ Сообщение возвращено в основной композер."));
     d.scheduleNext(item);
     return { accepted: true, id: item.id, committed: true, message: "Сообщение возвращено в композер" };
   }
 
-  async #releaseComposerTransfer(item, token) {
+  async #releaseComposerTransfer(item, token, save) {
     const d = this.#d;
     const normalizedToken = String(token ?? "").trim();
     if (!item.composerTransfer) {
@@ -450,7 +478,7 @@ export class DesktopDeferredInputService {
     if (wasPaused) item.paused = true;
     else delete item.paused;
     try {
-      await d.saveState();
+      await save();
     } catch (error) {
       this.#restoreItemState(item, previous);
       throw error;

@@ -33,6 +33,25 @@ function serviceFixture({ allowed = false, android = false, snapshot = null, cur
   return { service, snapshots, reads };
 }
 
+test("an unread direct reply wins until its exact read, while clear-all acknowledges the observed tail", async () => {
+  const task = { provider: "codex", threadId: "thread-1" };
+  const { service, reads } = serviceFixture({ snapshot: { tasks: [task] } });
+  const direct = { turnId: "mine", terminalRevision: 2, updatedAt: "2026-08-05T10:00:00Z" };
+  service.lastTaskMessage = () => ({ ...task, turnId: "sub", terminalRevision: 1,
+    updatedAt: "2026-08-05T10:01:00Z", interstreamOnly: true, lastDirectFinal: direct });
+  const mixed = service.projectTask(task, "local");
+  assert.equal(mixed.priorityFinal.turnId, "mine");
+  assert.equal(mixed.latestFinal.turnId, "sub");
+  assert.equal((await service.markTaskRead({ final: mixed.latestFinal, scope: "interstream" })).marked, false);
+  assert.equal((await service.markTaskRead({ final: mixed.priorityFinal })).marked, true);
+  service.readStateStore.get = () => reads.at(-1);
+  const rest = service.projectTask(task, "local");
+  assert.equal(rest.priorityFinal, undefined);
+  assert.equal(rest.unread, true);
+  assert.equal((await service.markTaskRead({ final: mixed.latestFinal, scope: "all" })).marked, true);
+  assert.equal(service.projectTask(task, "local").unread, false);
+});
+
 test("Desktop read model binds snapshots to the authenticated account", async () => {
   const { service, snapshots } = serviceFixture();
   assert.deepEqual(await service.snapshot({ accountId: "forged", value: 1 }, { userId: "42" }), {
@@ -127,11 +146,13 @@ test("Desktop read model terminal revision absorbs a late active snapshot", asyn
     provider: "codex",
     threadId: "thread-1",
     running: true,
+    activityUnknown: true,
     run: { turnId: "turn-1", clientUserMessageId: "client-1", progress: "late" },
   }] } });
   const [task] = (await service.snapshot()).tasks;
   assert.equal(task.running, false);
   assert.equal(task.run, null);
+  assert.equal(task.activityUnknown, false);
   assert.equal(task.latestFinal.revision, 2);
 });
 
@@ -154,6 +175,21 @@ test("Desktop read model keeps a legacy final read after revision migration", as
   const [task] = (await service.snapshot()).tasks;
   assert.equal(task.latestFinal.migrationGuard, "legacy-terminal-revision");
   assert.equal(task.unread, false);
+});
+
+test("the indexed origin overrides the saved title for the same final and retains a legacy read", async () => {
+  const task = { provider: "codex", threadId: "thread-1" };
+  const { service } = serviceFixture({ snapshot: { tasks: [task] } });
+  const saved = { ...task, turnId: "turn-1", updatedAt: "2026-08-05T10:00:00Z", text: "Old heading" };
+  service.lastTaskMessage = () => saved;
+  service.readStateStore.readyAnswers = () => [{ ...task, turnId: saved.turnId,
+    revision: 1, completedAt: saved.updatedAt, interstreamOnly: true }];
+  const before = service.projectTask(task, "owner");
+  assert.equal(before.latestFinal.interstreamOnly, true);
+  assert.equal(before.readyAnswers[0].title, undefined);
+  service.readStateStore.get = () => ({ answerAtMs: Date.parse(saved.updatedAt),
+    answerTurnId: saved.turnId, answerRevision: 0 });
+  assert.deepEqual(service.projectTask(task, "owner").readyAnswers, []);
 });
 
 test("Desktop read model does not revive stale unread without a canonical final", async () => {

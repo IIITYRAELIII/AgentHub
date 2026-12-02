@@ -84,21 +84,25 @@ The durable command ledger owns acceptance and dispatch state. UI cards,
 in-memory receipts and runtime snapshots are projections.
 
 A scheduled restart does not reserve admission or pause queued/steer delivery.
-An explicitly admitted autonomous installation is a separate stopping intent:
-its existing maintenance original closes provider admission in both selected
-installer modes. New inputs retain their original durable queue identity and
-attachments. Existing runs may finish; pending admission is joined before the
-wait mode reports idle. Completion does not launch new post-turn automation.
-An uncertain current run never becomes proof of idle. See ADR-HUB-467.
+An autonomous installation using wait admission protocol 2 leaves provider
+admission open while waiting. The selected runtime checks for idle and commits
+the stopping intent atomically with respect to in-flight admission. Forced
+installation closes admission when it enters the stopping phase.
+Inputs retained during actual stopping keep their original durable queue identity
+and attachments. Completion does not launch new post-turn automation. An
+uncertain current run never becomes proof of idle. See ADR-HUB-464-wait-admission.
 Only the runtime's actual stopping fence retains new commands for the replacement,
 durably and under their original IDs; storage acceptance is not provider start.
 The restart owner checks in-flight admission and active work synchronously before
 closing that fence, so it cannot shut down a newly admitted run (ADR-0127).
+Installer preparation and an installer that has ceased stopping Hub never
+reserve message admission. Wait without protocol 2 refuses before cutover.
+See ADR-HUB-582-installer-admission-recovery.
 
-Snapshot writes project only the command IDs referenced by that snapshot; they
-do not enumerate unrelated active lanes or hot terminal history. Compaction
-point-reads those exact IDs, including terminal tombstones, and leaves unowned
-legacy payloads intact. Recovery reads still enumerate the canonical ledger so
+Snapshot writes project only active command IDs referenced by that snapshot.
+The ledger filters by state before decoding a command payload. Compaction reads
+ownership by exact ID, including terminal tombstones, without decoding the
+payload, and leaves unowned legacy payloads intact. Recovery reads still enumerate the canonical ledger so
 an intake committed after an older snapshot is not lost. Existing state/revision
 CAS, exact occupancy binding and terminal absorption remain unchanged.
 
@@ -126,7 +130,10 @@ a UTF-16 range, and SHA-256 boundaries for canonical source content, rendered
 surface content and the selected range. Intake validates that schema before the
 locator enters a receipt. The same validated object crosses queue, provider
 prompt and history with the original `clientUserMessageId`; no downstream layer
-reconstructs it from selected text, time or order.
+reconstructs it from selected text, time or order. The version-2 agent-body
+variant retains the exact provider-item address and all three hashes while
+excluding adjacent activity groups and reasoning from the canonical body
+digest. It is valid only for the agent message-body surface (ADR-HUB-598).
 
 The selected quote has no separate character limit and is never silently
 truncated during intake or history normalization. General message/transport
@@ -159,6 +166,15 @@ Expired commands, including uncertain starts, are never automatically replayed.
 Same-ID retries retain that outcome, including compact tombstones; later exact
 provider terminal evidence may still reconcile it through the existing owner.
 History and attachment files are not deleted by this expiry operation. See ADR-0071.
+
+A committed provider terminal releases capacity through the ledger transition for
+the original command and current terminal revision. If its top-level command ID
+is absent, an exact accepted provider start can bind it to a durable acceptance.
+Legacy recovery uses the retained exact revision or agrees with both the current
+ledger result and the exact durable receipt. Ambiguous, foreign, steered and
+active bindings do not acquire a terminal outcome through legacy recovery.
+Capacity rejection before provider dispatch identifies Agent Hub and preserves
+the draft for correction or an explicit retry.
 
 A provider rejection received before provider acceptance normally moves that command to
 `attention-required` and releases its FIFO lane only after the rejection is

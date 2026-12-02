@@ -15,7 +15,8 @@
       error.attachmentUploadAction = action;
       if ([502, 503, 504].includes(status)) {
         const stage = { capabilities: "согласование загрузки", status: "проверка состояния", begin: "начало",
-          "begin-recovery": "восстановление начала", chunk: "передача части", complete: "подтверждение", cancel: "отмена" }[action] ?? "запрос";
+          "begin-recovery": "восстановление начала", chunk: "передача части", complete: "подтверждение",
+          single: "передача файла", cancel: "отмена" }[action] ?? "запрос";
         const recovery = ["capabilities", "cancel"].includes(action) ? "Результат запроса не подтверждён."
           : "Файл сохранён в черновике; продолжите загрузку.";
         error.message = `Загрузка: ${stage}, HTTP ${status}. ${recovery}`;
@@ -124,8 +125,39 @@
         const attemptId = file.uploadAttemptId ?? file.uploadId;
         const attemptIdentity = { ...identity, traceAttemptId: attemptId };
         const path = `/api/attachment-upload?id=${encodeURIComponent(attemptId)}`;
+        const singleRequestMaxBytes = Number.isSafeInteger(policy.singleRequestMaxBytes)
+          ? Math.min(policy.singleRequestMaxBytes, 4 * CHUNK_BYTES) : CHUNK_BYTES;
+        const sendSingle = policy.supportsSingleRequest === true && file.size <= singleRequestMaxBytes
+          && Number.isSafeInteger(file.uploadAttemptedAt)
+          ? async () => {
+            const sha256 = file.chunkHashes.length === 1 ? file.chunkHashes[0] : await trace("single-hash", async () => {
+              const bytes = await file.blob.arrayBuffer();
+              const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+              return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+            }, attemptIdentity);
+            signal?.throwIfAborted();
+            const value = await json(`${path}&single=1&attemptedAt=${file.uploadAttemptedAt}`, {
+              method: "POST", signal, body: file.blob,
+              headers: { "Content-Type": file.type, "X-Agent-Hub-File-Name": encodeURIComponent(file.name),
+                "X-Agent-Hub-Chunk-Sha256": sha256 },
+            }, "single", attemptIdentity).catch(error => {
+              // An open tab may outlive a rollback to the older single-part cap.
+              // Only a definite refusal invalidates negotiation for explicit retry.
+              if (file.size > CHUNK_BYTES && error.attachmentUploadStatus === 413 && limits === policy) {
+                limits = undefined;
+              }
+              throw error;
+            });
+            signal?.throwIfAborted();
+            if (value.uploadId !== attemptId || value.protocol !== PROTOCOL || value.status !== "ready"
+              || value.sha256 !== sha256 || !value.path) throw new Error("Загрузка файла не подтверждена");
+            progress(file.size, file.size);
+            return value.path;
+          }
+          : null;
         let status;
         if (needsBegin) {
+          if (sendSingle) return sendSingle();
           // Commit the attempt before begin: a lost begin response must never
           // silently recreate an expired lease under a retained retry identity.
           status = await json("/api/attachment-upload", { method: "POST", signal,
@@ -144,6 +176,7 @@
             || policy.supportsBeginRecovery !== true || !Number.isSafeInteger(expiryMs)
             || expiryMs < 1 || !Number.isSafeInteger(file.uploadAttemptedAt)
             || Date.now() < file.uploadAttemptedAt || Date.now() - file.uploadAttemptedAt >= expiryMs) throw error;
+          if (sendSingle) return sendSingle();
           status = await json("/api/attachment-upload", { method: "POST", signal,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ uploadId: attemptId, name: file.name, type: file.type, size: file.size,
@@ -155,6 +188,7 @@
           error.attachmentUploadTerminal = true;
           throw error;
         }
+        if (sendSingle && status.status === "uploading" && !status.received?.length) return sendSingle();
         const received = new Map((status.received ?? []).map((chunk) => [chunk.index, chunk]));
         let acknowledged = 0;
         for (let index = 0; index < file.chunkHashes.length; index += 1) {

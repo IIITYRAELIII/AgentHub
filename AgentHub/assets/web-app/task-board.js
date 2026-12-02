@@ -516,33 +516,56 @@
     }
   }
 
+  function changedBoardCards(previous, next) {
+    if (previous.length !== next.length) return null;
+    const changed = [];
+    for (let index = 0; index < next.length; index += 1) {
+      const before = previous[index];
+      const task = next[index];
+      if (sameSnapshotValue(before, task)) continue;
+      if (!before || !task || before.id !== task.id || before.bucket !== task.bucket
+        || before.workspaceId !== task.workspaceId || before.streamId !== task.streamId
+        || (before.status === "done") !== (task.status === "done")
+        || taskWorkflowStatus(before) !== taskWorkflowStatus(task)
+        || (task.status === "done" && completedAtMs(before) !== completedAtMs(task))) return null;
+      changed.push(task);
+    }
+    return changed;
+  }
+
   function taskBoardSnapshotChanges(current = {}, payload = {}, { initialized = true } = {}) {
     const next = {
       tasks: Array.isArray(payload.tasks) ? payload.tasks : [],
       workspaces: Array.isArray(payload.workspaces) ? payload.workspaces : [],
       columnOrder: Array.isArray(payload.columnOrder) ? payload.columnOrder : [],
       notesComment: String(payload.notesComment ?? ""),
+      workspaceNavigation: Array.isArray(payload.workspaceNavigation) ? payload.workspaceNavigation : [],
+      folderNames: Array.isArray(payload.folderNames) ? payload.folderNames : [],
       selectedWorkspaceId: payload.selectedWorkspaceId ?? null,
       selectedStreamId: payload.selectedStreamId ?? null,
       provider: payload.provider === "claude" ? "claude" : "codex",
       conversations: Array.isArray(payload.conversations) ? payload.conversations : [],
       deferredInputs: Array.isArray(payload.deferredInputs) ? payload.deferredInputs : [],
     };
-    const tasksChanged = !sameSnapshotValue(current.tasks ?? [], next.tasks);
+    const previousTasks = current.tasks ?? [];
+    const cards = previousTasks === next.tasks ? [] : changedBoardCards(previousTasks, next.tasks);
+    const tasksChanged = cards === null || cards.length > 0;
     const workspacesChanged = !sameSnapshotValue(current.workspaces ?? [], next.workspaces);
-    const boardChanged = !initialized
-      || tasksChanged
+    const boardLayoutChanged = !initialized
       || workspacesChanged
+      || !sameSnapshotValue(current.workspaceNavigation ?? [], next.workspaceNavigation)
+      || !sameSnapshotValue(current.folderNames ?? [], next.folderNames)
       || !sameSnapshotValue(current.columnOrder ?? [], next.columnOrder)
       || String(current.notesComment ?? "") !== next.notesComment;
+    const panelLayoutChanged = !initialized || workspacesChanged
+      || (current.selectedWorkspaceId ?? null) !== next.selectedWorkspaceId
+      || (current.selectedStreamId ?? null) !== next.selectedStreamId;
     return {
       next,
-      boardChanged,
-      panelChanged: !initialized
-        || tasksChanged
-        || workspacesChanged
-        || (current.selectedWorkspaceId ?? null) !== next.selectedWorkspaceId
-        || (current.selectedStreamId ?? null) !== next.selectedStreamId,
+      boardChanged: tasksChanged || boardLayoutChanged,
+      panelChanged: tasksChanged || panelLayoutChanged,
+      boardCards: boardLayoutChanged ? null : cards,
+      panelCards: panelLayoutChanged ? null : cards,
       openTaskChanged: !initialized || tasksChanged,
     };
   }
@@ -761,6 +784,7 @@
     onMove,
     windowTarget = window,
     threshold = 7,
+    canDrop = () => true,
   } = {}) {
     let pointer = null;
     let nativeDragTaskId = null;
@@ -822,7 +846,7 @@
       const column = closest(hit, "[data-board-destination]");
       if (!column) return null;
       const destination = String(column.dataset?.boardDestination ?? "").trim();
-      if (!destination) return null;
+      if (!destination || !canDrop({ taskId: pointer?.taskId, target: column, destination })) return null;
       const card = movableCard(hit);
       const beforeId = taskIdOf(card);
       if (beforeId && beforeId === pointer?.taskId) return null;
@@ -959,7 +983,9 @@
     windowTarget?.addEventListener?.("blur", blur);
 
     return Object.freeze({
-      cancelForRerender() {
+      cancelForRerender(changedTasks = null) {
+        if (changedTasks && !changedTasks.has(nativeDragTaskId)
+          && !changedTasks.has(pointer?.taskId) && !changedTasks.has(pointer?.drop?.beforeId)) return;
         nativeDragTaskId = null;
         cleanup({ suppress: Boolean(pointer?.active) });
       },
@@ -1010,7 +1036,9 @@
   const board = document.querySelector("[data-task-board]");
   const columns = document.querySelector("[data-task-board-columns]");
   const scopeStrip = document.querySelector("[data-task-board-scopes]");
-  const scopeSelect = document.querySelector("[data-task-board-scope-select]");
+  const scopeTrigger = document.querySelector("[data-task-board-scope-trigger]");
+  const scopePopover = document.querySelector("[data-task-board-scope-popover]");
+  const scopeSidebar = document.querySelector(".task-board-sidebar");
   const statusFilter = document.querySelector("[data-task-board-status-filter]");
   const settingsToggle = document.querySelector("[data-task-board-settings-toggle]");
   const settingsPanel = document.querySelector("#task-board-settings");
@@ -1021,6 +1049,7 @@
   const completedToggle = document.querySelector("[data-task-board-completed-toggle]");
   const statusLanguageButtons = Array.from(document.querySelectorAll?.("[data-task-status-language]") ?? []);
   const workspacePanel = document.querySelector("[data-workspace-task-panel]");
+  const activityRail = workspacePanel?.closest("[data-activity-rail]");
   const streamPanelList = document.querySelector("[data-stream-task-list]");
   const workspacePanelList = document.querySelector("[data-workspace-task-list]");
   const activityTaskHeading = document.querySelector("[data-activity-task-heading]");
@@ -1102,6 +1131,8 @@
   const state = {
     tasks: [],
     workspaces: [],
+    workspaceNavigation: [],
+    folderNames: [],
     columnOrder: [],
     notesComment: "",
     selectedWorkspaceId: null,
@@ -1348,7 +1379,7 @@
     event.preventDefault();
     event.stopPropagation();
     document.dispatchEvent(new CustomEvent("agenthub:attachment-open", {
-      detail: { attachment, gallery, index },
+      detail: { attachment, gallery, index, sourceEvent: event },
     }));
   }
 
@@ -1507,6 +1538,7 @@
 
   const pointerTaskDrag = createTaskBoardPointerDrag({
     root: board,
+    canDrop: ({ taskId, target }) => !scopeStrip?.contains(target) || Boolean(scopeTaskDropTarget(target, taskId)),
     onMove: ({ taskId, destination, beforeId }) => {
       const task = state.tasks.find((item) => item.id === taskId);
       if (task && task.status !== "done") moveTask(task, destination, beforeId);
@@ -2583,123 +2615,302 @@
 
   const expandedBoardFolders = new Map();
 
-  function scopeButton(scope) {
-    const destination = scope.id === "notes" || scope.id.startsWith("workspace:");
+  const boardScopes = new Map();
+
+  function taskCountLabel(count) {
+    const remainder = count % 100;
+    const ending = remainder >= 11 && remainder <= 14 ? "задач"
+      : count % 10 === 1 ? "задача" : count % 10 >= 2 && count % 10 <= 4 ? "задачи" : "задач";
+    const mode = state.completedOnly ? (ending === "задача" ? "закрытая" : ending === "задачи" ? "закрытые" : "закрытых")
+      : (ending === "задача" ? "текущая" : ending === "задачи" ? "текущие" : "текущих");
+    return `${count} ${mode} ${ending}`;
+  }
+
+  function clearScopeTaskDrop() {
+    for (const row of scopeStrip?.querySelectorAll(".is-dragover") ?? []) row.classList.remove("is-dragover");
+  }
+
+  function scopeDestinationExists(destination) {
+    return destination === "notes"
+      || Boolean(destination?.startsWith("workspace:") && workspaceById(destination.slice(10)));
+  }
+
+  function scopeDropRow(target) {
+    const row = target?.closest?.("[data-board-scope][data-board-destination]");
+    return scopeStrip?.contains(row) && row.checkVisibility()
+      && scopeDestinationExists(row.dataset.boardDestination) ? row : null;
+  }
+
+  function scopeTaskDropTarget(target, taskId) {
+    const row = scopeDropRow(target);
+    if (!row) return null;
+    const destination = row.dataset.boardDestination;
+    const task = state.tasks.find(item => item.id === taskId);
+    if (!task || task.status === "done" || boardTaskPending(task.id) || destinationValue(task) === destination) return null;
+    return { row, task, destination };
+  }
+
+  function syncScopeTaskDropTargets() {
+    clearScopeTaskDrop();
+    const enabled = !state.completedOnly && !window.matchMedia("(max-width: 959px)").matches;
+    for (const row of scopeStrip?.querySelectorAll("[data-board-scope]") ?? []) {
+      const destination = row.dataset.boardScope;
+      if (enabled && scopeDestinationExists(destination)) {
+        row.setAttribute("data-board-destination", destination);
+        row.setAttribute("draggable", "true");
+      } else {
+        row.removeAttribute("data-board-destination");
+        row.removeAttribute("draggable");
+      }
+    }
+  }
+
+  function scopeTaskDrop(event) {
+    if (hasColumnDrag(event.dataTransfer) || !TaskReferences.hasTransfer(event.dataTransfer)) return null;
+    return scopeTaskDropTarget(event.target, TaskReferences.fromTransfer(event.dataTransfer)?.taskId);
+  }
+
+  for (const type of ["dragenter", "dragover"]) scopeStrip?.addEventListener(type, event => {
+    const row = hasColumnDrag(event.dataTransfer)
+      ? scopeDropRow(event.target)
+      : scopeTaskDrop(event)?.row;
+    clearScopeTaskDrop();
+    if (!row) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    row.classList.add("is-dragover");
+  });
+  scopeStrip?.addEventListener("dragleave", event => {
+    const row = event.target?.closest?.("[data-board-scope]");
+    if (!row?.contains(event.relatedTarget)) row?.classList.remove("is-dragover");
+  });
+  scopeStrip?.addEventListener("drop", event => {
+    clearScopeTaskDrop();
+    if (hasColumnDrag(event.dataTransfer)) {
+      const row = scopeDropRow(event.target);
+      const columnId = draggedColumnId(event.dataTransfer);
+      const beforeColumnId = row?.dataset.boardDestination;
+      if (!beforeColumnId || !scopeDestinationExists(columnId) || columnId === beforeColumnId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      emit("move-column", { columnId, beforeColumnId });
+      return;
+    }
+    const target = scopeTaskDrop(event);
+    if (!target) return;
+    event.preventDefault();
+    event.stopPropagation();
+    moveTask(target.task, target.destination);
+  });
+  window.addEventListener("dragend", clearScopeTaskDrop);
+  window.addEventListener("blur", clearScopeTaskDrop);
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    clearScopeTaskDrop();
+    pointerTaskDrag.cancelForRerender();
+  });
+
+  function scopeButton(scope, { folder = false } = {}) {
     return node("button", {
-      type: "button",
-      class: `task-board-scope${state.boardScope === scope.id ? " is-selected" : ""}`,
-      "aria-pressed": String(state.boardScope === scope.id),
+      type: "button", class: `task-board-scope ${folder ? "task-board-folder-navigation" : "task-workspace-item"}`,
+      "aria-current": state.boardScope === scope.id ? "page" : null,
+      "aria-label": `${scope.label}, ${taskCountLabel(scope.count)}`,
       "data-board-scope": scope.id,
-      "data-board-destination": destination ? scope.id : null,
-      draggable: destination ? "true" : null,
-      ondragstart: destination ? (event) => {
+      "data-selected": state.boardScope === scope.id ? "" : null,
+      title: scope.label,
+      ondragstart: event => {
+        if (!event.currentTarget.dataset.boardDestination) return;
         state.draggingColumnId = scope.id;
         event.dataTransfer.setData(COLUMN_MIME, scope.id);
         event.dataTransfer.effectAllowed = "move";
-      } : null,
+      },
       ondragend: () => { state.draggingColumnId = null; },
-      ondragover: (event) => {
-        if (!destination) return;
-        event.preventDefault();
-        event.currentTarget.classList.add("is-dragover");
-      },
-      ondragleave: (event) => event.currentTarget.classList.remove("is-dragover"),
-      ondrop: (event) => {
-        if (!destination) return;
-        event.preventDefault();
-        event.currentTarget.classList.remove("is-dragover");
-        const columnId = draggedColumnId(event.dataTransfer);
-        if (columnId) {
-          if (columnId !== scope.id) emit("move-column", { columnId, beforeColumnId: scope.id });
-          return;
-        }
-        const taskId = TaskReferences.fromTransfer(event.dataTransfer)?.taskId;
-        const task = state.tasks.find((item) => item.id === taskId);
-        if (task && task.status !== "done") moveTask(task, scope.id);
-      },
-      text: `${scope.label} · ${scope.count}`,
       onclick: () => {
         state.boardScope = scope.id;
         state.creatingWorkspaceId = null;
         renderBoard();
+        closeScopePopover();
       },
-    });
+    }, [node("span", { class: folder ? "task-workspace-folder-name" : "task-workspace-name", text: scope.label }),
+      node("span", { class: "task-workspace-folder-count", "aria-hidden": "true", text: String(scope.count) })]);
   }
 
   function renderScopeStrip() {
     if (!scopeStrip) return;
+    clearScopeTaskDrop();
+    const focused = scopeStrip.contains(document.activeElement) ? document.activeElement : null;
+    const focusScope = focused?.dataset.boardScope;
+    const focusFolder = focused?.dataset.boardFolderToggle;
+    const focusParentScope = focused?.closest("[data-board-folder]")?.dataset.boardFolder;
+    const previousFocusOrder = [...(focused?.closest("ul") ?? scopeStrip).querySelectorAll("[data-board-scope]")].map(n => n.dataset.boardScope);
+    const previousFocusIndex = previousFocusOrder.indexOf(focusScope);
+    const oldScroll = scopeStrip.scrollTop;
     const workspaceCount = document.querySelector("[data-task-board-workspace-count]");
     if (workspaceCount) workspaceCount.textContent = String(state.workspaces.length);
-    const openTasks = (predicate) => tasksForMode(state.tasks, { completedOnly: state.completedOnly }).filter(predicate).length;
-    const scopes = [
-      { id: "all", label: "Все задачи", count: openTasks(() => true) },
-      { id: "backlog", label: "Бэклог", count: openTasks((task) => task.bucket === "backlog") },
-      ...state.workspaces.map((workspace) => ({
-        id: `workspace:${workspace.id}`,
-        label: workspace.name,
-        folder: workspaceFolder(workspace),
-        count: openTasks((task) => task.bucket === "workspace" && task.workspaceId === workspace.id),
-      })),
-      { id: "notes", label: "Заметки", count: openTasks((task) => task.bucket === "notes") },
+    const modeTasks = tasksForMode(state.tasks, { completedOnly: state.completedOnly });
+    const counts = new Map();
+    for (const task of modeTasks) if (task.bucket === "workspace") counts.set(task.workspaceId, (counts.get(task.workspaceId) ?? 0) + 1);
+    const globals = [
+      { id: "all", label: "Все задачи", count: modeTasks.length },
+      { id: "backlog", label: "Бэклог", count: modeTasks.filter(t => t.bucket === "backlog").length },
+      { id: "notes", label: "Заметки", count: modeTasks.filter(t => t.bucket === "notes").length },
     ];
-    const scopeById = new Map(scopes.map((scope) => [scope.id, scope]));
-    const orderedScopes = [...new Set(["all", ...state.columnOrder, ...scopes.map((scope) => scope.id)])]
-      .map((id) => scopeById.get(id)).filter(Boolean);
-    const folders = new Set();
-    const groups = [];
-    for (const scope of orderedScopes) {
-      if (!scope.folder) { groups.push(scopeButton(scope)); continue; }
-      if (folders.has(scope.folder)) continue;
-      folders.add(scope.folder);
-      const members = orderedScopes.filter((candidate) => candidate.folder === scope.folder);
-      const selectedMember = members.find((candidate) => candidate.id === state.boardScope);
-      const folderScope = { id: `folder:${scope.folder}`, label: scope.folder,
-        count: members.reduce((sum, member) => sum + member.count, 0) };
-      const main = scopeButton(folderScope);
-      main.title = `Все Workspace папки ${scope.folder}`;
-      const expanded = expandedBoardFolders.get(scope.folder) ?? true;
-      const memberList = node("div", {
-        class: "task-workspace-folder-list", hidden: expanded ? null : "",
-      }, members.map(scopeButton));
-      const toggle = node("button", {
-        type: "button", class: "task-board-folder-toggle", text: expanded ? "⌄" : "›",
-        "aria-label": `Выбрать Workspace в папке ${scope.folder}`,
-        "aria-expanded": String(expanded),
+    const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, state.workspaceNavigation);
+    const sections = window.AgentHubStreamTabs.workspaceSections(groups, { folderNames: state.folderNames });
+    boardScopes.clear();
+    for (const scope of globals) boardScopes.set(scope.id, scope);
+    const workspaceScope = group => {
+      const scope = { id: `workspace:${group.id}`, label: group.name, count: counts.get(group.id) ?? 0 };
+      boardScopes.set(scope.id, scope);
+      return node("li", {}, [scopeButton(scope)]);
+    };
+    const items = sections.active.map(workspaceScope);
+    for (const entry of sections.catalog) {
+      if (entry.type === "workspace") { items.push(workspaceScope(entry.group)); continue; }
+      const scope = { id: entry.key, label: entry.name, count: entry.items.reduce((sum, group) => sum + (counts.get(group.id) ?? 0), 0) };
+      boardScopes.set(scope.id, scope);
+      const memberNodes = entry.items.map(workspaceScope);
+      const selectedId = state.boardScope.startsWith("workspace:") ? state.boardScope.slice(10) : "";
+      const collapsed = [...expandedBoardFolders].filter(([, expanded]) => !expanded).map(([key]) => key);
+      // The canonical owner auto-opens the selected ancestor. Counts alone do not.
+      const expanded = window.AgentHubStreamTabs.workspaceFolderOpen({ ...entry, items: entry.items.map(group => ({ ...group, tasks: [] })) }, collapsed, selectedId);
+      const listId = `board-folder-${encodeURIComponent(entry.name)}`;
+      const members = node("ul", { id: listId, class: "task-workspace-folder-list", hidden: expanded ? null : "" }, memberNodes.length ? memberNodes
+        : [node("li", { class: "task-workspace-folder-empty", text: "Папка пуста" })]);
+      const icons = window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document);
+      const toggle = node("button", { type: "button", class: "task-board-folder-toggle",
+        "data-board-folder-toggle": entry.key, "aria-expanded": String(expanded), "aria-controls": listId,
+        "aria-label": `${expanded ? "Свернуть" : "Раскрыть"} папку ${entry.name}`,
         onclick: () => {
-          const open = memberList.hidden;
-          memberList.hidden = !open;
-          expandedBoardFolders.set(scope.folder, open);
+          const open = members.hidden;
+          members.hidden = !open;
+          expandedBoardFolders.set(entry.key, open);
+          row.dataset.expanded = String(open);
           toggle.setAttribute("aria-expanded", String(open));
-          toggle.textContent = open ? "⌄" : "›";
+          toggle.setAttribute("aria-label", `${open ? "Свернуть" : "Раскрыть"} папку ${entry.name}`);
         },
-      });
-      groups.push(node("div", {
-        class: `task-board-folder task-workspace-folder-details${selectedMember || state.boardScope === folderScope.id ? " is-selected" : ""}`,
-      }, [node("div", { class: "task-board-folder-heading" }, [main, toggle]), memberList]));
+      }, [icons[0]]);
+      const navigation = scopeButton(scope, { folder: true });
+      navigation.prepend(icons[1]);
+      const row = node("div", { class: "task-workspace-folder-summary task-board-folder-heading", "data-expanded": String(expanded) }, [toggle, navigation]);
+      items.push(node("li", { class: "task-workspace-folder task-board-folder", "data-board-folder": entry.key, "data-selected": entry.items.some(group => group.id === selectedId) ? "" : null }, [
+        node("div", { class: "task-workspace-folder-details" }, [row, members]),
+      ]));
     }
-    scopeStrip.replaceChildren(...groups);
-    if (scopeSelect) {
-      const options = [
-        ...orderedScopes,
-        ...[...folders].map((folder) => ({ id: `folder:${folder}`, label: `Папка: ${folder}` })),
-      ];
-      scopeSelect.replaceChildren(...options.map((scope) => node("option", { value: scope.id, text: scope.label })));
-      scopeSelect.value = state.boardScope;
+    scopeStrip.replaceChildren(node("ul", { class: "task-board-global-scopes" }, globals.map(scope => node("li", {}, [scopeButton(scope)]))),
+      node("ul", { class: "task-board-workspace-catalog", "aria-label": "Каталог воркспейсов" }, items));
+    syncScopeTaskDropTargets();
+    if (scopeTrigger) {
+      const scope = boardScopes.get(state.boardScope) ?? globals[0];
+      scopeTrigger.replaceChildren(node("span", { text: scope.label }), node("span", { class: "task-workspace-folder-count", "aria-hidden": "true", text: String(scope.count) }),
+        window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document)[0]);
+      scopeTrigger.setAttribute("aria-label", `Раздел Dashboard: ${scope.label}, ${taskCountLabel(scope.count)}`);
     }
+    if (focused) {
+      const controls = [...scopeStrip.querySelectorAll("button")].filter(n => n.checkVisibility());
+      const replacement = controls.find(n => focusScope ? n.dataset.boardScope === focusScope : n.dataset.boardFolderToggle === focusFolder)
+        ?? controls.find(n => n.dataset.boardScope && n.dataset.boardScope === previousFocusOrder[previousFocusIndex + 1])
+        ?? controls.find(n => n.dataset.boardScope && n.dataset.boardScope === previousFocusOrder[previousFocusIndex - 1])
+        ?? controls.find(n => n.dataset.boardScope && n.dataset.boardScope === focusParentScope)
+        ?? controls[0];
+      replacement?.focus({ preventScroll: true });
+    }
+    scopeStrip.scrollTop = oldScroll;
   }
 
   function renderBoard() {
-    return window.AgentHubCommandTrace.measure("ui-render", "task-board", renderBoardContent);
+    invalidateProjection(boardProjection);
+    syncVisibleProjection();
+  }
+
+  const boardProjection = { rebuild: true, cards: new Map() };
+  const panelProjection = { rebuild: true, cards: new Map() };
+  let panelHeadingDirty = true;
+  let boardPaintGeneration = 0;
+  let boardWasVisible = false;
+
+  function invalidateProjection(projection, cards = null) {
+    if (cards === null) {
+      projection.rebuild = true;
+      projection.cards.clear();
+    } else if (!projection.rebuild) {
+      for (const task of cards) projection.cards.set(task.id, task);
+    }
+  }
+
+  function updateProjectedCards(container, cards, { compact = false, boardRow = false } = {}) {
+    for (const task of cards.values()) {
+      const previous = container.querySelector(`[data-board-task-id="${CSS.escape(task.id)}"]`);
+      if (!previous) continue;
+      const replacement = taskCard(task, { compact, boardRow });
+      if (boardRow && state.openTaskId) {
+        replacement.classList.toggle("is-selected", task.id === state.openTaskId);
+        replacement.setAttribute("aria-current", String(task.id === state.openTaskId));
+      }
+      const focused = previous === document.activeElement;
+      previous.replaceWith(replacement);
+      if (taskCardOpener === previous) taskCardOpener = replacement;
+      if (focused) replacement.focus({ preventScroll: true });
+    }
+  }
+
+  function flushBoardProjection() {
+    if (!boardProjection.rebuild && !boardProjection.cards.size) return;
+    const trace = window.AgentHubCommandTrace;
+    const commandId = trace.currentId() || trace.newId();
+    const started = trace.now();
+    const generation = ++boardPaintGeneration;
+    if (boardProjection.rebuild) {
+      trace.measure("ui-render", "task-board", renderBoardContent, commandId);
+    } else {
+      trace.measure("ui-render", "task-board-card-update", () => {
+        clearScopeTaskDrop();
+        pointerTaskDrag.cancelForRerender(boardProjection.cards);
+        updateProjectedCards(boardColumnRegions.columns, boardProjection.cards, { boardRow: true });
+      }, commandId);
+    }
+    boardProjection.rebuild = false;
+    boardProjection.cards.clear();
+    trace.afterPaint("ui-render", "task-board-painted", started, commandId, { trigger: "next-paint" },
+      null, () => boardWasVisible && boardPaintGeneration === generation);
+  }
+
+  function syncVisibleProjection() {
+    if (!state.snapshotInitialized) return;
+    const { view, surface } = document.documentElement.dataset;
+    const boardVisible = view === "dashboard";
+    if (boardWasVisible !== boardVisible) {
+      boardWasVisible = boardVisible;
+      boardPaintGeneration += 1;
+    }
+    if (boardVisible) flushBoardProjection();
+    if (view !== "chat" || surface === "mobile") return;
+    syncWorkspacePanelHeading();
+    // The rail layout owns collapse independently of the panel's HTML hidden flag.
+    if (workspacePanel.hidden || activityRail?.hasAttribute("data-task-column-collapsed")) return;
+    if (panelProjection.rebuild) {
+      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail", renderWorkspacePanelContent);
+    } else if (panelProjection.cards.size) {
+      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail-card-update", () => {
+        updateProjectedCards(workspacePanel, panelProjection.cards, { compact: true });
+      });
+    }
+    panelProjection.rebuild = false;
+    panelProjection.cards.clear();
   }
 
   function renderBoardContent() {
-    const scrollSnapshot = taskBoardScrollSnapshot({ workspaces: boardColumnRegions.columns });
+    const trace = window.AgentHubCommandTrace;
+    const scrollRegions = { workspaces: boardColumnRegions.columns };
+    const scrollSnapshot = scrollRegions.workspaces.childElementCount
+      ? trace.measure("ui-render", "task-board-scroll-capture", () => taskBoardScrollSnapshot(scrollRegions))
+      : null;
     pointerTaskDrag.cancelForRerender();
     const visibleTasks = tasksForMode(state.tasks, { completedOnly: state.completedOnly })
       .filter((task) => state.statusFilter === "all" || taskWorkflowStatus(task) === state.statusFilter);
     const emptyText = state.completedOnly ? "Нет закрытых задач" : "Нет задач";
     if ((state.boardScope.startsWith("workspace:") && !workspaceById(state.boardScope.slice(10)))
-      || (state.boardScope.startsWith("folder:") && !state.workspaces.some((workspace) => workspaceFolder(workspace) === state.boardScope.slice(7)))) {
+      || (state.boardScope.startsWith("folder:") && !state.folderNames.includes(state.boardScope.slice(7)) && !state.workspaces.some((workspace) => workspaceFolder(workspace) === state.boardScope.slice(7)))) {
       state.boardScope = "all";
     }
     board.classList.toggle("has-workspace-context", showsWorkspaceContext());
@@ -2739,7 +2950,7 @@
       statusFilter.value = state.statusFilter;
     }
     renderScopeStrip();
-    const rendered = singleStatusView ? [] : [renderColumn({
+    const rendered = singleStatusView || state.boardView === "list" ? [] : [renderColumn({
       id: "backlog", title: "Бэклог", subtitle: "Неразобранные входящие",
       tasks: visibleTasks.filter((task) => task.bucket === "backlog"), accent: "is-backlog", emptyText,
       acceptsTaskDrops: !state.completedOnly,
@@ -2787,31 +2998,43 @@
     if (state.boardView === "list") {
       const listTasks = state.boardScope === "all" ? visibleTasks : scopedTasks;
       rendered.splice(0, rendered.length, renderColumn({
-        id: "task-list", title: scopeSelect?.selectedOptions?.[0]?.textContent || "Задачи",
+        id: "task-list", title: boardScopes.get(state.boardScope)?.label || "Задачи",
         tasks: listTasks, acceptsTaskDrops: false, emptyText,
         workspace: state.boardScope.startsWith("workspace:") ? workspaceById(state.boardScope.slice(10)) : null,
       }));
     }
-    replaceBoardColumnsPreservingScroll(boardColumnRegions.columns, rendered);
-    restoreTaskBoardScroll({ workspaces: boardColumnRegions.columns }, scrollSnapshot);
+    scrollRegions.workspaces.replaceChildren(...rendered);
+    if (scrollSnapshot && (scrollSnapshot.workspaceScrollLeft || scrollSnapshot.matrixScrollLeft
+      || scrollSnapshot.matrixScrollTop || scrollSnapshot.columns.some((column) => column.scrollTop))) {
+      trace.measure("ui-render", "task-board-scroll-restore", () => restoreTaskBoardScroll(scrollRegions, scrollSnapshot));
+    }
     if (state.openTaskId) syncTaskCardPlacement();
   }
 
   function renderWorkspacePanel() {
+    invalidateWorkspacePanel();
+    syncVisibleProjection();
+  }
+
+  function invalidateWorkspacePanel(cards = null) {
+    if (cards === null) panelHeadingDirty = true;
+    invalidateProjection(panelProjection, cards);
+  }
+
+  function syncWorkspacePanelHeading() {
+    if (!panelHeadingDirty) return;
     const workspace = workspaceById(state.selectedWorkspaceId);
-    const sections = workspaceTaskSectionsForPanel(
-      state.tasks,
-      workspace?.id,
-      state.selectedStreamId,
-    );
+    if (workspacePanel.hidden !== !workspace) workspacePanel.hidden = !workspace;
     if (activityTaskHeading) {
-      activityTaskHeading.textContent = window.AgentHubActivityRailLayout.countedActivityHeading(
-        "Задачи",
-        sections.total,
-      );
+      const total = workspaceTasksForPanel(state.tasks, workspace?.id).length;
+      const heading = window.AgentHubActivityRailLayout.countedActivityHeading("Задачи", total);
+      if (activityTaskHeading.textContent !== heading) activityTaskHeading.textContent = heading;
     }
-    workspacePanel.hidden = !workspace;
-    if (!workspace) return;
+    panelHeadingDirty = false;
+  }
+
+  function renderWorkspacePanelContent() {
+    const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId);
     streamPanelList.replaceChildren();
     workspacePanelList.replaceChildren();
     if (!sections.streamTasks.length) {
@@ -2833,11 +3056,41 @@
     state.statusFilter = "all";
     renderBoard();
   });
-  scopeSelect?.addEventListener("change", () => {
-    state.boardScope = scopeSelect.value;
-    state.creatingWorkspaceId = null;
-    renderBoard();
+  function closeScopePopover() {
+    clearScopeTaskDrop();
+    if (scopePopover?.matches(":popover-open")) {
+      scopePopover.hidePopover();
+      scopeTrigger?.focus({ preventScroll: true });
+    }
+  }
+  function positionScopePopover() {
+    if (!scopePopover?.matches(":popover-open")) return;
+    const rect = scopeTrigger.getBoundingClientRect();
+    scopePopover.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - scopePopover.offsetWidth - 8))}px`;
+    scopePopover.style.top = `${Math.max(8, Math.min(rect.bottom + 4, innerHeight - scopePopover.offsetHeight - 8))}px`;
+  }
+  scopePopover?.addEventListener("toggle", event => {
+    scopeTrigger.setAttribute("aria-expanded", String(event.newState === "open"));
+    if (event.newState === "open") {
+      positionScopePopover();
+      const selected = scopeStrip.querySelector('[aria-current="page"]');
+      const target = selected?.checkVisibility() ? selected : scopeStrip.querySelector("[data-board-scope]");
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "nearest" });
+    } else if (scopeTrigger.checkVisibility()) scopeTrigger.focus({ preventScroll: true });
   });
+  function syncScopePresentation() {
+    const narrow = window.matchMedia("(max-width: 959px)").matches;
+    const parent = narrow ? scopePopover : scopeSidebar;
+    if (scopeStrip?.parentElement !== parent) {
+      closeScopePopover();
+      parent?.append(scopeStrip);
+    }
+    syncScopeTaskDropTargets();
+    positionScopePopover();
+  }
+  window.addEventListener("resize", syncScopePresentation, { passive: true });
+  syncScopePresentation();
   statusFilter?.addEventListener("change", () => {
     state.statusFilter = statusFilter.value;
     renderBoard();
@@ -2892,10 +3145,16 @@
     scheduleTaskCardEditorSizing();
   }, { passive: true });
   if (typeof MutationObserver === "function") {
-    new MutationObserver(() => {
-      syncTaskCardPlacement();
-      scheduleTaskCardEditorSizing();
-    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-view"] });
+    const visibilityObserver = new MutationObserver((records) => {
+      syncVisibleProjection();
+      if (records.some((record) => record.attributeName === "data-view")) {
+        clearScopeTaskDrop();
+        syncTaskCardPlacement();
+        scheduleTaskCardEditorSizing();
+      }
+    });
+    visibilityObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-view", "data-surface"] });
+    if (activityRail) visibilityObserver.observe(activityRail, { attributes: true, attributeFilter: ["data-task-column-collapsed"] });
   }
   taskCardModal?.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !event.defaultPrevented && taskCardIsDocked()) {
@@ -3026,6 +3285,7 @@
   });
 
   window.AgentHubTaskBoard = Object.freeze({
+    syncVisibleProjection,
     showOperations({ id, result }) {
       if (state.openTaskId !== id || result?.task?.id !== id) return;
       const task = state.tasks.find(item => item.id === id);
@@ -3090,16 +3350,20 @@
       state.selectedWorkspaceId = nextWorkspaceId;
       renderWorkspacePanel();
     },
+    setWorkspaceFolderCatalog(folderNames) {
+      const next = window.AgentHubStreamTabs.workspaceFolderNames([], folderNames);
+      if (sameSnapshotValue(state.folderNames, next)) return;
+      state.folderNames = next;
+      renderBoard();
+    },
     setSnapshot(payload = {}) {
       const changes = taskBoardSnapshotChanges(state, payload, {
         initialized: state.snapshotInitialized,
       });
       Object.assign(state, changes.next, { snapshotInitialized: true });
-      // Run snapshots change while an agent is working, but Dashboard data
-      // usually does not. Rebuilding every column also schedules synchronous
-      // card measurements and can stall typing in the chat surface.
-      if (changes.boardChanged) renderBoard();
-      if (changes.panelChanged) renderWorkspacePanel();
+      if (changes.boardChanged) invalidateProjection(boardProjection, changes.boardCards);
+      if (changes.panelChanged) invalidateWorkspacePanel(changes.panelCards);
+      syncVisibleProjection();
       if (changes.openTaskChanged) {
         renderOpenTaskCard();
         requestOpenTaskDetails();

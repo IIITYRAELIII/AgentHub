@@ -89,6 +89,53 @@ test("Desktop application router forwards the exact startup generation for recov
   assert.equal(result.params.startedAtMs, 1234);
 });
 
+test("installer cutover and refusal wake can only reach their owner through Desktop IPC", async () => {
+  const calls = [];
+  const control = router([], { overrides: {
+    claimInstallerWaitCutover: async ({ operationId }) => calls.push(["claim", operationId]),
+    wakeRefusedInstallerWait: async ({ operationId }) => calls.push(["wake", operationId]),
+  } });
+  for (const action of ["installer-wait-cutover", "installer-wait-wake"]) {
+    const params = { operationId: "original-installer" };
+    for (const source of ["local-mini-app", "trusted-device", "telegram"]) {
+      await assert.rejects(control.handleDesktopControl({ action, params, context: { source } }), /Desktop IPC/u);
+    }
+    await control.handleDesktopControl({ action, params, context: { source: "desktop-control" } });
+  }
+  assert.deepEqual(calls, [["claim", "original-installer"], ["wake", "original-installer"]]);
+});
+
+test("manual lock inventory and Task actions require authenticated Desktop IPC", async () => {
+  const calls = [];
+  const control = router([], { overrides: {
+    manualLockInventory: () => calls.push("list"),
+    cancelDesktopPreparedStart: params => calls.push(params.launchRequestId),
+    cancelDesktopDependencyWait: params => calls.push(params.operationId),
+  } });
+  for (const action of ["manual-lock-inventory", "manual-cancel-prepared-start", "manual-cancel-dependency-wait"]) {
+    const params = { launchRequestId: "selected-start", operationId: "selected-dependency" };
+    for (const source of ["local-mini-app", "trusted-device", "telegram"]) {
+      await assert.rejects(control.handleDesktopControl({ action, params, context: { source } }), /Desktop IPC/u);
+    }
+    await control.handleDesktopControl({ action, params, context: { source: "desktop-control" } });
+  }
+  assert.deepEqual(calls, ["list", "selected-start", "selected-dependency"]);
+});
+
+test("online terminal recovery reaches its owner only through authenticated Desktop IPC", async () => {
+  let runs = 0;
+  const control = router([], { overrides: {
+    reconcileTerminalCommands: async () => ({ reconciled: ++runs }),
+  } });
+  const request = { action: "reconcile-terminal-commands", params: {} };
+  for (const source of ["local-mini-app", "local-vscode-webview", "trusted-device", "telegram", undefined]) {
+    await assert.rejects(control.handleDesktopControl({ ...request, context: { source } }), /Desktop IPC/u);
+  }
+  assert.equal(runs, 0);
+  assert.deepEqual(await control.handleDesktopControl({ ...request, context: { source: "desktop-control" } }),
+    { reconciled: 1 });
+});
+
 test("Desktop model catalog refresh uses the local owner without changing Stream or Thread settings", async () => {
   const calls = [];
   const control = router(calls, { overrides: {

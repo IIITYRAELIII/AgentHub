@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -75,6 +75,23 @@ test("published source rechecks pointer and manifest after Git object verificati
     };
     await assert.rejects(installedNativeHistoryBaseline({ ...f.input, git }), /installed.*changed/u);
   }
+  assert.equal(f.sourceReads(), 0);
+});
+
+test("no-baseline proof rechecks installation absence and published manifest identity", async t => {
+  const f = await fixture(t);
+  await unlink(f.currentFile);
+  let recheck;
+  const input = { ...f.input, onNoBaseline: check => { recheck = check; } };
+  assert.equal(await installedNativeHistoryBaseline(input), null);
+  await recheck();
+  await writeFile(f.currentFile, JSON.stringify({ current: f.manifest.releaseId }));
+  await assert.rejects(recheck, /installed release appeared/u);
+
+  assert.equal(await installedNativeHistoryBaseline(input), null);
+  await recheck();
+  await writeFile(f.manifestFile, JSON.stringify({ ...f.manifest, replaced: true }));
+  await assert.rejects(recheck, /installed manifest changed/u);
   assert.equal(f.sourceReads(), 0);
 });
 

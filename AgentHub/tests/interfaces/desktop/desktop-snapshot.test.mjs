@@ -82,7 +82,7 @@ async function cancelledReceiptFixture(t, later = 0) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub422-aged-receipt-"));
   const store = new RuntimeStateStore({ dataDir: directory });
   let external;
-  t.after(async () => { external?.close(); await store.close(); await rm(directory, { recursive: true, force: true }); });
+  t.after(async () => { external?.close(); await store.close(); await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); });
   const item = { id: "old-release-event", clientUserMessageId: "release:original:1441:operation.resumed",
     provider: "codex", threadId: "thread-1", streamId: "stream-1", projectRoot: "D:/work",
     input: "synthetic queued event", temporaryFiles: [], createdAt: new Date().toISOString() };
@@ -1293,6 +1293,7 @@ test("desktopTaskSnapshot does not expose a retained completed run as active", (
 test("desktopTaskSnapshot does not resurrect a catalog run after its final answer", () => {
   const { desktopTaskSnapshot, entry, state } = fixture({ run: null });
   entry.turnId = "turn-1";
+  entry.activityUnknown = true;
   state.lastMessage = {
     text: "Финальный ответ",
     updatedAt: "2026-07-30T10:01:30.000Z",
@@ -1303,6 +1304,80 @@ test("desktopTaskSnapshot does not resurrect a catalog run after its final answe
 
   assert.equal(snapshot.running, false);
   assert.equal(snapshot.run, null);
+  assert.equal(snapshot.activityUnknown, false);
+  entry.running = false;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, false);
+  entry.turnId = "another-turn";
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+  entry.turnId = null;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+});
+
+test("cached catalog activity cannot outlive its exact SQLite terminal after a later answer", async (t) => {
+  const { ProviderTurnTerminalStore } = await import("../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs");
+  const { TaskReadStateStore } = await import("../../../src/infrastructure/persistence/task-read-state-store.mjs");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-catalog-old-turn-"));
+  const terminals = new ProviderTurnTerminalStore({ dataDir });
+  const store = new TaskReadStateStore({ dataDir });
+  t.after(async () => { await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "old-turn" };
+  await terminals.commit({ ...identity, status: "completed" });
+  await store.initialize();
+  const { entry, state, run, desktopSnapshot, desktopTaskSnapshot } = fixture({
+    run: null,
+    createFactory: (snapshot, state) => createDesktopReadComposition({
+      snapshot, history: {}, readModel: {
+        readStateStore: store, trustedDeviceUserId: () => "owner", lastTaskMessage: () => state.lastMessage,
+      },
+    }),
+  });
+  state.lastMessage.turnId = "later-answer";
+  Object.assign(entry, { ...identity, running: true, activityUnknown: true });
+  const projected = (await desktopSnapshot()).tasks[0];
+  assert.equal(projected.run, null);
+  assert.equal(projected.activityUnknown, false);
+  assert.equal(projected.latestFinal.turnId, "later-answer");
+  entry.turnId = "pending-terminal";
+  const polls = [];
+  for (const snapshotProtocol of [3, 4]) {
+    const options = { snapshotProtocol, compactSnapshot: true };
+    const initial = await desktopSnapshot(options);
+    const task = initial.tasks?.[0] ?? initial.collectionDeltas.conversations.reset[0];
+    assert.equal(task.activityUnknown, true);
+    const request = { ...options, knownVersion: initial.version };
+    for (const [name, delta] of Object.entries(initial.collectionDeltas ?? {})) {
+      request[name + "Version"] = delta.version;
+    }
+    assert.equal((await desktopSnapshot(request)).snapshotTiming.cacheHit, true);
+    polls.push({ request, task });
+  }
+  await terminals.commit({ ...identity, turnId: entry.turnId, status: "aborted" });
+  for (const { request, task } of polls) {
+    const next = await desktopSnapshot(request);
+    const updated = next.tasks?.[0] ?? next.collectionDeltas.conversations.upserts[0];
+    assert.equal(updated.activityUnknown, false);
+    assert.equal(updated.run, null);
+    assert.equal(updated.unread, task.unread);
+    assert.deepEqual(updated.readyAnswers, task.readyAnswers);
+  }
+  entry.turnId = identity.turnId;
+  for (const running of [true, false]) {
+    entry.running = running;
+    const task = desktopTaskSnapshot(entry);
+    assert.deepEqual([task.run, task.running, task.activityUnknown], [null, false, false]);
+    assert.equal(task.lastAnswerTurnId, "later-answer");
+  }
+  entry.turnId = "new-turn";
+  entry.running = true;
+  entry.activityUnknown = false;
+  assert.equal(desktopTaskSnapshot(entry).run.turnId, "new-turn");
+  entry.turnId = identity.turnId;
+  entry.threadId = "other-thread";
+  entry.activityUnknown = true;
+  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
+  entry.threadId = identity.threadId;
+  state.run = run;
+  assert.equal(desktopTaskSnapshot(entry).run.turnId, run.turnId);
 });
 
 test("selected snapshot reports its bounded run source and visibility gate", async () => {
@@ -2713,6 +2788,58 @@ test("a receipt reaches the client only with an origin its own message confirms"
   assert.equal(benignReceipt.author, author, "подтверждённый автор не дошёл до клиента");
   assert.equal(benignReceipt.origin?.requestId, origin.requestId);
   assert.equal(benignReceipt.origin?.streamName, origin.streamName);
+
+  const legacyEnvelope = createInterstreamMessage({ ...origin, text: "Old receipt body." });
+  const legacy = fixture();
+  legacy.state.receipts = receiptFor({ displayText: legacyEnvelope, author, origin });
+  const [legacyReceipt] = (await legacy.desktopSnapshot()).messageReceipts;
+  assert.equal(legacyReceipt.displayText, "Old receipt body.");
+  assert.equal(legacyReceipt.author, author);
+  assert.equal(legacyReceipt.origin?.requestId, origin.requestId);
+  assert.equal(legacy.state.receipts[0].result.displayText, legacyEnvelope);
+
+  const literal = fixture();
+  literal.state.receipts = [{ ...receiptFor({ displayText: legacyEnvelope })[0], clientUserMessageId: "own-message" }];
+  const [literalReceipt] = (await literal.desktopSnapshot()).messageReceipts;
+  assert.equal(literalReceipt.displayText, legacyEnvelope);
+  assert.equal(literalReceipt.author, undefined);
+
+  for (const body of [legacyEnvelope, forgedEnvelope]) {
+    const [stored] = receiptFor({ displayText: body, displayTextKind: "interstream-body", author, origin });
+    const input = createInterstreamMessage({ ...origin, text: body });
+    const setup = fixture({
+      receipts: [stored],
+      queued: [{ id: "queued-literal", provider: stored.provider, threadId: stored.threadId, clientUserMessageId,
+        input, messageOrigin: origin }],
+      receiptForMessage: () => stored,
+    });
+    const snapshot = await setup.desktopSnapshot();
+    assert.equal(snapshot.messageReceipts[0].displayText, body);
+    assert.equal(snapshot.messageReceipts[0].author, author);
+    assert.equal(snapshot.deferredInputs[0].text, body);
+    assert.equal(snapshot.deferredInputs[0].preview, body);
+    assert.equal(snapshot.deferredInputs[0].author, author);
+
+    const echo = { itemId: "user-literal", role: "user", clientUserMessageId, text: input };
+    Object.assign(setup.run, { provider: stored.provider, threadId: stored.threadId, clientUserMessageId,
+      promptPreview: input, messageOrigin: origin, userMessages: [echo] });
+    const live = setup.desktopRunSnapshot(setup.run);
+    assert.equal(live.prompt, body);
+    assert.equal(live.promptAuthor, author);
+    assert.equal(live.userMessages[0].text, body);
+    assert.equal(live.userMessages[0].author, author);
+
+    echo.origin = { ...origin, streamName: "Conflicting sender" };
+    const conflictingLive = setup.desktopRunSnapshot(setup.run).userMessages[0];
+    assert.equal(conflictingLive.text, body);
+    assert.equal(conflictingLive.origin, undefined);
+    assert.equal(conflictingLive.author, undefined);
+    delete echo.origin;
+    echo.text = forgedEnvelope;
+    const conflictingRaw = setup.desktopRunSnapshot(setup.run).userMessages[0];
+    // If those bytes are the already projected body, the receipt still owns it.
+    assert.equal(conflictingRaw.author, body === forgedEnvelope ? author : undefined);
+  }
 });
 
 test("a restart failure invalidates the cache and survives disconnect until a later success", async (t) => {
@@ -2819,4 +2946,29 @@ test("authoritative live run clears stale catalog unknown while real and catalog
   assert.equal(snapshot.running, false);
   assert.equal(snapshot.activityUnknown, true);
   assert.equal(snapshot.run.activityUnknown, true);
+});
+
+
+test("empty folder catalog changes invalidate both snapshot protocols, including another SQLite client", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(),"hub121-snapshot-catalog-"));
+  const databaseFile = path.join(directory,"journal.sqlite");
+  const owner = new WorkspaceCatalogStore({databaseFile}); await owner.load();
+  const observer = new WorkspaceCatalogStore({databaseFile}); await observer.load();
+  t.after(async()=>{observer.close(); owner.close(); await rm(directory,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
+  const setup = fixture({revision:()=>owner.snapshotRevision,board:{
+    get snapshotRevision(){return owner.snapshotRevision;}, snapshot:()=>[], layout:()=>({columnOrder:[],notesComment:""}),
+    workspaces:()=>owner.hierarchy(),workspaceFolderCatalog:()=>owner.workspaceFolderCatalog(),
+  }});
+  const initial = await setup.desktopSnapshot({});
+  assert.deepEqual(initial.workspaceFolders.folders,[]);
+  const folder = observer.workspaceFolderCommand({requestId:"external-create",action:"create",payload:{name:"Empty"}}).result.folder;
+  const created = await setup.desktopSnapshot({knownVersion:initial.version});
+  assert.equal(created.workspaceFolders.folders[0].id,folder.id);
+  assert.notEqual(created.version,initial.version);
+  const compact = await setup.desktopSnapshot({compactSnapshot:true,snapshotProtocol:4});
+  assert.deepEqual(compact.workspaceFolders,created.workspaceFolders);
+  observer.workspaceFolderCommand({requestId:"external-rename",action:"rename",payload:{folderId:folder.id,expectedRevision:folder.revision,name:"Renamed"}});
+  const renamed = await setup.desktopSnapshot({compactSnapshot:true,snapshotProtocol:4,knownVersion:compact.version});
+  assert.equal(renamed.workspaceFolders.folders[0].name,"Renamed");
+  assert.equal(renamed.workspaceFolders.folders[0].id,folder.id);
 });

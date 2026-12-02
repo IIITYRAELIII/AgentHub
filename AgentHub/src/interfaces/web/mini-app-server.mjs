@@ -7,7 +7,7 @@ import { observeAuthorizedUpload, UPLOAD_TRACE_HEADERS } from "./upload-transpor
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { gzip } from "node:zlib";
+import { constants as zlibConstants, gzip } from "node:zlib";
 import { agentHubRuntimeHealth } from "../../application/runtime-health.mjs";
 import { clientCommandAckTraceSpan } from "../../application/client-command-trace.mjs";
 import { clientPerformanceTraceSpans } from "../../application/client-performance-trace.mjs";
@@ -28,7 +28,7 @@ import {
 import { JournalDatabase } from "../../infrastructure/persistence/journal-database.mjs";
 import { validLocalWebviewSession } from "./local-webview-session.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
-import { attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
+import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
 
@@ -106,7 +106,18 @@ const MAX_CONTROL_REQUEST_BYTES = 512 * 1024;
 const MAX_MOBILE_UPDATE_BYTES = 100 * 1024 * 1024;
 const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
-const TRACED_CONTROL_ACTIONS = new Set(["snapshot", "runtime-health", "send-message"]);
+const TRACED_CONTROL_ACTIONS = new Set([
+  "snapshot",
+  "runtime-health",
+  "send-message",
+  "open-turn",
+  "open-task",
+  "select-task",
+  "cancel-run",
+  "deferred-input",
+  "move-stream",
+]);
+const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -223,6 +234,8 @@ const DEVICE_SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const VSCODE_WEBVIEW_ORIGIN = /^(?:vscode-webview:\/\/[a-z0-9-]+|https:\/\/[a-z0-9-]+\.vscode-cdn\.net)$/iu;
 const JSON_GZIP_MIN_BYTES = 16 * 1_024;
 const COLD_HISTORY_IDENTITY_MAX_BYTES = 128 * 1_024;
+const INTERACTIVE_JSON_GZIP_WAIT_MS = 250;
+const INTERACTIVE_JSON_GZIP_OPTIONS = { level: zlibConstants.Z_BEST_SPEED };
 
 function safeEqualText(left, right) {
   const leftBytes = Buffer.from(String(left ?? ""), "utf8");
@@ -439,10 +452,12 @@ function varyHeader(...values) {
 export function createJsonResponder({ compress = gzip, maxConcurrentCompressions = 2 } = {}) {
   let activeCompressions = 0;
   return function json(response, statusCode, value, method = "GET", options = {}) {
-    const { acceptEncoding = "", headers = {}, timing = null, coldHistory = false, localHistory = false, ...sendOptions } = options;
+    const { acceptEncoding = "", headers = {}, timing = null, coldHistory = false,
+      interactive = false, loopback = false, ...sendOptions } = options;
     const encode = () => Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
     const body = timing ? timing.sync("http-json-encode", encode) : encode();
-    const identityAllowed = !coldHistory || acceptedEncodingQuality(acceptEncoding, "identity", 1) > 0;
+    const negotiateIdentity = coldHistory || interactive;
+    const identityAllowed = !negotiateIdentity || acceptedEncodingQuality(acceptEncoding, "identity", 1) > 0;
     const wantsGzip = acceptedEncodingQuality(acceptEncoding, "gzip") > 0
       && (body.length >= JSON_GZIP_MIN_BYTES || !identityAllowed);
     const deliver = (responseBody, compressed, status = statusCode) => {
@@ -458,7 +473,7 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
         headers: {
           ...headers,
           "Content-Length": String(responseBody.length),
-          ...(wantsGzip || coldHistory ? {
+          ...(wantsGzip || negotiateIdentity ? {
             Vary: varyHeader(response.getHeader("Vary"), headers.Vary, "Accept-Encoding"),
           } : {}),
           ...(compressed ? {
@@ -467,16 +482,15 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
         },
       });
     };
-    // A first page on loopback need not wait for the shared native gzip pool.
-    const sendColdHistoryDirectly = coldHistory && identityAllowed
-      && (localHistory || body.length <= COLD_HISTORY_IDENTITY_MAX_BYTES);
+    const sendDirectly = identityAllowed
+      && ((negotiateIdentity && loopback) || (coldHistory && body.length <= COLD_HISTORY_IDENTITY_MAX_BYTES));
     const compressionAtCapacity = activeCompressions >= maxConcurrentCompressions;
     if (!identityAllowed && (!wantsGzip || compressionAtCapacity)) {
       // No accepted body is available. Do not send identity or grow the gzip queue.
       deliver(Buffer.alloc(0), false, wantsGzip ? 503 : 406);
       return;
     }
-    if (!wantsGzip || sendColdHistoryDirectly || compressionAtCapacity) {
+    if (!wantsGzip || sendDirectly || compressionAtCapacity) {
       // HTTP permits an uncompressed representation even when gzip is accepted.
       // Do not queue more whole snapshot buffers behind the compression workers.
       deliver(body, false);
@@ -484,23 +498,32 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
     }
     activeCompressions += 1;
     const compressionFinished = timing?.start("http-json-compress");
+    const deliverAsync = (...args) => {
+      try {
+        deliver(...args);
+      } catch {
+        // A disconnected socket must not take down the Hub process.
+        response.destroy();
+      }
+    };
+    // Prefer gzip remotely, but release the serialized interactive response
+    // if shared native work delays the callback.
+    // The native job owns its slot until it actually settles.
+    const fallback = interactive && identityAllowed
+      ? setTimeout(() => deliverAsync(body, false), INTERACTIVE_JSON_GZIP_WAIT_MS).unref()
+      : null;
     let settled = false;
     const finish = (error, compressedBody) => {
       if (settled) return;
       settled = true;
+      if (fallback) clearTimeout(fallback);
       activeCompressions -= 1;
       compressionFinished?.(error ? "failed" : "succeeded");
-      try {
-        if (error && !identityAllowed) deliver(Buffer.alloc(0), false, 503);
-        else deliver(error ? body : compressedBody, !error);
-      } catch {
-        // The compression callback runs outside the route's synchronous catch.
-        // A broken/disconnected socket must not take down the Hub process.
-        response.destroy();
-      }
+      if (error && !identityAllowed) deliverAsync(Buffer.alloc(0), false, 503);
+      else deliverAsync(error ? body : compressedBody, !error);
     };
     try {
-      compress(body, finish);
+      compress(body, interactive ? INTERACTIVE_JSON_GZIP_OPTIONS : undefined, finish);
     } catch (error) {
       finish(error);
     }
@@ -623,17 +646,18 @@ export class MiniAppServer {
   #unsubscribeJournal = null;
   #localAccessSecret;
   #localAccessSecretFile;
+  #openLocalWindow;
   #mobileUpdateDirectory;
   #port;
   #publicAuthAttempts = new PublicAuthAttemptLimiter();
   #requireTelegramAuth;
   #telegramRuntime;
-  #testContourRuntimeIdentity;
   #server = null;
   #closePromise = null;
   #workspaceFileTransferTickets;
 
   constructor(options = {}) {
+    this.#openLocalWindow = typeof options.openLocalWindow === "function" ? options.openLocalWindow : null;
     this.#configure(options);
     this.#startupOnly = options.startupOnly === true;
     this.#runtimeConfigured = !this.#startupOnly;
@@ -672,15 +696,11 @@ export class MiniAppServer {
     fileTransferService = null,
     fileTransferPolicy = null,
     health = agentHubRuntimeHealth,
-    testContourRuntimeIdentity = null,
     handlerCloseTimeoutMs = 1_000,
     startupOnly = false,
   } = {}) {
     this.#host = String(host);
     this.#health = health && typeof health.snapshot === "function" ? health : agentHubRuntimeHealth;
-    this.#testContourRuntimeIdentity = testContourRuntimeIdentity
-      ? Object.freeze({ ...testContourRuntimeIdentity })
-      : null;
     this.#handlerCloseTimeoutMs = Math.max(0, Number(handlerCloseTimeoutMs) || 0);
     this.#port = Number(port);
     this.#botToken = String(botToken);
@@ -878,7 +898,18 @@ export class MiniAppServer {
     const body = asset.binary
       ? await readFile(target)
       : await readFile(target, "utf8");
-    return pathname === "/" ? renderThemeHtml(body, bundle.themeRegistry, { nonce }) : body;
+    if (pathname !== "/") return body;
+    const html = renderThemeHtml(body, bundle.themeRegistry, { nonce });
+    if (!this.#startupOnly) return html;
+    const { startup } = this.#health.snapshot();
+    if (!startup) return html;
+    const { operations, ...identity } = startup;
+    const initial = encodeURIComponent(JSON.stringify({
+      ready: false, status: "starting", startup: {
+        ...identity, operations: operations.map(({ error: _error, ...operation }) => operation),
+      },
+    }));
+    return html.replace("</head>", `<meta name="agent-hub-startup" content="${initial}">\n</head>`);
   }
 
   #staticDescriptor(pathname, bundle) {
@@ -1177,11 +1208,12 @@ export class MiniAppServer {
       try {
         const knownVersion = String(url.searchParams.get("knownVersion") ?? "").slice(0, 128);
         const boundedVersion = (name) => String(url.searchParams.get(name) ?? "").slice(0, 128);
+        const compactSnapshot = url.searchParams.get("compactSnapshot") === "1";
         const read = () => this.#controlHandler({
           action: "snapshot",
           params: {
             knownVersion,
-            compactSnapshot: url.searchParams.get("compactSnapshot") === "1",
+            compactSnapshot,
             snapshotProtocol: Math.min(4, Math.max(3, Number(url.searchParams.get("snapshotProtocol")) || 3)),
             conversationsVersion: boundedVersion("conversationsVersion"),
             workspacesVersion: boundedVersion("workspacesVersion"),
@@ -1195,6 +1227,8 @@ export class MiniAppServer {
         json(response, 200, result, method, {
           acceptEncoding: request.headers["accept-encoding"],
           timing, headers: traceHeaders,
+          interactive: compactSnapshot,
+          loopback: loopbackRequest(request),
         });
       } catch (error) {
         json(response, 400, { error: String(error?.message ?? error) }, method, { timing, headers: traceHeaders });
@@ -1278,6 +1312,27 @@ export class MiniAppServer {
       }
       return;
     }
+    if (url.pathname === "/api/local-window") {
+      if (method !== "POST" || !loopbackRequest(request) || this.#requireTelegramAuth
+          || request.headers["sec-fetch-site"] !== "same-origin"
+          || !this.#localAccessSecret || !this.#openLocalWindow) {
+        json(response, 403, { error: "Панель доступна в локальном Hub на Windows." }, method);
+        return;
+      }
+      const authorization = await this.#authorize(request, response);
+      if (!authorization) return;
+      if (authorization.source !== "local-mini-app") {
+        json(response, 403, { error: "Требуется локальная сессия Hub." }, method);
+        return;
+      }
+      try {
+        await this.#openLocalWindow();
+        json(response, 202, { ok: true }, method);
+      } catch {
+        json(response, 503, { error: "Не удалось открыть панель через RuntimeHost." }, method);
+      }
+      return;
+    }
     if (url.pathname === "/api/control") {
       if (method !== "POST") {
         response.writeHead(405, {
@@ -1327,9 +1382,12 @@ export class MiniAppServer {
         const wireMetrics = wireRequestId ? { wireRequestId } : {};
         timing = action === "task-history" ? createHttpReadTiming({
           commandId: params.clientTraceId, route: action, response,
-          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs, requestMetrics: wireMetrics,
+          record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+          receivedAtMonotonicMs: transportReceivedAtMonotonicMs, requestMetrics: { ...requestMetrics, ...wireMetrics },
         }) : null;
-        if (TRACED_CONTROL_ACTIONS.has(action)) {
+        const traceSelection = SELECTION_CONTROL_ACTIONS.has(action);
+        const traceControl = traceSelection || TRACED_CONTROL_ACTIONS.has(action);
+        if (traceControl) {
           const traceId = [
             action === "send-message" ? params.clientUserMessageId : undefined,
             params.clientTraceId, commandId,
@@ -1350,10 +1408,12 @@ export class MiniAppServer {
           context: {
             ...authorization,
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
-            ...(timing && TRACED_CONTROL_ACTIONS.has(action) && wireRequestId ? { traceWireId: wireRequestId } : {}),
-            ...(timing && action === "task-history" ? { historyTiming: timing } : {}),
+            ...(timing && traceControl && wireRequestId ? { traceWireId: wireRequestId } : {}),
+            ...(timing && traceSelection ? { selectionTiming: timing } : {}),
+            ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
           },
         });
+        const loopback = loopbackRequest(request);
         json(response, 200, {
           ok: true,
           result,
@@ -1364,13 +1424,18 @@ export class MiniAppServer {
           coldHistory: action === "task-history" && params.coldHistory === true
             && (params.limit === 30 || params.limit === 2) && params.before == null
             && params.refreshSource !== true && !params.tracePage,
-          localHistory: action === "task-history" && loopbackRequest(request),
+          interactive: (action === "task-history" && params.before == null
+            && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
+            || action === "open-task" || action === "open-turn" || action === "runtime-health"
+            || (action === "snapshot" && params.compactSnapshot === true),
+          loopback,
         });
       } catch (error) {
         const statusCode = Number(error?.statusCode) === 409 ? 409 : 400;
         if (statusCode !== 409) this.#reportUnexpected(error, "control");
-        json(response, statusCode, { ok: false, error: String(error?.message ?? error) }, method,
-          { timing, headers: traceHeaders });
+        json(response, statusCode, { ok: false, error: String(error?.message ?? error),
+          ...(error?.code === "MESSAGE_COMMAND_CAPACITY_EXHAUSTED" ? { errorCode: error.code } : {}),
+        }, method, { timing, headers: traceHeaders });
       }
       return;
     }
@@ -1479,8 +1544,10 @@ export class MiniAppServer {
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
       const preview = url.searchParams.get("preview") === "image";
-      const webviewPreview = preview && authorization.source === "local-vscode-webview";
-      if (authorization.source !== "local-mini-app" && !webviewPreview) {
+      const authorizedPreview = preview && (
+        authorization.source === "local-vscode-webview" || authorization.source === "trusted-device"
+      );
+      if (authorization.source !== "local-mini-app" && !authorizedPreview) {
         json(response, 403, { error: "Локальные файлы Workspace доступны только локальному Agent Hub." }, method);
         return;
       }
@@ -1495,6 +1562,7 @@ export class MiniAppServer {
         // Image documents can also be navigated to directly. Keep the image
         // response sandboxed even when the source is an active SVG document.
         headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+        headers["Cross-Origin-Resource-Policy"] = "same-origin";
         const extension = path.extname(file.name).toLowerCase();
         const type = WORKSPACE_IMAGE_TYPES.get(extension) ?? STATIC_CONTENT_TYPES.get(extension) ?? file.type;
         if (!type.startsWith("image/")) {
@@ -1591,12 +1659,24 @@ export class MiniAppServer {
       try {
         const owner = String(authorization.userId ?? "local");
         const id = url.searchParams.get("id");
+        const singleRequestMaxBytes = Math.min(ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, this.#attachmentUploadLimits.maxBytes);
         let result;
         if (method === "GET") {
           result = id ? await measured("owner", () => this.#attachmentUploads.status(owner, id, timings))
-            : this.#attachmentUploads.capabilities();
+            : { ...this.#attachmentUploads.capabilities(), supportsSingleRequest: true, singleRequestMaxBytes };
         } else if (method === "POST" && id && url.searchParams.get("complete") === "1") {
           result = await measured("owner", () => this.#attachmentUploads.complete(owner, id, timings));
+        } else if (method === "POST" && id && url.searchParams.get("single") === "1") {
+          const attempt = url.searchParams.get("attemptedAt");
+          if (!/^\d{1,16}$/u.test(attempt ?? "")) throw new Error("Invalid upload attempt time");
+          const metadata = {
+            uploadId: id, attemptedAtMs: Number(attempt),
+            name: decodeURIComponent(String(request.headers["x-agent-hub-file-name"] ?? "")),
+            type: String(request.headers["content-type"] ?? ""),
+          };
+          const body = await measured("body", () => readBinaryBody(request, singleRequestMaxBytes));
+          result = await measured("owner", () => this.#attachmentUploads.uploadSingle(owner, metadata, body,
+            String(request.headers["x-agent-hub-chunk-sha256"] ?? ""), timings));
         } else if (method === "POST" && !id) {
           const metadata = await measured("body", () => readJsonBody(request));
           result = await measured("owner", () => this.#attachmentUploads.begin(owner, metadata, timings));
@@ -1830,13 +1910,6 @@ export class MiniAppServer {
       json(response, 200, {
         ok: true,
         ...summary,
-        ...(this.#testContourRuntimeIdentity ? {
-          testContourRuntime: {
-            ...this.#testContourRuntimeIdentity,
-            pid: process.pid,
-            actualPort: this.address()?.port ?? this.#port,
-          },
-        } : {}),
         capabilities: capabilities.map(({ error: _error, ...capability }) => capability),
         ...(startup ? {
           startup: {

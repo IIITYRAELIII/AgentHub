@@ -363,7 +363,7 @@ test("managed queue omits unsolicited caption and preserves user content and act
       current.tasks[0].activityUnknown = true;
       Object.assign(current.deferredInputs[0], { state: "queued", waitReason: "managed-run-activity-unknown" });
       await applyFixtureSnapshot(page, current);
-      assert.match(await row.locator(".queue-status").textContent(), /состояние уточняется/u);
+      assert.equal(await row.locator(".queue-status").count(), 0, "A managed wait keeps the previous-turn caption hidden");
       assert.equal(await row.locator(".queue-text").textContent(), user);
       current.tasks[0].activityUnknown = false;
       current.version = "external-wait";
@@ -371,7 +371,7 @@ test("managed queue omits unsolicited caption and preserves user content and act
       await applyFixtureSnapshot(page, current);
       assert.equal(await row.locator("[data-action='queue-new']").count(), 0);
       assert.equal(await row.getByText("В новую задачу", { exact: true }).count(), 0);
-      assert.match(await row.innerText(), /внешним процессом/u);
+      assert.match(await row.innerText(), /Hub проверяет, свободен ли чат/u);
       assert.equal(await row.locator(".queue-annotation").count(), 6);
       if (process.env.AGENT_HUB_QUEUE_SCREENSHOT) await page.screenshot({ path: `${process.env.AGENT_HUB_QUEUE_SCREENSHOT}-external-${width}.png` });
       await row.locator("[data-action='queue-resume']").click();

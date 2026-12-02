@@ -157,6 +157,16 @@ function fixture({
   return { clientSelections, deferredInputs, events, registry, service, source, tracker };
 }
 
+test("a newer context reading below threshold skips the post-turn rollout check", async t => {
+  const state = fixture();
+  t.after(() => state.tracker.dispose());
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  state.service.latestContextUsage = () => ({ usedTokens: 74, modelContextWindow: 100 });
+  assert.deepEqual(await state.service.maintainAfterTurn(state.source), { compacted: false, beforePercent: 74 });
+  assert.equal(state.registry.isActive(state.source), false);
+  assert.equal(state.events.some(([event]) => ["turn-idle", "compact"].includes(event)), false);
+});
+
 test("provider-internal compaction is active without becoming a Hub-owned reservation", () => {
   const { service, source } = fixture({ externalCompacting: true });
   assert.equal(service.isActive(source), true);
@@ -194,6 +204,34 @@ test("unregistered completed turn rotates only its bound above-threshold compact
   restored.restore(state.tracker.snapshot());
   assert.equal(restored.get(identity.threadId).rotated, true,
     "a restarted Hub must retain the one-shot rotation decision");
+});
+
+test("manual cancellation during post-turn estimation fences the late rotation and keeps the successor", async t => {
+  const state = fixture({ observedCompaction: true, observedAfterPercent: null, beforePercent: 10, afterPercent: 34 });
+  t.after(() => state.tracker.dispose());
+  const estimating = Promise.withResolvers();
+  const releaseEstimate = Promise.withResolvers();
+  const estimate = state.service.waitForContextUpdate;
+  state.service.waitForContextUpdate = async (...args) => {
+    estimating.resolve();
+    await releaseEstimate.promise;
+    return estimate(...args);
+  };
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  const maintaining = state.service.maintainAfterTurn(state.source);
+  let successor;
+  try {
+    await estimating.promise;
+    const original = state.registry.entry(state.source);
+    assert.equal(original.phase, "preparing");
+    const cancelled = state.service.cancelPreparing(state.source, { reservationId: original.reservationId, wakeQueue: false });
+    assert.equal(cancelled.accepted, true);
+    successor = state.registry.begin(state.source, "new-owner");
+    assert.ok(successor);
+  } finally { releaseEstimate.resolve(); }
+  assert.deepEqual(await maintaining, { compacted: true, cancelled: true });
+  assert.equal(state.registry.entry(state.source), successor);
+  assert.equal(state.events.some(([event]) => ["rotate", "bind", "wake", "discard"].includes(event)), false);
 });
 
 test("unregistered turn keeps current Thread at or below threshold and on missing estimate", async () => {
@@ -274,6 +312,24 @@ test("hung post-turn rollout read releases maintenance and wakes the original qu
   state.registry.end(otherReservation);
 });
 
+test("post-turn rotation measures after idle and can be cancelled before rotation", async t => {
+  const state = fixture({ observedCompaction: true, observedAfterPercent: null, beforePercent: 10 });
+  t.after(() => state.tracker.dispose());
+  const measuring = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  state.service.waitForContextUpdate = () => { measuring.resolve(); return result.promise; };
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  const operation = state.service.maintainAfterTurn(state.source);
+  await measuring.promise;
+  assert.equal(state.registry.entry(state.source).phase, "measuring");
+  assert.equal(state.service.cancelPreparing(state.source).accepted, true);
+  const replacement = state.registry.begin({ ...state.source, turnId: "next" }, "automatic-post-turn");
+  result.resolve(null);
+  assert.equal((await operation).cancelled, true);
+  assert.equal(state.registry.entry(state.source), replacement);
+  assert.equal(state.events.some(([name]) => name === "rotate"), false);
+});
+
 test("cancelling preparation wakes once and late idle read cannot start work or release a replacement", async () => {
   const state = fixture();
   state.deferredInputs.put({ id: "queued-cancel", streamId: state.source.streamId,
@@ -312,6 +368,14 @@ test("provider start owns maintenance before awaiting acceptance and cannot be c
 test("provider compaction failure releases its reservation and wakes the original input", async () => {
   const state = fixture();
   state.service.logger = { error() {} };
+  state.source.clientUserMessageId = "original-command";
+  const stages = [];
+  state.service.commandTrace = {
+    measureBestEffort: (input, operation) => {
+      stages.push([input.commandId, input.stage]);
+      return operation();
+    },
+  };
   state.service.provider.compactions.waitForSettlement = async () => ({ status: "failed" });
   state.deferredInputs.put({ id: "queued-failure", streamId: state.source.streamId,
     provider: state.source.provider, threadId: state.source.threadId, prompt: "next" }, "queued");
@@ -320,6 +384,11 @@ test("provider compaction failure releases its reservation and wakes the origina
   assert.equal(result.compacted, false);
   assert.equal(state.registry.isActive(state.source), false);
   assert.deepEqual(state.events.filter(([name]) => name === "wake"), [["wake", "queued-failure"]]);
+  assert.deepEqual(stages, [
+    ["original-command", "context-compaction-idle-wait"],
+    ["original-command", "context-compaction-start-request"],
+    ["original-command", "context-compaction-settlement-wait"],
+  ]);
   assert.equal(state.events.some(([name]) => name === "rotate"), false);
 });
 

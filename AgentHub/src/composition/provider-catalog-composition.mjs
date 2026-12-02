@@ -115,6 +115,7 @@ export function createProviderCatalogComposition({
   resolveCodexTaskActivity,
   providerTurnTelemetryStore = null,
   terminalCommits = null,
+  readCodexTerminalStatuses,
   commandTrace = null,
   receiptForMessage = () => null,
   persistNow = () => new Date().toISOString(),
@@ -126,6 +127,7 @@ export function createProviderCatalogComposition({
     rememberRolloutPath: rememberCodexRolloutPath,
     readActivity: readCodexRolloutActivity,
     runForTask: (reference) => taskRuns.forTask(reference),
+    readTerminalStatuses: readCodexTerminalStatuses,
     selectActiveTurnId: selectExactActiveCodexTurnId,
     capturedOwner: capturedCodexExecutionOwner,
     runtimeActive: codexObservedRuntimeActive,
@@ -179,6 +181,11 @@ export function createProviderCatalogComposition({
     ensureCodex,
     readCodexThread,
     capturedCodexExecutionOwner,
+    isRetiredCodexTurn: (threadId, turnId) => {
+      const run = taskRuns.forEvent({ provider: "codex", threadId, turnId });
+      return run?.localAdmissionReleased === true && run.provider === "codex"
+        && run.threadId === threadId && run.turnId === turnId;
+    },
     claudeTaskSnapshots,
     claudeRuntimeState: (snapshot, options) => claudeRuntimeOwner.state(snapshot, options),
     readRolloutActivity: readCodexRolloutActivity,

@@ -5,7 +5,8 @@ import path from "node:path";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
 
-test("local browser opens GitHub from the sign-in click and updates the same panel", { timeout: 30_000 }, async () => {
+for (const localWeb of [true, false]) test(
+  `authenticated ${localWeb ? "loopback" : "remote"} browser opens GitHub from the sign-in click`, { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
@@ -14,7 +15,9 @@ test("local browser opens GitHub from the sign-in click and updates the same pan
     const fixtureSnapshot = snapshot();
     const githubAccount = { status: "disconnected", account: null };
     fixtureSnapshot.server.githubAccount = githubAccount;
-    const errors = await openClientEventFixture(page, { fixtureSnapshot, surface: "web", localWeb: true });
+    const errors = await openClientEventFixture(page, {
+      fixtureSnapshot, surface: "web", localWeb, localSessionAuthorized: false,
+    });
     await page.evaluate(authorizationUrl => {
       const bridge = window.__fixtureBridge;
       const send = bridge.postMessage.bind(bridge);
@@ -188,36 +191,6 @@ test("late response from a cancelled OAuth attempt cannot replace the next conne
     await page.evaluate(async () => { window.__releaseOldGithubPoll(); await new Promise(resolve => setTimeout(resolve, 0)); });
     assert.equal(await panel.getByText("new-user · new-user <new-user@example.invalid>", { exact: true }).isVisible(), true);
     assert.equal((await panel.innerText()).includes("old-user"), false);
-    assert.deepEqual(errors, []);
-  } finally { await browser.close(); }
-});
-
-test("remote browser cannot collect or relay a GitHub token, including forged client intents", { timeout: 30_000 }, async () => {
-  const browser = await launchBrowser();
-  try {
-    const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
-    const fixtureSnapshot = snapshot();
-    fixtureSnapshot.server.githubAccount = { status: "disconnected", account: null };
-    const errors = await openClientEventFixture(page, { fixtureSnapshot, surface: "web" });
-    assert.equal(await page.locator('[data-mobile-button="server"]').isVisible(), false);
-    const panel = page.locator("[data-github-account]");
-    const signIn = panel.getByRole("button", { name: "Войти", exact: true, includeHidden: true });
-    await signIn.waitFor({ state: "attached" });
-    assert.equal(await signIn.isDisabled(), true);
-    assert.equal(await panel.getByText("Для подключения откройте Hub на этом компьютере.", { exact: true }).count(), 0);
-    assert.equal(await panel.locator("input").count(), 0);
-    await page.evaluate(async () => {
-      // Even a forged presentation flag cannot replace actual local auth.
-      window.AgentHub.setGitHubLocalAccess(true);
-      await window.__dispatchClientFixture("server:github-connect", { token: "github_pat_SYNTHETIC_REMOTE_123456789" });
-    });
-    await panel.getByText("Подключение GitHub доступно только локально на компьютере Hub", { exact: true }).waitFor({ state: "attached" });
-    const state = await page.evaluate(() => ({
-      githubCalls: window.__agentHubFixture.log.filter(value => /github-account/u.test(value.action)),
-      storage: JSON.stringify({ ...localStorage, ...sessionStorage }),
-    }));
-    assert.deepEqual(state.githubCalls, []);
-    assert.equal(state.storage.includes("github_pat_SYNTHETIC_REMOTE_123456789"), false);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

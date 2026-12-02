@@ -13,8 +13,8 @@ is replayed. A partial new cleanup uses its admitted original and the existing
 addressed reconciliation; a changed source or remaining artifact set refuses.
 Exact `retained_repositories` pins preserve unrepresented historical worktrees
 without claiming them delivered. Done may accept the same `manual_delivery`
-proof plus exact Task/status CAS for owned source without a Test reference.
-The original Test history is unchanged. `manual_preview_arguments` on existing
+proof plus exact Task/status CAS for owned source without an Integrate reference.
+The original Integrate history is unchanged. `manual_preview_arguments` on existing
 reconciliation binds the exact old read-only manual Complete preview hash;
 only that form may be classified without a lifecycle mutation. A confirmed
 Complete cannot use preview classification or an absence-only inference.
@@ -64,7 +64,7 @@ and both original CAS fields, with an invalid nonempty enum and no special
 cutover, selected, squash or review arguments. The stored execution binding and
 arguments hash, original actor, configured root and unchanged Task CAS must all
 match. Missing transition/outcome rows are necessary but never sufficient.
-Under existing Task/repository/Await leases the owner also requires no process
+Under existing Task/repository/Accept leases the owner also requires no process
 guard and either a joined local execution or the existing trusted exact native
 retirement witness for a previous runtime. It never stops a worker itself.
 
@@ -124,8 +124,8 @@ service has no active worker for the cancel ID. Workspace/Stream/provider/audit
 Thread/actor kind, tool and canonical argument hash must still match the original
 cancel receipt. The owner rechecks original Task identity/CAS, execution fence,
 retirement evidence and recovery lease before any effect. A live same-ID worker
-is only read. This continues the cancel command; the interrupted claim, Test or
-Await is never rerun. Requested is not stopped; past effects and the interrupted
+is only read. This continues the cancel command; the interrupted claim, Integrate or
+Accept is never rerun. Requested is not stopped; past effects and the interrupted
 UNKNOWN remain retained.
 
 An addressed `hub_task_operation_reconcile` whose own receipt is UNKNOWN may
@@ -146,7 +146,7 @@ replay, dirty-source removal or NO_EFFECT inference is authorized.
 
 For an exact UNKNOWN/STOPPED workflow with a failed lifecycle transition, the
 existing reconciliation owner reports a read-only stopped disposition under
-the existing Task/repository/Await leases and process guard. It rechecks original
+the existing Task/repository/Accept leases and process guard. It rechecks original
 arguments/CAS/root, the whole retained receipt snapshot and bound stopped
 retirement metadata. The original receipt, error, result, timestamps and stop
 history remain immutable; failed lifecycle does not make its effects known.
@@ -177,7 +177,7 @@ uses the existing cleanup preview/confirm. Its `published_delivery` binds the
 original runtime journal SHA-256, prepared artifact SHA-256, source base/result
 and immediate publication parent. The owner verifies terminal published Task
 membership, artifact identity and the exact Git change projection before
-classifying clean managed artifacts as published. It creates no Task/Test ref.
+classifying clean managed artifacts as published. It creates no Task/Integrate ref.
 The preview token binds Task revision, original evidence and the deletion plan.
 Confirmation removes only those clean managed artifacts through the existing
 Git cleanup owner and archives the card without changing workflow status.
@@ -212,7 +212,7 @@ operational outcome, not product publication. The same owner proves no result,
 adoption or squash evidence, HEAD exactly equal to the immutable Task base,
 and that base in durable published/tracked history. Existing ignored-data
 retirement and clean-source requirements still apply. The same preview,
-confirmed deletion and original cleanup reconciliation apply; no Test or
+confirmed deletion and original cleanup reconciliation apply; no Integrate or
 workflow Done is manufactured for an operational card.
 An already closed release service may reference its canonical closure via
 `completed_operation_request_id` when its historical repository is absent from
@@ -239,9 +239,9 @@ ID, raw receipt replacement or transfer of a separate claim's UNKNOWN occurs.
 
 ## Native Git Task integration (ADR-HUB-463)
 
-The public Task claim/Test/Await/conflict/return/cleanup and original-operation
+The public Task claim/Integrate/Accept/conflict/return/cleanup and original-operation
 readback remain. Their Task-only owners retain current selected content, native
-Git history, source/custody/actor/revision bindings and CAS. Await prepares the
+Git history, source/custody/actor/revision bindings and CAS. Accept prepares the
 prospective PreRelease before committing acceptance. A failed or partial
 composition cannot advance the Task or replace the last accepted candidate.
 No release operation, release API, worker or automatic finalization is present.
@@ -265,7 +265,7 @@ conflict only after the lifecycle owner proves dev restoration and reads back
 its durable failed transition. The diagnostic includes conflicting paths, exact
 Task/dev commits and the Task checkout. A snapshot may already exist: this is a
 known failed integration, not a claim of zero Git effects. Exact request retries
-return the same failure without replay. Changed work is a new Test attempt.
+return the same failure without replay. Changed work is a new Integrate attempt.
 Other Git/persistence failures retain the ordinary unknown/reconciliation path;
 message matching alone cannot terminalize them. Workflow schemas accept
 `blocked`; Task readbacks retain the persisted `blockedBy` prerequisite.
@@ -277,13 +277,20 @@ A dependency that prevents withdrawal is detected before the Git owner writes
 a withdrawal intent or changes dev. The lifecycle owner records and reads back
 its own failed attempt, then returns TASK_WITHDRAWAL_DEPENDENCY naming the Task
 to handle first. It never starts a recursive return or changes another Task.
-A rejected lifecycle begin is terminal only after its transaction rolls back;
-an existing foreign transition remains untouched.
+A rejected lifecycle begin is terminal only after its transaction rolls back.
+A fresh workflow with no earlier effects can also fail when its SQLite BEGIN
+was positively refused before any write. If the first receipt write is also
+busy, the existing original-owner completion diagnostic can record the same
+failed disposition. Both writes require the exact receipt and execution owner,
+no cancellation, and absence of a transition or outcome for the original
+inside the transaction that sets the receipt to failed. A contended UNKNOWN write can be completed by
+that same diagnostic transaction without interpreting Git effects. An existing
+foreign transition, cancellation or terminal receipt remains untouched.
 
 TASK_WITHDRAWAL_BUSY is terminal only after the lifecycle reads back its own
 failed transition; the foreign withdrawal is untouched. Release generations do
 not produce RELEASE_CANDIDATE_FROZEN admission refusals. Their immutable bytes
-coexist with later Task work and Await acceptance.
+coexist with later Task work and Accept.
 
 TASK_AWAIT_INTEGRATION_FAILED is a terminal refusal only after the existing
 lifecycle owner reads back its own failed transition. PreRelease composition
@@ -324,7 +331,7 @@ admission is a refusal and requires a fresh preview.
 For release-enabled Workspaces, combined closure also binds canonical selected
 composition validation (plan, approved base and tree) into that same preview and
 receipt. Validation precedes source closure and never accepts the survivor or
-promotes the live PreRelease. Changed evidence requires a new preview. Await
+promotes the live PreRelease. Changed evidence requires a new preview. Accept
 acceptance rejects incomplete latest-result integration evidence through its
 existing failed-transition/readback path; no new replay or recovery owner is
 introduced. See REL-001 and ADR-0068.
@@ -451,7 +458,7 @@ The receipt then becomes terminal `failed` with structural `NO_EFFECT` and
 refusal. Queued input without a Stream ID uses its exact existing Thread binding.
 No context capability or message/file payload is retained in this evidence.
 
-A fresh ordinary claim whose first repository-dev-lock acquisition expires
+An explicitly requested release-wait override whose repository-dev-lock acquisition expires
 before the preparation callback enters may seal `task-claim-lock-admission-v1`
 through that same catalog transaction. The live Git owner binds its actual
 acquisition failure, exact operation/Task/repository key and physical lock path
@@ -459,7 +466,9 @@ while the Task lease still holds. The original receipt binds the complete caller
 and argument identity and observed Task CAS, then becomes terminal `failed` with
 `NO_EFFECT` and `TASK_CLAIM_LOCK_ADMISSION_TIMEOUT`. Task-lock timeouts, dependency
 work, failures after callback entry, forged typed errors and legacy error text
-do not acquire this proof. No shorter timeout, retry or lock removal is added.
+do not acquire this proof. Historical ordinary claim refusals retain the same
+readback contract. Ordinary claims use Task-owned preparation without this
+repository-dev-lock acquisition. See ADR-HUB-584.
 
 A fresh claim refused during read-only source identity discovery may likewise
 seal `task-claim-source-admission-v1`, with `TASK_CLAIM_SOURCE_ADMISSION_FAILED`.
@@ -488,7 +497,7 @@ partial preparation cannot acquire this proof; ambiguous cases remain UNKNOWN.
 No new table, receipt owner, public reconciliation tool or legacy settlement
 permission is introduced. See ADR-0124.
 
-An ordinary original native Test whose merge is already exactly applied may
+An ordinary original native Integrate whose merge is already exactly applied may
 finish after a metadata-only Task revision advance. Its original argument hash
 must match its original explicit CAS and optional authenticated single native
 review exactly; cutover, absorption and initial-source families stay excluded.
@@ -506,12 +515,12 @@ prepares, snapshots or merges again. Concurrent metadata edits fail the CAS;
 other state or Git drift remains unknown. An already settled matching original
 is a read-only result. Only title/description presentation fields may differ;
 other semantic state and unknown evidence refuse. A later dev head is preserved
-only through a chain of committed canonical Test outcomes, matching successful
+only through a chain of committed canonical Integrate outcomes, matching successful
 original receipts and exact native intents/compositions. Ancestry alone is not
 acceptance; this proof grants no release selection or new Git effects. See [ADR-0113](../decisions/ADR-0113-native-test-metadata-terminal.md)
 and [ADR-HUB-389](../decisions/ADR-HUB-389-reviewed-native-terminal.md).
 
-The local Await cutover uses the same canonical `hub_task_status_update` receipt.
+The local Accept cutover uses the same canonical `hub_task_status_update` receipt.
 When its projector source is a separate Task, the receipt includes that source
 Task's exact ID, Test revision, result commit and projector hash. Both Task locks
 are held while the source authority is rechecked and the target transition
@@ -520,7 +529,7 @@ identity are fenced atomically by the transition transaction. A later pending re
 preserves the transition's immutable source evidence in its outcome; terminal
 reconciliation reproduces those durable arguments and does not consult a newer
 source Task state or replay the target lifecycle. The transition records the
-accepted result. An ordinary Await transition composes that result into the
+accepted result. An ordinary Accept transition composes that result into the
 prospective `PreRelease` first and commits only after the composition succeeded;
 a conflict leaves the Task in Test with the last good candidate intact.
 
@@ -579,7 +588,7 @@ decomposition owner and all archived rows. The existing request hash includes
 this binding only when supplied; old receipt identities remain unchanged.
 No alternate CLI, historical UNKNOWN replay, publication or absorption credit is
 introduced. Desktop checklist commands route through the same reference checks.
-For an already canonical manual Done without Test refs, the same reference may
+For an already canonical manual Done without Integrate refs, the same reference may
 instead name `manualDelivery: { requestId, argumentsHash }` with the fresh Task
 revision. The existing successful status-operation receipt and workflow outcome
 must prove verified manual delivery of that Task's exact owned source. The Task
@@ -668,6 +677,19 @@ the original launch replayable; another exact cancellation request may finish
 the cleanup. A different caller, Task state, revision, destination effect,
 admitted content or successful/failed launch is not cancellable.
 
+For an admitted Start into an existing Stream, `hub_task_launch_cancel` also
+supports exact pre-dispatch intake refusal (ADR-HUB-597). Recovery requires the
+unknown original receipt, current Task revision and admitted attempt, the bound
+message and arguments hashes, and the exact initial failed command and receipt
+from the durable intake ledger. Both results must confirm rejection before
+dispatch. The command's provider Thread must belong to the recorded destination,
+which must already have existed when the Start was admitted. Missing, compacted,
+queued, accepted, unknown or superseded evidence cannot release the Task.
+While the ledger revision is fenced, one Task-journal transaction fails the
+original and reopens its Task. The existing Stream, Threads and ledger command
+are retained. The recovery request ID can read back the same result after a lost
+acknowledgment, and the old Start ID retains its failed outcome.
+
 Before the planned destination Stream exists, `task.starting` is an idempotent
 Workspace event whose payload names that Stream; the event write is awaited
 before the durable effect-admission CAS and Stream/thread/delivery effects. Its
@@ -695,12 +717,12 @@ arguments hash. The survivor Task revision is mandatory; the source Task
 revision is always explicit.
 `squash_baseline_result_commit` is the reviewed clean-before commit and must be
 an ancestor of the requested new clean result. The durable proof separately
-captures the survivor's current accepted Test result, so a stale card cannot be
+captures the survivor's current accepted Integrate result, so a stale card cannot be
 hidden by supplying a different clean baseline.
 
 The installed public squash contract remains Test-to-Test. A bounded local
 one-shot entrypoint may additionally bootstrap one reviewed replacement when
-the survivor is currently Progress but still owns its exact prior Test result,
+the survivor is currently Progress but still owns its exact prior Integrate result,
 and the source is still Test. That entrypoint binds the reviewed checkout
 commit/tree, projector hash, clean-package ZIP/bundle/manifest/inventory hashes,
 expected main/dev commits, preserved survivor tree, both Task revisions, normal
@@ -708,7 +730,7 @@ transfer hash and a second cutover hash into the canonical
 `hub_task_status_update` receipt. Preview and confirmation have different
 request IDs; `squash_proof_request_id` remains the stable preview identity. The
 entrypoint re-verifies its clean checkout and artifact bytes while both Task,
-repository and Await locks are held. It does not manufacture a prior Test,
+repository and Accept locks are held. It does not manufacture a prior Integrate,
 write SQLite or refs directly, or create another receipt/reconciliation owner.
 
 A lost confirmed response is reconciled only through
@@ -743,7 +765,7 @@ artifact, source, Task, main/dev or preserved-tree identity performs no replay.
 ## Historical reviewed selected-composition originals (recovery only)
 
 The following protocol describes captured pre-cutover originals. New admission
-is closed with TASK_NATIVE_GIT_REQUIRED; current Test uses native Git. Retain
+is closed with TASK_NATIVE_GIT_REQUIRED; current Integrate uses native Git. Retain
 this protocol only to reconcile the exact supported historical original IDs,
 including their explicit v1/v2 record interpretation. It grants no new preview
 or confirmation capability after HUB-303 cutover.
@@ -767,8 +789,8 @@ the exact JSON body of a successful authenticated source-executor
 `sourceCommit`, `sourceTree`, `survivorParentCommit`, `absorptionCommit`,
 `saved=true`, `stopped=true`. An optional `preservedSourceHead` pins a
 different current source branch HEAD when `sourceCommit` is the saved
-first-parent cut to absorb. It requires an exact retained Test and normal
-return for the source. Test and combined closure recheck that same clean
+first-parent cut to absorb. It requires an exact retained Integrate and normal
+return for the source. Integrate and combined closure recheck that same clean
 branch and use only the selected commit in their composition. Unknown fields
 are refused. The receipt's
 original ID includes any actual `mcp:` prefix; no inferred/stripped identity
@@ -777,8 +799,8 @@ exact body, current Task/transfer/source state and bounded ordered Git histories
 No new ledger, handoff writer, composer or completion interface is introduced.
 Both Tasks are reserved through the existing lifecycle intent and recovery
 locks; the same proof is persisted and compared at terminal CAS.
-To absorb another source, submit a subsequent ordinary Test with its own
-handoff. A successful Test retains the already committed native absorption
+To absorb another source, submit a subsequent ordinary Integrate with its own
+handoff. A successful Integrate retains the already committed native absorption
 history. When closing a source against the survivor, the same completion
 command selects that source's handoff from the exact tested history.
 
@@ -817,7 +839,7 @@ including reviewer-approval flags, confer no authority and are refused. The
 existing Git owner verifies the full published OWN projection in its private
 preview store; confirmation rechecks fresh fences and retains both bundles
 under the original operation before its dev CAS. This does not mutate published
-refs or grant permission to install, Await or publish.
+refs or grant permission to install, Accept or publish.
 
 Public `hub_task_operation_reconcile` forwards the selected fields independently
 of squash and requires the original envelope, preview request/hash and original
@@ -844,7 +866,7 @@ reason, state age and a stalled marker after sixty seconds in `dispatching` or
 `reconciling`. A deferred command never
 becomes a synthetic live run merely to make blocked admission observable.
 
-Original native Await recovery (ADR-0116) uses the existing reconciliation
+Original native Accept recovery (ADR-0116) uses the existing reconciliation
 operation/CLI and the exact original arguments hash and workflow CAS. It adds no
 public approval flag, second receipt or replay identity. An owning proof of the
 bounded already-published-notes archive or an exact interrupted native
@@ -968,12 +990,12 @@ operation before the next ordinary action, without changing Task assignment.
 
 ## Task admission and original result readback
 
-An ordinary Await original with its canonical execution binding and exact five
+An ordinary Accept original with its canonical execution binding and exact five
 business arguments may fail before lifecycle admission. A genuine low-level
-Await-lock admission refusal is recorded by the existing lifecycle/outcome owner
+Accept-lock admission refusal is recorded by the existing lifecycle/outcome owner
 only when its callback was not entered; an error code or message is not proof.
 For an already UNKNOWN original without lifecycle state, reconciliation
-uses the existing Await/Task/repository leases and process guard. In one existing
+uses the existing Accept/Task/repository leases and process guard. In one existing
 Task-store transaction it rechecks the canonical MCP identity, complete arguments,
 current Task CAS and absence of a transition/outcome, then records its terminal
 admission refusal. The existing lifecycle BEGIN checks that outcome before Git:
@@ -986,7 +1008,7 @@ no guarded execution. No Git action or original mutation is replayed.
 The external source API host exposes the existing `hub_task_operation_reconcile`
 through the same capability and addressed-worker close/join. The external CLI
 `task-reconcile` reads its own control receipt by exact request/arguments identity;
-the addressed old Await and the reconciliation command have separate outcomes.
+the addressed old Accept and the reconciliation command have separate outcomes.
 
 If that ordinary reconciliation control itself is UNKNOWN, an explicit SAME
 control invocation with its unchanged actor, arguments hash and target request
@@ -1045,6 +1067,16 @@ The addressed UNKNOWN cancellation, reconciliation and fenced custody
 continuations above use their existing owners and exact receipt identities.
 For cancellation and reconciliation, a retry continues the control command
 and never repeats the original operation's effect.
+
+The original Claim caller may reconcile one retained shared dependency input
+by supplying `dependency_input_recovery` with the managed `project_root`,
+project-relative `lockfile`, `fingerprint` and `marker_sha256`. This control
+requires its own explicit `request_id`, the original `operation_request_id`,
+the `task_id` and exact `expected_arguments_hash`. It checks durable STOPPED
+retirement before using the existing Task and shared dependency owners. Its
+result identifies the fingerprint and installed proof hash. The original
+receipt and Task assignment keep their own histories. A same-ID (including
+post-publication) continuation reads the exact proof without re-running Claim.
 
 Long valid work has no transport-derived terminal deadline. A disconnected
 caller reads the original ID instead of submitting another mutation. A real
@@ -1132,7 +1164,7 @@ remains read-only; changed or foreign authority still refuses.
 
 The same explicit recovery supports only the ordinary combined-closure preview
 family with its immutable absorbed_into_task_id. The existing combined owner
-acquires Workspace Await, both Task and repository leases once, recomputes the
+acquires Workspace Accept, both Task and repository leases once, recomputes the
 complete composition/Git preview and holds that scope through the receipt CAS.
 Source and survivor revisions and lifecycle absence are rechecked inside that
 transaction. A changed target, special mode or unproved original refuses. This
@@ -1148,3 +1180,60 @@ Special UNKNOWN confirmations, admitted, changed, foreign or unproven originals 
 Downstream message/code lookalikes retain ordinary UNKNOWN semantics. Public
 submission waits for this addressed recovery's result rather than returning the
 old compacted success as if the recovery had finished. See ADR-HUB-434.
+
+## Explicit consumable technical disposal (ADR-HUB-425)
+
+The user-authorized no-archive exception is a distinct typed disposition in the
+canonical Task artifact owner, described by
+ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
+regenerable historical audit/private-validation/WIP/transport/synthetic fixture
+results only for those explicitly admitted consumable groups. Canonical source,
+open-Task uncommitted work, actual live readers/donors/recursive alternates,
+installed services and their files, user configuration/DB/history/attachments,
+Task cards and original ledgers remain protected. Previous archive-preserving
+retirement kinds are unchanged. The exact live-set input plus canonical census,
+existing owning leases/process guards, handle-bound identity/hash checks, SAME
+per-native durable progress, UNKNOWN stop/final join, finite approved input and
+physical-ID/net accounting remain mandatory. No new archive of disposable bodies
+is required; no background discovery, ordinary Task completion bypass, generic
+user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
+applicability keeps a group; other positive groups remain independent.
+
+## Abandoned release service archive
+
+RM-only `hub_task_complete completion_mode=abandoned_release_service` archives
+an explicitly abandoned service card without declaring publication or workflow
+Done. `abandoned_release` names the exact canonical `operationId`,
+`expectedRevision` and positive `expectedGeneration`. Under the existing Workspace
+Accept and Task leases, the owner requires an idle terminal FAILED original,
+matching Workspace/Stream, immutable generation/authorization and complete
+historical checklist result references. Unfinished selected Tasks remain intact.
+The surviving composition has no executable local release worker. The existing
+Task gate reads the exact historical owner/state before and after the full
+proof under the Workspace Accept lease; a non-null owner refuses. The preview
+token binds the whole original,
+Task revision and preserve-only custody; confirmation rechecks them before the
+existing lifecycle archive. No release continuation, publication, source cleanup,
+ledger rewrite or effect settlement occurs. FAILED and unknown effects remain.
+
+The same operation-reconcile owner can recover only this exact confirmed
+original's durable archive intent or outcome, with its complete original argument
+hash. Missing or contradictory evidence refuses; an earlier unsealed operational
+UNKNOWN is not adopted. See ADR-HUB-444-abandoned-release-service.
+
+An unassigned Workspace service card retains `streamId=null`. The authenticated
+current RM actor supplies the release Stream binding; that Stream must match the
+canonical original. An assigned service Stream must also match. Caller Workspace,
+current RM role and original/checklist/custody checks remain mandatory; a missing
+card assignment is never permission to adopt another Stream's release.
+
+For the exact abandoned-service preview argument family only, the existing
+operation-reconcile owner may recover an UNKNOWN preview from its retained
+interruption execution arguments. Original actor/Task/Workspace/hash and protocol
+must match, no confirm/token/foreign argument or cancellation is accepted, and
+no lifecycle intent/outcome may exist. The owner reads a fresh preserve-only
+preview through the same leases and canonical checks, then settles that original
+with its preview result and retained prior diagnostic. It neither archives nor
+replays a confirmed operation. The fresh token still needs separate confirmation.
+Original operation-get reads that result after a lost reconciliation reply.
+Other unsealed UNKNOWN families remain unchanged.

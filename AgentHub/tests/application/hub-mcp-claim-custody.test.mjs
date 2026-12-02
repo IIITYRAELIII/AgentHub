@@ -4,7 +4,6 @@ import path from "node:path";
 import test from "node:test";
 import { TaskClaimCustodyRejectedError } from "../../src/domain/claim-forward-custody.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { cloneJournalToTestContour } from "../../src/infrastructure/persistence/test-contour-data-clone.mjs";
 import { claimCustodyFixture as fixture } from "../fixtures/claim-custody-public-fixture.mjs";
 
 test("forward custody preserves legacy UNKNOWN and source while assigning through one ordinary claim", { timeout: 60000 }, async t => {
@@ -236,19 +235,6 @@ test("retirement committed with the fence remains valid after collector exit and
   assert.equal(result.claimCustody.dependencyPreparation,"not-replayed");
 });
 
-
-test("isolated contour clone preserves withdrawn UNKNOWN and custody without triggering a historical receipt mutation", async t => {
-  const f = await fixture(t); await fenced(f);
-  const destination = path.join(f.root,"isolated-contour","journal.sqlite");
-  await cloneJournalToTestContour({ sourceDatabaseFile:path.join(f.root,"hub.sqlite"), destinationDatabaseFile:destination,
-    projectRoot:path.join(f.root,"contour-project"), detachedGitRoot:path.join(f.root,"contour-detached"), model:"fixture" });
-  const db = new DatabaseSync(destination,{readOnly:true});
-  try {
-    const row = db.prepare("SELECT receipt_state,result_json,error_text FROM hub_mcp_operations WHERE request_id = ?").get(f.original.requestId);
-    assert.equal(row.receipt_state,"unknown");assert.equal(row.result_json,null);assert.equal(row.error_text,f.original.error);
-    assert.deepEqual(f.catalog.mcpOperation(f.original.requestId),f.original);
-  } finally {db.close();}
-});
 
 
 test("a typed custody error after assignment cannot receive a pre-effect FAILED result", async t => {

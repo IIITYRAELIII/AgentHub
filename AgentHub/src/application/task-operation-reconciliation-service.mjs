@@ -69,12 +69,15 @@ function validationReceiptIdentity(receipt) {
 
 // STOPPED is a durable execution disposition, not authority to rewrite past
 // effects. Compare the entire retained receipt before reporting it read-only.
-function stoppedWorkflowReceipt(receipt, task) {
+export function stoppedWorkflowReceipt(receipt, task, { allowStoppedProjection = false } = {}) {
   const execution = receipt.taskExecution, stop = execution?.cancellation;
   if (!stop) return false;
   const { taskExecution: priorExecution, ...prior } = stop.original ?? {};
   const { taskExecution: currentExecution, ...current } = receipt;
   const { cancellation, ...binding } = currentExecution;
+  const expected = allowStoppedProjection && ["pending", "reconciling"].includes(prior.receiptState)
+    ? { ...prior, status: "failed", operationStatus: "failed", receiptState: "failed" }
+    : prior;
   const same = (a, b) => JSON.stringify(canonicalValue(a)) === JSON.stringify(canonicalValue(b));
   const aware = binding.protocol === "task-operation-interruption-v1" && typeof binding.ownerId === "string" && binding.ownerId;
   const retirement = stop.retirement;
@@ -90,7 +93,7 @@ function stoppedWorkflowReceipt(receipt, task) {
       || (execution.taskWorkspaceId != null && execution.taskWorkspaceId !== task.workspaceId)
       || binding.arguments?.request_id !== receipt.requestId || binding.arguments?.task_id !== task.id
       || mcpArgumentsHash(binding.arguments) !== receipt.argumentsHash
-      || !same(current, prior)
+      || !same(current, expected)
       || (priorExecution ? !same(binding, priorExecution)
         : !same(binding, { version: 1, taskId: task.id, arguments: binding.arguments }))) {
     throw new Error("Stopped workflow receipt or retained retirement identity differs");
@@ -403,7 +406,7 @@ export class TaskOperationReconciliationService {
     };
     if (initial && (squash || selected || cutoverArguments(options)
         || initial.expected_workflow_status !== "in_progress" || !initial.expected_task_revision)) {
-      throw new Error("Initial native Test reconciliation requires its complete original family");
+      throw new Error("Initial native Integrate reconciliation requires its complete original family");
     }
     const cutover = squash || selected || initial ? null : cutoverArguments(options);
     const workflowCas = squash || selected || cutover || initial ? null : workflowCasArguments(options);
@@ -833,7 +836,7 @@ export class TaskOperationReconciliationService {
         await this.taskLifecycle.refuseUnadmittedAwaitOwned({ taskId: identity.task.id, receipt: identity.receipt,
           projectRoot: identity.projectRoot, lease, beforeRecord: () => { effectsStarted = true; } });
         identity = this.#identity(options);
-        if (identity.state !== "no_effect") throw new Error("Unadmitted Await durable refusal is not confirmed");
+        if (identity.state !== "no_effect") throw new Error("Unadmitted Accept durable refusal is not confirmed");
         return this.#settle(identity);
       }
       if (identity.state === "invalid_input") {

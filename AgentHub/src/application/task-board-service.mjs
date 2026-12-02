@@ -111,8 +111,10 @@ export class TaskBoardService {
     return publicTaskCard(this.task(id));
   }
 
+  retentionTasks() { return this.store.retentionTasks(); }
+
   snapshot({ includeDetails = false, compactPresentation = false } = {}) {
-    return this.store.list({ includeDetails }).map(task => {
+    return this.store.list({ includeDetails, compactPresentation }).map(task => {
       const card = publicTaskCard(task);
       if (!compactPresentation || includeDetails) return card;
       const { rawText, correctedText, description, ...summary } = card;
@@ -386,6 +388,10 @@ export class TaskBoardService {
     return this.store.beginLifecycleTransition(id, payload);
   }
 
+  assertTaskWorkOpen(id) {
+    return this.store.assertTaskWorkOpen?.(id);
+  }
+
   lifecycleTransition(operationId) {
     requiredMethod(this.store, "lifecycleTransition");
     return this.store.lifecycleTransition(operationId);
@@ -501,6 +507,14 @@ export class TaskBoardService {
     return this.store.releaseTasks(workspaceId);
   }
 
+  releaseTasksSnapshot(workspaceId, options) {
+    return this.store.releaseTasksSnapshot(workspaceId, options);
+  }
+
+  integrateReceiptForRelease(binding) {
+    return this.store.integrateReceiptForRelease(binding);
+  }
+
   selectedCompositionForRelease(payload) {
     requiredMethod(this.store, "selectedCompositionForRelease");
     return this.store.selectedCompositionForRelease(payload);
@@ -558,6 +572,13 @@ export class TaskBoardService {
       this.store.completePreparedStartCancellation(id, { requestId, expectedRevision }),
       "task.start-cancelled",
     );
+  }
+
+  async recoverRejectedStart({ id, ...options }) {
+    requiredMethod(this.store, "recoverRejectedStart");
+    const result = await this.store.recoverRejectedStart(id, options);
+    await this.#withEvent(result.task, "task.start-cancelled");
+    return result;
   }
 
   cancelPreparedStart({
