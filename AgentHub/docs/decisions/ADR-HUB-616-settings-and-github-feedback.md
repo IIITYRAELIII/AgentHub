@@ -10,9 +10,20 @@ REST request through the existing GitHub account service. The form shows the
 account, requires an explicit publish action and sends only the title and
 description to GitHub. The handler validates the selected account again at
 submission. It never uses ambient Git or gh credentials. The existing durable
-control receipt binds repeat delivery to the same report ID. GitHub has no
-idempotency key on this endpoint. If publication is unconfirmed, check Issues
-before submitting again. Existing private reports and their Dashboard
+control receipt binds repeat delivery to a timestamped report ID, authenticated
+Hub owner, GitHub account and confirmed content. The local browser and local
+VS Code webview share the local owner. Remote authentication domains and
+identities stay separate. Transport request IDs and response limits are outside
+the report identity.
+
+Feedback reserves up to 256 receipts in the same journal, outside the ordinary
+command budget. Transport acknowledgements leave feedback receipts available
+for an exact repeat within 24 hours of report creation. Terminal feedback
+receipts retire on subsequent publication admission after the window, including
+clock skew, and stale report IDs cannot start another publication. In-flight
+receipts retain their existing effect owner. GitHub has no idempotency key on
+this endpoint. An interrupted or unconfirmed publication directs the user to
+Issues before submitting again. Existing private reports and their Dashboard
 capture remain readable and keep their existing owner.
 
 The create-issue REST API accepts Markdown text. The feedback link opens the

@@ -11074,7 +11074,7 @@ bugReportForm?.addEventListener("submit", (event) => {
   }
   const reportId = bugReportReceipt?.unknown && bugReportReceipt.title === title
     && bugReportReceipt.text === text && bugReportReceipt.accountId === account.id
-    ? bugReportReceipt.reportId : crypto.randomUUID();
+    ? bugReportReceipt.reportId : bugReportFlow.newReportId();
   bugReportReceipt = { title, text, accountId: account.id, reportId };
   applyBugReportFlowState(bugReportFlow.pending());
   emit("bug-report:submit", { ...bugReportReceipt, confirmed: true });

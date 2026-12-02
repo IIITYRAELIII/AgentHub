@@ -1,6 +1,12 @@
 "use strict";
 
 (() => {
+  function newReportId() {
+    const time = Date.now().toString(16).padStart(12, "0");
+    // UUIDv7 combines the replay window's timestamp with fresh random bits.
+    return time.slice(0, 8) + "-" + time.slice(8) + "-7" + crypto.randomUUID().slice(15);
+  }
+
   function pending() {
     return {
       sending: true,
@@ -39,5 +45,5 @@
     };
   }
 
-  window.AgentHubBugReportFlow = { pending, complete };
+  window.AgentHubBugReportFlow = { newReportId, pending, complete };
 })();

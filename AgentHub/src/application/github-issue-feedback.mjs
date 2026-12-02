@@ -1,7 +1,7 @@
 const repository = "IIITYRAELIII/AgentHub";
 const issueListUrl = "https://github.com/" + repository + "/issues";
 const authorizationRequired = "Войдите в GitHub в разделе Сервер → Аккаунты, чтобы отправить отчёт.";
-const unknown = () => ({
+export const unconfirmedGitHubIssueReport = () => ({
   error: "GitHub не подтвердил создание issue. Проверьте список Issues перед повторной отправкой.",
   issueListUrl,
   unknown: true,
@@ -14,9 +14,22 @@ const refusal = new Map([
   [429, "GitHub ограничил частоту публикаций (429). Повторите отправку позже."],
 ]);
 
+const replayWindowMs = 24 * 60 * 60 * 1_000;
+const clockSkewMs = 5 * 60 * 1_000;
+export const githubIssueReportRetentionMs = replayWindowMs + clockSkewMs;
+
 export function githubIssueReportId(value) {
-  return typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(value)
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value)
     ? value.toLowerCase() : "";
+}
+
+export function githubIssueReportInWindow(reportId, now = Date.now()) {
+  const createdAt = Number.parseInt(reportId.slice(0, 8) + reportId.slice(9, 13), 16);
+  return createdAt >= now - replayWindowMs && createdAt <= now + clockSkewMs;
+}
+
+export function expiredGitHubIssueReport() {
+  return { ...unconfirmedGitHubIssueReport(), error: "Истёк срок повтора отчёта. Проверьте список GitHub Issues." };
 }
 
 export async function submitGitHubIssueFeedback(githubAccount, params = {}) {
@@ -41,10 +54,10 @@ export async function submitGitHubIssueFeedback(githubAccount, params = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, body }),
     }, { expectedAccountId: accountId });
-    if (response.status !== 201) return unknown();
+    if (response.status !== 201) return unconfirmedGitHubIssueReport();
     const issue = await response.json();
     if (!Number.isSafeInteger(issue?.number) || issue.number <= 0
-      || issue.html_url !== issueListUrl + "/" + issue.number) return unknown();
+      || issue.html_url !== issueListUrl + "/" + issue.number) return unconfirmedGitHubIssueReport();
     return { issueUrl: issue.html_url, issueNumber: issue.number };
   } catch (error) {
     if (error.status === 401) return { error: authorizationRequired };
@@ -54,6 +67,6 @@ export async function submitGitHubIssueFeedback(githubAccount, params = {}) {
     if (error.status >= 400 && error.status < 500) {
       return { error: refusal.get(error.status) ?? error.message };
     }
-    return unknown();
+    return unconfirmedGitHubIssueReport();
   }
 }

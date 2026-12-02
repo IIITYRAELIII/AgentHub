@@ -56,9 +56,10 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
         const request = route.request().postDataJSON();
         if (request?.action !== "submit-bug-report") return route.fallback();
         requests.push(request);
-        const result = requests.length === 1
-          ? { error: "GitHub отклонил публикацию (403)." }
-          : { issueUrl, issueNumber: 42 };
+        const result = [
+          { error: "GitHub отклонил публикацию (403)." },
+          { error: "GitHub не подтвердил создание issue.", unknown: true },
+        ][requests.length - 1] ?? { issueUrl, issueNumber: 42 };
         return route.fulfill({ json: { ok: true, result } });
       });
       if (width < 860) {
@@ -91,13 +92,17 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       const { clientTiming, clientTraceId, reportId, ...sent } = requests[0].params;
       assert.deepEqual(sent, { title: "Исчез ползунок", text: "Шаги воспроизведения.", accountId: 7, confirmed: true });
       assert.equal(requests[0].commandId, reportId);
+      assert.match(reportId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+      await submit.click();
+      await status.getByText("GitHub не подтвердил создание issue.", { exact: true }).waitFor();
+      assert.notEqual(requests[1].commandId, reportId);
       await submit.click();
       const link = status.getByRole("link", { name: "Открыть issue #42" });
       await link.waitFor();
       assert.equal(await link.getAttribute("href"), issueUrl);
       assert.equal(await form.isVisible(), false);
       assert.equal(await form.locator("[data-bug-report-title]").inputValue(), "");
-      assert.notEqual(requests[1].commandId, reportId);
+      assert.equal(requests[2].commandId, requests[1].commandId);
       assert.deepEqual(errors, []);
       const evidence = process.env.HUB616_QA_SCREENSHOT_DIR;
       if (evidence) {
