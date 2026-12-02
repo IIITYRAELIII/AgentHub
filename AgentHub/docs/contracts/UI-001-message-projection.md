@@ -55,6 +55,21 @@ The private PKCE verifier and token never enter the page. Cancellation/replaceme
 are never persisted as a client draft, command receipt or shared snapshot. A failed
 request is displayed without reflecting response secrets. See ADR-HUB-254.
 
+## Stream preferences and feedback
+
+The shared settings panel holds the Stream appearance preferences, top tabs
+and right panel controls. Stream prompt templates and composer shortcuts share
+the same section. Moving the controls preserves their existing local and
+selection-state owners and the conditions for the width and right panel options.
+
+Feedback publishes the explicitly confirmed issue title and body to the fixed
+Agent Hub repository using the selected GitHub account. The submission checks
+that account again before contacting GitHub. Refused or unconfirmed requests
+keep the draft. A verified issue link remains visible after success. No
+locally selected files, telemetry or other context are sent to GitHub by the
+feedback form. Users add screenshots to the created issue in GitHub.
+See ADR-HUB-616.
+
 ## Inline Codex visualizations
 
 A standalone visualization reference in a completed Codex answer occupies its

@@ -2022,24 +2022,6 @@
         </div>
       </section>
       <section class="settings-section">
-        <h3 class="settings-section-title">Потоки</h3>
-        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
-          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
-            data-prompt-templates-open="global" data-settings-global-quick-messages-entry aria-haspopup="dialog">
-            <span class="setting-name">Prompt-шаблоны</span>
-            <span class="setting-value" data-settings-global-quick-messages-count>0 шаблонов</span>
-          </button>
-        </div>
-        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
-          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
-            data-composer-shortcuts-open aria-haspopup="dialog">
-            <span class="setting-name">Сочетания клавиш</span>
-            <span class="setting-value" data-composer-shortcuts-summary>Стандартные</span>
-          </button>
-        </div>
-        <p class="switch-note composer-shortcuts-saved" data-composer-shortcuts-saved role="status" aria-live="polite"></p>
-      </section>
-      <section class="settings-section">
         <h3 class="settings-section-title">Интерфейс</h3>
         <div class="settings-card">
           <label class="setting-row setting-field">
@@ -2075,6 +2057,96 @@
         </div>
       </section>
       <section class="settings-section">
+        <h3 class="settings-section-title">Потоки</h3>
+        <div class="settings-card stream-preferences" data-stream-preferences>
+          <div class="setting-row stream-preference-row">
+            <span class="setting-name">Эффект</span>
+            <span class="stream-preference-segment" role="group" aria-label="Эффект активности и готового ответа потока">
+              <button type="button" data-stream-effect-mode="static">Статичный</button>
+              <button type="button" data-stream-effect-mode="dynamic">Динамичный</button>
+            </span>
+          </div>
+          <details class="stream-preference-group">
+            <summary>Верхняя панель</summary>
+            <div class="stream-preference-options">
+              <div class="setting-row stream-preference-row">
+                <span class="setting-name">Порядок</span>
+                <span class="stream-preference-segment" role="group" aria-label="Порядок потоков">
+                  <button type="button" data-action="stream-order-mode" data-stream-order-mode="activity">Авто</button>
+                  <button type="button" data-action="stream-order-mode" data-stream-order-mode="manual">Фикс</button>
+                </span>
+              </div>
+              <div class="setting-row stream-preference-row">
+                <span class="setting-name">Ширина</span>
+                <span class="stream-preference-segment" role="group" aria-label="Режим ширины карточек потоков">
+                  <button type="button" data-stream-width-mode="auto">Авто</button>
+                  <button type="button" data-stream-width-mode="fixed">Фикс</button>
+                </span>
+              </div>
+              <label class="stream-preference-range" data-stream-card-range hidden>
+                <output><span data-stream-card-width-value></span> px</output>
+                <input type="range" step="1" data-stream-card-width aria-label="Ширина карточек потоков">
+              </label>
+              <label class="setting-switch">
+                <input type="checkbox" role="switch" aria-label="Отступ между карточками потоков" data-stream-gap-toggle>
+                <span class="switch-text">Отступ между карточками</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+          </details>
+          <details class="stream-preference-group">
+            <summary>Правая панель</summary>
+            <div class="stream-preference-options">
+              <label class="setting-switch">
+                <input type="checkbox" role="switch" aria-label="Отображать правую панель" data-activity-rail-visibility-toggle>
+                <span class="switch-text">Показывать панель</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <div class="stream-preference-options" data-activity-rail-settings>
+                <label class="setting-row stream-preference-row">
+                  <span class="setting-name">Показывать недавние за</span>
+                  <span class="stream-preference-duration">
+                    <input type="number" min="0" max="720" step="0.5" inputmode="decimal"
+                      data-stream-recent-hours aria-label="Часы для недавних потоков">
+                    <span>ч</span>
+                  </span>
+                </label>
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" aria-label="Подробные карточки потоков" data-stream-detailed-toggle>
+                  <span class="switch-text">Подробные карточки</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" data-activity-task-separate-toggle>
+                  <span class="switch-text">Переносить задачи в отдельную колонку</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch" data-activity-task-always-separate-setting hidden>
+                  <input type="checkbox" role="switch" data-activity-task-always-separate-toggle>
+                  <span class="switch-text">Задачи всегда в отдельной колонке</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
+          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
+            data-prompt-templates-open="global" data-settings-global-quick-messages-entry aria-haspopup="dialog">
+            <span class="setting-name">Prompt-шаблоны</span>
+            <span class="setting-value" data-settings-global-quick-messages-count>0 шаблонов</span>
+          </button>
+        </div>
+        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
+          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
+            data-composer-shortcuts-open aria-haspopup="dialog">
+            <span class="setting-name">Сочетания клавиш</span>
+            <span class="setting-value" data-composer-shortcuts-summary>Стандартные</span>
+          </button>
+        </div>
+        <p class="switch-note composer-shortcuts-saved" data-composer-shortcuts-saved role="status" aria-live="polite"></p>
+      </section>
+      <section class="settings-section">
         <h3 class="settings-section-title">Обратная связь</h3>
         <div class="settings-card bug-report-card">
           <button type="button" class="bug-report-toggle" data-bug-report-toggle aria-expanded="false">
@@ -2088,28 +2160,26 @@
               <line x1="128" y1="104" x2="128" y2="184" stroke="currentColor"
                 stroke-linecap="round" stroke-width="16"></line>
             </svg>
-            <span>Сообщить о баге.</span>
+            <span>Сообщить о баге</span>
           </button>
           <form class="bug-report-form" data-bug-report-form hidden>
+            <p class="bug-report-hint" data-bug-report-account></p>
+            <button type="button" class="chip-button ghost" data-bug-report-login hidden>Перейти к входу в GitHub</button>
+            <label class="bug-report-field">
+              <span class="setting-name">Заголовок</span>
+              <input type="text" data-bug-report-title maxlength="200" required>
+            </label>
             <label class="bug-report-field">
               <span class="setting-name">Что произошло</span>
               <textarea data-bug-report-text rows="5" maxlength="20000"
-                placeholder="Опишите проблему и как её повторить&#10;Или просто скрин, если там очевидно"></textarea>
+                placeholder="Опишите проблему и как её повторить"></textarea>
             </label>
-            <div class="bug-report-screenshots" data-bug-report-screenshots hidden></div>
-            <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"
-              multiple data-bug-report-files hidden aria-hidden="true">
-            <p class="bug-report-hint">Скриншот можно вставить из буфера: Ctrl+V.</p>
+            <p class="bug-report-hint">Заголовок и описание будут опубликованы в GitHub. Скриншоты можно добавить к созданному issue.</p>
             <div class="bug-report-actions">
-              <button type="button" class="chip-button ghost" data-bug-report-attach>
-                Добавить скриншоты
-              </button>
-              <button type="submit" class="chip-button primary" data-bug-report-submit>
-                Отправить отчёт
-              </button>
+              <button type="submit" class="chip-button primary" data-bug-report-submit disabled>Опубликовать на GitHub</button>
             </div>
-            <p class="bug-report-status" data-bug-report-status role="status" aria-live="polite"></p>
           </form>
+          <p class="bug-report-status" data-bug-report-status role="status" aria-live="polite" hidden></p>
         </div>
       </section>
       <div class="setting-status" data-status-slot hidden></div>

@@ -2137,7 +2137,7 @@ async function httpControl(action, params = {}, signal) {
   } else {
     await localSessionReady;
   }
-  const commandId = crypto.randomUUID();
+  const commandId = action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID();
   const tracedControl = Boolean(interactiveTrigger) || ["send-message", "runtime-health", "snapshot", "open-turn"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
@@ -4405,15 +4405,15 @@ agentHub.on("devices:revoke", ({ deviceId }) => void runAction(async () => {
   agentHub.setTrustedDevices(await control("trusted-devices", {}));
 }));
 
-agentHub.on("bug-report:submit", ({ text, attachments, reportId }) => void (async () => {
+agentHub.on("bug-report:open-issue", ({ href }) => void runAction(() => bridgeCall("open-link", { href })));
+
+agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed }) => void (async () => {
   try {
-    const paths = [];
-    for (const attachment of attachments ?? []) paths.push(await uploadAttachment(attachment));
-    const result = await control("submit-bug-report", { text, attachments: paths, reportId });
+    const result = await control("submit-bug-report", { title, text, accountId, reportId, confirmed });
     agentHub.completeBugReport(result);
   } catch (error) {
     if (isConnectionFailure(error)) recordTransientConnectionFailure();
-    agentHub.completeBugReport({ error: hubErrorMessage(error) });
+    agentHub.completeBugReport({ error: "Не удалось подтвердить публикацию. " + hubErrorMessage(error), unknown: true });
   }
 })());
 
