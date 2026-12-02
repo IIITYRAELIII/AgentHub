@@ -12500,6 +12500,10 @@ li > .msg-response-citation:not(.is-fallback) {
   text-transform: uppercase;
 }
 
+.msg-response-citation-quote[data-citation-unavailable]::after {
+  content: " — " attr(data-citation-unavailable);
+}
+
 .msg-response-citation-quote {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
