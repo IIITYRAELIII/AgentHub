@@ -2417,14 +2417,15 @@ export class HubMcpService {
 
     const archiveArgs = { task_id: taskId, completion_mode: "archive", retain_artifacts: true };
     const run = (toolName, input) => this.#completeBatchChild(context, toolName, input);
+    const workflowStatus = manualDelivery ? task.releaseWorkflowStatus ?? task.workflowStatus : task.workflowStatus;
     let doneReceipt = null;
     if (manualDelivery) {
       const priorDone = this.workspaceCatalog.mcpOperation(doneId);
-      if (priorDone || (!archiveOriginal && task.workflowStatus !== "done")) {
+      if (priorDone || (!archiveOriginal && workflowStatus !== "done")) {
         const captured = priorDone?.taskExecution?.arguments;
         const done = await run("hub_task_status_update", { task_id: taskId, request_id: doneId, status: "done",
           expected_task_revision: captured?.expected_task_revision ?? task.revision,
-          expected_workflow_status: captured?.expected_workflow_status ?? task.workflowStatus,
+          expected_workflow_status: captured?.expected_workflow_status ?? workflowStatus,
           manual_delivery: manualDelivery });
         if (done.outcome !== "succeeded" || done.result?.workflowStatus !== "done") {
           return { taskId, stage: "done", ...done.summary, ...(done.outcome === "succeeded" ? { outcome: "unknown" } : {}) };
@@ -2433,7 +2434,7 @@ export class HubMcpService {
       }
     }
     const completedWorkflow = doneReceipt ? { workflowStatus: "done", doneReceipt }
-      : task.workflowStatus === "done" ? { workflowStatus: task.workflowStatus } : {};
+      : workflowStatus === "done" ? { workflowStatus } : {};
     let archiveInput = { task_id: taskId, request_id: archiveId, completion_mode: "close" };
     if (legacyArchive) {
       const preview = await run("hub_task_complete", { ...archiveArgs, request_id: previewId });

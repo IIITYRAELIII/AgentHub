@@ -1525,6 +1525,37 @@ test("batch Complete uses the existing delivery proof for Done before archive", 
   await assert.rejects(f.git(["rev-parse", "--verify", "refs/heads/" + f.managed.branch]));
 });
 
+test("verified batch Complete still checks delivery after a manual Done", async t => {
+  const f = await publicFixture(t);
+  const manual = await f.call("hub_task_status_update", { request_id: "manual-done-before-batch",
+    task_id: f.task.id, status: "done", status_mode: "manual" });
+  assert.equal(manual.workflowStatus, "done");
+  assert.equal(manual.releaseWorkflowStatus, f.task.workflowStatus);
+  assert.equal(manual.status, f.task.status);
+  const branch = "refs/heads/" + f.managed.branch;
+  const branchHead = await f.git(["rev-parse", "--verify", branch]);
+  await f.confirmDelivery();
+  const bad = await f.call("hub_task_complete_batch", { request_id: "batch-invalid-after-manual-done",
+    task_ids: [f.task.id], manual_delivery: { ...f.input, manifestSha256: "0".repeat(64) } });
+  assert.equal(bad.results[0].stage, "done");
+  assert.notEqual(bad.results[0].outcome, "archived");
+  assert.equal(f.board.task(f.task.id).revision, manual.revision);
+  assert.equal(f.board.task(f.task.id).status, f.task.status);
+  assert.equal(await f.git(["rev-parse", "--verify", branch]), branchHead);
+  const good = await f.call("hub_task_complete_batch", { request_id: "batch-verified-after-manual-done",
+    task_ids: [f.task.id], manual_delivery: f.input });
+  const result = good.results[0];
+  assert.equal(result.outcome, "archived");
+  assert.equal(result.workflowStatus, "done");
+  assert.equal(result.doneReceipt.status, "succeeded");
+  const proof = f.raw.lifecycleOutcome(result.doneReceipt.requestId);
+  assert.equal(proof.result.evidence.outcome, "verified_manual_delivery");
+  assert.equal(f.catalog.mcpOperation(result.doneReceipt.requestId).taskExecution.arguments.expected_workflow_status,
+    f.task.workflowStatus);
+  assert.equal(f.board.task(f.task.id).status, "done");
+  await assert.rejects(f.git(["rev-parse", "--verify", branch]));
+});
+
 test("batch Complete uses the admitted single archive receipt after a lost Task outcome", async t => {
   const f = await publicFixture(t);
   const finalize = f.raw.finalizeCleanupTransition.bind(f.raw);
