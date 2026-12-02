@@ -582,6 +582,49 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
   assert.equal(commits, 1);
   assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), original.preReleaseHead);
   assert.deepEqual(await readFile(checkpointFile), checkpoint);
+
+  await git(taskRoot, "checkout", "--detach", baseCommit);
+  await writeFile(path.join(taskRoot, "disjoint.txt"), "Disjoint successor content\n");
+  await commit(taskRoot, "A new disjoint Test result");
+  const successor = { taskId: "disjoint-successor", taskRevision: 1, baseCommit,
+    resultCommit: await git(taskRoot, "rev-parse", "HEAD") };
+  assert.ok(Array.isArray(original.manifest.retainedReleasePaths));
+  assert.ok(!original.manifest.retainedReleasePaths.includes("disjoint.txt"));
+  const readAccepted = id => id === operation.awaitOperationId ? {
+    taskId, result: { task: { workflowStatus: "awaiting_implementation" }, evidence: {
+      nativeAwaitProof: original.nativeAwaitProof, resultCommit,
+    } },
+  } : readAcceptedAwaitOutcome(id);
+  const finalPrefix = await owner.readConfirmedAwaitPrefix({ projectRoot: f.primary, workspaceId, readAcceptedAwaitOutcome: readAccepted });
+  assert.equal(finalPrefix.head, original.preReleaseHead);
+  let successorCommits = 0;
+  const acceptSuccessor = (label, validateBeforeCommit) => owner.prepareCandidate({
+    ...request, planRevision: "disjoint-next-plan", frozenTasks: [...request.frozenTasks, successor],
+    awaitOperationId: "disjoint-" + label, appendTaskId: successor.taskId, readAcceptedAwaitOutcome: readAccepted,
+    confirmedAwaitPrefix: { head: finalPrefix.head, manifestHash: finalPrefix.manifestHash, checkpointHash: finalPrefix.checkpointHash },
+    validateBeforeCommit, commitPrepared() { successorCommits++; },
+  });
+  const assertUnchanged = async () => {
+    assert.equal(successorCommits, 0);
+    assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), original.preReleaseHead);
+    assert.deepEqual(await readFile(checkpointFile), checkpoint);
+  };
+  writeReceipt({ changed: true });
+  await assert.rejects(acceptSuccessor("stale", async () => {}), /Original Integrate agreed main evidence changed/u);
+  await assertUnchanged();
+  writeReceipt();
+  let changedAtPromotion = false;
+  await assert.rejects(acceptSuccessor("late", async () => {
+    changedAtPromotion = true;
+    writeReceipt({ changed: true });
+  }), /Original Integrate agreed main evidence changed/u);
+  assert.ok(changedAtPromotion);
+  await assertUnchanged();
+  writeReceipt();
+  const accepted = await acceptSuccessor("exact", async () => {});
+  assert.equal(successorCommits, 1);
+  assert.equal(await git(original.releaseRoot, "rev-parse", "refs/heads/PreRelease"), accepted.preReleaseHead);
+  assert.equal(await git(original.releaseRoot, "show", "HEAD:disjoint.txt"), "Disjoint successor content");
 });
 
 test("ordinary Accept uses the committed Integrate result with a different Task tip and detached primary", async t => {

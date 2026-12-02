@@ -298,6 +298,27 @@ async function readSharedReleaseEvidence(root, hash) {
   return JSON.parse(bytes);
 }
 
+async function retainedReviewedAppendRechecks(manifest, tasks, readEvidence, readReviewedAppend) {
+  const remaining = new Map(tasks.map(task => [task.taskId, task.resultCommit]));
+  const rechecks = [];
+  // Follow the immutable evidence chain without replaying retained file content.
+  while (manifest?.commonGitAppend && remaining.size) {
+    const append = manifest.commonGitAppend;
+    const result = remaining.get(append.taskId);
+    if (result && append.reviewedIntegrate) {
+      const task = manifest.tasks.find(task => task.taskId === append.taskId && task.resultCommit === result);
+      if (task) {
+        const proof = await readReviewedAppend(manifest, task);
+        if (!proof) throw new Error("Original Integrate agreed main evidence changed");
+        rechecks.push(proof.verify);
+        remaining.delete(append.taskId);
+      }
+    }
+    manifest = append.previousManifestHash ? await readEvidence(append.previousManifestHash) : null;
+  }
+  return rechecks;
+}
+
 async function assertSharedPreparedResults({ git, manifest, tasks, head, tree, readEvidence,
   readMigrationRef = ref => git(["rev-parse", "--verify", ref]), readReviewedAppend }) {
   const reads = { readMigrationRef, readReviewedAppend };
@@ -2310,9 +2331,10 @@ export class TaskIntegrationGitService {
         ...(reviewedIntegrate ? { reviewedIntegrate: reviewedIntegrate.binding } : {}),
       } : null);
       const readEvidence = hash => readSharedReleaseEvidence(clone.evidenceRoot, hash);
+      const readReviewedAppend = this.#reviewedAppendReader({ git: historyGit, projectRoot: initial.root, layout });
+      const priorManifest = commonGitAppend && (prefix?.manifest ?? await readEvidence(commonGitAppend.previousManifestHash));
       const prior = commonGitAppend ? releaseContentWitness(historyGit, commonGitAppend.previousHead,
-        prefix?.manifest ?? await readEvidence(commonGitAppend.previousManifestHash), readEvidence,
-        { readReviewedAppend: this.#reviewedAppendReader({ git: historyGit, projectRoot: initial.root, layout }) }) : null;
+        priorManifest, readEvidence, { readReviewedAppend }) : null;
       if (commonGitAppend && !preparedPromotion) {
         const head = await git(["rev-parse", "HEAD^{commit}"]);
         if (head !== commonGitAppend.before || await git(["symbolic-ref", "HEAD"]) !== PRERELEASE_REF) {
@@ -2337,7 +2359,9 @@ export class TaskIntegrationGitService {
         baseCommit: mergeBase, tasks: mergeTasks, ...(commonGitAppend ? { commonGitAppend } : {}) };
       const retainedTasks = commonGitAppend ? tasks.filter(task => task.taskId !== commonGitAppend.taskId) : [];
       let releasePaths = sealedManifest?.retainedReleasePaths;
+      let retainedReviewRechecks = [];
       const verifyRetained = (head, tree) => commonGitAppend ? measureTaskOperation("native:await-retained", async () => {
+        retainedReviewRechecks = await retainedReviewedAppendRechecks(priorManifest, retainedTasks, readEvidence, readReviewedAppend);
         if (prefix) {
           const retained = new Set(prefix.manifest.retainedReleasePaths);
           if (!prefix.manifest.retainedReleasePaths) {
@@ -2650,6 +2674,7 @@ export class TaskIntegrationGitService {
         await validatePreparationMain();
         await verifyReviewedHistoryBase();
         await reviewedIntegrate?.verify();
+        for (const recheck of retainedReviewRechecks) await recheck();
         if (reviewedAwaitContinuation) {
           await promotionLease.assertOwned();
           await assertPreparationProcessOwned();
