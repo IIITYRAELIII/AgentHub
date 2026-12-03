@@ -102,6 +102,7 @@ test("cold history replaces provisional order and cursor after terminal recovery
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const commands = [];
   let release;
+  let canonicalStart;
   const writerHeld = new Promise(resolve => { release = resolve; });
   const complete = Array.from({ length: 41 }, (_, i) => ({
     id: `b-${i}`, completed: true, terminalRevision: 1, messages: [
@@ -129,11 +130,16 @@ test("cold history replaces provisional order and cursor after terminal recovery
       }, { maxBytes: 3_500_000, preferCompleteTail: params.coldHistory === true, includeTruncationProof: true });
       if (!params.coldHistory && params.before == null) {
         assert.equal(result.transportTruncated, true);
-        assert.equal(result.start, 11);
         assert.equal(result.end, 41);
-        const final = result.items[0].messages[0];
-        assert.ok(final.text.length < complete[11].messages[0].text.length);
-        assert.match(final.transportOriginalTextSha256, /^[a-f0-9]{64}$/u);
+        canonicalStart = result.start;
+        // The release source can shorten a final. dev can instead preserve it
+        // on the next page. Both policies move the canonical boundary.
+        assert.ok(canonicalStart === 11 || canonicalStart === 12);
+        if (canonicalStart === 11) {
+          const final = result.items[0].messages[0];
+          assert.ok(final.text.length < complete[11].messages[0].text.length);
+          assert.match(final.transportOriginalTextSha256, /^[a-f0-9]{64}$/u);
+        }
       }
       return route.fulfill({ json: { ok: true, result } });
     });
@@ -159,7 +165,7 @@ test("cold history replaces provisional order and cursor after terminal recovery
     assert.ok(commands.every(params => params.before == null), "a pending recovery cannot use the provisional cursor");
     release();
     await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-b"].length === 41);
-    assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [11, 10],
+    assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [canonicalStart, 10],
       "the anchor is read at the canonical boundary, then pagination starts before it");
     assert.deepEqual(await ids(), complete.map(turn => turn.id));
     assert.deepEqual(await readRetainedAnswer(), completeAnswer,
