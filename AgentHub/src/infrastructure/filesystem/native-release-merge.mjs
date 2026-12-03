@@ -25,14 +25,16 @@ const compositionProjectionWrites = new Set([
   ["hash-object", "-t", "commit", "-w", "--stdin"],
   ["mktree", "-z"],
 ].map(args => JSON.stringify(args)));
+const compositionObjectReaders = new WeakSet();
 
 // Each verifier owns one bounded cache for its Git object database.
 // The exact selection, conflict replay and mutable authority are still
 // checked by their existing owners on every invocation.
-function withCompositionObjects(git) {
+export function withCompositionObjects(git) {
+  if (compositionObjectReaders.has(git)) return git;
   const answers = new Map();
   let retainedBytes = 0;
-  return async (args, options) => {
+  const cached = async (args, options) => {
     const [command, kind, object] = args;
     const optionCount = Object.keys(options ?? {}).length;
     const objectRead = args.length === 3 && compositionObjectOid.test(object ?? "")
@@ -58,6 +60,8 @@ function withCompositionObjects(git) {
     }
     return result;
   };
+  compositionObjectReaders.add(cached);
+  return cached;
 }
 
 function ownsTaskMerge(identity) {
@@ -1322,10 +1326,8 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
   // Only this retained proof may reuse immutable Git answers. Promotion and
   // other invocations read their own authority and use the original Git owner.
   const ancestry = new Map();
-  const immutableReads = new Map();
-  let retainedBytes = 0;
   const exactOid = value => /^[a-f0-9]{40}$/u.test(value);
-  const proofGit = async (args, options) => {
+  const proofGit = withCompositionObjects(async (args, options) => {
     const [command, kind, object, descendant] = args;
     if (command === "merge-base" && kind === "--is-ancestor" && args.length === 4
         && exactOid(object) && exactOid(descendant) && options === undefined) {
@@ -1343,18 +1345,8 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
       throw failure("Retained Git object is not an ancestor");
     }
 
-    const objectRead = args.length === 3 && exactOid(object)
-      && (command === "cat-file" && kind === "blob" || command === "ls-tree" && kind === "-z");
-    if (!objectRead || options?.rawOutput !== true || Object.keys(options).length !== 1) return git(args, options);
-    const key = command + ":" + object;
-    if (immutableReads.has(key)) return Buffer.from(immutableReads.get(key));
-    const result = await git(args, options);
-    if (Buffer.isBuffer(result) && retainedBytes + result.length <= 8 * 1024 * 1024) {
-      immutableReads.set(key, Buffer.from(result));
-      retainedBytes += result.length;
-    }
-    return result;
-  };
+    return git(args, options);
+  });
   const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks, retainedContentBase: contentBase };
   const merges = tasks.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true }));
   await assertSelectedContent({ git: proofGit, baseCommit: head, tasks, head, tree, resolutions: [],
