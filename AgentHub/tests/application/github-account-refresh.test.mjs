@@ -22,7 +22,22 @@ async function fixture(t, { refreshToken = oldRefresh } = {}) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   let clock = Date.now();
   const now = () => clock;
-  const calls = [];
+  const calls = [], readbacks = [];
+  const timers = new Map(), services = new Set();
+  t.after(() => Promise.all([...services].map(service => service.dispose())));
+  const setTimer = (callback, delay) => {
+    const id = Symbol();
+    timers.set(id, { callback, at: now() + delay });
+    return id;
+  };
+  const runTimers = async () => {
+    while (true) {
+      const next = [...timers.entries()].filter(([, timer]) => timer.at <= now()).sort(([, a], [, b]) => a.at - b.at)[0];
+      if (!next) return;
+      timers.delete(next[0]);
+      await next[1].callback();
+    }
+  };
   const pair = () => ({ status: "refreshed", token: rotated, refreshToken: newRefresh,
     expiresAt: now() + 28_800_000, refreshExpiresAt: now() + 15897600000 });
   let respond = async () => pair(), fetchAccount;
@@ -30,7 +45,7 @@ async function fixture(t, { refreshToken = oldRefresh } = {}) {
     start: async () => ({ authorizationUrl: "https://github.com/fixture" }),
     poll: async () => ({ status: "authorized", token: original, expiresAt: now() + 28_800_000,
       ...(refreshToken && { refreshToken, refreshExpiresAt: now() + 15897600000 }) }),
-    refresh: async input => { calls.push(input); return respond(); },
+    refresh: async (input, options) => { calls.push(input); readbacks.push(options?.readbackOnly === true); return respond(); },
   };
   const makeVault = () => new GitHubAccountVault({ directory, now, authorization,
     crypt: async b => Buffer.from(b).reverse(), protect: async () => {} });
@@ -40,13 +55,18 @@ async function fixture(t, { refreshToken = oldRefresh } = {}) {
     return fetchAccount ? fetchAccount(options) : Response.json({ authorized: options.headers.Authorization === "Bearer " + rotated });
   };
   const vault = makeVault();
-  const openService = () => new GitHubAccountService({ directory, vault: makeVault(), fetchImpl, authorization }).initialize();
-  const service = await new GitHubAccountService({ directory, vault, fetchImpl, authorization }).initialize();
+  const openService = async (storage = makeVault()) => {
+    const owner = new GitHubAccountService({ directory, vault: storage, fetchImpl, authorization, now,
+      setTimer, clearTimer: id => timers.delete(id) });
+    services.add(owner);
+    return owner.initialize();
+  };
+  const service = await openService(vault);
   const started = await service.startLogin();
   assert.equal((await service.pollLogin(started.login.attemptId)).login.status, "connected");
   const row = await vault.read();
   await writeFile(path.join(directory, "tools.json"), JSON.stringify({ gh: "synthetic-gh" }));
-  return { service, openService, vault, makeVault, directory, row, calls, pair, now,
+  return { service, openService, vault, makeVault, directory, row, calls, readbacks, pair, now, runTimers,
     advance: ms => { clock += ms; }, respond: next => { respond = next; }, api: next => { fetchAccount = next; } };
 }
 
@@ -160,20 +180,84 @@ test("definite refresh rejection and expired legacy access require sign-in", asy
   assert.equal(stale.calls.length, 0);
 });
 
-test("an authoritative indeterminate exchange keeps its original receipt and credentials", async t => {
+test("background recovery resumes a legacy uncertain attempt and observes the five-minute cadence", async t => {
   const f = await fixture(t);
   f.advance(28_800_001);
   f.respond(async () => ({ status: "unknown" }));
-  await assert.rejects(f.service.request("/repos/owned/repo"), /Переподключите/u);
+  await assert.rejects(f.service.request("/repos/owned/repo"), /Повторите операцию/u);
   const saved = await f.vault.read();
-  assert.equal((await f.service.snapshot()).status, "expired");
+  assert.equal((await f.service.snapshot()).status, "connected");
   assert.equal(saved.secret, f.row.secret);
   assert.equal(saved.refreshSecret, f.row.refreshSecret);
+  assert.equal(saved.refreshAttempt.uncertain, true);
+  // An installed vault can already have an uncertain row without a retry timestamp.
+  delete saved.refreshAttempt.retryAt;
+  await writeFile(f.vault.credentialFile(saved.id), JSON.stringify(saved));
+  await f.service.dispose();
+
   const reopened = await f.openService();
-  await assert.rejects(reopened.request("/repos/owned/repo"), /Переподключите/u);
-  assert.equal((await reopened.snapshot()).status, "expired");
+  await f.runTimers();
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls[0], f.calls[1]);
+  assert.equal(f.readbacks[0], false);
+  assert.equal(f.readbacks[1], true);
+  assert.equal((await f.vault.read()).refreshAttempt.retryAt, f.now() + 300_000);
+  f.respond(async () => f.pair());
+  f.advance(299_999);
+  await f.runTimers();
+  await assert.rejects(reopened.request("/repos/owned/repo"), /Повторите операцию/u);
+  assert.equal(f.calls.length, 2);
+  f.advance(1);
+  await f.runTimers();
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.calls[2], f.calls[0]);
+  assert.equal(f.readbacks[2], true);
+  assert.equal((await f.vault.read()).refreshAttempt, undefined);
+  assert.deepEqual(await (await reopened.request("/repos/owned/repo")).json(), { authorized: true });
+});
+
+test("background retry survives restart and stops after revocation or disconnect", async t => {
+  const f = await fixture(t);
+  f.advance(28_800_001);
+  f.respond(async () => ({ status: "unavailable" }));
+  await f.runTimers();
   assert.equal(f.calls.length, 1);
-  assert.deepEqual(await f.vault.read(), saved);
+  await f.service.dispose();
+  f.advance(150_000);
+  const reopened = await f.openService();
+  await f.runTimers();
+  assert.equal(f.calls.length, 1);
+
+  f.respond(async () => ({ status: "reconnect" }));
+  f.advance(149_999);
+  await f.runTimers();
+  assert.equal(f.calls.length, 1);
+  f.advance(1);
+  await f.runTimers();
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls[0], f.calls[1]);
+  assert.equal((await reopened.snapshot()).status, "expired");
+  f.advance(300_000);
+  await f.runTimers();
+  await reopened.disconnect();
+  await f.runTimers();
+  assert.equal(f.calls.length, 2);
+  assert.equal((await reopened.snapshot()).status, "disconnected");
+});
+
+test("disconnect and replacement cancel a scheduled background retry", async t => {
+  for (const action of ["disconnect", "connect"]) {
+    const f = await fixture(t);
+    f.advance(28_800_001);
+    f.respond(async () => ({ status: "unavailable" }));
+    await f.runTimers();
+    assert.equal(f.calls.length, 1);
+    await f.service[action](original);
+    f.advance(300_000);
+    await f.runTimers();
+    assert.equal(f.calls.length, 1);
+    await f.service.dispose();
+  }
 });
 
 for (const action of ["disconnect", "reconnect"]) test(`late rotation cannot resurrect a ${action}ed selection`, async t => {
