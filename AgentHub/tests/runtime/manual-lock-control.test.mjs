@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import os from "node:os";
@@ -17,6 +17,9 @@ import { createManualLockRoutes } from "../../src/composition/local-window-web/m
 import { DesktopControlServer } from "../../src/infrastructure/process/desktop-control.mjs";
 import { withInterprocessLocks } from "../../src/infrastructure/process/interprocess-lock.mjs";
 import { createDesktopApplicationRouter } from "../../src/interfaces/desktop/desktop-application-router.mjs";
+import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
+import { LOCAL_WINDOW_ORIGIN } from "../../src/infrastructure/network/loopback-web-access.mjs";
+import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 
 const execute = promisify(execFile);
 
@@ -60,20 +63,7 @@ test("offline runtime maintenance retires one exact stopped owner and reads back
   });
 });
 
-test("the local panel entry can retire an exact lock in a real browser while Hub IPC is absent", { timeout: 30_000 }, async t => {
-  const { chromium } = await import("playwright");
-  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-lock-"));
-  let browser, panel, panelClosed;
-  t.after(async () => {
-    await browser?.close();
-    if (panel) {
-      panel.kill();
-      await panelClosed;
-    }
-    await rm(runtimeRoot, { recursive: true, force: true });
-  });
-  const lockPath = path.join(runtimeRoot, "data", "journal.sqlite.lock");
-  await writeStoppedLock(lockPath, "stopped-journal");
+async function startPanel(t, runtimeRoot) {
   const reservation = createServer();
   reservation.listen(0, "127.0.0.1");
   await once(reservation, "listening");
@@ -81,14 +71,18 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
   await new Promise(resolve => reservation.close(resolve));
   const origin = `http://127.0.0.1:${port}`;
   const entry = fileURLToPath(new URL("../../src/composition/local-window-web/panel-server.mjs", import.meta.url));
-  panel = spawn(process.execPath, [entry, String(port)], {
+  const panel = spawn(process.execPath, [entry, String(port)], {
     env: { ...process.env, AGENT_HUB_RUNTIME_ROOT: runtimeRoot },
     stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
   });
   let diagnostic = "";
   panel.stderr.on("data", bytes => { diagnostic += bytes; });
   panel.on("error", error => { diagnostic += error.message; });
-  panelClosed = new Promise(resolve => panel.once("close", resolve));
+  const panelClosed = new Promise(resolve => panel.once("close", resolve));
+  t.after(async () => {
+    panel.kill();
+    await panelClosed;
+  });
   const deadline = Date.now() + 8_000;
   let ready = false;
   while (!ready && Date.now() < deadline && panel.exitCode === null && panel.signalCode === null) {
@@ -96,9 +90,20 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
     if (!ready) await delay(50);
   }
   assert.ok(ready, diagnostic || "The local panel did not start");
+  return origin;
+}
+
+test("the local panel entry can retire an exact lock in a real browser while Hub IPC is absent", { timeout: 30_000 }, async t => {
+  const { chromium } = await import("playwright");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-lock-"));
+  const lockPath = path.join(runtimeRoot, "data", "journal.sqlite.lock");
+  await writeStoppedLock(lockPath, "stopped-journal");
+  const origin = await startPanel(t, runtimeRoot);
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
   const unauthenticated = await fetch(origin + "/api/locks");
   assert.equal(unauthenticated.status, 403);
-  browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  t.after(() => browser.close());
   const page = await browser.newPage();
   await page.goto(origin);
   const token = await page.locator('meta[name="panel-token"]').getAttribute("content");
@@ -108,7 +113,6 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
       "content-type": "application/json" }, body: "{}",
   });
   assert.equal(forbidden.status, 403);
-  page.on("dialog", dialog => { void dialog.accept(); });
   let lost = false;
   await page.route("**/api/locks", async route => {
     if (route.request().method() === "POST" && !lost) {
@@ -117,14 +121,110 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
       await route.abort();
     } else await route.continue();
   });
-  await page.getByText("Hub control is unavailable. Showing local evidence.").waitFor();
+  await page.getByText("Управление Hub недоступно. Показаны локальные данные.").waitFor();
   await page.getByText(/stopped-journal/u).waitFor();
-  await page.getByRole("button", { name: "Release stopped lock" }).click();
-  await page.getByText(/Outcome unknown/u).waitFor();
+  await page.getByRole("button", { name: "Освободить блокировку" }).click();
+  await page.getByRole("button", { name: "Подтвердить" }).click();
+  await page.getByText(/Результат неизвестен/u).waitFor();
   await page.reload();
-  await page.getByRole("button", { name: /Check Release stopped lock/u }).click();
-  await page.getByText("The original lock was released.").waitFor();
+  await page.getByRole("button", { name: /Проверить результат · Освободить блокировку/u }).click();
+  await page.getByText("Исходная блокировка снята.").waitFor();
   await page.getByText(/stopped-journal/u).waitFor({ state: "detached" });
+});
+
+test("the independent browser entry opens the panel while stopped and the Hub plus its embedded panel when Ready", { timeout: 40_000 }, async t => {
+  const { chromium } = await import("playwright");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-browser-entry-"));
+  let browser, hub, pipe;
+  t.after(async () => {
+    await browser?.close();
+    await pipe?.close();
+    await hub?.close();
+  });
+  const data = path.join(runtimeRoot, "data");
+  const releaseId = "isolated";
+  const secret = randomUUID().replaceAll("-", "") + "browser-entry";
+  const lock = path.join(data, "bot.lock");
+  const stoppedLock = path.join(data, "journal.sqlite.lock");
+  await writeStoppedLock(stoppedLock, "embedded-journal");
+  await writeFile(path.join(runtimeRoot, "current.json"), JSON.stringify({ current: releaseId }));
+  await writeFile(path.join(runtimeRoot, "local-web.secret"), secret);
+  const origin = await startPanel(t, runtimeRoot);
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const entry = origin + "/hub";
+  const probe = await fetch(entry, { method: "HEAD" });
+  assert.equal(probe.status, 204);
+  assert.equal(probe.headers.get("x-agent-hub-panel"), "1");
+  assert.equal((await fetch(origin + "/embed?proof=off")).status, 403);
+  const cold = await browser.newPage();
+  await cold.goto(entry);
+  assert.equal(cold.url(), origin + "/");
+  assert.equal(await cold.title(), "Управление Agent Hub");
+  await cold.getByText("Hub остановлен", { exact: true }).waitFor();
+  await assert.rejects(readFile(lock), { code: "ENOENT" });
+  await cold.close();
+
+  const health = createRuntimeHealth();
+  health.begin();
+  health.complete();
+  let embedRequests = 0;
+  hub = new MiniAppServer({ port: 0, health, localAccessSecret: secret,
+    journalDatabaseFile: path.join(data, "browser-test.sqlite"),
+    openLocalWindow: async () => { embedRequests += 1; } });
+  const { url } = await hub.start();
+  await writeFile(path.join(runtimeRoot, "config.json"), JSON.stringify({ miniApp: { port: Number(new URL(url).port) } }));
+  pipe = new DesktopControlServer({ runtimeRoot, protectSecret: async () => {}, handler: async request => {
+    assert.equal(request.action, "runtime-health");
+    return { ready: true, live: true, process: { pid: process.pid, releaseId } };
+  } });
+  await pipe.start();
+  const running = JSON.stringify({ ready: true, pid: process.pid, releaseId, instanceToken: randomUUID() });
+  await writeFile(lock, running);
+  const page = await browser.newPage();
+  await page.route(LOCAL_WINDOW_ORIGIN + "/**", async route => {
+    const original = new URL(route.request().url());
+    const headers = { ...route.request().headers() };
+    if (headers.origin === LOCAL_WINDOW_ORIGIN) headers.origin = origin;
+    await route.fulfill({ response: await route.fetch({ url: origin + original.pathname + original.search, headers }) });
+  });
+  await page.goto(entry);
+  assert.equal(new URL(page.url()).origin, new URL(url).origin);
+  assert.equal(embedRequests, 0);
+  await page.locator('[data-view-button="server"]').click();
+  await page.evaluate(() => window.AgentHub.setServerStatus({
+    process: { status: "running" }, autostart: { supported: true },
+    configuration: [{ key: "logMaxFiles", value: 10, type: "number" }],
+  }));
+  await page.getByText("Запускать Agent Hub и панель управления при входе в Windows", { exact: true }).waitFor();
+  const section = page.locator("[data-local-window-action]");
+  assert.equal(await section.evaluate(element => element.open), false);
+  assert.equal(await section.locator("iframe").getAttribute("src"), null);
+  await page.route("**/api/local-window/embed", route => route.fulfill({ status: 503 }), { times: 1 });
+  await section.locator("summary").click();
+  await section.getByText(/Не удалось встроить панель/u).waitFor();
+  assert.equal(await section.getByRole("link", { name: "Открыть панель отдельно" }).getAttribute("href"),
+    LOCAL_WINDOW_ORIGIN + "/open");
+  await section.locator("summary").click();
+  await section.getByText("Управление Agent Hub", { exact: true }).click();
+  const frame = section.frameLocator("iframe");
+  await frame.getByRole("heading", { name: "Управление Agent Hub" }).waitFor();
+  await frame.getByText(/embedded-journal/u).waitFor();
+  await frame.getByRole("button", { name: "Освободить блокировку" }).click();
+  await frame.getByRole("button", { name: "Отмена" }).click();
+  await frame.getByRole("button", { name: "Освободить блокировку" }).click();
+  await frame.getByRole("button", { name: "Подтвердить" }).click();
+  await frame.getByText("Исходная блокировка снята.").waitFor();
+  await section.locator("summary").click();
+  await section.locator("summary").click();
+  await frame.getByRole("heading", { name: "Управление Agent Hub" }).waitFor();
+  assert.equal(embedRequests, 1);
+  assert.equal(page.context().pages().length, 1);
+  assert.equal(await readFile(lock, "utf8"), running);
+  await page.close();
+  await hub.close();
+  const unresponsive = await fetch(entry, { redirect: "manual" });
+  assert.equal(unresponsive.headers.get("location"), "/");
 });
 
 test("manual stop keeps Desktop custody on failed local persistence and survives lost HTTP after ACK", { timeout: 15_000 }, async () => {

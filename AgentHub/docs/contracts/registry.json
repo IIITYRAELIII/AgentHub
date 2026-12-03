@@ -239,6 +239,10 @@
       "title": "Restart and maintenance recovery",
       "document": "RST-001-restart-recovery.md",
       "paths": [
+        "docs/decisions/ADR-HUB-643-local-browser-entry.md",
+        "src/composition/local-window-web/**",
+        "src/infrastructure/network/loopback-web-access.mjs",
+        "tests/runtime/manual-lock-control.test.mjs",
         "tests/runtime/owner-runtime-lifecycle-queue.test.mjs",
         "tests/helpers/owner-runtime-lifecycle.fixture.mjs",
         "docs/decisions/ADR-HUB-534-ready-chat-recovery.md",

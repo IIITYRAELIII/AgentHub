@@ -1,35 +1,18 @@
 const byId = id => document.getElementById(id);
-window.name = "agent-hub-emergency-panel";
+const parentOrigin = document.querySelector('meta[name="panel-parent"]')?.content;
+if (!parentOrigin) window.name = "agent-hub-emergency-panel";
 const token = document.querySelector('meta[name="panel-token"]').content;
-const labels = { ready: "Hub is ready", running: "Hub is running. Readiness is pending.", stopped: "Hub is stopped", unknown: "Hub status is unknown" };
+const labels = { ready: "Hub готов", running: "Hub запущен, ждём готовности", stopped: "Hub остановлен", unknown: "Состояние Hub неизвестно" };
 const phases = {
-  submitting: "Sending command", checking: "Checking build", building: "Building branch", prepared: "Build verified",
-  stopping: "Stopping Hub", installing: "Installing build", starting: "Starting Hub",
-  ready: "Hub is ready", stopped: "Hub is stopped", unknown: "Result pending", failed: "Failed",
-  superseded: "Another Hub instance reached Ready",
-  interrupted: "Previous launch stopped",
+  submitting: "Отправляем команду", checking: "Проверяем сборку", building: "Собираем ветку", prepared: "Сборка проверена",
+  stopping: "Останавливаем Hub", installing: "Устанавливаем сборку", starting: "Запускаем Hub",
+  ready: "Hub готов", stopped: "Hub остановлен", unknown: "Ждём результата", failed: "Ошибка",
+  superseded: "Другой экземпляр Hub готов",
+  interrupted: "Предыдущий запуск прерван",
 };
-const actions = { "restart-now": "Restart", "stop-now": "Stop Hub", "launch-branch": "Branch launch", reconcile: "Result check" };
+const actions = { "restart-now": "Перезапуск", "stop-now": "Остановка Hub", "launch-branch": "Запуск ветки", reconcile: "Проверка результата" };
 const branchOrder = ["origin/main", "main", "PreRelease", "dev"];
 const branchCollator = new Intl.Collator("en", { numeric: true });
-// The installed runtime and old operation receipts can still return Russian diagnostics.
-const runtimeErrors = new Map([
-  ["Выбери точную ветку подключённого репозитория", "Select an exact branch from a connected repository."],
-  ["Ветка изменилась. Обнови список и проверь коммит.", "The branch changed. Refresh the list and check the commit."],
-  ["Существующая сборка не соответствует выбранному коммиту", "The existing build belongs to a different commit."],
-  ["Исходные файлы ветки изменились во время сборки", "The branch source changed during the build."],
-  ["Сборка относится к другому коммиту", "The build belongs to a different commit."],
-  ["Исходная установка изменилась", "The original installation changed."],
-  ["Некорректная локальная команда", "Invalid local command."],
-  ["Изменились параметры исходной команды", "The original command has different parameters."],
-  ["Выбранная сборка завершилась до Ready", "The selected build exited before it was ready."],
-  ["Исходная команда не найдена", "The original command was not found."],
-  ["Точный экземпляр Hub не подтверждён", "Could not verify the Hub instance."],
-  ["Уточни исход предыдущей команды", "Check the previous command's result first."],
-  ["Во время подготовки изменился исходный экземпляр Hub", "The original Hub instance changed during preparation."],
-  ["Выбранная сборка завершилась до Ready. Подробности в журнале запуска.", "The selected build exited before it was ready. See the startup log."],
-  ["Готовность запущенной сборки ещё не подтверждена", "The selected build has yet to report readiness."],
-]);
 const settled = new Set(["ready", "stopped", "failed", "superseded", "interrupted"]);
 const branchList = byId("branch");
 let branches = [];
@@ -42,10 +25,10 @@ let branchWarning = "";
 
 async function call(url, options) {
   const response = await fetch(url, options).catch(() => {
-    throw new Error("The local panel is unavailable.");
+    throw new Error("Локальная панель недоступна.");
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? (response.status === 403 ? "Reload the panel." : "The local panel is unavailable."));
+  if (!response.ok) throw new Error(data?.error ?? (response.status === 403 ? "Откройте панель заново." : "Локальная панель недоступна."));
   return data;
 }
 
@@ -73,9 +56,9 @@ function render() {
   byId("state").dataset.state = status.state;
   byId("release").textContent = status.release ?? "—";
   byId("commit").textContent = status.commit ?? "—";
-  byId("operation").textContent = operation ? `${actions[operation.action] ?? "Command"} · ${phases[operation.phase] ?? operation.phase}` : "No operations yet.";
+  byId("operation").textContent = operation ? `${actions[operation.action] ?? "Команда"} · ${phases[operation.phase] ?? operation.phase}` : "Операций пока нет.";
   const message = localError || status.error || operation?.error || branchWarning;
-  byId("error").textContent = runtimeErrors.get(message) ?? message;
+  byId("error").textContent = message;
   byId("error").hidden = !message;
   byId("restart").disabled = !canLaunch;
   byId("stop").disabled = !canLaunch || status.state === "stopped";
@@ -85,8 +68,8 @@ function render() {
   let preparedMessage = "";
   if (chosen?.kind === "manual-pre-release" && chosen.preparedCommit !== chosen.commit) {
     preparedMessage = chosen.preparedCommit
-      ? "The prepared channel still points to " + chosen.preparedCommit.slice(0, 12) + ". It does not cover this commit. Launch Branch uses the commit shown above."
-      : "This commit has no prepared checkpoint. Launch Branch uses the commit shown above.";
+      ? "Подготовленный канал указывает на " + chosen.preparedCommit.slice(0, 12) + ". Будет запущен выбранный коммит, указанный выше."
+      : "Для этого коммита нет подготовленной контрольной точки. Будет запущен коммит, указанный выше.";
   }
   if (notice.textContent !== preparedMessage) notice.textContent = preparedMessage;
   notice.hidden = !preparedMessage;
@@ -119,13 +102,13 @@ async function loadBranches() {
     });
     branchWarning = result.warning ?? "";
     const options = branches.map((branch, index) => new Option(branchName(branch), index));
-    branchList.replaceChildren(new Option(options.length ? "Select a branch" : "No branches found", ""), ...options);
+    branchList.replaceChildren(new Option(options.length ? "Выберите ветку" : "Ветки не найдены", ""), ...options);
     const match = previous ? branches.findIndex(branch => branch.kind === previous.kind && branch.ref === previous.ref
       && branch.repository === previous.repository && branch.commit === previous.commit) : -1;
     if (match >= 0) branchList.value = String(match);
   } catch (error) {
     branches = [];
-    branchList.replaceChildren(new Option("Branch list unavailable", ""));
+    branchList.replaceChildren(new Option("Список веток недоступен", ""));
     localError = error.message;
   } finally { loadingBranches = false; render(); }
 }
@@ -153,3 +136,4 @@ branchList.addEventListener("change", render);
 void refresh();
 void loadBranches();
 setInterval(refresh, 2500);
+if (parentOrigin) window.parent.postMessage("agent-hub-panel-ready", parentOrigin);

@@ -379,40 +379,59 @@ const serverFacts = document.querySelector("[data-server-facts]");
 const localWindowAction = document.querySelector("[data-local-window-action]");
 if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) {
   localWindowAction.hidden = false;
-  const button = localWindowAction.querySelector("button");
   const status = localWindowAction.querySelector("[role=status]");
-  button.addEventListener("click", async () => {
-    status.textContent = "";
-    const panel = window.open("", "agent-hub-emergency-panel");
-    if (!panel) {
-      status.textContent = "Allow pop-ups to open the emergency panel.";
+  const frame = localWindowAction.querySelector("iframe");
+  const panelOrigin = "http://127.0.0.1:47831";
+  let loadingPanel;
+  localWindowAction.addEventListener("toggle", async () => {
+    if (!localWindowAction.open) {
+      if (loadingPanel) {
+        loadingPanel.abort();
+        frame.removeAttribute("src");
+      }
       return;
     }
-    panel.focus();
-    const awaitingPanel = () => {
-      try { return !panel.closed && panel.location.href === "about:blank"; }
-      catch { return false; }
-    };
-    if (!awaitingPanel()) return;
-    button.disabled = true;
+    if (!frame.hidden) return;
+    const loading = new AbortController();
+    loadingPanel = loading;
+    const signal = AbortSignal.any([loading.signal, AbortSignal.timeout(12000)]);
+    status.hidden = false;
+    status.textContent = "Открываем панель управления…";
     try {
       await protectedLocalSessionReady;
-      const response = await fetch("/api/local-window", {
+      const response = await fetch("/api/local-window/embed", {
         method: "POST",
         credentials: "same-origin",
-        signal: AbortSignal.timeout(10000),
+        signal,
       });
-      if (!response.ok) throw new Error("The emergency panel could not start.");
-      if (awaitingPanel()) {
-        panel.location.replace("http://127.0.0.1:47831/");
-      }
+      if (!response.ok) throw new Error();
+      const url = URL.parse((await response.json()).frameUrl);
+      if (url?.origin !== panelOrigin || url.pathname !== "/embed") throw new Error();
+      signal.throwIfAborted();
+      await new Promise((resolve, reject) => {
+        signal.addEventListener("abort", reject, { once: true });
+        window.addEventListener("message", function panelReady(event) {
+          if (event.origin !== panelOrigin || event.source !== frame.contentWindow
+              || event.data !== "agent-hub-panel-ready") return;
+          window.removeEventListener("message", panelReady);
+          signal.removeEventListener("abort", reject);
+          resolve();
+        }, { signal });
+        frame.src = url.href;
+      });
+      signal.throwIfAborted();
+      frame.hidden = false;
+      status.hidden = true;
     } catch {
-      // Keep the named tab at the same origin so the next click can retry.
-      if (awaitingPanel() && panel.document.body) {
-        panel.document.body.textContent = "The emergency panel could not start. Click Emergency Panel again to retry.";
+      if (!loading.signal.aborted) {
+        frame.removeAttribute("src");
+        const standalone = document.createElement("a");
+        standalone.href = panelOrigin + "/open";
+        standalone.textContent = "Открыть панель отдельно";
+        status.replaceChildren("Не удалось встроить панель. Сверните секцию и откройте её снова. ", standalone);
       }
     } finally {
-      button.disabled = false;
+      if (loadingPanel === loading) loadingPanel = null;
     }
   });
 }
@@ -12251,7 +12270,7 @@ let serverAutostartState = {};
 function renderAutostartEntry(autostart = {}) {
   const supported = autostart.supported !== false;
   const label = localWindowAction && !localWindowAction.hidden
-    ? "Start Agent Hub and Emergency Panel at sign-in"
+    ? "Запускать Agent Hub и панель управления при входе в Windows"
     : "Автозапуск Agent Hub";
   const hint = supported
     ? ""

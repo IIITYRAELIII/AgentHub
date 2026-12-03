@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-test("only a protected local browser may open the Windows emergency panel after startup promotion", async () => {
+test("only a protected local browser may open or embed the Windows panel after startup promotion", async () => {
   const secret = "s".repeat(43);
   let opened = 0;
   const server = new MiniAppServer({ port: 0, localAccessSecret: secret,
@@ -30,6 +30,19 @@ test("only a protected local browser may open the Windows emergency panel after 
     assert.equal((await fetch(endpoint, { method: "POST",
       headers: { Cookie: cookie, "Sec-Fetch-Site": "same-origin" } })).status, 202);
     assert.equal(opened, 1);
+    const embed = new URL("api/local-window/embed", url);
+    const headers = { Cookie: cookie, "Sec-Fetch-Site": "same-origin", Origin: new URL(url).origin };
+    assert.equal((await fetch(embed, { method: "POST", headers: { ...headers, Cookie: "" } })).status, 401);
+    assert.equal((await fetch(embed, { method: "POST", headers: { ...headers, Origin: "http://127.0.0.1:9999" } })).status, 403);
+    assert.equal(opened, 1);
+    const response = await fetch(embed, { method: "POST", headers });
+    assert.equal(response.status, 202);
+    const frame = new URL((await response.json()).frameUrl);
+    assert.equal(frame.origin, LOCAL_WINDOW_ORIGIN);
+    assert.equal(frame.pathname, "/embed");
+    assert.equal(localWindowFrameParent(frame, secret), headers.Origin);
+    assert.equal(localWindowFrameParent(frame, secret, Date.now() + 31_000), null);
+    assert.equal(opened, 2);
   } finally { await server.close(); }
 });
 
@@ -50,6 +63,7 @@ import { createDesktopApplicationRouter } from "../../../src/interfaces/desktop/
 import { createRuntimeHealth } from "../../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../../src/interfaces/web/local-webview-session.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
+import { LOCAL_WINDOW_ORIGIN, localWindowFrameParent } from "../../../src/infrastructure/network/loopback-web-access.mjs";
 
 test("resumable upload HTTP authenticates, resumes chunks and streams the completed file", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-http-upload-"));

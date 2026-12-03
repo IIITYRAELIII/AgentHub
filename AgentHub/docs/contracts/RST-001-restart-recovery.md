@@ -5,8 +5,11 @@
 The Windows installation has an independent RuntimeHost entry for emergency
 control. The installed panel release remains pinned separately from the selected
 server release so a failed or older branch cannot remove access to the panel.
-The browser's Server tab opens the independent panel in a named browser tab.
-Starting its Windows owner from Hub requires an authenticated local session.
+The browser's Server tab embeds the independent panel in a collapsed section.
+An authenticated local session grants an expiring embed URL scoped to its exact
+parent origin. The local browser entry opens Hub only when the running local
+instance proves readiness, and otherwise opens the full independent panel
+without changing the Hub runtime. See ADR-HUB-643.
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
 establish process absence.
