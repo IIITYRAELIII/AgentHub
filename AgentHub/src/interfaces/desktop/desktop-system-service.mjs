@@ -228,9 +228,9 @@ export class DesktopSystemService {
       this.messageSearchIndexTail = this.messageSearchIndexTail.catch(() => null).then(async () => {
         try {
           await this.refreshHistory(reference);
-          this.markMessageSearchThread(reference);
+          await this.markMessageSearchThread(reference);
         } catch (error) {
-          this.markMessageSearchThread(reference, { error: error?.message ?? error });
+          await this.markMessageSearchThread(reference, { error: error?.message ?? error });
         } finally {
           this.messageSearchIndexScheduled.delete(key);
         }

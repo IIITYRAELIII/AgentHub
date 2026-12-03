@@ -2163,7 +2163,8 @@ async function httpControl(action, params = {}, signal) {
   const interactiveTrigger = action === "select-task" ? "stream-selection"
     : action === "cancel-run" ? "stop-run"
     : action === "move-stream" ? "move-stream"
-    : action === "deferred-input" ? "deferred-input" : "";
+    : action === "deferred-input" ? "deferred-input"
+    : action === "send-message" ? "send-message" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);

@@ -250,7 +250,9 @@ export class ManagedRunHistoryService {
               ...(writeTiming ? {
                 captureMs: writeTiming.captureMs,
                 queueWaitMs: writeTiming.queueWaitMs,
-                storeWorkOutsideTransactionMs: Math.max(0, writeTiming.persistenceMs - writeTiming.transactionMs),
+                storeWorkOutsideTransactionMs: Math.max(0,
+                  (writeTiming.workerExecutionMs ?? writeTiming.persistenceMs) - writeTiming.transactionMs),
+                ...(writeTiming.workerRoundTripMs != null ? { workerRoundTripMs: writeTiming.workerRoundTripMs } : {}),
                 transactionMs: writeTiming.transactionMs,
                 attempts: writeTiming.attempts,
               } : {}),

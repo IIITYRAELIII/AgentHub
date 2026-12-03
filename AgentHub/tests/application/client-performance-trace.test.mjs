@@ -37,11 +37,14 @@ test("client ACK shares existing monotonic measurement conversion", () => {
   assert.equal(span.stage, "client-ack"); assert.equal(span.monotonicDurationMs, 300);
 });
 
-test("stream selection retains request start only on its bounded HTTP resource span", () => {
+test("stream selection and send retain request start only on their bounded HTTP resource span", () => {
   const event = { commandId: "selection-1", stage: "ui-control", outcome: "succeeded", observedAtMs: 2000,
     monotonicDurationMs: 900, metadata: { action: "http-control-resource", trigger: "stream-selection",
       httpRequestId: "wire-1", fetchCount: 1, fetchInvokedAtMs: 1100, browserRequestStartedAtMs: 1500,
       browserBeforeRequestMs: 400, browserRequestToHeadersMs: 480 } };
+  assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 2000 })[0].metadata, event.metadata);
+  event.metadata.trigger = "send-message";
+  event.outcome = "failed";
   assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 2000 })[0].metadata, event.metadata);
   event.metadata = { ...event.metadata, fetchCount: 3, browserRequestStartedAtMs: 2001, url: "private" };
   const [span] = clientPerformanceTraceSpans({ events: [event] }, { now: 2000 });
