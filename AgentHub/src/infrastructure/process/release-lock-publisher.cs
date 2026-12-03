@@ -33,6 +33,8 @@ public static class AgentHubReleaseLockPublisher {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
         private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access,
             uint sharing, IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        private static extern bool DeleteFileW(string name);
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct LockFindData
@@ -242,8 +244,10 @@ public static class AgentHubReleaseLockPublisher {
             public uint PageFaults, Total, Active, Terminated;
         }
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        private static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+        private static extern IntPtr OpenJobObjectW(uint access, bool inherit, string name);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetInformationJobObject(IntPtr job, int kind, ref TaskJobLimits value, uint length);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -308,15 +312,40 @@ public static class AgentHubReleaseLockPublisher {
 
         private static void WriteTaskJobRecord(string file, Dictionary<string, object> record)
         {
-            string temporary = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string destination = ExtendedLockPath(file);
+            string temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
             byte[] bytes = new UTF8Encoding(false).GetBytes(new JavaScriptSerializer().Serialize(record) + "\n");
-            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            bool created = false;
+            try
             {
-                stream.Write(bytes, 0, bytes.Length);
-                stream.Flush(true);
+                using (var handle = CreateFileW(temporary, 0x40000000, 0, IntPtr.Zero, 1, 0, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    created = true;
+                    using (var stream = new FileStream(handle, FileAccess.Write))
+                    {
+                        stream.Write(bytes, 0, bytes.Length);
+                        stream.Flush(true);
+                    }
+                }
+                if (!MoveFileExW(temporary, destination, 0))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
             }
-            try { File.Move(temporary, file); }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            finally { if (created) DeleteFileW(temporary); }
+        }
+
+        private static Dictionary<string, object> ReadTaskJobPermit(string file)
+        {
+            using (var handle = CreateFileW(ExtendedLockPath(file), 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                using (var stream = new FileStream(handle, FileAccess.Read))
+                using (var reader = new StreamReader(stream, new UTF8Encoding(false, true)))
+                {
+                    if (stream.Length > 1024) throw new InvalidOperationException("Task launch permit is too large");
+                    return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                }
+            }
         }
 
         private static uint ActiveTaskJobProcesses(IntPtr job)
@@ -333,12 +362,51 @@ public static class AgentHubReleaseLockPublisher {
             uint state = WaitForSingleObject(parent, 0);
             if (state == 0) return "owner-ended";
             if (state != WaitTimeout) throw new Win32Exception(Marshal.GetLastWin32Error());
-            if (File.Exists(control)) return "cancelled";
+            if (GetFileAttributesW(ExtendedLockPath(control)) != UInt32.MaxValue) return "cancelled";
             if (timeoutMs > 0 && elapsedMs >= timeoutMs) return "timed-out";
             return null;
         }
 
-        private static int RunOwnedTaskJob(string[] args)
+        private static string TaskJobName(Guid guard)
+        {
+            return "Global\\AgentHub.TaskGit." + guard.ToString("D");
+        }
+
+        private static int RetireOwnedTaskJob(string[] args)
+        {
+            Guid guard;
+            if (args.Length != 2 || !Guid.TryParseExact(args[1], "D", out guard)) return 1;
+            IntPtr job = OpenJobObjectW(0x000c, false, TaskJobName(guard)); // QUERY | TERMINATE
+            try
+            {
+                string state = "drained";
+                if (job == IntPtr.Zero)
+                {
+                    // This protocol creates the named Job before consuming the one-use permit.
+                    // A destroyed Job has no live member processes, even after helper failure.
+                    if (Marshal.GetLastWin32Error() != 2) return 1;
+                    state = "absent";
+                }
+                else if (ActiveTaskJobProcesses(job) != 0)
+                {
+                    if (!TerminateJobObject(job, 1)) return 1;
+                    var drain = Stopwatch.StartNew();
+                    while (ActiveTaskJobProcesses(job) != 0)
+                    {
+                        if (drain.ElapsedMilliseconds >= 10000) return 1;
+                        Thread.Sleep(15);
+                    }
+                }
+                Console.WriteLine(new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+                    { "version", 1 }, { "guardId", args[1] }, { "state", state }, { "activeProcesses", 0 },
+                }));
+                return 0;
+            }
+            catch { return 1; }
+            finally { if (job != IntPtr.Zero) CloseHandle(job); }
+        }
+
+        private static int RunOwnedTaskJob(string[] args, bool named)
         {
             IntPtr owner = IntPtr.Zero, job = IntPtr.Zero;
             var created = new TaskProcess();
@@ -361,8 +429,9 @@ public static class AgentHubReleaseLockPublisher {
                 if (owner == IntPtr.Zero || Birth(owner) != parentBirth
                     || WaitForSingleObject(owner, 0) != WaitTimeout) throw new InvalidOperationException();
 
-                job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+                job = CreateJobObjectW(IntPtr.Zero, named ? TaskJobName(guard) : null);
                 if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (named && Marshal.GetLastWin32Error() == 183) throw new InvalidOperationException("Task Job already exists");
                 var limits = new TaskJobLimits();
                 limits.Basic.Flags = KillOnClose; // No breakaway and no inherited Job handle.
                 if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf(typeof(TaskJobLimits))))
@@ -406,9 +475,9 @@ public static class AgentHubReleaseLockPublisher {
                 };
                 // Recovery can take the same permit instead. Missing evidence
                 // cannot mint another permit, and a fenced invocation cannot resume.
-                File.Move(recordBase + ".permit", recordBase + ".started");
-                var launch = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
-                    File.ReadAllText(recordBase + ".started", Encoding.UTF8));
+                if (!MoveFileExW(ExtendedLockPath(recordBase + ".permit"), ExtendedLockPath(recordBase + ".started"), 0))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                var launch = ReadTaskJobPermit(recordBase + ".started");
                 if (launch == null || launch.Count != 2 || !Object.Equals(launch["version"], 1)
                     || !Object.Equals(launch["guardId"], args[1])) throw new InvalidOperationException("Task launch permit differs");
                 WriteTaskJobRecord(recordBase + ".admitted", identity);
@@ -468,7 +537,9 @@ public static class AgentHubReleaseLockPublisher {
         }
 
 private static int Main(string[] args) {
-    if (args.Length > 0 && args[0] == "--run-owned-task-job") return RunOwnedTaskJob(args);
+    if (args.Length > 0 && args[0] == "--run-owned-task-job") return RunOwnedTaskJob(args, false);
+    if (args.Length > 0 && args[0] == "--run-named-task-job") return RunOwnedTaskJob(args, true);
+    if (args.Length > 0 && args[0] == "--retire-named-task-job") return RetireOwnedTaskJob(args);
     return args.Length == 1 && args[0] == "--inspect-lock-process"
         ? InspectLockProcess() : PublishLockDirectoryMode(args);
 }

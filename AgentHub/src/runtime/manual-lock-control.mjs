@@ -17,6 +17,7 @@ import { inspectManualInterprocessLock, retireManualInterprocessLock, withInterp
 import { publicationLockTarget } from "../infrastructure/process/publication-lock.mjs";
 import { runtimeCommandReceiptFile } from "../infrastructure/process/runtime-command.mjs";
 import { cancelStoppedTaskOperation, recoverStoppedGitGuard, stoppedTaskOwner } from "./manual-lock-task-owner.mjs";
+import { repositoryGitGuardOwner } from "../domain/task-git-reference.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 const digest = /^[a-f0-9]{64}$/u;
@@ -125,8 +126,11 @@ export class ManualLockControl {
         { kind: "git-integration-block", name: "Git lock inventory", status: "unknown" },
       ]);
       const stopped = await stoppedTaskOwner(this.dataDir).catch(() => false);
-      for (const row of git) rows.push({ ...row, actions: stopped && row.guardVersion === 2
-        && row.taskId && row.operationId ? ["recover-git-guard"] : row.actions ?? [] });
+      for (const row of git) rows.push({ ...row, actions: stopped && (row.taskId
+        ? row.guardVersion === 2 && row.operationId
+        : (row.guardVersion === 2 || (row.guardVersion === 1 && row.operationId == null))
+          && row.selection && repositoryGitGuardOwner(row.guardOwner, row.repositoryRoot))
+        ? ["recover-git-guard"] : row.actions ?? [] });
     }
     return { locks: rows };
   }

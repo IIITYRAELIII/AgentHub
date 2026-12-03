@@ -82,6 +82,11 @@
     if (value.cancellation) return `Операция задачи: ${value.cancellation.phase}.`;
     if (value.cancelledLaunch) return "Подготовленный Start отменён.";
     if (value.cancelled) return "Сообщение удалено из очереди.";
+    if (value.state === "git-guard-released") {
+      return value.retirement === "windows-owned-job-retired-without-result"
+        ? `Блокировка Git ${value.guardId} снята. Результат Git неизвестен.`
+        : `Блокировка Git ${value.guardId} снята.`;
+    }
     if (value.message) return value.message;
     return String(value.state ?? value.disposition ?? "Результат неизвестен.");
   }
@@ -124,7 +129,8 @@
       const item = element("li");
       const label = row.name ?? kindLabels[row.kind] ?? row.kind;
       const resource = row.lockPath ?? row.taskNumber ?? row.streamId ?? row.threadId ?? "";
-      const original = row.owner?.operationId ?? row.requestId ?? row.operationId ?? row.reservationId ?? row.turnId ?? row.clientUserMessageId;
+      const original = row.owner?.operationId ?? row.requestId ?? row.operationId ?? row.guardId
+        ?? row.reservationId ?? row.turnId ?? row.clientUserMessageId;
       const details = [label, resource, row.operation, row.status ?? row.state, row.reason,
         row.blocker?.taskNumber ?? row.blocker?.taskId,
         row.owner?.pid ? `PID ${row.owner.pid}` : null, original].filter(Boolean).join(" · ");

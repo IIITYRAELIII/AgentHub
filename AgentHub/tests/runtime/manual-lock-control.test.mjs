@@ -13,9 +13,11 @@ import { promisify } from "node:util";
 
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 import { TaskCommandService } from "../../src/application/task-command-service.mjs";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { createManualLockRoutes } from "../../src/composition/local-window-web/manual-lock-api.mjs";
 import { DesktopControlServer } from "../../src/infrastructure/process/desktop-control.mjs";
 import { withInterprocessLocks } from "../../src/infrastructure/process/interprocess-lock.mjs";
+import { NAMED_WINDOWS_TASK_JOB } from "../../src/infrastructure/process/windows-task-process-owner.mjs";
 import { createDesktopApplicationRouter } from "../../src/interfaces/desktop/desktop-application-router.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { LOCAL_WINDOW_ORIGIN } from "../../src/infrastructure/network/loopback-web-access.mjs";
@@ -130,6 +132,30 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
   await page.getByRole("button", { name: /Проверить результат · Освободить блокировку/u }).click();
   await page.getByText("Исходная блокировка снята.").waitFor();
   await page.getByText(/stopped-journal/u).waitFor({ state: "detached" });
+  if (process.platform !== "win32") return;
+  const repositoryRoot = path.join(runtimeRoot, "repository");
+  await mkdir(repositoryRoot);
+  await execute("git", ["init", "-q"], { cwd: repositoryRoot, windowsHide: true });
+  const key = taskRepositoryKey(repositoryRoot);
+  const guardId = randomUUID();
+  const guardOwner = "repository-native-" + key;
+  const data = path.join(runtimeRoot, "data");
+  const guardDir = path.join(data, "task-process-tree-guards", guardOwner);
+  const receiptDir = path.join(data, "task-process-tree-recoveries", guardOwner);
+  await Promise.all([mkdir(guardDir, { recursive: true }), mkdir(receiptDir, { recursive: true })]);
+  const guardPath = path.join(guardDir, key + ".json");
+  const recordId = createHash("sha256").update("native-" + guardId).digest("hex");
+  await writeFile(path.join(receiptDir, recordId + ".json.started"), JSON.stringify({ version: 1, guardId }));
+  await writeFile(guardPath, JSON.stringify({
+    version: 2, taskId: guardOwner, guardId, repositoryRoot, operationId: null, operationTaskId: null,
+    jobProtocol: NAMED_WINDOWS_TASK_JOB,
+  }));
+  await page.getByRole("button", { name: "Refresh Locks" }).click();
+  const row = page.getByRole("listitem").filter({ hasText: guardId });
+  await row.getByText(guardPath, { exact: false }).waitFor();
+  await row.getByRole("button", { name: "Recover Git guard" }).click();
+  await page.getByText(`Git guard ${guardId} released. Git result unknown.`).waitFor();
+  await row.waitFor({ state: "detached" });
 });
 
 test("the independent browser entry opens the panel while stopped and the Hub plus its embedded panel when Ready", { timeout: 40_000 }, async t => {

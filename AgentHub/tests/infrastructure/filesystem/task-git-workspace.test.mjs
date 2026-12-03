@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { access, lstat, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { access, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -2368,6 +2368,55 @@ for (const conflicts of [false, true]) {
     assert.equal(await git(root, "show", "-s", "--format=%P", outcome.headCommit), `${expectedDevCommit} ${expectedMainCommit}`);
     assert.equal(await readFile(path.join(dev.projectRoot, "later-dev.txt"), "utf8"), "independent dev\n");
     assert.equal(await readFile(path.join(dev.projectRoot, "main-only.txt"), "utf8"), "agreed main\n");
+    if (!conflicts) {
+      const copyRoot = path.join(dataDir, "checkpoint");
+      await git(root, "clone", "--local", "--no-hardlinks", root, copyRoot);
+      await git(copyRoot, "branch", "dev", outcome.headCommit);
+      const copiedDev = await owner().prepareDev(copyRoot);
+      const receiptFile = path.join(path.dirname(outcome.nativeRoot), "merge.json");
+      const bytes = await readFile(receiptFile);
+      const completedCheckpoint = { originalRepositoryRoot: root, journalSha256: createHash("sha256").update(bytes).digest("hex") };
+      const checkCopy = checkpoint => owner().synchronizeMainIntoDev({
+        projectRoot: copyRoot, agreedMainSync, completedCheckpoint: checkpoint,
+      });
+      const guardDir = path.join(dataDir, "task-process-tree-guards", "repository-native-" + taskRepositoryKey(root));
+      const guardFile = path.join(guardDir, taskRepositoryKey(root) + ".json");
+      const guard = JSON.stringify({ version: 2, scope: "repository", repositoryRoot: root });
+      await mkdir(guardDir, { recursive: true });
+      await writeFile(guardFile, guard);
+      await assert.rejects(synchronize(owner()), { code: "TASK_GIT_REPOSITORY_GUARD_ADMISSION_NO_EFFECT" });
+      await assert.rejects(checkCopy({ ...completedCheckpoint, journalSha256: "1".repeat(64) }), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      if (process.platform === "win32") {
+        for (const relative of ["refs/heads", "objects/pack"]) {
+          const replaced = path.join(copyRoot, ".git", relative);
+          const aside = replaced + "-independent";
+          await rename(replaced, aside);
+          try {
+            await symlink(path.join(root, ".git", relative), replaced, "junction");
+            try {
+              await assert.rejects(checkCopy(completedCheckpoint), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+            } finally { await unlink(replaced); }
+          } finally { await rename(aside, replaced); }
+        }
+      }
+      const pointer = path.join(copiedDev.projectRoot, ".git");
+      const alias = path.join(dataDir, "shared-git-pointer");
+      await link(pointer, alias);
+      try {
+        await assert.rejects(checkCopy(completedCheckpoint), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      } finally { await unlink(alias); }
+      const checkpointResult = await checkCopy(completedCheckpoint);
+      assert.equal(checkpointResult.status, "already_synchronized");
+      assert.equal(checkpointResult.headCommit, outcome.headCommit);
+      const dirty = path.join(copiedDev.projectRoot, "local.txt");
+      await writeFile(dirty, "preserve");
+      await assert.rejects(checkCopy(completedCheckpoint), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      assert.equal(await readFile(dirty, "utf8"), "preserve");
+      assert.deepEqual(await readFile(receiptFile), bytes);
+      assert.equal(await readFile(guardFile, "utf8"), guard);
+      assert.equal((await nativeRoots()).length, 1);
+      await unlink(guardFile);
+    }
     const later = await commitMainSyncFiles(dev.projectRoot, { "after-sync.txt": "keep later Test\n" });
     const beforeReplay = await git(root, "reflog", "show", "dev");
     assert.equal((await synchronize(owner())).headCommit, outcome.headCommit);

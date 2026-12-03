@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -11,12 +11,17 @@ const git = promisify(execFile);
 const [mode, dataDir, cwd, taskId, operationId, target] = process.argv.slice(2);
 if (mode === "descendant") {
   await writeFile(dataDir, "running");
-  await delay(4000);
+  if (taskId) {
+    while (!await access(taskId).then(() => true, () => false)) await delay(25);
+  } else {
+    await delay(4000);
+  }
   await writeFile(cwd, "late");
 } else if (mode === "git-and-descendant") {
-  const [root, running, late, oid] = process.argv.slice(3);
+  const [root, running, late, oid, release] = process.argv.slice(3);
   await git("git", ["update-ref", "refs/heads/dev", oid], { cwd: root, windowsHide: true });
-  const child = spawn(process.execPath, [script, "descendant", running, late], { windowsHide: true, stdio: "ignore" });
+  const child = spawn(process.execPath, [script, "descendant", running, late, ...(release ? [release] : [])],
+    { windowsHide: true, stdio: "ignore" });
   await new Promise(resolve => child.on("exit", resolve));
 } else if (mode === "hub") {
   const mode = process.env.HUB_JOB_FIXTURE_MODE;
