@@ -26,6 +26,12 @@ Image responses are non-cacheable and restricted to same-origin embedding.
 Direct navigation retains attachment disposition and CSP sandbox, including
 for SVG. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
 
+Chat document previews use the same session and path resolution as image
+previews. An explicit document preview mode accepts supported document formats
+and returns bounded, non-cacheable attachment bytes as octet-stream. It does
+not change authorization for direct Workspace file downloads or tickets.
+See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
+
 ## Runtime command transport
 
 Local runtime command files belong to the installation's runtime data and are

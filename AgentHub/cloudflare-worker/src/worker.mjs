@@ -4866,7 +4866,7 @@ async function secureStaticResponse(response, request) {
     "base-uri 'none'",
     "connect-src 'self'",
     "form-action 'none'",
-    "frame-src 'self'",
+    "frame-src 'self' blob:",
     "frame-ancestors 'none'",
     "img-src 'self' data: blob: https:",
     "object-src 'none'",

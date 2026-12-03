@@ -56,6 +56,20 @@ test("workspace file HTTP keeps protected-local priority, device tickets and pat
     assert.equal((await ticketFor(target, forwarded)).status, 200);
     const webview = { Authorization: `webview ${createLocalWebviewSession(secret).token}` };
     assert.equal((await fetch(direct, { headers: webview })).status, 403);
+    const doc = path.join(files, "Отчёт.HTML");
+    const markup = "<p>Документ</p><script>window.executed = true</script>";
+    await writeFile(doc, markup);
+    const docPreview = `${url}api/workspace-file?path=${encodeURIComponent(doc)}&preview=document`;
+    assert.equal((await fetch(docPreview)).status, 401);
+    assert.equal((await fetch(`${direct}&preview=document`, { headers: device })).status, 415);
+    for (const headers of [device, webview, { Cookie: cookie }]) {
+      const preview = await fetch(docPreview, { headers });
+      assert.equal(preview.status, 200);
+      assert.match(preview.headers.get("content-disposition"), /^attachment;/u);
+      assert.match(preview.headers.get("content-security-policy"), /^sandbox;/u);
+      assert.equal(preview.headers.get("content-type"), "application/octet-stream");
+      assert.equal(await preview.text(), markup);
+    }
     assert.equal((await fetch(direct)).status, 401);
     assert.equal((await fetch(`${url}api/local-session`, { method: "POST",
       headers: { "X-Forwarded-For": "203.0.113.5", Authorization: `local ${secret}`, "Content-Type": "application/json" }, body: "{}" })).status, 404);

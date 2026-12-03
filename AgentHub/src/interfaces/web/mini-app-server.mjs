@@ -57,6 +57,9 @@ const STATIC_CONTENT_TYPES = new Map([
   [".woff", "font/woff"],
   [".woff2", "font/woff2"],
 ]);
+const WORKSPACE_DOCUMENT_EXTENSIONS = new Set([
+  ".docx", ".pdf", ".md", ".markdown", ".html", ".htm", ".txt", ".log", ".csv", ".tsv", ".json", ".xml",
+]);
 const WORKSPACE_IMAGE_TYPES = new Map([
   [".apng", "image/png"],
   [".cur", "image/x-icon"],
@@ -406,7 +409,7 @@ function responseHeaders(contentType, {
       "base-uri 'none'",
       "connect-src 'self'",
       "form-action 'none'",
-      `frame-src 'self'${localWindow ? " " + LOCAL_WINDOW_ORIGIN : ""}`,
+      `frame-src 'self' blob:${localWindow ? " " + LOCAL_WINDOW_ORIGIN : ""}`,
       "frame-ancestors 'none'",
       `img-src 'self' data: blob:${externalImages ? " http: https:" : ""}`,
       "object-src 'none'",
@@ -1557,7 +1560,10 @@ export class MiniAppServer {
       }
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
-      const preview = url.searchParams.get("preview") === "image";
+      const mode = url.searchParams.get("preview");
+      const imagePreview = mode === "image";
+      const documentPreview = mode === "document";
+      const preview = imagePreview || documentPreview;
       const authorizedPreview = preview && (
         authorization.source === "local-vscode-webview" || authorization.source === "trusted-device"
       );
@@ -1573,11 +1579,23 @@ export class MiniAppServer {
           return;
         }
 
-        // Image documents can also be navigated to directly. Keep the image
-        // response sandboxed even when the source is an active SVG document.
+        // Preview bytes still use attachment disposition. Active formats are
+        // never returned as an executable document from the Hub origin.
         headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
         headers["Cross-Origin-Resource-Policy"] = "same-origin";
         const extension = path.extname(file.name).toLowerCase();
+        if (documentPreview) {
+          if (!WORKSPACE_DOCUMENT_EXTENSIONS.has(extension)) {
+            json(response, 415, { error: "Формат файла не поддерживается" }, method);
+            return;
+          }
+          if (file.bytes > MAX_ATTACHMENT_BYTES) {
+            json(response, 413, { error: "Файл слишком большой для предпросмотра" }, method);
+            return;
+          }
+          await sendBoundedFile(response, file.target, file.bytes, "application/octet-stream", method, headers);
+          return;
+        }
         const type = WORKSPACE_IMAGE_TYPES.get(extension) ?? STATIC_CONTENT_TYPES.get(extension) ?? file.type;
         if (!type.startsWith("image/")) {
           json(response, 415, { error: "Формат изображения не поддерживается" }, method);
@@ -1586,7 +1604,8 @@ export class MiniAppServer {
         await sendBoundedFile(response, file.target, file.bytes, type, method, headers);
       } catch (error) {
         if (response.headersSent) { response.destroy(error); return; }
-        json(response, 404, { error: preview ? "Изображение недоступно" : String(error?.message ?? error) }, method);
+        json(response, 404, { error: imagePreview ? "Изображение недоступно"
+          : documentPreview ? "Файл недоступен" : String(error?.message ?? error) }, method);
       }
       return;
     }

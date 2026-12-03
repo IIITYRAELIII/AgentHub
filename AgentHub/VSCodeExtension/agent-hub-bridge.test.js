@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
@@ -944,6 +944,50 @@ test("VS Code bridge does not advertise direct WebView HTTP when its component i
 
     await assert.rejects(bridge.webviewSession(), /Web App Agent Hub отключён/u);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("VS Code IPC preview reads a bounded regular attachment and refuses paths outside the store", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-preview-"));
+  const bridge = new AgentHubBridge({ runtimeRoot: root });
+  try {
+    const bytes = Buffer.from([0, 0x80, 0xff, 0x50, 0x4b, 0x00, 0xf0, 0xf7]);
+    const attachments = bridge.attachmentDirectory();
+    const outside = path.join(root, "other.docx");
+    await mkdir(attachments);
+    await writeFile(path.join(attachments, "document.docx"), bytes);
+    await writeFile(outside, bytes);
+    const read = (id, maxBytes = bytes.length, method = "GET") => bridge.http({
+      method, path: `/api/attachment-preview?${new URLSearchParams({ id, maxBytes })}`,
+    });
+    const exact = await read("document.docx");
+    assert.equal(exact.status, 200);
+    assert.equal(exact.headers["Content-Length"], String(bytes.length));
+    assert.equal(webviewHttpMessages("one", exact)[0].bodyEncoding, "base64");
+    const chunks = webviewHttpMessages("parts", exact, 7);
+    assert.equal(chunks[0].bodyEncoding, "base64");
+    assert.deepEqual(Buffer.from(chunks.slice(1, -1).map(part => part.body).join(""), "base64"), bytes);
+    assert.equal((await read("document.docx", bytes.length - 1)).status, 413);
+    assert.equal((await read("document.docx", 20 * 1024 * 1024 + 1)).status, 400);
+    assert.equal((await read("../other.docx")).status, 400);
+    assert.equal((await read(outside)).status, 400);
+    assert.equal((await read("missing.docx")).status, 404);
+    assert.equal((await read("document.docx", bytes.length, "POST")).status, 405);
+    await t.test("an attachment ID cannot read through a symlink", async (subtest) => {
+      try {
+        await symlink(outside, path.join(attachments, "linked.docx"), "file");
+      } catch (error) {
+        if (error.code !== "EPERM") throw error;
+        subtest.skip("File symlinks are restricted on this host");
+        return;
+      }
+      const refused = await read("linked.docx");
+      assert.equal(refused.status, 404);
+      assert.equal(refused.bodyEncoding, undefined);
+    });
+  } finally {
+    bridge.close();
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -89,6 +89,17 @@ window.addEventListener("load", resumeWebviewMotion, { once: true });
 document.addEventListener("visibilitychange", resumeWebviewMotion);
 window.addEventListener("pagehide", () => motionObserver.disconnect(), { once: true });
 
+function webviewHttpResponse(message, body) {
+  if (message.bodyEncoding === "base64") {
+    if (typeof Uint8Array.fromBase64 === "function") body = Uint8Array.fromBase64(body);
+    else body = Uint8Array.from(atob(body), character => character.charCodeAt(0));
+  }
+  return new Response(body, {
+    status: Number(message.status) || 500,
+    headers: message.headers ?? { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
 window.addEventListener("message", (event) => {
   const nativeHost = event.origin?.startsWith("vscode-webview://") && event.origin === window.location.origin;
   if (event.origin === "null"
@@ -124,6 +135,7 @@ window.addEventListener("message", (event) => {
     request.transfer = {
       status: Number(message.status) || 500,
       headers: message.headers ?? { "Content-Type": "application/json; charset=utf-8" },
+      bodyEncoding: message.bodyEncoding,
       chunkCount: Number(message.chunkCount) || 0,
       chunks: [],
       received: 0,
@@ -141,22 +153,19 @@ window.addEventListener("message", (event) => {
   pending.delete(String(message.id));
   window.clearTimeout(request.timer);
   request.cleanup?.();
-  if (message.chunked === true) {
-    const transfer = request.transfer;
-    if (!transfer || transfer.received !== transfer.chunkCount) {
-      request.reject(new Error("Журнал в VS Code получен не полностью"));
-      return;
+  try {
+    if (message.chunked === true) {
+      const transfer = request.transfer;
+      if (!transfer || transfer.received !== transfer.chunkCount) {
+        throw new Error("Ответ Agent Hub в VS Code получен не полностью");
+      }
+      request.resolve(webviewHttpResponse(transfer, transfer.chunks.join("")));
+    } else {
+      request.resolve(webviewHttpResponse(message, String(message.body ?? "")));
     }
-    request.resolve(new Response(transfer.chunks.join(""), {
-      status: transfer.status,
-      headers: transfer.headers,
-    }));
-    return;
+  } catch (error) {
+    request.reject(error);
   }
-  request.resolve(new Response(String(message.body ?? ""), {
-    status: Number(message.status) || 500,
-    headers: message.headers ?? { "Content-Type": "application/json; charset=utf-8" },
-  }));
 });
 
 function requestDirectSession() {
@@ -307,8 +316,9 @@ function fallbackRequestBody(init) {
 async function fallbackFetch(url, input, init) {
   if (url.pathname === "/health") return runtimeHealth();
   const attachmentUpload = url.pathname === "/api/attachment-upload";
+  const attachmentPreview = url.pathname === "/api/attachment-preview";
   if (!url.pathname.startsWith("/api/journal")
-    && url.pathname !== "/api/rate-limits" && !attachmentUpload) {
+    && url.pathname !== "/api/rate-limits" && !attachmentUpload && !attachmentPreview) {
     return nativeFetch(input, init);
   }
   init.signal?.throwIfAborted();
@@ -341,7 +351,8 @@ async function fallbackFetch(url, input, init) {
     const timer = window.setTimeout(() => {
       pending.delete(id);
       cleanup();
-      reject(new Error(attachmentUpload ? "Загрузка в VS Code не ответила вовремя" : "Журнал в VS Code не ответил вовремя"));
+      reject(new Error(attachmentUpload ? "Загрузка в VS Code не ответила вовремя"
+        : attachmentPreview ? "Предпросмотр в VS Code не ответил вовремя" : "Журнал в VS Code не ответил вовремя"));
     }, 30_000);
     pending.set(id, { resolve, reject, timer, cleanup });
     init.signal?.addEventListener("abort", abort, { once: true });
@@ -363,6 +374,7 @@ window.fetch = async function agentHubFetch(input, init = {}) {
   const hubRequest = raw.startsWith("/")
     && (url.pathname === "/health" || url.pathname.startsWith("/api/"));
   if (!hubRequest) return nativeFetch(input, init);
+  if (url.pathname === "/api/attachment-preview") return fallbackFetch(url, input, init);
   return await directFetch(url, init) ?? fallbackFetch(url, input, init);
 };
 
