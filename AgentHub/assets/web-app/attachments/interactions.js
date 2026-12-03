@@ -14,10 +14,10 @@
   const knownFileExtensions = new Set([
     ...imageLinkExtensions,
     ...fileOnlyImageExtensions,
-    "avi", "bsl", "c", "cfe", "cf", "cmd", "cpp", "cs", "csproj", "css", "docx", "epf",
-    "erf", "go", "h", "html", "ini", "java", "jpeg", "jpg", "js", "json", "jsx", "m4v",
+    "avi", "bsl", "c", "cfe", "cf", "cmd", "cpp", "cs", "csproj", "css", "csv", "docx", "epf",
+    "erf", "go", "h", "htm", "html", "ini", "java", "jpeg", "jpg", "js", "json", "jsx", "log", "m4v", "markdown",
     "md", "mjs", "mkv", "mov", "mp4", "pdf", "php", "png", "ps1", "py", "rb", "rs", "sh",
-    "sql", "svg", "toml", "ts", "tsx", "txt", "webm", "xml", "yaml", "yml",
+    "sql", "svg", "toml", "ts", "tsx", "tsv", "txt", "webm", "xml", "yaml", "yml",
   ]);
   const homeRelativeFolders = new Set([
     "appdata", "desktop", "documents", "downloads", "music", "pictures", "videos",

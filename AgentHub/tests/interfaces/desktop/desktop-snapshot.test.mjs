@@ -26,12 +26,12 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   const board = new TaskBoardService({ store, workspaceCatalog: catalog });
   const workspace = catalog.createWorkspace({ name: "Snapshot presentation" });
   const details = "retained presentation ".repeat(20_000);
-  const created = [];
   for (let index = 0; index < 4; index += 1) {
-    created.push(await board.create({
+    await board.create({
       text: `Snapshot card ${index}\n\n${details}`, source: "test", bucket: "workspace", workspaceId: workspace.id,
-    }));
+    });
   }
+  const canonical = board.snapshot();
   const setup = fixture({ board, revision: () => `snapshot:${board.snapshotRevision}` });
   const server = new DesktopControlServer({
     runtimeRoot: directory,
@@ -54,21 +54,22 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   assert.ok(Buffer.byteLength(JSON.stringify(legacySnapshot), "utf8") < 4 * 1024 * 1024);
   assert.ok(legacySnapshot.boardTasks.every(task => task.presentationDeferred === true));
   const summaries = snapshot.collectionDeltas.boardTasks.reset;
-  assert.deepEqual(summaries.map(task => task.id), created.map(task => task.id));
-  for (const task of summaries) {
+  assert.equal(canonical.length, 4);
+  assert.deepEqual(summaries.map(task => task.id), canonical.map(task => task.id));
+  for (const [index, task] of summaries.entries()) {
     assert.equal(task.presentationDeferred, true);
     assert.equal(task.detailsDeferred, true);
     assert.equal(task.text, task.title);
     assert.equal(Object.hasOwn(task, "rawText"), false);
     assert.equal(Object.hasOwn(task, "correctedText"), false);
     assert.equal(Object.hasOwn(task, "description"), false);
+    assert.equal(task.descriptionPreview, canonical[index].description.slice(0, 320));
   }
   const addressed = summaries[0];
   const read = await callDesktopControl("task-read", { id: addressed.id }, { runtimeRoot: directory });
-  assert.ok(read.task.description === created[0].description);
+  assert.equal(read.task.description, canonical[0].description);
   assert.equal(read.task.detailsRevision, addressed.detailsRevision);
-  assert.equal(read.task.rawText, created[0].rawText);
-  assert.ok(board.snapshot()[0].description === created[0].description);
+  assert.equal(read.task.rawText, canonical[0].rawText);
   const oldRevision = addressed.detailsRevision;
   await board.update({ id: addressed.id, title: addressed.title, description: "changed exact presentation" });
   const changed = await setup.desktopSnapshot({ compactSnapshot: true, snapshotProtocol: 4,

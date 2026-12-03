@@ -236,6 +236,7 @@ test("compact board cards keep exact presentation, order and detail revision for
   const compact = board.snapshot({ compactPresentation: true });
   assert.deepEqual(compact, wide.map(({ rawText, correctedText, description, ...card }) => ({
     ...card, text: card.title, presentationDeferred: true,
+    descriptionPreview: description.slice(0, 320),
   })));
   assert.deepEqual(compact.map(({ title }) => title), ["Raw-only legacy title", "Corrected title", "Current title"]);
   assert.ok(board.card(current.id).description.length > 100_000);

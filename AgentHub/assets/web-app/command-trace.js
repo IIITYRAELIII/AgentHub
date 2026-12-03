@@ -43,6 +43,9 @@
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
     || (event?.stage === "ui-render" && event.metadata?.action === "attachment-viewer-load"
       && event.outcome === "failed")
+    || (event?.stage === "ui-control" && event.outcome === "failed"
+      && ["open-turn", "workspace-message-open", "board-task-read", "attachment-viewer-body"]
+        .includes(event.metadata?.action))
     || (event?.stage === "ui-control" && event.metadata?.action === "http-history-resource"
       && event.metadata?.trigger === "exact-quote")
     || ["ui-control", "ui-render"].includes(event?.stage)

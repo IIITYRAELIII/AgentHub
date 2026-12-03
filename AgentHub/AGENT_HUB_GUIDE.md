@@ -66,6 +66,21 @@ Prefer concise final responses and use clickable links to relevant local files.
 
 ## File links
 
+For a link to a Hub turn, copy the address of "Открыть ход" in the Journal.
+For a link to one message, open the exact result in Workspace message search
+and copy the current Hub address. Both links open the addressed chat in the
+current tab when clicked in a Hub message.
+
+Copyable Markdown examples using the route fragments from those addresses:
+
+    [Открыть ход](#/chat/codex/TASK_THREAD_ID/turn/TURN_THREAD_ID/TURN_ID)
+    [Открыть сообщение](#/chat/codex/TASK_THREAD_ID/turn/TURN_THREAD_ID/TURN_ID/message/agent/ITEM_ID)
+
+Copy the exact IDs and provider from the Hub address. The two Thread IDs can
+differ for retained history. Message roles are `agent` and `user`. Preserve
+percent encoding in copied route components. Previously shared full local Hub
+addresses such as `http://127.0.0.1:8787/#/chat/…/turn/…` also work in chat.
+
 - Show only the file name as link text, but always use the full absolute path as the link target.
 
 Agent Hub documentation: [README](https://github.com/IIITYRAELIII/AgentHub/blob/main/AgentHub/README.md).

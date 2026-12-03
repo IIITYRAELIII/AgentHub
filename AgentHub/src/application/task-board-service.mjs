@@ -118,7 +118,8 @@ export class TaskBoardService {
       const card = publicTaskCard(task);
       if (!compactPresentation || includeDetails) return card;
       const { rawText, correctedText, description, ...summary } = card;
-      return { ...summary, text: card.title, presentationDeferred: true };
+      return { ...summary, text: card.title, presentationDeferred: true,
+        ...(description ? { descriptionPreview: description.slice(0, 320) } : {}) };
     });
   }
 

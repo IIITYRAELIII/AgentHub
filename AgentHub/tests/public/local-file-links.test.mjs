@@ -3,19 +3,95 @@ import { execFile } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import { createServer, request } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { crc32, deflateRawSync } from "node:zlib";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
+import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { deviceSessionMessage, TrustedDeviceStore } from "../../src/infrastructure/persistence/trusted-device-store.mjs";
-import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
+import { AgentHubBridge, webviewHttpMessages } from "../../VSCodeExtension/agent-hub-bridge.js";
+import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const journal = () => ({ subscribe: () => () => {}, version: "local-files", html: () => "" });
+
+function readyHealth() {
+  const health = createRuntimeHealth();
+  health.begin();
+  health.complete();
+  return health;
+}
+
+function docxFixture() {
+  const namespaces = "http://schemas.openxmlformats.org";
+  const parts = [
+    ["[Content_Types].xml", `<Types xmlns="${namespaces}/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+    </Types>`],
+    ["_rels/.rels", `<Relationships xmlns="${namespaces}/package/2006/relationships">
+      <Relationship Id="rId1" Type="${namespaces}/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`],
+    ["word/document.xml", `<w:document xmlns:w="${namespaces}/wordprocessingml/2006/main"><w:body>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Документ Word</w:t></w:r></w:p>
+      <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Жирный текст</w:t></w:r></w:p>
+    </w:body></w:document>`],
+  ];
+  const payloads = [], entries = [];
+  let offset = 0;
+  for (const [name, text] of parts) {
+    const filename = Buffer.from(name), body = Buffer.from(text);
+    const compressed = deflateRawSync(body);
+    const local = Buffer.alloc(30), central = Buffer.alloc(46);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc32(body), 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(body.length, 22);
+    local.writeUInt16LE(filename.length, 26);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    local.copy(central, 6, 4, 30);
+    central.writeUInt32LE(offset, 42);
+    payloads.push(local, filename, compressed);
+    entries.push(central, filename);
+    offset += local.length + filename.length + compressed.length;
+  }
+  const directory = Buffer.concat(entries), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(parts.length, 8);
+  end.writeUInt16LE(parts.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...payloads, directory, end]);
+}
+
+function pdfFixture() {
+  const text = "BT /F1 20 Tf 50 125 Td (PDF document in Hub) Tj ET\n";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 180] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    `<< /Length ${text.length} >>\nstream\n${text}endstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [];
+  for (const [i, object] of objects.entries()) {
+    offsets.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = pdf.length;
+  pdf += `xref\n0 6\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}`;
+  return Buffer.from(pdf + `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+}
 
 test("local file APIs retain authentication and file errors without configured roots", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-local-file-api-"));
@@ -24,7 +100,7 @@ test("local file APIs retain authentication and file errors without configured r
   await writeFile(target, bytes);
   const effects = [];
   const secret = "f".repeat(43);
-  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), localAccessSecret: secret,
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret,
     deviceStore: { resolveSession: async () => ({ id: "fixture", deviceId: "fixture-device" }) },
     copyWorkspaceFile: async file => effects.push(["copy", file]),
     revealWorkspaceFile: async file => effects.push(["reveal", file]) });
@@ -102,10 +178,23 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     if (pathname === "/ANIMATION.GIF") {
       remoteRequests.push([pathname, request.headers["sec-fetch-dest"] ?? null, request.headers.referer ?? null]);
       response.writeHead(200, { "Content-Type": "image/gif" }).end(gif);
-    } else response.writeHead(200, { "Content-Type": "text/html" }).end("<html><title>Ordinary page</title></html>");
+    } else {
+      if (pathname === "/unexpected-document-request") remoteRequests.push([pathname]);
+      response.writeHead(200, { "Content-Type": "text/html" }).end("<html><title>Ordinary page</title></html>");
+    }
   });
   await new Promise(resolve => remote.listen(0, "127.0.0.1", resolve));
   const remoteOrigin = `http://127.0.0.1:${remote.address().port}`;
+  const markdown = "# Markdown title\n\n- A list item\n\n| Key | Value |\n| --- | --- |\n| Alpha | Beta |\n\n[Guide](https://example.org/)\n\n```js\nconst value = 42;\n```";
+  const html = `<!doctype html><html><head><title>Hidden title</title></head><body>
+    <h1>HTML title</h1><p onclick="window.documentPreviewExecuted = true">Readable HTML</p>
+    <img src="${remoteOrigin}/unexpected-document-request">
+    <script>window.documentPreviewExecuted = true</script><iframe src="${remoteOrigin}/unexpected-document-request"></iframe>
+    </body></html>`;
+  const documents = [["markup.md", markdown], ["page.html", html], ["paper.pdf", pdfFixture()]];
+  await Promise.all(documents.map(([name, body]) => writeFile(path.join(workspace, name), body)));
+  const docxId = createAttachmentStorageName("report.docx", "document-preview-fixture");
+  await writeFile(path.join(root, docxId), docxFixture());
   const revealed = [], copied = [], calls = [], errors = [];
   const initial = snapshot();
   initial.tasks[0].projectRoot = workspace;
@@ -116,6 +205,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         ...targets.map((file, index) => `[file-${index}](<${file.replaceAll("\\", "/")}>)`),
         "[relative-vector](Vector.SVG)",
         "[ordinary-tiff-file](photo.TIFF)",
+        ...documents.map(([name]) => `[${name}](${name})`),
         `[uri-gif](${pathToFileURL(gifFile).href}?download=1#image)`,
         `[remote-photo](${remoteOrigin}/ANIMATION.GIF?download=1#image)`,
         `[remote-html](${remoteOrigin}/looks-like.png)`,
@@ -128,10 +218,14 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   history.items[0].messages = [{
     role: "agent", phase: "final_answer", itemId: "file-links-answer",
     text: `${history.items[0].answer}\n\n[canonical-mime](${linkedUrl})\n\n[mismatched-mime](${linkedUrl}?other=1)`,
-    attachments: [{ id: linkedId, name: "linked.gif", url: linkedUrl, type: "image/gif", isImage: true }],
+    attachments: [
+      { id: linkedId, name: "linked.gif", url: linkedUrl, type: "image/gif", isImage: true },
+      { id: docxId, name: "report.docx",
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+    ],
   }];
   const secret = "b".repeat(43);
-  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), localAccessSecret: secret,
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret,
     attachmentDirectory: root,
     // A deliberately narrower legacy input cannot restrict local file links.
     workspaceFileRoots: [workspace],
@@ -196,31 +290,83 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.equal(new URL(popup.url()).pathname, "/ordinary");
     assert.equal(await viewer.isVisible(), false);
     await popup.close();
-    await page.getByRole("link", { name: "ordinary-tiff-file", exact: true }).click();
-    await page.locator('[data-resource-action="save"]').waitFor();
+    assert.equal(await page.evaluate(() => typeof window.AgentHubDocumentPreview?.kind), "function");
+    const unsupported = page.getByRole("link", { name: "ordinary-tiff-file", exact: true });
+    await unsupported.scrollIntoViewIfNeeded();
+    await unsupported.click();
+    await page.locator('[data-resource-action="save"]').waitFor({ timeout: 5000 }).catch(error => {
+      throw new Error(errors.join("\n") || error.message, { cause: error });
+    });
     assert.equal(await viewer.isVisible(), false);
     await page.keyboard.press("Escape");
     await page.locator('[data-resource-action="save"]').waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => document.documentElement.dataset.svgScript), undefined);
+    const preview = viewer.locator("[data-attachment-viewer-document]");
+    const documentLink = name => page.getByRole("link", { name, exact: true });
+    const closeDocument = async () => {
+      await viewer.locator("[data-attachment-viewer-close]").click();
+      await viewer.waitFor({ state: "hidden" });
+    };
+    await documentLink("markup.md").click();
+    await preview.getByRole("heading", { name: "Markdown title" }).waitFor();
+    assert.equal(await preview.getByRole("listitem").textContent(), "A list item");
+    assert.equal(await preview.getByRole("cell", { name: "Beta" }).isVisible(), true);
+    assert.equal(await preview.getByRole("link", { name: "Guide" }).getAttribute("href"), "https://example.org/");
+    assert.equal(await preview.locator("pre code").textContent(), "const value = 42;");
+    await closeDocument();
+    await documentLink("page.html").click();
+    await preview.getByRole("heading", { name: "HTML title" }).waitFor();
+    await preview.getByText("Readable HTML").click();
+    assert.equal(await page.evaluate(() => window.documentPreviewExecuted), undefined);
+    assert.equal(await preview.locator("script,img,iframe,[onclick]").count(), 0);
+    await closeDocument();
+    const storedDocumentResponse = page.waitForResponse(response => response.url().endsWith(`/api/message-attachment/${docxId}`));
+    await page.getByRole("button", { name: "Открыть report.docx" }).click();
+    await preview.getByRole("heading", { name: "Документ Word" }).waitFor();
+    const storedDocument = await storedDocumentResponse;
+    assert.ok(storedDocument.request().headers()["x-agent-hub-trace-id"]);
+    assert.equal(calls.includes("open-attachment"), false);
+    assert.equal(await preview.locator("strong").textContent(), "Жирный текст");
+    await closeDocument();
+    await documentLink("paper.pdf").click();
+    await preview.locator("iframe").waitFor();
+    await viewer.locator("[data-attachment-viewer-loading]").waitFor({ state: "hidden" });
+    assert.match(await preview.locator("iframe").getAttribute("src"), /^blob:/u);
+    assert.equal(await preview.locator("iframe").evaluate(node => node.getBoundingClientRect().height > 0), true);
+    await closeDocument();
+    assert.deepEqual(remoteRequests, [["/ANIMATION.GIF", "image", null]]);
+    await page.getByRole("link", { name: "file-0", exact: true }).click();
+    await viewer.getByText("inside Workspace", { exact: true }).waitFor();
+    assert.equal(await viewer.getByRole("button", { name: "Открыть файл", exact: true }).isVisible(), true);
+    const previewDownload = page.waitForEvent("download");
+    await viewer.getByRole("button", { name: "Скачать", exact: true }).click();
+    assert.deepEqual(await readFile(await (await previewDownload).path()), bodies[0]);
+    await page.keyboard.press("Escape");
+    await viewer.waitFor({ state: "hidden" });
+    assert.equal(await page.getByRole("link", { name: "file-0", exact: true }).evaluate(node => document.activeElement === node), true);
     for (let index = 0; index < targets.length; index += 1) {
       const link = page.getByRole("link", { name: `file-${index}`, exact: true });
-      await link.click(index === 1 ? { button: "right" } : {});
+      await link.click({ button: "right" });
       const downloading = page.waitForEvent("download");
       await page.locator('[data-resource-action="save"]').click();
       const download = await downloading;
       assert.equal(download.suggestedFilename(), path.basename(targets[index]));
       assert.deepEqual(await readFile(await download.path()), bodies[index]);
-      await link.click(index === 1 ? { button: "right" } : {});
+      await link.click({ button: "right" });
       const revealing = page.waitForResponse(response => response.url().endsWith("/api/workspace-file/reveal"));
       await page.locator('[data-resource-action="reveal"]').click();
       assert.equal((await revealing).status(), 200);
       // Await the actual HTTP response rather than a cosmetic UI timer.
-      await link.click(index === 1 ? { button: "right" } : {});
+      await link.click({ button: "right" });
       const copying = page.waitForResponse(response => response.url().endsWith("/api/workspace-file/copy"));
       await page.locator('[data-resource-action="copy-object"]').click();
       assert.equal((await copying).status(), 200);
     }
     await page.setViewportSize({ width: 390, height: 844 });
+    await documentLink("markup.md").click();
+    await preview.getByRole("heading", { name: "Markdown title" }).waitFor();
+    assert.equal(await viewer.getByRole("button", { name: "Скачать", exact: true }).isVisible(), true);
+    await closeDocument();
     await openImage("file-1", 1);
     await page.getByRole("button", { name: "Действия с файлом file-1" }).click();
     assert.equal(await page.locator('[data-resource-action="save"]').isVisible(), true);
@@ -233,6 +379,90 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     await browser?.close();
     await server.close();
     await new Promise(resolve => remote.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("VS Code previews an ID-only DOCX with web components disabled", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-vscode-preview-"));
+  const nativeBridge = new AgentHubBridge({ runtimeRoot: root });
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const id = "exact-report.docx";
+    await mkdir(nativeBridge.attachmentDirectory());
+    await writeFile(path.join(nativeBridge.attachmentDirectory(), id), docxFixture());
+    const reads = [];
+    await page.exposeFunction("__readVscodePreview", async (message) => {
+      reads.push(new URL(message.path, "https://fixture.test").searchParams.get("id"));
+      return webviewHttpMessages(message.id, await nativeBridge.http(message), 128);
+    });
+    const diagnostics = await openFixture(page, {
+      fixtureHistory: {
+        provider: "codex", threadId: "thread-a", streamId: "stream-a",
+        items: [{ id: "document-turn", completed: true, status: "completed", terminalRevision: 1,
+          messages: [{ role: "agent", phase: "final_answer", itemId: "document-answer", text: "Report",
+            attachments: [{ id, name: "report.docx" }] }] }],
+        start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "document",
+      },
+    });
+    await page.evaluate(() => {
+      const bridge = window.__agentHubVscode;
+      const prior = bridge.postMessage.bind(bridge);
+      const receive = (data) => window.dispatchEvent(new MessageEvent("message", { data }));
+      window.documentBridgeCalls = [];
+      bridge.postMessage = (message) => {
+        if (message.type === "agenthub:session") {
+          const result = window.documentDirectSession;
+          receive({ type: "agenthub:session-result", id: message.id, ok: Boolean(result), result });
+        } else if (message.type === "agenthub:http" && message.path.startsWith("/api/attachment-preview?")) {
+          void window.__readVscodePreview(message).then(parts => parts.forEach(receive));
+        } else if (message.action === "resolve-attachment" || message.action === "open-attachment") {
+          window.documentBridgeCalls.push([message.action, message.params.id]);
+          receive({ type: "agenthub:control-result", id: message.id, ok: true,
+            result: message.action === "resolve-attachment"
+              ? { id: message.params.id, url: "https://file+.vscode-resource.vscode-cdn.net/fixture/attachments/exact-report.docx" }
+              : { completed: true } });
+        } else prior(message);
+      };
+      window.acquireVsCodeApi = () => bridge;
+      const csp = document.createElement("meta");
+      csp.httpEquiv = "Content-Security-Policy";
+      csp.content = "connect-src 'self' http://127.0.0.1:* http://localhost:*";
+      document.head.append(csp);
+    });
+    await page.addScriptTag({ path: fileURLToPath(new URL("../../VSCodeExtension/vscode-bootstrap.js", import.meta.url)) });
+    assert.equal(await page.evaluate(() => window.__agentHubDirectTransport.available()), false);
+    const attachment = page.getByRole("button", { name: "Открыть report.docx" });
+    await attachment.waitFor();
+    assert.deepEqual(reads, []);
+    await attachment.click();
+    const viewer = page.locator("[data-attachment-viewer]");
+    await viewer.getByRole("heading", { name: "Документ Word" }).waitFor().catch(async error => {
+      throw new Error(await viewer.textContent(), { cause: error });
+    });
+    assert.equal(await viewer.locator("strong").textContent(), "Жирный текст");
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), []);
+    assert.deepEqual(reads, [id]);
+    await viewer.getByRole("button", { name: "Открыть файл", exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["open-attachment", id]]);
+    await viewer.locator("[data-attachment-viewer-close]").click();
+    assert.equal(await page.evaluate(() => {
+      window.documentDirectSession = {
+        baseUrl: "http://127.0.0.1:8787", token: "fixture", expiresAt: Date.now() + 60_000,
+      };
+      return window.__agentHubDirectTransport.available();
+    }), true);
+    await attachment.click();
+    await viewer.getByRole("heading", { name: "Документ Word" }).waitFor();
+    assert.deepEqual(reads, [id, id]);
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["open-attachment", id]]);
+    assert.deepEqual(diagnostics, []);
+  } finally {
+    await browser?.close();
+    nativeBridge.close();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -250,7 +480,7 @@ test("a trusted browser opens historical workspace images from the Hub domain wi
     items: [{ id: "image-link-turn", completed: true, status: "completed", terminalRevision: 1,
       answer: `[Past PNG](<${imagePath.replaceAll("\\", "/")}>)\n\n[Past SVG](<${vectorPath.replaceAll("\\", "/")}>)` }],
     start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "domain-image-link" };
-  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), deviceStore, localAccessSecret: "m".repeat(43),
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), deviceStore, localAccessSecret: "m".repeat(43),
     controlHandler: async ({ action }) => {
       if (action === "task-history") return history;
       if (action === "open-task") return { history, snapshot: initial };
@@ -379,7 +609,7 @@ test("Android file-link save uses the HttpOnly device session and delivers the e
     items: [{ id: "file-link-turn", completed: true, status: "completed", terminalRevision: 1,
       answer: `[PNG](<${target.replaceAll("\\", "/")}>)` }],
     start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "android-file-link" };
-  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), deviceStore, localAccessSecret: "m".repeat(43),
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), deviceStore, localAccessSecret: "m".repeat(43),
     controlHandler: async ({ action }) => {
       if (action === "task-history") return history;
       if (action === "open-task") return { history, snapshot: initial };

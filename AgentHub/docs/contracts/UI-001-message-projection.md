@@ -117,11 +117,12 @@ receipts retain the item, even if its first readback fails. An unknown cancel
 result does not create that suppression. Existing snapshot generation fencing
 still rejects late responses.
 
-Desktop snapshots carry Task titles and revisioned deferred presentation, with
-full raw text and descriptions available through the existing addressed Task
-read. Full Task APIs retain their complete presentation. Until a matching full
-read succeeds, the Task editor cannot save an absent description. This projection
-does not truncate the canonical text or change the Desktop response size bound.
+Desktop snapshots carry the Task title, workflow status and at most 320
+characters of the description for the first visible frame. The addressed Task
+read provides revisioned details and the full description. Until that read
+matches, the Task editor cannot save the preview as a description. Updating the
+displayed workflow status refreshes the closed selector without emitting a user
+change event. Full Task APIs retain their complete presentation.
 See ADR-HUB-422-addressed-queue-receipts.
 
 A queued command is waiting even when its conflict kind is `message-intake`.
@@ -457,6 +458,19 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   chat history opens in the same viewer using the browser's same-origin
   HttpOnly trusted-device session. The viewer needs neither a JavaScript
   credential nor a transfer ticket. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
+- An ordinary click on a Hub turn or message link in Markdown uses the same
+  addressed navigation owner as the Journal and Workspace search. The URL
+  retains the provider, Task Thread, turn Thread and turn ID, plus the role
+  and item ID for an exact message. Navigation opens in the current tab.
+  External links keep their browser behavior. The exact item, including one
+  in an earlier Thread, must match the addressed response before focus.
+- Supported document attachments and indicated local document links open in
+  the existing attachment viewer. The current viewer generation and deadline
+  own fetch, decode and display. Markdown uses the chat renderer. HTML and
+  DOCX enter the page as inert content, PDF uses the browser's PDF viewer
+  with a transient URL, and plain text is rendered as text. Closing restores
+  the chat and its focus. The original-file and download actions still use
+  their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
 - Current Codex limits expose every available provider window separately. A
   healthy short window cannot hide an exhausted longer window for the same model.
 - Agent response-annotation locators cross either provider boundary as unique
