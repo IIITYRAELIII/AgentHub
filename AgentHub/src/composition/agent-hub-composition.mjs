@@ -460,6 +460,7 @@ async function composeAfterInfrastructure() {
       commandTraceService,
       trustedDeviceStore,
       rateLimitHistoryStore,
+      githubAccount,
       workLogUsageStore, taskBoard, hubMcpServer, mcpAdmissionCoordinator,
       runtimeStateStore,
       turnEndNotifications,
