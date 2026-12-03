@@ -26,10 +26,12 @@
       <div id="runtime-feedback">
         <div id="command-feedback" class="feedback" hidden>
           <p id="operation" role="status" hidden></p>
-          <p id="error" class="error" role="alert" hidden></p>
+          <p id="operation-error" class="error" role="alert" hidden></p>
           <button id="reconcile" hidden>Проверить результат</button>
         </div>
       </div>
+      <p id="runtime-error" class="error" role="alert" hidden></p>
+      <p id="runtime-command-error" class="error" role="alert" hidden></p>
     </section>
     <section aria-labelledby="branch-heading">
       <h2 id="branch-heading">Запуск ветки</h2>
@@ -44,6 +46,7 @@
         <button id="branches">Обновить список веток</button>
       </div>
       <div id="branch-feedback"></div>
+      <p id="branch-command-error" class="error" role="alert" hidden></p>
     </section>
   </main>
 </body>

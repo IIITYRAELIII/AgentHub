@@ -5,6 +5,11 @@ and branch launch groups. Each group presents its operation progress, errors
 and the status check for an unsettled original. The groups stack at narrow
 widths.
 
+Progress and reconciliation follow the operation's original action. Command
+failures reported after HTTP acceptance carry their own request ID and action,
+including the original action for a verified reconciliation. A rejected
+command can report an error while another operation remains visible.
+
 This supersedes the browser lock inventory in ADR-HUB-599. The existing
 authenticated lock API, exact owner checks and receipt readback remain
 available to local maintenance clients. The browser page no longer loads
