@@ -642,7 +642,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
         def snapshot():
             calls.append(True)
             return [r for r in rows if r['ProcessId'] in kernel.live]
-        with patch.object(installer,'native_api',return_value=(c,w,kernel)),patch.object(installer,'process_identity',side_effect=identity),patch.object(installer,'process_birth',side_effect=lambda pid:identity(pid)['created']),patch.object(installer,'process_parent',side_effect=lambda pid:next(r['ParentProcessId'] for r in rows if r['ProcessId']==pid)),patch.object(installer,'process_snapshot',side_effect=snapshot):
+        with patch.object(installer.os, "getpid", return_value=100), patch.object(installer,'native_api',return_value=(c,w,kernel)),patch.object(installer,'process_identity',side_effect=identity),patch.object(installer,'process_birth',side_effect=lambda pid:identity(pid)['created']),patch.object(installer,'process_parent',side_effect=lambda pid:next(r['ParentProcessId'] for r in rows if r['ProcessId']==pid)),patch.object(installer,'process_snapshot',side_effect=snapshot):
             result=installer.stop_selected(root,trace=timings.append)
         self.assertEqual(len(result),138); self.assertEqual(len(calls),3)
         self.assertEqual(kernel.killed[-1],101)
@@ -653,11 +653,88 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
             calls.append(True)
             if len(calls)==2: clock[0]=46.0
             return rows
-        with patch.object(installer,'native_api',return_value=(c,w,kernel)),patch.object(installer,'process_identity',side_effect=identity),patch.object(installer,'process_birth',side_effect=lambda pid:identity(pid)['created']),patch.object(installer,'process_parent',return_value=101),patch.object(installer,'process_snapshot',side_effect=slow_snapshot),patch.object(installer.time,'monotonic',side_effect=lambda:clock[0]):
+        with patch.object(installer.os, "getpid", return_value=100), patch.object(installer,'native_api',return_value=(c,w,kernel)),patch.object(installer,'process_identity',side_effect=identity),patch.object(installer,'process_birth',side_effect=lambda pid:identity(pid)['created']),patch.object(installer,'process_parent',return_value=101),patch.object(installer,'process_snapshot',side_effect=slow_snapshot),patch.object(installer.time,'monotonic',side_effect=lambda:clock[0]):
             with self.assertRaisesRegex(RuntimeError,'did not converge'):
                 installer.stop_selected(root,trace=timings.append)
         self.assertEqual(kernel.killed,[])
         self.assertEqual(timings[-1]['outcome'],'failed')
+
+    def test_retirement_keeps_only_the_proved_independent_panel(self):
+        root = Path(tempfile.gettempdir()).resolve()/"panel-retirement"
+        host_image = root/"AgentHub.RuntimeHost.exe"
+        node_image = root/"node.exe"
+        panel_entry = root/"releases"/"older-panel"/"src/composition/local-window-web/panel-server.mjs"
+
+        def row(pid, parent, image, *arguments):
+            return dict(ProcessId=pid, ParentProcessId=parent, ExecutablePath=str(image),
+                        Created=str(pid*100), CommandLine=subprocess.list2cmdline([str(image), *map(str, arguments)]))
+
+        for scenario in ("panel", "legacy-panel-switch", "second-hub", "extra-argument", "foreign-entry",
+                         "missing-child", "lost-evidence", "unreadable-owner", "changed-birth", "wrong-parent",
+                         "in-job", "reused-selected-pid"):
+            with self.subTest(scenario=scenario):
+                hub = row(101, 0, host_image)
+                hub_node = row(102, 101, node_image, root/"agent-hub-main.mjs")
+                args = ["--local-window"] if scenario == "legacy-panel-switch" else ["--local-window-web"]
+                if scenario == "extra-argument":
+                    args.append("--extra")
+                panel = row(103, 101, host_image, *args)
+                entry = root.parent/"foreign"/panel_entry.relative_to(root) if scenario == "foreign-entry" else panel_entry
+                child = row(104, 103, node_image, entry)
+                descendant = row(105, 104, Path(sys.executable), "panel-child")
+                rows = {r["ProcessId"]: r for r in (hub, hub_node, panel, child, descendant)}
+                if scenario == "second-hub":
+                    rows[106] = row(106, 0, host_image)
+                if scenario == "unreadable-owner":
+                    panel["CommandLine"] = None
+                if scenario == "missing-child":
+                    del rows[104]
+                expected = dict(pid=101, created=hub["Created"])
+                if scenario == "reused-selected-pid":
+                    expected = dict(pid=103, created="50")
+                live = set(rows)
+                killed, traces = [], []
+                snapshot_count = 0
+
+                def snapshot():
+                    nonlocal snapshot_count
+                    snapshot_count += 1
+                    return [rows[pid] for pid in live if not (
+                        scenario == "lost-evidence" and snapshot_count > 1 and pid == 104)]
+
+                def identity(pid):
+                    observed = rows[pid]
+                    created = "13" if scenario == "changed-birth" and pid == 104 else observed["Created"]
+                    return dict(created=created, image=observed["ExecutablePath"])
+
+                def terminate(handle, _code):
+                    killed.append(handle)
+                    live.remove(handle)
+                    return True
+
+                ctypes, wintypes, _ = installer.native_api()
+                kernel = Mock()
+                kernel.OpenProcess.side_effect = lambda _access, _inherit, pid: pid
+                kernel.WaitForSingleObject.side_effect = lambda handle, _timeout: 258 if handle in live else 0
+                kernel.TerminateProcess.side_effect = terminate
+                with patch.object(installer, "native_api", return_value=(ctypes, wintypes, kernel)), \
+                        patch.object(installer.os, "getpid", return_value=100), \
+                        patch.object(installer, "process_snapshot", side_effect=snapshot), \
+                        patch.object(installer, "process_identity", side_effect=identity), \
+                        patch.object(installer, "process_birth", side_effect=lambda pid: identity(pid)["created"]), \
+                        patch.object(installer, "process_parent", side_effect=lambda pid: (
+                            101 if scenario == "wrong-parent" and pid == 104 else rows[pid]["ParentProcessId"])), \
+                        patch.object(installer, "outside_jobs", side_effect=lambda pid: scenario != "in-job" or pid != 103):
+                    if scenario in ("panel", "legacy-panel-switch"):
+                        retired = installer.stop_selected(root, expected_host=expected, trace=traces.append)
+                        self.assertEqual([item["pid"] for item in retired], [102, 101])
+                        self.assertEqual(live, {103, 104, 105})
+                        self.assertEqual(installer.stop_selected(root, inspect_only=True), [])
+                    else:
+                        with self.assertRaises(installer.RetirementScopeChanged):
+                            installer.stop_selected(root, expected_host=expected, trace=traces.append)
+                        self.assertEqual(killed, [])
+                        self.assertFalse(traces[-1]["nativeStopAttempted"])
 
     def test_partial_stop_resume_rejects_different_original_before_io(self):
         root=Path(tempfile.gettempdir())/'selected'

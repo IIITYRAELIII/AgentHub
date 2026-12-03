@@ -1151,6 +1151,7 @@ def command_arguments(text):
 
 
 HUB_NODE_ENTRIES = {"agent-hub-main.mjs", "agent-hub-server.mjs", "server.mjs", "bot.mjs"}
+PANEL_NODE_ENTRY = Path("src/composition/local-window-web/panel-server.mjs")
 
 
 def node_entrypoint(row):
@@ -1192,6 +1193,44 @@ def descendant_birth_matches(parent, child):
         return 0 < int(parent["Created"]) <= int(child["Created"])
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def independent_panel(root, host, rows):
+    # RuntimeHost enters this mode before Hub startup, breaks away from any
+    # inherited Job, and waits for one Node child in the installed panel release.
+    host_pid = int(host["ProcessId"])
+    children = [row for row in rows.values()
+                if int(row["ParentProcessId"]) == host_pid and descendant_birth_matches(host, row)]
+    if len(children) != 1:
+        return False
+    child = children[0]
+    entry = node_entrypoint(child)
+    if not entry or not entry.is_absolute():
+        return False
+    try:
+        relative = entry.resolve().relative_to(root/"releases")
+    except ValueError:
+        return False
+    if len(relative.parts) != len(PANEL_NODE_ENTRY.parts) + 1 or Path(*relative.parts[1:]) != PANEL_NODE_ENTRY:
+        return False
+
+    _, _, kernel = native_api()
+    handles = []
+    try:
+        for row in (host, child):
+            handle = kernel.OpenProcess(0x1000 | 0x100000, False, int(row["ProcessId"]))
+            if not handle:
+                return False
+            handles.append(handle)
+            identity = process_identity(handle)
+            if (int(identity["created"])//10 != int(row["Created"])//10
+                    or Path(identity["image"]) != Path(row["ExecutablePath"]).resolve()
+                    or not outside_jobs(handle)):
+                return False
+        return process_parent(handles[1]) == host_pid and not any(map(process_exited, handles))
+    finally:
+        for handle in handles:
+            kernel.CloseHandle(handle)
 
 
 def selected_process(row, root):
@@ -1299,13 +1338,34 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
         budget(); before = time.monotonic()
         try:
             rows = {int(row["ProcessId"]): row for row in process_snapshot()}
-            if expected_host is not None:
-                for pid, row in rows.items():
-                    image = row.get("ExecutablePath")
-                    if image and Path(image).resolve() == root/"AgentHub.RuntimeHost.exe" and (
-                            pid != expected_host["pid"] or int(row["Created"])//10 != int(expected_host["created"])//10):
+            hosts = set()
+            panels = set()
+            for pid, row in rows.items():
+                image = row.get("ExecutablePath")
+                if not image or Path(image).resolve() != root/"AgentHub.RuntimeHost.exe":
+                    continue
+                try:
+                    same_pid = expected_host is not None and pid == expected_host["pid"]
+                    if same_pid and int(row["Created"])//10 != int(expected_host["created"])//10:
                         raise RetirementScopeChanged("Selected native Host changed before retirement")
-            return rows
+                    args = command_arguments(row["CommandLine"]) if row.get("CommandLine") else []
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    raise RetirementScopeChanged("Native Host identity is unavailable") from error
+                if args[1:] in (["--local-window-web"], ["--local-window"]):
+                    try:
+                        confirmed_panel = not same_pid and independent_panel(root, row, rows)
+                    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+                        raise RetirementScopeChanged("Independent native panel ownership is unproved") from error
+                    if not confirmed_panel:
+                        raise RetirementScopeChanged("Independent native panel ownership is unproved")
+                    panels.add(pid)
+                    continue
+                if expected_host is not None and not same_pid:
+                    raise RetirementScopeChanged("Selected native Host changed before retirement")
+                hosts.add(pid)
+            if len(hosts) > 1:
+                raise RetirementScopeChanged("Multiple native Hosts match the selected installation")
+            return rows, panels
         finally:
             metrics["snapshotCalls"] += 1
             metrics["snapshotMs"] += (time.monotonic()-before)*1000
@@ -1325,11 +1385,11 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
         # Root discovery is version independent; descendants are captured before
         # parents are stopped. A foreign Hub root cuts off that branch.
         while True:
-            bypid = snapshot()
+            bypid, panels = snapshot()
             for pid, (handle, _) in list(retained.items()):
                 if process_exited(handle) or pid not in authorized:
                     k.CloseHandle(handle); del retained[pid]
-            wanted = {pid for pid, row in bypid.items() if selected_process(row, root)}
+            wanted = {pid for pid, row in bypid.items() if pid not in panels and selected_process(row, root)}
             edges = {}
             for pid, item in retained.items():
                 if not process_exited(item[0]): wanted.add(pid)
@@ -1337,7 +1397,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             while changed:
                 changed = False
                 for pid, row in bypid.items():
-                    if pid in wanted or int(row["ParentProcessId"]) not in wanted: continue
+                    if pid in wanted or pid in panels or int(row["ParentProcessId"]) not in wanted: continue
                     parent_pid = int(row["ParentProcessId"])
                     parent_row = bypid.get(parent_pid)
                     if not parent_row or not descendant_birth_matches(parent_row, row): continue
@@ -1406,7 +1466,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             metrics["captured"] = max(metrics["captured"],len(retained))
             # One fresh discovery for the complete batch, while every original
             # native handle is retained. Never query all WMI processes per PID.
-            fresh = snapshot() if retained else {}
+            fresh, _ = snapshot() if retained else ({}, set())
             for pid, (handle, _) in retained.items():
                 budget()
                 if process_exited(handle): continue
