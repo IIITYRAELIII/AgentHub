@@ -83,16 +83,18 @@ request matches the existing Git and GitHub CLI scope set
 account rights, and organization policies. No separate private email scope is
 requested; the authenticated account's numeric noreply address is the fallback.
 The shared Git/gh/API credential owner enforces expiry and renews an expired
-access token on demand when the connection has a valid refresh grant. Authenticated
-sign-in can return both tokens to a compatible Hub. Both tokens are protected by
-DPAPI and rotated atomically under the same Git profile identity. The refresh
-operation uses the Worker's existing durable owner. It retains a short-lived
-encrypted result so a lost response can be read back using the same attempt.
-An uncertain GitHub exchange cannot trigger another exchange of the same grant.
-The account stays selected on temporary failures. A legacy connection without
-a refresh grant, an expired or rejected grant, or an unrecoverable exchange
-requires explicit sign-in. Application registration and real grants belong to
-the deployment owner.
+access token in the background or on demand when the connection has a valid
+refresh grant. Authenticated sign-in can return both tokens to a compatible
+Hub. Both tokens are protected by DPAPI and rotated atomically under the same
+Git profile identity. Temporary failures keep the account selected and save the
+five-minute retry deadline with the original attempt across restart.
+The Worker holds the encrypted result long enough for the next recovery cycle.
+For an uncertain admission, a readback proves the same attempt and cannot
+admit another exchange of the grant. A disconnected or replaced profile stops
+the old recovery. A legacy connection without a refresh grant, an expired or
+rejected grant, or a confirmed unavailable completed result requires explicit
+sign-in. Application registration and real grants belong to the deployment
+owner. See ADR-HUB-640.
 Cancellation/replacement invalidate pending authorization immediately, but replies
 join the existing credential writer through publication/readback and cleanup.
 Pre-publication cancellation preserves the original selection; a publication that

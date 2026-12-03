@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { Miniflare } from "miniflare";
+import { GitHubAccountService } from "../../../../src/application/github-account-service.mjs";
+import { GitHubAccountVault } from "../../../../src/infrastructure/filesystem/github-account-vault.mjs";
 import worker, { GitHubOAuthAttempt } from "../../../../cloudflare-github-oauth/worker.mjs";
 import { GitHubBrowserAuthorization } from "../../../../src/infrastructure/network/github-browser-authorization.mjs";
-import { GITHUB_OAUTH_ORIGIN } from "../../../../src/infrastructure/network/github-oauth-protocol.mjs";
+import { GITHUB_OAUTH_ORIGIN, githubOAuthRefreshKey } from "../../../../src/infrastructure/network/github-oauth-protocol.mjs";
 
 test("native Worker joins GitHub callback to its exact local Hub and exchanges the code once", { timeout: 30_000 }, async t => {
   const secret = "synthetic-client-secret";
@@ -82,6 +88,7 @@ test("native Worker gives a rotated pair back once admitted, including a lost Hu
   const nextToken = "gho_REFRESH_FIXTURE_ROTATED_123456789";
   const brokenToken = "ghr_REFRESH_FIXTURE_UNKNOWN_123456789";
   const revokedToken = "ghr_REFRESH_FIXTURE_REVOKED_123456789";
+  const lostToken = "ghr_REFRESH_FIXTURE_LOST_123456789";
   const exchangeStarted = Promise.withResolvers(), releaseExchange = Promise.withResolvers();
   const exchanges = [];
   const pair = { token_type: "bearer", access_token: nextToken, expires_in: 28_800,
@@ -100,6 +107,7 @@ test("native Worker gives a rotated pair back once admitted, including a lost Hu
       if (values.has("code")) return Response.json(pair);
       switch (values.get("refresh_token")) {
         case refreshToken: exchangeStarted.resolve(); await releaseExchange.promise; return Response.json(pair);
+        case lostToken: return Response.json(pair);
         case revokedToken: return Response.json({ error: "bad_refresh_token" });
         case brokenToken: return Response.json({ error: "indeterminate" }, { status: 502 });
         default: throw new Error("Unexpected synthetic refresh");
@@ -138,7 +146,7 @@ test("native Worker gives a rotated pair back once admitted, including a lost Hu
   assert.ok([nextToken, nextRefreshToken, proof.verifier].every(secret => !raw.includes(secret)));
   // Discard the first response. A fresh caller reads back the same durable result.
   assert.equal(await (await post("/github/refresh", proof)).text(), raw);
-  const current = await authorization.refresh(proof);
+  const current = await authorization.refresh(proof, { readbackOnly: true });
   assert.equal(current.token, nextToken);
   assert.equal(current.refreshToken, nextRefreshToken);
   assert.equal(exchanges.filter(form => form.get("refresh_token") === refreshToken).length, 1);
@@ -151,10 +159,52 @@ test("native Worker gives a rotated pair back once admitted, including a lost Hu
     for (let i = 0; i < 2; i++) assert.deepEqual(await authorization.refresh(same), { status });
     assert.equal(exchanges.filter(form => form.get("refresh_token") === refreshToken).length, 1);
   }
+
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-worker-refresh-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = () => clock;
+  let loseReply = true, timer;
+  const broker = new GitHubBrowserAuthorization({ now, fetchImpl: async (url, options) => {
+    const response = await runtime.dispatchFetch(url, options);
+    if (!loseReply) return response;
+    loseReply = false;
+    assert.equal((await response.json()).status, "refreshed");
+    throw new Error("Synthetic lost Worker reply");
+  } });
+  const vault = () => new GitHubAccountVault({ directory, now, authorization: broker,
+    crypt: async bytes => Buffer.from(bytes).reverse(), protect: async () => {} });
+  const original = vault();
+  await original.initialize();
+  const id = randomUUID();
+  const account = { id: 5, login: "fixture", name: "Fixture", email: "fixture@example.test" };
+  await original.save({ id, account, token: "gho_REFRESH_FIXTURE_PREVIOUS_123456789",
+    expiresAt: clock - 1, refreshToken: lostToken, refreshExpiresAt: clock + 1_800_000 });
+  await original.publish({ id, account });
+  const reopen = async () => new GitHubAccountService({ vault: vault(), now,
+    setTimer(callback, delay) { return timer = { callback, due: now() + delay }; },
+    clearTimer(handle) { if (handle === timer) timer = null; },
+  }).initialize();
+  const firstHub = await reopen();
+  await timer.callback();
+  const pending = (await original.read()).refreshAttempt;
+  assert.equal(pending.retryAt, clock + 300_000);
+  await firstHub.dispose();
+  const secondHub = await reopen();
+  try {
+    await timer.callback();
+    assert.equal(timer.due, pending.retryAt);
+    clock = timer.due;
+    await timer.callback();
+    assert.equal(await original.token(await original.read()), nextToken);
+    assert.equal((await original.read()).refreshAttempt, undefined);
+    assert.equal(exchanges.filter(form => form.get("refresh_token") === lostToken).length, 1);
+  } finally { await secondHub.dispose(); }
 });
 
-test("legacy whole-object alarm cleanup clears the sealed result without reopening provider admission", async t => {
-  const deadline = Date.now() + 86_400_000, objects = new Map();
+test("the sealed pair survives a five-minute readback and legacy alarm cleanup preserves admission", async t => {
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const startedAt = clock, deadline = clock + 86_400_000, objects = new Map();
   let exchanges = 0;
   t.mock.method(globalThis, "fetch", async () => {
     exchanges++;
@@ -176,17 +226,45 @@ test("legacy whole-object alarm cleanup clears the sealed result without reopeni
     },
   } };
   const proof = { refreshToken: "ghr_ROLLBACK_FIXTURE_INITIAL_123456789", verifier: "v".repeat(43), deadline };
-  const refresh = () => worker.fetch(new Request(GITHUB_OAUTH_ORIGIN + "/github/refresh", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(proof),
+  const key = await githubOAuthRefreshKey(proof.refreshToken);
+  const post = (endpoint, body) => worker.fetch(new Request(GITHUB_OAUTH_ORIGIN + endpoint, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   }), env);
-  assert.equal((await (await refresh()).json()).status, "refreshed"); // The original Hub response is lost.
-  const receipts = [...objects.values()].sort((a, b) => a.alarmAt - b.alarmAt);
-  assert.equal(receipts.length, 2);
-  assert.ok(receipts[0].alarmAt < deadline);
-  assert.equal(receipts[1].alarmAt, deadline);
-  await receipts[0].runAlarm();
-  assert.equal(receipts[0].rows.size, 0);
-  assert.equal(receipts[1].rows.get("refresh").status, "refreshed");
-  assert.deepEqual(await (await refresh()).json(), { status: "unknown" });
+  const readback = () => post("/github/refresh-result", { key, verifier: proof.verifier, deadline });
+  assert.deepEqual(await (await readback()).json(), { status: "unknown" });
+  assert.equal(exchanges, 0);
+  assert.equal((await (await post("/github/refresh", proof)).json()).status, "refreshed");
+
+  const admission = objects.get("refresh-admission:" + key);
+  const sealed = objects.get("refresh-result:" + key);
+  assert.equal(sealed.alarmAt, startedAt + 600_000);
+  assert.equal(admission.alarmAt, deadline);
+  const completed = admission.rows.get("refresh");
+  // The result was sealed, then the admission owner died before saving completion.
+  admission.rows.set("refresh", { ...completed, status: "exchanging", startedAt });
+  clock += 300_001;
+  const authorization = new GitHubBrowserAuthorization({
+    now: () => clock,
+    fetchImpl: (url, options) => {
+      assert.equal(new URL(url).pathname, "/github/refresh-result");
+      const body = JSON.parse(options.body);
+      assert.equal(body.key, key);
+      assert.equal(Object.hasOwn(body, "refreshToken"), false);
+      return worker.fetch(new Request(url, options), env);
+    },
+  });
+  const result = await authorization.refresh(proof, { readbackOnly: true });
+  assert.equal(result.status, "refreshed");
+  assert.equal(result.refreshToken, "ghr_ROLLBACK_FIXTURE_ROTATED_123456789");
+  assert.deepEqual(await (await post("/github/refresh-result", { key, verifier: "x".repeat(43), deadline })).json(),
+    { status: "unknown" });
+  admission.rows.set("refresh", completed);
+  clock = sealed.alarmAt;
+  // Even a delayed alarm cannot expose the result after its configured expiry.
+  assert.deepEqual(await (await readback()).json(), { status: "reconnect" });
+  await sealed.runAlarm();
+  assert.equal(sealed.rows.size, 0);
+  assert.equal(admission.rows.get("refresh").status, "refreshed");
+  assert.deepEqual(await (await post("/github/refresh", proof)).json(), { status: "reconnect" });
   assert.equal(exchanges, 1);
 });

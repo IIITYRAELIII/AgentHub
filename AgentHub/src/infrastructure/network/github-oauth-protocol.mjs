@@ -4,6 +4,9 @@ export const GITHUB_OAUTH_CLIENT_ID = "Ov23litiqd3yqUSamgYd";
 export const GITHUB_OAUTH_SCOPES = "gist read:org repo workflow";
 export const GITHUB_OAUTH_LIFETIME_MS = 5 * 60_000;
 export const GITHUB_OAUTH_REFRESH_MAX_MS = 15_897_600_000;
+export const GITHUB_OAUTH_REFRESH_RETRY_MS = 5 * 60_000;
+// Allow one complete background interval plus transport and restart slack.
+export const GITHUB_OAUTH_REFRESH_RESULT_MS = 2 * GITHUB_OAUTH_REFRESH_RETRY_MS;
 export const GITHUB_OAUTH_POLL_MS = 2500;
 export const githubOAuthOpaque = value => typeof value === "string" && /^[A-Za-z0-9_-]{43}$/u.test(value);
 export const githubOAuthToken = value => typeof value === "string" && /^[A-Za-z0-9_]{20,255}$/u.test(value);
@@ -27,6 +30,8 @@ export async function githubOAuthChallenge(verifier) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   return base64url(new Uint8Array(digest));
 }
+
+export const githubOAuthRefreshKey = refreshToken => githubOAuthChallenge("refresh:" + refreshToken);
 
 async function refreshResultKey(verifier) {
   const bytes = new TextEncoder().encode("AgentHub GitHub refresh result\0" + verifier);
