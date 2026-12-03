@@ -3519,6 +3519,34 @@ function applyLiveCitationHandoff(messages, live) {
   return messages.with(slot, { ...final, responseAnnotationReferences: live.responseAnnotationReferences });
 }
 
+function retainLiveCitationSources(messages, liveUsers) {
+  if (!liveUsers?.userMessages?.some(message => message.responseAnnotations?.length)) return messages;
+  const targets = new Set();
+  for (const message of messages) {
+    if (message.role !== "agent" || message.provider !== liveUsers.provider || message.threadId !== liveUsers.threadId
+      || message.turnId !== liveUsers.turnId) continue;
+    for (const reference of message.responseAnnotationReferences ?? []) {
+      if (reference.target?.clientUserMessageId) targets.add(reference.target.clientUserMessageId);
+    }
+  }
+  if (!targets.size) return messages;
+  const liveByClient = new Map();
+  for (const user of liveUsers.userMessages) {
+    const id = user.clientUserMessageId;
+    if (user.role !== "user" || !targets.has(id)) continue;
+    liveByClient.set(id, liveByClient.has(id) ? null : user);
+  }
+  return messages.map(message => {
+    if (message.role !== "user" || message.provider !== liveUsers.provider || message.threadId !== liveUsers.threadId
+      || message.turnId !== liveUsers.turnId || Array.isArray(message.responseAnnotations)) return message;
+    const source = liveByClient.get(message.clientUserMessageId);
+    return source?.responseAnnotations?.length ? {
+      ...message, responseAnnotations: source.responseAnnotations,
+      responseAnnotationRequest: message.responseAnnotationRequest ?? source.responseAnnotationRequest,
+    } : message;
+  });
+}
+
 function refreshHistoryRanges(previous, history, messages, { addressedMessages = [] } = {}) {
   const retained = new Map();
   for (const range of previous) {
@@ -3537,7 +3565,7 @@ function refreshHistoryRanges(previous, history, messages, { addressedMessages =
     if (message.role !== "agent" || message.kind === "subagent" || Array.isArray(message.responseAnnotationReferences)) return message;
     const prior = retained.get(message.id);
     const samePhase = message.phase === prior?.phase
-      || (isFinalResponsePhase(message.phase) && isFinalResponsePhase(prior?.phase));
+      || (isFinalResponsePhase(prior?.phase) && (!message.phase || isFinalResponsePhase(message.phase)));
     // A compact reread can omit citation metadata. The same canonical final
     // may keep it, while a changed revision, item, answer or binding cannot.
     return prior?.responseAnnotationReferences?.length
@@ -3547,6 +3575,7 @@ function refreshHistoryRanges(previous, history, messages, { addressedMessages =
       && message.turnId === prior.turnId && message.itemId && message.itemId === prior.itemId
       && samePhase && message.text === prior.text
       ? { ...message, responseAnnotationReferences: prior.responseAnnotationReferences,
+        ...(!message.phase && prior.phase ? { phase: prior.phase } : {}),
         ...(prior.responseAnnotationBatches?.length && !message.responseAnnotationBatches?.length
           ? { responseAnnotationBatches: prior.responseAnnotationBatches } : {}) }
       : message;
@@ -3793,7 +3822,8 @@ function applyOpened(result, {
   const snapshotFinalIdentity = readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal);
   const incoming = preparedHistory?.messages
     ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
-  const newest = applyLiveCitationHandoff(incoming, liveCardsByTask.get(id));
+  const live = liveCardsByTask.get(id);
+  const newest = retainLiveCitationSources(applyLiveCitationHandoff(incoming, live), liveUserMessagesByTask.get(id));
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));
