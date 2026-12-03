@@ -154,7 +154,12 @@ async function assertQueueRelease(status, {
       commandTrace,
       runForTask: () => run, consumeTracker: () => ({ usage: {}, reported: false }),
       waitForCompletion: async () => null,
-      finalizeDelivery: (value, result) => finalizer.finalize(value, result),
+      finalizeDelivery: (value, result) => {
+        if (emptyFinal && !lateFinal) {
+          assert.equal(result.emptyFinal?.mayHaveAttachments, imageTool || lateUnknown || lateImage);
+        }
+        return finalizer.finalize(value, result);
+      },
       finishProgress: async () => { events.push("progress"); },
       completedAnswer: (...args) => snapshot.completedAnswer(...args),
       rememberSeenTurn: async () => {}, rememberLastMessage: (_value, answer) => {

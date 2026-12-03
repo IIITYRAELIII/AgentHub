@@ -122,7 +122,7 @@ export class CodexCompletionService {
       tracker,
       forceSpeechButton,
       description: "финальный ответ Codex",
-      ...(emptyFinal?.mayHaveAttachments === false ? { emptyFinalWithoutAttachments: true } : {}),
+      ...(emptyFinal ? { emptyFinal } : {}),
     });
   }
 

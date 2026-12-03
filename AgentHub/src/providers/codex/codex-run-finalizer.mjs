@@ -79,7 +79,7 @@ export class CodexRunFinalizer {
     deliver,
     silent = false,
     description = "финальный ответ Codex",
-    emptyFinalWithoutAttachments = false,
+    emptyFinal = null,
   } = {}) {
     if (await measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-finalizer-check-internal",
@@ -128,14 +128,15 @@ export class CodexRunFinalizer {
         metadata: { ...workerTrace.metadata, queueWaitMs, readMs, returnMs },
       });
     } : undefined;
-    const skipAttachmentProbe = emptyFinalWithoutAttachments && !tracker.imageGenerationCount
+    const skipAttachmentProbe = emptyFinal?.mayHaveAttachments === false && !tracker.imageGenerationCount
       && !run.generatedImageSources?.length;
-    const responseAttachments = skipAttachmentProbe ? [] : await measureCodexTerminalPhase(
+    const resolveAttachments = () => measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
         foreground: true, onRolloutTiming, imageGenerationCount: tracker.imageGenerationCount,
       }),
     );
+    const responseAttachments = skipAttachmentProbe ? [] : await resolveAttachments();
     run.responseAttachments = responseAttachments;
     const responseAnnotationReferences = preferredResponseAnnotationReferences(
       tracker.responseAnnotationReferences,
