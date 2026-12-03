@@ -1024,7 +1024,8 @@ export function createDesktopTaskHistoryFactory({
       await measure("history-provider-refresh", () => scheduleRefresh(currentThreadBinding));
       pagedHistory = await readLocalPage();
     }
-    const replyFromLocalPage = preferLocal && (fullHistory || Boolean(pagedHistory?.items.length));
+    const replyFromLocalPage = preferLocal
+      && Boolean(fullHistory || pagedHistory?.items.length || pagedHistory?.recoveryDeferred);
     if (!replyFromLocalPage) {
       const loadCompletedHistory = completedOnly && !pagedHistory?.items.length
         && !deferProviderRefresh && params.before == null;

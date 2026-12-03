@@ -5,7 +5,9 @@ Status proposed.
 Selecting a cold chat reads the committed, indexed history page first. The
 existing post-paint refresh starts missing-terminal discovery and durable
 identity repair through the existing owner. Later latest-page reads still
-return committed rows while that recovery runs. A separate bounded wait
+return committed rows while that recovery runs, including an empty page when
+replay of its first turn is pending. A provider refresh can otherwise join the
+same write queue and block these reads. A separate bounded wait
 observes the completion for the selected Thread, then the ordinary page
 readback uses the settled cursor for older paging
 because a replay may insert a turn before the first page. The reading anchor,

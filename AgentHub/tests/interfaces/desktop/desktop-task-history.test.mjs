@@ -2726,7 +2726,42 @@ test("a delayed latest history continuation reuses a newer result only for the s
   assert.deepEqual(refreshes, ["thread-1", "thread-1", "thread-2"]);
 });
 
-test("latest history still awaits provider refresh for an empty local page", async () => {
+test("latest history returns an empty committed page while its first turn is being recovered", async () => {
+  const provider = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const { desktopTaskHistory, calls } = fixture({
+    run: null,
+    readPage: async () => ({ total: 0, start: 0, end: 0, items: [], recoveryDeferred: true }),
+    refresh: async () => {
+      started.resolve();
+      await provider.promise;
+      return { history: [] };
+    },
+  });
+  const request = { refreshSource: true, preferLocalHistory: true };
+  const pages = Promise.all([desktopTaskHistory(request), desktopTaskHistory(request)]);
+  try {
+    const result = await Promise.race([
+      pages,
+      started.promise.then(() => new Promise((resolve) => setImmediate(() => resolve(null)))),
+    ]);
+    assert.ok(result, "both latest pages must return while the provider refresh is pending");
+    for (const page of result) {
+      assert.deepEqual(page.items, []);
+      assert.equal(page.recoveryDeferred, true);
+      assert.equal(page.sourceFresh, false);
+      assert.ok(page.sourceRefreshId);
+    }
+    assert.equal(result[0].sourceRefreshId, result[1].sourceRefreshId);
+    await started.promise;
+    assert.equal(calls.refreshes, 1);
+  } finally {
+    provider.resolve();
+    await pages;
+  }
+});
+
+test("latest history still awaits provider refresh for an empty local page without pending recovery", async () => {
   const refresh = Promise.withResolvers();
   const started = Promise.withResolvers();
   let latest;

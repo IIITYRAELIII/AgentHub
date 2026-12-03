@@ -1473,10 +1473,11 @@ owner coalesces work for the same provider and Thread. The response identifies
 the pending refresh and marks the source as not fresh. The existing visible
 catch-up reads carry that identity and acknowledge completion only from a local
 page read after that refresh or a later successful refresh of the same Thread.
-An empty local page and explicit repairs
+An empty local page with missing-turn recovery pending is also available for
+this early response. Empty pages without pending recovery and explicit repairs
 retain the provider-first path. The provider work keeps the initiating history
 trace ID and its duration is reported separately from the local response.
-See ADR-HUB-517, ADR-HUB-536 and ADR-HUB-583-latest-history-delivery.
+See ADR-HUB-517, ADR-HUB-536, ADR-HUB-583-latest-history-delivery and ADR-HUB-619.
 
 ## Explicit consumable technical disposal (ADR-HUB-425)
 
