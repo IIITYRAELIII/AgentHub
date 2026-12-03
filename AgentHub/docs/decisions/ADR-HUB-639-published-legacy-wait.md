@@ -20,7 +20,7 @@ input waits in the existing durable queue. Joined pre-stop refusal settles
 the original in the existing journal. The 2.1.31 runtime has no v2 wake or
 worker-death reconciliation endpoint. Recovery after losing the installer
 process remains subject to the legacy runtime's existing recovery behavior.
-For verified calendar runtimes dated before the original autonomous wait
+For verified calendar runtimes with a valid date before the original autonomous wait
 contract on 2026-11-18, including `2026.10.12.1`, the installed manifest proves
 that wait is unavailable. The same applies when the authenticated exact
 live Ready process returns a health response without the cutover capability.
@@ -29,6 +29,13 @@ in these cases before recording a wait original. It records the requested
 and effective modes and the reason on the same operation. The force path uses
 the existing retained native Host and Node proof. A failed drain, a timeout
 or a malformed capability does not escalate a negotiated wait.
+
+The fallback binds the selected old processes in the original. If the
+native stop checkpoint refuses or its reply is lost before the first
+native call, the installer settles the same original at its observed
+revision. If it cannot prove that settlement, it keeps the original and
+its selected processes for readback. A joined pre-stop refusal grants no
+replacement or additional retirement attempt.
 
 This decision narrows the protocol 2 requirement in ADR-HUB-582 for this
 one published source. Remove the predecessor branch when that release is

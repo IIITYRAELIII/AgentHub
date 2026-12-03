@@ -1289,7 +1289,7 @@ class RetirementScopeChanged(RuntimeError):
 
 
 def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=None, expected_host=None, before_effect=None):
-    c, w, k = native_api(); records = []
+    records = []
     retained = scope.setdefault("handles",{}) if scope is not None else {}
     known_rows = scope.setdefault("rows",{}) if scope is not None else {}
     authorized = scope.setdefault("authorized",set()) if scope is not None else set()
@@ -1326,6 +1326,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                        nativeOperation=getattr(error,"native_operation","OpenProcess"),
                        winerror=getattr(error,"winerror",None),handleState=k.WaitForSingleObject(handle,0)))
     try:
+        c, w, k = native_api()
         # Root discovery is version independent; descendants are captured before
         # parents are stopped. A foreign Hub root cuts off that branch.
         while True:
@@ -1913,7 +1914,7 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
   if(declared.schema!==1 || !releaseIdPattern.test(selected.releaseId ?? '') || declared.releaseId!==selected.releaseId
     || declared.version!==selected.releaseVersion)
     throw Error('Selected runtime and package identities differ');
-  const {manifestVersionIdentity}=await load('src/domain/agent-hub-version.mjs');
+  const {calendarVersion,manifestVersionIdentity}=await load('src/domain/agent-hub-version.mjs');
   manifestVersionIdentity(selected);
   const proof={releaseId:selected.releaseId,manifestSha256:hash(manifest),descriptorSha256:hash(descriptor)};
   const target=path.join(releases,selected.releaseId);
@@ -1940,8 +1941,8 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
   if(action==='package-preflight') {
     // Calendar-version distributions predate the autonomous wait protocol.
     // Use the verified installed manifest, never the request or the ZIP name.
-    const legacyCalendar=/^2026\.(\d{2})\.(\d{2})(?:\.[1-9]\d*)?$/u.exec(previous?.artifactVersion ?? '');
-    const beforeWaitProtocol=legacyCalendar && legacyCalendar[1]+legacyCalendar[2]<'1118';
+    const legacyCalendar=/^(2026\.\d{2}\.\d{2})(?:\.[1-9]\d*)?$/u.exec(previous?.artifactVersion ?? '');
+    const beforeWaitProtocol=legacyCalendar && calendarVersion(legacyCalendar[1]) && legacyCalendar[1]<'2026.11.18';
     console.log(JSON.stringify({
       ...proof, ...(beforeWaitProtocol ? { previousCalendarVersion: previous.artifactVersion } : {}),
     }));
@@ -2130,10 +2131,12 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}}));
 } else if(action==='force-begin-refused') {
   const {isDeepStrictEqual}=await import('node:util');
+  const binding=op?.metadata?.autonomousInstaller;
+  const refusedNativeStop=value.error?.nativeStopAttempted===false && binding?.nativeStopFence===1;
   if(!isDeepStrictEqual(op,value.expectedOriginal) || op?.status!=='running'
-    || !['installer-preparing','installer-stopping'].includes(op.phase)
-    || op.metadata?.autonomousInstaller?.mode!=='force'
-    || op.metadata.autonomousInstaller.workerPid!==process.ppid)
+    || (!['installer-preparing','installer-stopping'].includes(op.phase)
+      && !(op.phase==='installer-retiring' && refusedNativeStop))
+    || binding?.mode!=='force' || binding.workerPid!==process.ppid)
     throw Error('Force refusal does not own the original before native stop');
   const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'force-refused',
     phase:'installer-force-refused-before-stop',metadata:{autonomousError:value.error}},
@@ -2381,6 +2384,24 @@ def autonomous_worker(request_file):
         except (OSError,RuntimeError,ValueError) as error:
             stage("wait-wake-error "+str(error))
 
+    def settle_force_refusal(error, *, refused_native_stop=False):
+        # A joined refusal may leave the original in retiring if the SQLite
+        # transition committed and the worker did not receive its response.
+        try:
+            original = read_update_original(root,request["operationId"])
+            phases = ("installer-preparing", "installer-stopping")
+            if refused_native_stop:
+                phases += ("installer-retiring",)
+            if (original and original.get("status") == "running" and original.get("phase") in phases
+                    and original.get("metadata",{}).get("autonomousInstaller") == binding):
+                diagnostic = dict(code=type(error).__name__,diagnostic=str(error)[:1000])
+                if refused_native_stop:
+                    diagnostic["nativeStopAttempted"] = False
+                owner("force-begin-refused",dict(expectedOriginal=original,error=diagnostic))
+                wake_admission(previous_launch_root or root)
+        except (OSError, RuntimeError, ValueError) as checkpoint_error:
+            stage("force-refusal-checkpoint-error "+str(checkpoint_error))
+
     try:
         lock.enter_context(installer_runtime_mutex(root))
         environment = clean_installer_environment()
@@ -2467,7 +2488,7 @@ def autonomous_worker(request_file):
         if wait_admission_protocol is not None:
             binding["waitAdmissionProtocol"] = wait_admission_protocol
         if force_reason:
-            binding.update(requestedMode=request["mode"],forceReason=force_reason)
+            binding.update(requestedMode=request["mode"],forceReason=force_reason,selectedOldProcesses=previous_processes)
         if request.get("resumePartial"):
             if old != request["resumePartial"]["original"]: raise RuntimeError("Original changed before partial-stop continuation")
             proof = verify_partial_stop_resume(root,Path(request["resumePartial"]["cache"]),old)
@@ -2528,39 +2549,32 @@ def autonomous_worker(request_file):
             if wait_admission_protocol == 1:
                 owner("wait-complete",dict(process=wait_process,state=settled,oldProcesses=proof))
             waiting = False
-        if mode == "force" and not request.get("resume") and not request.get("resumePartial"):
+        historical = request.get("resume") or request.get("resumePartial")
+        if mode == "force" and not historical:
             try:
                 if force_reason and ready_process_proof(root,previous,with_roots=True) != (
                         previous_processes,(previous_launch_root,selected_admission_root)):
                     raise RetirementScopeChanged("Selected legacy runtime changed before force admission")
                 owner("force-begin")
             except (OSError, RuntimeError, ValueError) as error:
-                # There has been no native stop call. The same journal row may
-                # already say stopping if the owner exited after committing CAS.
-                try:
-                    original = read_update_original(root,request["operationId"])
-                    if (original and original.get("status") == "running"
-                            and original.get("phase") in ("installer-preparing","installer-stopping")
-                            and original.get("metadata",{}).get("autonomousInstaller") == binding):
-                        owner("force-begin-refused",dict(expectedOriginal=original,
-                            error=dict(code=type(error).__name__,diagnostic=str(error)[:1000])))
-                        wake_admission(previous_launch_root or root)
-                except (OSError, RuntimeError, ValueError) as checkpoint_error:
-                    stage("force-refusal-checkpoint-error "+str(checkpoint_error))
+                settle_force_refusal(error)
                 raise
-        admitted = True; stage("stopping-selected-runtime")
+        stage("stopping-selected-runtime")
         launch_environment = dict(environment, AGENT_HUB_STARTUP_PRESENTATION_ID=request["operationId"])
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)
         try:
-            historical = request.get("resume") or request.get("resumePartial")
+            admitted = True
             stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
                                     expected_host=expected_previous_host,
                                     before_effect=None if historical else lambda: owner("native-stop-begin"))
-        except BaseException:
-            if wait_admission_protocol is not None and retirement_scope.get("refusedBeforeNativeStop") is True:
-                waiting = True
+        except BaseException as error:
+            if retirement_scope.get("refusedBeforeNativeStop") is True and not historical:
                 admitted = False
+                if wait_admission_protocol is not None:
+                    waiting = True
+                else:
+                    settle_force_refusal(error,refused_native_stop=True)
             raise
         if previous_observed_stopped and not stopped:
             previous_launch_root = root

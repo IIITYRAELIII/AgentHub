@@ -987,6 +987,11 @@ capability in its health response, uses the existing selected-runtime force
 path. It records why it cannot wait before native stop. Ambiguous identity,
 malformed capability and unknown activity during an admitted wait refuse before
 native retirement. Once wait is negotiated there is no escalation.
+Calendar eligibility requires a valid date. In force mode a joined refusal
+before the first native stop keeps the original process selection and settles
+only that operation by CAS. This also covers a lost reply after the retiring
+checkpoint commits. An unconfirmed settlement leaves the original for
+readback. Neither outcome enters process retirement again.
 See ADR-HUB-464-wait-admission.
 If the verified old Host uses a junction to the selected installation, wait
 uses the running Hub's config-based admission key. The physical installation
