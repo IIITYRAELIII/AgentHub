@@ -129,12 +129,19 @@ test("cold history replaces provisional order and cursor after terminal recovery
     await log.locator('[data-turn-id="b-40"]').first().waitFor();
     const ids = () => page.evaluate(() => window.__clientProjectionFixture.messages["stream-b"].map(m => m.turnId));
     assert.deepEqual(await ids(), complete.filter(turn => turn.id !== "b-20").slice(-30).map(turn => turn.id));
+    const anchor = log.locator('[data-turn-id="b-10"]').first();
+    await anchor.evaluate(node => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    });
     const control = page.locator("[data-history-load]");
     await control.click();
     assert.ok(commands.every(params => params.before == null), "a pending recovery cannot use the provisional cursor");
     release();
     await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-b"].length === 41);
-    assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [11]);
+    assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [11, 10],
+      "the anchor is read at the canonical boundary, then pagination starts before it");
     assert.deepEqual(await ids(), complete.map(turn => turn.id));
     const first = commands.find(params => params.coldHistory);
     assert.ok(commands.some(params => params.refreshSource && params.clientTraceId === first.clientTraceId));

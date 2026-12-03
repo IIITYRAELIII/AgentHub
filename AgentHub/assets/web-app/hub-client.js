@@ -4205,6 +4205,37 @@ function mergeHistoryLoadRequest(previous, next) {
   };
 }
 
+async function extendSettledHistoryToReadingAnchor(id, identity, history, { traceId, signal }) {
+  const page = historyPageByTask.get(id);
+  if (!page?.recoveryDeferred || history.recoveryDeferred || !sameIdentity(page.identity, identity)
+    || !Number.isSafeInteger(history.start) || history.start < 1 || history.transportTruncated) return history;
+  const anchorId = agentHub.currentChatReadingAnchor(id);
+  const anchor = anchorId && historyWindowByTask.get(id)?.find(message => message.id === anchorId);
+  if (!anchor?.turnId) return history;
+  const isAnchorTurn = item => item.id === anchor.turnId
+    && (item.provider ?? identity.provider) === anchor.provider
+    && (item.threadId ?? identity.threadId) === anchor.threadId;
+  if (!Array.isArray(history.items) || history.items.some(isAnchorTurn)) return history;
+
+  // Recovery moved the window past the reader. Read the adjacent canonical
+  // range before swapping pages so the render can keep its existing anchor.
+  const settled = await settleOptionalRead(() => backgroundHttpScheduler.run(() =>
+    control("task-history", {
+      ...identity, before: history.start, limit: 30, clientTraceId: traceId,
+    }, { signal })));
+  const older = settled.value;
+  if (!historyMatchesIdentity(older, identity) || older.transportTruncated
+    || historyPageByTask.get(id) !== page || older.total !== history.total
+    || older.end !== history.start || !Number.isSafeInteger(older.start) || older.start < 0
+    || !Array.isArray(older.items)
+    || older.items.length !== older.end - older.start) return history;
+  const anchorIndex = older.items.findIndex(isAnchorTurn);
+  if (anchorIndex < 0) return history;
+  const start = older.start + anchorIndex;
+  return { ...history, start, nextBefore: start || null,
+    items: [...older.items.slice(anchorIndex), ...history.items] };
+}
+
 function enqueueTaskHistoryLoad(id, identity, {
   refreshSource = false,
   preserveScroll = true,
@@ -4281,7 +4312,7 @@ function enqueueTaskHistoryLoad(id, identity, {
             decision: settled.status === "rejected" ? "failed" : current ? "current" : "superseded",
             count: settled.value?.items?.length ?? 0 });
         if (settled.status === "rejected" || !current) continue;
-        const history = verifiedTaskHistory(settled.value, pending.identity);
+        let history = verifiedTaskHistory(settled.value, pending.identity);
         const sameBinding = sameIdentity(taskIdentity(id), history);
         commandTrace.record("ui-control", "history-binding-decision", 0, pending.traceId,
           { ...stableIdentity(history), clientAssetRevision: "hub333.history.1",
@@ -4293,6 +4324,16 @@ function enqueueTaskHistoryLoad(id, identity, {
           if (page) page.version = history.version;
           agentHub.settleChatReadingPosition(id, history);
           continue;
+        }
+        if (historyPageByTask.get(id)?.recoveryDeferred) {
+          if (controller) state.selectionRead = { identity: pending.identity, controller };
+          history = await extendSettledHistoryToReadingAnchor(id, pending.identity, history,
+            { traceId: pending.traceId, signal: controller?.signal });
+          if (controller) state.selectionRead = null;
+          if (controller?.signal.aborted || !currentHistoryRequest(request)
+            || !sameIdentity(taskIdentity(id), history)
+            || (pending.onlyWhenSelected && selectedTaskId !== id)
+            || (id === selectedTaskId && directChatRoute())) continue;
         }
         let preparedHistory = null;
         const pageBeforeProof = historyPageByTask.get(id);

@@ -13037,6 +13037,11 @@ const AgentHub = {
   savedChatPosition(id) {
     return savedChatPosition(state.tasks.find(task => task.id === id));
   },
+  currentChatReadingAnchor(id) {
+    if (activeChatId !== id || chatLog.dataset.messageOwnerKey !== id
+      || !chatScroll.clientHeight || scrollContainerIsNearBottom(chatScroll)) return null;
+    return captureChatAnchor().id ?? null;
+  },
   settleChatReadingPosition(id, { sourceFresh }) {
     const controller = chatScrollControllers.get(chatScroll);
     if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
