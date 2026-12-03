@@ -382,3 +382,56 @@ test("the cleanup owner resumes detached staging after restart without removing 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("expired detached bytes retain quota across removal failure and restart", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-upload-quota-"));
+  const bytes = Buffer.from("12345678");
+  const metadata = { uploadId: randomUUID(), name: "expired.txt", size: bytes.length };
+  const next = { ...metadata, uploadId: randomUUID(), name: "next.txt" };
+  let now = 1_000;
+  const options = { attachmentDirectory: root, now: () => now,
+    limits: { ...attachmentUploadLimits(), maxUploads: 2, maxTotalBytes: 8, ttlMs: 200 } };
+  const failed = Promise.withResolvers();
+  let retired;
+  const removeBlocked = async (directory) => {
+    retired = directory;
+    failed.resolve();
+    throw Object.assign(new Error("Fixture remove failed"), { code: "EBUSY" });
+  };
+  let service = new AttachmentUploadService({ ...options, removeStaging: removeBlocked });
+  try {
+    await service.begin("alice", metadata);
+    await service.putChunk("alice", metadata.uploadId, 0, bytes, sha(bytes));
+    now += 201;
+    await assert.rejects(service.begin("alice", next), { statusCode: 429 });
+    await failed.promise;
+    await service.close();
+    assert.ok((await stat(retired)).isDirectory());
+
+    service = new AttachmentUploadService({ ...options, removeStaging: removeBlocked });
+    await assert.rejects(service.begin("alice", next), { statusCode: 429 });
+    await service.close();
+    const reclaimed = Promise.withResolvers();
+    service = new AttachmentUploadService({ ...options, cleanupIntervalMs: 10,
+      removeStaging: async (directory, flags) => {
+        await rm(directory, flags);
+        reclaimed.resolve(directory);
+      },
+    });
+    let timer;
+    try {
+      assert.equal(await Promise.race([
+        reclaimed.promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Quota cleanup did not resume")), 1000);
+        }),
+      ]), retired);
+    } finally { clearTimeout(timer); }
+    assert.equal((await service.begin("alice", next)).status, "uploading");
+    await assert.rejects(service.status("alice", metadata.uploadId), { statusCode: 410 });
+  } finally {
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

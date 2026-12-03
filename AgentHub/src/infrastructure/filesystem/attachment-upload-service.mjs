@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, readdir, rename, rm, open, link, opendir, stat } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, open, link, lstat, opendir, stat } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -167,10 +167,23 @@ export class AttachmentUploadService {
     });
   }
 
+  #retiredStagingPath(user, uploadId) {
+    return path.join(this.#directory(user), RETIRED_STAGING_PREFIX + this.#id(uploadId));
+  }
+
+  async #hasRetiredStaging(user, uploadId) {
+    try {
+      await measured("storageStagingQuota", () => lstat(this.#retiredStagingPath(user, uploadId)));
+      return true;
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   async #detachStaging(user, uploadId, stage) {
-    const directory = this.#directory(user);
-    const original = path.join(directory, this.#id(uploadId));
-    const detached = path.join(directory, RETIRED_STAGING_PREFIX + randomUUID());
+    const original = path.join(this.#directory(user), this.#id(uploadId));
+    const detached = this.#retiredStagingPath(user, uploadId);
     try {
       await measured("storageCleanup", () => measured(stage, () => rename(original, detached)));
     } catch (error) {
@@ -184,19 +197,27 @@ export class AttachmentUploadService {
 
   async #expire(user, records) {
     const now = this.#now();
-    const expired = records.filter((record) => record.status !== "expired" && record.expiresAt <= now);
-    const purged = records.filter((record) => record.status === "expired" && record.tombstoneUntil <= now);
-    if (!expired.length && !purged.length) return records;
-    for (const record of expired) {
-      await this.#detachStaging(user, record.uploadId, "storageExpiryDetach");
+    const retained = [];
+    let changed = false;
+    for (let record of records) {
+      if (record.status !== "expired" && record.expiresAt <= now) {
+        await this.#detachStaging(user, record.uploadId, "storageExpiryDetach");
+        const stagingSize = await this.#hasRetiredStaging(user, record.uploadId) ? record.size : 0;
+        record = { uploadId: record.uploadId, status: "expired", received: [], expiresAt: record.expiresAt,
+          tombstoneUntil: now + TOMBSTONE_MS, ...(stagingSize > 0 ? { stagingSize } : {}) };
+        changed = true;
+      } else if (record.stagingSize > 0 && !await this.#hasRetiredStaging(user, record.uploadId)) {
+        const { stagingSize, ...cleared } = record;
+        record = cleared;
+        changed = true;
+      }
+      if (record.status === "expired" && record.tombstoneUntil <= now && !(record.stagingSize > 0)) {
+        changed = true;
+      } else {
+        retained.push(record);
+      }
     }
-    const retained = records.filter((record) => record.expiresAt > now || record.status === "expired" && record.tombstoneUntil > now)
-      .map((record) => record.expiresAt > now ? record : {
-        uploadId: record.uploadId, status: "expired", received: [], expiresAt: record.expiresAt,
-        tombstoneUntil: record.tombstoneUntil ?? now + TOMBSTONE_MS,
-      });
-    retained.push(...expired.map((record) => ({ uploadId: record.uploadId, status: "expired", received: [],
-      expiresAt: record.expiresAt, tombstoneUntil: now + TOMBSTONE_MS })));
+    if (!changed) return records;
     await this.#save(user, retained);
     return retained;
   }
@@ -226,7 +247,7 @@ export class AttachmentUploadService {
     }
   }
   #view(record) {
-    const { wholeUpload, ...receipt } = record;
+    const { wholeUpload, stagingSize, ...receipt } = record;
     return { ...this.capabilities(), ...receipt, received: receipt.received.map((part) => ({ ...part })) };
   }
   #target(user, record) {
@@ -301,8 +322,12 @@ export class AttachmentUploadService {
       return { records, record: previous };
     }
     if (attemptedAtMs !== undefined && now >= attemptedAtMs + this.#limits.ttlMs) throw failure("Upload attempt expired", 410, "expired");
-    const active = records.filter((item) => item.status === "uploading" || item.status === "ready");
-    if (active.length >= this.#limits.maxUploads || active.reduce((total, item) => total + item.size, 0) + size > this.#limits.maxTotalBytes) {
+    // Expiration removes the logical upload, but its detached staging owns quota
+    // until the cleanup owner has removed the directory.
+    const reserved = records.filter((item) => item.status === "uploading" || item.status === "ready"
+      || item.stagingSize > 0);
+    if (reserved.length >= this.#limits.maxUploads
+      || reserved.reduce((total, item) => total + (item.stagingSize ?? item.size), 0) + size > this.#limits.maxTotalBytes) {
       throw failure("Upload quota exceeded", 429);
     }
     const record = { uploadId, name, type, size, status: "uploading", received: [], attemptedAtMs,
@@ -457,6 +482,7 @@ export class AttachmentUploadService {
     const key = `${user}:${id}`;
     const result = this.#run(user, async () => {
       const { records, record } = await this.#record(user, id);
+      if (record.status === "ready" && await this.#hasRetiredStaging(user, id)) record.stagingSize = record.size;
       record.status = "cancelled";
       delete record.path; delete record.sha256;
       await this.#save(user, records);
