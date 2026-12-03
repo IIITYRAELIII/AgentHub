@@ -4572,6 +4572,9 @@ function syncStreamTabsOverflow() {
   menuItems.forEach((item, index) => { item.hidden = index < visible; });
 }
 
+let renderedStreamTabsLayout = "";
+const renderedStreamTabPresentation = new WeakMap();
+
 function renderStreamTabs() {
   if (!streamTabs) return;
   const selected = currentTask();
@@ -4589,9 +4592,9 @@ function renderStreamTabs() {
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     delete streamTabs.dataset.workspaceId;
+    renderedStreamTabsLayout = "";
     return;
   }
-  reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
   const overflowMenuOpen = window.AgentHubStreamTabs.preserveStreamOverflowMenuOpen(
     streamTabs.dataset.workspaceId,
     workspaceId,
@@ -4603,34 +4606,19 @@ function renderStreamTabs() {
   const pinnedIds = window.AgentHubStreamTabs.pinnedWorkspaceStreamIds(state.selection, workspaceId);
   const open = new Set(state.openStreamsByWorkspace.get(workspaceId) ?? []);
   const orderIsManual = streamOrderMode === "manual";
-  const orderToggleTitle = orderIsManual
-    ? "Ручной порядок. Переключить на порядок по последней активности."
-    : "История активности. Переключить на ручной порядок.";
-  const orderToggle = el("button", {
-    type: "button",
-    class: "stream-tab-utility stream-order-toggle",
-    "data-action": "stream-order-toggle",
-    "data-order-mode": streamOrderMode,
-    title: orderToggleTitle,
-    "aria-label": orderToggleTitle,
-    hidden: window.AgentHubStreamTabs.streamCardSettingsAvailable({
-      isWide: typeof window.matchMedia !== "function"
-        || window.matchMedia("(min-width: 860px)").matches,
-      surface: root.dataset.surface,
-    }),
-  }, [window.AgentHubStreamTabs.createPhosphorIcon(
-    document,
-    orderIsManual ? "arrows-down-up" : "clock-counter-clockwise",
-    `stream-order-icon stream-order-icon-${streamOrderMode}`,
-  )]);
-  const createTab = el("button", {
-    type: "button",
-    class: "stream-tab-utility stream-tab-create",
-    "data-action": "stream-create",
-    "data-workspace-id": workspaceId,
-    title: "Создать поток и настроить будущий чат",
-    "aria-label": "Новый поток",
-  }, [window.AgentHubStreamTabs.createPhosphorIcon(document, "plus", "stream-tab-create-mark")]);
+  const hideOrderToggle = window.AgentHubStreamTabs.streamCardSettingsAvailable({
+    isWide: typeof window.matchMedia !== "function"
+      || window.matchMedia("(min-width: 860px)").matches,
+    surface: root.dataset.surface,
+  });
+  const draggable = window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null;
+  const layout = JSON.stringify([workspaceId, streamOrderMode, hideOrderToggle, draggable, ordered.map(stream => stream.id)]);
+  const existingTrack = streamTabs.querySelector("[data-stream-tabs-track]");
+  const existingMenu = streamTabs.querySelector("[data-stream-tabs-overflow-menu]");
+  const retainLayout = layout === renderedStreamTabsLayout
+    && existingTrack?.children.length === ordered.length && existingMenu?.children.length === ordered.length;
+  if (!retainLayout) reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
+  let updated = false;
   const overflowItems = [];
   const groups = ordered.map((stream, index) => {
     const task = representativeStreamTask(stream);
@@ -4669,6 +4657,18 @@ function renderStreamTabs() {
       "aria-label": [streamName, agentLabel, task?.modelLabel, statusLabel].filter(Boolean).join(". "),
       title,
     };
+    const lastActivity = task?.lastActivity;
+    const answerIdentity = cardAnswerIdentity(task ? [task] : []);
+    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity]);
+    const oldGroup = retainLayout ? existingTrack.children[index] : null;
+    const oldButton = oldGroup?.querySelector(".stream-tab");
+    if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
+    if (oldButton) reusableStreamTabs.set(stream.id, {
+      node: oldButton,
+      ...statusAnimationSnapshot(oldButton),
+      answerIdentity: renderedCardAnswerIdentities.get(oldButton) ?? "",
+    });
+    const timeTitle = lastActivity ? new Date(lastActivity).toLocaleString("ru-RU") : "";
     const content = () => [
       el("span", {
         class: "provider-dot",
@@ -4685,23 +4685,33 @@ function renderStreamTabs() {
       el("span", {
         class: `task-time${statusState === "failed" ? " is-failed" : ""}`,
         text: time,
-        title: task?.lastActivity ? new Date(task.lastActivity).toLocaleString("ru-RU") : "",
+        title: timeTitle,
       }),
     ];
     const button = adoptRenderedCard(reusableStreamTabs, stream.id, el("button", {
       ...attributes,
       class: "stream-tab",
-      draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
+      draggable,
     }, [
       streamEffectLayer(reusableStreamTabs.get(stream.id)),
       el("span", { class: "stream-tab-card" }, content()),
-    ]), cardAnswerIdentity(task ? [task] : []));
-    overflowItems.push(el("button", {
+    ]), answerIdentity);
+    renderedStreamTabPresentation.set(button, presentation);
+    const oldOverflowItem = oldGroup ? existingMenu.children[index] : null;
+    const overflowItem = el("button", {
       ...attributes,
       class: "stream-overflow-item",
-      draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
-      hidden: true,
-    }, content()));
+      draggable,
+      hidden: oldOverflowItem?.hidden ?? true,
+    }, content());
+    if (oldGroup) {
+      oldGroup.toggleAttribute("data-current", task?.id === selected.id);
+      if (button !== oldButton) oldGroup.append(button);
+      oldOverflowItem.replaceWith(overflowItem);
+      updated = true;
+      return oldGroup;
+    }
+    overflowItems.push(overflowItem);
     return el("span", {
       class: "stream-tab-group",
       "data-current": task?.id === selected.id ? "" : null,
@@ -4710,6 +4720,36 @@ function renderStreamTabs() {
       button,
     ]);
   });
+  if (retainLayout) {
+    streamTabs.hidden = false;
+    resumeAdoptedCardAnimations();
+    if (updated) scheduleStreamTabsOverflow();
+    return;
+  }
+  const orderToggleTitle = orderIsManual
+    ? "Ручной порядок. Переключить на порядок по последней активности."
+    : "История активности. Переключить на ручной порядок.";
+  const orderToggle = el("button", {
+    type: "button",
+    class: "stream-tab-utility stream-order-toggle",
+    "data-action": "stream-order-toggle",
+    "data-order-mode": streamOrderMode,
+    title: orderToggleTitle,
+    "aria-label": orderToggleTitle,
+    hidden: hideOrderToggle,
+  }, [window.AgentHubStreamTabs.createPhosphorIcon(
+    document,
+    orderIsManual ? "arrows-down-up" : "clock-counter-clockwise",
+    `stream-order-icon stream-order-icon-${streamOrderMode}`,
+  )]);
+  const createTab = el("button", {
+    type: "button",
+    class: "stream-tab-utility stream-tab-create",
+    "data-action": "stream-create",
+    "data-workspace-id": workspaceId,
+    title: "Создать поток и настроить будущий чат",
+    "aria-label": "Новый поток",
+  }, [window.AgentHubStreamTabs.createPhosphorIcon(document, "plus", "stream-tab-create-mark")]);
   const leftControls = el("span", { class: "stream-tabs-controls" }, [orderToggle, createTab]);
   const track = el("span", { class: "stream-tabs-track", "data-stream-tabs-track": "" }, groups);
   const overflowButton = el("button", {
@@ -4735,6 +4775,7 @@ function renderStreamTabs() {
     hidden: true,
   }, [overflowButton, overflowMenu]);
   streamTabs.dataset.workspaceId = workspaceId;
+  renderedStreamTabsLayout = layout;
   streamTabs.replaceChildren(leftControls, track, overflow);
   reusableStreamTabs = new Map();
   resumeAdoptedCardAnimations();

@@ -78,8 +78,8 @@ async function openShell(page, { allThemes = false } = {}) {
 }
 
 // Настоящий путь обновления: снимок приносит новые данные потоков.
-async function publishSnapshot(page, { tick, running = true, unread = false, finalRevision = 0, streamName = "Первый", selectedIndex = 0 }) {
-  await page.evaluate(({ tick, running, unread, finalRevision, streamName, selectedIndex }) => {
+async function publishSnapshot(page, { tick, running = true, unread = false, finalRevision = 0, streamName = "Первый", otherStreamName = "Второй", selectedIndex = 0 }) {
+  await page.evaluate(({ tick, running, unread, finalRevision, streamName, otherStreamName, selectedIndex }) => {
     const now = window.streamStatusFixtureClock ??= Date.now();
     const base = {
       status: running ? "running" : "ready",
@@ -103,7 +103,7 @@ async function publishSnapshot(page, { tick, running = true, unread = false, fin
       workspaceId: "workspace-1",
       workspaceName: "Первый",
       streamId: `stream-${index}`,
-      streamName: index === 0 ? streamName : "Второй",
+      streamName: index === 0 ? streamName : otherStreamName,
       streamOrdinal: index + 1,
       provider: "codex",
       agentLabel: "Codex",
@@ -125,7 +125,7 @@ async function publishSnapshot(page, { tick, running = true, unread = false, fin
       startedAt: new Date(now - 60_000).toISOString(),
       lastActivity: new Date(now - (tick * 1000)).toISOString(),
     }]));
-  }, { tick, running, unread, finalRevision, streamName, selectedIndex });
+  }, { tick, running, unread, finalRevision, streamName, otherStreamName, selectedIndex });
 }
 
 // Метка ставится один раз и переживает обновление только вместе с самим узлом.
@@ -177,6 +177,7 @@ test("активная полоса переживает обновления с
   const nodes = { card: WORKSPACE_CARD, tab: STREAM_TAB };
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.clock.setFixedTime(new Date("2026-12-03T19:00:00Z"));
     await openShell(page);
     await publishSnapshot(page, { tick: 0 });
     await page.waitForSelector(STREAM_TAB);
@@ -191,11 +192,16 @@ test("активная полоса переживает обновления с
 
     await page.evaluate((tab) => {
       document.querySelector(tab + " .stream-tab-title").sameProjectionProbe = true;
+      document.querySelector("[data-stream-tabs-track]").sameProjectionProbe = true;
     }, STREAM_TAB);
-    await publishSnapshot(page, { tick: 0 });
+    await publishSnapshot(page, { tick: 0, otherStreamName: "Изменился сосед" });
+    assert.equal(await page.locator('[data-stream-tab-id="stream-1"] .stream-tab-title').textContent(), "Изменился сосед");
     assert.equal(await page.locator(STREAM_TAB + " .stream-tab-title").evaluate(
       (title) => title.sameProjectionProbe === true,
     ), true, "an unchanged tab should keep its rendered content");
+    assert.equal(await page.locator("[data-stream-tabs-track]").evaluate(
+      track => track.sameProjectionProbe === true,
+    ), true, "a changed tab must not detach the rest of the track");
     // Несколько обновлений подряд, как при обычном опросе снимка.
     let last = before;
     for (let tick = 1; tick <= 4; tick += 1) {
