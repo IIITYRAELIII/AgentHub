@@ -93,10 +93,13 @@ export class CodexCompletionService {
     run.status = "finishing";
     const status = eventTurn?.status ?? "completed";
     const error = eventTurn?.error?.message;
-    const answer = await measureCodexTerminalPhase(
-      this.#d.commandTrace, run, completedTurnId, "codex-terminal-answer-read",
-      () => this.#d.completedAnswer(run, completedTurnId, eventTurn),
-    ) || (error ? `Ошибка: ${error}` : `Поток завершён: ${status}`);
+    let emptyFinal;
+    const measure = (stage, operation) => measureCodexTerminalPhase(
+      this.#d.commandTrace, run, completedTurnId, stage, operation,
+    );
+    const answer = await measure("codex-terminal-answer-read", () => this.#d.completedAnswer(
+      run, completedTurnId, eventTurn, { measure, onEmptyFinal: (proof) => { emptyFinal = proof; } },
+    )) || (error ? `Ошибка: ${error}` : `Поток завершён: ${status}`);
     this.#rememberTerminalAnswer(run, completedTurnId, answer, eventTurn);
     const tracker = this.#d.consumeTracker(completedTurnId);
     const forceSpeechButton = await measureCodexTerminalPhase(
@@ -119,6 +122,7 @@ export class CodexCompletionService {
       tracker,
       forceSpeechButton,
       description: "финальный ответ Codex",
+      ...(emptyFinal ? { emptyFinal } : {}),
     });
   }
 

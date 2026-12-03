@@ -83,6 +83,7 @@ export class CodexRunFinalizer {
     deliver,
     silent = false,
     description = "финальный ответ Codex",
+    emptyFinal = null,
   } = {}) {
     if (await measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-finalizer-check-internal",
@@ -146,14 +147,25 @@ export class CodexRunFinalizer {
         });
       }
     } : undefined;
+    const verifyAttachments = emptyFinal?.mayHaveAttachments === true;
+    const skipAttachmentProbe = emptyFinal?.mayHaveAttachments === false && !tracker.imageGenerationCount
+      && !run.generatedImageSources?.length;
     const resolveAttachments = (foreground = true) => measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
         foreground, onRolloutTiming, onRolloutLookup, imageGenerationCount: tracker.imageGenerationCount,
+        verifySnapshotCompleteness: !foreground && verifyAttachments,
       }),
     );
-    const generated = status === "completed" ? this.readGeneratedImages(run, completedTurnId) : null;
-    const responseAttachments = generated?.attachments ?? await resolveAttachments();
+    const captured = status === "completed" ? this.readGeneratedImages(run, completedTurnId) : null;
+    const responseAttachments = captured?.attachments ?? (skipAttachmentProbe ? [] : await resolveAttachments());
+    let generated = captured;
+    if (verifyAttachments) {
+      if (captured) generated = { ...captured, complete: false };
+      else if (run.generatedImageSources?.some((source) => source.type === "generated-path")) {
+        generated = { complete: false, expectedCount: responseAttachments.length };
+      }
+    }
     run.responseAttachments = responseAttachments;
     const responseAnnotationReferences = preferredResponseAnnotationReferences(
       tracker.responseAnnotationReferences,
