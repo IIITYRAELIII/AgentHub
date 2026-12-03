@@ -5816,15 +5816,22 @@ async function attachmentBlob(attachment, clientTraceId, { signal, previewLimit 
     const response = await fetch(directDataUrl, { signal });
     return { blob: await readBody(response), name: attachment?.name, type: attachment?.type };
   }
-  const access = id && !String(attachment?.url ?? "").trim()
-    ? await control("open-attachment", { id, clientTraceId }, { signal })
-    : attachment;
+  const webviewPreview = Boolean(previewLimit && vscode && id);
+  let access = attachment;
+  if (webviewPreview) {
+    access = await bridgeCall("resolve-attachment", { id });
+    signal?.throwIfAborted();
+    if (access?.id !== id || !access.url) throw new Error("Файл вложения недоступен");
+  } else if (id && !String(attachment?.url ?? "").trim()) {
+    access = await control("open-attachment", { id, clientTraceId }, { signal });
+  }
   const url = String(access?.url ?? attachment?.url ?? "").trim()
     || `/api/attachment/view?id=${encodeURIComponent(String(access?.id ?? ""))}`;
   if (!url || /id=$/u.test(url)) throw new Error("Файл вложения недоступен");
   await localSessionReady;
   const response = await hubFetch(url, {
-    headers: !previewLimit || sameOriginResource(url) ? authorizationHeaders() : {},
+    headers: !webviewPreview && (!previewLimit || sameOriginResource(url)) ? authorizationHeaders() : {},
+    ...(webviewPreview ? { credentials: "omit" } : {}),
     cache: "no-store",
     signal,
   }, true, clientTraceId);

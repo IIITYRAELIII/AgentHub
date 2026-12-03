@@ -498,7 +498,11 @@ test("VS Code shell permits only extension, selected runtime and attachment root
   harness.panel.webview.cspSource = "vscode-webview://test";
   harness.panel.webview.asWebviewUri = value => ({ toString: () => `vscode-webview-resource:${value.fsPath}` });
   const runtime = path.resolve(__dirname, "..");
-  const attachments = path.join(os.tmpdir(), "synthetic-attachment-root");
+  const attachments = path.join(os.tmpdir(), "synthetic attachment root");
+  const attachmentUrl = "https://file+.vscode-resource.vscode-cdn.net/fixture/synthetic%20attachment%20root";
+  const resourceUri = harness.panel.webview.asWebviewUri;
+  harness.panel.webview.asWebviewUri = value => value.fsPath === attachments
+    ? attachmentUrl : resourceUri(value);
   provider.currentBridge = async () => ({
     runtimeReleaseRoot: async () => runtime,
     attachmentDirectory: () => attachments,
@@ -509,6 +513,8 @@ test("VS Code shell permits only extension, selected runtime and attachment root
   assert.deepEqual([...provider.themes], THEMES);
   assert.equal(provider.panelRuntimeRoot, runtime);
   assert.ok(harness.panel.webview.html.includes("vscode-webview-resource:"));
+  const connectPolicy = /connect-src ([^;]+);/u.exec(harness.panel.webview.html)?.[1];
+  assert.equal(connectPolicy, `http://127.0.0.1:* http://localhost:* ${attachmentUrl}/`);
   assert.match(harness.panel.webview.html, /href="http:\/\/localhost:8787\/visualization-frame\.html"/u);
   assert.ok(!harness.panel.webview.html.includes("browser-device-auth.js"));
 });
@@ -1408,6 +1414,7 @@ test("VS Code resolves, opens, copies and offers saving only the exact attachmen
     await provider.handleControlMessage({ id: action, action, params: { id: "exact-attachment" } });
     assert.equal(harness.messages.at(-1).id, action);
     assert.equal(harness.messages.at(-1).ok, true);
+    if (action === "resolve-attachment") assert.deepEqual(opened, []);
   }
   assert.deepEqual(resolved, Array(4).fill("exact-attachment"));
   assert.equal(harness.messages[0].result.url, `vscode-webview-resource:${target}`);

@@ -15,7 +15,7 @@ import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { deviceSessionMessage, TrustedDeviceStore } from "../../src/infrastructure/persistence/trusted-device-store.mjs";
-import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
+import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const journal = () => ({ subscribe: () => () => {}, version: "local-files", html: () => "" });
 
@@ -375,6 +375,61 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     await server.close();
     await new Promise(resolve => remote.close(resolve));
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("VS Code previews an ID-only DOCX with web components disabled", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const id = "exact-report.docx";
+    const url = "https://file+.vscode-resource.vscode-cdn.net/fixture/attachments/exact-report.docx";
+    const diagnostics = await openFixture(page, {
+      fixtureHistory: {
+        provider: "codex", threadId: "thread-a", streamId: "stream-a",
+        items: [{ id: "document-turn", completed: true, status: "completed", terminalRevision: 1,
+          messages: [{ role: "agent", phase: "final_answer", itemId: "document-answer", text: "Report",
+            attachments: [{ id, name: "report.docx" }] }] }],
+        start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "document",
+      },
+    });
+    await page.evaluate(({ id, url }) => {
+      const bridge = window.__agentHubVscode;
+      const prior = bridge.postMessage.bind(bridge);
+      window.documentBridgeCalls = [];
+      bridge.postMessage = (message) => {
+        if (!["resolve-attachment", "open-attachment"].includes(message.action)) return prior(message);
+        window.documentBridgeCalls.push([message.action, message.params.id]);
+        const result = message.action === "resolve-attachment" ? { id, url } : { completed: true };
+        window.dispatchEvent(new MessageEvent("message", {
+          data: { type: "agenthub:control-result", id: message.id, ok: true, result },
+        }));
+      };
+    }, { id, url });
+    let reads = 0;
+    await page.route(url, route => {
+      reads++;
+      assert.equal(route.request().headers().authorization, undefined);
+      return route.fulfill({ contentType: "application/octet-stream", body: docxFixture(),
+        headers: { "Access-Control-Allow-Origin": "*" } });
+    });
+    const attachment = page.getByRole("button", { name: "Открыть report.docx" });
+    await attachment.waitFor();
+    assert.equal(reads, 0);
+    await attachment.click();
+    const viewer = page.locator("[data-attachment-viewer]");
+    await viewer.getByRole("heading", { name: "Документ Word" }).waitFor().catch(async error => {
+      throw new Error(await viewer.textContent(), { cause: error });
+    });
+    assert.equal(await viewer.locator("strong").textContent(), "Жирный текст");
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["resolve-attachment", id]]);
+    assert.equal(reads, 1);
+    await viewer.getByRole("button", { name: "Открыть файл", exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["resolve-attachment", id], ["open-attachment", id]]);
+    assert.deepEqual(diagnostics, []);
+  } finally {
+    await browser.close();
   }
 });
 
