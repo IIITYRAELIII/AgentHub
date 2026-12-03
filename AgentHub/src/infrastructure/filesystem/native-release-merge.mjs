@@ -1360,6 +1360,12 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
   // other invocations read their own authority and use the original Git owner.
   const ancestry = new Map();
   const immutableReads = new Map();
+  const projectionWrites = new Map();
+  const projectionWriteCommands = new Set([
+    ["hash-object", "-w", "--stdin"],
+    ["hash-object", "-t", "commit", "-w", "--stdin"],
+    ["mktree", "-z"],
+  ].map(args => JSON.stringify(args)));
   let retainedBytes = 0;
   const exactOid = value => /^[a-f0-9]{40}$/u.test(value);
   const proofGit = async (args, options) => {
@@ -1378,6 +1384,24 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
       }
       if (ancestry.get(key)) return "";
       throw failure("Retained Git object is not an ancestor");
+    }
+
+    // Repeat projection writes within this proof emit the same immutable object
+    // in the same Git database. Keep exact input bytes and never reuse failures.
+    if (typeof options?.input === "string" && Object.keys(options).length === 1) {
+      const key = JSON.stringify(args);
+      if (projectionWriteCommands.has(key)) {
+        const inputKey = key + "\0" + options.input;
+        const cached = projectionWrites.get(inputKey);
+        if (cached !== undefined) return cached;
+        const result = await git(args, options);
+        const bytes = Buffer.byteLength(inputKey);
+        if (typeof result === "string" && exactOid(result) && retainedBytes + bytes <= 8 * 1024 * 1024) {
+          projectionWrites.set(inputKey, result);
+          retainedBytes += bytes;
+        }
+        return result;
+      }
     }
 
     const objectRead = args.length === 3 && exactOid(object)
