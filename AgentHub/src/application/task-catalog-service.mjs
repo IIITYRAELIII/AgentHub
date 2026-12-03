@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 export class TaskCatalogService {
   #entries;
   #refreshedAt = 0;
@@ -6,12 +8,15 @@ export class TaskCatalogService {
   #invalidationRevision = 0;
   #builtInvalidationRevision = -1;
 
-  constructor({ initialEntries = [], cacheMs = 0, build, now = () => Date.now() } = {}) {
+  constructor({ initialEntries = [], cacheMs = 0, build, onPublished = () => {}, commandTrace = null,
+    now = () => Date.now() } = {}) {
     if (!Array.isArray(initialEntries)) throw new TypeError("initialEntries must be an array");
     if (typeof build !== "function") throw new TypeError("build is required");
     this.#entries = [...initialEntries];
     this.cacheMs = Math.max(0, Number(cacheMs) || 0);
     this.build = build;
+    this.onPublished = onPublished;
+    this.commandTrace = commandTrace;
     this.now = now;
   }
 
@@ -41,8 +46,9 @@ export class TaskCatalogService {
       return this.#entries;
     }
     const buildInvalidationRevision = this.#invalidationRevision;
+    const context = { traceCommandId: this.commandTrace ? `task-catalog:${randomUUID()}` : "" };
     const operation = Promise.resolve()
-      .then(() => this.build())
+      .then(() => this.build(context))
       .then((next) => {
         if (!Array.isArray(next)) throw new TypeError("task catalog builder must return an array");
         // An invalidated build cannot overwrite a newer acknowledged local change.
@@ -54,6 +60,11 @@ export class TaskCatalogService {
           ? this.now()
           : 0;
         this.#revision += 1;
+        this.commandTrace?.recordBestEffort?.({
+          commandId: context.traceCommandId, stage: "task-catalog-published", transport: "server-runtime",
+          outcome: "succeeded", metadata: { entryCount: next.length, revision: this.#revision },
+        });
+        this.onPublished(this.#entries, context);
         return this.#entries;
       });
     this.#refreshInFlight = operation;

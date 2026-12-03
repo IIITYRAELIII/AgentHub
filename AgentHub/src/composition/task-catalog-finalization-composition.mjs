@@ -1,4 +1,5 @@
-import { samePath } from "../infrastructure/filesystem/config.mjs";
+import { setImmediate } from "node:timers/promises";
+import { canonicalPath } from "../infrastructure/filesystem/config.mjs";
 import {
   taskCatalogTitleSignature,
 } from "../domain/task-catalog-titles.mjs";
@@ -24,13 +25,100 @@ export function createTaskCatalogFinalizationComposition({
   selectionStore,
   taskSyncStore,
   saveState,
+  commandTrace = null,
   logger = console,
 }) {
   let synchronizedTitleSignature = "";
   let titlesSynchronizedAt = 0;
   let titleProjectionPending = false;
+  let pendingCatalog = null;
+  let titleDrain = null;
 
-  async function finalize(mergedEntries) {
+  function span(stage, traceCommandId, metadata = {}) {
+    return commandTrace?.startBestEffortSpan?.({
+      commandId: traceCommandId, stage, transport: "server-runtime", metadata, recordStarted: true,
+    });
+  }
+
+  function reconcileTitles(entries, { traceCommandId = "" } = {}) {
+    const queue = span("task-catalog-title-queue", traceCommandId, { projectCount: projects.length });
+    pendingCatalog?.queue?.finish({ outcome: "succeeded", metadata: { superseded: true } });
+    pendingCatalog = {
+      entries: entries.map(({ provider, threadId, projectRoot, title }) => ({ provider, threadId, projectRoot, title })),
+      traceCommandId, queue,
+    };
+    // One in-flight catalog and the latest published catalog, independent of
+    // the refresh promise. A later rename is applied after an older write.
+    titleDrain ??= setImmediate().then(drainTitles);
+    return titleDrain;
+  }
+
+  async function drainTitles() {
+    try {
+      while (pendingCatalog) {
+        const { entries, traceCommandId, queue } = pendingCatalog;
+        pendingCatalog = null;
+        queue?.finish({ outcome: "succeeded" });
+        const run = span("task-catalog-title-reconcile", traceCommandId, {
+          projectCount: projects.length, titleCount: entries.length,
+        });
+        try {
+          await synchronizeTitles(entries, traceCommandId);
+          run?.finish({ outcome: titleProjectionPending ? "failed" : "succeeded" });
+        } catch (error) {
+          titleProjectionPending = true;
+          run?.finish({ outcome: "failed" });
+          logger.warn("Journal title reconciliation failed; it will be retried on the next catalog refresh.",
+            typeof error?.code === "string" ? error.code : "unknown");
+        }
+      }
+    } finally {
+      titleDrain = null;
+    }
+  }
+
+  async function synchronizeTitles(entries, traceCommandId) {
+    const signature = taskCatalogTitleSignature(entries);
+    if (!titleProjectionPending && signature === synchronizedTitleSignature
+      && Date.now() - titlesSynchronizedAt < titleReconcileIntervalMs) return;
+
+    const paths = new Map();
+    const keyFor = (value) => {
+      if (!paths.has(value)) {
+        const canonical = canonicalPath(value);
+        paths.set(value, process.platform === "win32" ? canonical.toLowerCase() : canonical);
+      }
+      return paths.get(value);
+    };
+    const titlesByProject = new Map(projects.map(({ path }) => [keyFor(path), []]));
+    for (const { provider, threadId, projectRoot, title } of entries) {
+      if (projectRoot) titlesByProject.get(keyFor(projectRoot))?.push({ provider, threadId, taskTitle: title });
+    }
+
+    let projectionDeferred = false;
+    for (const [projectIndex, project] of projects.entries()) {
+      const titles = titlesByProject.get(keyFor(project.path));
+      const projectSpan = span("task-catalog-title-project", traceCommandId, { projectIndex, titleCount: titles.length });
+      try {
+        await workLogUsageStore.synchronizeTaskTitlesAndProject({
+          titles, projectRoot: project.path, journalDatabaseFile, projectionProjectRoots, traceCommandId,
+        });
+        projectSpan?.finish({ outcome: "succeeded" });
+      } catch (error) {
+        projectSpan?.finish({ outcome: "failed" });
+        if (error?.code !== "JOURNAL_PROJECTION_CONFLICT") throw error;
+        projectionDeferred = true;
+        logger.warn("Journal title projection deferred after a revision conflict; the catalog is already saved.");
+      }
+    }
+    titleProjectionPending = projectionDeferred;
+    if (!projectionDeferred) {
+      synchronizedTitleSignature = signature;
+      titlesSynchronizedAt = Date.now();
+    }
+  }
+
+  async function finalize(mergedEntries, { traceCommandId = "" } = {}) {
     let nextCatalog = mergedEntries;
     for (const entry of nextCatalog) {
       entry.displayTitle = taskDisplayTitle(entry);
@@ -42,40 +130,6 @@ export function createTaskCatalogFinalizationComposition({
       });
     }
     nextCatalog = statusTaskEntries(nextCatalog, nextCatalog.length);
-    const nextTitleSignature = taskCatalogTitleSignature(nextCatalog);
-    const shouldSynchronizeTitles = titleProjectionPending || nextTitleSignature !== synchronizedTitleSignature
-      || Date.now() - titlesSynchronizedAt >= titleReconcileIntervalMs;
-    if (shouldSynchronizeTitles) {
-      let projectionDeferred = false;
-      for (const project of projects) {
-        try {
-          await workLogUsageStore.synchronizeTaskTitlesAndProject({
-            titles: nextCatalog
-              .filter((entry) => samePath(entry.projectRoot, project.path))
-              .map((entry) => ({
-                provider: entry.provider,
-                threadId: entry.threadId,
-                taskTitle: entry.title,
-              })),
-            projectRoot: project.path,
-            journalDatabaseFile,
-            projectionProjectRoots,
-          });
-        } catch (error) {
-          if (error?.code !== "JOURNAL_PROJECTION_CONFLICT") throw error;
-          projectionDeferred = true;
-          logger.warn("Journal title projection deferred after a revision conflict; task catalog refresh continues.");
-        }
-      }
-      // A derived journal conflict must not discard the current provider catalog.
-      // Keep reconciliation dirty so its existing owner retries the same titles.
-      titleProjectionPending = projectionDeferred;
-      if (!projectionDeferred) {
-        synchronizedTitleSignature = nextTitleSignature;
-        titlesSynchronizedAt = Date.now();
-      }
-    }
-
     let titleChanged = false;
     for (const run of taskRuns.values()) {
       const entry = nextCatalog.find((item) => catalogEntryIsSelected(item, run));
@@ -93,11 +147,18 @@ export function createTaskCatalogFinalizationComposition({
       selectionStore.setTitle(current.displayTitle);
       titleChanged = true;
     }
-    await taskSyncStore.recordCatalog(nextCatalog);
-    await taskSyncStore.save();
-    if (titleChanged) await saveState();
+    const save = span("task-catalog-durable-save", traceCommandId, { entryCount: nextCatalog.length });
+    try {
+      await taskSyncStore.recordCatalog(nextCatalog);
+      await taskSyncStore.save();
+      if (titleChanged) await saveState();
+      save?.finish({ outcome: "succeeded" });
+    } catch (error) {
+      save?.finish({ outcome: "failed" });
+      throw error;
+    }
     return nextCatalog;
   }
 
-  return { finalize };
+  return { finalize, reconcileTitles };
 }
