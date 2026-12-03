@@ -435,3 +435,52 @@ test("expired detached bytes retain quota across removal failure and restart", a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+
+test("cancelling ready upload retains quota when its original staging directory is locked", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-upload-cancel-quota-"));
+  const bytes = Buffer.from("12345678");
+  const metadata = { uploadId: randomUUID(), name: "ready.txt", size: bytes.length };
+  const next = { ...metadata, uploadId: randomUUID(), name: "next.txt" };
+  const blocked = async () => { throw Object.assign(new Error("Fixture staging locked"), { code: "EBUSY" }); };
+  const options = { attachmentDirectory: root,
+    limits: { ...attachmentUploadLimits(), maxUploads: 2, maxTotalBytes: 8 } };
+  let service = new AttachmentUploadService({ ...options, renameStaging: blocked, removeStaging: blocked });
+  try {
+    await service.begin("alice", metadata);
+    await service.putChunk("alice", metadata.uploadId, 0, bytes, sha(bytes));
+    const ready = await service.complete("alice", metadata.uploadId);
+    assert.equal(ready.status, "ready");
+    assert.deepEqual(await readFile(ready.path), bytes);
+    await assert.rejects(service.cancel("alice", metadata.uploadId), { code: "EBUSY" });
+    await assert.rejects(service.begin("alice", next), { statusCode: 429 });
+    await service.close();
+
+    service = new AttachmentUploadService({ ...options, renameStaging: blocked, removeStaging: blocked });
+    await assert.rejects(service.begin("alice", next), { statusCode: 429 });
+    await service.close();
+
+    const reclaimed = Promise.withResolvers();
+    service = new AttachmentUploadService({ ...options, cleanupIntervalMs: 10,
+      removeStaging: async (directory, flags) => {
+        await rm(directory, flags);
+        reclaimed.resolve();
+      },
+    });
+    let timer;
+    try {
+      await Promise.race([
+        reclaimed.promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Cancelled staging cleanup did not resume")), 1000);
+        }),
+      ]);
+    } finally { clearTimeout(timer); }
+    assert.equal((await service.begin("alice", next)).status, "uploading");
+    assert.equal((await service.status("alice", metadata.uploadId)).status, "cancelled");
+    assert.deepEqual(await readFile(ready.path), bytes);
+  } finally {
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -84,13 +84,14 @@ export class AttachmentUploadService {
   #reclaimPending = null;
   #readStream;
   #removeStaging;
+  #renameStaging;
   #timer;
   #cursor = null;
   #closed = false;
 
   constructor({
     attachmentDirectory, limits = attachmentUploadLimits(), now = Date.now, cleanupIntervalMs = 60_000,
-    readStream = createReadStream, removeStaging = rm,
+    readStream = createReadStream, removeStaging = rm, renameStaging = rename,
   }) {
     this.#root = path.resolve(attachmentDirectory);
     this.#staging = path.join(this.#root, ".uploads");
@@ -98,6 +99,7 @@ export class AttachmentUploadService {
     this.#now = now;
     this.#readStream = readStream;
     this.#removeStaging = removeStaging;
+    this.#renameStaging = renameStaging;
     this.#timer = setInterval(() => {
       if (this.#closed || this.#cleanupPending) return;
       this.#cleanupPending = this.#cleanupNextUser().catch(() => {}).finally(() => { this.#cleanupPending = null; });
@@ -171,21 +173,24 @@ export class AttachmentUploadService {
     return path.join(this.#directory(user), RETIRED_STAGING_PREFIX + this.#id(uploadId));
   }
 
-  async #hasRetiredStaging(user, uploadId) {
-    try {
-      await measured("storageStagingQuota", () => lstat(this.#retiredStagingPath(user, uploadId)));
-      return true;
-    } catch (error) {
-      if (error.code === "ENOENT") return false;
-      throw error;
+  async #hasStaging(user, uploadId) {
+    const original = path.join(this.#directory(user), this.#id(uploadId));
+    for (const directory of [this.#retiredStagingPath(user, uploadId), original]) {
+      try {
+        await measured("storageStagingQuota", () => lstat(directory));
+        return true;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
     }
+    return false;
   }
 
   async #detachStaging(user, uploadId, stage) {
     const original = path.join(this.#directory(user), this.#id(uploadId));
     const detached = this.#retiredStagingPath(user, uploadId);
     try {
-      await measured("storageCleanup", () => measured(stage, () => rename(original, detached)));
+      await measured("storageCleanup", () => measured(stage, () => this.#renameStaging(original, detached)));
     } catch (error) {
       if (error.code === "ENOENT") return;
       throw error;
@@ -202,11 +207,11 @@ export class AttachmentUploadService {
     for (let record of records) {
       if (record.status !== "expired" && record.expiresAt <= now) {
         await this.#detachStaging(user, record.uploadId, "storageExpiryDetach");
-        const stagingSize = await this.#hasRetiredStaging(user, record.uploadId) ? record.size : 0;
+        const stagingSize = await this.#hasStaging(user, record.uploadId) ? record.size : 0;
         record = { uploadId: record.uploadId, status: "expired", received: [], expiresAt: record.expiresAt,
           tombstoneUntil: now + TOMBSTONE_MS, ...(stagingSize > 0 ? { stagingSize } : {}) };
         changed = true;
-      } else if (record.stagingSize > 0 && !await this.#hasRetiredStaging(user, record.uploadId)) {
+      } else if (record.stagingSize > 0 && !await this.#hasStaging(user, record.uploadId)) {
         const { stagingSize, ...cleared } = record;
         record = cleared;
         changed = true;
@@ -232,14 +237,15 @@ export class AttachmentUploadService {
       const user = entry.name;
       await this.#run(user, async () => {
         const records = await this.#expire(user, await this.#load(user));
-        const ready = new Set(records.filter((record) => record.status === "ready").map((record) => record.uploadId));
+        const reclaimable = new Set(records.filter((record) => record.status === "ready"
+          || record.stagingSize > 0).map((record) => record.uploadId));
         const directory = this.#directory(user);
         for (const child of await readdir(directory, { withFileTypes: true })) {
           if (!child.isDirectory()) continue;
           if (child.name.startsWith(RETIRED_STAGING_PREFIX)
             && UUID.test(child.name.slice(RETIRED_STAGING_PREFIX.length))) {
             this.#queueStagingReclaim(path.join(directory, child.name));
-          } else if (ready.has(child.name)) {
+          } else if (reclaimable.has(child.name)) {
             await this.#detachStaging(user, child.name, "storageReadyDetach").catch(() => {});
           }
         }
@@ -322,8 +328,8 @@ export class AttachmentUploadService {
       return { records, record: previous };
     }
     if (attemptedAtMs !== undefined && now >= attemptedAtMs + this.#limits.ttlMs) throw failure("Upload attempt expired", 410, "expired");
-    // Expiration removes the logical upload, but its detached staging owns quota
-    // until the cleanup owner has removed the directory.
+    // Expiration and cancellation release quota after the cleanup owner has
+    // removed both possible staging paths.
     const reserved = records.filter((item) => item.status === "uploading" || item.status === "ready"
       || item.stagingSize > 0);
     if (reserved.length >= this.#limits.maxUploads
@@ -482,11 +488,11 @@ export class AttachmentUploadService {
     const key = `${user}:${id}`;
     const result = this.#run(user, async () => {
       const { records, record } = await this.#record(user, id);
-      if (record.status === "ready" && await this.#hasRetiredStaging(user, id)) record.stagingSize = record.size;
+      if (await this.#hasStaging(user, id)) record.stagingSize = record.size;
       record.status = "cancelled";
       delete record.path; delete record.sha256;
       await this.#save(user, records);
-      await measured("storageCleanup", () => rm(path.join(this.#directory(user), id), { recursive: true, force: true }));
+      await measured("storageCleanup", () => this.#removeStaging(path.join(this.#directory(user), id), { recursive: true, force: true }));
       return this.#view(record);
     }, timings);
     this.#pendingCancels.set(key, result);
