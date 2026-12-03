@@ -121,6 +121,8 @@ export function createRunCompletionComposition({
     terminalCommits,
     runLifecycleTerminals,
     taskRuns,
+    attachmentRecoveryStore: terminalStore,
+    resolveCodexTerminalAttachments,
     persistHistory: persistManagedRunHistory,
     readHistoryProjection,
     readHistoryTerminal: identity => terminalStore.get(identity, { maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES }),
@@ -156,7 +158,7 @@ export function createRunCompletionComposition({
     completeRun: (run) => managedRunLifecycle.complete(run),
     resolveTerminalAttachments: resolveCodexTerminalAttachments,
     readGeneratedImages: readCodexGeneratedImages,
-    repairTerminalAttachments: (...args) => turnEndDelivery.reconcileResponseAttachments(...args),
+    holdAttachmentRecovery: (identity) => turnEndDelivery.holdAttachmentRecovery(identity),
   });
 
   return {

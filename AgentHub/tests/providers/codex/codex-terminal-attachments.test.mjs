@@ -488,6 +488,53 @@ test("known ImageGen recovery imports exact parser provenance without rereading 
   }]);
 });
 
+test("background completeness verification keeps Stop hook sources and reads the exact late image", async () => {
+  const early = { type: "generated-path", value: "C:/generated/early.png" };
+  const savedEarly = { ...early, value: "c:/generated/early.png" };
+  const late = { type: "generated-path", value: "C:/generated/late.png" };
+  const calls = [];
+  let settled = 0;
+  const resolver = createCodexTerminalAttachmentResolver({
+    readRolloutActivity: async (file) => {
+      calls.push(["background", file]);
+      return { terminalStatusesByTurnId: { "turn-1": "completed" }, generatedImageSources: {
+        "turn-1": [early, late],
+        "other-turn": [{ type: "generated-path", value: "C:/generated/other.png" }],
+      } };
+    },
+    readTerminalRolloutActivity: async () => assert.fail("verification used the foreground reader"),
+    importAttachments: async (sources) => {
+      calls.push(["import", sources.map(({ value }) => value)]);
+      return sources.map(({ value }) => ({ id: path.win32.basename(value) }));
+    },
+    retryDelaysMs: [0],
+  });
+  const result = await resolver({ rolloutPath: "C:/rollout.jsonl", generatedImageSources: [savedEarly] },
+    "turn-1", { verifySnapshotCompleteness: true, onSettled: () => { settled++; } });
+  assert.deepEqual(result, [{ id: "early.png" }, { id: "late.png" }]);
+  assert.equal(settled, 1);
+  assert.deepEqual(calls, [
+    ["import", [savedEarly.value]],
+    ["background", "C:/rollout.jsonl"],
+    ["import", [early.value, late.value]],
+  ]);
+});
+
+test("background completeness verification preserves a known image if the rollout is unavailable", async () => {
+  const early = { type: "generated-path", value: "C:/generated/early.png" };
+  const errors = [];
+  const resolver = createCodexTerminalAttachmentResolver({
+    readRolloutActivity: async () => { throw new Error("unavailable"); },
+    importAttachments: async (sources) => sources.map(({ value }) => ({ id: value })),
+    retryDelaysMs: [0],
+    logger: { error: (...args) => errors.push(args) },
+  });
+  const result = await resolver({ rolloutPath: "C:/rollout.jsonl", generatedImageSources: [early] },
+    "turn-1", { verifySnapshotCompleteness: true });
+  assert.deepEqual(result, [{ id: early.value }]);
+  assert.equal(errors.length, 1);
+});
+
 test("terminal resolver retries until the exact rollout final is visible", async () => {
   const savedPath = "C:/generated/direct.png";
   const completeActivity = parseCodexRolloutActivity([

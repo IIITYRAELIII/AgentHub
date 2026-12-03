@@ -1,4 +1,6 @@
 import { emptyTokenUsage, formatTurnTokenUsage } from "../../domain/token-usage.mjs";
+import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
+import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
 import { normalizedCompletion, turnEndKey } from "../../application/turn-end-notifications.mjs";
 import { conciseTurnTitle } from "../../application/turn-title.mjs";
 import { codexTerminalTraceInput, measureCodexTerminalPhase } from "./codex-terminal-trace.mjs";
@@ -47,7 +49,8 @@ export class CodexRunFinalizer {
     completeRun,
     resolveTerminalAttachments = async () => [],
     readGeneratedImages = () => null,
-    repairTerminalAttachments,
+    repairTerminalAttachments = null,
+    holdAttachmentRecovery = null,
     formatUsage = formatTurnTokenUsage,
     titleForAnswer = conciseTurnTitle,
     logger = console,
@@ -69,6 +72,7 @@ export class CodexRunFinalizer {
     this.resolveTerminalAttachments = resolveTerminalAttachments;
     this.readGeneratedImages = readGeneratedImages;
     this.repairTerminalAttachments = repairTerminalAttachments;
+    this.holdAttachmentRecovery = holdAttachmentRecovery;
     this.formatUsage = formatUsage;
     this.titleForAnswer = titleForAnswer;
     this.logger = logger;
@@ -83,6 +87,7 @@ export class CodexRunFinalizer {
     deliver,
     silent = false,
     description = "финальный ответ Codex",
+    emptyFinal = null,
   } = {}) {
     if (await measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-finalizer-check-internal",
@@ -146,14 +151,41 @@ export class CodexRunFinalizer {
         });
       }
     } : undefined;
+    const verifyAttachments = emptyFinal?.mayHaveAttachments === true;
+    const skipAttachmentProbe = emptyFinal?.mayHaveAttachments === false && !tracker.imageGenerationCount
+      && !run.generatedImageSources?.length;
     const resolveAttachments = (foreground = true) => measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
         foreground, onRolloutTiming, onRolloutLookup, imageGenerationCount: tracker.imageGenerationCount,
+        verifySnapshotCompleteness: !foreground && verifyAttachments,
       }),
     );
-    const generated = status === "completed" ? this.readGeneratedImages(run, completedTurnId) : null;
-    const responseAttachments = generated?.attachments ?? await resolveAttachments();
+    const captured = status === "completed" ? this.readGeneratedImages(run, completedTurnId) : null;
+    const capturedSources = new Map((captured?.sources ?? []).map(source => [
+      generatedImagePathIdentity(source.value), source,
+    ]));
+    const savedSources = (run.generatedImageSources ?? []).filter(source => source?.type === "generated-path");
+    const generatedImageSources = new Map(savedSources.map(source => [
+      generatedImagePathIdentity(source.value), source,
+    ]));
+    for (const [key, source] of capturedSources) generatedImageSources.set(key, source);
+    const expectedImages = Math.max(tracker.imageGenerationCount || 0, generatedImageSources.size,
+      captured?.expectedCount ?? 0);
+    const nativeCaptureComplete = captured?.complete === true && !verifyAttachments
+      && capturedSources.size >= expectedImages
+      && savedSources.every(source => capturedSources.has(generatedImagePathIdentity(source.value)));
+    const captureComplete = nativeCaptureComplete && captured.attachments.length >= expectedImages;
+    const attachmentRecovery = this.holdAttachmentRecovery && !captureComplete && (!skipAttachmentProbe || captured) ? {
+      startedAt: run.startedAt ?? null,
+      rolloutPath: run.rolloutPath ?? null,
+      generatedImageSources: [...generatedImageSources.values()],
+      imageGenerationCount: expectedImages,
+      nativeCaptureComplete,
+    } : null;
+    const responseAttachments = captured || skipAttachmentProbe || attachmentRecovery
+      ? mergeTerminalResponseAttachments(run.responseAttachments, captured?.attachments)
+      : await resolveAttachments();
     run.responseAttachments = responseAttachments;
     const responseAnnotationReferences = preferredResponseAnnotationReferences(
       tracker.responseAnnotationReferences,
@@ -208,10 +240,13 @@ export class CodexRunFinalizer {
     const shouldDeliver = deliver ?? (run.telegramDeliveryRequested !== false);
     const message = [visibleAnswer, this.formatUsage(resolvedTracker)].filter(Boolean).join("\n\n");
     const telegramRequested = shouldDeliver && Number.isSafeInteger(completion.chatId) && completion.chatId !== 0;
+    const releaseAttachmentRecovery = attachmentRecovery && this.holdAttachmentRecovery(identity);
     let committed;
     try {
       committed = await this.commitTerminal(completion, {
         run,
+        attachmentRecovery,
+        preserveResponseAttachments: Boolean(this.holdAttachmentRecovery),
         channelIntents: {
           telegram: {
             requested: telegramRequested,
@@ -238,6 +273,7 @@ export class CodexRunFinalizer {
         },
       });
     } catch (error) {
+      releaseAttachmentRecovery?.();
       // The exact provider terminal is replayable by the existing observation
       // and audit owners. Keep the run eligible for that replay if durability
       // is temporarily unavailable; a one-shot event must not strand the lane
@@ -270,28 +306,34 @@ export class CodexRunFinalizer {
       stage,
       metadata: { ...releaseTrace.metadata, terminalRevision: run.terminalRevision },
     }, operation) ?? operation();
-    await measureRelease("terminal-prepare-admission-release", () => this.markRunCompleted(run));
-    this.turnStarts.delete(startKey);
-    // The durable terminal owns delivery retries. Release admission and start
-    // reserved post-turn maintenance before optional outbox materialization.
-    await measureRelease("terminal-admission-release", () => this.completeRun(run));
-    const expectedImages = generated && Math.max(generated.expectedCount, tracker.imageGenerationCount || 0,
-      run.generatedImageSources?.length || 0);
-    const needsRollout = generated && (!generated.complete || generated.expectedCount < expectedImages);
-    if (generated && (needsRollout || responseAttachments.length < expectedImages) && this.repairTerminalAttachments) {
-      // The exact native item owns the early import. An unfinished copy can
-      // enrich the same durable final without delaying text or admission.
-      void measureCodexTerminalPhase(this.commandTrace, run, completedTurnId, "codex-image-terminal-enrichment",
-        async () => {
-          const available = generated.finish ? await generated.finish() : responseAttachments;
-          const fallback = needsRollout || available.length < expectedImages ? await resolveAttachments(false) : [];
-          const attachments = [...new Map([...fallback, ...available]
-            .filter((attachment) => !attachment.missing).map((attachment) => [attachment.id, attachment])).values()];
-          if (attachments.length) await this.repairTerminalAttachments(identity, {
-            expectedCount: Math.max(expectedImages, attachments.length),
-            resolveAttachments: () => attachments,
-          });
-        }).catch(() => this.logger.warn?.("Cannot enrich Codex ImageGen attachments for the exact terminal"));
+    let released = false;
+    try {
+      await measureRelease("terminal-prepare-admission-release", () => this.markRunCompleted(run));
+      this.turnStarts.delete(startKey);
+      // The durable terminal owns delivery retries. Release admission and start
+      // reserved post-turn maintenance before optional outbox materialization.
+      released = await measureRelease("terminal-admission-release", () => this.completeRun(run)) !== false;
+    } finally {
+      if (released || run.admissionSlotReleased === true) releaseAttachmentRecovery?.();
+    }
+    // Standalone finalizers can supply immediate enrichment without a durable
+    // recovery owner. The Hub composition uses only the durable queue.
+    if (!this.holdAttachmentRecovery && this.repairTerminalAttachments) {
+      const needsRollout = captured
+        ? verifyAttachments || !captured.complete || captured.expectedCount < expectedImages
+        : verifyAttachments && savedSources.length > 0;
+      if (needsRollout || captured?.finish) {
+        void measureCodexTerminalPhase(this.commandTrace, run, completedTurnId, "codex-image-terminal-enrichment",
+          async () => {
+            const available = captured?.finish ? await captured.finish() : responseAttachments;
+            const fallback = needsRollout || available.length < expectedImages ? await resolveAttachments(false) : [];
+            const attachments = mergeTerminalResponseAttachments(available, fallback).filter(item => !item.missing);
+            if (attachments.length) await this.repairTerminalAttachments(identity, {
+              expectedCount: Math.max(expectedImages, attachments.length),
+              resolveAttachments: () => attachments,
+            });
+          }).catch(() => this.logger.warn?.("Cannot enrich Codex ImageGen attachments for the exact terminal"));
+      }
     }
     let deliveryResult = null;
     try {

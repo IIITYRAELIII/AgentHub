@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
-import { normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence } from "../domain/provider-run-terminal.mjs";
+import {
+  mergeTerminalResponseAttachments, normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence,
+  terminalResponseAttachmentKey,
+} from "../domain/provider-run-terminal.mjs";
 import { providerTurnAcceptance } from "../domain/task-runs.mjs";
 import { providerTerminalCompletionTime, terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 
@@ -66,15 +69,10 @@ function responseAttachments(value) {
   return Array.isArray(value) ? value.map((item) => structuredClone(item)) : [];
 }
 
-function attachmentKey(value) {
-  return String(value?.id ?? value?.path ?? value?.url ?? "").trim()
-    || JSON.stringify(value ?? null);
-}
-
 function sameAttachments(left, right) {
   if (left.length !== right.length) return false;
   return left.every((item, index) => (
-    attachmentKey(item) === attachmentKey(right[index])
+    terminalResponseAttachmentKey(item) === terminalResponseAttachmentKey(right[index])
     && (item?.missing === true) === (right[index]?.missing === true)
   ));
 }
@@ -88,7 +86,7 @@ function richerAttachments(current, candidate) {
   if (candidate.length > current.length) return candidate;
   if (candidate.length < current.length) return current;
   const sameIdentity = candidate.every((item, index) => (
-    attachmentKey(item) === attachmentKey(current[index])
+    terminalResponseAttachmentKey(item) === terminalResponseAttachmentKey(current[index])
   ));
   if (!sameIdentity) return current;
   const currentMissing = current.filter((item) => item?.missing === true).length;
@@ -202,6 +200,8 @@ export class TerminalTurnCommitService {
   async commit(completion, {
     run = null,
     channelIntents = {},
+    attachmentRecovery = null,
+    preserveResponseAttachments = false,
     expectedTerminalRevision = null,
   } = {}) {
     if (!completion?.provider || !completion?.threadId || !completion?.turnId) {
@@ -277,6 +277,8 @@ export class TerminalTurnCommitService {
           ...(completionIdentity.conflicted ? { commandIdentityConflicted: true } : {}),
         },
         channels: channelIntents,
+        attachmentRecovery,
+        preserveResponseAttachments,
         ...Number.isSafeInteger(expectedTerminalRevision)
           ? { expectedTerminalRevision }
           : {},
@@ -354,6 +356,7 @@ export class TerminalTurnCommitService {
     expectedCount = 1,
     resolveAttachments,
     maximumAttempts = 4,
+    mergeRecovered = false,
   } = {}) {
     if (typeof resolveAttachments !== "function") {
       throw new TypeError("terminal attachment resolver is required");
@@ -370,7 +373,10 @@ export class TerminalTurnCommitService {
     );
     let recovered = richerAttachments(completionAttachments, historyAttachments);
     let authoritativeRecovery = false;
-    if (recovered.length < targetCount) {
+    if (mergeRecovered) {
+      recovered = mergeTerminalResponseAttachments(mergeTerminalResponseAttachments(completionAttachments, historyAttachments),
+        responseAttachments(await resolveAttachments()));
+    } else if (recovered.length < targetCount) {
       const resolved = responseAttachments(await resolveAttachments());
       authoritativeRecovery = generatedOutputAttachments(resolved).length >= targetCount;
       recovered = authoritativeRecovery ? resolved : richerAttachments(recovered, resolved);
@@ -399,9 +405,10 @@ export class TerminalTurnCommitService {
         currentHistoryAttachments,
       );
       const currentGenerated = generatedOutputAttachments(currentBest);
-      const desired = authoritativeRecovery && (
-        currentGenerated.length < targetCount || currentGenerated.length !== currentBest.length
-      ) ? recovered : richerAttachments(currentBest, recovered);
+      const desired = mergeRecovered
+        ? mergeTerminalResponseAttachments(mergeTerminalResponseAttachments(currentCompletionAttachments, currentHistoryAttachments), recovered)
+        : authoritativeRecovery && (currentGenerated.length < targetCount || currentGenerated.length !== currentBest.length)
+          ? recovered : richerAttachments(currentBest, recovered);
       if (sameAttachments(currentCompletionAttachments, desired)
         && sameAttachments(currentHistoryAttachments, desired)) {
         return { enriched: false, terminal, outbox: null };

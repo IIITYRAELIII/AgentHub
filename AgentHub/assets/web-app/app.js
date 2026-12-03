@@ -1543,7 +1543,17 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
   }
   /* У вкладки Stream анимацию несёт собственный слой статуса, поэтому он
      переносится в обновлённое содержимое вместо заново созданного. */
-  node.replaceChildren(...next.childNodes);
+  const previousChildren = [...node.childNodes];
+  const nextChildren = [...next.childNodes];
+  const effect = nextChildren.find(child => child.matches?.(STREAM_STATUS_LAYER_SELECTOR));
+  // The effect layer can already have been moved out by streamEffectLayer.
+  // Compare the remaining presentation in order and retain unchanged nodes.
+  const comparable = effect && !previousChildren.includes(effect)
+    ? nextChildren.filter(child => child !== effect) : nextChildren;
+  if (previousChildren.length === comparable.length
+    && previousChildren.every((child, index) => child.isEqualNode(comparable[index]))) {
+    if (effect && !previousChildren.includes(effect)) node.prepend(effect);
+  } else node.replaceChildren(...nextChildren);
   const times = next.hasAttribute("data-answer-arrived") && !sameAnswer
     ? new Map([...previous.times].filter(([key]) => !previous.answerKeys.has(key)))
     : previous.times;
@@ -4599,6 +4609,9 @@ function syncStreamTabsOverflow() {
   menuItems.forEach((item, index) => { item.hidden = index < visible; });
 }
 
+let renderedStreamTabsLayout = "";
+const renderedStreamTabPresentation = new WeakMap();
+
 function renderStreamTabs() {
   if (!streamTabs) return;
   const selected = currentTask();
@@ -4616,9 +4629,9 @@ function renderStreamTabs() {
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     delete streamTabs.dataset.workspaceId;
+    renderedStreamTabsLayout = "";
     return;
   }
-  reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
   const overflowMenuOpen = window.AgentHubStreamTabs.preserveStreamOverflowMenuOpen(
     streamTabs.dataset.workspaceId,
     workspaceId,
@@ -4629,14 +4642,14 @@ function renderStreamTabs() {
   const ordered = orderedWorkspaceStreams(streams, workspaceId);
   const pinnedIds = window.AgentHubStreamTabs.pinnedWorkspaceStreamIds(state.selection, workspaceId);
   const open = new Set(state.openStreamsByWorkspace.get(workspaceId) ?? []);
-  const createTab = el("button", {
-    type: "button",
-    class: "stream-tab-utility stream-tab-create",
-    "data-action": "stream-create",
-    "data-workspace-id": workspaceId,
-    title: "Создать поток и настроить будущий чат",
-    "aria-label": "Новый поток",
-  }, [window.AgentHubStreamTabs.createPhosphorIcon(document, "plus", "stream-tab-create-mark")]);
+  const draggable = window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null;
+  const layout = JSON.stringify([workspaceId, streamOrderMode, draggable, ordered.map(stream => stream.id)]);
+  const existingTrack = streamTabs.querySelector("[data-stream-tabs-track]");
+  const existingMenu = streamTabs.querySelector("[data-stream-tabs-overflow-menu]");
+  const retainLayout = layout === renderedStreamTabsLayout
+    && existingTrack?.children.length === ordered.length && existingMenu?.children.length === ordered.length;
+  if (!retainLayout) reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
+  let updated = false;
   const overflowItems = [];
   const groups = ordered.map((stream, index) => {
     const task = representativeStreamTask(stream);
@@ -4675,6 +4688,18 @@ function renderStreamTabs() {
       "aria-label": [streamName, agentLabel, task?.modelLabel, statusLabel].filter(Boolean).join(". "),
       title,
     };
+    const lastActivity = task?.lastActivity;
+    const answerIdentity = cardAnswerIdentity(task ? [task] : []);
+    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity]);
+    const oldGroup = retainLayout ? existingTrack.children[index] : null;
+    const oldButton = oldGroup?.querySelector(".stream-tab");
+    if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
+    if (oldButton) reusableStreamTabs.set(stream.id, {
+      node: oldButton,
+      ...statusAnimationSnapshot(oldButton),
+      answerIdentity: renderedCardAnswerIdentities.get(oldButton) ?? "",
+    });
+    const timeTitle = lastActivity ? new Date(lastActivity).toLocaleString("ru-RU") : "";
     const content = () => [
       el("span", {
         class: "provider-dot",
@@ -4691,23 +4716,33 @@ function renderStreamTabs() {
       el("span", {
         class: `task-time${statusState === "failed" ? " is-failed" : ""}`,
         text: time,
-        title: task?.lastActivity ? new Date(task.lastActivity).toLocaleString("ru-RU") : "",
+        title: timeTitle,
       }),
     ];
     const button = adoptRenderedCard(reusableStreamTabs, stream.id, el("button", {
       ...attributes,
       class: "stream-tab",
-      draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
+      draggable,
     }, [
       ...streamEffectLayers(reusableStreamTabs.get(stream.id)),
       el("span", { class: "stream-tab-card" }, content()),
-    ]), cardAnswerIdentity(task ? [task] : []));
-    overflowItems.push(el("button", {
+    ]), answerIdentity);
+    renderedStreamTabPresentation.set(button, presentation);
+    const oldOverflowItem = oldGroup ? existingMenu.children[index] : null;
+    const overflowItem = el("button", {
       ...attributes,
       class: "stream-overflow-item",
-      draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
-      hidden: true,
-    }, content()));
+      draggable,
+      hidden: oldOverflowItem?.hidden ?? true,
+    }, content());
+    if (oldGroup) {
+      oldGroup.toggleAttribute("data-current", task?.id === selected.id);
+      if (button !== oldButton) oldGroup.append(button);
+      oldOverflowItem.replaceWith(overflowItem);
+      updated = true;
+      return oldGroup;
+    }
+    overflowItems.push(overflowItem);
     return el("span", {
       class: "stream-tab-group",
       "data-current": task?.id === selected.id ? "" : null,
@@ -4716,6 +4751,20 @@ function renderStreamTabs() {
       button,
     ]);
   });
+  if (retainLayout) {
+    streamTabs.hidden = false;
+    resumeAdoptedCardAnimations();
+    if (updated) scheduleStreamTabsOverflow();
+    return;
+  }
+  const createTab = el("button", {
+    type: "button",
+    class: "stream-tab-utility stream-tab-create",
+    "data-action": "stream-create",
+    "data-workspace-id": workspaceId,
+    title: "Создать поток и настроить будущий чат",
+    "aria-label": "Новый поток",
+  }, [window.AgentHubStreamTabs.createPhosphorIcon(document, "plus", "stream-tab-create-mark")]);
   const leftControls = el("span", { class: "stream-tabs-controls" }, [createTab]);
   const track = el("span", { class: "stream-tabs-track", "data-stream-tabs-track": "" }, groups);
   const overflowButton = el("button", {
@@ -4741,6 +4790,7 @@ function renderStreamTabs() {
     hidden: true,
   }, [overflowButton, overflowMenu]);
   streamTabs.dataset.workspaceId = workspaceId;
+  renderedStreamTabsLayout = layout;
   streamTabs.replaceChildren(leftControls, track, overflow);
   window.AgentHubCommandTrace.countStreamCardRenders({ tabs: groups.length });
   reusableStreamTabs = new Map();
@@ -6075,6 +6125,89 @@ let activeChatId = null;
 let activeChatHistoryBinding = "";
 const INITIAL_MESSAGE_RENDER_LIMIT = 40;
 const MESSAGE_RENDER_PAGE_SIZE = 40;
+const RETAINED_CHAT_DOM_LIMIT = 2;
+const CHAT_SWITCH_RENDER_BATCH = 12;
+const retainedChatHistory = new Map();
+let renderedChatHistory = null;
+let chatHistoryRenderGeneration = 0;
+
+function chatHistoryRenderIdentity(task, limit) {
+  return {
+    taskId: task.id,
+    binding: chatBinding(task),
+    messages: state.messages.get(task.id),
+    diff: state.taskDiffs.get(task.id),
+    fileContext: JSON.stringify(currentFileLinkContext(task)),
+    limit,
+  };
+}
+
+function retainRenderedChatHistory() {
+  const view = renderedChatHistory;
+  if (!view || view.taskId !== chatLog.dataset.messageOwnerKey
+    || !view.messages || !chatLog.children.length || chatLog.children.length > INITIAL_MESSAGE_RENDER_LIMIT
+    || chatLog.querySelector("iframe, video, audio")) return;
+  const children = document.createDocumentFragment();
+  children.append(...chatLog.children);
+  retainedChatHistory.delete(view.taskId);
+  retainedChatHistory.set(view.taskId, { ...view, children });
+  if (retainedChatHistory.size > RETAINED_CHAT_DOM_LIMIT) {
+    retainedChatHistory.delete(retainedChatHistory.keys().next().value);
+  }
+}
+
+function restoreRenderedChatHistory(task, restoredScroll) {
+  const retained = retainedChatHistory.get(task.id);
+  if (!retained) return false;
+  retainedChatHistory.delete(task.id);
+  const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+  const view = chatHistoryRenderIdentity(task, limit);
+  if (Object.keys(view).some(key => view[key] !== retained[key])) return false;
+  MessageView.claimKeyedChildrenOwner(chatLog, task.id);
+  chatLog.replaceChildren(retained.children);
+  renderedChatHistory = view;
+  renderHistoryLoader();
+  syncMessagePinActions();
+  scheduleUserMessageDisclosureSync();
+  if (!restoredScroll || restoredScroll.pinned) pinChatToBottom();
+  syncReadyEnds();
+  scheduleUnderfilledHistoryLoad();
+  return true;
+}
+
+function renderChatHistoryOnSwitch(task, restoredScroll) {
+  chatHistoryRenderGeneration++;
+  const trace = window.AgentHubCommandTrace;
+  const commandId = trace.currentId() || trace.newId();
+  if (retainedChatHistory.has(task.id) && trace.measure("ui-render", "messages-retained",
+    () => restoreRenderedChatHistory(task, restoredScroll), commandId,
+    restored => ({ outcome: restored ? "succeeded" : "superseded" }))) return;
+  const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+  const messages = state.messages.get(task.id);
+  const targetLimit = Math.min(limit, MessageView.conversationSurfaceMessages(messages ?? []).length);
+  if ((restoredScroll && !restoredScroll.pinned) || targetLimit <= CHAT_SWITCH_RENDER_BATCH) {
+    renderMessages({ forceBottom: !restoredScroll, restoredScroll });
+    return;
+  }
+  let visible = CHAT_SWITCH_RENDER_BATCH;
+  renderMessages({ forceBottom: !restoredScroll, restoredScroll, tailLimit: visible }, commandId);
+  let generation = chatHistoryRenderGeneration;
+  const binding = activeChatHistoryBinding;
+  const expand = () => {
+    if (generation !== chatHistoryRenderGeneration || task.id !== state.selectedId
+      || binding !== activeChatHistoryBinding) return;
+    const added = Math.min(CHAT_SWITCH_RENDER_BATCH, targetLimit - visible);
+    visible += added;
+    // Keep an explicit anchor if the reader scrolled during the staged paint.
+    renderMessages({ preserveTop: true, prependedCount: added, tailLimit: visible >= targetLimit ? 0 : visible },
+      commandId);
+    generation = chatHistoryRenderGeneration;
+    if (visible < targetLimit) {
+      window.requestAnimationFrame(expand);
+    }
+  };
+  window.requestAnimationFrame(() => window.requestAnimationFrame(expand));
+}
 
 function messageCountLabel(count) {
   const value = Math.max(0, Number(count) || 0);
@@ -6328,6 +6461,9 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     if (activeChatId) clearPendingAnnotation(activeChatId);
     activeChatId = null;
     activeChatHistoryBinding = "";
+    renderedChatHistory = null;
+    retainedChatHistory.clear();
+    chatHistoryRenderGeneration++;
     renderedStreamChatDeckKey = "";
     streamChatColumns?.replaceChildren(chatPane);
     streamChatColumns.hidden = true;
@@ -6348,6 +6484,11 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     || String(chatLog.dataset.messageOwnerKey ?? "") !== String(task.id ?? "");
   if (taskChanged) {
     rememberChatPosition();
+    if (activeChatId === task.id && activeChatHistoryBinding !== historyBinding) {
+      retainedChatHistory.delete(task.id);
+      MessageView.claimKeyedChildrenOwner(chatLog, "");
+    } else retainRenderedChatHistory();
+    renderedChatHistory = null;
   }
   if (activeChatId && (activeChatId !== task.id || activeChatHistoryBinding !== historyBinding)) {
     const operation = pendingAnnotationOperations.get(activeChatId);
@@ -6382,7 +6523,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     activeChatHistoryBinding = historyBinding;
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
     restoredScroll = savedChatPosition(task);
-    renderMessages({ forceBottom: !restoredScroll, restoredScroll });
+    renderChatHistoryOnSwitch(task, restoredScroll);
   }
   renderLive();
   // Both streams share the viewport. The restored offset can be clamped
@@ -7430,8 +7571,15 @@ function createRenderedMessage(spec) {
   ]);
 }
 
-function renderMessages(options = {}) {
-  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options));
+function renderMessages(options = {}, commandId) {
+  chatHistoryRenderGeneration++;
+  renderedChatHistory = null;
+  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options), commandId);
+  const task = currentTask();
+  if (task && !options.tailLimit) {
+    const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+    renderedChatHistory = chatHistoryRenderIdentity(task, limit);
+  }
   syncReadyEnds();
 }
 
@@ -7460,7 +7608,7 @@ function renderMessagesContent({
   // Обновление истории после финального ответа использует preserveTop. У низа
   // якорь первого видимого сообщения оставлял зазор после новой карточки.
   // Якорь нужен только читателю, который уже ушёл выше по истории.
-  const incrementalPrepend = Number(prependedCount) > 0 && !tailLimit;
+  const incrementalPrepend = Number(prependedCount) > 0;
   const anchor = !exactNavigation && preserveTop && !stickToBottom && !incrementalPrepend
     ? captureChatAnchor({ includeLive: true })
     : null;
@@ -7595,7 +7743,7 @@ function renderMessagesContent({
     preserveDistance: incrementalPrepend,
     newItemsCount: newTailMessages,
   }));
-  scheduleUnderfilledHistoryLoad();
+  if (!tailLimit) scheduleUnderfilledHistoryLoad();
 }
 
 function taskDiffSummary(text) {
@@ -13841,6 +13989,7 @@ const AgentHub = {
   releaseTaskHistory(taskId) {
     if (taskId === state.selectedId || state.visibleStreamTaskIds.includes(taskId)) return false;
     state.messages.delete(taskId);
+    retainedChatHistory.delete(taskId);
     state.historyPagination.delete(taskId);
     state.messageRenderLimits.delete(taskId);
     return true;
@@ -13863,12 +14012,14 @@ const AgentHub = {
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
+      let focused = false;
       if (sameMessages && selectedSurfaceOwned && !expanded && !exactNavigation.workspaceSearch) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        focusRenderedMessage(exactNavigation, { behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth" });
-      } else {
-        renderMessages({ exactNavigation });
+        focused = focusRenderedMessage(exactNavigation, {
+          behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth",
+        });
       }
+      if (!focused) renderMessages({ exactNavigation });
       renderLive();
       renderStreamChatHeader(currentTask());
     } else refreshSupplementaryStreamChat(taskId);
@@ -13944,6 +14095,7 @@ const AgentHub = {
     const list = state.messages.get(taskId) ?? [];
     const message = list.find((item) => item.id === messageId);
     if (!message) return;
+    retainedChatHistory.delete(taskId);
     Object.assign(message, patch);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
