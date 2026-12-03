@@ -144,7 +144,10 @@ test("PreRelease maintenance CLI uses the selected Workspace directory outside t
 });
 
 test("PreRelease migration preserves its actual history and ordinary Accept, with a pinned build and separate dev", async t => {
-  const f = await fixture(t, { maintenance: true });
+  const f = await fixture(t, { maintenance: true, isolatePublication: true });
+  const publishedFile = publicationStateFile(f.environment);
+  await mkdir(path.dirname(publishedFile), { recursive: true });
+  await writeFile(publishedFile, JSON.stringify({ ...f.publication, generationId: "build-pin-fixture" }), { flag: "wx" });
   const first = await f.testedTask("First", "first.txt", "selected first\n");
   await f.lifecycle.updateWorkflowStatus({
     taskId: first.id, status: "awaiting_implementation", operationId: "legacy-first",
@@ -199,7 +202,16 @@ test("PreRelease migration preserves its actual history and ordinary Accept, wit
   const common = cwd => git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
   assert.equal(await common(shared.releaseRoot), await common(f.primary));
   assert.notEqual(await common(legacy.releaseRoot), await common(f.primary));
-  const pin = await pinBuild({ commit: original, tree: originalTree });
+  const archive = shared.manifestFile + ".archived";
+  await rename(shared.manifestFile, archive);
+  let pin;
+  try {
+    await assert.rejects(pinBuild({ commit: original, tree: "a".repeat(40) }),
+      /exact clean PreRelease checkout/u);
+    pin = await pinBuild({ commit: original, tree: originalTree });
+  } finally {
+    await rename(archive, shared.manifestFile);
+  }
   assert.equal(await common(pin.releaseRoot), await common(f.primary));
   assert.deepEqual(JSON.parse((await exec(process.execPath, ["candidate-build.mjs"], { cwd: pin.releaseRoot })).stdout),
     { commit: original, first: "selected first\n" });
@@ -211,7 +223,9 @@ test("PreRelease migration preserves its actual history and ordinary Accept, wit
   assert.equal(await git(appended.releaseRoot, "rev-parse", "HEAD^1"), original);
   assert.equal(await git(appended.releaseRoot, "show", "HEAD:second.txt"), "selected second");
   assert.equal(await git(appended.releaseRoot, "show", "HEAD:first.txt"), "selected first");
+  assert.deepEqual(await pinBuild({ commit: original, tree: originalTree }), pin);
   assert.equal(await git(pin.releaseRoot, "rev-parse", "HEAD"), original);
+  assert.equal(await git(pin.releaseRoot, "rev-parse", pin.retainedRef), original);
   await assert.rejects(git(pin.releaseRoot, "show", "HEAD:second.txt"));
   assert.deepEqual(await migrate({ expectedDigest: preview.digest }), migration);
   assert.equal(await git(legacy.releaseRoot, "rev-parse", "HEAD"), original);

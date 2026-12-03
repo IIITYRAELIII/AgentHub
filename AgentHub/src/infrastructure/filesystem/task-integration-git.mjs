@@ -1201,22 +1201,14 @@ export class TaskIntegrationGitService {
             throw new Error("PreRelease build ref or tree changed");
           }
           if (!existingPin) {
-            const checkpoint = await readJson(layout.checkpointFile);
-            const manifestFile = path.join(layout.evidenceRoot, `${checkpoint.manifestHash}.json`);
-            const bytes = await awaitEvidenceBytes(manifestFile);
-            const manifest = JSON.parse(bytes);
-            if (sha256(bytes) !== checkpoint.manifestHash || !samePath(checkpoint.manifestFile, manifestFile)
-                || await git(["rev-parse", "HEAD^{commit}"]) !== commit
+            // The Release Manager supplies the already checked release identity.
+            // Pin its bytes in the owned checkout without repeating Accept.
+            if (await git(["rev-parse", "HEAD^{commit}"]) !== commit
                 || await git(["symbolic-ref", "HEAD"]) !== PRERELEASE_REF
                 || await git(["rev-parse", "HEAD^{tree}"]) !== tree
                 || await git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"])) {
               throw new Error("Build input is not the exact clean PreRelease checkout");
             }
-            await git(["merge-base", "--is-ancestor", checkpoint.preReleaseHead, commit]);
-            const readEvidence = hash => readSharedReleaseEvidence(layout.evidenceRoot, hash);
-            const prior = releaseContentWitness(git, checkpoint.preReleaseHead, manifest, readEvidence);
-            await prior.verify();
-            if (commit !== checkpoint.preReleaseHead) await assertRetainedReleaseResults(git, prior.tasks, commit, tree, prior);
             await awaitLease.assertOwned();
             await releaseLease.assertOwned();
             await lease.assertOwned();
