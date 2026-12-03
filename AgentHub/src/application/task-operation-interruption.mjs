@@ -7,7 +7,7 @@ import { taskProjectRoot } from "../domain/task-project-root.mjs";
 const interruptibleTaskTools = new Set(["hub_task_claim", "hub_task_status_update"]);
 
 export function taskOperationInterruptible(toolName, args) {
-  if (interruptibleTaskTools.has(toolName)) return true;
+  if (interruptibleTaskTools.has(toolName)) return toolName !== "hub_task_status_update" || args?.status_mode !== "manual";
   return toolName === "hub_task_complete" && Boolean(args)
     && (args.completion_mode === "close" || (!args.completion_mode && !args.absorbed_into_task_id
       && !args.absorption_mode && !args.expected_cleanup_token && !Object.hasOwn(args, "confirm_cleanup")));
