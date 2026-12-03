@@ -86,6 +86,7 @@
   <script src="/messages/projection.js" defer></script>
   <script src="/messages/lifecycle.js" defer></script>
   <script src="/messages/read-marker.js" defer></script>
+  <script src="/answer-notifications.js" defer></script>
   <script src="/messages/send-transaction.js" defer></script>
   <script src="/background-http-scheduler.js" defer></script>
   <script src="/hub-client.js" defer></script>
@@ -2080,6 +2081,54 @@
               <button type="button" data-ready-read-mode="manual" aria-pressed="false">Ручное</button>
             </span>
           </div>
+        </div>
+      </section>
+      <section class="settings-section" data-notice-section>
+        <h3 class="settings-section-title">Уведомления</h3>
+        <div class="settings-card">
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="enabled" checked>
+            <span class="switch-text">Включить уведомления</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="reply" checked>
+            <span class="switch-text">Об ответе</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="question" checked>
+            <span class="switch-text">О вопросе</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="interstream">
+            <span class="switch-text">О межпоточном ответе</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <div class="workspace-task-workflow-setting notice-system-setting">
+            <label class="setting-switch workspace-task-workflow-switch">
+              <input type="checkbox" data-notice-switch="system" aria-describedby="notice-system-hint" checked>
+              <span class="switch-text">Системные уведомления</span>
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+            <details class="workspace-task-workflow-help-popover">
+              <summary class="workspace-task-workflow-help" aria-label="Что такое системные уведомления" aria-describedby="notice-system-hint">?</summary>
+              <div id="notice-system-hint" class="workspace-task-workflow-tooltip" role="tooltip">Показывать уведомления о выбранных событиях на рабочем столе, даже когда вкладка Hub в фоне. В VS Code уведомления появляются в окне редактора.</div>
+            </details>
+          </div>
+          <label class="setting-row notice-volume">
+            <span class="setting-name">Громкость</span>
+            <input type="range" min="0" max="100" value="65" data-notice-volume>
+            <output data-notice-level>65%</output>
+          </label>
+          <div class="setting-row" data-answer-notification-setting hidden>
+            <span class="setting-name">Разрешение браузера</span>
+            <button type="button" class="chip-button" data-answer-notification-permission>Разрешить</button>
+          </div>
+          <audio data-answer-notification-sound="ocean-reply" preload="none" src="/sounds/ocean-reply.wav"></audio>
+          <audio data-answer-notification-sound="ocean-question" preload="none" src="/sounds/ocean-question.wav"></audio>
+          <audio data-answer-notification-sound="ocean-interstream" preload="none" src="/sounds/ocean-interstream.wav"></audio>
         </div>
       </section>
       <section class="settings-section">

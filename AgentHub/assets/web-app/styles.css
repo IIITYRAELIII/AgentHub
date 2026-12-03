@@ -10813,6 +10813,51 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   color: var(--text);
 }
 
+[data-notice-section] .setting-switch:has([data-notice-switch="enabled"]:not(:checked)) ~ * {
+  display: none;
+}
+
+.notice-system-setting {
+  row-gap: 0;
+}
+
+.notice-system-setting details,
+.notice-system-setting details::details-content {
+  display: contents;
+}
+
+.notice-system-setting summary {
+  grid-area: 1 / 2;
+}
+
+.notice-system-setting details:hover::details-content,
+.notice-system-setting details:focus-within::details-content {
+  content-visibility: visible;
+}
+
+.notice-system-setting [role="tooltip"] {
+  grid-column: 1 / -1;
+  position: static;
+}
+
+.notice-system-setting details[data-dismissed] [role="tooltip"] {
+  display: none;
+}
+
+.notice-volume {
+  grid-template-columns: auto minmax(0, 1fr) 4ch;
+}
+
+.notice-volume input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.notice-volume output {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
 .ready-read-setting {
   grid-template-columns: minmax(0, 1fr) auto;
 }

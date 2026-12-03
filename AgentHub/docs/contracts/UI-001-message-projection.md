@@ -1104,6 +1104,23 @@ The same canonical projection runs before snapshot versioning for both full
 snapshots and protocol 4 conversation deltas. Final revisions and read-cursor
 changes participate in collection hashes; unchanged snapshots reuse the existing
 revision cache without re-projecting conversations.
+An open browser client and the VS Code Hub panel announce newly observed ready
+answers from this projection, including the selected conversation and background
+updates. The initial snapshot establishes a silent baseline. Repeated snapshots
+of the same provider, Thread, turn and revision do not repeat the notice.
+Notification delivery leaves the read cursor unchanged. The browser requests
+system notification permission from its settings and plays the Hub chime when
+audio playback is allowed. VS Code displays the notice through the extension.
+Client preferences enable notifications, direct replies and questions by default.
+Interstream-only finals are opt-in. Pending question identities and exact finals
+are observed even while disabled, so changing preferences does not replay them.
+Ocean supplies a distinct sound for each event, including for profiles with a
+previously saved sound set. Volume controls sound independently of the system notification switch.
+While notifications are disabled, the settings card shows only its master
+switch. Re-enabling restores the controls with their saved values.
+See [ADR-HUB-634](../decisions/ADR-HUB-634-notification-settings.md). Volume zero mutes the browser
+notice and WAV while retaining visual delivery. The browser may use the system
+sound when positive-volume WAV playback is unavailable.
 For legacy snapshots without the ready-answer collection, acknowledgement is emitted only
 after `applyOpened` rendered a terminal card with the same exact identity and
 revision. Startup snapshot-before-history therefore cannot clear unread state.

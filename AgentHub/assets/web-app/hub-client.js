@@ -238,6 +238,104 @@ const acknowledgedFinalByTask = new Map();
 const explicitReadRequests = new Map();
 const confirmedReadCursorByThread = new Map();
 const readMarker = window.AgentHubReadMarker;
+const answerNoticesEnabled = !telegramInitData && !window.AgentHubAndroid;
+const permissionRow = document.querySelector("[data-answer-notification-setting]");
+const permissionButton = permissionRow?.querySelector("button");
+const notifications = window.Notification;
+function syncAnswerPermission() {
+  if (!permissionRow) return;
+  permissionRow.hidden = !answerNoticesEnabled || Boolean(vscode) || !notifications || notifications.permission === "granted";
+  permissionButton.disabled = notifications?.permission === "denied";
+  permissionButton.textContent = permissionButton.disabled ? "Заблокировано браузером" : "Разрешить";
+}
+const noticePreferences = window.AgentHubAnswerNotifications.preferences();
+const noticeSection = document.querySelector("[data-notice-section]");
+const volumeInput = noticeSection.querySelector("[data-notice-volume]");
+const volumeLevel = noticeSection.querySelector("[data-notice-level]");
+function renderNoticeVolume(volume) {
+  volumeInput.value = String(volume);
+  volumeLevel.value = volume + "%";
+  volumeInput.setAttribute("aria-valuetext", volumeLevel.value);
+  for (const sound of noticeSection.querySelectorAll("[data-answer-notification-sound]")) {
+    sound.volume = volume / 100;
+  }
+}
+function renderNoticeSettings() {
+  const settings = noticePreferences.get();
+  noticeSection.hidden = !answerNoticesEnabled;
+  for (const toggle of noticeSection.querySelectorAll("[data-notice-switch]")) {
+    toggle.checked = settings[toggle.dataset.noticeSwitch];
+  }
+  renderNoticeVolume(settings.volume);
+}
+renderNoticeSettings();
+syncAnswerPermission();
+noticeSection.addEventListener("change", ({ target }) => {
+  if (!target.dataset.noticeSwitch) return;
+  noticePreferences.update(target.dataset.noticeSwitch, target.checked);
+  renderNoticeSettings();
+});
+volumeInput.addEventListener("input", () => {
+  noticePreferences.update("volume", volumeInput.valueAsNumber);
+  renderNoticeVolume(volumeInput.valueAsNumber);
+});
+window.addEventListener("storage", event => {
+  if (event.key === window.AgentHubAnswerNotifications.storageKey || event.key === null) {
+    noticePreferences.reload();
+    renderNoticeSettings();
+  }
+});
+permissionButton?.addEventListener("click", async () => {
+  try { await notifications.requestPermission(); }
+  catch { agentHub.toast("Браузер не разрешил уведомления"); }
+  syncAnswerPermission();
+});
+const chimeAttempts = new WeakMap();
+async function playAnswerSound(kind, settings) {
+  if (!settings.volume) return false;
+  const sound = noticeSection.querySelector(`[data-answer-notification-sound="ocean-${kind}"]`);
+  if (!sound) return false;
+  let deadline;
+  try {
+    sound.currentTime = 0;
+    const playing = sound.play().then(() => true);
+    chimeAttempts.set(sound, playing);
+    // A background browser can defer playback until the tab becomes visible.
+    // Deliver the notification even if its media promise stays pending.
+    const deferred = new Promise(resolve => {
+      deadline = setTimeout(() => {
+        if (chimeAttempts.get(sound) === playing) sound.pause();
+        resolve(false);
+      }, 1000);
+    });
+    return await Promise.race([playing, deferred]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
+  finalIdentity: readMarker.finalIdentity,
+  questionsForTask: projectedTaskApprovals,
+  async notify(kind, task, key) {
+    const settings = noticePreferences.get();
+    if (!settings.enabled || !settings[kind]) return;
+    const stream = [task.workspaceName, task.streamName].filter(Boolean).join(" - ") || taskDisplayTitle(task);
+    const titles = { reply: "Ответ готов", question: "Вопрос агента", interstream: "Межпоточный ответ" };
+    const label = `${titles[kind]} · ${stream}`;
+    const playing = playAnswerSound(kind, settings);
+    if (!settings.system) return;
+    if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind });
+    else if (notifications?.permission === "granted") {
+      const started = await playing;
+      const current = noticePreferences.get();
+      if (!current.enabled || !current[kind] || !current.system) return;
+      try { new notifications(label, { silent: started || current.volume === 0, tag: key }); }
+      catch { agentHub.toast(label); }
+    } else agentHub.toast(label);
+  },
+});
 const READ_MARKER_CODE = "hub500.read-marker.1";
 function retainReadMarker(map, key, value) {
   const replaced = map.get(key);
@@ -3100,6 +3198,8 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       appliedSnapshotGeneration += 1;
     }
     lastSnapshot = snapshot;
+    if (answerNoticesEnabled && (snapshot.tasks !== previousSnapshot?.tasks
+      || snapshot.pendingApprovals !== previousSnapshot?.pendingApprovals)) observeReadyAnswers(snapshot);
     if (acknowledgedQueueRemovals.size && Array.isArray(snapshot.deferredInputs)) {
       const currentQueueIds = new Set(snapshot.deferredInputs.map((item) => String(item.id ?? "").trim()));
       for (const receipt of snapshot.messageReceipts ?? []) {
