@@ -11,7 +11,11 @@ import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSou
 import { upsertRunReasoningBlock } from "../../src/domain/run-activity.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { withDurableMessageMetadata } from "../../src/domain/stream-message-pin.mjs";
-import { codexAssistantResponseProjection, bindResponseAnnotationTarget } from "../../src/domain/codex-response-annotation.mjs";
+import {
+  bindResponseAnnotationTarget,
+  codexAnnotationPromptReferences,
+  codexAssistantResponseProjection,
+} from "../../src/domain/codex-response-annotation.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -445,11 +449,22 @@ test("two local indices across annotated steers keep their explicit batch throug
     await store.load();
     const user = (id, text, quote, annotation) => ({ role: "user", itemId: `provider-${id}`, clientUserMessageId: id,
       text, responseAnnotationRequest: text, responseAnnotations: [{ text: quote, annotation }] });
-    const a = user("command-a", "Review A", "Selected fragment A", "Comment A");
-    const b = user("command-b", "и иконку сделай", "Управление Agent Hub", " ");
+    const a = user("e23438cc-d783-46ab-becf-3cdc9a42d957", "Review A", "Selected fragment A", "Comment A");
+    a.responseAnnotations.push({ text: "Selected fragment A2", annotation: "Comment A2" },
+      { text: "Selected fragment A3", annotation: "Comment A3" });
+    const b = user("75d1cc07-317a-4268-8852-2243796750be", "и иконку сделай", "Управление Agent Hub", " ");
+    const markers = ({ clientUserMessageId, responseAnnotations }) => {
+      const instruction = `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.`;
+      const prompt = `# Response annotations:\nInstructions.\n${instruction}\n<response-annotations>\n${JSON.stringify(responseAnnotations)}\n</response-annotations>`;
+      const providerInput = codexAnnotationPromptReferences(prompt, clientUserMessageId, responseAnnotations.length);
+      return [...providerInput.matchAll(/^Item [1-9]: (.+)$/gmu)].map(match => match[1]);
+    };
+    const [a1, a2, a3] = markers(a);
+    const [b1] = markers(b);
+    const [foreign1] = markers({ ...b, clientUserMessageId: "5c71eba4-ccda-46ed-8164-d5207e48c9a0" });
+    assert.ok(a1 && a2 && a3 && b1 && foreign1);
     const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(
-      'A :agent-annotation{index="1" batch="command-a"}\nB :agent-annotation{index="1" batch="command-b"}'
-      + '\nOld :agent-annotation{index="2"}\nForeign :agent-annotation{index="1" batch="foreign"}',
+      `A ${a1}\nB ${b1}\nA ${a2}\nA ${a3}\nOld :agent-annotation{index="4"}\nForeign ${foreign1}`,
     ), { byIndex: [null, null], origin: "native-item" });
     const legacy = bindResponseAnnotationTarget(codexAssistantResponseProjection('Old :agent-annotation{index="1"}'),
       { unresolved: true, origin: "native-item" });
@@ -460,9 +475,9 @@ test("two local indices across annotated steers keep their explicit batch throug
     });
     const assertAddressedCards = async (page, surface) => {
       const links = surface.locator("button[data-response-citation-target]");
-      await links.nth(1).waitFor();
+      await links.nth(3).waitFor();
       assert.deepEqual(await links.locator(".msg-response-citation-quote").allTextContents(),
-        ["Comment A", "и иконку сделай"]);
+        ["Comment A", "и иконку сделай", "Comment A2", "Comment A3"]);
       assert.notEqual(await links.nth(0).getAttribute("data-response-citation-target"),
         await links.nth(1).getAttribute("data-response-citation-target"));
       await links.nth(1).click();
@@ -502,7 +517,7 @@ test("two local indices across annotated steers keep their explicit batch throug
     const prompt = await page.evaluate(({ id, annotations }) => (
       window.AgentHubMessageLifecycle.responseAnnotationPrompt("Review", annotations, id)
     ), { id: a.clientUserMessageId, annotations: a.responseAnnotations });
-    assert.ok(prompt.includes(':agent-annotation{index="N" batch="command-a"}'));
+    assert.ok(prompt.includes(`:agent-annotation{index="N" batch="${a.clientUserMessageId}"}`));
     await assertAddressedCards(page, page.locator("[data-chat-log]"));
     await page.reload();
     await page.evaluate(() => window.AgentHub.showSelectedTask());
@@ -982,10 +997,12 @@ test("exact prior batch opens the saved comment in and outside the history windo
         responseAnnotationReferences: projection.responseAnnotationReferences,
       }] };
     };
-    const packet = { role: "user", itemId: "packet-origin", clientUserMessageId: "prior-command",
+    const priorCommand = "93361c06-a84a-4c28-9eaa-95d91d025cf1";
+    const priorBatch = Buffer.from(priorCommand.replaceAll("-", ""), "hex").toString("base64url");
+    const packet = { role: "user", itemId: "packet-origin", clientUserMessageId: priorCommand,
       text: "Earlier prompt", responseAnnotations: [{ text: "Retained selection", annotation: "Retained comment" }] };
     const earlier = makeFinal("first-turn", "First answer", [packet]);
-    const old = 'Earlier :agent-annotation{index="1" batch="prior-command"}';
+    const old = `Earlier :agent-annotation{index="1" batch="~${priorBatch}"}`;
     const negative = '\nOld :agent-annotation{index="1"}\nForeign :agent-annotation{index="1" batch="other-thread-batch"}'
       + '\nFuture :agent-annotation{index="1" batch="future-command"}';
     const service = { role: "user", itemId: "service", clientUserMessageId: "service-command", text: "Service message" };
@@ -1011,7 +1028,7 @@ test("exact prior batch opens the saved comment in and outside the history windo
     assert.deepEqual(history.items.map(item => item.id), ["second-turn"]);
     const matches = history.items[0].messages.at(-1).responseAnnotationBatches;
     assert.deepEqual(matches?.map(batch => [batch.turnId, batch.annotation.annotation]), [["first-turn", "Retained comment"]]);
-    assert.deepEqual(requests.map(request => request.clientUserMessageId), ["prior-command", "other-thread-batch", "future-command"]);
+    assert.deepEqual(requests.map(request => request.clientUserMessageId), [priorCommand, "other-thread-batch", "future-command"]);
     const inPage = await readHistory(2);
     delete inPage.items.find(item => item.id === "second-turn").messages.at(-1).responseAnnotationBatches;
     const exercise = async (dto, recovered) => {
@@ -1042,11 +1059,11 @@ test("exact prior batch opens the saved comment in and outside the history windo
     const db = new DatabaseSync(path.join(directory, "journal.sqlite"));
     try {
       assert.equal(db.prepare("UPDATE task_read_model_messages SET client_user_message_id = ? WHERE provider = ?"
-        + " AND thread_id = ? AND role = 'user' AND item_id = ?").run("prior-command", local.provider, local.threadId, "future").changes, 1);
+        + " AND thread_id = ? AND role = 'user' AND item_id = ?").run(priorCommand, local.provider, local.threadId, "future").changes, 1);
     } finally { db.close(); }
     const ambiguous = await readHistory(1);
     assert.deepEqual(ambiguous.items[0].messages.at(-1).responseAnnotationBatches, [
-      { index: 1, clientUserMessageId: "prior-command", ambiguous: true },
+      { index: 1, clientUserMessageId: priorCommand, ambiguous: true },
     ]);
   } finally {
     store.close();

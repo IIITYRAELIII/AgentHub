@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { messageInputWithAttachments } from "../../domain/attachment-files.mjs";
+import { codexAnnotationPromptReferences } from "../../domain/codex-response-annotation.mjs";
 import { messageWithTaskReferences } from "../../domain/task-board-task.mjs";
 import {
   createInterstreamMessage,
@@ -113,7 +114,11 @@ export function createDesktopMessageController({
       ? trustedInterstreamMessageDetails(text, { origin: messageOrigin, clientUserMessageId })
       : null;
     const displayText = interstreamBody?.text ?? String(params.displayText ?? text).trim();
-    const taskReferencedInput = messageWithTaskReferences(text, taskReferences);
+    // Keep the submitted payload and receipt hash stable across provider formatting changes.
+    const providerText = target.provider === "codex" && transport !== "mcp"
+      ? codexAnnotationPromptReferences(text, clientUserMessageId, responseAnnotations.length)
+      : text;
+    const taskReferencedInput = messageWithTaskReferences(providerText, taskReferences);
     const referencedInput = messageOrigin && !trustedInterstreamMessageDetails(taskReferencedInput, {
       origin: messageOrigin,
     })

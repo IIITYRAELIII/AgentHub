@@ -106,6 +106,17 @@ test('explicit batch addresses agree across delimiter forms and aliases', () => 
   assert.deepEqual(invalid.responseAnnotationReferences[0].target, { unresolved: true, explicitBatch: true });
 });
 
+test('a compact batch uses its one canonical UUID encoding and rejects damaged tokens', () => {
+  const id = "e23438cc-d783-46ab-becf-3cdc9a42d957";
+  const batch = Buffer.from(id.replaceAll("-", ""), "hex").toString("base64url");
+  const marker = address => `:agent-annotation{index="1" batch="${address}"}`;
+  assert.deepEqual(project(marker("~" + batch)), project(marker(id)));
+  for (const damaged of [batch.slice(1), batch + "=", batch.slice(0, -1) + "R"]) {
+    assert.deepEqual(project(marker("~" + damaged)).responseAnnotationReferences[0].target,
+      { unresolved: true, explicitBatch: true });
+  }
+});
+
 test('split inline marker stays hidden until complete and duplicate references collapse',()=>{
   assert.equal(project('Ответ. :codex-annotation{index="').text,'Ответ. ');
   const result=project('Ответ. :codex-annotation{index="2"} Дальше :codex-annotation{index="2"} конец');

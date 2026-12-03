@@ -417,9 +417,13 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   `:agent-annotation{index="N"}` and legacy `:codex-annotation{index="N"}`
   with the same index identity. Both names also accept square brackets.
   Mixed names and delimiters do not duplicate references to the same target.
-  New annotated submissions tell the provider to include
-  `batch="<clientUserMessageId>"` in the marker. In either delimiter form, an
-  explicit batch addresses only that exact annotated user command in the same
+  Codex desktop admission supplies a complete reference marker for each
+  annotation on a UUID-addressed command. Its batch address is the command UUID
+  encoded as unpadded base64url with a leading `~`. The assistant parser decodes
+  only the canonical encoding to the full `clientUserMessageId` before
+  projection or persistence. Existing `batch="<clientUserMessageId>"` markers
+  remain readable. In either delimiter form, an explicit batch addresses only
+  that exact annotated user command in the same
   provider and Thread, including a confirmed command from an earlier turn.
   The command must precede the answer. When it is outside the history window,
   a bounded indexed lookup verifies the earlier command and supplies only its
