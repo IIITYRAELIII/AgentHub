@@ -756,13 +756,56 @@ test("desktop history replaces an enriched App Server source occurrence", () => 
   assert.deepEqual(users[0].origin, { streamId: "desktop-owner" });
 });
 
-test("a stale DashBot history address never reaches the history reader", async () => {
-  const { desktopTaskHistory, calls } = fixture({
-    backgroundVisibility: () => ({ thread: ref => ref.threadId === "dashbot" }),
+test("manual DashBot history imports completed rollout turns into SQLite without projecting the active one", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-dashbot-history-"));
+  const rolloutPath = path.join(directory, "rollout.jsonl");
+  const store = new LocalTaskSyncStore({ filePath: path.join(directory, "tasks.json") });
+  t.after(async () => {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
   });
-  await assert.rejects(desktopTaskHistory({ provider: "codex", threadId: "dashbot" }), /Поток не найден/u);
-  assert.equal(calls.binding, null);
-  assert.ok((await desktopTaskHistory({ limit: 1 })).items.length > 0);
+  await store.load();
+  const binding = { provider: "codex", threadId: "thread-1", streamId: "dashbot-stream",
+    workspaceName: "Other", streamName: "DashBot", projectRoot: directory };
+  const rows = [{ type: "session_meta", payload: { id: binding.threadId } }];
+  for (const [index, turnId] of ["first-done", "second-done", "turn-live"].entries()) {
+    const timestamp = `2026-07-30T10:0${index}:00Z`;
+    rows.push(
+      { type: "event_msg", timestamp, payload: { type: "task_started", turn_id: turnId } },
+      { type: "response_item", timestamp, payload: {
+        type: "message", role: "user", id: `user-${turnId}`,
+        internal_chat_message_metadata_passthrough: { turn_id: turnId },
+        content: [{ type: "input_text", text: `Synthetic request ${turnId}` }],
+      } },
+    );
+    if (turnId !== "turn-live") {
+      rows.push({ type: "event_msg", timestamp, payload: {
+        type: "task_complete", turn_id: turnId, last_agent_message: `Result ${turnId}`,
+      } });
+    }
+  }
+  await writeFile(rolloutPath, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  const view = createTaskViewComposition({
+    taskSyncStore: store,
+    findCodexRolloutPath: async () => rolloutPath,
+    readCodexRolloutActivity,
+  });
+  const { desktopTaskHistory, calls } = fixture({
+    entries: [binding],
+    backgroundVisibility: () => ({ thread: ref => ref.threadId === "thread-1" }),
+    readPage: (refs, options) => store.readHistoryPage(refs, options),
+    refresh: (target, options) => view.readHistory(target, options),
+    latestMessage: () => ({ turnId: "turn-live", text: "Live answer", updatedAt: "2026-07-30T11:00:00Z" }),
+  });
+  const query = { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId, limit: 1 };
+  const page = await desktopTaskHistory(query);
+  assert.equal(calls.merged, null);
+  assert.equal(page.total, 2);
+  assert.deepEqual(page.items.map(turn => turn.id), ["second-done"]);
+  assert.match(JSON.stringify(page.items), /Result second-done/u);
+  assert.ok(store.history(binding).some(turn => turn.id === "turn-live"));
+  const older = await desktopTaskHistory({ ...query, before: page.nextBefore });
+  assert.deepEqual(older.items.map(turn => turn.id), ["first-done"]);
 });
 
 test("desktop task history resolves selection and merges the active run", async () => {

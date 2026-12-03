@@ -62,6 +62,20 @@ test("Desktop read model binds snapshots to the authenticated account", async ()
   assert.equal(service.accountId(), "local");
 });
 
+test("a stored completion does not give a background DashBot an unread badge", async () => {
+  const tasks = [
+    { provider: "codex", threadId: "dashbot", backgroundThread: true },
+    { provider: "codex", threadId: "thread-1" },
+  ];
+  const { service } = serviceFixture({ snapshot: { tasks } });
+  const { tasks: [bot, user] } = await service.snapshot();
+  assert.equal(bot.unread, false);
+  assert.equal(bot.latestFinal, null);
+  assert.deepEqual(bot.readyAnswers, []);
+  assert.equal(user.unread, true);
+  assert.equal(user.latestFinal.turnId, "turn-1");
+});
+
 test("Desktop read model uses the owner account for configured remote clients", () => {
   assert.equal(serviceFixture({ allowed: true }).service.accountId(), "owner");
   assert.equal(serviceFixture({ android: true }).service.accountId(), "owner");

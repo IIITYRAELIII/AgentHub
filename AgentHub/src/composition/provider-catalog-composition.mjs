@@ -229,9 +229,11 @@ export function createProviderCatalogComposition({
   });
   const currentWorkspaceEntries = currentWorkspaceThreadEntries(workspaceCatalogStore);
   const visibleStreamIds = new Set(currentWorkspaceEntries.map((entry) => entry.streamId));
+  const background = workspaceCatalogStore.backgroundVisibility?.().thread;
   const initialEntries = catalogEntriesWithoutLiveActivity(taskSyncStore.catalog()).flatMap((entry) => {
     const binding = workspaceCatalogStore.resolveThread(entry);
-    return binding && visibleStreamIds.has(binding.streamId) ? [{ ...entry, ...binding }] : [];
+    return binding && visibleStreamIds.has(binding.streamId) && !background?.(binding)
+      ? [{ ...entry, ...binding }] : [];
   });
   const providerTaskCatalogBuilder = new ProviderTaskCatalogBuilder({
     durableEntries: async () => currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries(

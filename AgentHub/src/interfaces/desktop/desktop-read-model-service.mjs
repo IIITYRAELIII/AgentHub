@@ -88,6 +88,9 @@ export class DesktopReadModelService {
   }
 
   projectTask(task, accountId = this.accountId()) {
+    if (task?.backgroundThread) {
+      return { ...task, readyAnswers: [], latestFinal: null, lastAnswerRevision: null, readCursor: null, unread: false };
+    }
     const record = this.lastTaskMessage(task);
     const retained = (message) => {
       const final = this.latestFinal(task, message);

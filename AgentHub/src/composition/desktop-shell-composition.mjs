@@ -159,8 +159,9 @@ export function createDesktopShellComposition({
   const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
 
   const visibleThreadsForStream = (streamId) => {
-    const background = workspaceCatalogStore.backgroundVisibility?.().thread;
-    return workspaceCatalogStore.threadsForStream(streamId).filter(thread => !background?.(thread));
+    const background = workspaceCatalogStore.backgroundVisibility?.();
+    return workspaceCatalogStore.threadsForStream(streamId)
+      .filter(thread => !background?.thread(thread) || background.stream(streamId));
   };
   const desktopReadSystem = createDesktopReadSystemWiring({
     config,

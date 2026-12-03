@@ -1176,6 +1176,7 @@ function historyPageQuery(references, {
   hiddenMessageTexts = [],
   hiddenMessageTextPrefixes = [],
   emptyCompletionText = "",
+  completedOnly = false,
 } = {}, positions = null) {
   const params = [];
   const referenceSql = references.map((reference) => {
@@ -1299,7 +1300,8 @@ function historyPageQuery(references, {
     FROM task_read_model_turns turns
     JOIN selected_threads ON selected_threads.provider = turns.provider
       AND selected_threads.thread_id = turns.thread_id
-    WHERE ${visibleSql}${positions ? ` AND turns.position IN (${positions.map(() => "?").join(",")})` : ""}
+    WHERE ${visibleSql}${completedOnly ? " AND turns.completed = 1 AND turns.active = 0" : ""}
+      ${positions ? `AND turns.position IN (${positions.map(() => "?").join(",")})` : ""}
   )`;
   if (positions) params.push(...positions);
   return { base, cte: base + HISTORY_CHRONOLOGY, params };
