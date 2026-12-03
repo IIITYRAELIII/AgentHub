@@ -763,7 +763,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
 
     def test_legacy_panel_handoff_requires_new_pin_and_joins_the_exact_displaced_owner(self):
         root = Path(tempfile.gettempdir()).resolve()/"panel-handoff"
-        image = root/".stable-runtime-replaced-fcc410be-8293-41ad-96d2-dc79b328d678.exe"
+        image = root/"AgentHub.RuntimeHost.exe"
+        displaced = root/".stable-runtime-replaced-fcc410be-8293-41ad-96d2-dc79b328d678.exe"
         legacy_pin, new_pin = "legacy", "local-branch-new"
         entry = root/"releases"/legacy_pin/installer.PANEL_NODE_ENTRY
         node = root/"node.exe"
@@ -788,20 +789,30 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     birth = "1234" if scenario == "changed-node-birth" and pid == 104 and access & 1 else rows[pid]["Created"]
                     return dict(image=rows[pid]["ExecutablePath"], created=birth)
 
-                pointer = dict(current=new_pin, localWindowRelease=legacy_pin if scenario == "old-pin" else new_pin)
+                pointer = dict(current=legacy_pin, localWindowRelease=legacy_pin)
                 with patch.object(installer, "_read_record", return_value=pointer), \
                         patch.object(installer, "native_api", return_value=(c, w, kernel)), \
                         patch.object(installer, "process_snapshot", return_value=list(rows.values())), \
                         patch.object(installer, "process_identity", side_effect=identity), \
+                        patch.object(installer, "process_birth", side_effect=lambda handle: identity(handle)["created"]), \
                         patch.object(installer, "process_parent", return_value=103), \
                         patch.object(installer, "outside_jobs", return_value=True):
+                    if scenario == "foreign-owner":
+                        with self.assertRaises(RuntimeError):
+                            installer.capture_legacy_panel(root, legacy_pin)
+                        kernel.TerminateProcess.assert_not_called()
+                        continue
+                    binding = installer.capture_legacy_panel(root, legacy_pin)
+                    if scenario != "old-pin":
+                        pointer.update(current=new_pin, localWindowRelease=new_pin)
+                    host["ExecutablePath"] = str(displaced)
                     if scenario == "moved-owner":
-                        installer.retire_legacy_panel(root, legacy_pin, new_pin)
+                        installer.retire_legacy_panel(root, binding, new_pin)
                         self.assertEqual(signaled, {103, 104})
                         self.assertEqual(kernel.TerminateProcess.call_args.args[0][1], 104)
                     else:
                         with self.assertRaises(RuntimeError):
-                            installer.retire_legacy_panel(root, legacy_pin, new_pin)
+                            installer.retire_legacy_panel(root, binding, new_pin)
                         kernel.TerminateProcess.assert_not_called()
 
     def test_partial_stop_resume_rejects_different_original_before_io(self):

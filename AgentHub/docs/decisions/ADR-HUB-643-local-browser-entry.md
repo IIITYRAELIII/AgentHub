@@ -10,9 +10,10 @@ unavailable. Navigation never submits a runtime action.
 The installed browser-entry module identifies the migration from legacy
 standalone management. The autonomous Windows installer keeps the legacy
 panel through Hub turn drain and retirement. It takes the existing panel
-dispatch lock, publishes the compatible package and panel pin together, and
-joins the verified legacy panel's Node and native wrapper before launching the
-replacement Hub. Ordinary startup starts the selected independent owner.
+dispatch lock and records the existing panel's native births and parent before
+replacing the stable launcher. It publishes the compatible package and panel
+pin together, then joins that exact legacy Node and native wrapper before
+launching the replacement Hub. Ordinary startup starts the selected independent owner.
 Older packages keep the compatible pin on subsequent local launches and
 rollback. A panel from an already compatible package needs no handoff.
 

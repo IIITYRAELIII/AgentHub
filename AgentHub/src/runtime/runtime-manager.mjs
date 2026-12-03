@@ -212,20 +212,23 @@ export async function verifyInstalledRuntime({ runtimeRoot = defaultRuntimeRoot(
 
 export async function installPreparedRuntime(options = {}) {
   const runtimeRoot = options.runtimeRoot ?? defaultRuntimeRoot();
-  const install = retireLegacyPanel => withRuntimeInstallationLease(runtimeRoot, lease =>
-    installPreparedRuntimeOwned({ ...options, runtimeRoot, lease, retireLegacyPanel }));
-  if (!options.retireLegacyPanel) return install();
+  const install = panelHandoff => withRuntimeInstallationLease(runtimeRoot, lease =>
+    installPreparedRuntimeOwned({ ...options, runtimeRoot, lease, panelHandoff }));
+  if (!options.panelHandoff) return install();
   const layout = runtimeLayout(runtimeRoot);
   return withInterprocessLocks([path.join(layout.dataDir, "local-window", "dispatch")], dispatch =>
-    install(async (previousPanel, selected) => {
-      await dispatch.assertOwned();
-      await options.retireLegacyPanel(previousPanel, selected);
+    install({
+      inspect: options.panelHandoff.inspect,
+      async retire(binding, selected) {
+        await dispatch.assertOwned();
+        await options.panelHandoff.retire(binding, selected);
+      },
     }));
 }
 
 async function installPreparedRuntimeOwned({
   runtimeRoot = defaultRuntimeRoot(), releaseId, releaseRoot = runtimeReleaseDirectory(runtimeRoot, releaseId),
-  expectedManifestSha256, beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, retireLegacyPanel,
+  expectedManifestSha256, beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, panelHandoff,
   writePointer = atomicJson, protectPointer = protectRuntimeConfig,
   restorePointer = async (target, priorText) => {
     if (priorText === null) await rm(target, { force: true });
@@ -277,8 +280,13 @@ async function installPreparedRuntimeOwned({
     const transition = runtimePointerTransition({ pointer: previousPointer, installed });
     const pointer = await guardTerminalPayloadRollbackPair(runtimeRoot, transition.pointer, supportsReferences);
     await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
+    const watchLegacyPanel = upgradePanel && pinLocalWindow && panelHandoff;
+    let panelBinding;
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
-      beforeCommit: beforeStableLauncherCommit,
+      async beforeCommit() {
+        await beforeStableLauncherCommit?.();
+        if (watchLegacyPanel) panelBinding = await panelHandoff.inspect(installedPanelRelease);
+      },
       commitFile: commitStableFile,
       obsoleteControl,
     });
@@ -291,9 +299,9 @@ async function installPreparedRuntimeOwned({
       await lease.assertOwned();
       await writePointer(layout.currentFile, pointer);
       await protectPointer(layout.currentFile);
-      if (upgradePanel && pinLocalWindow && retireLegacyPanel) {
+      if (panelBinding) {
         await lease.assertOwned();
-        await retireLegacyPanel(installedPanelRelease, releaseId);
+        await panelHandoff.retire(panelBinding, releaseId);
       }
       await stableFiles.cleanup();
     } catch (error) {

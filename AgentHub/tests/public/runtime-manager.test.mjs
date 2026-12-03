@@ -87,12 +87,19 @@ test("a local-branch installer hands off the legacy panel after selecting the ne
   let transfers = 0;
   const update = refuse => installPreparedRuntime({
     runtimeRoot, releaseId: selected,
-    retireLegacyPanel: async (oldPin, newPin) => {
-      transfers += 1;
-      assert.equal(oldPin, previous);
-      assert.equal(newPin, selected);
-      assert.equal((await readPointer()).localWindowRelease, selected);
-      if (refuse) throw new Error("Cannot prove old panel");
+    panelHandoff: {
+      async inspect(oldPin) {
+        assert.equal(oldPin, previous);
+        assert.equal((await readPointer()).localWindowRelease, previous);
+        return { oldPin };
+      },
+      async retire(binding, newPin) {
+        transfers += 1;
+        assert.deepEqual(binding, { oldPin: previous });
+        assert.equal(newPin, selected);
+        assert.equal((await readPointer()).localWindowRelease, selected);
+        if (refuse) throw new Error("Cannot prove old panel");
+      },
     },
   });
   await assert.rejects(update(true), /Cannot prove old panel/u);
