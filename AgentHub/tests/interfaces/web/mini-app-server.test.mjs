@@ -2453,6 +2453,58 @@ test("Mini App serves compact totals first and bounded turn shells on demand", a
   }
 });
 
+test("the first journal turn page refreshes a legacy DashBot index before checking its version", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-dashbot-first-page-"));
+  const database = new JournalDatabase(path.join(directory, "journal.sqlite"));
+  const dayMs = Date.UTC(2026, 8, 7);
+  const entry = (id, hour) => ({
+    turnRef: id, date: "07.09.2026", dayMs, workspaceId: "workspace-1", streamId: "stream-1",
+    provider: "codex", threadId: id, turnId: id, completedAtMs: dayMs + hour * 3_600_000,
+    html: `<div data-work-log-turn-entry>${id}</div>`,
+  });
+  const ordinary = [entry("ordinary-new", 11), entry("ordinary-old", 10)];
+  const projection = entries => ({ html: "<main></main>", entries });
+  const oldVersion = "before-dashbot-visibility";
+  const currentVersion = "after-dashbot-visibility";
+  await database.replaceProjection(projection([entry("dashbot-turn", 12), ...ordinary]), { version: oldVersion });
+  let projectionPending = true;
+  const server = new MiniAppServer({
+    host: "127.0.0.1",
+    port: 0,
+    journalDatabase: database,
+    journalProjectionService: {
+      ensureAccountUsageProjectionCurrent: async () => {
+        if (!projectionPending) return { projected: false };
+        await database.replaceProjection(projection(ordinary), { version: currentVersion });
+        projectionPending = false;
+        return { projected: true };
+      },
+    },
+  });
+  try {
+    const { url } = await server.start();
+    const route = `${url}api/journal/turns?workspaceId=workspace-1&profileMode=stream&limit=1`;
+    const first = await fetch(route);
+    assert.equal(first.status, 200);
+    const page = await first.json();
+    assert.deepEqual(page.turns.map(turn => turn.turnRef), ["ordinary-new"]);
+    assert.equal(page.version, currentVersion);
+    assert.equal(page.nextOffset, 1);
+    const next = await fetch(`${route}&offset=${page.nextOffset}&version=${page.version}`);
+    assert.equal(next.status, 200);
+    const last = await next.json();
+    assert.deepEqual(last.turns.map(turn => turn.turnRef), ["ordinary-old"]);
+    assert.equal(last.nextOffset, null);
+    const stale = await fetch(`${route}&version=${oldVersion}`);
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).version, currentVersion);
+  } finally {
+    await server.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("Mini App retains every provider profile for an old requested SQLite Stream", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-profile-cohort-"));
   const database = new JournalDatabase(path.join(directory, "journal.sqlite"));
