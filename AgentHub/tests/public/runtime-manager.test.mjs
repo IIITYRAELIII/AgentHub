@@ -53,6 +53,58 @@ test("terminal rollback stays guarded through failed Ready, restore, and writer 
   await t.test("web local window", t => checkTerminalRollback(t, "src/composition/local-window-web/panel-server.mjs"));
 });
 
+test("a local-branch installer hands off the legacy panel after selecting the new pin", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-panel-handoff-"));
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const pointerFile = path.join(runtimeRoot, "current.json");
+  const previous = "prerelease-panel";
+  const selected = "local-branch-new-panel";
+  const entry = "src/composition/local-window-web/browser-entry.mjs";
+  for (const releaseId of [previous, selected, "older-install"]) {
+    const root = path.join(runtimeRoot, "releases", releaseId);
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "package.json"), '{"name":"agent-hub","version":"2.2.0"}');
+    const sources = ["codex-stop-hook-launcher.mjs", "AgentHub.RuntimeHost.exe",
+      "AgentHub.RuntimeHost.source.sha256", "AgentHub.RuntimeHost.exe.sha256", "runtime-launch.sh",
+      "src/composition/local-window-web/panel-server.mjs"];
+    if (releaseId === selected) sources.push(entry);
+    const files = [];
+    for (const relative of sources) {
+      const target = path.join(root, relative);
+      const content = Buffer.from(relative.endsWith(".mjs") ? "export {};" : relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+      files.push({ path: relative, bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") });
+    }
+    await writeFile(path.join(root, "runtime-manifest.json"), JSON.stringify({ releaseId, version: "2.2.0", files }));
+  }
+  const readPointer = async () => JSON.parse(await readFile(pointerFile, "utf8"));
+  await installPreparedRuntime({ runtimeRoot, releaseId: previous });
+  const originalPointer = await readPointer();
+  assert.equal(originalPointer.localWindowRelease, previous);
+  let transfers = 0;
+  const update = refuse => installPreparedRuntime({
+    runtimeRoot, releaseId: selected,
+    retireLegacyPanel: async (oldPin, newPin) => {
+      transfers += 1;
+      assert.equal(oldPin, previous);
+      assert.equal(newPin, selected);
+      assert.equal((await readPointer()).localWindowRelease, selected);
+      if (refuse) throw new Error("Cannot prove old panel");
+    },
+  });
+  await assert.rejects(update(true), /Cannot prove old panel/u);
+  assert.deepEqual(await readPointer(), originalPointer);
+  await update(false);
+  assert.equal((await readPointer()).localWindowRelease, selected);
+  await update(false);
+  await installPreparedRuntime({ runtimeRoot, releaseId: "older-install" });
+  assert.equal((await readPointer()).localWindowRelease, selected);
+  assert.equal(transfers, 2);
+});
+
 async function checkTerminalRollback(t, localWindowEntry) {
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-failed-ready-"));
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));

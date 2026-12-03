@@ -7,9 +7,14 @@ confirms the ready HTTP listener with a challenge tied to the local session
 secret. It falls back to the full panel if the instance or its listener is
 unavailable. Navigation never submits a runtime action.
 
-A panel process preserved from an older package continues serving its existing
-standalone entry until that owner exits. During that interval the shortcut and
-the embedded section can still reach the standalone panel.
+The installed browser-entry module identifies the migration from legacy
+standalone management. The autonomous Windows installer keeps the legacy
+panel through Hub turn drain and retirement. It takes the existing panel
+dispatch lock, publishes the compatible package and panel pin together, and
+joins the verified legacy panel's Node and native wrapper before launching the
+replacement Hub. Ordinary startup starts the selected independent owner.
+Older packages keep the compatible pin on subsequent local launches and
+rollback. A panel from an already compatible package needs no handoff.
 
 The local Server tab starts or reuses the same panel owner and grants a
 short-lived frame URL scoped to the authenticated page's exact origin. The

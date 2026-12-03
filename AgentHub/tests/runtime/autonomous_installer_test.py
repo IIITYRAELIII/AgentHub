@@ -761,6 +761,49 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         self.assertEqual(effects, [])
                         self.assertFalse(traces[-1]["nativeStopAttempted"])
 
+    def test_legacy_panel_handoff_requires_new_pin_and_joins_the_exact_displaced_owner(self):
+        root = Path(tempfile.gettempdir()).resolve()/"panel-handoff"
+        image = root/".stable-runtime-replaced-fcc410be-8293-41ad-96d2-dc79b328d678.exe"
+        legacy_pin, new_pin = "legacy", "local-branch-new"
+        entry = root/"releases"/legacy_pin/installer.PANEL_NODE_ENTRY
+        node = root/"node.exe"
+        def row(pid, parent, executable, argument):
+            return dict(ProcessId=pid, ParentProcessId=parent, ExecutablePath=str(executable),
+                        Created=str(pid*100), CommandLine=subprocess.list2cmdline([str(executable), str(argument)]))
+
+        for scenario in ("moved-owner", "old-pin", "foreign-owner", "changed-node-birth"):
+            with self.subTest(scenario=scenario):
+                host_image = root.parent/"AgentHub.RuntimeHost.exe" if scenario == "foreign-owner" else image
+                host, child = row(103, 1, host_image, "--local-window-web"), row(104, 103, node, entry)
+                rows = {103: host, 104: child}
+                kernel = Mock()
+                kernel.OpenProcess.side_effect = lambda access, _, pid: (access, pid)
+                signaled = set()
+                kernel.WaitForSingleObject.side_effect = lambda handle, _: 0 if handle[1] in signaled else 258
+                kernel.TerminateProcess.side_effect = lambda _handle, _code: signaled.update((103, 104)) or True
+                c, w, _ = installer.native_api()
+
+                def identity(handle):
+                    access, pid = handle
+                    birth = "1234" if scenario == "changed-node-birth" and pid == 104 and access & 1 else rows[pid]["Created"]
+                    return dict(image=rows[pid]["ExecutablePath"], created=birth)
+
+                pointer = dict(current=new_pin, localWindowRelease=legacy_pin if scenario == "old-pin" else new_pin)
+                with patch.object(installer, "_read_record", return_value=pointer), \
+                        patch.object(installer, "native_api", return_value=(c, w, kernel)), \
+                        patch.object(installer, "process_snapshot", return_value=list(rows.values())), \
+                        patch.object(installer, "process_identity", side_effect=identity), \
+                        patch.object(installer, "process_parent", return_value=103), \
+                        patch.object(installer, "outside_jobs", return_value=True):
+                    if scenario == "moved-owner":
+                        installer.retire_legacy_panel(root, legacy_pin, new_pin)
+                        self.assertEqual(signaled, {103, 104})
+                        self.assertEqual(kernel.TerminateProcess.call_args.args[0][1], 104)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            installer.retire_legacy_panel(root, legacy_pin, new_pin)
+                        kernel.TerminateProcess.assert_not_called()
+
     def test_partial_stop_resume_rejects_different_original_before_io(self):
         root=Path(tempfile.gettempdir())/'selected'
         original=dict(kind='restart',streamId='agent-hub-installer',threadId=str(root),status='reconciling',
