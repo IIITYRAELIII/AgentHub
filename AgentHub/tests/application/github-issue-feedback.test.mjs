@@ -85,13 +85,18 @@ test("feedback checks current authorization, confirmation and account selection 
 });
 
 test("feedback distinguishes permission refusal, rejected credentials and an unconfirmed outcome", async () => {
+  const badRequest = fixture({ status: 400 });
+  assert.deepEqual(await submitGitHubIssueFeedback(badRequest.account, input), {
+    error: "GitHub отклонил запрос на публикацию (400).",
+  });
+  assert.equal(badRequest.calls.length, 1);
   const denied = fixture({ status: 403 });
   assert.match((await submitGitHubIssueFeedback(denied.account, input)).error, /403.*доступ/u);
   assert.equal(denied.calls.length, 1);
   const rejected = fixture({ status: 401 });
   assert.match((await submitGitHubIssueFeedback(rejected.account, input)).error, /Войдите/u);
   assert.deepEqual(rejected.rejected, ["connection"]);
-  for (const status of [503, "offline"]) {
+  for (const status of [408, 503, "offline"]) {
     const uncertain = fixture({ status });
     const result = await submitGitHubIssueFeedback(uncertain.account, input);
     assert.equal(result.unknown, true);
@@ -366,7 +371,10 @@ test("feedback removes placed files on a definitive denial, keeps them on an unk
   const params = { ...input, attachments: ["synthetic-capture"] };
   for (const [settings, expectedCalls, cleanup] of [
     [{ accessChecks: [{}, { canCreate: false }] }, 2, 1],
+    [{ status: 400 }, 3, 1],
     [{ status: 403 }, 3, 1],
+    [{ status: 408 }, 3, 0],
+    [{ status: 503 }, 3, 0],
     [{ status: "offline" }, 3, 0],
   ]) {
     const { account, calls } = fixture(settings);
@@ -378,6 +386,7 @@ test("feedback removes placed files on a definitive denial, keeps them on an unk
       },
     });
     assert.equal(result.unknown === true, !cleanup);
+    if (settings.status === 400) assert.match(result.error, /GitHub отклонил запрос.*400/u);
     assert.equal(discarded, cleanup);
     assert.equal(calls.length, expectedCalls);
   }

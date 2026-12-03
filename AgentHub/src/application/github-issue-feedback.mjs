@@ -7,6 +7,7 @@ export const unconfirmedGitHubIssueReport = () => ({
   unknown: true,
 });
 const refusal = new Map([
+  [400, "GitHub отклонил запрос на публикацию (400)."],
   [403, "GitHub отклонил публикацию (403). Проверьте доступ аккаунта и разрешения токена."],
   [404, "GitHub не предоставил доступ к репозиторию Agent Hub (404)."],
   [410, "GitHub Issues отключены для репозитория Agent Hub (410)."],
