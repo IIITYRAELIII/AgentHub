@@ -2098,26 +2098,21 @@
             <span class="switch-text">О межпоточном ответе</span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="sound" checked>
+            <span class="switch-text">Звук</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="system" checked>
+            <span class="switch-text">Системные уведомления</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
           <label class="setting-row notice-volume">
             <span class="setting-name">Громкость</span>
             <input type="range" min="0" max="100" value="65" data-notice-volume>
             <output data-notice-level>65%</output>
           </label>
-          <label class="setting-row setting-field">
-            <span class="setting-name">Набор звуков</span>
-            <select data-notice-bank>
-              <option value="ocean">Ocean</option>
-              <option value="contour">Контур</option>
-              <option value="ion">Ион</option>
-              <option value="prism">Призма</option>
-              <option value="orbit">Орбита</option>
-            </select>
-          </label>
-          <div class="notice-previews" role="group" aria-label="Прослушать звуки">
-            <button type="button" class="chip-button" data-notice-preview="reply" aria-label="Прослушать: Ответ"><span aria-hidden="true">▷</span> Ответ</button>
-            <button type="button" class="chip-button" data-notice-preview="question" aria-label="Прослушать: Вопрос"><span aria-hidden="true">▷</span> Вопрос</button>
-            <button type="button" class="chip-button" data-notice-preview="interstream" aria-label="Прослушать: Межпоточный"><span aria-hidden="true">▷</span> Межпоточный</button>
-          </div>
           <div class="setting-row" data-answer-notification-setting hidden>
             <span class="setting-name">Разрешение браузера</span>
             <button type="button" class="chip-button" data-answer-notification-permission>Разрешить</button>
@@ -2125,18 +2120,6 @@
           <audio data-answer-notification-sound="ocean-reply" preload="none" src="/sounds/ocean-reply.wav"></audio>
           <audio data-answer-notification-sound="ocean-question" preload="none" src="/sounds/ocean-question.wav"></audio>
           <audio data-answer-notification-sound="ocean-interstream" preload="none" src="/sounds/ocean-interstream.wav"></audio>
-          <audio data-answer-notification-sound="contour-reply" preload="none" src="/sounds/contour-reply.wav"></audio>
-          <audio data-answer-notification-sound="contour-question" preload="none" src="/sounds/contour-question.wav"></audio>
-          <audio data-answer-notification-sound="contour-interstream" preload="none" src="/sounds/contour-interstream.wav"></audio>
-          <audio data-answer-notification-sound="ion-reply" preload="none" src="/sounds/ion-reply.wav"></audio>
-          <audio data-answer-notification-sound="ion-question" preload="none" src="/sounds/ion-question.wav"></audio>
-          <audio data-answer-notification-sound="ion-interstream" preload="none" src="/sounds/ion-interstream.wav"></audio>
-          <audio data-answer-notification-sound="prism-reply" preload="none" src="/sounds/prism-reply.wav"></audio>
-          <audio data-answer-notification-sound="prism-question" preload="none" src="/sounds/prism-question.wav"></audio>
-          <audio data-answer-notification-sound="prism-interstream" preload="none" src="/sounds/prism-interstream.wav"></audio>
-          <audio data-answer-notification-sound="orbit-reply" preload="none" src="/sounds/orbit-reply.wav"></audio>
-          <audio data-answer-notification-sound="orbit-question" preload="none" src="/sounds/orbit-question.wav"></audio>
-          <audio data-answer-notification-sound="orbit-interstream" preload="none" src="/sounds/orbit-interstream.wav"></audio>
         </div>
       </section>
       <section class="settings-section">

@@ -10744,6 +10744,10 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   color: var(--text);
 }
 
+[data-notice-section] .setting-switch:has([data-notice-switch="enabled"]:not(:checked)) ~ * {
+  display: none;
+}
+
 .notice-volume {
   grid-template-columns: auto minmax(0, 1fr) 4ch;
 }
@@ -10756,12 +10760,6 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
 .notice-volume output {
   text-align: end;
   font-variant-numeric: tabular-nums;
-}
-
-.notice-previews {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .35rem;
 }
 
 .ready-read-setting {

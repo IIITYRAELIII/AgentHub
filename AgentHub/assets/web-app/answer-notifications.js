@@ -1,18 +1,16 @@
 (function installAnswerNotifications(global) {
   "use strict";
 
-  const defaults = Object.freeze({ enabled: true, reply: true, question: true, interstream: false, volume: 65, bank: "ocean" });
-  const banks = ["ocean", "contour", "ion", "prism", "orbit"];
+  const defaults = Object.freeze({ enabled: true, reply: true, question: true, interstream: false, sound: true, system: true, volume: 65 });
   const storageKey = "agentHub.notifications.v1";
 
   function preferences() {
     function normalize(value = {}) {
       const result = { ...defaults };
-      for (const key of ["enabled", "reply", "question", "interstream"]) {
+      for (const key of ["enabled", "reply", "question", "interstream", "sound", "system"]) {
         if (typeof value?.[key] === "boolean") result[key] = value[key];
       }
       if (Number.isInteger(value?.volume)) result.volume = Math.min(100, Math.max(0, value.volume));
-      if (banks.includes(value?.bank)) result.bank = value.bank;
       return result;
     }
     function read() {

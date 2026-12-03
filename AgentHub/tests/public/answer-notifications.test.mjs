@@ -56,16 +56,22 @@ test("ready answers notify and play once in the current chat and in the backgrou
   assert.deepEqual(errors, []);
 });
 
-test("notification settings remember event choices, preview sounds and mute visual notices", async t => {
+test("legacy sound choices use Ocean and preserve independent sound and system settings", async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   await page.addInitScript(() => {
+    const key = "agentHub.notifications.v1";
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ bank: "prism", volume: 39 }));
     window.notices = [];
     window.sounds = [];
     window.Notification = class {
-      static permission = "granted";
+      static permission = "default";
+      static async requestPermission() {
+        this.permission = "granted";
+        return this.permission;
+      }
       constructor(title, options) { window.notices.push([title, options.silent]); }
     };
     HTMLMediaElement.prototype.play = function () {
@@ -82,7 +88,6 @@ test("notification settings remember event choices, preview sounds and mute visu
   const open = () => page.locator('[data-panel-open="settings"]:visible').first().click();
   const switches = page.locator("[data-notice-switch]");
   const toggle = key => page.locator(`label:has([data-notice-switch="${key}"])`).click();
-  const bank = page.locator("[data-notice-bank]");
   const section = page.locator("[data-notice-section]");
   const volume = section.getByRole("slider");
   const task = initial.tasks[1];
@@ -101,37 +106,62 @@ test("notification settings remember event choices, preview sounds and mute visu
   }
   await open();
   assert.equal(await section.evaluate(el => el.previousElementSibling.querySelector("h3").textContent), "Интерфейс");
-  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, true, true, false]);
-  assert.equal(await volume.inputValue(), "65");
+  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, true, true, false, true, true]);
+  assert.equal(await volume.inputValue(), "39");
+  assert.equal(await section.getByRole("combobox").count(), 0);
+  assert.equal(await section.getByRole("button", { name: /Прослушать/ }).count(), 0);
+  const allow = section.getByRole("button", { name: "Разрешить", exact: true });
+  await toggle("enabled");
+  async function checkCollapsed() {
+    assert.equal(await section.locator("label:visible").count(), 1);
+    assert.equal(await section.getByText("Включить уведомления", { exact: true }).isVisible(), true);
+    assert.equal(await volume.isVisible(), false);
+    assert.equal(await allow.isVisible(), false);
+  }
+  await checkCollapsed();
+  await page.reload();
+  await open();
+  await checkCollapsed();
+  await toggle("enabled");
+  assert.equal(await volume.inputValue(), "39");
+  await allow.click();
+  await allow.waitFor({ state: "hidden" });
   initial.pendingApprovals.push(question("new"));
   final("disabled-by-default", true);
   await publish("question-only");
   await page.waitForFunction(() => window.notices.length === 1);
-  assert.deepEqual(await page.evaluate(() => window.sounds), [["ocean-question", .65]]);
+  assert.deepEqual(await page.evaluate(() => window.sounds), [["ocean-question", .39]]);
   await toggle("interstream");
   await toggle("reply");
-  await bank.selectOption("prism", { force: true });
   await volume.focus();
   await volume.press("Home");
   await volume.press("ArrowRight");
-  for (const kind of ["reply", "question", "interstream"]) {
-    await section.locator(`[data-notice-preview="${kind}"]`).click();
-  }
-  assert.deepEqual(await page.evaluate(() => window.sounds.slice(-3)), [
-    ["prism-reply", .01], ["prism-question", .01], ["prism-interstream", .01],
-  ]);
+  await toggle("system");
+  final("sound-only", true);
+  await publish("sound-only");
+  await page.waitForFunction(() => window.sounds.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.sounds.at(-1)), ["ocean-interstream", .01]);
+  assert.equal(await page.evaluate(() => window.notices.length), 1);
   await page.reload();
   await open();
-  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, false, true, true]);
-  assert.equal(await bank.inputValue(), "prism");
+  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, false, true, true, true, false]);
+  await allow.click();
+  await toggle("system");
+  await toggle("sound");
+  initial.pendingApprovals = [question("baseline")];
+  final("visual-only", true);
+  await publish("visual-only");
+  await page.waitForFunction(() => window.notices.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.sounds), []);
+  assert.equal(await page.evaluate(() => window.notices[0][1]), true);
+  await toggle("sound");
   assert.equal(await volume.inputValue(), "1");
   await volume.focus();
   await volume.press("Home");
-  initial.pendingApprovals = [question("baseline")];
   final("enabled-interstream", true);
   await publish("muted-interstream");
-  await page.waitForFunction(() => window.notices.length > 0);
-  assert.deepEqual(await page.evaluate(() => window.notices), [["Межпоточный ответ · Workspace - Stream B", true]]);
+  await page.waitForFunction(() => window.notices.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.notices.slice(1)), [["Межпоточный ответ · Workspace - Stream B", true]]);
   assert.deepEqual(await page.evaluate(() => window.sounds), []);
   await toggle("enabled");
   initial.pendingApprovals.push(question("master-off"));
@@ -141,8 +171,8 @@ test("notification settings remember event choices, preview sounds and mute visu
   final("direct-off", false);
   initial.pendingApprovals.push(question("master-on"));
   await publish("master-on");
-  await page.waitForFunction(() => window.notices.length >= 2);
-  assert.deepEqual(await page.evaluate(() => window.notices.map(n => n[0])), [
+  await page.waitForFunction(() => window.notices.length >= 3);
+  assert.deepEqual(await page.evaluate(() => window.notices.slice(1).map(n => n[0])), [
     "Межпоточный ответ · Workspace - Stream B", "Вопрос агента · Workspace - Stream A",
   ]);
   assert.deepEqual(errors, []);
