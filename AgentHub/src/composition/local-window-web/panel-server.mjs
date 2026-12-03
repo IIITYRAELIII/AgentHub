@@ -4,7 +4,10 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { CommandTraceService } from "../../application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../infrastructure/persistence/command-trace-worker-store.mjs";
-import { LocalWindowControl } from "../../runtime/local-window-control.mjs";
+import { miniAppSettings } from "../../infrastructure/filesystem/config.mjs";
+import { runtimeLayout } from "../../infrastructure/filesystem/runtime-layout.mjs";
+import { localBrowserEntryProof, localWebAccessUrl, localWindowFrameParent } from "../../infrastructure/network/loopback-web-access.mjs";
+import { LocalWindowControl, observeLocalRuntime } from "../../runtime/local-window-control.mjs";
 import { createManualLockRoutes } from "./manual-lock-api.mjs";
 
 const runtimeRoot = process.env.AGENT_HUB_RUNTIME_ROOT ?? "";
@@ -16,6 +19,9 @@ if (!path.isAbsolute(runtimeRoot) || !Number.isInteger(port) || port < 1 || port
 const host = "127.0.0.1";
 const authority = `${host}:${port}`;
 const origin = `http://${authority}`;
+const layout = runtimeLayout(runtimeRoot);
+const readLocalSecret = () => readFile(path.join(layout.root, "local-web.secret"), "utf8")
+  .then(value => value.trim(), () => "");
 const token = randomBytes(32).toString("hex");
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const commitPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -23,6 +29,7 @@ const terminal = new Set(["ready", "stopped", "failed", "superseded", "interrupt
 const assets = new Map(await Promise.all([
   ["/", "local-window/panel.html", "text/html; charset=utf-8"],
   ["/panel.js", "local-window/panel.js", "text/javascript; charset=utf-8"],
+  ["/manual-locks.js", "local-window/manual-locks.js", "text/javascript; charset=utf-8"],
   ["/panel.css", "local-window/panel.css", "text/css; charset=utf-8"],
   ["/agent-hub-mark.png", "web-app/agent-hub-mark.png", "image/png"],
 ].map(async ([url, filename, type]) => {
@@ -46,6 +53,29 @@ function operationInfo(operation) {
 function json(response, code, value) {
   response.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
   response.end(JSON.stringify(value));
+}
+
+async function browserEntry() {
+  try {
+    if ((await observeLocalRuntime(runtimeRoot)).state !== "ready") return "/";
+    const config = JSON.parse(await readFile(layout.configFile, "utf8"));
+    const settings = miniAppSettings(config.miniApp, { configDirectory: layout.root });
+    const hubHost = settings.host === "::1" ? "[::1]" : settings.host;
+    const hub = new URL(`http://${hubHost}:${settings.port}/`);
+    const challenge = randomBytes(16).toString("hex");
+    const secret = await readLocalSecret();
+    const expected = localBrowserEntryProof(secret, challenge);
+    if (!expected || hub.origin === origin) return "/";
+    const health = await fetch(new URL("/health", hub), {
+      headers: { "X-Agent-Hub-Entry-Challenge": challenge },
+      redirect: "error", signal: AbortSignal.timeout(750),
+    });
+    const confirmed = health.ok && health.headers.get("X-Agent-Hub-Entry-Proof") === expected;
+    await health.body?.cancel();
+    return confirmed ? localWebAccessUrl(hub, secret) : "/";
+  } catch {
+    return "/";
+  }
 }
 
 async function readCommand(request) {
@@ -87,10 +117,26 @@ async function perform(command) {
 
 const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, async (request, response) => {
   response.setHeader("Cache-Control", "no-store");
-  response.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+  const policy = "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors ";
+  response.setHeader("Content-Security-Policy", policy + "'none'");
+  response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
   if (request.headers.host !== authority) return response.writeHead(400).end();
+  if (request.method === "HEAD" && request.url === "/hub") {
+    return response.writeHead(204, { "X-Agent-Hub-Panel": "1" }).end();
+  }
+  if (request.method === "GET" && request.url === "/hub") {
+    return response.writeHead(303, { Location: await browserEntry() }).end();
+  }
   if (request.method === "GET" && request.url === "/open") return response.writeHead(303, { Location: "/" }).end();
+  if (request.method === "GET" && request.url.startsWith("/embed?")) {
+    const parentOrigin = localWindowFrameParent(new URL(request.url, origin), await readLocalSecret());
+    if (!parentOrigin) return response.writeHead(403).end();
+    const { type, body } = assets.get("/");
+    response.setHeader("Content-Security-Policy", policy + parentOrigin);
+    return response.writeHead(200, { "Content-Type": type })
+      .end(body.replace("<head>", '<head><meta name="panel-parent" content="' + parentOrigin + '">'));
+  }
   if (request.method === "GET" && assets.has(request.url)) {
     const { type, body } = assets.get(request.url);
     return response.writeHead(200, { "Content-Type": type }).end(body);

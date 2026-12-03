@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.ExceptionServices;
@@ -519,6 +520,8 @@ namespace AgentHub.RuntimeHost
             {
                 if (args.Length == 1 && (args[0] == "--local-window-web" || args[0] == "--local-window"))
                     return OpenLocalWindowWeb(runtimeRoot);
+                if (args.Length == 1 && args[0] == "--open-local")
+                    return OpenLocalBrowser(runtimeRoot);
                 if (args.Length >= 4 && args[0] == "--local-window-worker")
                 {
                     runtimeRoot = Path.GetFullPath(args[1]);
@@ -666,6 +669,8 @@ namespace AgentHub.RuntimeHost
             }
             EnsureDirectoryWithoutReparsePoint(releaseRoot, "Agent Hub runtime release is missing or unsafe");
             MeasureStartup(runtimeRoot, "manifest-verify", "io", delegate { VerifyManifest(releaseRoot, current, runtimeRoot); });
+            if (!checkOnly && ManifestDeclares(releaseRoot, "src/composition/local-window-web/panel-server.mjs"))
+                InstallLocalBrowserShortcut(runtimeRoot);
 
             string packageEntry = Path.Combine(releaseRoot, "src", "runtime", "runtime-package-handoff.mjs");
             bool packageHandoffAvailable = MeasureStartup(runtimeRoot, "package-manifest", "io", delegate {
@@ -1276,6 +1281,54 @@ namespace AgentHub.RuntimeHost
             if (!Guid.TryParseExact(operation, "D", out id)
                 || release.Length > 128 || release == "." || release == ".." || !ReleaseIdPattern.IsMatch(release))
                 throw new InvalidOperationException("Invalid local window operation or release");
+        }
+
+        private static int OpenLocalBrowser(string root)
+        {
+            const string origin = "http://127.0.0.1:47831";
+            var elapsed = Stopwatch.StartNew();
+            bool started = false;
+            while (elapsed.ElapsedMilliseconds < 15000)
+            {
+                string entry = origin + "/hub";
+                if (!ProbeLocalBrowserEntry(entry, "HEAD", HttpStatusCode.NoContent, "X-Agent-Hub-Panel", "1"))
+                {
+                    entry = origin + "/open";
+                    if (!ProbeLocalBrowserEntry(entry, "GET", HttpStatusCode.SeeOther, "Location", "/"))
+                        entry = null;
+                }
+                if (entry != null)
+                {
+                    using (Process browser = Process.Start(new ProcessStartInfo(entry) { UseShellExecute = true })) { }
+                    return 0;
+                }
+                if (!started)
+                {
+                    StartLocalWindowWebAtStartup(root);
+                    started = true;
+                }
+                Thread.Sleep(150);
+            }
+            throw new InvalidOperationException("The local Agent Hub management panel did not respond");
+        }
+
+        private static bool ProbeLocalBrowserEntry(string url, string method, HttpStatusCode status, string header, string value)
+        {
+            try
+            {
+                var probe = (HttpWebRequest)WebRequest.Create(url);
+                probe.Method = method;
+                probe.Proxy = null;
+                probe.AllowAutoRedirect = false;
+                probe.Timeout = 500;
+                using (var response = (HttpWebResponse)probe.GetResponse())
+                    return response.StatusCode == status && response.Headers[header] == value;
+            }
+            catch (WebException error)
+            {
+                if (error.Response != null) error.Response.Dispose();
+                return false;
+            }
         }
 
         private static void StartLocalWindowWebAtStartup(string root)
@@ -2654,7 +2707,21 @@ namespace AgentHub.RuntimeHost
             throw new FileNotFoundException("Node.js executable was not found");
         }
 
+        private static void InstallLocalBrowserShortcut(string runtimeRoot)
+        {
+            string shortcut = Path.Combine(runtimeRoot, "Agent Hub.lnk");
+            if (File.Exists(shortcut)) return;
+            try { WriteShortcut(runtimeRoot, shortcut, "--open-local"); }
+            catch (Exception error) { WriteFailure(runtimeRoot, error); }
+        }
+
         private static void InstallAutostart(string runtimeRoot)
+        {
+            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            WriteShortcut(runtimeRoot, Path.Combine(startup, AutostartShortcutName), String.Empty);
+        }
+
+        private static void WriteShortcut(string runtimeRoot, string shortcutPath, string arguments)
         {
             string executable = Assembly.GetExecutingAssembly().Location;
             if (!String.Equals(
@@ -2662,11 +2729,9 @@ namespace AgentHub.RuntimeHost
                 runtimeRoot,
                 StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException("RuntimeHost must be installed before enabling autostart");
+                throw new InvalidOperationException("RuntimeHost must be installed before creating a shortcut");
             }
 
-            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-            string shortcutPath = Path.Combine(startup, AutostartShortcutName);
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType == null)
             {
@@ -2685,7 +2750,7 @@ namespace AgentHub.RuntimeHost
                     new object[] { shortcutPath });
                 Type shortcutType = shortcut.GetType();
                 shortcutType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { executable });
-                shortcutType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { String.Empty });
+                shortcutType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
                 shortcutType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { runtimeRoot });
                 shortcutType.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, shortcut, new object[] { 7 });
                 shortcutType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "Agent Hub" });
@@ -2699,7 +2764,7 @@ namespace AgentHub.RuntimeHost
             }
             if (!File.Exists(shortcutPath))
             {
-                throw new InvalidOperationException("Agent Hub autostart shortcut was not created");
+                throw new InvalidOperationException("Agent Hub shortcut was not created");
             }
         }
 

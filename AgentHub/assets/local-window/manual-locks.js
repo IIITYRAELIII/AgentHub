@@ -2,25 +2,25 @@
   const token = document.querySelector('meta[name="panel-token"]').content;
   const parent = document.querySelector("main");
   const labels = {
-    retire: "Release stopped lock",
-    "cancel-installer-wait": "Cancel installer wait",
-    "cancel-task": "Stop Task operation",
-    "cancel-offline-task": "Release stopped Task operation",
-    "recover-git-guard": "Recover Git guard",
-    "recheck-git-index": "Recheck Git index lock",
-    "cancel-start": "Cancel prepared Start",
-    "cancel-dependency-wait": "Cancel dependency wait",
-    "cancel-input": "Cancel queued input",
-    "cancel-run": "Stop this turn",
-    "cancel-context": "Cancel context preparation",
+    retire: "Освободить блокировку",
+    "cancel-installer-wait": "Отменить ожидание установщика",
+    "cancel-task": "Остановить операцию задачи",
+    "cancel-offline-task": "Освободить остановленную операцию задачи",
+    "recover-git-guard": "Восстановить блокировку Git",
+    "recheck-git-index": "Проверить блокировку индекса Git",
+    "cancel-start": "Отменить подготовленный Start",
+    "cancel-dependency-wait": "Отменить ожидание зависимости",
+    "cancel-input": "Отменить сообщение в очереди",
+    "cancel-run": "Остановить ход",
+    "cancel-context": "Отменить подготовку контекста",
   };
   const kindLabels = {
-    "task-operation": "Task operation",
-    "task-dependency": "Task dependency",
-    "task-start": "Task Start",
-    "stream-run": "Stream turn",
-    "deferred-input": "Queued input",
-    "context-maintenance": "Context maintenance",
+    "task-operation": "Операция задачи",
+    "task-dependency": "Зависимость задачи",
+    "task-start": "Запуск задачи",
+    "stream-run": "Ход потока",
+    "deferred-input": "Сообщение в очереди",
+    "context-maintenance": "Подготовка контекста",
   };
   function element(tag, text) {
     const node = document.createElement(tag);
@@ -28,20 +28,32 @@
     return node;
   }
   const section = element("section");
-  const heading = element("h2", "Locks");
+  const heading = element("h2", "Блокировки");
   heading.id = "manual-lock-heading";
   section.setAttribute("aria-labelledby", heading.id);
-  const refresh = element("button", "Refresh Locks");
+  const refresh = element("button", "Обновить блокировки");
   const state = element("p");
   state.setAttribute("role", "status");
   const result = element("p");
   result.setAttribute("role", "status");
   const checks = element("div");
   const storageKey = "agent-hub-pending-lock-actions";
-  const pending = new Map(JSON.parse(sessionStorage.getItem(storageKey) ?? "[]"));
+  const pending = new Map();
+  try {
+    for (const [key, command] of JSON.parse(sessionStorage.getItem(storageKey) ?? "[]")) pending.set(key, command);
+  } catch { /* The browser may restrict storage in an embedded panel. */ }
   const active = new Set();
   const list = element("ul");
-  section.append(heading, refresh, state, result, checks, list);
+  const confirmation = element("dialog");
+  confirmation.setAttribute("aria-label", "Подтверждение команды");
+  const description = element("p");
+  const cancel = element("button", "Отмена");
+  cancel.autofocus = true;
+  const confirm = element("button", "Подтвердить");
+  cancel.addEventListener("click", () => confirmation.close("cancel"));
+  confirm.addEventListener("click", () => confirmation.close("confirm"));
+  confirmation.append(description, cancel, confirm);
+  section.append(heading, refresh, state, result, checks, list, confirmation);
   parent.append(section);
 
   async function fetchLocks(command) {
@@ -64,22 +76,23 @@
 
   function showResult(value) {
     if (value.disposition === "original-retired") {
-      return value.lock?.status === "held" ? "The original lock was released. Another owner now holds this resource."
-        : "The original lock was released.";
+      return value.lock?.status === "held" ? "Исходная блокировка снята. Теперь ресурс занят другим владельцем."
+        : "Исходная блокировка снята.";
     }
-    if (value.cancellation) return `Task operation: ${value.cancellation.phase}.`;
-    if (value.cancelledLaunch) return "Prepared Start cancelled.";
-    if (value.cancelled) return "Queued input cancelled.";
+    if (value.cancellation) return `Операция задачи: ${value.cancellation.phase}.`;
+    if (value.cancelledLaunch) return "Подготовленный Start отменён.";
+    if (value.cancelled) return "Сообщение удалено из очереди.";
     if (value.message) return value.message;
-    return String(value.state ?? value.disposition ?? "Outcome unknown.");
+    return String(value.state ?? value.disposition ?? "Результат неизвестен.");
   }
 
   function renderChecks() {
-    sessionStorage.setItem(storageKey, JSON.stringify([...pending]));
+    try { sessionStorage.setItem(storageKey, JSON.stringify([...pending])); }
+    catch { /* The live panel still keeps the original request in memory. */ }
     checks.replaceChildren(...[...pending].map(([key, command]) => {
       const identifier = command.original.operationId ?? command.original.requestId
         ?? command.original.lockPath ?? command.original.id ?? "";
-      const button = element("button", `Check ${labels[command.action]} · ${identifier}`);
+      const button = element("button", `Проверить результат · ${labels[command.action]} · ${identifier}`);
       button.disabled = active.has(key);
       button.addEventListener("click", () => { void submit(key, command); });
       return button;
@@ -91,14 +104,14 @@
     active.add(key);
     pending.set(key, command);
     renderChecks();
-    result.textContent = "Checking the original owner…";
+    result.textContent = "Проверяем исходного владельца…";
     try {
       const value = await fetchLocks(command);
       result.textContent = showResult(value);
       const incomplete = value.cancellation?.phase === "requested" || value.disposition === "unknown";
       if (!incomplete) pending.delete(key);
     } catch (error) {
-      result.textContent = `Outcome unknown. Check the original action again. ${error.message}`;
+      result.textContent = `Результат неизвестен. Проверьте исходную операцию. ${error.message}`;
     } finally {
       active.delete(key);
       renderChecks();
@@ -120,7 +133,13 @@
       if (action) {
         const button = element("button", labels[action]);
         button.addEventListener("click", async () => {
-          if (!window.confirm(`${labels[action]}?\n${details}`)) return;
+          if (confirmation.open) return;
+          description.textContent = `${labels[action]}? ${details}`;
+          confirmation.returnValue = "";
+          const decision = new Promise(resolve => confirmation.addEventListener("close",
+            () => resolve(confirmation.returnValue), { once: true }));
+          confirmation.showModal();
+          if (await decision !== "confirm") return;
           const key = `${action}:${row.resourceId ?? row.taskId ?? row.streamId ?? row.id ?? original}:${row.selection ?? original}`;
           const command = pending.get(key) ?? { requestId: crypto.randomUUID(), action, original: row };
           button.disabled = true;
@@ -139,10 +158,10 @@
       const value = await fetchLocks();
       const unavailable = value.desktopStatus !== "observed";
       render(value.locks);
-      state.textContent = unavailable ? "Hub control is unavailable. Showing local evidence."
-        : value.locks.length ? "" : "No blocking owners observed.";
+      state.textContent = unavailable ? "Управление Hub недоступно. Показаны локальные данные."
+        : value.locks.length ? "" : "Активных блокировок не обнаружено.";
     } catch (error) {
-      state.textContent = error.message || "Could not read the lock inventory.";
+      state.textContent = error.message || "Не удалось получить список блокировок.";
     } finally { refresh.disabled = false; }
   }
   refresh.addEventListener("click", update);
