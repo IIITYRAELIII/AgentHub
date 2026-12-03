@@ -1070,6 +1070,9 @@ function mergeLiveUserMessages(messages, {
     const fallbackDuplicateIndex = duplicateIndex < 0
       && role === "user"
       && turnUserSlot === "root"
+      // An attachment alone cannot identify the retained root. Sparse history
+      // can start with a different accepted steer from this same turn.
+      && text
       && !candidate.origin
       && sameTurnUsers.length > 0
       ? values.indexOf(sameTurnUsers[0])

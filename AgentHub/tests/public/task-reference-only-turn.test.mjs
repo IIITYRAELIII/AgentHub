@@ -184,3 +184,42 @@ test("queued Task reference stays before its answer through live, history and re
   assert.deepEqual(errors, []);
   assert.deepEqual(coldErrors, []);
 });
+
+test("a sparse attachment-only root keeps the distinct retained steer and file", { timeout: 30_000 }, async (t) => {
+  const steer = {
+    role: "user", itemId: "native-steer", clientUserMessageId: "separate-steer-command",
+    turnUserSlot: "steer", text: "Separate steer text",
+    attachments: [{ id: "00000000-0000-4000-8000-000000000042", name: "steer-notes.txt", type: "text/plain" }],
+  };
+  const history = {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    total: 1, start: 0, end: 1, nextBefore: null, version: "steer-only-page",
+    items: [{ id: turnId, active: true, status: "inProgress", messages: [steer] }],
+  };
+  const live = snapshot();
+  live.version = "sparse-live-with-card";
+  live.tasks[0].running = true;
+  live.tasks[0].run = {
+    turnId, clientUserMessageId, startedAt, prompt: "", userMessages: [], attachments: [card],
+    operationKind: "user-turn", projectionState: "active", stage: "working",
+    providerStart: { state: "observed", turnId },
+    activityGroups: [{ id: "progress", phase: "commentary", reasoning: commentary, activities: [] }],
+  };
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(7_500);
+  const errors = await openFixture(page, { fixtureHistory: history });
+  const log = page.locator("[data-chat-log]");
+  const retained = log.locator(".msg-user[data-message-id*='native-steer']");
+  await retained.waitFor({ state: "attached" });
+  await applyFixtureSnapshot(page, live);
+  await page.waitForFunction(() => document.querySelector("[data-chat-live]")?.hidden === false);
+  const rows = log.locator(".msg-user");
+  assert.equal(await rows.count(), 2);
+  assert.equal(await rows.first().locator(".attachment-task-reference").count(), 1);
+  assert.equal(await retained.locator(".attachment-task-reference").count(), 0);
+  assert.match(await retained.textContent(), /Separate steer text/u);
+  assert.match(await retained.textContent(), /steer-notes\.txt/u);
+  assert.deepEqual(errors, []);
+});
