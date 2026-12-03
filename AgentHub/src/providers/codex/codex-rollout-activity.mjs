@@ -1552,13 +1552,12 @@ export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId
       if (entry?.type !== "event_msg" || entry.payload?.type !== "task_complete"
         || entry.payload?.turn_id !== turnId) {
         const owner = codexEntryTurnId(entry);
-        if (owner === turnId && completedCodexFinalItem(entry)) sawLaterFinal = true;
-        if (entry?.type === "event_msg" && entry.payload?.type === "task_started") {
-          sawUnscopedLaterAttachment = false;
-        } else if (owner === turnId && codexRecordMayGenerateAttachments(entry)) {
-          sawLaterAttachment = true;
-        } else if (!owner && codexRecordMayGenerateAttachments(entry)) {
-          sawUnscopedLaterAttachment = true;
+        if (owner === turnId) {
+          sawLaterFinal ||= Boolean(completedCodexFinalItem(entry))
+            || (entry.payload?.phase === "final_answer" && Boolean(codexResponseItemMessage(entry, "assistant")));
+          sawLaterAttachment ||= codexRecordMayGenerateAttachments(entry);
+        } else if (!owner) {
+          sawUnscopedLaterAttachment ||= codexRecordMayGenerateAttachments(entry);
         }
         continue;
       }

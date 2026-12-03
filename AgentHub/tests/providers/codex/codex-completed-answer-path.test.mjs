@@ -29,10 +29,19 @@ test("an explicitly empty Codex final releases the queue without a full rollout 
 test("an empty final with an image-producing tool still resolves terminal attachments",
   () => assertQueueRelease("completed", { emptyFinal: true, imageTool: true }));
 
-async function assertQueueRelease(status, { emptyFinal = false, imageTool = false } = {}) {
+test("a late exact response item preserves the final in the durable terminal",
+  () => assertQueueRelease("completed", { emptyFinal: true, lateFinal: true }));
+test("an unscoped record after another turn starts still requires attachment resolution",
+  () => assertQueueRelease("completed", { emptyFinal: true, lateUnknown: true }));
+test("a late exact image after another turn starts still requires attachment resolution",
+  () => assertQueueRelease("completed", { emptyFinal: true, lateImage: true }));
+
+async function assertQueueRelease(status, {
+  emptyFinal = false, imageTool = false, lateFinal = false, lateUnknown = false, lateImage = false,
+} = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "codex-completed-answer-"));
   const rolloutPath = path.join(directory, "rollout.jsonl");
-  const fullAnswer = emptyFinal ? "Поток завершён: completed" : "Передал S2 на ревью; затем полный результат и вывод.";
+  const fullAnswer = emptyFinal && !lateFinal ? "Поток завершён: completed" : "Передал S2 на ревью; затем полный результат и вывод.";
   const itemText = emptyFinal ? "" : "Передал S2 на рев";
   let releaseOutbox;
   let releaseFullScan;
@@ -55,6 +64,13 @@ async function assertQueueRelease(status, { emptyFinal = false, imageTool = fals
         record("event_msg", { type: "task_complete", turn_id: turnId,
           last_agent_message: emptyFinal ? null : fullAnswer }),
       ]),
+      ...(lateFinal ? [record("response_item", { type: "message", role: "assistant", phase: "final_answer",
+        internal_chat_message_metadata_passthrough: { turn_id: turnId },
+        content: [{ type: "output_text", text: fullAnswer }] })] : []),
+      ...(lateUnknown || lateImage ? [record("event_msg", { type: "task_started", turn_id: "later-turn" })] : []),
+      ...(lateUnknown ? [record("response_item", { type: "unclassified_tool_output" })] : []),
+      ...(lateImage ? [record("event_msg", { type: "item_completed", thread_id: threadId, turn_id: turnId,
+        item: { type: "Extension", kind: "image_gen.generation", status: "completed" } })] : []),
       record("event_msg", { type: "task_complete", turn_id: "later-turn", last_agent_message: "Later" }),
     ].join(""), "utf8");
 
@@ -83,13 +99,18 @@ async function assertQueueRelease(status, { emptyFinal = false, imageTool = fals
       knownRolloutPath: async () => rolloutPath,
       readCompletedTurnAnswer: readCodexCompletedTurnAnswer,
       readRolloutActivity: async () => {
+        if (lateFinal) return {};
         events.push("full-scan");
         await fullScanGate;
         throw new Error("full rollout scan entered");
       },
       rolloutTurnState: () => ({}), capturedOwner: () => null,
       runtimeActive: async () => true, resolveOwner: async () => "agent-hub",
-      readThread: async () => { throw new Error("provider read entered"); },
+      readThread: async () => {
+        if (!lateFinal) throw new Error("provider read entered");
+        return { thread: { turns: [{ id: turnId,
+          items: [{ type: "agentMessage", phase: "final_answer", text: fullAnswer }] }] } };
+      },
       selectTurn: () => null, turnSnapshot: () => ({}), turnStartedAt: () => null,
       describeItem: () => "", hubOwner: () => "agent-hub", agentHubPid: () => 1,
       modelLabel: (value) => value, reasoningLabels: {}, runtimeLabel: (value) => value,
@@ -159,10 +180,10 @@ async function assertQueueRelease(status, { emptyFinal = false, imageTool = fals
     const persisted = await terminal.get({ provider: "codex", threadId, turnId });
     assert.equal(persisted.finalAnswer, fullAnswer);
     if (emptyFinal) {
-      assert.equal(attachmentReads, imageTool ? 1 : 0);
+      assert.equal(attachmentReads, imageTool || lateFinal || lateUnknown || lateImage ? 1 : 0);
       assert.ok(spans.some((span) => span.stage === "codex-terminal-answer-tail"
         && span.outcome === "succeeded" && span.commandId === run.clientUserMessageId));
-      assert.ok(!spans.some((span) => span.stage === "codex-terminal-answer-thread"));
+      assert.equal(spans.some((span) => span.stage === "codex-terminal-answer-thread"), lateFinal);
     }
     if (status === "interrupted") {
       assert.equal(persisted.status, "aborted");
