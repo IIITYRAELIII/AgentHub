@@ -275,16 +275,6 @@
                 stroke-linecap="round" stroke-width="16"></line>
             </svg>
           </button>
-          <button type="button" class="icon-button workspace-archive-open" data-action="workspace-archive-open"
-            title="Архив удалённых Workspace" aria-label="Архив удалённых Workspace" hidden>
-            <svg data-phosphor-icon="archive-tray" viewBox="0 0 256 256" aria-hidden="true">
-              <rect x="24" y="56" width="208" height="40" rx="8" fill="none" stroke="currentColor"
-                stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></rect>
-              <path d="M208 96v104a8 8 0 0 1-8 8H56a8 8 0 0 1-8-8V96M96 136h64" fill="none"
-                stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></path>
-            </svg>
-            <span class="workspace-archive-count" data-workspace-archive-count></span>
-          </button>
           <button type="button" class="icon-button task-new" data-action="workspace-new"
             title="Новый Workspace" aria-label="Новый Workspace">
             <svg data-phosphor-icon="plus" viewBox="0 0 256 256" aria-hidden="true">
@@ -307,7 +297,15 @@
         <input type="search" data-task-filter placeholder="Поиск Workspace" aria-label="Поиск Workspace"
           autocomplete="off">
       </div>
-      <ul class="task-list" data-task-list></ul>
+      <ul class="task-list" data-task-list>
+        <li data-workspace-archive-row>
+          <button type="button" class="task-workspace-item workspace-archive-open" data-action="workspace-archive-open"
+            aria-haspopup="dialog">
+            <span class="task-workspace-name">Архив</span>
+            <span class="workspace-archive-count" data-workspace-archive-count aria-hidden="true" hidden></span>
+          </button>
+        </li>
+      </ul>
       <p class="rail-empty" data-task-empty>Пока нет Workspaces. Создайте новый кнопкой «+».</p>
     </aside>
 
