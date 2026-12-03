@@ -55,14 +55,14 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   assert.ok(legacySnapshot.boardTasks.every(task => task.presentationDeferred === true));
   const summaries = snapshot.collectionDeltas.boardTasks.reset;
   assert.deepEqual(summaries.map(task => task.id), created.map(task => task.id));
-  for (const task of summaries) {
+  for (const [index, task] of summaries.entries()) {
     assert.equal(task.presentationDeferred, true);
     assert.equal(task.detailsDeferred, true);
     assert.equal(task.text, task.title);
     assert.equal(Object.hasOwn(task, "rawText"), false);
     assert.equal(Object.hasOwn(task, "correctedText"), false);
     assert.equal(Object.hasOwn(task, "description"), false);
-    assert.equal(task.descriptionPreview, details.slice(0, 320));
+    assert.equal(task.descriptionPreview, created[index].description.slice(0, 320));
   }
   const addressed = summaries[0];
   const read = await callDesktopControl("task-read", { id: addressed.id }, { runtimeRoot: directory });
