@@ -191,6 +191,146 @@ test("late exact admission receipt removes the explicit retry without another se
   }
 });
 
+test("dismisses existing intake refusals across snapshots and reload without hiding an accepted message", {
+  timeout: 30_000,
+}, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(4_000);
+  try {
+    const target = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+    const refusal = { ...target, failed: true, rejected: true, accepted: false, intakeRejected: true };
+    const origin = { requestId: "failed-neighbor", workspaceId: "workspace-1", workspaceName: "Workspace",
+      streamId: "stream-b", streamName: "Stream B", provider: "codex" };
+    const quoted = { ...refusal, clientUserMessageId: "failed-quote", displayText: "Question with quote",
+      responseAnnotationRequest: "Question with quote", responseAnnotations: [{ text: "The original quote" }] };
+    const service = { ...refusal, streamId: undefined, failed: false, clientUserMessageId: "mcp:failed-neighbor",
+      displayText: "Interstream request", origin, author: "Workspace - Stream B (Codex)" };
+    const uncertain = { ...refusal, clientUserMessageId: "failed-unknown", intakeRejected: undefined,
+      displayText: "Ambiguous delivery" };
+    const accepted = { ...target, clientUserMessageId: "already-accepted", accepted: true, providerAccepted: true,
+      completed: true, turnId: "delivered-turn", displayText: "Question with quote" };
+    const initial = snapshot([quoted, service, uncertain, accepted]);
+    const errors = await openFixture(page, { fixtureSnapshot: initial, localWeb: true, surface: "browser" });
+    const card = id => page.locator(`[data-chat-log] [data-item-id="${id}"]`);
+    const dismiss = id => card(id).getByRole("button", { name: "Убрать из чата", exact: true });
+    const allDismiss = page.getByRole("button", { name: "Убрать из чата", exact: true });
+    const updateSnapshot = async (version, receipts) => {
+      // The local Web snapshot uses GET and bypasses the fixture's bridge log.
+      // Wait for this accepted receipt to prove that the new response painted.
+      const marker = { ...accepted, clientUserMessageId: version, turnId: version, displayText: version };
+      await page.evaluate((value) => {
+        window.__agentHubFixture.snapshot = value;
+        localStorage.setItem("fixture:snapshot", JSON.stringify(value));
+        document.querySelector("[data-provider-connection-retry]").click();
+      }, { ...initial, version, messageReceipts: [...receipts, marker] });
+      await card(version).waitFor();
+    };
+    await card("failed-quote").waitFor();
+    await card("mcp:failed-neighbor").waitFor();
+    await card("already-accepted").waitFor();
+    assert.equal(await allDismiss.count(), 2);
+    assert.match(await card("failed-quote").textContent(), /The original quote/u);
+    assert.match(await card("mcp:failed-neighbor").textContent(), /Workspace - Stream B/u);
+    assert.equal(new URL(page.url()).origin, "http://127.0.0.1");
+    assert.match(await page.title(), /Agent Hub/u);
+    if (process.env.HUB620_CAPTURES) {
+      await dismiss("failed-quote").scrollIntoViewIfNeeded();
+      await page.screenshot({ path: process.env.HUB620_CAPTURES + "/before-dismiss.png" });
+    }
+
+    const effectsBefore = await bridgeCalls(page, "send-message");
+    const queueBefore = await bridgeCalls(page, "deferred-input");
+    await dismiss("failed-quote").click();
+    await card("failed-quote").waitFor({ state: "hidden" });
+    assert.equal(await dismiss("mcp:failed-neighbor").count(), 1);
+    await dismiss("mcp:failed-neighbor").click();
+    await card("mcp:failed-neighbor").waitFor({ state: "hidden" });
+    await updateSnapshot("same-refusals-again", initial.messageReceipts);
+    assert.equal(await allDismiss.count(), 0);
+    await page.reload();
+    await card("already-accepted").waitFor();
+    assert.equal(await allDismiss.count(), 0);
+    assert.equal(await card("failed-quote").count(), 0);
+    assert.equal(await card("mcp:failed-neighbor").count(), 0);
+    assert.deepEqual(await bridgeCalls(page, "send-message"), effectsBefore);
+    assert.deepEqual(await bridgeCalls(page, "deferred-input"), queueBefore);
+    if (process.env.HUB620_CAPTURES) await page.screenshot({ path: process.env.HUB620_CAPTURES + "/after-reload.png" });
+
+    const late = { ...accepted, clientUserMessageId: quoted.clientUserMessageId, completed: false,
+      displayText: quoted.displayText, turnId: "late-provider-turn" };
+    await updateSnapshot("late-exact-acceptance", [late, service, uncertain, accepted]);
+    await card("failed-quote").waitFor();
+    assert.match(await card("failed-quote").textContent(), /Question with quote/u);
+    assert.equal(await dismiss("failed-quote").count(), 0);
+    await updateSnapshot("stale-intake-refusal-after-acceptance", initial.messageReceipts);
+    assert.equal(await dismiss("failed-quote").count(), 0);
+    assert.equal(await card("failed-quote").count(), 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+for (const activityUnknown of [false, true]) {
+  test(`exact provider start restores a dismissed card before history echo (activityUnknown=${activityUnknown})`, {
+    timeout: 15_000,
+  }, async () => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4_000);
+    try {
+      const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+      const rejected = { ...identity, clientUserMessageId: "original", displayText: "Original user prompt",
+        rejected: true, accepted: false, failed: true, intakeRejected: true };
+      const initial = snapshot([rejected]);
+      const errors = await openFixture(page, { fixtureSnapshot: initial, localWeb: true, surface: "browser" });
+      const prompt = page.getByText(rejected.displayText, { exact: true });
+      const dismiss = page.getByRole("button", { name: "Убрать из чата", exact: true });
+      await prompt.waitFor();
+      await dismiss.click();
+      await prompt.waitFor({ state: "hidden" });
+
+      const run = { id: "run-original", operationKind: "user-turn", projectionState: "active",
+        provider: identity.provider, threadId: identity.threadId,
+        clientUserMessageId: rejected.clientUserMessageId, turnId: "turn-original",
+        providerStart: { state: "accepted-awaiting-first-event", turnId: "turn-original" },
+        prompt: "", userMessages: [] };
+      const update = async (version, tasks) => {
+        const marker = { ...identity, clientUserMessageId: version, turnId: version, displayText: version,
+          accepted: true, providerAccepted: true, completed: true };
+        await page.evaluate((value) => {
+          window.__agentHubFixture.snapshot = value;
+          document.querySelector("[data-provider-connection-retry]").click();
+        }, { ...initial, version, tasks, messageReceipts: [rejected, marker] });
+        await page.getByText(version, { exact: true }).waitFor();
+      };
+      const [current, foreign] = initial.tasks;
+      await update("foreign-run-snapshot", [current, { ...foreign, running: true,
+        run: { ...run, threadId: foreign.threadId } }]);
+      assert.equal(await prompt.count(), 0);
+
+      await update("exact-run-snapshot", [
+        { ...current, running: !activityUnknown, activityUnknown, run: { ...run, activityUnknown } }, foreign,
+      ]);
+      await prompt.waitFor();
+      assert.equal(await prompt.count(), 1);
+      const card = prompt.locator("xpath=ancestor::article");
+      assert.equal(await card.getAttribute("data-turn-id"), run.turnId);
+      assert.equal(await card.getAttribute("data-delivery-state"), activityUnknown ? "accepted" : "running");
+      assert.equal(await dismiss.count(), 0);
+
+      await update("stale-refusal-snapshot", initial.tasks);
+      assert.equal(await prompt.count(), 1);
+      assert.equal(await dismiss.count(), 0);
+      assert.deepEqual(await bridgeCalls(page, "send-message"), []);
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+    }
+  });
+}
+
 test("late rejection cannot downgrade an exact canonical admission", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage();

@@ -8807,6 +8807,14 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   color: #ff9d9d;
 }
 
+.msg-head:has(.msg-dismiss-rejected) { flex-wrap: wrap; }
+
+.queue-action.msg-dismiss-rejected {
+  font-size: 0.72rem;
+  padding-inline: 0.55rem;
+  width: auto;
+}
+
 .msg-time {
   color: var(--text-faint);
   font-family: var(--font-numeric);
