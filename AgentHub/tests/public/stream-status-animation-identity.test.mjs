@@ -195,7 +195,7 @@ test("активная полоса переживает обновления с
       document.querySelector("[data-stream-tabs-track]").sameProjectionProbe = true;
     }, STREAM_TAB);
     await publishSnapshot(page, { tick: 0, otherStreamName: "Изменился сосед" });
-    assert.equal(await page.locator('[data-stream-tab-id="stream-1"] .stream-tab-title').textContent(), "Изменился сосед");
+    assert.equal(await page.locator('.stream-tab[data-stream-tab-id="stream-1"] .stream-tab-title').textContent(), "Изменился сосед");
     assert.equal(await page.locator(STREAM_TAB + " .stream-tab-title").evaluate(
       (title) => title.sameProjectionProbe === true,
     ), true, "an unchanged tab should keep its rendered content");
