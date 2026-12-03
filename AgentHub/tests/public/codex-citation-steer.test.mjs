@@ -326,6 +326,27 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     assert.equal(requests.length, 3);
     assert.equal(requests[2].annotationSource.version, 2);
     assert.deepEqual(errors, []);
+
+    const neighbors = Array.from({ length: 42 }, (_, index) => ({
+      id: "intervening-turn-" + index, completed: true, messages: [
+        { role: "user", itemId: "intervening-user-" + index, text: "Other turn " + index },
+      ],
+    }));
+    const loadedItems = [retainedTurn, ...neighbors, history.items.at(-1)];
+    const loaded = { ...history, items: loadedItems, end: loadedItems.length, total: loadedItems.length,
+      messageTotal: loadedItems.length, version: "exact-quote-loaded-outside-render-window" };
+    const offscreen = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    offscreen.setDefaultTimeout(5_000);
+    const offscreenErrors = await openFixture(offscreen, { fixtureHistory: loaded, surface: "browser", localWeb: true,
+      annotationSourceReader: () => assert.fail("the exact original is already in loaded history") });
+    await offscreen.evaluate(() => window.AgentHub.showSelectedTask());
+    assert.equal(await offscreen.locator('[data-item-id="' + candidate.itemId + '"]').count(), 0);
+    await offscreen.locator('[data-response-annotation-source][data-response-annotation-index="1"]').click();
+    const olderHighlight = offscreen.locator(".msg-source-citation-highlight");
+    await olderHighlight.waitFor();
+    assert.equal(await olderHighlight.innerText(), quote);
+    assert.equal(await offscreen.locator('[data-item-id="' + candidate.itemId + '"]').count(), 1);
+    assert.deepEqual(offscreenErrors, []);
   } finally {
     store.close();
     await browser.close();

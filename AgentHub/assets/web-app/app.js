@@ -9014,9 +9014,22 @@ async function matchingCitationRange(message, surface, source) {
 }
 
 function renderedCitationArticle(projection) {
-  const key = projection && MessageView.messageKey(projection.message, projection.index);
-  const root = renderedResponseAnnotationSourceRoot(key);
-  return root?.matches("article.msg, details.msg") ? root : root?.querySelector("article.msg, details.msg");
+  if (!projection) return null;
+  const key = MessageView.messageKey(projection.message, projection.index);
+  let owner = renderedResponseAnnotationSourceRoot(key);
+  if (!owner) {
+    const taskId = state.selectedId;
+    const messages = MessageView.conversationSurfaceMessages(state.messages.get(taskId) ?? []);
+    const index = messages.findIndex((message, offset) => MessageView.messageKey(message, offset) === key);
+    const limit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+    if (index >= 0 && messages.length - index > limit) {
+      // Make the already-loaded message available for hash and range checks.
+      state.messageRenderLimits.set(taskId, messages.length - index);
+      renderMessages({ preserveTop: true });
+      owner = renderedResponseAnnotationSourceRoot(key);
+    }
+  }
+  return owner?.matches("article.msg, details.msg") ? owner : owner?.querySelector("article.msg, details.msg");
 }
 
 async function resolveRetainedCitationItem(source, streamId, commandId) {
