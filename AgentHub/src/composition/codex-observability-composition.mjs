@@ -15,7 +15,9 @@ import {
 import { resolveCodexJournalProject } from "../providers/codex/codex-journal-project.mjs";
 import { CODEX_AUDIT_SOURCE_KINDS } from "../providers/codex/codex-subagent-accounting.mjs";
 import { CodexTerminalAudit } from "../providers/codex/codex-terminal-audit.mjs";
-import { createCodexTerminalAttachmentResolver } from "../providers/codex/codex-terminal-attachments.mjs";
+import {
+  createCodexGeneratedImageCapture, createCodexTerminalAttachmentResolver,
+} from "../providers/codex/codex-terminal-attachments.mjs";
 import { CodexTerminalReconciliationService } from "../providers/codex/codex-terminal-reconciliation-service.mjs";
 import {
   discoverCodexRollouts,
@@ -74,6 +76,7 @@ export function createCodexObservabilityComposition({
   operationStore,
   streamIdForThread,
   importCodexAssistantAttachments,
+  commandTrace,
 }) {
   const rolloutPathsByProviderTaskId = new Map();
   const compactions = new ContextCompactionTracker({
@@ -149,6 +152,10 @@ export function createCodexObservabilityComposition({
     readRolloutActivity: readCodexRolloutActivity,
     readTerminalRolloutActivity: readCodexTerminalAttachmentActivity,
     importAttachments: importCodexAssistantAttachments,
+  });
+  const generatedImages = createCodexGeneratedImageCapture({
+    importAttachments: importCodexAssistantAttachments,
+    commandTrace,
   });
   const accountingPorts = createCodexAccountingResolutionPorts(accounting);
 
@@ -284,6 +291,7 @@ export function createCodexObservabilityComposition({
     knownRolloutPath,
     rememberRolloutPath,
     resolveTerminalAttachments,
+    generatedImages,
     async rememberSeenTurn(task, turnId) {
       setBounded(lastSeenTaskTurnIds, taskRunKey(task), turnId, 500);
       await saveState();

@@ -368,6 +368,33 @@ test("Codex snapshot service reads a delayed final answer and applies runtime pr
   assert.equal(run.activeTurnCount, 2);
 });
 
+test("the completed answer reuses the exact provider Thread path on a cold lookup", async () => {
+  const reads = [];
+  const service = new CodexTaskSnapshotService({
+    knownRolloutPath: async () => "", readRolloutActivity: async () => ({}), rolloutTurnState: () => ({}),
+    capturedOwner: () => null, runtimeActive: async () => true, resolveOwner: async () => "agent-hub",
+    readThread: async () => {
+      reads.push("provider");
+      const id = reads.length === 1 ? "foreign" : "thread-1";
+      return { thread: { id, path: `${id}.jsonl`, turns: [] } };
+    },
+    readCompletedTurnAnswer: async (file, threadId, turnId) => {
+      reads.push(file);
+      assert.equal(threadId, "thread-1");
+      assert.equal(turnId, "turn-1");
+      return "Exact final";
+    },
+    selectTurn: () => null, turnSnapshot: () => ({}), turnStartedAt: () => null,
+    describeItem: () => "", hubOwner: () => "agent-hub", agentHubPid: () => 1,
+    modelLabel: (value) => value, reasoningLabels: {}, runtimeLabel: (value) => value,
+    delay: async () => {}, reindexRun: () => {},
+  });
+  const run = { threadId: "thread-1", turnId: "turn-1" };
+  assert.equal(await service.completedAnswer(run, run.turnId, { status: "completed" }), "Exact final");
+  assert.deepEqual(reads, ["provider", "provider", "thread-1.jsonl"]);
+  assert.equal(run.rolloutPath, "thread-1.jsonl");
+});
+
 test("Codex snapshot service does not freeze a partial turn completed payload", async () => {
   let rolloutReads = 0;
   let completedReads = 0;

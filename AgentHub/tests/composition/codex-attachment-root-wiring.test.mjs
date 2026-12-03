@@ -39,7 +39,14 @@ async function rootProviderInputs(root, importAttachments) {
       },
       "./agent-hub-deferred-ports.mjs": { createAgentHubDeferredPorts: () => deferred },
       "./hub-static-settings.mjs": { createHubStaticSettings: () => ({}) },
-      "./infrastructure-composition.mjs": { createHubInfrastructure: () => ({}) },
+      "./infrastructure-composition.mjs": {
+        createHubInfrastructure: () => ({
+          commandTraceService: {
+            measureBestEffort: (_input, operation) => operation(),
+            startBestEffortSpan: () => ({ finish() {} }),
+          },
+        }),
+      },
       "./command-trace-composition.mjs": {
         measureStartupBeforeTrace: async (_stage, action) => ({ value: await action(), record() {} }),
       },

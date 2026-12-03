@@ -1,3 +1,5 @@
+import { codexTerminalTraceInput } from "./codex-terminal-trace.mjs";
+
 export const CODEX_TERMINAL_ATTACHMENT_TAIL_BYTES = 16 * 1024 * 1024;
 export const CODEX_TERMINAL_ATTACHMENT_RETRY_DELAYS_MS = Object.freeze([0, 100, 300, 600, 1_000, 2_000]);
 
@@ -26,6 +28,59 @@ export function codexTerminalAttachmentSources(activity, turnId) {
     .map((source) => ({ ...source }));
 }
 
+export function createCodexGeneratedImageCapture({ importAttachments, commandTrace, logger = console }) {
+  const runs = new WeakMap();
+  function observe(run, threadId, turnId, item, completedAtMs) {
+    if (item?.type !== "imageGeneration" || item.status !== "completed"
+      || item.failure != null || typeof item.savedPath !== "string"
+      || !threadId || !turnId || threadId !== run.threadId || turnId !== run.turnId) return;
+    const value = item.savedPath.trim();
+    if (!value) return;
+    let images = runs.get(run);
+    if (!images || images.turnId !== turnId || images.threadId !== threadId) {
+      images = { turnId, threadId, files: new Map() };
+      runs.set(run, images);
+    }
+    if (images.files.size >= 8 || images.files.has(value)) return;
+    const file = { attachment: null };
+    images.files.set(value, file);
+    const input = commandTrace && codexTerminalTraceInput(run, turnId, "codex-image-import");
+    const span = input && commandTrace.startBestEffortSpan({ ...input, recordStarted: true });
+    const onGeneratedImageReady = input && ((mtimeMs) => {
+      const observedAtMs = Math.trunc(mtimeMs);
+      if (!Number.isSafeInteger(observedAtMs) || observedAtMs < 0) return;
+      commandTrace.recordBestEffort({
+        ...input, stage: "codex-image-file-ready", outcome: "succeeded", observedAtMs,
+        metadata: { ...input.metadata, ...(Number.isSafeInteger(completedAtMs) ? { completedAtMs } : {}) },
+      });
+    });
+    file.done = Promise.resolve().then(() => importAttachments([{ type: "generated-path", value }], {
+      onGeneratedImageReady,
+    })).then(([attachment] = []) => {
+      if (attachment && !attachment.missing) file.attachment = attachment;
+      span?.finish({ outcome: file.attachment ? "succeeded" : "failed" });
+    }).catch(() => {
+      span?.finish({ outcome: "failed" });
+      logger.warn?.("Cannot import completed Codex ImageGen output for its exact turn");
+    });
+  }
+  function read(run, turnId) {
+    const images = runs.get(run);
+    if (!images || images.turnId !== turnId || images.threadId !== run.threadId) return null;
+    const files = [...images.files.values()];
+    const available = () => files.flatMap((file) => file.attachment ? [file.attachment] : []);
+    const attachments = available();
+    return {
+      attachments,
+      expectedCount: files.length,
+      ...(attachments.length < files.length
+        ? { finish: async () => { await Promise.all(files.map((file) => file.done)); return available(); } }
+        : {}),
+    };
+  }
+  return { observe, read };
+}
+
 export function createCodexTerminalAttachmentResolver({
   knownRolloutPath,
   readRolloutActivity,
@@ -36,7 +91,7 @@ export function createCodexTerminalAttachmentResolver({
   logger = console,
 }) {
   return async function resolveCodexTerminalAttachments(run, turnId, {
-    foreground = false, onRolloutTiming, imageGenerationCount = 0,
+    foreground = false, onRolloutTiming, onRolloutLookup, imageGenerationCount = 0,
   } = {}) {
     try {
       const normalizedTurnId = String(turnId ?? "").trim();
@@ -57,7 +112,9 @@ export function createCodexTerminalAttachmentResolver({
       for (const retryDelayMs of delays) {
         if (retryDelayMs > 0) await wait(retryDelayMs);
         const rolloutPath = String(run?.rolloutPath ?? "").trim()
-          || await knownRolloutPath?.(run?.threadId, run?.startedAt);
+          || (onRolloutLookup
+            ? await onRolloutLookup(() => knownRolloutPath?.(run?.threadId, run?.startedAt))
+            : await knownRolloutPath?.(run?.threadId, run?.startedAt));
         if (!rolloutPath) continue;
         const options = {
           freshnessMs: Number.POSITIVE_INFINITY,

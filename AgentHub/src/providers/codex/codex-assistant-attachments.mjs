@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { copyFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { attachmentMetadataFromId } from "../../domain/attachment-files.mjs";
 import { pathInsideOrSame } from "../../infrastructure/filesystem/config.mjs";
@@ -35,6 +35,17 @@ function privateFileName(prefix, source, extension) {
   return `${prefix}-${createHash("sha256").update(source).digest("hex")}${extension}`;
 }
 
+async function copyGeneratedImage(source, target) {
+  // History may start reading while the live item is being imported.
+  const pending = `${target}.${randomUUID()}.tmp`;
+  try {
+    await copyFile(source, pending);
+    await rename(pending, target);
+  } finally {
+    await rm(pending, { force: true }).catch(() => {});
+  }
+}
+
 export function createCodexAssistantAttachmentImporter({
   attachmentRoot,
   temporaryRoot,
@@ -48,7 +59,7 @@ export function createCodexAssistantAttachmentImporter({
   const generatedRoot = path.resolve(generatedImageRoot);
   const allowedViewRoots = [...new Set(viewImageRoots.map((value) => path.resolve(value)))];
 
-  return async function importCodexAssistantAttachments(values) {
+  return async function importCodexAssistantAttachments(values, { onGeneratedImageReady } = {}) {
     const imported = [];
     await mkdir(targetRoot, { recursive: true });
     for (const item of Array.isArray(values) ? values.slice(0, maxFiles) : []) {
@@ -126,13 +137,16 @@ export function createCodexAssistantAttachmentImporter({
         continue;
       }
       if (!sourceInfo.isFile() || sourceInfo.size <= 0 || sourceInfo.size > maxBytes) continue;
+      if (generated) onGeneratedImageReady?.(sourceInfo.mtimeMs);
       let targetInfo = null;
       try {
         targetInfo = await stat(target);
       } catch {
         // The first history read creates the private durable copy.
       }
-      if (!targetInfo?.isFile() || targetInfo.size !== sourceInfo.size) await copyFile(source, target);
+      if (!targetInfo?.isFile() || targetInfo.size !== sourceInfo.size) {
+        await (generated ? copyGeneratedImage(source, target) : copyFile(source, target));
+      }
       imported.push(descriptor(name, extension, { privateName }));
     }
     return imported;

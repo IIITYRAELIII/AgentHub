@@ -183,11 +183,13 @@ export class CodexEventService {
       }
     }
     if (run) {
-      // A terminal snapshot can recover an item whose individual notification
-      // was lost. Both observations share the durable question identity.
-      const questionItems = method === "item/completed" ? [params.item]
+      // The terminal snapshot can recover an item whose individual notification was lost.
+      const completedItems = method === "item/completed" ? [params.item]
         : method === "turn/completed" ? params.turn?.items ?? [] : [];
-      for (const item of questionItems) {
+      for (const item of completedItems) {
+        if (item?.type === "imageGeneration" && run.status === "running") {
+          d.observeGeneratedImage?.(run, params.threadId, eventTurnId, item, params.completedAtMs);
+        }
         if (item?.type !== "agentMessage" || !item.questions?.length) continue;
         await measureCodexTerminalPhase(
           terminalTrace ? d.commandTrace : null, run, eventTurnId, "codex-terminal-question",

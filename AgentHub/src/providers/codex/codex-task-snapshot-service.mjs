@@ -374,6 +374,17 @@ export class CodexTaskSnapshotService {
           .find((turn) => String(turn?.id ?? "") === turnId);
         answer = codexExplicitFinalTurnAnswer(completedTurn);
         if (answer) fallbackAnswer = answer;
+        if (!rolloutPath && result.thread?.id === run.threadId && result.thread.path
+          && run.turnId === turnId) {
+          // Reuse the provider's exact Thread path for this terminal even
+          // when the catalog has never seen the Thread in this process.
+          rolloutPath = result.thread.path;
+          run.rolloutPath = rolloutPath;
+          if (eventStatus === "completed" && this.#d.readCompletedTurnAnswer) {
+            const exact = await this.#d.readCompletedTurnAnswer(rolloutPath, run.threadId, turnId);
+            if (exact) return exact;
+          }
+        }
       } catch (error) {
         this.#d.logger?.warn?.(
           `Cannot read completed Codex turn ${completedTurnId ?? "unknown"}: ${error.message}`,

@@ -8,10 +8,101 @@ import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } 
 import { codexTraceEntry, parseCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexThreadHistory, codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { TaskRunRegistry, markProviderTurnRequested } from "../../../src/domain/task-runs.mjs";
+import { createCodexGeneratedImageCapture } from "../../../src/providers/codex/codex-terminal-attachments.mjs";
+import { createCodexAssistantAttachmentImporter } from "../../../src/providers/codex/codex-assistant-attachments.mjs";
+import { CodexRunFinalizer } from "../../../src/providers/codex/codex-run-finalizer.mjs";
+import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
+import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { CommandTraceWorkerStore } from "../../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+
+test("native ImageGen output reaches the exact durable final without holding text on pending I/O", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-native-image-"));
+  const generatedImageRoot = path.join(directory, "generated");
+  await mkdir(generatedImageRoot);
+  const traceFile = path.join(directory, "traces.sqlite");
+  const traceStore = new CommandTraceWorkerStore({ databaseFile: traceFile });
+  const commandTrace = new CommandTraceService({ store: traceStore });
+  const store = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: directory }) });
+  const importer = createCodexAssistantAttachmentImporter({
+    generatedImageRoot, attachmentRoot: path.join(directory, "attachments"), temporaryRoot: directory,
+  });
+  t.after(async () => { await traceStore.close(); await rm(directory, { recursive: true, force: true }); });
+  await traceStore.initialize();
+
+  for (const mode of ["ready", "pending", "text"]) {
+    const run = { id: mode, provider: "codex", threadId: "thread", turnId: `turn-${mode}`, status: "running",
+      clientUserMessageId: `command-${mode}`, projectRoot: directory, promptPreview: "Request",
+      startedAt: new Date().toISOString(), rolloutChangeTrackingKnown: true, telegramDeliveryRequested: false };
+    const pathToPng = path.join(generatedImageRoot, `${mode}.png`);
+    await writeFile(pathToPng, Buffer.from("synthetic image"));
+    let imported = 0;
+    let probed = 0;
+    let released = 0;
+    const gate = Promise.withResolvers();
+    const repair = Promise.withResolvers();
+    const capture = createCodexGeneratedImageCapture({
+      commandTrace,
+      importAttachments: async (...args) => { imported++; await gate.promise; return importer(...args); },
+    });
+    const finalizer = new CodexRunFinalizer({
+      commandTrace, turnStarts: new Map(), notifications: { get: () => null, recordCompletion: (input) => input },
+      discardContextCompaction: async () => false, runTitle: () => "Images",
+      currentChatId: () => null, defaultNotificationChatId: () => null,
+      commitTerminal: (...args) => store.commit(...args),
+      resolveTerminalAttachments: async () => { probed++; return []; },
+      deliverTerminal: async () => null, markRunCompleted: async () => { run.status = "completed"; },
+      completeRun: async () => { released++; },
+      readGeneratedImages: capture.read,
+      repairTerminalAttachments: async (...args) => {
+        try { const result = await store.enrichResponseAttachments(...args); repair.resolve(result); }
+        catch (error) { repair.reject(error); throw error; }
+      },
+    });
+    const events = createService(run, { commandTrace, observeGeneratedImage: capture.observe,
+      completeManaged: () => finalizer.finalize(run, { answer: "Final text", deliver: false }),
+    });
+    const item = { type: "imageGeneration", id: "image-call", status: "completed", savedPath: pathToPng };
+    if (mode !== "text") {
+      for (const [threadId, turnId] of [["other-thread", run.turnId], [run.threadId, "other-turn"],
+        [run.threadId, run.turnId], [run.threadId, run.turnId]]) {
+        await events.handle({ method: "item/completed", params: { threadId, turnId, item } });
+      }
+      if (mode === "ready") {
+        gate.resolve();
+        await capture.read(run, run.turnId)?.finish?.();
+      }
+    }
+    await events.handle({ method: "turn/completed", params: { threadId: run.threadId,
+      turn: { id: run.turnId, status: "completed", items: mode === "text" ? [] : [item] } } });
+    const first = await store.get(run);
+    assert.equal(first.terminalRevision, 1);
+    assert.equal(first.finalAnswer, "Final text");
+    assert.equal(first.payload.completion.responseAttachments.length, mode === "ready" ? 1 : 0);
+    assert.equal(imported, mode === "text" ? 0 : 1);
+    assert.equal(probed, mode === "text" ? 1 : 0);
+    assert.equal(released, 1);
+    gate.resolve();
+    if (mode === "pending") {
+      assert.equal((await repair.promise).terminal.terminalRevision, 2);
+      const reopened = await new ProviderTurnTerminalStore({ dataDir: directory }).get(run);
+      assert.equal(reopened.finalAnswer, first.finalAnswer);
+      assert.equal(reopened.payload.history.responseAttachments.length, 1);
+      assert.deepEqual(reopened.payload.history.responseAttachments, reopened.payload.completion.responseAttachments);
+    }
+    const spans = await traceStore.readCommandTimeline(run.clientUserMessageId);
+    const source = spans.find((span) => span.stage === "codex-image-file-ready");
+    if (mode === "text") assert.equal(source, undefined);
+    else {
+      assert.equal(source.observedAtMs, Math.trunc((await stat(pathToPng)).mtimeMs));
+      assert.deepEqual(source.metadata, { provider: run.provider, threadId: run.threadId, turnId: run.turnId });
+      assert.equal(spans.filter((span) => span.stage === "codex-image-import" && span.outcome === "succeeded").length, 1);
+    }
+  }
+});
 
 test("late old turn callbacks cannot capture the next input before its provider acknowledgement", async () => {
   const registry = new TaskRunRegistry();

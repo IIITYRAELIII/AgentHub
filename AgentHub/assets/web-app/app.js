@@ -8584,7 +8584,11 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
   if (trace) article.append(trace);
   else if (activity) article.append(activity);
   const attachmentStrip = Array.isArray(message.attachments) && message.attachments.length > 0
-    ? renderAttachmentStrip(message.attachments, { readOnly: true })
+    ? renderAttachmentStrip(message.attachments, {
+      readOnly: true,
+      generatedFinal: !readOnly && role === "agent" && !subagent && message.provider === "codex"
+        && Number(message.terminalRevision) > 0 ? { message, taskId: task?.id } : null,
+    })
     : null;
   if (!maintenance && role === "user") {
     article.append(el("div", { class: "msg-user-bubble" }, [body, attachmentStrip]));
@@ -9969,7 +9973,73 @@ const attachmentThumbnailObserver = typeof window.IntersectionObserver === "func
   }, { rootMargin: "160px" })
   : null;
 
-function observeAttachmentThumbnail(node, item) {
+const visibleGeneratedThumbnails = new Set();
+const generatedThumbnailPaintObserver = typeof window.IntersectionObserver === "function"
+  ? new window.IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting && entry.intersectionRect.width > 0
+        && entry.intersectionRect.height > 0 && entry.target.isConnected) {
+        visibleGeneratedThumbnails.add(entry.target);
+        entry.target.__agentHubTraceThumbnail?.();
+      } else {
+        visibleGeneratedThumbnails.delete(entry.target);
+        if (!entry.target.isConnected) generatedThumbnailPaintObserver.unobserve(entry.target);
+      }
+    }
+  })
+  : null;
+const paintedGeneratedTurns = new Set();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) for (const image of visibleGeneratedThumbnails) image.__agentHubTraceThumbnail?.();
+});
+
+function generatedThumbnailTrace(image, { message, taskId }) {
+  const { provider, threadId, turnId } = message;
+  const terminalRevision = Number(message.terminalRevision);
+  if (!taskId || !threadId || !turnId || !generatedThumbnailPaintObserver) return;
+  const commandTrace = window.AgentHubCommandTrace;
+  const started = commandTrace.now();
+  const key = `${provider}\0${threadId}\0${turnId}`;
+  let pending = false;
+  function stop() {
+    generatedThumbnailPaintObserver.unobserve(image);
+    visibleGeneratedThumbnails.delete(image);
+  }
+  function current() {
+    return !document.hidden && state.selectedId === taskId && document.documentElement.dataset.view === "chat"
+      && image.isConnected && image.naturalWidth > 0 && visibleGeneratedThumbnails.has(image)
+      && image.closest("[data-chat-pane]") != null;
+  }
+  image.__agentHubTraceThumbnail = () => {
+    if (paintedGeneratedTurns.has(key)) return stop();
+    if (pending || !current()) return;
+    const root = state.messages.get(taskId)?.find((item) => item.role === "user" && item.turnUserSlot === "root"
+      && item.provider === provider && item.threadId === threadId && item.turnId === turnId);
+    if (!root?.clientUserMessageId) return stop();
+    pending = true;
+    if (!commandTrace.afterPaint("ui-render", "imagegen-thumbnail-paint", started, root.clientUserMessageId,
+      { provider, threadId, turnId, terminalRevision }, null,
+      () => current() && !paintedGeneratedTurns.has(key), (outcome) => {
+        pending = false;
+        if (outcome !== "succeeded") return;
+        paintedGeneratedTurns.add(key);
+        if (paintedGeneratedTurns.size > 128) paintedGeneratedTurns.delete(paintedGeneratedTurns.values().next().value);
+        stop();
+      })) pending = false;
+  };
+  image.addEventListener("load", () => {
+    if (image.isConnected && image.naturalWidth > 0) generatedThumbnailPaintObserver.observe(image);
+  }, { once: true });
+}
+
+function attachmentThumbnail(item, source, generatedFinal) {
+  const image = el("img", { alt: item.name || "вложение", loading: "lazy" });
+  if (generatedFinal && /^codex-generated-/u.test(item.id ?? "")) generatedThumbnailTrace(image, generatedFinal);
+  image.src = source;
+  return image;
+}
+
+function observeAttachmentThumbnail(node, item, generatedFinal) {
   const load = () => {
     if (!node.isConnected) return;
     emit("attachment:thumbnail", {
@@ -9977,11 +10047,7 @@ function observeAttachmentThumbnail(node, item) {
       render: (source) => {
         if (!node.isConnected || !source) return;
         node.classList.remove("attachment-loading");
-        node.replaceChildren(el("img", {
-          src: source,
-          alt: item.name || "вложение",
-          loading: "lazy",
-        }));
+        node.replaceChildren(attachmentThumbnail(item, source, generatedFinal));
       },
       fail: ({ missing = false } = {}) => {
         if (!node.isConnected) return;
@@ -10005,7 +10071,7 @@ function observeAttachmentThumbnail(node, item) {
   else window.queueMicrotask(load);
 }
 
-function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
+function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, generatedFinal = null }) {
   const strip = el("div", { class: "attachment-strip" });
   const gallery = resourceInteractions.imageGallery(items);
   items.forEach((item, index) => {
@@ -10067,7 +10133,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
     }, missing
       ? [el("span", { class: "attachment-missing-label", text: "Файл недоступен" })]
       : image && source
-        ? [el("img", { src: source, alt: item.name || "вложение", loading: "lazy" })]
+        ? [attachmentThumbnail(item, source, generatedFinal)]
         : image
           ? [el("span", {
             class: "attachment-load-label",
@@ -10100,7 +10166,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
         });
       });
     }
-    if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item);
+    if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item, generatedFinal);
     if (!readOnly) {
       thumb.append(el("button", {
         type: "button", class: "attachment-remove", "data-attachment-index": index,
