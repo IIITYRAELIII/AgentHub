@@ -969,6 +969,7 @@ function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, convers
 
 const firstResponsePaints = new Map();
 const terminalCitationPaints = new Map();
+const { isFinalResponsePhase } = window.AgentHubMessageView;
 
 function citationPaintResult(node) {
   const textRendered = Boolean(node?.textContent?.trim() && node.getClientRects().length);
@@ -1051,7 +1052,7 @@ function canonicalTerminalCitationSlot(messages, terminal, answer, revision) {
       && message.turnId === terminal.turnId && Number(message.terminalRevision) > 0
       && (revision === null || Number(message.terminalRevision) === revision)
       && String(message.text ?? "").trim() === answer
-      && (message.semanticSlot === "final" || ["final", "final_answer", "finalAnswer"].includes(message.phase)
+      && (message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
         || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)))) {
       matches.push(index);
     }
@@ -1701,7 +1702,7 @@ function answerTarget(messages, final) {
   return messages.findLast(message => message.provider === final.provider
   && message.threadId === final.threadId && message.turnId === final.turnId
   && message.role === "agent" && message.kind !== "subagent" && (!final.revision || Number(message.terminalRevision) === final.revision)
-  && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+  && (message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
     || (!message.phase && (!final.revision || ["completed", "failed", "cancelled"].includes(message.projectionState)))))
   ?? (!final.revision && messages.find(message => message.turnId === final.turnId
     && message.threadId === final.threadId && message.role === "user"));
@@ -1839,12 +1840,11 @@ function updateLiveMessage(taskIdValue, selected) {
   const reportedPhase = run.responsePhase ?? "";
   const references = Array.isArray(run.responseAnnotationReferences)
     ? window.AgentHubMessageView.normalizedResponseAnnotationReferences(run.responseAnnotationReferences) : null;
-  const finalPhases = ["final", "final_answer", "finalAnswer"];
   // A thin snapshot may omit both phase and citation metadata for the exact
   // final already on screen. An explicit phase or any identity/body change
   // still decides independently of the previous live projection.
-  const sameLiveFinal = finalPhases.includes(previousLive?.responsePhase)
-    && (!reportedPhase || finalPhases.includes(reportedPhase)) && run.responseItemId
+  const sameLiveFinal = isFinalResponsePhase(previousLive?.responsePhase)
+    && (!reportedPhase || isFinalResponsePhase(reportedPhase)) && run.responseItemId
     && previousLive.itemId === run.responseItemId && previousLive.turnId === run.turnId
     && previousLive.provider === selected.provider && previousLive.threadId === selected.threadId
     && previousLive.text === response;
@@ -3516,7 +3516,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       agentHub.setLive(stableTaskId, live);
       if (stableTaskId === effectiveSelectedId) {
         observeFirstResponsePaint(stableTaskId, live, liveStarted);
-        if (live?.responseAnnotationReferences?.length && ["final", "final_answer", "finalAnswer"].includes(live.responsePhase)) {
+        if (live?.responseAnnotationReferences?.length && isFinalResponsePhase(live.responsePhase)) {
           observeTerminalCitationPaint(stableTaskId, live, task.run?.clientUserMessageId, liveStarted, "live-final",
             ".msg-live:not(.stream-chat-preview-live-card) [data-live-body]");
         }
@@ -3657,7 +3657,7 @@ function mergeNewestHistory(previous, newest) {
 // newest range, so an older retained page cannot hide a gap in front of it.
 function applyLiveCitationHandoff(messages, live) {
   if (!live?.itemId || !live.responseAnnotationReferences?.length
-    || !["final", "final_answer", "finalAnswer"].includes(live.responsePhase)) return messages;
+    || !isFinalResponsePhase(live.responsePhase)) return messages;
   const slot = canonicalTerminalCitationSlot(messages, live, String(live.text ?? "").trim(), null);
   const final = messages[slot];
   const codexAlias = live.provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(live.itemId)
@@ -3667,7 +3667,7 @@ function applyLiveCitationHandoff(messages, live) {
   return messages.with(slot, { ...final, responseAnnotationReferences: live.responseAnnotationReferences });
 }
 
-function refreshHistoryRanges(previous, history, messages, { replace = false } = {}) {
+function refreshHistoryRanges(previous, history, messages, { replace = false, addressedMessages = [] } = {}) {
   const retained = new Map();
   for (const range of previous) {
     for (const message of range.messages) {
@@ -3676,9 +3676,16 @@ function refreshHistoryRanges(previous, history, messages, { replace = false } =
       }
     }
   }
+  for (const message of addressedMessages) {
+    if (message.role === "agent" && message.kind !== "subagent" && !retained.has(message.id)) {
+      retained.set(message.id, message);
+    }
+  }
   messages = messages.map(message => {
     if (message.role !== "agent" || message.kind === "subagent" || Array.isArray(message.responseAnnotationReferences)) return message;
     const prior = retained.get(message.id);
+    const samePhase = message.phase === prior?.phase
+      || (isFinalResponsePhase(message.phase) && isFinalResponsePhase(prior?.phase));
     // A compact reread can omit citation metadata. The same canonical final
     // may keep it, while a changed revision, item, answer or binding cannot.
     return prior?.responseAnnotationReferences?.length
@@ -3686,7 +3693,7 @@ function refreshHistoryRanges(previous, history, messages, { replace = false } =
       && message.terminalRevision > 0 && message.terminalRevision === prior.terminalRevision
       && message.provider === prior.provider && message.threadId === prior.threadId
       && message.turnId === prior.turnId && message.itemId && message.itemId === prior.itemId
-      && message.phase === prior.phase && message.text === prior.text
+      && samePhase && message.text === prior.text
       ? { ...message, responseAnnotationReferences: prior.responseAnnotationReferences,
         ...(prior.responseAnnotationBatches?.length && !message.responseAnnotationBatches?.length
           ? { responseAnnotationBatches: prior.responseAnnotationBatches } : {}) }
@@ -3727,15 +3734,27 @@ function displayHistoryRanges(id, ranges) {
   const messages = ranges.length === 1 ? ranges[0].messages : ranges.flatMap(range => range.messages);
   const base = projectCanonicalMessages(messages);
   if (ranges.length === 1) ranges[0].messages = base;
+  const focused = focusedHistoryWindowByTask.get(id);
+  if (focused?.addressedCanonical) {
+    const canon = new Map(base.map(message => [message.id, message]));
+    focused.messages = focused.messages.map(message => {
+      const current = canon.get(message.id);
+      return current && current.terminalRevision >= message.terminalRevision ? current : message;
+    });
+  }
   historyWindowByTask.set(id, base);
   historyByTask.set(id, displayedHistory(id, base));
 }
 
 function setFocusedHistoryWindow(id, result, exactNavigation) {
   if (!result?.focusedTurn || !exactNavigation) return;
+  const target = exactNavigation.turnTarget;
   const focus = result.history?.focusedItem;
-  const exactTurn = exactNavigation.turnTarget && focus?.id === exactNavigation.turnId
-    && focus.provider === exactNavigation.turnTarget.provider && focus.threadId === exactNavigation.turnTarget.threadId;
+  const revision = Number(target?.revision || result.focusedTurn.terminalRevision);
+  const exactTurn = target && focus?.id === target.turnId && focus.provider === target.provider
+    && focus.threadId === target.threadId;
+  const exactCompletedTurn = exactTurn && focus.completed === true
+    && focus.terminalRevision > 0 && (!revision || focus.terminalRevision === revision);
   focusedHistoryWindowByTask.set(id, {
     streamId: String(result.history?.streamId ?? exactNavigation.streamId ?? ""),
     pinId: String(exactNavigation.pinId ?? ""),
@@ -3745,7 +3764,9 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     role: String(exactNavigation.role ?? ""),
     ...(exactNavigation.turnTarget ? { turnTarget: exactNavigation.turnTarget } : {}),
     ...(exactNavigation.priorityFinal ? { priorityFinal: exactNavigation.priorityFinal } : {}),
-    messages: exactTurn ? historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message)
+    addressedCanonical: Boolean(exactCompletedTurn),
+    messages: exactCompletedTurn || (exactTurn && !revision)
+      ? historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message)
       : focusedHistoryMessages(result.focusedTurn),
   });
 }
@@ -3934,7 +3955,10 @@ function applyOpened(result, {
     const replacesProvisional = provisionalRange && history.recoveryDeferred !== true
       && provisionalRange.start < history.end && provisionalRange.end >= history.start;
     const priorRanges = result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [];
-    const ranges = refreshHistoryRanges(priorRanges, history, newest, { replace: replacesProvisional });
+    const focused = focusedHistoryWindowByTask.get(id);
+    const ranges = refreshHistoryRanges(priorRanges, history, newest, {
+      replace: replacesProvisional, addressedMessages: focused?.addressedCanonical ? focused.messages : [],
+    });
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
@@ -3984,9 +4008,12 @@ function applyOpened(result, {
     && message.turnUserSlot === "root" && message.provider === finalMessage.provider
     && message.threadId === finalMessage.threadId && message.turnId === finalMessage.turnId);
   if (rootUser?.clientUserMessageId) {
+    const incomingReferences = incoming === newest ? finalMessage.responseAnnotationReferences
+      : incoming.find((message) => message.id === finalMessage.id)?.responseAnnotationReferences;
     const metadata = { streamId: history.streamId, provider: finalMessage.provider,
       threadId: finalMessage.threadId, turnId: finalMessage.turnId,
-      terminalRevision: finalMessage.terminalRevision, requestTraceId: historyTraceId };
+      terminalRevision: finalMessage.terminalRevision, requestTraceId: historyTraceId,
+      ...(Array.isArray(incomingReferences) ? { historyCitationReferenceCount: incomingReferences.length } : {}) };
     commandTrace.record("ui-control", "history-retrieved", 0, rootUser.clientUserMessageId,
       metadata, historyReceivedAtMs);
     if (selectedTaskId === id && document.documentElement.dataset.view === "chat"
@@ -3997,8 +4024,8 @@ function applyOpened(result, {
       const terminalNode = Array.from(document.querySelectorAll("[data-chat-pane] [data-message-id]"))
         .find((node) => node.dataset.messageId === finalMessage.id);
       commandTrace.afterPaint("ui-render", "history-terminal-paint", historyProjectionStarted,
-        rootUser.clientUserMessageId, metadata, finalMessage.responseAnnotationReferences?.length
-          ? () => citationPaintResult(terminalNode?.querySelector(".msg-body")) : null,
+        rootUser.clientUserMessageId, metadata,
+        () => citationPaintResult(terminalNode?.querySelector(".msg-body")),
         () => navigationIntents.current(navigationGeneration)
           && selectedTaskId === id && document.documentElement.dataset.view === "chat"
           && window.location.hash === route && historyPageByTask.get(id) === page
@@ -4904,11 +4931,12 @@ agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
     // old result must not alter the pagination and scroll of the new task.
     if (historyPageByTask.get(id) !== page) return;
     const nextBefore = history.nextBefore;
+    const focused = focusedHistoryWindowByTask.get(id);
     const ranges = refreshHistoryRanges(page.ranges.slice(0, -1), {
       ...history,
       nextBefore: Number.isSafeInteger(nextBefore) && nextBefore >= 0 && nextBefore < requestedBefore
         ? nextBefore : (returnedStart > 0 ? returnedStart : null),
-    }, historyMessages(history));
+    }, historyMessages(history), { addressedMessages: focused?.addressedCanonical ? focused.messages : [] });
     const newest = page.ranges.at(-1);
     const loaded = ranges.at(-1);
     if (loaded.end >= newest.start) {

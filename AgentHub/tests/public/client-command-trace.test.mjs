@@ -595,7 +595,9 @@ test("paint completion rechecks its owner and a throwing diagnostic guard fails 
     const events = [];
     trace.bindReporter(async (batch) => events.push(...batch.events));
     let current = true;
-    trace.afterPaint("ui-render", "history-terminal-paint", 10, "root-command", {}, null, () => {
+    trace.afterPaint("ui-render", "history-terminal-paint", 10, "root-command",
+      { historyCitationReferenceCount: 0 },
+      () => ({ outcome: "succeeded", metadata: { textRendered: true, citationCount: 0 } }), () => {
       if (mode === "throws") throw new Error("private diagnostic error");
       return current;
     });
@@ -607,7 +609,10 @@ test("paint completion rechecks its owner and a throwing diagnostic guard fails 
     assert.deepEqual(converted.map((event) => event.outcome), ["started", mode === "current" ? "succeeded" : "cancelled"]);
     assert.equal(converted[0].metadata.operationSpanId, converted[1].metadata.operationSpanId);
     assert.equal(converted[1].commandId, "root-command");
-    if (mode !== "current") assert.equal(converted[1].metadata.failureKind, "superseded");
+    if (mode === "current") {
+      assert.equal(converted[1].metadata.historyCitationReferenceCount, 0);
+      assert.equal(converted[1].metadata.citationCount, 0);
+    } else assert.equal(converted[1].metadata.failureKind, "superseded");
     assert.equal(trace.diagnostics().paintPending, 0);
     assert.equal(JSON.stringify(converted).includes("private diagnostic error"), false);
   }

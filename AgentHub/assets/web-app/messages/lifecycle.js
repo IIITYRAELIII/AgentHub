@@ -1916,6 +1916,7 @@ function createHistoryMessageProjection({
       turnUserSlot: String(message.turnUserSlot ?? ""),
       ...(message.turnUserSlotInferred ? { turnUserSlotInferred: true } : {}),
       role: message.role,
+      ...(message.role === "agent" && message.phase ? { phase: message.phase } : {}),
       operationKind: String(item.operationKind ?? "user-turn"),
       ...(item.operationKindMigrationGuard
         ? { operationKindMigrationGuard: String(item.operationKindMigrationGuard) }
@@ -2008,6 +2009,7 @@ function createHistoryMessageProjection({
         pinEligible: message.pinEligible === true,
         clientUserMessageId: String(message.clientUserMessageId ?? ""),
         role: message.role,
+        ...(message.role === "agent" && message.phase ? { phase: message.phase } : {}),
         ...(message.kind ? { kind: message.kind } : {}),
         ...(message.origin ? { origin: message.origin } : {}),
         ...(message.agentThreadId ? { agentThreadId: message.agentThreadId } : {}),
