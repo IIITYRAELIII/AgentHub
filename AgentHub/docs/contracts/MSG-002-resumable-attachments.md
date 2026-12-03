@@ -180,6 +180,14 @@ part owner and a view-only capability. Public upload callers cannot claim that
 service mode. The public view streams stored parts rather than buffering the
 whole file. Existing message, queue and receipt ownership is unchanged.
 
+For the shared Dashboard bot's signed download route, a chunk offset is
+relative to the bound chunk. A partial response uses HTTP 206 with the exact
+`Content-Range` and suffix length and carries the full chunk SHA-256. The Hub
+checks the metadata and the SHA-256 of the joined complete chunk before that
+chunk enters the final file. A full HTTP 200 response remains compatible
+during rolling deployment. This download extension has no effect on the
+composer's separate resumable upload protocol.
+
 ## Migration and surface limits
 
 VS Code also carries this protocol over its authenticated desktop pipe when

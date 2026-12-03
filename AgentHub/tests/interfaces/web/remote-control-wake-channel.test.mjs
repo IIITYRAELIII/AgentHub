@@ -109,6 +109,12 @@ test("one availability revision yields one wake before a newer revision", async 
   sockets[0].emit("open");
   assert.equal(await connected, "connected");
 
+  const commandRetry = channel.wait({ maxWaitMs: 200 });
+  await settleAsyncSetup();
+  timers.runTimeouts();
+  assert.equal(await commandRetry, "retry", "a healthy socket can stay quiet until a leased command is ready again");
+  assert.equal(sockets.length, 1, "a command retry leaves the wake connection open");
+
   let wakePulls = 0;
   const waitForPull = () => channel.wait().then((reason) => {
     if (reason === "wake") wakePulls += 1;

@@ -166,7 +166,7 @@ test("core-only components need neither Telegram credentials nor Web App", async
     });
     assert.deepEqual(config.taskBoard, {
       triageEnabled: false,
-      triageModel: "gpt-5.3-codex-spark",
+      triageModel: "gpt-6-luna",
       autoPlaceConfidence: 0.82,
       bugReportWorkspaceName: "",
     });
@@ -302,7 +302,7 @@ test("shipped Codex defaults include Astra while explicit catalogs survive until
   }
 });
 
-test("Task board validates Spark triage settings", async () => {
+test("Task board migrates retired Spark settings to Luna and respects explicit opt-out", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-task-board-"));
   const configFile = path.join(root, "config.json");
   const previous = process.env.AGENT_HUB_CONFIG;
@@ -320,7 +320,7 @@ test("Task board validates Spark triage settings", async () => {
     }), "utf8");
     assert.deepEqual((await loadConfig()).taskBoard, {
       triageEnabled: false,
-      triageModel: "gpt-5.3-codex-spark",
+      triageModel: "gpt-6-luna",
       autoPlaceConfidence: 0.9,
       bugReportWorkspaceName: "Agent HUB",
     });
@@ -547,6 +547,8 @@ test("shared Dashboard bot is independent from personal Telegram and resolves it
       secretFile: path.join(root, "shared-dashboard-bot.secret"),
       retrySeconds: 7,
     });
+    assert.equal(config.taskBoard.triageEnabled, true);
+    assert.equal(config.taskBoard.triageModel, "gpt-6-luna");
 
     await writeFile(configFile, JSON.stringify({
       components: { sharedDashboardBot: true },

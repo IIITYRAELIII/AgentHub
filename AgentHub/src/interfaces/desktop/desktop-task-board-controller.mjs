@@ -84,7 +84,7 @@ export class DesktopTaskBoardController {
     });
   }
 
-  async ingest(params) {
+  async ingest(params, context) {
     const attachments = Array.isArray(params.attachments) ? params.attachments : [];
     const transcription = await this.#voiceTranscript(params, attachments);
     const sourceDetails = {
@@ -92,6 +92,10 @@ export class DesktopTaskBoardController {
       ...(attachments.length ? { attachments } : {}),
       ...(transcription.failures.length ? { voiceTranscriptionFailures: transcription.failures } : {}),
     };
+    delete sourceDetails.dashboardCommandId;
+    if (context?.source === "shared-dashboard-bot" && context.commandId) {
+      sourceDetails.dashboardCommandId = context.commandId;
+    }
     const mutate = () => {
       let task;
       if (Number.isSafeInteger(params.mergeMessageId)) {

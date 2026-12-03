@@ -495,8 +495,17 @@ chunk SHA-256, then verifies the assembled size and final SHA-256 before making
 the local file visible to the command handler.
 
 Transport timeout or an incomplete chunk leaves the durable command available
-for a later poll with the same command and attachment identities. The client
-does not create an immediate retry loop to make a stalled body appear reliable.
+with the same command and attachment identities. A partial body with a valid
+descriptor may trigger one immediate suffix request after positive byte
+progress. Further failure yields to the original relay lease. The client
+honors `Retry-After` and probes briefly for the leased command even when the wake
+socket stays connected. A command-local body stall does not increase idle poll
+backoff. After started downloads settle, the longest observed server cooldown
+governs the next poll across all started chunks, attachments and commands.
+Verified chunks and partial prefixes are bounded process memory scoped
+to the original command, attachment and both hashes. Only the complete hash
+can authorize persistence. Old Workers may return a complete chunk to an
+offset request and the Hub verifies it as a fresh response.
 Known allowlisted transport codes in an existing error cause remain retryable
 without relying on English error text. A sibling's failure cannot delete
 already finalized command-owned files, including files whose intake result
@@ -507,6 +516,18 @@ those paths; mismatched local bytes fail closed without overwrite. This reuses
 the existing final file and its attachment/history lifetime, not a second cache
 or a new expiry owner. Private partial cleanup and canonical intake idempotency
 remain unchanged. See ADR-HUB330-relay-finalized-retry.
+
+The local Task receipt and its acknowledgement depend on the complete intake,
+including required attachments, and can complete before classification. The
+same durable Task schedules text triage in the existing DashBot Stream. A
+provider failure affects triage status. Restart recovers pending or interrupted
+triage on the same Stream without creating the Task again. A repeated delivery
+does not launch a second model call after completed or failed triage. The owner
+applies results only to the text still claimed for triage. The separate voice
+transcription path retains its own model and completion rules.
+The Workspace catalog commits a new binding or confirms the original binding
+and triage pointer in one write transaction. A late provider completion cannot
+move a Thread that has been reassigned.
 
 A rejected Dashboard poll cannot leave its command workers running into the
 next attempt. The first failure stops assignment in both text and attachment

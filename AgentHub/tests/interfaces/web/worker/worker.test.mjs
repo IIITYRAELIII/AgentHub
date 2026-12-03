@@ -2924,6 +2924,26 @@ test("shared Dashboard bot can send forwards separately with their reply clarifi
   assert.equal(secondCommand.params.sourceDetails.separate, true);
   assert.equal(secondCommand.params.sourceDetails.separateIndex, 2);
   assert.match(secondCommand.params.sourceKey, /^shared-dashboard:[0-9a-f-]{36}:2$/u);
+  const attachmentId = firstCommand.params.attachments[0].slice("remote-attachment:".length);
+  const pullDashboardChunk = (commandId, offset) => workerModule.default.fetch(signedServiceRequest(
+    "https://hub.test/api/dashboard-bot/attachment/pull",
+    { id: attachmentId, userId: "42", commandId, mode: "chunk", index: 0, offset },
+    hubSecret,
+    { "X-Agent-Hub-Dashboard-Id": hubId },
+  ), env);
+  const fullChunk = await pullDashboardChunk(firstCommand.id);
+  assert.equal(fullChunk.status, 200);
+  const fullChunkBytes = Buffer.from(await fullChunk.arrayBuffer());
+  assert.ok(fullChunkBytes.length > 1);
+  const suffix = await pullDashboardChunk(firstCommand.id, 1);
+  assert.equal(suffix.status, 206);
+  assert.equal(suffix.headers.get("Content-Range"), `bytes 1-${fullChunkBytes.length - 1}/${fullChunkBytes.length}`);
+  assert.equal(Number(suffix.headers.get("Content-Length")), fullChunkBytes.length - 1);
+  assert.equal(suffix.headers.get("X-Agent-Hub-Chunk-Hash"), createHash("sha256").update(fullChunkBytes).digest("hex"));
+  assert.match(suffix.headers.get("X-Agent-Hub-Attachment-Prepare-Ms"), /^\d+$/u);
+  assert.deepEqual(Buffer.from(await suffix.arrayBuffer()), fullChunkBytes.subarray(1));
+  assert.equal((await pullDashboardChunk(firstCommand.id, fullChunkBytes.length)).status, 400);
+  assert.equal((await pullDashboardChunk(secondCommand.id, 1)).status, 404);
   assert.ok(telegramCalls.some((call) => (
     call.method === "editMessageText" && /поставлено в очередь: 2/iu.test(call.body.text)
   )));
