@@ -456,7 +456,8 @@ test("общий механизм движения работает во все�
       await publishSnapshot(page, { tick: tick++ });
       const reattached = await motionState(page);
       for (let index = 0; index < reattached.length; index += 1) {
-        assert.ok(reattached[index].time >= before[index].time,
+        // Seeking to the saved phase can round currentTime at sub-microsecond precision.
+        assert.ok(reattached[index].time >= before[index].time - 0.001,
           `${theme.id}/${reattached[index].selector}: время сброшено (${before[index].time} -> ${reattached[index].time})`);
       }
       await waitForMotionProgress(page, before);
@@ -490,7 +491,7 @@ test("эффекты, смена Stream и возврат к диалогам с
         const reattached = await motionState(page);
         if (effect === "dynamic") {
           for (let index = 0; index < reattached.length; index += 1) {
-            assert.ok(reattached[index].time >= before[index].time,
+            assert.ok(reattached[index].time >= before[index].time - 0.001,
               `${theme}/${effect}: время сброшено при смене Stream`);
           }
           await waitForMotionProgress(page, before, 80);
