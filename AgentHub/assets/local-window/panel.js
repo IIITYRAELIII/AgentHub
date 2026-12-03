@@ -5,12 +5,14 @@ const token = document.querySelector('meta[name="panel-token"]').content;
 const labels = { ready: "Hub готов", running: "Hub запущен, ждём готовности", stopped: "Hub остановлен", unknown: "Состояние Hub неизвестно" };
 const phases = {
   submitting: "Отправляем команду", checking: "Проверяем сборку", building: "Собираем ветку", prepared: "Сборка проверена",
+  waiting: "Ждём завершения ходов",
   stopping: "Останавливаем Hub", installing: "Устанавливаем сборку", starting: "Запускаем Hub",
   ready: "Hub готов", stopped: "Hub остановлен", unknown: "Ждём результата", failed: "Ошибка",
   superseded: "Другой экземпляр Hub готов",
   interrupted: "Предыдущий запуск прерван",
 };
-const actions = { "restart-now": "Перезапуск", "stop-now": "Остановка Hub", "launch-branch": "Запуск ветки", reconcile: "Проверка результата" };
+const actions = { "restart-now": "Перезапуск", "stop-now": "Остановка Hub", "launch-branch": "Запуск ветки",
+  "launch-branch-after-turns": "Запуск ветки после ходов", reconcile: "Проверка результата" };
 const branchOrder = ["origin/main", "main", "PreRelease", "dev"];
 const branchCollator = new Intl.Collator("en", { numeric: true });
 const settled = new Set(["ready", "stopped", "failed", "superseded", "interrupted"]);
@@ -56,13 +58,15 @@ function render() {
   byId("state").dataset.state = status.state;
   byId("release").textContent = status.release ?? "—";
   byId("commit").textContent = status.commit ?? "—";
-  byId("operation").textContent = operation ? `${actions[operation.action] ?? "Команда"} · ${phases[operation.phase] ?? operation.phase}` : "Операций пока нет.";
+  const count = operation?.phase === "waiting" && operation.activeCount > 0 ? ` (${operation.activeCount})` : "";
+  byId("operation").textContent = operation ? `${actions[operation.action] ?? "Команда"} · ${phases[operation.phase] ?? operation.phase}${count}` : "Операций пока нет.";
   const message = localError || status.error || operation?.error || branchWarning;
   byId("error").textContent = message;
   byId("error").hidden = !message;
   byId("restart").disabled = !canLaunch;
   byId("stop").disabled = !canLaunch || status.state === "stopped";
   byId("launch").disabled = !canLaunch || !chosen;
+  byId("launch-after-turns").disabled = !canLaunch || !chosen || status.state === "running";
   byId("selection").textContent = chosen ? chosen.commit : "";
   const notice = byId("prerelease-notice");
   let preparedMessage = "";
@@ -116,8 +120,9 @@ async function loadBranches() {
 async function submit(action) {
   if (pending) return;
   const id = action === "reconcile" ? status.operation?.id : crypto.randomUUID();
-  const branch = action === "launch-branch" ? selectedBranch() : undefined;
-  if (!id || action === "launch-branch" && !branch) return;
+  const branchLaunch = action === "launch-branch" || action === "launch-branch-after-turns";
+  const branch = branchLaunch ? selectedBranch() : undefined;
+  if (!id || (branchLaunch && !branch)) return;
   localError = "";
   pending = true;
   render();
@@ -130,6 +135,7 @@ async function submit(action) {
 byId("restart").addEventListener("click", () => submit("restart-now"));
 byId("stop").addEventListener("click", () => submit("stop-now"));
 byId("launch").addEventListener("click", () => submit("launch-branch"));
+byId("launch-after-turns").addEventListener("click", () => submit("launch-branch-after-turns"));
 byId("reconcile").addEventListener("click", () => submit("reconcile"));
 byId("branches").addEventListener("click", loadBranches);
 branchList.addEventListener("change", render);

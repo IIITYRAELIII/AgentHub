@@ -159,17 +159,28 @@ export class MaintenanceOperationStore {
       updatedAt: input.updatedAt ?? input.createdAt ?? this.now(),
     });
     return this.#withDatabase((database) => {
-      const existing = operationFromRow(database.prepare(
-        "SELECT operation_json FROM maintenance_operations WHERE operation_id = ?",
-      ).get(operation.operationId));
-      if (existing) {
-        for (const name of ["kind", "streamId", "threadId"]) {
-          if (existing[name] !== operation[name]) throw new Error(`operation identity conflict: ${name}`);
+      const exclusive = operation.kind === "restart" && operation.streamId === "agent-hub-installer";
+      if (exclusive) database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = operationFromRow(database.prepare(
+          "SELECT operation_json FROM maintenance_operations WHERE operation_id = ?",
+        ).get(operation.operationId));
+        if (existing) {
+          for (const name of ["kind", "streamId", "threadId"]) {
+            if (existing[name] !== operation[name]) throw new Error(`operation identity conflict: ${name}`);
+          }
+        } else {
+          if (exclusive && readActiveOperation(database, operation)) {
+            throw new Error("Another installer operation already owns this runtime");
+          }
+          writeOperation(database, operation);
         }
-        return existing;
+        if (exclusive) database.exec("COMMIT");
+        return existing ?? operation;
+      } catch (error) {
+        if (exclusive) database.exec("ROLLBACK");
+        throw error;
       }
-      writeOperation(database, operation);
-      return operation;
     });
   }
 

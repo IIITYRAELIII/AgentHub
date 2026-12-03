@@ -12,10 +12,12 @@ import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { installPreparedRuntime } from "./runtime-manager.mjs";
 import { listLocalBranches, prepareLocalBranch } from "./local-window-branches.mjs";
+import { LocalWindowBranchWait } from "./local-window-branch-wait.mjs";
 
 const execute = promisify(execFile);
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const settled = new Set(["ready", "stopped", "failed", "superseded", "interrupted"]);
+export const isLocalBranchLaunch = action => action === "launch-branch" || action === "launch-branch-after-turns";
 const readJson = async file => readFile(file, "utf8").then(JSON.parse, error => {
   if (error.code === "ENOENT") return null;
   throw error;
@@ -46,19 +48,22 @@ export async function observeLocalRuntime(runtimeRoot, { isAlive = processIsAliv
 export class LocalWindowControl {
   constructor({ runtimeRoot, observe = observeLocalRuntime, branches = listLocalBranches,
     build = prepareLocalBranch, install = installPreparedRuntime, runHost, trace,
-    isAlive = processIsAlive, readyTimeoutMs = 75_000 } = {}) {
+    isAlive = processIsAlive, readyTimeoutMs = 75_000, branchWait } = {}) {
     this.runtimeRoot = path.resolve(runtimeRoot);
     this.layout = runtimeLayout(this.runtimeRoot);
     this.directory = path.join(this.layout.dataDir, "local-window");
+    this.branchWait = branchWait ?? new LocalWindowBranchWait(this.layout);
     this.observe = () => observe(this.runtimeRoot);
     this.branches = () => branches(this.runtimeRoot);
     this.build = (branch, id) => build(this.runtimeRoot, branch, id);
-    this.install = (releaseId, previous) => install({ runtimeRoot: this.runtimeRoot, releaseId,
-      beforeStableLauncherCommit: async () => {
+    this.install = (releaseId, previous) => {
+      const requireStopped = async () => {
         const current = await this.observe();
         if (current.release !== previous || current.state !== "stopped") throw new Error("Исходная установка изменилась");
-      },
-    });
+      };
+      return install({ runtimeRoot: this.runtimeRoot, releaseId,
+        beforeStableLauncherCommit: requireStopped, beforePointerCommit: requireStopped });
+    };
     this.runHost = runHost ?? (async (...args) => execute(process.env.AGENT_HUB_LOCAL_WINDOW_HELPER,
       ["--local-window-worker", this.runtimeRoot, ...args], {
         cwd: this.runtimeRoot, windowsHide: true, timeout: 55_000, maxBuffer: 32 * 1024,
@@ -100,7 +105,8 @@ export class LocalWindowControl {
   async reconcileOriginal(original, current, { replace = false, retry = false } = {}) {
     if (settled.has(original.phase)) return original;
     const { id, release } = original;
-    const resume = replace || retry ? ["resume"] : [];
+    const waitsForTurns = original.action === "launch-branch-after-turns";
+    const resume = !waitsForTurns && (replace || retry) ? ["resume"] : [];
     const interrupted = () => ({ ...original, phase: "interrupted", error: "Previous launch was stopped before the next command." });
     if (await readJson(path.join(this.directory, id + ".launch-retire"))) {
       return this.runHost("--local-window-launch-retirement-status", id, release, ...resume)
@@ -110,10 +116,15 @@ export class LocalWindowControl {
       const retirementRelease = original.retirementRelease ?? release;
       const result = await this.runHost("--local-window-retirement-status", id, retirementRelease, ...resume)
         .then(() => "retired", error => error.code === 2 ? "canceled" : "unknown");
+      if (waitsForTurns && result !== "unknown") await this.branchWait.settle(id, result === "retired");
       if (result === "retired") return { ...original, phase: original.action === "stop-now" ? "stopped" : "failed",
         error: original.action === "stop-now" ? null : "Hub stopped before a replacement was launched." };
       if (result === "canceled") return { ...original, phase: "failed", error: "Hub retirement was never admitted." };
       return original;
+    }
+    if (waitsForTurns && original.phase === "waiting") {
+      await this.branchWait.settle(id, false);
+      return { ...original, phase: "failed", error: "Ожидание ходов прервано до остановки Hub." };
     }
     const host = await this.hostPid(id);
     if (await this.ownsReady(current, original, host)) return { ...original, phase: "ready", error: null };
@@ -142,7 +153,7 @@ export class LocalWindowControl {
     if (action === "status") return this.status();
     if (action === "branches") return { branches: await this.branches() };
     const reconcile = action === "reconcile";
-    if (!["restart-now", "stop-now", "launch-branch", "reconcile"].includes(action) || !idPattern.test(id ?? "")) {
+    if (!(isLocalBranchLaunch(action) || ["restart-now", "stop-now", "reconcile"].includes(action)) || !idPattern.test(id ?? "")) {
       throw new Error("Некорректная локальная команда");
     }
     const key = createHash("sha256").update(JSON.stringify([action, branch])).digest("hex");
@@ -188,20 +199,38 @@ export class LocalWindowControl {
         onProgress({ operation: original });
       };
       let possibleLaunch = false;
+      const waitsForTurns = action === "launch-branch-after-turns";
+      let waiting = false;
+      let retirementInvoked = false;
       try {
         await update("checking");
-        if (action === "launch-branch") {
+        if (isLocalBranchLaunch(action)) {
           await update("building", { commit: branch?.commit ?? null });
           const output = await this.build(branch, id);
           await update("prepared", { release: output.releaseId, commit: output.commit });
         }
-        const fresh = await this.observe();
-        if (fresh.release !== before.release || fresh.instanceToken !== before.instanceToken) {
+        let fresh = await this.observe();
+        if (fresh.release !== before.release || fresh.instanceToken !== before.instanceToken
+            || (waitsForTurns && fresh.state !== "ready" && fresh.state !== "stopped")) {
           throw new Error("Во время подготовки изменился исходный экземпляр Hub");
         }
-        if (fresh.pid || action === "stop-now") {
+        if (waitsForTurns && fresh.state === "ready") {
+          await update("waiting");
+          waiting = true;
+          await this.branchWait.claim({ id, release: original.release, commit: original.commit, before: fresh,
+            progress: ({ activeCount }) => activeCount === original.activeCount
+              ? undefined : update("waiting", { activeCount }) });
+          fresh = await this.observe();
+          if (fresh.state !== "ready" || fresh.release !== before.release || fresh.pid !== before.pid
+              || fresh.instanceToken !== before.instanceToken) {
+            throw new Error("Исходный экземпляр Hub изменился после ожидания ходов");
+          }
+        }
+        if (fresh.pid || action === "stop-now" || waitsForTurns) {
           await update("stopping", { retirementRelease: fresh.release });
+          retirementInvoked = true;
           await this.runHost("--local-window-retire", id, fresh.release, String(fresh.pid ?? 0), fresh.instanceToken ?? "");
+          if (waiting) await this.branchWait.settle(id, true);
         }
         if (action === "stop-now") {
           await update("stopped");
@@ -232,7 +261,8 @@ export class LocalWindowControl {
       } catch (error) {
         const refusal = possibleLaunch && await this.confirmedLaunchRefusal(original);
         const retirementPending = original.phase === "stopping"
-          && await readJson(path.join(this.directory, id + ".retire")).catch(() => true);
+          && ((waiting && retirementInvoked) || await readJson(path.join(this.directory, id + ".retire")).catch(() => true));
+        if (waiting && !retirementPending) await this.branchWait.settle(id, false);
         await update((possibleLaunch && !refusal) || retirementPending ? "unknown" : "failed",
           { error: refusal || error.message, ...(retirementPending ? { retirementPending: true } : {}) });
         return { ...await this.observe().catch(() => ({ state: "unknown" })), operation: original };

@@ -6,7 +6,7 @@ import { CommandTraceService } from "../../application/command-trace-service.mjs
 import { CommandTraceWorkerStore } from "../../infrastructure/persistence/command-trace-worker-store.mjs";
 import { runtimeLayout } from "../../infrastructure/filesystem/runtime-layout.mjs";
 import { localWindowFrameParent } from "../../infrastructure/network/loopback-web-access.mjs";
-import { LocalWindowControl } from "../../runtime/local-window-control.mjs";
+import { isLocalBranchLaunch, LocalWindowControl } from "../../runtime/local-window-control.mjs";
 import { browserEntry } from "./browser-entry.mjs";
 import { createManualLockRoutes } from "./manual-lock-api.mjs";
 
@@ -46,8 +46,8 @@ let lastError = null;
 
 function operationInfo(operation) {
   if (!operation) return null;
-  const { id, action, phase, release, commit, error } = operation;
-  return { id, action, phase, release, commit, error };
+  const { id, action, phase, release, commit, error, activeCount } = operation;
+  return { id, action, phase, release, commit, error, activeCount };
 }
 
 function json(response, code, value) {
@@ -64,10 +64,10 @@ async function readCommand(request) {
     chunks.push(chunk);
   }
   const { action, id, branch } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  if (!["restart-now", "stop-now", "launch-branch", "reconcile"].includes(action) || !idPattern.test(id ?? "")) {
+  if (!(isLocalBranchLaunch(action) || ["restart-now", "stop-now", "reconcile"].includes(action)) || !idPattern.test(id ?? "")) {
     throw new Error("Invalid command.");
   }
-  if (action !== "launch-branch") return { action, id };
+  if (!isLocalBranchLaunch(action)) return { action, id };
   if (typeof branch?.repository !== "string" || !path.isAbsolute(branch.repository)
       || typeof branch.ref !== "string" || !commitPattern.test(branch.commit ?? "")) {
     throw new Error("Select a branch and exact commit from the list.");

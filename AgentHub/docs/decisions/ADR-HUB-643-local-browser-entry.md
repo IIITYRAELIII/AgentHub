@@ -17,7 +17,25 @@ launching the replacement Hub. Ordinary startup starts the selected independent 
 Older packages keep the compatible pin on subsequent local launches and
 rollback. A panel from an already compatible package needs no handoff.
 
+The first branch launch from a legacy panel runs the installation policy of
+that panel, so the verified new Hub finishes the one-time transfer after the
+legacy owner records Ready for the exact branch launch. It acquires the panel
+dispatch lock followed by the physical installation lease. Only the panel pin
+changes. The native worker rechecks Ready, the original launch receipt and
+the current Hub Job, and joins the exact legacy panel process and wrapper.
+The stable Host then starts the independent panel selected by the new pin.
+This keeps the legacy command receipt available to the incoming panel.
+
 The local Server tab starts or reuses the same panel owner and grants a
 short-lived frame URL scoped to the authenticated page's exact origin. The
 standalone document continues to prohibit framing. Framing preserves the
 panel's own origin, command checks and durable operation owner.
+
+## Launch a branch after active turns
+
+The separate `launch-branch-after-turns` command pins the exact selection.
+The installer wait protocol keeps turn admission open while waiting and checks
+active turns, pending admission and unknown activity in the same callback as
+the stop permit CAS. The native retirement uses the original command ID and
+verifies the selected Hub. Reconciliation of ambiguous retirement only reads
+its outcome or fences a native retirement that never started.
