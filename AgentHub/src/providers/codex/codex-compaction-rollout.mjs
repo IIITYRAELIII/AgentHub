@@ -75,7 +75,7 @@ export function codexTurnIdleFromJsonl(text, turnId) {
   let starts = 0;
   let completions = 0;
   for (const line of String(text ?? "").split(/\r?\n/u)) {
-    if (!line || !/(?:"task_started"|"task_complete")/u.test(line)) continue;
+    if (!line || !/(?:"task_started"|"task_complete"|"turn_aborted")/u.test(line)) continue;
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
     if (entry?.type !== "event_msg") continue;
@@ -85,9 +85,9 @@ export function codexTurnIdleFromJsonl(text, turnId) {
     if (kind === "task_started") {
       active.add(id);
       if (id === expected) starts += 1;
-    } else if (kind === "task_complete") {
+    } else if (kind === "task_complete" || kind === "turn_aborted") {
       active.delete(id);
-      if (id === expected) completions += 1;
+      if (kind === "task_complete" && id === expected) completions += 1;
     }
   }
   return starts === 1 && completions === 1 && active.size === 0;
