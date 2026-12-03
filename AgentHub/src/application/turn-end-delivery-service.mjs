@@ -98,6 +98,8 @@ export class LegacyTurnEndProjectionAdapter {
   }
 }
 
+export const MAX_HISTORY_REPLAY_PAYLOAD_BYTES = 1024 * 1024;
+
 export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;

@@ -174,7 +174,7 @@ export class ManagedRunHistoryService {
           history.splice(successor, 0, current);
         }
       }
-      const snapshot = historyOnly ? null : {
+      const snapshot = historyOnly ? { historyOnly: true } : {
         active,
         turnId: active ? turnId : null,
         activityAtMs,

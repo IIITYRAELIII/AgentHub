@@ -2713,21 +2713,23 @@ export class LocalTaskSyncStore {
     const durableMetadataHistory = preserveDurableResponseAnnotationReferences(existing.history, enrichedHistory);
     const displayHistory = preserveUserDisplay(existing.history, durableMetadataHistory, task);
     const cleanedHistory = cleanHistory(displayHistory, this.#historyLimit, { provider: task.provider });
-    const effectiveSnapshot = terminalSafeSnapshot(existing, snapshot, terminals);
-    const next = persistedTask({
-      ...existing,
-      ...task,
-      title: task.title ?? task.taskTitle ?? existing.title,
-      model: effectiveSnapshot?.model ?? task.model ?? existing.model ?? this.#latestJournalModel(task),
-      running: effectiveSnapshot ? effectiveSnapshot.active === true : existing.running === true,
-      executionOwner: effectiveSnapshot?.executionOwner ?? existing.executionOwner,
-      turnId: effectiveSnapshot?.turnId ?? existing.turnId,
-      lastActivityAtMs: effectiveSnapshot?.activityAtMs ?? existing.lastActivityAtMs,
-      stage: effectiveSnapshot?.stage ?? existing.stage,
-      answer: effectiveSnapshot?.answer ?? existing.answer,
-      syncedAtMs: nowMs,
-      history: cleanedHistory,
-    }, this.#canonicalizeProjectRoot);
+    const effectiveSnapshot = terminalSafeSnapshot(existing, snapshot?.historyOnly ? null : snapshot, terminals);
+    const next = snapshot?.historyOnly === true && existing.threadId
+      ? { ...existing, history: cleanedHistory }
+      : persistedTask({
+        ...existing,
+        ...task,
+        title: task.title ?? task.taskTitle ?? existing.title,
+        model: effectiveSnapshot?.model ?? task.model ?? existing.model ?? this.#latestJournalModel(task),
+        running: effectiveSnapshot ? effectiveSnapshot.active === true : existing.running === true,
+        executionOwner: effectiveSnapshot?.executionOwner ?? existing.executionOwner,
+        turnId: effectiveSnapshot?.turnId ?? existing.turnId,
+        lastActivityAtMs: effectiveSnapshot?.activityAtMs ?? existing.lastActivityAtMs,
+        stage: effectiveSnapshot?.stage ?? existing.stage,
+        answer: effectiveSnapshot?.answer ?? existing.answer,
+        syncedAtMs: nowMs,
+        history: cleanedHistory,
+      }, this.#canonicalizeProjectRoot);
     const metadataChanged = next && taskMetadataChanged(existing, next);
     const historyChanged = JSON.stringify(existing.history ?? []) !== JSON.stringify(cleanedHistory);
     const searchFingerprint = searchHistoryFingerprint(enrichedHistory);
@@ -2955,7 +2957,8 @@ export class LocalTaskSyncStore {
     return rows.length === 1 ? this.#hydrateHistoryRows(rows)[0] ?? null : null;
   }
 
-  missingRecentHistoryTurns(references) {
+  missingRecentHistoryTurns(references, { maximumPayloadBytes }) {
+    if (!existsSync(this.#terminalDatabaseFile)) return [];
     if (!this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal_records' AND type = 'table'").get()) {
       return [];
     }
@@ -2970,16 +2973,30 @@ export class LocalTaskSyncStore {
         SELECT 1 FROM task_read_model_turns INDEXED BY task_read_model_turns_id
         WHERE provider = ? AND thread_id = ? AND id = recent.turn_id
       )
-      LIMIT ?
     `);
-    const identities = [];
-    for (const { provider, threadId } of normalizedHistoryReferences(references).toReversed()) {
-      const remaining = 4 - identities.length;
-      if (!remaining) break;
-      identities.push(...missing.all(provider, threadId, threadId, this.#historyLimit, provider, threadId, remaining)
-        .map(({ turnId }) => ({ provider, threadId, turnId })));
+    const terminals = new DatabaseSync(this.#terminalDatabaseFile, { readOnly: true });
+    try {
+      if (!terminals.prepare("SELECT 1 FROM pragma_table_info('provider_turn_terminals') WHERE name = 'payload_bytes'").get()) {
+        return [];
+      }
+      const eligible = terminals.prepare(`
+        SELECT 1 FROM provider_turn_terminals
+        WHERE provider = ? AND thread_id = ? AND turn_id = ?
+          AND payload_bytes BETWEEN 1 AND ?
+      `);
+      const identities = [];
+      for (const { provider, threadId } of normalizedHistoryReferences(references).toReversed()) {
+        // Only a bounded payload in the terminal ledger takes a replay slot.
+        for (const { turnId } of missing.iterate(provider, threadId, threadId, this.#historyLimit, provider, threadId)) {
+          if (!eligible.get(provider, threadId, turnId, maximumPayloadBytes)) continue;
+          identities.push({ provider, threadId, turnId });
+          if (identities.length === 4) return identities;
+        }
+      }
+      return identities;
+    } finally {
+      terminals.close();
     }
-    return identities;
   }
 
   async readHistoryPage(references, options = {}) {

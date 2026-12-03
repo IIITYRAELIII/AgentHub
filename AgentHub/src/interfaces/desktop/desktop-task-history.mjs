@@ -10,6 +10,7 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
+import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES } from "../../application/turn-end-delivery-service.mjs";
 import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import {
   BODY_SOURCE_VERSION,
@@ -407,7 +408,10 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
       // addresses the same ordered positions on its subsequent page reads.
       if (options?.before == null) {
         const repair = async () => {
-          for (const identity of taskSyncStore.missingRecentHistoryTurns(references)) await recover(identity);
+          const candidates = taskSyncStore.missingRecentHistoryTurns(references, {
+            maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
+          });
+          for (const identity of candidates) await recover(identity);
         };
         if (options?.timing) await options.timing.measure("history-missing-turn-recovery", repair);
         else await repair();
