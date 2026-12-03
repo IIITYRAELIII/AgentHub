@@ -54,6 +54,8 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false, isolat
   await writeFile(path.join(primary, "AgentHub", "package-lock.json"), JSON.stringify({
     ...packageMetadata, packages: { "": packageMetadata },
   }));
+  // Source-only results take release metadata from this published Git tree.
+  await writeFile(path.join(primary, "CHANGELOG.md"), "# Fixture release notes\n");
   await commit(primary, "main");
   const publication = { repositories: [{ root: primary, revision: await git(primary, "rev-parse", "HEAD") }] };
   await git(primary, "remote", "add", "origin", origin);
@@ -1009,7 +1011,10 @@ test("cold PreRelease validation and original Accept use the exact reviewed Inte
 
 test("ordinary Accept uses the committed Integrate result with a different Task tip and detached primary", async t => {
   const timings = [];
-  const f = await fixture(t, { maintenance: true, recordTiming: event => timings.push(event) });
+  const f = await fixture(t, { maintenance: true, isolatePublication: true, recordTiming: event => timings.push(event) });
+  const publishedFile = publicationStateFile(f.environment);
+  await mkdir(path.dirname(publishedFile), { recursive: true });
+  await writeFile(publishedFile, JSON.stringify({ ...f.publication, generationId: "receipt-append-fixture" }), { flag: "wx" });
   await activateCommonPreRelease(f, "receipt-append-layout");
   const first = await f.testedTask("First", "first.txt", "first\n");
   await f.lifecycle.updateWorkflowStatus({ taskId: first.id, status: "awaiting_implementation", operationId: "first" });
