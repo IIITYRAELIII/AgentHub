@@ -22,6 +22,7 @@ import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-mani
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
 import { protectRuntimeConfig, protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
+import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
@@ -29,6 +30,9 @@ import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, 
 import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
+const webPanelPath = "src/composition/local-window-web/panel-server.mjs";
+const browserEntryPath = "src/composition/local-window-web/browser-entry.mjs";
+const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
 
 async function exists(target) {
   return access(target).then(() => true, () => false);
@@ -208,12 +212,23 @@ export async function verifyInstalledRuntime({ runtimeRoot = defaultRuntimeRoot(
 
 export async function installPreparedRuntime(options = {}) {
   const runtimeRoot = options.runtimeRoot ?? defaultRuntimeRoot();
-  return withRuntimeInstallationLease(runtimeRoot, lease => installPreparedRuntimeOwned({ ...options, runtimeRoot, lease }));
+  const install = panelHandoff => withRuntimeInstallationLease(runtimeRoot, lease =>
+    installPreparedRuntimeOwned({ ...options, runtimeRoot, lease, panelHandoff }));
+  if (!options.panelHandoff) return install();
+  const layout = runtimeLayout(runtimeRoot);
+  return withInterprocessLocks([path.join(layout.dataDir, "local-window", "dispatch")], dispatch =>
+    install({
+      inspect: options.panelHandoff.inspect,
+      async retire(binding, selected) {
+        await dispatch.assertOwned();
+        await options.panelHandoff.retire(binding, selected);
+      },
+    }));
 }
 
 async function installPreparedRuntimeOwned({
   runtimeRoot = defaultRuntimeRoot(), releaseId, releaseRoot = runtimeReleaseDirectory(runtimeRoot, releaseId),
-  expectedManifestSha256, beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease,
+  expectedManifestSha256, beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, panelHandoff,
   writePointer = atomicJson, protectPointer = protectRuntimeConfig,
   restorePointer = async (target, priorText) => {
     if (priorText === null) await rm(target, { force: true });
@@ -227,15 +242,19 @@ async function installPreparedRuntimeOwned({
   await verifyRuntimeManifest(releaseRoot, releaseId);
   const targetManifest = (await readRuntimeManifest(releaseRoot)).manifest;
   const currentPointer = await readRuntimePointer(runtimeRoot);
-  const webPanelPath = "src/composition/local-window-web/panel-server.mjs";
-  const priorPanel = process.platform === "win32" && currentPointer.localWindowRelease
-    ? await readRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, currentPointer.localWindowRelease))
+  const installedPanelRelease = currentPointer.localWindowRelease ?? currentPointer.current;
+  const priorPanel = process.platform === "win32" && installedPanelRelease
+    ? await readRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, installedPanelRelease))
       .then(result => result.manifest, () => null)
     : null;
-  const hasWebPanel = targetManifest.files.some(file => file.path === webPanelPath);
+  const hasWebPanel = declaresFile(targetManifest, webPanelPath);
+  const hasBrowserEntry = declaresFile(targetManifest, browserEntryPath);
+  const priorHasBrowserEntry = declaresFile(priorPanel, browserEntryPath);
+  const upgradePanel = hasWebPanel && hasBrowserEntry && declaresFile(priorPanel, webPanelPath) && !priorHasBrowserEntry;
   const pinLocalWindow = process.platform === "win32" && hasWebPanel && currentPointer.localWindowRelease !== releaseId
-    && (!priorPanel?.files.some(file => file.path === webPanelPath) || !releaseId.startsWith("local-branch-"));
-  const oldControlHash = hasWebPanel && priorPanel?.files.some(file => file.path === "src/composition/local-window-control-stdio.mjs")
+    && (upgradePanel || !declaresFile(priorPanel, webPanelPath) || !releaseId.startsWith("local-branch-"))
+    && (hasBrowserEntry || !priorHasBrowserEntry);
+  const oldControlHash = hasWebPanel && declaresFile(priorPanel, "src/composition/local-window-control-stdio.mjs")
     ? priorPanel.files.find(file => file.path === "AgentHub.RuntimeHost.exe")?.sha256
     : null;
   const obsoleteControl = oldControlHash ? { target: path.join(layout.root, "AgentHub.Control.exe"), obsoleteHash: oldControlHash } : null;
@@ -261,8 +280,13 @@ async function installPreparedRuntimeOwned({
     const transition = runtimePointerTransition({ pointer: previousPointer, installed });
     const pointer = await guardTerminalPayloadRollbackPair(runtimeRoot, transition.pointer, supportsReferences);
     await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
+    const watchLegacyPanel = upgradePanel && pinLocalWindow && panelHandoff;
+    let panelBinding;
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
-      beforeCommit: beforeStableLauncherCommit,
+      async beforeCommit() {
+        await beforeStableLauncherCommit?.();
+        if (watchLegacyPanel) panelBinding = await panelHandoff.inspect(installedPanelRelease);
+      },
       commitFile: commitStableFile,
       obsoleteControl,
     });
@@ -275,6 +299,10 @@ async function installPreparedRuntimeOwned({
       await lease.assertOwned();
       await writePointer(layout.currentFile, pointer);
       await protectPointer(layout.currentFile);
+      if (panelBinding) {
+        await lease.assertOwned();
+        await panelHandoff.retire(panelBinding, releaseId);
+      }
       await stableFiles.cleanup();
     } catch (error) {
       const rollbackErrors = [];

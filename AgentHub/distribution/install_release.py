@@ -1395,6 +1395,96 @@ def terminate_retained(pid, handle, identity):
     return dict(pid=pid, **identity, forced=True)
 
 
+def installed_panel_host_image(root, image):
+    image = Path(image or "").resolve()
+    return image.parent == root and (image.name.lower() == "agenthub.runtimehost.exe"
+        or re.fullmatch(r"\.stable-runtime-replaced-[a-f0-9-]{36}\.exe", image.name))
+
+
+def capture_legacy_panel(root, release):
+    pointer = _read_record(root/"current.json")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release) or (
+            pointer.get("localWindowRelease", pointer.get("current")) != release):
+        raise RuntimeError("Legacy panel pin changed before handoff")
+    rows = {int(row["ProcessId"]): row for row in process_snapshot()}
+    expected_entry = root/"releases"/release/PANEL_NODE_ENTRY
+    expected_parents = set()
+    for row in rows.values():
+        entry = node_entrypoint(row)
+        if entry and entry.name == PANEL_NODE_ENTRY.name and entry.is_absolute() and entry.resolve() == expected_entry:
+            expected_parents.add(int(row["ParentProcessId"]))
+    if not expected_parents:
+        return
+
+    panels = [row for row in rows.values()
+              if int(row["ProcessId"]) in expected_parents and installed_panel_host_image(root, row.get("ExecutablePath"))
+              and command_arguments(row.get("CommandLine"))[1:] in (["--local-window-web"], ["--local-window"])]
+    if len(panels) != 1 or len(expected_parents) != 1:
+        raise RuntimeError("Legacy panel has no unique verified native owner")
+    parent = panels[0]
+    proof = retain_independent_panel(root, parent, rows)
+    if proof is None:
+        raise RuntimeError("Legacy panel ownership is unproved")
+    host_handle, host, (pid, identity) = proof
+    _, _, kernel = native_api()
+    try:
+        if node_entrypoint(rows[pid]).resolve() != expected_entry:
+            raise RuntimeError("Live panel belongs to a different installed release")
+        return dict(release=release, host=dict(pid=int(parent["ProcessId"]), **host),
+                    node=dict(pid=pid, **identity))
+    finally:
+        kernel.CloseHandle(host_handle)
+
+
+def retire_legacy_panel(root, binding, selected):
+    pointer = _read_record(root/"current.json")
+    if pointer.get("current") != selected or pointer.get("localWindowRelease") != selected:
+        raise RuntimeError("New panel pin is not selected for handoff")
+    release = binding["release"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release) or release == selected:
+        raise RuntimeError("Invalid legacy panel handoff release")
+    c, _, k = native_api()
+    processes = []
+
+    def reopen(expected, access):
+        handle = k.OpenProcess(0x1000 | 0x100000 | access, False, expected["pid"])
+        if not handle:
+            error = c.get_last_error()
+            if error == 87:
+                return None
+            raise native_process_error(error, "OpenProcess")
+        processes.append(handle)
+        if process_birth(handle) != expected["created"]:
+            raise RuntimeError("Legacy panel process birth changed before handoff")
+        return handle
+
+    try:
+        host, node = binding["host"], binding["node"]
+        host_handle = reopen(host, 0)
+        child = reopen(node, 1)
+        if child and not process_exited(child):
+            # The installer can move the mapped stable EXE after capture.
+            # Keep its original native birth and parent, independent of its path.
+            if (not host_handle or process_exited(host_handle) or process_parent(child) != host["pid"]
+                    or not outside_jobs(host_handle) or not outside_jobs(child)
+                    or not installed_panel_host_image(root, process_identity(host_handle)["image"])):
+                raise RuntimeError("Legacy panel changed before handoff")
+            rows = {int(row["ProcessId"]): row for row in process_snapshot()
+                    if int(row["ProcessId"]) in (host["pid"], node["pid"])}
+            entry = node_entrypoint(rows.get(node["pid"], {}))
+            args = command_arguments(rows.get(host["pid"], {}).get("CommandLine"))
+            if (not entry or entry.resolve() != root/"releases"/release/PANEL_NODE_ENTRY
+                    or args[1:] not in (["--local-window-web"], ["--local-window"])):
+                raise RuntimeError("Legacy panel commands changed before handoff")
+            terminate_retained(node["pid"], child, dict(created=node["created"], image=node["image"]))
+        for handle in reversed(processes):
+            if k.WaitForSingleObject(handle, 5000) != 0:
+                raise RuntimeError("Legacy panel did not release its native owner")
+    finally:
+        for handle in processes:
+            k.CloseHandle(handle)
+
+
 class RetirementScopeChanged(RuntimeError):
     """The updater has no authority to retire or replace the current Host."""
 
@@ -2192,9 +2282,15 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
       if(hash(await fs.readFile(path.join(target,'runtime-manifest.json')))!==targetSha)
         throw Error('Installed runtime manifest differs from the verified package');
     }
+    const panelHandoff=supplied.panelUpgrade ? {
+      inspect:async release=>JSON.parse(execFileSync(supplied.panelUpgrade.python,
+        [supplied.panelUpgrade.installer,'--capture-legacy-panel',root,release],{windowsHide:true,encoding:'utf8'})),
+      retire:async (binding,selected)=>execFileSync(supplied.panelUpgrade.python,
+        [supplied.panelUpgrade.installer,'--retire-legacy-panel',root,JSON.stringify(binding),selected],{windowsHide:true,stdio:'pipe'}),
+    } : undefined;
     await beforeCommit();
     await manager.installPreparedRuntime({runtimeRoot:root,releaseRoot:target,releaseId:selected.releaseId,
-      expectedManifestSha256:targetSha,beforeStableLauncherCommit:beforeCommit,beforePointerCommit:beforeCommit});
+      expectedManifestSha256:targetSha,panelHandoff,beforeStableLauncherCommit:beforeCommit,beforePointerCommit:beforeCommit});
     if(hash(await fs.readFile(path.join(target,'runtime-manifest.json')))!==targetSha)
       throw Error('Installed runtime manifest differs from the verified package');
     await manager.activateRuntime({sourceRoot:target,runtimeRoot:root,retireLegacyConfig:false,retireWorkspaceRuntime:false});
@@ -2624,7 +2720,8 @@ def autonomous_worker(request_file):
         stage("checking-package-before-stop")
         verified_package = owner("package-preflight",previous)
         package_input = cache/"input-package-install.json"
-        _write_record(package_input,dict(previous=previous,package=verified_package))
+        _write_record(package_input,dict(previous=previous,package=verified_package,
+                          panelUpgrade=dict(python=sys.executable,installer=str(Path(__file__).resolve()))))
         mode = request["mode"]
         if mode not in INSTALL_MODES: raise ValueError("Missing explicit installation mode")
         wait_process = None
@@ -2885,6 +2982,11 @@ def autonomous_main():
         return autonomous_worker(Path(sys.argv[2]))
     if len(sys.argv)>1 and sys.argv[1]=="--assert-stopped":
         return stop_selected(Path(sys.argv[2]).resolve(),inspect_only=True)
+    if len(sys.argv)==4 and sys.argv[1]=="--capture-legacy-panel":
+        print(json.dumps(capture_legacy_panel(Path(sys.argv[2]).resolve(),sys.argv[3])))
+        return
+    if len(sys.argv)==5 and sys.argv[1]=="--retire-legacy-panel":
+        return retire_legacy_panel(Path(sys.argv[2]).resolve(),json.loads(sys.argv[3]),sys.argv[4])
     if len(sys.argv)>1 and sys.argv[1]=="--assert-launch":
         return assert_launched(Path(sys.argv[2]).resolve(),int(sys.argv[3]),sys.argv[4],
                                json.loads(sys.argv[5]) if len(sys.argv)>5 else None)
