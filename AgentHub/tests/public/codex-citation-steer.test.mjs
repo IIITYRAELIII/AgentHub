@@ -286,8 +286,11 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     const annotations = [{ text: quote, annotation: "", source },
       { text: quote, annotation: "", source: { ...source, selectionHash: digest("wrong range") } },
       { text: quote, annotation: "", source: bodySource }];
-    const history = { ...binding, start: 1, end: 2, total: 2, messageTotal: 2, nextBefore: null,
-      version: "exact-quote", items: [{ id: "quoting-turn", completed: true, messages: [
+    const obsolete = { id: candidate.turnId, completed: true, messages: [
+      { role: "agent", itemId: "older-agent-projection", phase: "final_answer", text: "Older projection of the same turn" },
+    ] };
+    const history = { ...binding, start: 0, end: 2, total: 2, messageTotal: 2, nextBefore: null,
+      version: "exact-quote", items: [obsolete, { id: "quoting-turn", completed: true, messages: [
         { role: "user", itemId: "quoting-item", text: "Check the source", responseAnnotations: annotations },
       ] }] };
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -299,12 +302,15 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     await page.evaluate(() => window.AgentHub.showSelectedTask());
     const citation = (index) => page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`);
     const recovered = page.getByRole("article", { name: "Исходное сообщение цитаты" });
+    await page.locator('[data-item-id="older-agent-projection"]').waitFor();
+    assert.equal(await page.locator('[data-item-id="' + candidate.itemId + '"]').count(), 0);
     await citation(1).click();
     const selected = page.locator(".msg-source-citation-highlight");
     await selected.waitFor();
     assert.equal(await selected.innerText(), quote);
     assert.equal(await recovered.count(), 0);
     assert.equal(await selected.locator("xpath=ancestor::article[1]").getAttribute("data-item-id"), candidate.itemId);
+    assert.equal(await page.locator('[data-item-id="' + candidate.itemId + '"]').count(), 1);
     assert.equal(requests[0].annotationSource.itemId, candidate.itemId);
     assert.equal(requests[0].streamId, binding.streamId);
     await citation(2).click();

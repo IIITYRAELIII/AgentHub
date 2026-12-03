@@ -3444,9 +3444,11 @@ function focusedHistoryMessages(focusedTurn) {
 
 function displayedHistory(id, base = historyWindowByTask.get(id) ?? []) {
   const focused = focusedHistoryWindowByTask.get(id);
+  const citationItem = focused?.citationItem;
   if (focused?.turnTarget && base.some(message => message.threadId === focused.turnTarget.threadId
     && message.provider === focused.turnTarget.provider && message.turnId === focused.turnId
-    && message.role === "agent" && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision))) return base;
+    && (citationItem ? message.itemId === citationItem.itemId && message.role === citationItem.role : message.role === "agent")
+    && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision))) return base;
   return focused && !focused.searchHit ? mergeNewestHistory(base, focused.messages) : base;
 }
 
@@ -4460,7 +4462,8 @@ agentHub.on("history:open-annotation-turn", ({ source, streamId, commandId, curr
       return;
     }
     const messages = historyMessages({ items: [turn] }).map(({ historyOrder, ...message }) => message);
-    focusedHistoryWindowByTask.set(id, { streamId, turnId: turnTarget.turnId, turnTarget, messages });
+    focusedHistoryWindowByTask.set(id, { streamId, turnId: turnTarget.turnId, turnTarget,
+      citationItem: { itemId: source.itemId, role: source.role }, messages });
     historyByTask.set(id, displayedHistory(id));
     renderTaskMessages(id, { preserveScroll: true });
     resolve(true);
