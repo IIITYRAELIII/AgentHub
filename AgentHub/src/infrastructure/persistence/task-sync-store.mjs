@@ -2962,10 +2962,15 @@ export class LocalTaskSyncStore {
     if (!this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal_records' AND type = 'table'").get()) {
       return [];
     }
+    const retainedWindow = this.#database.prepare(`
+      SELECT started_at, completed_at FROM task_read_model_turns
+      WHERE provider = ? AND thread_id = ?
+      ORDER BY position DESC LIMIT 1 OFFSET ?
+    `);
     const missing = this.#database.prepare(`
       WITH recent AS MATERIALIZED (
         SELECT turn_id FROM journal_records INDEXED BY journal_records_task_idx
-        WHERE provider = ? AND task_thread_id = ? AND thread_id = ? AND completed_at_ms IS NOT NULL
+        WHERE provider = ? AND task_thread_id = ? AND thread_id = ? AND completed_at_ms >= ?
         ORDER BY completed_at_ms DESC LIMIT ?
       )
       SELECT recent.turn_id AS turnId FROM recent
@@ -2986,8 +2991,14 @@ export class LocalTaskSyncStore {
       `);
       const identities = [];
       for (const { provider, threadId } of normalizedHistoryReferences(references).toReversed()) {
-        // Only a bounded payload in the terminal ledger takes a replay slot.
-        for (const { turnId } of missing.iterate(provider, threadId, threadId, this.#historyLimit, provider, threadId)) {
+        // Replay inserts before the first later position, then keeps the
+        // tail. With a full window, a turn that ended before the first retained
+        // turn began would be inserted and immediately evicted.
+        const firstRetained = retainedWindow.get(provider, threadId, this.#historyLimit - 1);
+        const firstStart = Date.parse(firstRetained?.started_at || firstRetained?.completed_at);
+        for (const { turnId } of missing.iterate(provider, threadId, threadId,
+          Number.isFinite(firstStart) ? firstStart : Number.MIN_SAFE_INTEGER,
+          this.#historyLimit, provider, threadId)) {
           if (!eligible.get(provider, threadId, turnId, maximumPayloadBytes)) continue;
           identities.push({ provider, threadId, turnId });
           if (identities.length === 4) return identities;
@@ -2999,15 +3010,17 @@ export class LocalTaskSyncStore {
     }
   }
 
-  async readHistoryPage(references, options = {}) {
+  async readHistoryPage(references, { deferRecovery = false, ...options } = {}) {
     const { timing } = options;
+    const read = () => this.historyPage(references, options);
+    const readPage = () => timing ? timing.sync("history-sqlite-page", read) : read();
+    if (deferRecovery) return { ...readPage(), recoveryDeferred: true };
     const database = this.#database;
     const readChanges = database?.prepare(
       "SELECT total_changes() AS local_changes, data_version AS external_version FROM pragma_data_version",
     );
     const before = readChanges?.get();
-    const read = () => this.historyPage(references, options);
-    const page = timing ? timing.sync("history-sqlite-page", read) : read();
+    const page = readPage();
     const candidates = page.items.filter(({ turn }) => (
       turn.completed === true && turn.active !== true
       && turn.userMessageRecoveryVersion !== TERMINAL_USER_RECOVERY_VERSION

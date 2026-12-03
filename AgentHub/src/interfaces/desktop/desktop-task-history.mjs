@@ -385,12 +385,15 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
 }
 
 export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, warn = () => {} }) {
-  const recover = async (identity) => {
-    try {
-      return await turnEndDelivery.restoreMissingHistoryTurn(identity);
-    } catch (error) {
-      warn("Cannot recover missing terminal history", error?.code ?? error?.name);
-    }
+  const recovering = new Map();
+  const recover = (identity, timing) => {
+    const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId]);
+    if (recovering.has(key)) return recovering.get(key);
+    const operation = Promise.resolve().then(() => turnEndDelivery.restoreMissingHistoryTurn(identity, { timing }))
+      .catch(error => { warn("Cannot recover missing terminal history", error?.code ?? error?.name); })
+      .finally(() => recovering.delete(key));
+    recovering.set(key, operation);
+    return operation;
   };
   return {
     async readExactHistoryTurn(identity) {
@@ -403,18 +406,19 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
       // An ambiguous retained turn must still fail closed.
       return taskSyncStore.historyTurn({ ...identity, requireUnique: false }) ? null : recovered;
     },
-    async readHistoryPage(references, options) {
-      // Repair before publishing a first-page cursor. An existing cursor still
-      // addresses the same ordered positions on its subsequent page reads.
-      if (options?.before == null) {
-        const repair = async () => {
-          const candidates = taskSyncStore.missingRecentHistoryTurns(references, {
-            maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
-          });
-          for (const identity of candidates) await recover(identity);
-        };
-        if (options?.timing) await options.timing.measure("history-missing-turn-recovery", repair);
-        else await repair();
+    async readHistoryPage(references, { exactFocus = false, ...options } = {}) {
+      const { timing } = options;
+      // The first paint reads committed rows only. Its provisional cursor is
+      // replaced by the ordinary post-paint read before older-page navigation.
+      if (!options.deferRecovery && options.before == null && !exactFocus) {
+        const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
+          maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
+        });
+        const candidates = timing ? timing.sync("history-missing-turn-candidates", findCandidates) : findCandidates();
+        for (const identity of candidates) {
+          if (timing) await timing.measure("history-missing-turn-replay", () => recover(identity, timing));
+          else await recover(identity);
+        }
       }
       return taskSyncStore.readHistoryPage(references, options);
     },
@@ -834,6 +838,7 @@ export function createDesktopTaskHistoryFactory({
         timing,
         before: params.before,
         limit,
+        ...(params.focusTurnId ? { exactFocus: true } : deferProviderRefresh ? { deferRecovery: true } : {}),
         ...CHAT_HISTORY_VISIBILITY,
       }))
       : null;
@@ -1046,7 +1051,7 @@ export function createDesktopTaskHistoryFactory({
     let focusOutsidePage = false;
     if (focusSource && focusIndex < 0 && typeof historyReader.readTurn === "function") {
       const turn = await measure("history-local-read", () => historyReader.readTurn({
-        provider, threadId: selectedThreadId, turnId: focusTurnId,
+        provider, threadId: selectedThreadId, turnId: focusTurnId, requireUnique: true,
       }));
       if (turn?.id === focusTurnId) {
         focusIndex = rawPage.length;
@@ -1095,6 +1100,7 @@ export function createDesktopTaskHistoryFactory({
       messageTotal,
       ...(sourceFresh === false ? { sourceFresh: false } : {}),
       ...(sourceRefreshId ? { sourceRefreshId } : {}),
+      ...(pagedHistory?.recoveryDeferred ? { recoveryDeferred: true } : {}),
       start,
       end,
       nextBefore: start > 0 ? start : null,

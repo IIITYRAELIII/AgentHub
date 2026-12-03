@@ -331,26 +331,32 @@ export class TurnEndDeliveryService {
     return { rawCompletion, completion, history, body, recoveredCompletedAt };
   }
 
-  async #persistTerminalHistory(history, completion, body, { historyOnly = false } = {}) {
+  async #persistTerminalHistory(history, completion, body, { historyOnly = false, onHistoryWriteTiming } = {}) {
     const result = await this.persistHistory(history, {
       answer: body, status: completion.status, active: false,
       turnId: completion.turnId, terminalRevision: completion.terminalRevision, completedAt: completion.completedAt,
       ...(historyOnly ? { historyOnly: true } : {}),
+      ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
     });
     if (result?.failed) throw new Error(`history projection failed: ${result.error || "unknown error"}`);
     return result;
   }
 
-  async restoreMissingHistoryTurn(identity) {
+  async restoreMissingHistoryTurn(identity, { timing } = {}) {
     if (await this.readHistoryProjection?.(identity)) return;
-    const terminal = await this.readHistoryTerminal?.(identity);
+    const readTerminal = () => this.readHistoryTerminal?.(identity);
+    const terminal = timing ? await timing.measure("history-missing-turn-terminal-read", readTerminal)
+      : await readTerminal();
     if (!terminal || !projectionIdentityMatches(terminal, identity)
       || terminal.payload?.completion?.aggregateOnly === true
       || !projectionIdentityMatches(terminal.payload?.completion, identity)
       || !projectionIdentityMatches(terminal.payload?.history, identity)) return;
     const { completion, history, body } = await this.#projectionInputs(terminal);
     if (await this.readHistoryProjection?.(identity)) return;
-    const projected = await this.#persistTerminalHistory(history, completion, body, { historyOnly: true });
+    const projected = await this.#persistTerminalHistory(history, completion, body, {
+      historyOnly: true,
+      onHistoryWriteTiming: timing?.sqliteMutation?.("history-missing-turn-replay-sqlite"),
+    });
     return projected?.turn;
   }
 

@@ -535,7 +535,25 @@ test("a journal-only turn returns to chat and its saved rollout citation opens t
       });
     };
     let api = createApi();
-    const pageData = await api({ ...owner, limit: 1 });
+    const stages = [];
+    const historyTiming = {
+      sync: (stage, operation) => { stages.push(stage); return operation(); },
+      measure: async (stage, operation) => { stages.push(stage); return operation(); },
+      sqliteMutation: stage => metrics => { stages.push({ stage, ...metrics }); },
+    };
+    const cold = await api({ ...owner, limit: 1, coldHistory: true }, { historyTiming });
+    assert.equal(cold.recoveryDeferred, true);
+    assert.deepEqual(cold.items.map(turn => turn.id), [quoteTurn.id]);
+    assert.equal(store.historyTurn(original), null);
+    assert.ok(!stages.includes("history-missing-turn-candidates"));
+    const pageData = await api({ ...owner, limit: 1 }, { historyTiming });
+    assert.equal(pageData.recoveryDeferred, undefined);
+    for (const stage of ["history-missing-turn-candidates", "history-missing-turn-replay", "history-missing-turn-terminal-read"]) {
+      assert.ok(stages.includes(stage), stage);
+    }
+    const writer = stages.find(entry => entry.stage === "history-missing-turn-replay-sqlite");
+    assert.equal(writer?.outcome, "ok");
+    assert.ok(Number.isFinite(writer.queueWaitMs));
     assert.equal(pageData.items[0].id, quoteTurn.id);
     assert.equal(pageData.total, 2);
     const previous = await api({ ...owner, limit: 1, before: pageData.nextBefore });

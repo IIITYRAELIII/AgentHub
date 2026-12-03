@@ -3652,7 +3652,13 @@ function applyOpened(result, {
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));
   } else {
-    const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [], history, newest);
+    const provisionalRange = previousPage?.recoveryDeferred ? previousPage.ranges.at(-1) : null;
+    // Recovery may have inserted a turn inside the overlapping cold page.
+    // Use the canonical order rather than appending the restored turn.
+    const replacesProvisional = provisionalRange && history.recoveryDeferred !== true
+      && provisionalRange.start < history.end && provisionalRange.end >= history.start;
+    const retainRanges = !(replacesProvisional || result.focusedTurn && !exactNavigation?.turnTarget);
+    const ranges = refreshHistoryRanges(retainRanges ? previousPage?.ranges ?? [] : [], history, newest);
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
@@ -3663,6 +3669,7 @@ function applyOpened(result, {
       messageTotal: history.messageTotal,
       nextBefore: ranges.at(-1).nextBefore,
       loading: !settleHistory && history.nextBefore != null,
+      recoveryDeferred: history.recoveryDeferred === true,
       version: history.version ?? "",
     });
   }
@@ -4097,7 +4104,7 @@ function selectChatTask({ id, selectionStarted }) {
                 syncHistoryPagination(id);
               }
               if (stillOpening() && selectedTaskId === id) {
-                void settleOpenedTaskHistory(id, identity, { preserveScroll: true });
+                void settleOpenedTaskHistory(id, identity, { preserveScroll: true, traceId });
               }
             };
             if (document.hidden) settle();
@@ -4174,8 +4181,9 @@ function selectChatTask({ id, selectionStarted }) {
 
 agentHub.on("task:select", selectChatTask);
 
-async function settleOpenedTaskHistory(id, identity, { preserveScroll = false } = {}) {
+async function settleOpenedTaskHistory(id, identity, { preserveScroll = false, traceId } = {}) {
   await enqueueTaskHistoryLoad(id, identity, {
+    traceId,
     refreshSource: true,
     onlyWhenSelected: true,
     preserveScroll,
@@ -4483,8 +4491,16 @@ agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, it
 
 agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
   const identity = historyRequestIdentity(id);
-  const page = historyPageByTask.get(id);
+  let page = historyPageByTask.get(id);
   if (!identity || !page || page.nextBefore == null || page.loading) return;
+  if (page.recoveryDeferred) {
+    // Successful recovery may insert turns before this provisional cursor.
+    // Page only from the refreshed canonical range for the selected Thread.
+    await (historyLoadStates.get(id)?.running ?? settleOpenedTaskHistory(id, identity, { preserveScroll: true }));
+    page = historyPageByTask.get(id);
+    if (selectedTaskId !== id || !sameIdentity(page?.identity, identity)
+      || page.recoveryDeferred || page.nextBefore == null || page.loading) return;
+  }
   const requestedBefore = Number(page.nextBefore);
   if (!Number.isSafeInteger(requestedBefore) || requestedBefore < 1) return;
   const request = beginHistoryRequest(id, identity);

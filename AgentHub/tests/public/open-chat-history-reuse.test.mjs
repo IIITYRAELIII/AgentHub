@@ -96,6 +96,56 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
+test("cold history replaces provisional order and cursor after terminal recovery", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const commands = [];
+  let release;
+  const writerHeld = new Promise(resolve => { release = resolve; });
+  const complete = Array.from({ length: 41 }, (_, i) => ({
+    id: `b-${i}`, completed: true, messages: [
+      { role: "agent", phase: "final", itemId: `answer-${i}`, text: `Answer ${i}. ${"Sample paragraph. ".repeat(12)}` },
+    ],
+  }));
+  try {
+    const errors = await openClientEventFixture(page, { surface: "web", fixtureHistory: history("a"), assetOverrides });
+    await page.route("**/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "task-history" || params.streamId !== "stream-b") return route.fallback();
+      commands.push(params);
+      if (!params.coldHistory && params.before == null) await writerHeld;
+      const turns = params.coldHistory ? complete.filter(turn => turn.id !== "b-20") : complete;
+      const end = params.before ?? turns.length;
+      const start = Math.max(0, end - params.limit);
+      return route.fulfill({ json: { ok: true, result: {
+        provider: "codex", threadId: "thread-b", streamId: "stream-b", start, end,
+        total: turns.length, messageTotal: turns.length, nextBefore: start || null,
+        version: params.coldHistory ? "provisional-b" : `canonical-b-${end}`,
+        ...(params.coldHistory ? { recoveryDeferred: true } : {}), items: turns.slice(start, end),
+      } } });
+    });
+    await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="b-40"]').first().waitFor();
+    const ids = () => page.evaluate(() => window.__clientProjectionFixture.messages["stream-b"].map(m => m.turnId));
+    assert.deepEqual(await ids(), complete.filter(turn => turn.id !== "b-20").slice(-30).map(turn => turn.id));
+    const control = page.locator("[data-history-load]");
+    await control.click();
+    assert.ok(commands.every(params => params.before == null), "a pending recovery cannot use the provisional cursor");
+    release();
+    await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-b"].length === 41);
+    assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [11]);
+    assert.deepEqual(await ids(), complete.map(turn => turn.id));
+    const first = commands.find(params => params.coldHistory);
+    assert.ok(commands.some(params => params.refreshSource && params.clientTraceId === first.clientTraceId));
+    assert.deepEqual(errors, []);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
 test("cached navigation paints before selection; manual mode waits for the explicit queue click", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });
