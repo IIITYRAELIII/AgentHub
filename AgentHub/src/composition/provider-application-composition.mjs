@@ -206,6 +206,7 @@ export async function createProviderApplicationComposition({
   const readStoppedTurnRollout = createStoppedTurnRolloutReader(commandTraceService);
   const codexObservability = createCodexObservabilityComposition({
     config,
+    backgroundVisibility: () => workspaceCatalogStore.backgroundVisibility?.(),
     sendRpc: api.sendRpc,
     scheduleDeferredRestartIfReady: api.scheduleDeferredRestartIfReady,
     taskRuns: runtimeData.taskRuns,
@@ -238,6 +239,7 @@ export async function createProviderApplicationComposition({
 
   const completion = createRunCompletionComposition({
     config,
+    isBackgroundThread: identity => workspaceCatalogStore.backgroundVisibility?.().thread(identity) === true,
     lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id),
     taskRuns: runtimeData.taskRuns,
     currentTarget: () => ({

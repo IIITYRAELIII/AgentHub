@@ -10,7 +10,9 @@ import { McpAdmissionContentionError } from "../../domain/mcp-admission-contenti
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../../domain/claim-forward-custody.mjs";
 import { readClaimCustodyFence, readClaimCustodySuccessor, configureClaimCustodyBindingFences, configureClaimCustodyNamespaceFences,
   claimCustodyNamespaces, claimCustodyTaskSnapshot, assertNoPendingClaimCustodyWriters } from "./claim-custody-fence.mjs";
-import { claimAdmissionNoEffectEvidence, DASHBOT_THREAD_META_KEY } from "../../domain/task-board-task.mjs";
+import {
+  claimAdmissionNoEffectEvidence, DASHBOT_STREAM_META_KEY, DASHBOT_THREAD_META_KEY, DASHBOT_THREAD_SOURCE,
+} from "../../domain/task-board-task.mjs";
 import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 
 import { normalizeInterstreamOrigin } from "../../domain/interstream-message.mjs";
@@ -2137,8 +2139,50 @@ export class WorkspaceCatalogStore {
         if (current || this.activeThread(streamId)?.provider === "codex") throw changed();
         this.#bindThread({ ...identity, streamId, projectRoot, source: "created" });
       }
-      if (stored !== threadId) this.setMeta(DASHBOT_THREAD_META_KEY, threadId);
+      this.setMeta(`task_board.dashbot_thread:${threadId}`, threadId);
+      if (stored !== threadId) {
+        if (stored) this.setMeta(`task_board.dashbot_thread:${stored}`, stored);
+        this.setMeta(DASHBOT_THREAD_META_KEY, threadId);
+      }
     });
+  }
+
+  registerDashBotStream(streamId) {
+    return this.#transaction(() => {
+      const previous = this.meta(DASHBOT_STREAM_META_KEY);
+      for (const id of new Set([previous, streamId].filter(Boolean))) {
+        this.setMeta(`task_board.dashbot_stream:${id}`, id);
+        for (const thread of this.threadsForStream(id)) {
+          if (thread.provider === "codex") this.setMeta(`task_board.dashbot_thread:${thread.threadId}`, thread.threadId);
+        }
+      }
+      if (previous !== streamId) this.setMeta(DASHBOT_STREAM_META_KEY, streamId);
+    });
+  }
+
+  backgroundVisibility() {
+    const records = this.#database.prepare(`
+      SELECT key, value FROM hub_workspace_catalog_meta
+      WHERE key IN (?, ?) OR key GLOB 'task_board.dashbot_*:*'
+    `).all(DASHBOT_STREAM_META_KEY, DASHBOT_THREAD_META_KEY);
+    const streams = new Set();
+    const threads = new Set();
+    for (const { key, value } of records) {
+      if (!value) continue;
+      if (key === DASHBOT_STREAM_META_KEY || key.startsWith("task_board.dashbot_stream:")) streams.add(value);
+      if (key === DASHBOT_THREAD_META_KEY || key.startsWith("task_board.dashbot_thread:")) threads.add(value);
+    }
+    for (const id of streams) {
+      for (const item of this.threadsForStream(id)) {
+        if (item.provider === "codex") threads.add(item.threadId);
+      }
+    }
+    return {
+      threadIds: [...threads].sort(),
+      stream: id => streams.has(id),
+      thread: ref => streams.has(ref?.streamId) || (ref?.provider === "codex"
+        && (ref.threadSource === DASHBOT_THREAD_SOURCE || threads.has(ref.threadId) || threads.has(ref.taskThreadId))),
+    };
   }
 
   #rebindThread(value, { streamId, projectRoot, source, position }) {
@@ -2227,28 +2271,31 @@ export class WorkspaceCatalogStore {
   }
 
   assignCatalogEntries(entries, { source = "discovered" } = {}) {
-    return this.#transaction(() => (Array.isArray(entries) ? entries : []).map((entry) => {
-      const identity = normalizedThreadIdentity(entry);
-      const boundThread = this.thread(identity);
-      const boundStream = boundThread ? this.stream(boundThread.streamId) : null;
-      if (boundStream?.archivedAtMs != null
-        || (boundStream && this.workspace(boundStream.workspaceId)?.archivedAtMs != null)) return null;
-      let resolved = this.resolveThread(identity);
-      const experiments = this.ensureExperiments();
-      if (!resolved) {
-        // Only an explicit Hub action may create or select a user Workspace.
-        // Provider-discovered Threads have no trustworthy placement metadata.
-        const stream = this.createStream({ workspaceId: experiments.id });
-        this.#bindThread({
-          ...identity,
-          streamId: stream.id,
-          projectRoot: entry.projectRoot,
-          source,
-        });
-        resolved = this.resolveThread(identity);
-      }
-      return { ...entry, ...resolved };
-    }).filter(Boolean));
+    return this.#transaction(() => {
+      const { thread: background } = this.backgroundVisibility();
+      return (Array.isArray(entries) ? entries : []).filter(entry => !background(entry)).map((entry) => {
+        const identity = normalizedThreadIdentity(entry);
+        const boundThread = this.thread(identity);
+        const boundStream = boundThread ? this.stream(boundThread.streamId) : null;
+        if (boundStream?.archivedAtMs != null
+          || (boundStream && this.workspace(boundStream.workspaceId)?.archivedAtMs != null)) return null;
+        let resolved = this.resolveThread(identity);
+        const experiments = this.ensureExperiments();
+        if (!resolved) {
+          // Only an explicit Hub action may create or select a user Workspace.
+          // Provider-discovered Threads have no trustworthy placement metadata.
+          const stream = this.createStream({ workspaceId: experiments.id });
+          this.#bindThread({
+            ...identity,
+            streamId: stream.id,
+            projectRoot: entry.projectRoot,
+            source,
+          });
+          resolved = this.resolveThread(identity);
+        }
+        return { ...entry, ...resolved };
+      }).filter(Boolean);
+    });
   }
 
   moveThreadToNewStream(value, { workspaceId, streamName = null } = {}) {
@@ -2282,7 +2329,8 @@ export class WorkspaceCatalogStore {
     return true;
   }
 
-  hierarchy() {
+  hierarchy({ includeBackground = false } = {}) {
+    const background = includeBackground ? null : this.backgroundVisibility();
     const workspaces = this.#database.prepare(`
       SELECT * FROM hub_workspaces WHERE archived_at_ms IS NULL
       ORDER BY CASE WHEN system_key = '${EXPERIMENTS_SYSTEM_KEY}' THEN 1 ELSE 0 END,
@@ -2293,14 +2341,14 @@ export class WorkspaceCatalogStore {
       JOIN hub_workspaces w ON w.id = s.workspace_id
       WHERE s.archived_at_ms IS NULL AND w.archived_at_ms IS NULL
       ORDER BY workspace_id, ordinal
-    `).all();
+    `).all().filter(row => !background?.stream(row.id));
     const threads = this.#database.prepare(`
       SELECT t.* FROM hub_threads t
       JOIN hub_streams s ON s.id = t.stream_id
       JOIN hub_workspaces w ON w.id = s.workspace_id
       WHERE s.archived_at_ms IS NULL AND w.archived_at_ms IS NULL
       ORDER BY t.stream_id, t.position
-    `).all().map(threadFromRow);
+    `).all().map(threadFromRow).filter(thread => !background?.thread(thread));
     const developerRules = this.#latestDeveloperRules();
     const streamCount = new Map();
     for (const row of streams) {

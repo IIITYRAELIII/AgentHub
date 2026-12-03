@@ -186,6 +186,7 @@ function fixture(overrides = {}) {
     state.refresh = async () => ({ history: structuredClone(state.history) });
   }
   const desktopTaskHistory = createDesktopTaskHistoryFactory({
+    backgroundVisibility: overrides.backgroundVisibility,
     selection: {
       activeProvider: () => state.activeProvider,
       threadId: () => state.threadId,
@@ -753,6 +754,15 @@ test("desktop history replaces an enriched App Server source occurrence", () => 
   assert.equal(users.length, 1);
   assert.equal(users[0].clientUserMessageId, "desktop-accepted");
   assert.deepEqual(users[0].origin, { streamId: "desktop-owner" });
+});
+
+test("a stale DashBot history address never reaches the history reader", async () => {
+  const { desktopTaskHistory, calls } = fixture({
+    backgroundVisibility: () => ({ thread: ref => ref.threadId === "dashbot" }),
+  });
+  await assert.rejects(desktopTaskHistory({ provider: "codex", threadId: "dashbot" }), /Поток не найден/u);
+  assert.equal(calls.binding, null);
+  assert.ok((await desktopTaskHistory({ limit: 1 })).items.length > 0);
 });
 
 test("desktop task history resolves selection and merges the active run", async () => {

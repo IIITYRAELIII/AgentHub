@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { DASHBOT_STREAM_META_KEY, DASHBOT_THREAD_SOURCE } from "../../../src/domain/task-board-task.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import {
   CodexSparkTaskClassifier,
@@ -63,6 +64,7 @@ test("Luna Task classifier migrates only DashBot and resumes its existing Thread
     settings: { provider: "codex", model: "gpt-5.6-terra" } });
   const former = catalog.createStream({ workspaceId: other.id, name: "DashBot",
     settings: { provider: "codex", model: "gpt-5.3-codex-spark", project: "D:/Workspace" } });
+  catalog.setMeta(DASHBOT_STREAM_META_KEY, former.id);
   await catalog.rebindThread({ provider: "codex", threadId: "thread-dashbot" }, {
     streamId: former.id, projectRoot: "D:/Workspace", source: "created",
   });
@@ -126,8 +128,9 @@ test("Luna Task classifier migrates only DashBot and resumes its existing Thread
   assert.equal(resolved.workspaceName, "Other");
   assert.equal(resolved.streamName, "DashBot");
   const streams = catalog.hierarchy().find((workspace) => workspace.name === "Other").streams;
-  assert.deepEqual(streams.map((item) => item.name), ["DashBot", "DashBot-Terra"]);
-  assert.deepEqual(streams.map((item) => item.ordinal), [1, 2]);
+  assert.deepEqual(streams.map((item) => item.id), [voice.id]);
+  assert.ok(catalog.hierarchy({ includeBackground: true })
+    .find(workspace => workspace.id === other.id).streams.some(item => item.id === former.id));
 
   const receiver = catalog.createStream({ workspaceId: other.id, name: "Separate" });
   const running = classifier.classify({ text: "дюна 3", workspaces: [], commandId: "third-bundle-id" });
@@ -137,7 +140,47 @@ test("Luna Task classifier migrates only DashBot and resumes its existing Thread
   transferred.resolve();
   await assert.rejects(running, /Thread binding changed/u);
   assert.equal(catalog.resolveThread(identity).streamId, receiver.id);
+  assert.equal(catalog.backgroundVisibility().thread(identity), true);
   assert.equal(traces.at(-1).outcome, "failed");
+});
+
+test("a fresh DashBot is tagged before Codex can expose it and stays private after SQLite reopen", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-dashbot-role-"));
+  const databaseFile = path.join(directory, "journal.sqlite");
+  let catalog = new WorkspaceCatalogStore({ databaseFile });
+  await catalog.load();
+  t.after(async () => {
+    catalog.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const other = catalog.ensureExperiments();
+  const userStream = catalog.createStream({ workspaceId: other.id, name: "DashBot" });
+  const service = ensureDashBotStream(catalog, { projectRoot: directory });
+  assert.notEqual(service.id, userStream.id);
+  const identity = { provider: "codex", threadId: "new-dashbot" };
+  const classifier = new CodexSparkTaskClassifier({
+    model: service.settings.model, projectRoot: directory, workspaceCatalog: catalog, streamId: service.id,
+    resolveExecutable: async () => "codex",
+    runProcess: async (_executable, args) => {
+      assert.equal(args[args.indexOf("--model") + 1], "gpt-6-luna");
+      assert.equal(args[args.indexOf("--thread-source") + 1], DASHBOT_THREAD_SOURCE);
+      assert.equal(catalog.resolveThread(identity), null);
+      assert.deepEqual(catalog.assignCatalogEntries([{ ...identity, threadSource: DASHBOT_THREAD_SOURCE }]), []);
+      await writeFile(args[args.indexOf("--output-last-message") + 1], JSON.stringify({
+        title: "Synthetic", description: "", correctedText: "Synthetic", category: "note",
+        workspaceId: null, confidence: 1, reason: "Synthetic",
+      }), "utf8");
+      return { code: 0, stdout: JSON.stringify({ type: "thread.started", thread_id: identity.threadId }) };
+    },
+  });
+  assert.equal((await classifier.classify({ text: "Synthetic", workspaces: [] })).title, "Synthetic");
+  catalog.close();
+  catalog = new WorkspaceCatalogStore({ databaseFile });
+  await catalog.load();
+  assert.equal(ensureDashBotStream(catalog, { projectRoot: directory }).id, service.id);
+  assert.equal(catalog.resolveThread(identity).streamId, service.id);
+  assert.deepEqual(catalog.assignCatalogEntries([identity]), []);
+  assert.deepEqual(catalog.hierarchy().find(workspace => workspace.id === other.id).streams.map(item => item.id), [userStream.id]);
 });
 
 test("Spark Task classifier extracts the persisted Thread from Codex JSONL", () => {

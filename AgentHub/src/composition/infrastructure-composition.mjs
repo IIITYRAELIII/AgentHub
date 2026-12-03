@@ -17,6 +17,7 @@ import { createWorkLogUsageStore } from "../application/work-log-usage-store.mjs
 import { TaskBoardService } from "../application/task-board-service.mjs";
 import { TaskCompositionPlanService } from "../application/task-composition-plan-service.mjs";
 import { TaskIntegrationService } from "../application/task-integration-service.mjs";
+import { DASHBOT_STREAM_META_KEY } from "../domain/task-board-task.mjs";
 import { StreamHandoffService } from "../application/stream-handoff-service.mjs";
 import { AGENT_HUB_VERSION } from "../infrastructure/filesystem/agent-hub-package.mjs";
 import { samePath } from "../infrastructure/filesystem/config.mjs";
@@ -333,11 +334,9 @@ export async function createHubInfrastructure({
       projectRoot: config.projectRoot,
     })))
     : null;
-  const existingDashBotStream = dashBotStream ?? rawWorkspaceCatalogStore.hierarchy()
-    .find((workspace) => workspace.name === "Other")?.streams
-    .find((stream) => stream.name === "DashBot") ?? null;
+  const existingDashBotStreamId = dashBotStream?.id ?? rawWorkspaceCatalogStore.meta(DASHBOT_STREAM_META_KEY);
   const dashBotTerraStream = await startupStep("dashbot-terra-stream", () => rawWorkspaceCatalogStore.runMutation(() => ensureDashBotTerraStream(rawWorkspaceCatalogStore, {
-    firstStreamId: existingDashBotStream?.id ?? null,
+    firstStreamId: existingDashBotStreamId ?? null,
     projectRoot: config.projectRoot,
   })));
   const { workspaceCatalogStore, taskBoardStore } = createPersistenceMutationCapabilities({
@@ -511,6 +510,22 @@ export async function createHubInfrastructure({
     mcpAdmissionCoordinator,
     captureUnexpectedException: (error, context) => sentryDiagnostics.captureUnexpectedException(error, context),
   });
+  let backgroundJournalProjection;
+  function ensureBackgroundJournal() {
+    const ids = workspaceCatalogStore.backgroundVisibility().threadIds;
+    if (!ids.length) return null;
+    const key = JSON.stringify(ids);
+    if (backgroundJournalProjection?.key === key) return backgroundJournalProjection.promise;
+    const promise = workLogUsageStore.project(null, {
+      projectRoot: config.projectRoot,
+      projectionProjectRoots: globalWorkLogProjectRoots,
+    }).catch(error => {
+      if (backgroundJournalProjection?.promise === promise) backgroundJournalProjection = null;
+      throw error;
+    });
+    backgroundJournalProjection = { key, promise };
+    return promise;
+  }
   const serverOptions = {
     botToken: config.token,
     allowedUserIds: config.allowedUserIds,
@@ -523,13 +538,15 @@ export async function createHubInfrastructure({
     assetBundleProvider: runtimeAssetBundleProvider(runtimeCommandRoot),
     journalDatabaseFile,
     journalProjectionService: {
-      ensureAccountUsageProjectionCurrent: (options = {}) => (
-        workLogUsageStore.ensureAccountUsageProjectionCurrent({
+      ensureAccountUsageProjectionCurrent: async (options = {}) => {
+        const background = await ensureBackgroundJournal();
+        const usage = await workLogUsageStore.ensureAccountUsageProjectionCurrent({
           projectRoot: config.projectRoot,
           projectionProjectRoots: globalWorkLogProjectRoots,
           ...options,
-        })
-      ),
+        });
+        return background?.projected && !usage.projected ? { ...usage, projected: true } : usage;
+      },
     },
     usageSyncRemoteConfigStore: workLogUsageRemoteConfigStore,
     fileTransferPolicy,

@@ -302,6 +302,7 @@ function fixture(overrides = {}) {
     ...overrides,
   };
   const factory = (overrides.createFactory ?? createDesktopSnapshotFactory)({
+    backgroundVisibility: overrides.backgroundVisibility,
     clock: {
       nowMs: () => 7_000,
       nowIso: () => "2026-07-30T10:02:00.000Z",
@@ -461,6 +462,20 @@ function fixture(overrides = {}) {
   }, state);
   return { ...factory, state, selected, run, entry };
 }
+
+test("DashBot stays out of cached active cards and a stale selection while the ordinary stream remains", async () => {
+  const background = { thread: ref => ref?.provider === "codex" && ref.threadId === "dashbot" };
+  const setup = fixture({ selected: { threadId: "dashbot" }, backgroundVisibility: () => background });
+  setup.state.entries = [
+    { ...setup.entry, threadId: "dashbot", streamId: "service", title: "Hidden title" },
+    { ...setup.entry, threadId: "thread-1", title: "DashBot" },
+  ];
+  const state = await setup.desktopSnapshot();
+  assert.deepEqual(state.tasks.map(task => task.threadId), ["thread-1"]);
+  assert.equal(state.activeCount, 1);
+  assert.equal(state.selected.threadId, undefined);
+  assert.doesNotMatch(JSON.stringify(state), /Hidden title|dashbot/u);
+});
 
 test("composed exact read ACK does not await unrelated snapshot projections", async () => {
   let cursor = null;

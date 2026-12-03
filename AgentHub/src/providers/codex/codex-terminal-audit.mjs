@@ -168,6 +168,8 @@ function threadReference(thread) {
     cwd: String(thread?.cwd ?? "").trim(),
     path: String(thread?.path ?? "").trim(),
     parentThreadId: String(thread?.parentThreadId ?? "").trim(),
+    ...(thread?.source ? { source: thread.source } : {}),
+    ...((thread?.threadSource ?? thread?.thread_source) ? { threadSource: thread.threadSource ?? thread.thread_source } : {}),
     repositoryUrl: String(
       thread?.repositoryUrl
       ?? thread?.gitInfo?.repositoryUrl

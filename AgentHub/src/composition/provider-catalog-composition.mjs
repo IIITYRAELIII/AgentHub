@@ -241,10 +241,13 @@ export function createProviderCatalogComposition({
       ],
     )),
     sources: agentProviders.catalogSources(),
-    managedRuns: () => taskRuns.values().map((run) => ({
-      ...run,
-      projectName: runProject(run).name,
-    })),
+    managedRuns: () => {
+      const background = workspaceCatalogStore.backgroundVisibility?.().thread;
+      return taskRuns.values().filter(run => !background?.(run)).map(run => ({
+        ...run,
+        projectName: runProject(run).name,
+      }));
+    },
     merge: mergeTaskCatalog,
     finalize: async (entries, context) => finalizeTaskCatalog(
       currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries(entries)),

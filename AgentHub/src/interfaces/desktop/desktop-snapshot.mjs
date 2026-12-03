@@ -160,6 +160,7 @@ export function createDesktopSnapshotFactory({
   restart,
   exchangeRates,
   maintenance = {},
+  backgroundVisibility = () => null,
   telemetry = {},
   board = {},
   server = {},
@@ -291,7 +292,7 @@ export function createDesktopSnapshotFactory({
     }
   }
 
-  function desktopMessageReceiptSnapshot(requestedIds) {
+  function desktopMessageReceiptSnapshot(requestedIds, background) {
     const addressed = requestedIds.map(id => receipts.forCommand?.(id)).filter(Boolean);
     const exactReceipts = new Map((receipts.recent?.() ?? []).slice(-100)
       .map(receipt => [receipt.clientUserMessageId, receipt]));
@@ -301,7 +302,8 @@ export function createDesktopSnapshotFactory({
       const threadId = String(receipt?.threadId ?? "").trim();
       const clientUserMessageId = String(receipt?.clientUserMessageId ?? "").trim();
       const result = receipt?.result;
-      if (!provider || !threadId || !clientUserMessageId || !result) return [];
+      if (!provider || !threadId || !clientUserMessageId || !result
+          || background?.({ provider, threadId, streamId: result.streamId })) return [];
       const displayText = String(result.displayText ?? "");
       const identity = { origin: result.origin, clientUserMessageId };
       // Older receipts stored the provider envelope in the display field.
@@ -753,6 +755,7 @@ export function createDesktopSnapshotFactory({
     const exactThread = String(threadId ?? "").trim();
     const exactStream = String(streamId ?? "").trim();
     if (!exactProvider || !exactThread) return null;
+    if (backgroundVisibility()?.thread({ provider: exactProvider, threadId: exactThread, streamId: exactStream })) return null;
     const matches = (entry) => String(entry?.provider ?? "").trim().toLowerCase() === exactProvider
       && String(entry?.threadId ?? "").trim() === exactThread
       && (!exactStream || String(entry?.streamId ?? "").trim() === exactStream);
@@ -849,10 +852,13 @@ export function createDesktopSnapshotFactory({
     phaseStartedAt = monotonicNow();
     const boardState = boardSnapshotState();
     const { workspaces } = boardState;
-    let entries = catalog.entries();
+    const background = backgroundVisibility()?.thread;
+    const selected = selection.selectedTask();
+    const selectedIsBackground = background?.(selected);
+    let entries = catalog.entries().filter(entry => !background?.(entry));
     if (
-      !entries.some((entry) => tasks.entryIsSelected(entry, selection.selectedTask()))
-      && selection.hasThread()
+      !entries.some((entry) => tasks.entryIsSelected(entry, selected))
+      && selection.hasThread() && !selectedIsBackground
     ) {
       const selectedTarget = selection.selectedTurnTarget();
       const transientTitle = String(
@@ -894,7 +900,7 @@ export function createDesktopSnapshotFactory({
       }
     }
     snapshotTiming.telemetryMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
-    const selectedIdentity = selection.selectedTask();
+    const selectedIdentity = selectedIsBackground ? {} : selected;
     const current = settings.current();
     const activeProvider = current.activeProvider;
     const claudeReasoningEfforts = current.claudeReasoningEfforts ?? current.reasoningEfforts;
@@ -934,10 +940,10 @@ export function createDesktopSnapshotFactory({
     phaseStartedAt = monotonicNow();
     const { boardTasks, archivedWorkspaces, boardLayout } = boardState;
     const receiptStartedAt = monotonicNow();
-    const messageReceipts = desktopMessageReceiptSnapshot(requestedReceiptIds);
+    const messageReceipts = desktopMessageReceiptSnapshot(requestedReceiptIds, background);
     snapshotTiming.messageReceiptProjectionMs = Math.round((monotonicNow() - receiptStartedAt) * 10) / 10;
     snapshotTiming.addressedMessageReceipts = requestedReceiptIds.length;
-    const messagePins = pins.snapshot?.() ?? [];
+    const messagePins = (pins.snapshot?.() ?? []).filter(pin => !background?.(pin));
     const codexModelOptions = current.codexModels.map((model) => ({
       value: model.value, label: model.label,
     }));
@@ -957,7 +963,7 @@ export function createDesktopSnapshotFactory({
         streamDisplayName: selectedTaskSnapshot?.streamDisplayName ?? "",
         streamOrdinal: selectedTaskSnapshot?.streamOrdinal ?? 1,
         title: selectedTaskSnapshot?.displayTitle
-          ?? taskDisplayTitle(selectedTaskSnapshot, selection.activeThreadTitle()),
+          ?? (selectedIsBackground ? "" : taskDisplayTitle(selectedTaskSnapshot, selection.activeThreadTitle())),
         projectName: selection.activeProject().name,
         model: activeProvider === "codex"
           ? current.codexModelLabel(current.codexModel)
@@ -1019,14 +1025,14 @@ export function createDesktopSnapshotFactory({
           selected: tasks.samePath(project.path, current.activeProjectRoot),
         })),
       },
-      pendingApprovals: approvals.snapshot(),
+      pendingApprovals: approvals.snapshot().filter(approval => !background?.(approval)),
       messageReceipts,
       messagePins,
       deferredInputs: [
-        ...deferred.pendingValues().map((item) => (
+        ...deferred.pendingValues().filter(item => !background?.(item)).map((item) => (
           deferredPendingInputSnapshot(item, deferred, receipts, deferredTaskTitle(item))
         )),
-        ...deferred.queuedValues().map((item) => ({
+        ...deferred.queuedValues().filter(item => !background?.(item)).map((item) => ({
           id: item.id,
           state: item.dispatchingAt
             ? "dispatching"

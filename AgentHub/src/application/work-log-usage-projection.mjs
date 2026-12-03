@@ -2484,6 +2484,7 @@ export function searchWorkLogRecords(turns = {}, query, {
   perTask = 3,
   projectRoots = [],
   workspaceResolver = null,
+  isBackgroundThread = () => false,
 } = {}) {
   const normalizedQuery = normalizedSearchTerm(query).slice(0, 200);
   const terms = normalizedQuery.split(" ").filter(Boolean);
@@ -2495,6 +2496,7 @@ export function searchWorkLogRecords(turns = {}, query, {
   for (const record of Object.values(turns ?? {})) {
     if (record?.serviceUsageKind) continue;
     if (!record || typeof record !== "object") continue;
+    if (isBackgroundThread(record)) continue;
     if (roots.length && !roots.some((root) => sameProjectRoot(root, record.projectRoot))) continue;
     const fields = [
       ["Поток", record.taskTitle],
@@ -2813,14 +2815,26 @@ function projectDaySection(
   open,
   includeClaudeUsage,
   workspaceResolver,
+  isBackgroundThread,
 ) {
-  const canonicalSection = ensureCanonicalRows(section, date, turnIndex);
+  const hiddenRows = workLogTaskRows(section).filter(({ text }) => {
+    const linked = linkedThreadId(text);
+    const identity = rowIdentity(text) ?? (linked && { provider: "codex", threadId: linked });
+    const records = usageIds(text).map(id => recordsById.get(id)).filter(Boolean);
+    return Boolean(identity && isBackgroundThread(identity))
+      || (records.length > 0 && records.every(isBackgroundThread));
+  });
+  let visibleSection = section;
+  for (const row of hiddenRows.reverse()) {
+    visibleSection = visibleSection.slice(0, row.start) + visibleSection.slice(row.end);
+  }
+  const canonicalSection = ensureCanonicalRows(visibleSection, date, turnIndex);
   const claimedWorkLogIds = new Set(usageIds(canonicalSection));
   const rows = workLogTaskRows(canonicalSection)
     .map((match, sourceIndex) => {
       const ids = [...new Set(usageIds(match.text))];
       const identity = rowIdentity(match.text);
-      const legacyRecords = ids.map((id) => recordsById.get(id)).filter(Boolean);
+      const legacyRecords = ids.map((id) => recordsById.get(id)).filter(record => record && !isBackgroundThread(record));
       const automaticRecords = identity
         ? automaticRecordsForIdentity(turnIndex, date, identity, claimedWorkLogIds)
         : [];
@@ -2944,6 +2958,7 @@ export function projectWorkLogUsage(workLogText, turns = {}, {
   preferredOpenDate = null,
   includeClaudeUsage = true,
   workspaceResolver = null,
+  isBackgroundThread = () => false,
   accountCatalog = [],
   syncedUsageEvents = [],
   localDeviceId = "",
@@ -2960,7 +2975,7 @@ export function projectWorkLogUsage(workLogText, turns = {}, {
     now,
   })) : "";
   const records = ledgerByWorkLogId(normalizedTurns);
-  const turnIndex = turnProjectionIndex(normalizedTurns);
+  const turnIndex = turnProjectionIndex(Object.values(normalizedTurns).filter(record => !isBackgroundThread(record)));
   const existingDates = new Set(daySectionRanges(text).map((range) => range.date));
   const requiredDates = [...turnIndex.recordsByDate.keys()]
     .filter((date) => !existingDates.has(date))
@@ -2995,6 +3010,7 @@ export function projectWorkLogUsage(workLogText, turns = {}, {
       dayStarts[index][1] === defaultOpenDate,
       includeClaudeUsage,
       workspaceResolver,
+      isBackgroundThread,
     );
     projected.push(replacement);
   }
