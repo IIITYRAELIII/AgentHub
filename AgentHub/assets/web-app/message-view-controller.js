@@ -479,7 +479,7 @@
     // dots are not prose boundaries, and its label may itself contain a hash.
     const linkLines = new Set(source.split("\n").filter((line) =>
       inlineMarkdownTokens(line).some(({ token }) => token.startsWith("["))));
-    const tokenPattern = /(runtime|коммит)\s*(?:[:—–-]\s*)?(?:`([^`\r\n]+)`|(\d{12,}-[\p{L}\p{N}_-]+|[0-9a-f]{7,40}))/giu;
+    const tokenPattern = /runtime\s*(?:[:—–-]\s*)?(?:`([^`\r\n]+)`|(\d{12,}-[\p{L}\p{N}_-]+|[0-9a-f]{7,40}))/giu;
     const rows = [];
     const kept = [];
     const segments = source.split(/(\n)/u).flatMap((line) => linkLines.has(line)
@@ -499,8 +499,8 @@
         .replace(/[ \t]+/gu, " ")
         .trim();
       matches.forEach((match, index) => rows.push({
-        label: String(match[1]).toLocaleUpperCase("ru-RU"),
-        value: String(match[2] ?? match[3] ?? "").trim(),
+        label: "RUNTIME",
+        value: String(match[1] ?? match[2] ?? "").trim(),
         note: index === matches.length - 1 ? note : "",
       }));
     }

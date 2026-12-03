@@ -4808,7 +4808,7 @@ function renderAnswerQueue(list, task) {
 function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
-    onUserIntent: scroll === chatScroll ? () => { pendingLiveReadingPosition = null; } : null,
+    onUserIntent: scroll === chatScroll ? clearPendingLiveReadingPosition : null,
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
     onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
@@ -6946,7 +6946,7 @@ function rememberChatPosition() {
   });
 }
 
-function captureChatAnchor({ includeLive = false } = {}) {
+function captureChatAnchor({ includeLive = false, liveTurn = state.live.get(activeChatId) } = {}) {
   const viewportTop = chatScroll.getBoundingClientRect().top;
   const messages = [...chatLog.querySelectorAll("[data-message-id]")];
   const firstVisible = messages.find(node => node.getBoundingClientRect().bottom >= viewportTop);
@@ -6954,7 +6954,7 @@ function captureChatAnchor({ includeLive = false } = {}) {
   // the reader after a prepend, even when that message is above the viewport.
   const readingLive = includeLive && !firstVisible && !chatLive.hidden;
   const message = firstVisible ?? (readingLive ? messages.at(-1) : null);
-  const live = readingLive && state.live.get(activeChatId);
+  const live = readingLive && liveTurn;
   const body = live && chatLive.querySelector("[data-live-body]:not([hidden])");
   return {
     // Keep an absolute fallback too.  A history page may legitimately contain
@@ -7025,14 +7025,15 @@ function restoreRetainedChatScroll(snapshot) {
     const messages = [...chatLog.querySelectorAll("[data-message-id]")];
     const message = messages.find(node => node.dataset.messageId === anchor?.id);
     const final = retainedLiveFinal(state.messages.get(activeChatId), anchor);
-    const finalBody = final && messages.find(node => node.dataset.messageId === final.id)?.querySelector(".msg-body");
-    if (anchor?.liveOffset != null && !chatLive.hidden
+    const finalBody = anchor?.bodyOffset != null && final
+      && messages.find(node => node.dataset.messageId === final.id)?.querySelector(".msg-body");
+    if (finalBody) {
+      chatScroll.scrollTop += finalBody.getBoundingClientRect().top
+        - chatScroll.getBoundingClientRect().top - anchor.bodyOffset;
+    } else if (anchor?.liveOffset != null && !chatLive.hidden
       && anchor.liveTurnId === state.live.get(activeChatId)?.turnId) {
       chatScroll.scrollTop += chatLive.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.liveOffset;
-    } else if (finalBody) {
-      chatScroll.scrollTop += finalBody.getBoundingClientRect().top
-        - chatScroll.getBoundingClientRect().top - anchor.bodyOffset;
     } else if (message) {
       chatScroll.scrollTop += message.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.offset;
@@ -7047,11 +7048,16 @@ function restoreRetainedChatScroll(snapshot) {
 }
 
 function retainedLiveFinal(messages, anchor) {
-  if (anchor?.bodyOffset == null) return null;
+  if (!anchor?.liveProvider || !anchor.liveThreadId || !anchor.liveTurnId) return null;
   return messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
     && Number(message.terminalRevision) > 0 && message.provider === anchor.liveProvider
     && message.threadId === anchor.liveThreadId && message.turnId === anchor.liveTurnId
     && (!message.phase || message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)));
+}
+
+function clearPendingLiveReadingPosition() {
+  pendingLiveReadingPosition = null;
+  chatLog.style.minHeight = "";
 }
 
 function matchesMessageTarget(message, { turnId, itemId, provider, threadId, role } = {}) {
@@ -7388,11 +7394,11 @@ function renderMessagesContent({
   const taskId = String(task?.id ?? "");
   renderStreamChatHeader(task);
   const scrollController = chatScrollControllers.get(chatScroll);
-  if (exactNavigation) pendingLiveReadingPosition = null;
+  if (exactNavigation) clearPendingLiveReadingPosition();
   if (!restoredScroll && pendingLiveReadingPosition?.binding === activeChatHistoryBinding
     && retainedLiveFinal(state.messages.get(taskId), pendingLiveReadingPosition.anchor)) {
     restoredScroll = pendingLiveReadingPosition;
-    pendingLiveReadingPosition = null;
+    clearPendingLiveReadingPosition();
     preserveTop = false;
   }
   const scrollSnapshot = exactNavigation ? null : restoredScroll ?? scrollController?.capture();
@@ -7403,7 +7409,7 @@ function renderMessagesContent({
   // Якорь нужен только читателю, который уже ушёл выше по истории.
   const incrementalPrepend = Number(prependedCount) > 0 && !tailLimit;
   const anchor = !exactNavigation && preserveTop && !stickToBottom && !incrementalPrepend
-    ? captureChatAnchor()
+    ? captureChatAnchor({ includeLive: true })
     : null;
   // chatLog is a single physical DOM surface shared by every Stream. Claim it
   // before reading the new history so keyed reconciliation can never reuse a
@@ -7420,7 +7426,8 @@ function renderMessagesContent({
     : (state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT);
   const readingAnchor = anchor ?? (!stickToBottom && restoredScroll?.anchor);
   if (readingAnchor && allMessages.length > visibleLimit) {
-    const id = retainedLiveFinal(allMessages, readingAnchor)?.id ?? readingAnchor.id;
+    const id = (readingAnchor.bodyOffset != null && retainedLiveFinal(allMessages, readingAnchor)?.id)
+      || readingAnchor.id;
     const index = id ? allMessages.findIndex(message => message.id === id) : -1;
     if (index >= 0 && index < allMessages.length - visibleLimit) {
       visibleLimit = allMessages.length - index;
@@ -7449,10 +7456,10 @@ function renderMessagesContent({
       existingEmpty.textContent = emptyText;
     }
     if (exactNavigation) focusRenderedMessage(exactNavigation, { behavior: "auto" });
-    else if (anchor) restoreChatAnchor(anchor);
+    else if (anchor && anchor.liveOffset == null) restoreChatAnchor(anchor);
     else if (stickToBottom) pinChatToBottom();
     else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-    else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
+    else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot));
     scheduleUnderfilledHistoryLoad();
     return;
   }
@@ -7522,14 +7529,17 @@ function renderMessagesContent({
   syncMessagePinActions();
   if (exactNavigation) {
     focusRenderedMessage(exactNavigation, { behavior: "auto" });
-  } else if (anchor) {
+  } else if (anchor?.bodyOffset != null && retainedLiveFinal(allMessages, anchor)) {
+    restoreRetainedChatScroll({ binding: activeChatHistoryBinding, anchor, pinned: false });
+    scrollController?.addUnread(newTailMessages);
+  } else if (anchor && anchor.liveOffset == null) {
     restoreChatAnchor(anchor);
     scrollController?.addUnread(newTailMessages);
   }
   else if (stickToBottom) pinChatToBottom();
   else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
   else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, {
-    preserveDistance: true,
+    preserveDistance: incrementalPrepend,
     newItemsCount: newTailMessages,
   }));
   scheduleUnderfilledHistoryLoad();
@@ -7953,12 +7963,12 @@ function renderMarkdownTable(table, fileContext) {
 }
 
 function technicalTailLine(line) {
-  const match = String(line ?? "").match(/^\s*(?:[-*]\s+)?(runtime|коммит)\s*[:—-]\s*(?:`([^`]+)`|(\S+))(.*)$/iu);
+  const match = String(line ?? "").match(/^\s*(?:[-*]\s+)?runtime\s*[:—-]\s*(?:`([^`]+)`|(\S+))(.*)$/iu);
   if (!match) return null;
   return {
-    label: match[1].toLocaleUpperCase("ru-RU"),
-    value: String(match[2] ?? match[3] ?? "").trim(),
-    note: String(match[4] ?? "").replace(/^\s*[,;—-]?\s*/u, "").trim(),
+    label: "RUNTIME",
+    value: String(match[1] ?? match[2] ?? "").trim(),
+    note: String(match[3] ?? "").replace(/^\s*[,;—-]?\s*/u, "").trim(),
   };
 }
 
@@ -9684,25 +9694,45 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   return true;
 }
 
-function renderLive() {
+function renderLive(previousLive = null) {
   // Решение о прилипающей прокрутке принимаем до изменения высоты live-блока.
   // Иначе большой очередной фрагмент уже отодвинет низ дальше порога.
   const scrollController = chatScrollControllers.get(chatScroll);
   const scrollSnapshot = scrollController?.capture();
-  const owner = chatLog.dataset.messageOwnerKey;
-  const generation = scrollController?.animationGeneration;
-  const restoreScroll = () => {
-    if (chatLog.dataset.messageOwnerKey !== owner || scrollController?.animationGeneration !== generation) return;
-    scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true });
-  };
   const stickToBottom = scrollSnapshot?.pinned || chatIsNearBottom();
   const live = state.live.get(state.selectedId);
   const layout = chatLive.parentElement;
-  if (!liveCardHasContent(live)) {
+  const hasContent = liveCardHasContent(live);
+  if (hasContent && chatLog.style.minHeight) chatLog.style.minHeight = "";
+  const followingSameTurn = hasContent && previousLive && previousLive.turnId === live.turnId
+    && previousLive.provider === live.provider && previousLive.threadId === live.threadId;
+  const readingPrevious = previousLive && !stickToBottom && !chatLive.hidden && !scrollController?.exactNavigationActive;
+  const body = readingPrevious && followingSameTurn
+    ? chatLive.querySelector("[data-live-body]:not([hidden])") : null;
+  const bounds = body?.getBoundingClientRect();
+  const viewport = bounds && chatScroll.getBoundingClientRect();
+  const readingBody = bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom
+    && (bounds.top <= viewport.top || chatLog.getBoundingClientRect().bottom < viewport.top);
+  const bodyOffset = readingBody ? bounds.top - viewport.top : null;
+  if (readingPrevious && !followingSameTurn && previousLive.provider && previousLive.threadId && previousLive.turnId
+    && chatLive.getBoundingClientRect().top < chatScroll.getBoundingClientRect().bottom) {
+    // Removing the live card can temporarily clamp even a history reader to the bottom.
+    const anchor = captureChatAnchor({ includeLive: true, liveTurn: previousLive });
+    Object.assign(anchor, { liveProvider: previousLive.provider, liveThreadId: previousLive.threadId,
+      liveTurnId: previousLive.turnId });
+    if (!retainedLiveFinal(state.messages.get(activeChatId), anchor)) {
+      pendingLiveReadingPosition = { binding: activeChatHistoryBinding, pinned: false, anchor };
+      if (!hasContent && anchor.id && anchor.liveOffset == null) {
+        // Keep the last visible history lines in place during the gap before the final.
+        const heightToViewportEnd = chatScroll.getBoundingClientRect().bottom - chatLog.getBoundingClientRect().top;
+        if (heightToViewportEnd > chatLog.offsetHeight) chatLog.style.minHeight = heightToViewportEnd + "px";
+      }
+    }
+  }
+  if (!hasContent) {
     chatLive.hidden = true;
     layout.hidden = true;
     if (stickToBottom) pinChatToBottom();
-    else window.requestAnimationFrame(restoreScroll);
     scheduleUnderfilledHistoryLoad();
     return;
   }
@@ -9713,7 +9743,14 @@ function renderLive() {
   populateLiveCard(chatLive, live, undefined, undefined, history);
   syncMessagePinActions();
   if (stickToBottom) pinChatToBottom();
-  else window.requestAnimationFrame(restoreScroll);
+  else if (readingBody) {
+    if (!body.hidden) chatScroll.scrollTop += body.getBoundingClientRect().top - viewport.top - bodyOffset;
+    else if (previousLive.provider && previousLive.threadId && previousLive.turnId) {
+      pendingLiveReadingPosition = { binding: activeChatHistoryBinding, pinned: false,
+        anchor: { liveProvider: previousLive.provider, liveThreadId: previousLive.threadId,
+          liveTurnId: previousLive.turnId, bodyOffset } };
+    }
+  }
   scheduleUnderfilledHistoryLoad();
 }
 
@@ -13636,7 +13673,7 @@ const AgentHub = {
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
       if (turnChanged) renderMessages({ preserveTop: true });
-      renderLive();
+      renderLive(previous);
     }
     else refreshSupplementaryStreamChat(taskId);
   },

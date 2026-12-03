@@ -41,8 +41,6 @@
       this.unreadCount = 0;
       this.pinned = this.isNearBottom();
       this.holdReadingPosition = false;
-      this.lastDistance = distanceFromBottom(scroll);
-      this.lastScrollHeight = Number(scroll.scrollHeight) || 0;
       this.nearTopPending = false;
       this.listeners = [];
       this.bind(scroll, "scroll", () => this.handleScroll(), { passive: true });
@@ -88,7 +86,6 @@
         this.pinned = true;
         this.unreadCount = 0;
       }
-      this.lastDistance = distanceFromBottom(this.scroll);
       this.updateButton(nearBottom);
       this.maybeLoadOlder();
     }
@@ -117,7 +114,6 @@
       const value = Math.max(0, Math.trunc(Number(count) || 0));
       if (!value || this.isNearBottom()) return;
       this.unreadCount = Math.min(99, this.unreadCount + value);
-      this.lastScrollHeight = Number(this.scroll.scrollHeight) || 0;
       this.updateButton(false);
     }
 
@@ -140,8 +136,6 @@
 
     syncExactNavigation() {
       this.pinned = false;
-      this.lastDistance = distanceFromBottom(this.scroll);
-      this.lastScrollHeight = Number(this.scroll.scrollHeight) || 0;
       this.updateButton(this.isNearBottom());
     }
 
@@ -179,17 +173,12 @@
     }
 
     handleResize() {
-      const nextHeight = Number(this.scroll.scrollHeight) || 0;
       if (this.exactNavigationActive || this.holdReadingPosition) {
         this.syncExactNavigation();
         return;
       }
       if (this.pinned) this.pinNow();
-      else if (nextHeight !== this.lastScrollHeight) {
-        this.scroll.scrollTop = Math.max(0, nextHeight - this.scroll.clientHeight - this.lastDistance);
-        this.sync();
-      } else this.sync();
-      this.lastScrollHeight = nextHeight;
+      else this.sync();
     }
 
     pinNow() {
@@ -198,7 +187,6 @@
       if (this.animationFrame) this.cancelFrame(this.animationFrame);
       this.animationFrame = 0;
       this.scroll.scrollTop = this.scroll.scrollHeight;
-      this.lastScrollHeight = Number(this.scroll.scrollHeight) || 0;
       this.unreadCount = 0;
       this.pinned = true;
       this.sync();
@@ -216,7 +204,6 @@
         );
       }
       this.pinned = false;
-      this.lastScrollHeight = Number(this.scroll.scrollHeight) || 0;
       this.addUnread(newItemsCount);
       this.sync();
     }
