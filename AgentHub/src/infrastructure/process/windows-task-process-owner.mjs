@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { prepareWindowsLockDirectoryPublisher } from "./windows-lock-directory-publication.mjs";
 import { measureTaskOperationAwait } from "./task-operation-timing.mjs";
@@ -84,11 +85,24 @@ export async function fenceOwnedWindowsTaskLaunch({ guardId, recordBase }) {
 
 export async function readOwnedWindowsTaskProcessProof({ guardId, recordBase }) {
   const [admitted, finished] = await Promise.all([".admitted", ".finished"].map(suffix => readJobRecord(recordBase, suffix)));
-  if (!admitted || Object.keys(admitted).length !== 6
-    || !ownsWindowsTaskProcessProof(guardId, finished)
-    || ["version", "guardId", "parentPid", "parentBirth", "rootPid", "rootBirth"]
-      .some(key => finished[key] !== admitted[key])) return null;
-  return finished;
+  return matchesWindowsTaskCompletion(guardId, admitted, finished) ? finished : null;
+}
+
+export async function stopLegacyWindowsTaskJob({ guardId, recordBase, protocol }, assertOwned) {
+  if (process.platform !== "win32" || protocol !== undefined) return null;
+  const [started, admitted] = await Promise.all([".started", ".admitted"].map(suffix => readJobRecord(recordBase, suffix)));
+  if (!ownsWindowsTaskLaunchPermit(guardId, started) || !ownsWindowsTaskAdmission(guardId, admitted)) return null;
+  await assertOwned();
+  requestOwnedWindowsTaskProcessStop({ recordBase });
+  // Only the original helper holds the anonymous Job. A stop request or a
+  // wait deadline cannot settle the guard without its matching completion.
+  const deadline = performance.now() + 2_000;
+  do {
+    const finished = await readJobRecord(recordBase, ".finished");
+    if (matchesWindowsTaskCompletion(guardId, admitted, finished)) return finished;
+    await delay(50);
+  } while (performance.now() < deadline);
+  return null;
 }
 
 export function ownsNamedWindowsTaskRetirement(guardId, proof) {
@@ -115,16 +129,29 @@ export async function retireNamedWindowsTaskJob({ guardId, recordBase, protocol 
   return ownsNamedWindowsTaskRetirement(guardId, receipt) ? receipt : null;
 }
 
-export function ownsWindowsTaskProcessProof(guardId, proof) {
+function hasWindowsTaskJobIdentity(guardId, proof) {
   const pid = value => Number.isSafeInteger(value) && value > 0;
   const birth = value => typeof value === "string" && /^[1-9]\d{0,19}$/u.test(value);
   return Boolean(proof && proof.version === 1 && proof.guardId === guardId
     && pid(proof.parentPid) && pid(proof.rootPid)
-    && birth(proof.parentBirth) && birth(proof.rootBirth)
+    && birth(proof.parentBirth) && birth(proof.rootBirth));
+}
+
+function ownsWindowsTaskAdmission(guardId, proof) {
+  return hasWindowsTaskJobIdentity(guardId, proof) && Object.keys(proof).length === 6;
+}
+
+function matchesWindowsTaskCompletion(guardId, admitted, finished) {
+  return ownsWindowsTaskAdmission(guardId, admitted) && ownsWindowsTaskProcessProof(guardId, finished)
+    && Object.keys(admitted).every(key => admitted[key] === finished[key]);
+}
+
+export function ownsWindowsTaskProcessProof(guardId, proof) {
+  return hasWindowsTaskJobIdentity(guardId, proof)
     && proof.activeProcesses === 0 && Number.isSafeInteger(proof.exitCode)
     && proof.exitCode >= 0 && proof.exitCode <= 0xffffffff
     && ["completed", "cancelled", "owner-ended", "timed-out"].includes(proof.reason)
-    && Object.keys(proof).length === 9);
+    && Object.keys(proof).length === 9;
 }
 
 export async function discardOwnedWindowsTaskProcessProof({ recordBase }) {

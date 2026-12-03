@@ -61,6 +61,7 @@ import {
   discardOwnedWindowsTaskProcessProof, fenceOwnedWindowsTaskLaunch, ownsWindowsTaskLaunchPermit,
   NAMED_WINDOWS_TASK_JOB, ownsNamedWindowsTaskRetirement, retireNamedWindowsTaskJob,
   ownsWindowsTaskProcessProof, prepareOwnedWindowsTaskProcess, readOwnedWindowsTaskProcessProof, requestOwnedWindowsTaskProcessStop,
+  stopLegacyWindowsTaskJob,
 } from "../process/windows-task-process-owner.mjs";
 import { publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
 import { verifyManualDevResolutionReview } from "../persistence/manual-dev-resolution-review.mjs";
@@ -2106,9 +2107,10 @@ export class TaskGitWorkspaceService {
       }
       if (nativeGuardIdentity(guard) && proof?.kind !== "system-restart-after-guard") {
         const job = { ...this.#nativeProcessJob(guardOwner, guardId), protocol: guard.jobProtocol };
-        const completion = await readOwnedWindowsTaskProcessProof(job);
+        let completion = await readOwnedWindowsTaskProcessProof(job);
         await combined.assertOwned();
         const permit = completion ? null : await fenceOwnedWindowsTaskLaunch(job);
+        if (!completion && !permit) completion = await stopLegacyWindowsTaskJob(job, () => combined.assertOwned());
         const retirement = completion || permit ? null : await retireNamedWindowsTaskJob(job);
         if (!completion && !permit && !retirement) throw Object.assign(new Error(
           "Task Git guard retained: exact Windows Job retirement evidence is missing or incomplete"), {

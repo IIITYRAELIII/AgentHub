@@ -457,7 +457,10 @@ outcome still come from the original owner and its durable journal. The
 stopped-runtime local panel can address a repository guard without a Task
 using its repository, scope, guard ID, original operation ID when present,
 and selected record. Rechecking the same recovery preserves a later guard.
-Older anonymous Jobs continue to require their own positive retirement evidence.
+For an older anonymous Job with matching launch and admission records, recovery
+can ask the original helper to stop that Job under the same exact owner lease.
+It releases the guard only after matching completion arrives. The stop request
+itself does not prove retirement or the original Git result.
 
 ## Identity and owner
 

@@ -120,6 +120,76 @@ test("offline repository guard fences a Windows Job without a Task or a result a
     assert.equal(await git("status", "--porcelain"), "");
   });
 
+test("offline recovery asks the exact anonymous Job helper to drain a repository guard",
+  { skip: !windows, timeout: 45_000 }, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ah-anonymous-job-"));
+    const dataDir = path.join(root, "data");
+    const repositoryRoot = path.join(root, "repository");
+    const sourceRoot = path.join(root, "source");
+    const key = taskRepositoryKey(repositoryRoot);
+    const guardOwner = "repository-native-" + key;
+    const guardId = randomUUID();
+    const guardDir = path.join(dataDir, "task-process-tree-guards", guardOwner);
+    const jobDir = path.join(dataDir, "task-process-tree-recoveries", guardOwner);
+    const guardFile = path.join(guardDir, key + ".json");
+    const recordBase = path.join(jobDir, createHash("sha256").update("native-" + guardId).digest("hex") + ".json");
+    const running = path.join(root, "running");
+    const late = path.join(root, "late");
+    const release = path.join(root, "release");
+    let child, closed;
+    t.after(async () => {
+      if (child?.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
+      await rm(root, { force: true, recursive: true });
+    });
+    await Promise.all([mkdir(repositoryRoot), mkdir(guardDir, { recursive: true }), mkdir(jobDir, { recursive: true })]);
+    const git = (...args) => run("git", args, { cwd: repositoryRoot, windowsHide: true }).then(r => r.stdout.trim());
+    await git("init", "-q", "-b", "dev");
+    await writeFile(path.join(repositoryRoot, "tracked"), "tracked bytes");
+    await git("add", "tracked");
+    await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base");
+    const base = await git("rev-parse", "HEAD");
+    const target = await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "commit-tree", await git("rev-parse", "HEAD^{tree}"), "-p", base, "-m", "target");
+    await writeFile(guardFile, JSON.stringify({
+      version: 2, taskId: guardOwner, guardId, repositoryRoot, cwd: repositoryRoot, scope: "repository",
+      command: ["update-ref"], operationId: null, operationTaskId: null,
+    }));
+    await writeFile(recordBase + ".permit", JSON.stringify({ version: 1, guardId }));
+    const launch = await prepareOwnedWindowsTaskProcess({ guardId, recordBase }, process.execPath,
+      [worker, "git-and-descendant", repositoryRoot, running, late, target, release], { timeoutMs: 30_000 });
+    child = spawn(launch.executable, launch.args, { cwd: repositoryRoot, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    closed = once(child, "close");
+    await waitFor(() => optionalFile(running), "The anonymous Job did not admit Git and its descendant");
+    const admission = JSON.parse(await readFile(recordBase + ".admitted", "utf8"));
+    assert.equal(await git("rev-parse", "HEAD"), target);
+    const controls = new ManualLockControl({ runtimeRoot: root, desktop: async () => null });
+    const original = (await controls.list()).locks.find(lock => lock.guardId === guardId);
+    const recover = () => controls.command({ requestId: randomUUID(), action: "recover-git-guard", original });
+    await withInterprocessLocks([path.join(dataDir, "locks", "native-repository-" + key)], async () => {
+      await assert.rejects(recover(), /lock|timeout/iu);
+      assert.equal(await optionalFile(recordBase + ".stop"), null);
+    });
+    assert.deepEqual(await recover(), {
+      state: "git-guard-released", operationId: null, guardId, retirement: "windows-owned-job-retired", reused: false,
+    });
+    await closed;
+    assert.equal(await optionalFile(guardFile), null);
+    assert.equal((await recover()).reused, true);
+    await writeFile(release, "continue");
+    const owner = new TaskGitWorkspaceService({ dataDir });
+    const retained = await owner.recoverProcessTreeGuard(null, original);
+    assert.equal(retained.proof.completion.reason, "cancelled");
+    assert.equal(retained.proof.completion.activeProcesses, 0);
+    assert.equal(retained.proof.completion.rootPid, admission.rootPid);
+    assert.equal(retained.proof.completion.rootBirth, admission.rootBirth);
+    assert.equal(await owner.withNativeRepositoryOwner({ sourceRoot, repositoryRoot },
+      ({ gitAt }) => gitAt(repositoryRoot, ["merge-base", "HEAD", "HEAD"])), target);
+    assert.equal(await git("status", "--porcelain"), "");
+    assert.equal(await readFile(path.join(repositoryRoot, "tracked"), "utf8"), "tracked bytes");
+    assert.equal(await optionalFile(late), null);
+  });
+
 test("Windows native repository Git publishes admission and completion on long paths",
   { skip: !windows, timeout: 20_000 }, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ah-job-long-"));
