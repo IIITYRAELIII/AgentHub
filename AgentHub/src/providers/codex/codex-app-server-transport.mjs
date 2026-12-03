@@ -132,6 +132,7 @@ function coalesceHydrationMessages(messages) {
 
 export class CodexAppServerTransport {
   #childRetirement = null;
+  #releasedThreads = new Map();
 
   constructor({
     spawnProcess,
@@ -348,10 +349,92 @@ export class CodexAppServerTransport {
   }
 
   request(method, params = {}, options = {}) {
+    const threadId = params?.threadId;
+    if (method === "thread/unsubscribe" && threadId) return this.#releaseThread(threadId, options);
+    if (method === "turn/start" || method === "thread/compact/start" || method === "thread/resume") {
+      const release = this.#releasedThreads.get(threadId);
+      if (release?.sent) return this.#requestAfterRejoin(release, method, params, options);
+      if (release) this.#releasedThreads.delete(threadId);
+    }
     return this.#request(method, params, options);
   }
 
-  #request(method, params, { timeoutMs = null, priority = null } = {}, wireObservation = null) {
+  #releaseThread(threadId, { canUnsubscribe, ...options }) {
+    const existing = this.#releasedThreads.get(threadId);
+    if (existing) return existing.result;
+    const entry = { child: this.child, sent: false, result: null, rejoin: null };
+    this.#releasedThreads.set(threadId, entry);
+    const forget = () => {
+      if (this.#releasedThreads.get(threadId) === entry) this.#releasedThreads.delete(threadId);
+    };
+    entry.result = this.#request("thread/unsubscribe", { threadId }, {
+      timeoutMs: this.threadResumeTimeoutMs,
+      ...options,
+      beforeDispatch: () => {
+        if (this.#releasedThreads.get(threadId) !== entry || canUnsubscribe?.() === false) return false;
+        entry.sent = true;
+        return true;
+      },
+    }).then((result) => {
+      if (!entry.sent || result?.status === "notLoaded") forget();
+      return result;
+    }, (error) => {
+      if (error?.deliveryOutcome !== "unknown") forget();
+      throw error;
+    });
+    return entry.result;
+  }
+
+  async #requestAfterRejoin(release, method, params, options) {
+    const explicitResume = method === "thread/resume";
+    if (!release.rejoin) {
+      // turn/start can succeed during the unload grace period without delivering
+      // any Thread events. Rejoin before emitting the next event-producing RPC.
+      const { threadId } = params;
+      release.rejoin = (async () => {
+        await release.result.catch(() => {});
+        this.#assertRejoinProcess(release);
+        const result = await this.#request("thread/resume",
+          explicitResume ? params : { threadId, excludeTurns: true },
+          explicitResume ? options : undefined);
+        if (result?.thread?.id !== threadId) throw new Error("Codex resumed a different Thread");
+        if (this.#releasedThreads.get(threadId) === release) this.#releasedThreads.delete(threadId);
+        return result;
+      })().catch((error) => {
+        release.rejoin = null;
+        throw error;
+      });
+      if (explicitResume) return release.rejoin;
+    }
+    if (explicitResume) {
+      await release.rejoin;
+      this.#assertRejoinProcess(release);
+      return this.#request(method, params, options);
+    }
+    try {
+      await release.rejoin;
+      this.#assertRejoinProcess(release);
+    } catch (error) {
+      throw Object.assign(new Error("Cannot rejoin the Codex Thread before starting work", { cause: error }), {
+        code: error?.code,
+        deliveryOutcome: "not-sent",
+        uncertain: false,
+      });
+    }
+    return this.#request(method, params, options);
+  }
+
+  #assertRejoinProcess(release) {
+    if (!this.child || this.child !== release.child || this.child === this.endingChild) {
+      throw Object.assign(new Error("Codex App Server changed before the Thread could rejoin"), {
+        code: "CODEX_APP_SERVER_GENERATION_CHANGED",
+        deliveryOutcome: "not-sent",
+        uncertain: false,
+      });
+    }
+  }
+
+  #request(method, params, { timeoutMs = null, priority = null, beforeDispatch } = {}, wireObservation = null) {
     if (!this.child || this.child === this.endingChild) {
       const error = new Error("Codex App Server is not running");
       error.deliveryOutcome = "not-sent";
@@ -367,6 +450,7 @@ export class CodexAppServerTransport {
         method,
         params,
         priority: normalizedPriority,
+        beforeDispatch,
         timeoutMs: timeoutMs == null
           ? method === "thread/resume" ? this.threadResumeTimeoutMs : this.rpcTimeoutMs
           : positiveInteger(timeoutMs, this.rpcTimeoutMs),
@@ -469,6 +553,19 @@ export class CodexAppServerTransport {
   }
 
   #dispatchRequest(request) {
+    if (request.beforeDispatch) {
+      try {
+        if (!request.beforeDispatch()) {
+          clearTimeout(request.timer);
+          request.resolve({ status: "skipped" });
+          return;
+        }
+      } catch (error) {
+        clearTimeout(request.timer);
+        request.reject(error);
+        return;
+      }
+    }
     this.pending.set(request.id, request);
     this.activeRequests[request.priority] += 1;
     request.sentAt = performance.now();
@@ -804,6 +901,10 @@ export class CodexAppServerTransport {
       return;
     }
     const threadId = String(message.params?.threadId ?? "").trim();
+    if (message.method === "thread/closed") {
+      const release = this.#releasedThreads.get(threadId);
+      if (release?.sent && !release.rejoin) this.#releasedThreads.delete(threadId);
+    }
     const hydration = threadId ? this.threadHydrations.get(threadId) : null;
     if (hydration) {
       hydration.messages.push(message);
@@ -870,6 +971,7 @@ export class CodexAppServerTransport {
     this.interactiveDispatchStreak = 0;
     this.threadReadCache.clear();
     this.threadHydrations.clear();
+    this.#releasedThreads.clear();
     this.messageQueue.length = 0;
     this.messageDrainScheduled = false;
     this.initialization = null;
