@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { createCommandTraceComposition } from "../../src/composition/command-trace-composition.mjs";
 import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
@@ -227,9 +228,9 @@ test("Codex releases after durable final and resumes attachment discovery after 
       notifications: { markDelivered() {} },
       terminalCommits: new TerminalTurnCommitService({ store }),
       attachmentRecoveryStore: store, resolveCodexTerminalAttachments,
-      commandTrace: {
-        measureBestEffort(input, operation) { recoveryTrace.push(input); return operation(); },
-      },
+      commandTrace: new CommandTraceService({
+        store: { appendBestEffort(span) { recoveryTrace.push(span); return true; } },
+      }),
       taskRuns: { forEvent: () => null }, now: () => now,
       setTimer(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
       clearTimer(id) { timers.delete(id); },
@@ -280,6 +281,9 @@ test("Codex releases after durable final and resumes attachment discovery after 
     assert.equal(details.imageGenerationCount, 2);
     scans++;
     if (scans === 1) {
+      assert.equal(await onRolloutLookup(async () => null), null);
+      const failure = new Error("private diagnostic detail");
+      await assert.rejects(onRolloutLookup(async () => { throw failure; }), error => error === failure);
       assert.equal(await onRolloutLookup(async () => "rollout"), "rollout");
       enterScan();
       await scan;
@@ -306,8 +310,11 @@ test("Codex releases after durable final and resumes attachment discovery after 
   assert.equal(enriched.terminalRevision, 2);
   assert.deepEqual(enriched.payload.history.responseAttachments, [known, late]);
   assert.equal(releases, 1);
-  assert.deepEqual(recoveryTrace.filter(span => span.stage === "codex-terminal-attachment-lookup")
-    .map(span => span.commandId), [run.clientUserMessageId]);
+  const lookups = recoveryTrace.filter(span => span.stage === "codex-terminal-attachment-lookup");
+  assert.deepEqual([...new Set(lookups.map(span => span.commandId))], [run.clientUserMessageId]);
+  assert.deepEqual(lookups.map(span => span.outcome),
+    ["started", "unknown", "started", "failed", "started", "succeeded"]);
+  assert.equal(JSON.stringify(lookups).includes("private diagnostic detail"), false);
 });
 
 test("attachment recovery joins an existing exact terminal and stays settled on replay after reopening", async (t) => {

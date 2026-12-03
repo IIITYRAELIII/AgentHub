@@ -16,6 +16,22 @@ function terminalTraceCommandId(item) {
     || `terminal:${completion.provider ?? "hub"}:${completion.threadId ?? "recovery"}:${completion.turnId ?? "outbox"}`;
 }
 
+function terminalTraceInput(stage, item, metadata) {
+  const completion = item?.payload?.completion ?? item ?? {};
+  return {
+    commandId: terminalTraceCommandId(item), stage, transport: "server-runtime",
+    metadata: {
+      provider: item?.provider ?? completion.provider,
+      threadId: item?.threadId ?? completion.threadId,
+      turnId: item?.turnId ?? completion.turnId,
+      streamId: completion.streamId,
+      terminalRevision: item?.terminalRevision,
+      outboxId: item?.id,
+      ...metadata,
+    },
+  };
+}
+
 export function transientTurnProjectionFailure(error) {
   const code = String(error?.code ?? "").trim().toUpperCase();
   const primarySqliteCode = Number(error?.errcode) & 0xff;
@@ -170,19 +186,24 @@ export class TurnEndDeliveryService {
   }
 
   #measure(stage, item, operation, metadata = {}) {
-    const completion = item?.payload?.completion ?? item ?? {};
-    return this.commandTrace?.measureBestEffort ? this.commandTrace.measureBestEffort({
-      commandId: terminalTraceCommandId(item), stage, transport: "server-runtime",
-      metadata: {
-        provider: item?.provider ?? completion.provider,
-        threadId: item?.threadId ?? completion.threadId,
-        turnId: item?.turnId ?? completion.turnId,
-        streamId: completion.streamId,
-        terminalRevision: item?.terminalRevision,
-        outboxId: item?.id,
-        ...metadata,
-      },
-    }, operation) : operation();
+    return this.commandTrace?.measureBestEffort
+      ? this.commandTrace.measureBestEffort(terminalTraceInput(stage, item, metadata), operation)
+      : operation();
+  }
+
+  async #measureAttachmentLookup(terminal, operation) {
+    const span = this.commandTrace?.startBestEffortSpan?.({
+      ...terminalTraceInput("codex-terminal-attachment-lookup", terminal),
+      recordStarted: true,
+    });
+    let outcome = "failed";
+    try {
+      const path = await operation();
+      outcome = path ? "succeeded" : "unknown";
+      return path;
+    } finally {
+      span?.finish({ outcome });
+    }
   }
 
   async #withTelegramDeliveryLane(identity, operation) {
@@ -578,7 +599,7 @@ export class TurnEndDeliveryService {
             {
               imageGenerationCount: job.details.imageGenerationCount,
               verifySnapshotCompleteness: true,
-              onRolloutLookup: operation => this.#measure("codex-terminal-attachment-lookup", terminal, operation),
+              onRolloutLookup: operation => this.#measureAttachmentLookup(terminal, operation),
               onSettled: () => { complete = true; },
             },
           ),

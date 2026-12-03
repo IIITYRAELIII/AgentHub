@@ -489,6 +489,50 @@ test("Stream switching paints a local tail first and cancels older batches on a 
   } finally { await browser.close(); }
 });
 
+test("exact navigation focuses a loaded item outside the first rendered batch", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: snapshot(),
+      fixtureHistory: history("a"), assetOverrides });
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="turn-a-0"]').first().waitFor();
+    const result = await page.evaluate(async () => {
+      const bridge = window.__fixtureBridge;
+      const post = bridge.postMessage.bind(bridge);
+      bridge.postMessage = message => {
+        if (["open-task", "task-history", "select-task"].includes(message.action)) return;
+        return post(message);
+      };
+      const messages = Array.from({ length: 40 }, (_, index) => ({
+        id: `exact-${index}`, itemId: `item-${index}`, role: "agent", text: `Answer ${index}`,
+        provider: "codex", threadId: "thread-b", turnId: `turn-b-${index}`, terminalRevision: 1,
+      }));
+      const list = document.querySelector("[data-chat-log]");
+      const target = () => list.querySelector('[data-message-id="exact-6"]');
+      window.AgentHub.setMessages("stream-b", messages);
+      document.querySelector('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+      const targetInFirstBatch = Boolean(target());
+      const firstCount = list.querySelectorAll("[data-message-id]").length;
+      window.AgentHub.setMessagesForExactNavigation("stream-b", messages, {
+        streamId: "stream-b", turnId: "turn-b-6", itemId: "item-6",
+        turnTarget: { provider: "codex", threadId: "thread-b", turnId: "turn-b-6", revision: 1 },
+      });
+      const focused = document.activeElement?.dataset.messageId;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      return { targetInFirstBatch, firstCount, focused, stillFocused: target() === document.activeElement,
+        highlighted: target()?.hasAttribute("data-pin-highlight"), count: list.querySelectorAll("[data-message-id]").length };
+    });
+    assert.ok(result.firstCount > 0 && result.firstCount < 40);
+    assert.equal(result.targetInFirstBatch, false);
+    assert.equal(result.focused, "exact-6");
+    assert.equal(result.stillFocused, true);
+    assert.equal(result.highlighted, true);
+    assert.equal(result.count, 40);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("a retained page cannot acknowledge an unseen final in automatic mode", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-auto-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });

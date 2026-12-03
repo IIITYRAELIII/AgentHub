@@ -13217,12 +13217,14 @@ const AgentHub = {
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
+      let focused = false;
       if (sameMessages && selectedSurfaceOwned && !expanded && !exactNavigation.workspaceSearch) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        focusRenderedMessage(exactNavigation, { behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth" });
-      } else {
-        renderMessages({ exactNavigation });
+        focused = focusRenderedMessage(exactNavigation, {
+          behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth",
+        });
       }
+      if (!focused) renderMessages({ exactNavigation });
       renderLive();
       renderStreamChatHeader(currentTask());
     } else refreshSupplementaryStreamChat(taskId);
